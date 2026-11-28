@@ -3107,7 +3107,8 @@ By default the server persistently reports aggregate activity every five seconds
 prompt suffix tokens actually computed during the interval, excluding prefix-cache hits, as each
 Engine step ends. Qwen3.8-Flash-Next on one GPU computes a span of up to 16 prompt chunks (eight
 with device experts) layer by layer in one step, and counts each layer's share of the span's tokens
-as the layer is queued, so the intervals inside a span show its rate; `decode`
+as the layer is queued, so the intervals inside a span show its rate; Gemma 4, Flint and
+Inkling 2 count a prompt span of host or disk experts (up to eight chunks) when it ends. `decode`
 counts tokens finally committed by decode rounds, excluding the first token produced by prefill.
 For MTP, DFlash and DFlash2 this is the accepted committed output, not draft or rejected tokens.
 Pretty `batch` and JSONL `average_size` are decode row-rounds divided by decode rounds during the
@@ -3238,11 +3239,13 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   480 ms instead of 2,565 ms. With experts in host memory or the artifact's files each prompt step
   copies or reads the experts it routes to, so a checkpoint between two step ends would cost every
   such prompt one more pass of them; the checkpoint then moves down to the end of a prompt step,
-  counted from where the prompt resumes (Gemma 4, Flint and Inkling 2: every prompt chunk, 2,048
-  tokens by default, and at the prompt's other kept states; DeepSeek-V4.1: every span, 16,384
-  tokens with host experts on an RTX 3090), and a prompt with no such end in reach keeps none. On DeepSeek-V4.1 with host experts, a
-  checkpoint inside the span had made a 4,808-token prompt take 7.4 s instead of 5.2 s, and a
-  different question then 2.0 s instead of 4.6 s. Qwen3.8-Flash-Next keeps the state inside its
+  counted from where the prompt resumes (every span of up to eight chunks, 16,384 tokens with host
+  experts on an RTX 3090 or RTX 4090, every chunk where the device cache holds every expert, and
+  the prompt's other kept states), and a prompt with no such end in reach keeps none. On
+  DeepSeek-V4.1 with host experts, a checkpoint inside the span had made a 4,808-token prompt take
+  7.4 s instead of 5.2 s, and a different question then 2.0 s instead of 4.6 s; Gemma 4, Flint and
+  Inkling 2 measured the same trade ([prompt
+  spans](performance.md#prompt-spans-with-host-and-disk-experts)). Qwen3.8-Flash-Next keeps the state inside its
   span and needs no move. The prompt that keeps a checkpoint pays for it: Inkling 2's first
   question above took 2,597 ms instead of 2,472 ms without one (its last chunk runs in two steps
   and the image is copied), and on DeepSeek-V4.1 a 20,459-token prompt with its checkpoint at
@@ -3305,10 +3308,11 @@ tokens of a burst of short prompts come after one pass instead of one pass and i
 each. Each prompt keeps its own keys, values, windows, recurrent states and Engram history. A row's
 arithmetic follows the width of its pass, as in a decode step of several requests, so a prompt in a
 shared pass and the same prompt alone may round differently. A prompt runs alone when it has media
-or branches, when the model drafts with a DSpine drafter (on Inkling 2 also a DFlash2 drafter), on
+or branches, when the model drafts with a DSpine drafter (on Inkling 2 also a DFlash2 drafter), for
+a prompt span of host or disk experts (a step of several chunks run block by block), on
 DeepSeek-V4.1 for a step in which its prefill tail skips rows of blocks 21 to 39 (the early
-chunks of a long prompt) and for a prompt span of host or disk experts, and when a prompt it could
-start from the stored prefix of a prompt in the pass waits for that prefix.
+chunks of a long prompt), and when a prompt it could start from the stored prefix of a prompt in
+the pass waits for that prefix.
 
 On a Qwen3.5-core model the waiting one-token requests (decision reads) are ordered by remaining
 work, as PrefillOnly (arXiv 2505.07203) schedules prefill-only jobs: they trade the queue positions

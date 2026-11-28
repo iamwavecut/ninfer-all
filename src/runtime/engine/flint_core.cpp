@@ -225,8 +225,10 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            options.purpose == EnginePurpose::Generation;
     // Prompt chunks of 2048 tokens whatever was requested: the routed
     // experts' matrix kernel fills its widest tile only at wide chunks, and larger chunks grow the
-    // sliding-window rings (window + chunk). A device without room for that chunk's workspace takes
-    // the widest of 1024 and 512 that fits.
+    // sliding-window rings (window + chunk). Where the device cache lacks experts, host and disk
+    // experts' prompt steps are spans of several chunks run block by block (Executor::prompt_step),
+    // each chunk computing the bits it would alone. A device without room for that chunk's
+    // workspace takes the widest of 1024 and 512 that fits.
     for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
         executor.prefill_chunk = chunk;
         try {
@@ -246,10 +248,15 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
+    const std::string spans =
+        instance->executor->prompt_step() > executor.prefill_chunk
+            ? " block by block in spans of " + std::to_string(instance->executor->prompt_step()) +
+                  " tokens"
+            : std::string();
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Flint: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB%s, "
+                       "Flint: %u sequence(s), prompt chunks of %u tokens%s, %s KV %.0f MiB%s, "
                        "workspace %.0f MiB",
-                       executor.sequences, executor.prefill_chunk,
+                       executor.sequences, executor.prefill_chunk, spans.c_str(),
                        flint_kv.quantized() ? models::kv_storage_name(options.kv_cache)
                                              : "F16",
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
@@ -1034,8 +1041,8 @@ struct FlintCore::Impl {
                                                     std::span<const ContextMediaMark> media,
                                                     std::uint32_t from) const {
         if (instance.model->expert_residency() == ExpertResidency::Device) { return at; }
-        return MessageCheckpoint::on_steps(at, frontiers, media,
-                                           instance.executor->options().prefill_chunk, from);
+        return MessageCheckpoint::on_steps(at, frontiers, media, instance.executor->prompt_step(),
+                                           from);
     }
 
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
@@ -1334,7 +1341,8 @@ struct FlintCore::Impl {
         return true;
     }
 
-    // The prompt tokens the request's next prefill step computes.
+    // The prompt tokens the request's next prefill step computes: with host or disk experts the
+    // device cache lacks, a span of several chunks (Executor::prompt_step).
     [[nodiscard]] std::uint32_t prefill_step_tokens(const Request& r) const {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         if (r.branches && r.prefilled == prompt_n) {
@@ -1350,7 +1358,7 @@ struct FlintCore::Impl {
                 break;
             }
         }
-        return std::min(instance.executor->options().prefill_chunk, until - r.prefilled);
+        return std::min(instance.executor->prompt_step(), until - r.prefilled);
     }
 
     // Decode rounds that run before a prefill step while other requests generate: the configured
@@ -1675,7 +1683,7 @@ struct FlintCore::Impl {
         // beside it: the sequence keeps the chunk's rows and the branches run from its end.
         std::vector<TokenId> branch_tokens;
         std::vector<std::uint32_t> lengths;
-        if (r.branches && r.prefilled + n == prompt_n) {
+        if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
         if (lengths.empty()) {
@@ -1707,6 +1715,11 @@ struct FlintCore::Impl {
         const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
         if (!lead_n) { return; }
         const std::uint32_t chunk = executor.options().prefill_chunk;
+        // A span of several chunks runs alone.
+        if (*lead_n > chunk) {
+            feed_prompt(lead, *lead_n);
+            return;
+        }
         struct Packed {
             std::shared_ptr<Request> request;
             std::uint32_t tokens = 0;

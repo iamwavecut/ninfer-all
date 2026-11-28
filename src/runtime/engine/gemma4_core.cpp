@@ -276,7 +276,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     // its widest (128-column) tile only at 2048 x 8 / 128 tokens per expert, which prefills ~20%
     // faster than 1024-token chunks; larger chunks grow the sliding-window rings (window + chunk).
     // Host and disk experts take the same chunks: 4096-token chunks changed 64 of 256 causal scores
-    // of a 4,609-token prompt against resident execution. A device without room for that chunk's
+    // of a 4,609-token prompt against resident execution. Where the device cache lacks experts,
+    // their prompt steps are spans of several chunks run block by block (Executor::prompt_step),
+    // each chunk computing the bits it would alone. A device without room for that chunk's
     // workspace (a 16 GB card) takes the widest of 1024 and 512 that fits.
     for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
         executor.prefill_chunk = chunk;
@@ -301,10 +303,15 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     instance->free_after_weights = free_after_weights;
     instance->vision_budget      = vision_budget;
     instance->free_after_startup = free_bytes();
+    const std::string spans =
+        instance->executor->prompt_step() > executor.prefill_chunk
+            ? " block by block in spans of " + std::to_string(instance->executor->prompt_step()) +
+                  " tokens"
+            : std::string();
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Gemma 4: %u sequence(s), prompt chunks of %u tokens, KV %.0f MiB%s, "
+                       "Gemma 4: %u sequence(s), prompt chunks of %u tokens%s, KV %.0f MiB%s, "
                        "workspace %.0f MiB",
-                       executor.sequences, executor.prefill_chunk,
+                       executor.sequences, executor.prefill_chunk, spans.c_str(),
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
                        instance->executor->memory().kv_grows
                            ? " at most, growing with the sequences beside an elastic expert cache"
@@ -1196,8 +1203,8 @@ struct Gemma4Core::Impl {
                                                     std::span<const ContextMediaMark> media,
                                                     std::uint32_t from) const {
         if (instance.model->expert_residency() == ExpertResidency::Device) { return at; }
-        return MessageCheckpoint::on_steps(at, frontiers, media,
-                                           instance.executor->options().prefill_chunk, from);
+        return MessageCheckpoint::on_steps(at, frontiers, media, instance.executor->prompt_step(),
+                                           from);
     }
 
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
@@ -1519,7 +1526,8 @@ struct Gemma4Core::Impl {
     }
 
     // The prompt tokens the request's next prefill step computes: a chunk ends before a media unit
-    // it would otherwise split, since a unit's soft tokens attend each other.
+    // it would otherwise split, since a unit's soft tokens attend each other. A step of plain text
+    // may be a span of several chunks (Executor::prompt_step); one that reaches media is a chunk.
     [[nodiscard]] std::uint32_t prefill_step_tokens(const Request& r) const {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         if (r.branches && r.prefilled == prompt_n) {
@@ -1535,8 +1543,14 @@ struct Gemma4Core::Impl {
                 break;
             }
         }
-        std::uint32_t end =
-            r.prefilled + std::min(instance.executor->options().prefill_chunk, until - r.prefilled);
+        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        std::uint32_t step        = instance.executor->prompt_step();
+        if (step > chunk && std::any_of(r.media.begin(), r.media.end(), [&](const MediaMark& mark) {
+                return mark.begin < r.prefilled + step && r.prefilled < mark.begin + mark.count;
+            })) {
+            step = chunk;
+        }
+        std::uint32_t end = r.prefilled + std::min(step, until - r.prefilled);
         for (const MediaMark& mark : r.media) {
             if (mark.begin < end && end < mark.begin + mark.count && mark.begin > r.prefilled) {
                 end = mark.begin;
@@ -1955,6 +1969,11 @@ struct Gemma4Core::Impl {
         const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
         if (!lead_n) { return; }
         const std::uint32_t chunk = executor.options().prefill_chunk;
+        // A span of several chunks runs alone.
+        if (*lead_n > chunk) {
+            feed_prompt(lead, *lead_n);
+            return;
+        }
         struct Packed {
             std::shared_ptr<Request> request;
             std::uint32_t tokens = 0;
