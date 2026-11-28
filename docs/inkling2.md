@@ -1161,8 +1161,11 @@ memory and `disk` in the artifact's files, read through the OS page cache. Both 
 with the resident kernels on the GPU, except the share of decode and verification misses that CPU
 threads compute, through the transport Gemma 4 and Flint use
 ([Gemma 4's expert residency](gemma4.md#expert-residency) describes the layer banks, the cache, its
-rounds and the growing KV): a whole-layer bank for a prompt chunk's missing experts, a cache of the
-experts decode routes most (`--expert-cache-mib`), and a CPU share of a decode call's misses
+rounds and the growing KV): a whole-layer bank for a prompt chunk's missing experts, prompt spans
+of up to eight chunks run visit by visit (each visit's missing experts cross the bus once a span,
+and the outputs equal chunk-by-chunk; a span holds a whole chunk call's buffers for each of its
+chunks, 1,800 MiB for 8,192 tokens), a cache of the experts decode routes most
+(`--expert-cache-mib`), and a CPU share of a decode call's misses
 (`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
 vector kernels, [GGUF products](gguf.md#products)) computed from the stored blocks into the same
 2^-32 fixed-point sums

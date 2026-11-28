@@ -175,9 +175,15 @@ public:
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     [[nodiscard]] std::string expert_cpu_description() const;
-    // Runs up to prefill_chunk tokens at the sequence's next positions and leaves the logits of the
+    // Prompt tokens one forward() may take: prefill_chunk, or with host or disk experts a span of
+    // several chunks (as many as memory allows beside the expert cache), which forward() runs
+    // visit by visit so that each visit's missing experts cross the bus once for all of them.
+    [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Runs up to prompt_step() tokens at the sequence's next positions and leaves the logits of the
     // last `logit_rows` (at most kMaxLogitRows) in logits(). `images` (in row order) put encoded
-    // image rows in place of their tokens' embeddings.
+    // image rows in place of their tokens' embeddings. A call of more than prefill_chunk tokens (a
+    // span) carries no images, its logit rows lie in its last chunk, and each of its chunks
+    // computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {});
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b

@@ -1355,6 +1355,67 @@ within 3 s of a cache that the prompts' routes placed: it decoded 320 tok/s for 
 (48-58% hits, 25-60 s into the load) and recovered to 205 tok/s (62%); the whole load took 78.9 and
 82.7 s against 123.5 and 124.6 s.
 
+### Prompt spans with host and disk experts
+
+`ninfer-serve --max-concurrency 1 --max-context 16384 --expert-residency host|disk`, with
+`--expert-cache-mib 2048` or the automatic cache, `serve_load.py --profile document
+--prompt-tokens 12000 --clients 1`: one document prompt of 10,615 to 11,726 tokens with the chat
+template, a warm load and a timed one; the timed load's first token (ms) and the server's prefill
+rate, and the decode rate of a 96-token greedy answer over a fixed 48,000-character document, whose
+text both builds give the same. One RTX 4090 (PCIe 4.0 x16, 450 W, a 96-thread host with 503 GB of
+RAM, disk experts read from a warm page cache), November 28, one run each. Before is `fffc5c73b1`,
+which ran a prompt chunk by chunk; current runs it in [spans](gemma4.md#expert-residency) (the span
+column, tokens; none where the cache holds every expert).
+
+| Model | Experts | Build | Span | First token, ms | Prefill tok/s | Decode tok/s |
+|---|---|---|---:|---:|---:|---:|
+| Gemma 4 26B-A4B, QAT Q4_0 | host, 2 GiB cache | before | | 2,606 | 4,250 | 166.1 |
+| | | current | 16,384 | 1,094 | 10,200 | 170.0 |
+| | disk, 2 GiB cache | before | | 9,331 | 1,190 | 14.4 |
+| | | current | 16,384 | 2,463 | 4,500 | 14.0 |
+| | host, automatic cache | before | | 739 | 15,900 | 329.3 |
+| | | current | | 737 | 15,900 | 330.1 |
+| Inkling 2 Mini, UD-IQ4_XS | host, 2 GiB cache | before | | 6,310 | 1,870 | 64.5 |
+| | | current | 16,384 | 2,447 | 4,910 | 62.9 |
+| | disk, 2 GiB cache | before | | 22,271 | 548 | 6.0 |
+| | | current | 16,384 | 6,037 | 2,260 | 6.3 |
+| | host, automatic cache | before | | 1,669 | 7,280 | 173.3 |
+| | | current | | 1,673 | 7,270 | 173.3 |
+| Flint, UD-Q4_K_XL | host, 2 GiB cache | before | | 4,989 | 2,130 | 86.6 |
+| | | current | 16,384 | 1,445 | 7,380 | 90.7 |
+| | disk, 2 GiB cache | before | | 15,030 | 707 | 11.7 |
+| | | current | 16,384 | 3,248 | 3,280 | 12.1 |
+| | host, automatic cache | before | | 1,031 | 10,800 | 175.6 |
+| | | current | 16,384 | 857 | 13,300 | 175.1 |
+
+The automatic caches of Gemma 4 26B (3,840 slots) and Inkling 2 (3,072) hold every expert on this
+card, so a chunk copies nothing and the current build runs those prompts chunk by chunk; Flint's
+(10,471 of 12,032 experts) does not. The costs, measured in the same runs:
+
+- **Memory.** With a fixed cache a span's rows stay in the workspace: 264 MiB more for Gemma 4 26B,
+  192 MiB for Flint and 3,600 MiB for Inkling 2 (a whole call's buffers for each of 8 chunks; peak
+  12,138 MiB against 8,538). Beside the automatic cache the span borrows them, and the first decode
+  steps after it miss the experts it displaced: Flint's first request (4 tokens) decoded at 112.9
+  and 117.9 tok/s against 144.4, its later ones at the same rate.
+- **Spans beside a cache that holds every expert.** A first version ran spans there too: Gemma 4
+  26B's first token came 781 to 830 ms after the prompt against 724 to 749, and its first request
+  decoded at 109.3 tok/s against 245.5 (Inkling 2: 1,688 against 1,669 ms).
+- **A span is one prompt step.** Other requests decode before and after it, not between its
+  chunks. With `--max-concurrency 2` and the 2 GiB cache, a streaming 400-token greedy essay while
+  a 48,000-character document prefilled: the essay's longest gap grew from 515, 1,064 and 950 ms
+  to 1,085, 2,409 and 1,538 ms (Gemma 4, Inkling 2, Flint), its gaps over 200 ms summed 1.09, 2.41
+  and 1.54 s against 1.89, 6.23 and 5.19 s, and the document's first token came after 2.38, 4.59
+  and 2.38 s against 4.37, 9.03 and 6.62 s.
+- **A message checkpoint moves to a span's end.** Two questions over one message of 4,357 to 4,866
+  tokens with host experts and a 2 GiB cache: before, the first question kept a checkpoint at a
+  chunk end and the second reused 2,048 (Gemma 4, Flint) or 4,096 (Inkling 2) tokens; current runs
+  the message in one span and keeps none. With 8 output tokens the first question took 860, 1,720
+  and 1,250 ms against 1,540, 3,370 and 2,720 (Gemma 4, Inkling 2, Flint), the second 730, 1,560
+  and 1,090 ms against 1,010, 1,160 and 1,760: Inkling 2's second question is 400 ms slower. A
+  lab build that kept the checkpoint at the chunk end, its span ending there, took 1,240, 2,730
+  and 2,000 ms for the first question and 720, 1,160 and 1,040 ms for the second, slower over the
+  two on all three.
+
 ## Flint
 
 Recursive's Flint from Unsloth's

@@ -366,6 +366,9 @@ rounds and the growing KV):
 
 - **Layer banks.** A prompt chunk's experts missing from the cache land in a whole-layer bank laid
   out like the resident bank; two banks let the next layer arrive while the current one computes.
+- **Prompt spans.** A longer prompt runs up to eight chunks block by block, as on
+  [Gemma 4](gemma4.md#expert-residency), so each block's missing experts cross the bus once a span;
+  the outputs equal chunk-by-chunk. A span of 16,384 tokens keeps 192 MiB of rows between blocks.
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode
   routes most, filled at startup from a routing profile (`--expert-profile`, else the built-in
   Flint profile recorded on coding, chat and reasoning requests). `0` keeps the banks only. A

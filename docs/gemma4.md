@@ -709,12 +709,30 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   land in a whole-layer bank laid out like the resident bank, each expert at its index, so
   consecutive experts arrive in one copy. Two banks let the next layer of a prompt chunk arrive
   while the current one computes (one bank where memory is short). Each prompt chunk needs nearly
-  every expert of every layer, so the expert bank crosses the bus about once per chunk; prompts take
-  the resident chunks of up to 2048 tokens. Between prompts the banks serve as cache slots: once two
-  passes have run without a prompt chunk, a decode or verification miss that the cache does not
-  admit enters a free slot of a lent bank, else the slot of its least routed expert the call does
-  not route, and stays there for later calls; the next prompt chunk reads those slots as misses and
-  takes back the bank it fills.
+  every expert of every layer, so a longer prompt runs its chunks in spans (below) and the expert
+  bank crosses the bus about once per span; prompts take the resident chunks of up to 2048 tokens.
+  Between prompts the banks serve as cache slots: once two passes have run without a prompt chunk,
+  a decode or verification miss that the cache does not admit enters a free slot of a lent bank,
+  else the slot of its least routed expert the call does not route, and stays there for later
+  calls; the next prompt chunk reads those slots as misses and takes back the bank it fills.
+- **Prompt spans.** A prompt step of host or disk experts runs up to eight chunks (16,384 tokens),
+  four or two, within `--max-context`, block by block: every chunk of the span passes a block
+  before any passes the next, so the block's bank is filled once for the span while the next
+  block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
+  chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
+  normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
+  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
+  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
+  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
+  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
+  chunk; so they do where a span's other chunks would copy less than its rows displace from the
+  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
+  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
+  not between its chunks, and a request is cancelled and reports its progress at its end. A step
+  that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
+  prompt pass](serving.md#execution-behavior)), and a message checkpoint moves to a span's end
+  ([prefix reuse](serving.md#context-cache-of-the-other-families)). Measured: [prompt spans with
+  host and disk experts](performance.md#prompt-spans-with-host-and-disk-experts).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](qwen3-8-flash-next.md#the-expert-cache)). Its slots form a pool for each size
