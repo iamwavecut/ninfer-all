@@ -3241,7 +3241,10 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   such prompt one more pass of them; the checkpoint then moves down to the end of a prompt step,
   counted from where the prompt resumes (every span of up to eight chunks, 16,384 tokens with host
   experts on an RTX 3090 or RTX 4090, every chunk where the device cache holds every expert, and
-  the prompt's other kept states), and a prompt with no such end in reach keeps none. On
+  the prompt's other kept states), and a prompt with no such end in reach keeps none. A prompt
+  chunk's rows round with the chunk, so a prompt whose checkpoint lies off that grid can get
+  another reply with its experts off the GPU than on it (a 2,305-token Gemma 4 prompt cut at 1,792
+  tokens against 2,048). On
   DeepSeek-V4.1 with host experts, a checkpoint inside the span had made a 4,808-token prompt take
   7.4 s instead of 5.2 s, and a different question then 2.0 s instead of 4.6 s; Gemma 4, Flint and
   Inkling 2 measured the same trade ([prompt

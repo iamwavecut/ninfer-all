@@ -163,10 +163,13 @@ Result run(const Scenario& scenario, const char* artifact, const std::vector<Tok
             cancel_prefill(engine, source, request, scenario.name, 4609);
             monotonic(previous, engine.runtime_stats().experts);
         }
-        // The long prompt crosses the 2048-token chunk without intermediate logits. Repeats
-        // cover captured decode/verification and changing batched route sets.
+        // The long prompt crosses the 2048-token chunk without intermediate logits. Its message
+        // checkpoint lies at 2048 with every placement: device experts split a prompt there, host
+        // and disk experts keep it on their step grid, and a prompt cut elsewhere (2305 tokens:
+        // 1792 against 2048) rounds differently. Repeats cover captured decode/verification and
+        // changing batched route sets.
         for (int repeat = 0; repeat < 2; ++repeat) {
-            record_generation(engine.generate(engine.prepare_tokens(prompt(source, 2305), false), request), true);
+            record_generation(engine.generate(engine.prepare_tokens(prompt(source, 2600), false), request), true);
             monotonic(previous, engine.runtime_stats().experts);
             // One group: the requests reach the Engine at one boundary, so their prompts share the
             // same passes in every scenario (a row's rounding follows its pass's width).
@@ -440,10 +443,19 @@ int main(int argc, char** argv) {
             }
             placements.emplace_back(&scenario, std::move(result));
         }
+        // Rounds of more than eight rows run the vector kernels only where experts can miss, so
+        // the resident control runs the matrix kernel there: the first host or disk placement of
+        // such rounds is the others' control.
+        std::map<std::tuple<bool, bool, std::uint32_t>, const Result*> wide_controls;
         for (const auto& [placed, result] : placements) {
             const Scenario& scenario = *placed;
-            const auto& baseline =
-                controls.at(std::tuple{scenario.graphs, scenario.mtp, scenario.concurrency});
+            const auto key = std::tuple{scenario.graphs, scenario.mtp, scenario.concurrency};
+            if (scenario.concurrency > 8 && wide_controls.emplace(key, &result).second) {
+                std::cout << nlohmann::json{{"kind", "placement-control"}, {"scenario", scenario.name},
+                    {"concurrency", scenario.concurrency}}.dump() << std::endl;
+                continue;
+            }
+            const auto& baseline = scenario.concurrency > 8 ? *wide_controls.at(key) : controls.at(key);
             const bool tokens_equal = result.tokens == baseline.tokens;
             const bool scores_equal = result.scores == baseline.scores;
             auto token_differences = nlohmann::json::array();
