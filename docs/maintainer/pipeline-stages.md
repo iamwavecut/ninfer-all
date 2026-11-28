@@ -9,8 +9,15 @@ that does not, spreads across several with every card's memory usable for KV.
 
 **It is a memory feature.** The stages run in sequence: while one computes, the others wait.
 Decode is weight-bandwidth-bound and each stage reads only its own weights, so a single stream is
-about as fast as one GPU, minus the boundary hops. Splitting the batch into micro-batches would make
-each stage read its weights once per micro-batch and win nothing.
+about as fast as one GPU, minus the boundary hops. Splitting the batch into micro-batches (two
+rounds in flight) would make each stage read its weights once per micro-batch, so a round of C
+requests would at best take one GPU's round of C/2. On two RTX 4090 (Qwen3.8-27B GSQ-RCO IQ3_S,
+`rk8v4`, 41-token chat prompts, 128 tokens each, 2026-11-28) one GPU's round took 14.3, 14.9, 16.4,
+20.0, 29.8, 39.0 and 52.5 ms at 1, 2, 4, 8, 16, 32 and 64 requests, two stages 14.4, 15.0, 16.5,
+20.2, 29.9, 39.4 and 53.0 ms, and `--tensor-parallel` 10.3, 10.9, 12.3, 15.4, 22.7, 32.2 and
+45.0 ms. Two rounds in flight would beat tensor parallelism only at 16 to 64 requests, by 7.5% to
+13.4% before the boundary hops, and lose to it at 2 to 8 (by 6% to 31%); one request has no second
+round. The stages run one round at a time.
 
 **It is not tensor parallelism.** No layer is divided across devices, so no collective runs inside a
 layer. `--tensor-parallel` divides them instead; see [Tensor parallelism](#tensor-parallelism).
