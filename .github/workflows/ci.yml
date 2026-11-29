@@ -222,16 +222,22 @@ jobs:
           }
           "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-      # Headers and import libraries are all a host-only compile reads: FFmpeg from BtbN's builds,
-      # laid out as the vcpkg triplet tree cmake/FindFFMPEG.cmake reads, zlib for the native PNG
-      # decoder from the runner's vcpkg, and Mbed TLS from its pinned release archive.
+      # Headers and import libraries are all a host-only compile reads: FFmpeg 9 from BtbN's latest
+      # builds (whichever 9.x they carry; the minor moves and its asset name with it), laid out as
+      # the vcpkg triplet tree cmake/FindFFMPEG.cmake reads, zlib for the native PNG decoder from the
+      # runner's vcpkg, and Mbed TLS from its pinned release archive.
       - name: FFmpeg, zlib and Mbed TLS headers
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $deps = Join-Path $env:RUNNER_TEMP 'deps'
           $tree = Join-Path $deps 'installed\x64-windows'
           New-Item -ItemType Directory -Force -Path $tree | Out-Null
-          Invoke-WebRequest -MaximumRetryCount 6 -RetryIntervalSec 30 -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip' -OutFile "$deps\ffmpeg.zip"
+          $asset = gh release view latest --repo BtbN/FFmpeg-Builds --json assets --jq '[.assets[].name | select(test("^ffmpeg-n9\\.[0-9]+-latest-win64-lgpl-shared-9\\.[0-9]+\\.zip$"))] | sort | last'
+          if ($LASTEXITCODE -ne 0 -or -not $asset) { throw 'no FFmpeg 9 build in BtbN latest release' }
+          gh release download latest --repo BtbN/FFmpeg-Builds --pattern $asset --output "$deps\ffmpeg.zip"
+          if ($LASTEXITCODE -ne 0) { throw "could not download $asset" }
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
           $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
           Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include", "$($ffmpeg.FullName)\lib" -Destination $tree
