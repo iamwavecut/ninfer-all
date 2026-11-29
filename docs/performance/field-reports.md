@@ -17,6 +17,8 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
+| RTX 5070, 12 GB; RTX 5060 Ti, 16 GB | Windows | Inkling 2 Mini UD-IQ4_XS, UD-Q4_K_XL | experts in host memory: CUDA Graphs, eager rates over two releases, the window | [RTX 5070 and RTX 5060 Ti](#rtx-5070-and-rtx-5060-ti-windows) |
+| RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -133,6 +135,19 @@ that would not fit beside them. DFlash2 5 fits an 8,192-token window with this a
 **WSL.** After `kill -9` of a running server, about 235 MiB of device memory stayed allocated
 inside WSL until `wsl --shutdown`, and later startups failed by that margin. A SIGTERM stop returned
 it.
+
+**Inkling 2 with host experts**, 29 November 2026
+([#357](https://github.com/iamwavecut/ninfer-all/issues/357)): build `2026-11-04.3-382-ga7a33151`,
+WSL2 kernel 6.18.33.2, Inkling 2 Mini UD-IQ4_XS with CUDA Graphs. Graphs were ready in 4.4 to 4.6 s
+over three starts, with 65,536 and with 131,072 tokens; a 9,338-token prompt prefilled at 2.39K tok/s
+and decoded at 116.5 tok/s. In the same report the model pinned 13,385 MiB of experts, and the
+default 8,192 MiB host context cache then failed the start with `cudaHostRegister failed: out of
+memory` while 26.8 GB of RAM were free; 2,048 MiB failed too, and only `--host-cache-mib 0`
+started. The reporter puts WSL2's pinned-memory ceiling at about 13 to 14 GiB, which neither
+`ulimit -l` nor `LimitMEMLOCK=infinity` moves. Since
+[PR #559](https://github.com/iamwavecut/ninfer-all/pull/559) a part the host refuses gives up to
+4 GiB of the experts' pins back, and the context cache keeps what it could pin
+([Windows build](../build-windows.md#build)).
 
 ## RTX 4090: Qwen Code with DFlash2
 
@@ -473,6 +488,97 @@ The newer build delivers host experts with CUDA Graphs under WSL2, its copies ru
 ([Windows build](../build-windows.md#build)); the older one ran those passes eagerly with the copy
 engine. The runs were short and not interleaved, so the reporter treats the percentages as
 approximate.
+
+## RTX 5070 and RTX 5060 Ti, Windows
+
+Reported by @Vikrant-Aleph and @AbdulrahmanHashem in
+[iamwavecut/ninfer-all#444](https://github.com/iamwavecut/ninfer-all/issues/444), 27 and
+28 November 2026. Both run the published Windows CUDA 13.4 packages with Inkling 2 Mini's experts in
+host memory.
+
+| | Vikrant-Aleph | AbdulrahmanHashem |
+|---|---|---|
+| Card | RTX 5070 12 GB | two RTX 5060 Ti 16 GB, one used unless noted |
+| Host | Core i5-14600K, 32 GB DDR5-6000 | Ryzen 5 3600, B450 |
+| Release | 2026-11-27.5 (`4a714474d527`), against 2026-11-22.5 | 2026-11-27.4 (`8d38e4f`) |
+| Artifact | `Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer` | `Inkling-2-Mini-UD-Q4_K_XL-ninfer-v3.ninfer` |
+
+**CUDA Graphs.** Vikrant-Aleph's `ninfer_bench` run with graphs (`-p 2048,10000 -n 128
+-pg 10000,128 -r 3 --warmup 1 --max-ctx 10240 --kv-dtype bf16 --expert-residency host
+--expert-cache-mib auto --expert-dma-share auto --expert-cpu-threads 10`) ended after 120 s, its
+worker waiting on a CUDA Graph launch with no host service answering; with `--no-cuda-graph` the
+same command completed. AbdulrahmanHashem's `ninfer-serve` started with graphs and served
+(`--devices 1 --max-context 100000 --kv-dtype mxfp8 --host-cache-mib 4096 --wddm-evictable-budget
+--expert-residency host`). The cause of the difference is not known.
+
+**Eager rates over two releases**, Vikrant-Aleph's command with `--no-cuda-graph`, tok/s, the
+newer release over three runs:
+
+| | 2026-11-22.5 | 2026-11-27.5 |
+|---|---:|---:|
+| pp2048 | 1,518.9 | 1,101.4 ± 66.8 |
+| pp10000 | 1,416.0 | 1,109.3 ± 33.1 |
+| tg128 | 30.66 | 28.61 ± 0.68 |
+| tg128 after a 10,000-token prompt | 30.63 | 24.27 ± 3.56 |
+
+The artifact was downloaded again between the runs (16,494,910,976 bytes, then 17,230,821,888 with
+the added drafter), and the device expert cache differed (5,378 and 5,694 MiB), so the reporter
+does not read it as a controlled comparison. 2026-11-27.5 copied host experts with a kernel under
+WDDM also without graphs; since [PR #557](https://github.com/iamwavecut/ninfer-all/pull/557) the
+eager path copies with the copy engine again ([Windows build](../build-windows.md#build)).
+
+**The window and the prompt chunk.** AbdulrahmanHashem's 13.2K-token agent prompts with DSpark 3
+(the default), mxfp8 KV, one sequence:
+
+| `--max-context` | Prompt chunk | Expert cache | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 100,000 | 2,048 | 7,528 MiB | 669.7 | 25.6 |
+| 300,000 | 2,048 | 7,570 MiB | 639.1 | 21.9 |
+| 500,000 | 512 | 8,486 MiB | 102 to 205 in the `throughput` lines | |
+
+At 500,000 tokens the 2,048-token chunk's workspace did not fit beside the KV the window may grow
+to, so the Engine took 512-token chunks (`workspace 418 MiB`); 2026-11-27.4 predates the prompt
+spans of [PR #533](https://github.com/iamwavecut/ninfer-all/pull/533). Without `--spec`, at
+100,000 tokens, the `throughput` lines show 819 tok/s of prefill. Device experts on one card failed
+with `cudaMalloc failed: out of memory` (16.4 GiB of weights); since
+[PR #556](https://github.com/iamwavecut/ninfer-all/pull/556) that refusal names the memory and
+`--expert-residency host|disk`. Both cards with `--devices 1,0 --tensor-parallel` started without
+peer access, the routed experts split 0-63 and 64-127.
+
+## RTX 4090, WSL2
+
+Reported by @Zishuo in
+[iamwavecut/ninfer-all#500](https://github.com/iamwavecut/ninfer-all/issues/500), 28 and
+29 November 2026.
+
+- RTX 4090 24 GB, Windows 11 with WSL2 (Ubuntu 24.04); the official Linux CUDA 12.9 packages.
+- `MODEL.ninfer`: a local Inkling 2 Mini GSQ-RCO IQ3_S artifact; CUDA Graphs and Vision on.
+
+```bash
+ninfer-serve MODEL.ninfer --expert-residency device \
+  --loop-kv last-full --kv-dtype rk8v4 --max-context 262144 --kv-capacity 262144 \
+  --max-concurrency 3 --spec dspark --draft-tokens 3
+```
+
+Each run sends the same 8,192 prompt token IDs with nothing reused and 384 output tokens
+(temperature 0.7, top-k 20, seed 42); the rates are the server's request timings. Startup reported
+1,024-token prompt chunks. Prefill / decode in tok/s, groups of runs on one server:
+
+| Build | Group | Prefill | Decode |
+|---|---|---|---|
+| 2026-11-27.1 (`cbb6b02`) | first run | 5,302 | 182 |
+| 2026-11-27.1 | later runs on the same server | 1,694 · 1,707 · 1,723 | 164 · 165 · 166 |
+| 2026-11-28.4 (`fffc5c7`) | fresh server | 6,248 | 190 |
+| 2026-11-28.4 | after switching production to it | 5,243 | 192 |
+| 2026-11-28.4 | an earlier session | 1,253 · 1,575 · 1,651 | 169 · 185 · 181 |
+| 2026-11-28.4 | after a restart | 2,599 · 2,707 · 2,655 | 177 · 179 · 177 |
+| 2026-11-28.4 | after a later restart | 970 · 1,023 · 991 | 94 · 111 · 99 |
+
+The experts stay on the GPU, so the host-expert copies of
+[#506](https://github.com/iamwavecut/ninfer-all/pull/506) are not involved. Restarting WSL did not
+bring the faster rate back. The runs were not interleaved, and the cause is not established; the
+[RTX 5080 report](#rtx-5080-wsl2) saw decode settle in two groups on a nearly full card under WSL2
+as well.
 
 ## Send a report
 
