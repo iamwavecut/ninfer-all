@@ -525,6 +525,10 @@ struct Gemma4Core::Request {
     std::vector<std::uint32_t> shared_at;
     // The checkpoint among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
+    // Where the prompt departs from what a sequence or the store held when it was admitted (0:
+    // nowhere past what it reuses), and the state kept at the prompt step's end before it, among
+    // shared_at (place_departure; 0: none).
+    std::uint32_t departs = 0, departure_at = 0;
     // The checkpoint as MessageCheckpoint::at places it in the last message, before
     // place_checkpoint() moves it to a prompt step's end (0: none), and where the template closes
     // that message.
@@ -1207,6 +1211,45 @@ struct Gemma4Core::Impl {
                                            from);
     }
 
+    // Where the prompt departs furthest into what any sequence or stored image read (departure).
+    [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
+        std::uint32_t most = 0;
+        for (const Slot& held : slots) {
+            most = std::max(most, departure(held.fed, held.media, r));
+        }
+        for (const auto& image : store.images()) {
+            most = std::max(most, departure(image.tokens, image.media, r));
+        }
+        return most;
+    }
+
+    // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
+    // conversation, which likely keeps the prefix up to there and departs after it, where no
+    // rewind or checkpoint would serve it (#547): placed where the prompt resumes before that
+    // departure. A prompt step ends there, so with the experts off the GPU the prompt passes them
+    // once more.
+    void place_departure(Request& r, std::uint32_t from) const {
+        if (r.departure_at != 0) {
+            r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
+            r.departure_at = 0;
+        }
+        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        for (const MediaMark& mark : r.media) {
+            if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
+        }
+        if (at <= from || at < kMinStoredTokens || at >= r.anchor_at || !image_pays(at)) {
+            return;
+        }
+        for (const std::uint32_t other : kept_states(r)) {
+            if (other + MessageCheckpoint::kSeparation > at &&
+                at + MessageCheckpoint::kSeparation > other) {
+                return;
+            }
+        }
+        r.departure_at = at;
+        r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
+    }
+
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
     // it moved inside the last message's closure.
     [[nodiscard]] static std::vector<std::uint32_t> kept_states(const Request& r) {
@@ -1231,7 +1274,8 @@ struct Gemma4Core::Impl {
         }
         if (r.message_checkpoint == 0) { return; }
         if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, r.media, from);
-            at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at)) {
+            at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at) &&
+            !std::binary_search(r.shared_at.begin(), r.shared_at.end(), at)) {
             r.checkpoint_at = at;
             r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
         }
@@ -1399,6 +1443,7 @@ struct Gemma4Core::Impl {
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
             const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
@@ -1457,7 +1502,8 @@ struct Gemma4Core::Impl {
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
-        if (reused > 0) { place_checkpoint(r, reused); }
+        place_departure(r, reused);
+        if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
             r.speculative.backend      = backend;
             r.speculative.enabled      = true;
@@ -1912,6 +1958,7 @@ struct Gemma4Core::Impl {
                 slot.media   = std::move(media);
                 r.reuse_path = path;
                 r.reused = r.prefilled = from_store;
+                place_departure(r, from_store);
                 place_checkpoint(r, from_store);
                 std::lock_guard lock(stats_mutex);
                 stats.reused_prompt_tokens += from_store;
@@ -2079,8 +2126,9 @@ struct Gemma4Core::Impl {
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
             store_image(r.slot, slot.fed, slot.media, nullptr,
-                        r.prefilled == r.checkpoint_at ? PrefixReusePath::PrivateLongAnchor
-                                                       : PrefixReusePath::SharedStablePrefix);
+                        r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
+                            ? PrefixReusePath::PrivateLongAnchor
+                            : PrefixReusePath::SharedStablePrefix);
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);

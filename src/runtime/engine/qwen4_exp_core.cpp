@@ -637,6 +637,10 @@ struct Qwen4ExpCore::Request {
     std::vector<std::uint32_t> shared_at;
     // The checkpoint of the prompt's last messages among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
+    // Where the prompt departs from what a sequence or the store held when it was admitted (0:
+    // nowhere past what it reuses), and the state kept there among shared_at (place_departure; 0:
+    // none).
+    std::uint32_t departs = 0, departure_at = 0;
 
     // The worker's progress with an admitted request.
     std::uint32_t slot      = 0;
@@ -1304,6 +1308,66 @@ struct Qwen4ExpCore::Impl {
         return static_cast<std::uint32_t>(held.size());
     }
 
+    // Where the prompt departs from what a sequence read (`held`, with `held_media`): their
+    // common prefix below the prompt's last token, cut back to the start of a media unit it would
+    // split; 0 when the media units before it differ.
+    static std::uint32_t departure(const std::vector<TokenId>& held,
+                                   const std::vector<MediaMark>& held_media,
+                                   const Request& prompt) {
+        const auto& tokens = prompt.prompt_tokens;
+        if (held.empty() || tokens.empty()) { return 0; }
+        const std::size_t most = std::min(held.size(), tokens.size() - 1);
+        std::size_t at = std::size_t(
+            std::mismatch(held.begin(), held.begin() + std::ptrdiff_t(most), tokens.begin()).first -
+            held.begin());
+        for (const MediaMark& mark : held_media) {
+            if (mark.begin < at && at < mark.begin + mark.count) { at = mark.begin; }
+        }
+        std::size_t a = 0, b = 0;
+        while (a < held_media.size() && held_media[a].begin < at) { ++a; }
+        while (b < prompt.media.size() && prompt.media[b].begin < at) { ++b; }
+        if (a != b || !std::equal(held_media.begin(), held_media.begin() + std::ptrdiff_t(a),
+                                  prompt.media.begin())) {
+            return 0;
+        }
+        return static_cast<std::uint32_t>(at);
+    }
+
+    // Where the prompt departs furthest into what any sequence or stored image read (departure).
+    [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
+        std::uint32_t most = 0;
+        for (const Slot& held : slots) {
+            most = std::max(most, departure(held.fed, held.media, r));
+        }
+        for (const auto& image : store.images()) {
+            most = std::max(most, departure(image.tokens, image.media, r));
+        }
+        return most;
+    }
+
+    // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
+    // conversation, which likely keeps the prefix up to there and departs after it, where no
+    // checkpoint would serve it: placed where the prompt resumes before that departure.
+    static void place_departure(Request& r, std::uint32_t from) {
+        if (r.departure_at != 0) {
+            r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
+            r.departure_at = 0;
+        }
+        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        for (const MediaMark& mark : r.media) {
+            if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
+        }
+        if (at <= from || at < kMinStoredTokens || at >= r.anchor_at) { return; }
+        for (const std::uint32_t other : r.shared_at) {
+            if (other + MessageCheckpoint::kSeparation > at &&
+                at + MessageCheckpoint::kSeparation > other) {
+                return;
+            }
+        }
+        r.departure_at = at;
+        r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
+    }
+
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
     // end, else the end, which the template keeps for a next turn.
     static PrefixReusePath anchor_path(const Request& r) {
@@ -1501,6 +1565,7 @@ struct Qwen4ExpCore::Impl {
         // snapshot at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        r.departs = reuse_prefixes && r.reusable && !r.branches ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             // A drafting request resumes only from a state its MTP block followed: a read's
             // prompt passes skip the block (stop_drafting).
@@ -1551,6 +1616,7 @@ struct Qwen4ExpCore::Impl {
         slot.last_used   = ++use_clock;
         slot.disposable  = r.disposable;
         r.reused = r.prefilled = reused;
+        place_departure(r, reused);
         skip_drafter(r);
         if (drafts_for(r)) {
             r.speculative.backend      = SpeculativeBackend::Mtp;
@@ -2007,6 +2073,7 @@ struct Qwen4ExpCore::Impl {
                     slot.media   = media;
                     r.reuse_path = path;
                     r.reused = r.prefilled = from_store;
+                    place_departure(r, from_store);
                     skip_drafter(r);
                     std::lock_guard lock(stats_mutex);
                     stats.reused_prompt_tokens += from_store;
@@ -2072,15 +2139,17 @@ struct Qwen4ExpCore::Impl {
             }
             if (whole) {
                 store_image(r.slot, prefix, media, &slot.snapshot,
-                            cut == r.checkpoint_at ? PrefixReusePath::PrivateLongAnchor
-                                                   : PrefixReusePath::SharedStablePrefix);
+                            cut == r.checkpoint_at || cut == r.departure_at
+                                ? PrefixReusePath::PrivateLongAnchor
+                                : PrefixReusePath::SharedStablePrefix);
             }
         }
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
             store_image(r.slot, slot.fed, slot.media, nullptr,
-                        r.prefilled == r.checkpoint_at ? PrefixReusePath::PrivateLongAnchor
-                                                       : PrefixReusePath::SharedStablePrefix);
+                        r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
+                            ? PrefixReusePath::PrivateLongAnchor
+                            : PrefixReusePath::SharedStablePrefix);
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);
