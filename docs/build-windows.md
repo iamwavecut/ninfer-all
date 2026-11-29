@@ -100,7 +100,11 @@ budget, about half the RAM) less 4 GiB, and the automatic host tier of the conte
 is left of it; experts past that are read from the artifact's files. `--expert-host-mib N` replaces
 that budget: the block pins up to `N` MiB until the host refuses a part, and a later startup pin
 may then fail. Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend
-on the memory WSL2 is given, and without it they pin until the host refuses a part. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
+on the memory WSL2 is given, and without it they pin until the host refuses a part, then give up
+to 4 GiB of it back. The host images of Inkling 2, Flint and DeepSeek-V4.1 pin their budget
+(`--host-cache-mib`, 8 GiB by default) at startup in parts of 1 GiB: a part the host refuses gives
+the part before it back, the images keep the rest, and the startup log warns how much the host
+refused. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
 the card's memory less the weights and a 512 MiB desktop floor instead of what is free at startup,
 and commits the device arenas at startup. Another process that later takes memory makes WDDM page
 some of this process's memory out, which slows generation until it comes back. WDDM may queue a

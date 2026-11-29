@@ -103,7 +103,8 @@ enum class PinnedBlockEnd : std::uint8_t {
     Available, // the host's available memory, MaterializationStats::pinned_block_limit_bytes
     Pinnable,  // what the GPU's shared memory segment can still lock, pinned_block_limit_bytes,
                // less kPinnedHeadroomBytes
-    Refused,   // the host refused to pin the next part
+    Refused,   // the host refused to pin the next part, and up to kPinnedHeadroomBytes of the
+               // parts before it went back
 };
 
 struct MaterializationStats {
