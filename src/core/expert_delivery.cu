@@ -2109,8 +2109,8 @@ struct ExpertDelivery::Impl {
                 if (from < end) { continue; }
                 const auto to = inside.back();
                 inside.pop_back();
-                CUDA_CHECK(cudaMemcpyAsync(slot_base(to), slot_base(from), pool.slot_bytes,
-                                           cudaMemcpyDeviceToDevice, copies));
+                transfer(copies, slot_base(to), slot_base(from), pool.slot_bytes,
+                         cudaMemcpyDeviceToDevice);
                 auto& source   = slots[std::size_t(from)];
                 auto& target   = slots[std::size_t(to)];
                 target.layer   = source.layer;
@@ -2125,7 +2125,7 @@ struct ExpertDelivery::Impl {
             pool.count = keep[p];
         }
         upload_tables();
-        CUDA_CHECK(ninfer::wait_for_stream(copies));
+        finish(copies);
         cache.bytes = 0;
         for (const auto& pool : pools) {
             const std::uint64_t end = std::uint64_t(pool.count) * pool.slot_bytes;
@@ -2165,8 +2165,8 @@ struct ExpertDelivery::Impl {
                 want = old + (want - old) / 2;
             }
             if (want <= old) { continue; }
-            CUDA_CHECK(cudaMemsetAsync(slot_base(pool.first + std::int32_t(old)), 0,
-                                       std::uint64_t(want - old) * pool.slot_bytes, copies));
+            zero(copies, slot_base(pool.first + std::int32_t(old)),
+                 std::uint64_t(want - old) * pool.slot_bytes);
             for (auto s = pool.first + std::int32_t(old); s < pool.first + std::int32_t(want);
                  ++s) {
                 std::fill(slots[std::size_t(s)].written.begin(),
@@ -2176,7 +2176,7 @@ struct ExpertDelivery::Impl {
             std::sort(pool.free.begin(), pool.free.end(), std::greater<>());
             pool.count = want;
         }
-        CUDA_CHECK(ninfer::wait_for_stream(copies));
+        finish(copies);
         cache.bytes = 0;
         for (const auto& pool : pools) { cache.bytes += backing(pool, pool.count); }
         set_free();
