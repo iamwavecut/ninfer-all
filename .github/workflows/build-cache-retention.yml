@@ -44,7 +44,14 @@ jobs:
           : > live-refs.txt
           while read -r branch; do
             [[ "$branch" != master ]] || continue
-            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$branch?per_page=1" --jq .status)"
+            if ! status="$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$branch?per_page=1" --jq .status)"; then
+              # A branch deleted after the listing (a merged pull request's) leaves no state to keep.
+              if ! gh api "repos/$GITHUB_REPOSITORY/branches/$branch" --silent 2>/dev/null; then
+                echo "skipped $branch: deleted after the listing"
+                continue
+              fi
+              exit 1
+            fi
             # "behind" and "identical" mean that master already contains the branch.
             if [[ "$status" == ahead || "$status" == diverged ]]; then
               echo "refs/heads/$branch" >> live-refs.txt
