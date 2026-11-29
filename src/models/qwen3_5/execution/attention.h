@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/graph_branch.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "ninfer/ops/rope.h"
@@ -16,7 +17,8 @@ void attention_projection(const Tensor& hidden, const AttentionParameters& param
                           Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
                           WorkspaceArena& workspace, cudaStream_t stream,
                           InputBasis basis = InputBasis::Primal,
-                          const void* vector_input = nullptr);
+                          const void* vector_input = nullptr,
+                          GraphBranch* gate_branch = nullptr);
 
 void text_rope(const Tensor& positions, const RopeConfig& config, const ops::RopeYarn& yarn,
                Tensor& query, cudaStream_t stream);
