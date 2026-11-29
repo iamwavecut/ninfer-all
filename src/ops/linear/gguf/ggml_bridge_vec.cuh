@@ -13,6 +13,7 @@
 #include "../../../core/pdl_arch.cuh"
 #include "../../common/fixed_point.cuh"
 #include "../../common/device_route_lookup.h"
+#include "../../common/device_multiprocessors.h"
 
 #include <algorithm>
 #include <string_view>
@@ -1039,10 +1040,25 @@ void launch(const VecArgs& args, cudaStream_t stream) {
     check(cudaGetLastError(), "vector product launch");
 }
 
+// Whether a product of width k takes its static-K kernel on the current device: below sm_90 the
+// static-K kernels pay (Qwen3.8-27B IQ3_S decode, all four K at the runtime K: an RTX A5000 45.1
+// tok/s against 46.3-46.5, an RTX 4090 68.4-68.8 against 69.4); on sm_90+ the runtime-K kernel is
+// faster (an RTX 5090: 109.3-109.4 against 108.3), where the static IQ3_XXS kernel at K = 17408
+// holds 248 registers a thread.
+inline bool static_k(int k) {
+    switch (k) {
+    case 5120:
+    case 6144:
+    case 10240:
+    case 17408: return ops::detail::current_device_compute_capability(0) < 90;
+    default: return false;
+    }
+}
+
 template <ggml_type type, int T, bool Fused, bool Cooperative = false>
 void launch_k(const VecArgs& args, cudaStream_t stream) {
     if constexpr (kVecStaticK<type>) {
-        switch (args.k) {
+        switch (static_k(args.k) ? args.k : 0) {
         case 5120: return launch<type, T, Fused, 5120, Cooperative>(args, stream);
         case 6144: return launch<type, T, Fused, 6144, Cooperative>(args, stream);
         case 10240: return launch<type, T, Fused, 10240, Cooperative>(args, stream);
@@ -1140,7 +1156,7 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
 template <ggml_type type, int T, bool Cooperative>
 void jobs_k(const VecJobs& args, cudaStream_t stream) {
     if constexpr (kVecStaticK<type>) {
-        switch (args.job[0].k) {
+        switch (static_k(args.job[0].k) ? args.job[0].k : 0) {
         case 5120: return jobs_launch<type, T, 5120, Cooperative>(args, stream);
         case 6144:
         case 10240:

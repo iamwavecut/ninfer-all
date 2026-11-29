@@ -50,10 +50,16 @@ sums](flint.md#f16-activation-sums)).
   relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
   5120-wide inputs) share launches of up to four products and 10 blocks per SM by block type, K and
   row size, whatever products of other types lie between them, each product's rows computed as
-  alone, so the outputs are the same bits. On an RTX 5090, greedy decode of the 27B in IQ3_S ran
+  alone, so the outputs are the same bits. Below sm_90 the products at the 27B's widths (K = 5120,
+  6144, 10240 and 17408) in `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q2_K` and
+  `Q4_K` take kernels compiled for their K; on sm_90 and newer the kernel of a runtime K is faster
+  and takes them (there the compiled `IQ3_XXS` kernel at K = 17408 holds 248 registers a thread, two
+  blocks per SM). On an RTX 5090, greedy decode of the 27B in IQ3_S went from 108.3 to 109.3-109.4
+  tok/s, both orders, with the same tokens; at the runtime K an RTX 4090 ran 68.4-68.8 against 69.4
+  and an RTX A5000 45.1 against 46.3-46.5. On an RTX 5090, greedy decode of the 27B in IQ3_S ran
   105.9 tok/s with only neighbouring products sharing and 106.7 with these launches, Inkling 2 Mini
-  224.3 and 226.0, in both orders; Gemma 4 26B-A4B ran 439.0 and 439.1 (438.8 in the reverse
-  order), and Flint 422.1 and 421.9 (421.7). In a graph captured on an sm_90+ device the launches
+  224.3 and 226.0, in both orders; Gemma 4 26B-A4B ran 439.0 and 439.1 (438.8 in the reverse order),
+  and Flint 422.1 and 421.9 (421.7). In a graph captured on an sm_90+ device the launches
   of one input's groups run as parallel branches of the graph, the group of fewest rows first; below
   sm_90 they keep their order, since an RTX 3090 ran Inkling 2 2.6% and 4.0% slower with branches.
   On an RTX 5090, greedy decode of the 27B in IQ3_S went from 105.7-106.1 to 107.9 tok/s and
