@@ -114,4 +114,18 @@ struct LoopLaneOmega {
 void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
                     cudaStream_t stream);
 
+/**
+ * The input of a head calibrated on a model's last-layer residual r, from its final-normed hidden
+ * x = rmsnorm(r, from_weight) (docs/looped-qwen.md): with g = unit_offset ? 1 + w : w,
+ *
+ *   out[d, t] = bf16(x[d, t] * g_to[d] / g_from[d])
+ *
+ * which is rmsnorm(r, to_weight) of the same r up to x's storage rounding (both norms share r's
+ * scale). x and out are contiguous BF16 [D, T]; out may be x. from_weight and to_weight are
+ * contiguous BF16 or FP32 [D]. A channel whose from-gain is zero carries no value of r and writes
+ * zero.
+ */
+void norm_reweight(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,
+                   bool unit_offset, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

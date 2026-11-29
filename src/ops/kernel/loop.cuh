@@ -370,4 +370,29 @@ __launch_bounds__(kLoopColumnThreads) __global__ void loop_cd_hidden_kernel(
     }
 }
 
+// out = bf16(x * g_to / g_from), one thread an element; a channel whose from-gain is zero writes
+// zero.
+__device__ __forceinline__ float loop_norm_gain(const void* weight, bool bf16, std::int32_t i,
+                                                bool unit_offset) {
+    const float w = bf16 ? __bfloat162float(static_cast<const __nv_bfloat16*>(weight)[i])
+                         : static_cast<const float*>(weight)[i];
+    return unit_offset ? 1.0F + w : w;
+}
+
+__launch_bounds__(kLoopColumnThreads) __global__ void norm_reweight_kernel(
+    const __nv_bfloat16* x, const void* __restrict__ from, bool from_bf16,
+    const void* __restrict__ to, bool to_bf16, bool unit_offset, std::int32_t hidden,
+    std::int64_t count, __nv_bfloat16* out) {
+    const std::int64_t index =
+        static_cast<std::int64_t>(blockIdx.x) * kLoopColumnThreads + threadIdx.x;
+    if (index >= count) { return; }
+    const auto d     = static_cast<std::int32_t>(index % hidden);
+    const float gain = loop_norm_gain(from, from_bf16, d, unit_offset);
+    out[index]       = gain == 0.0F ? __float2bfloat16_rn(0.0F)
+                                    : __float2bfloat16_rn(__bfloat162float(x[index]) *
+                                                          (loop_norm_gain(to, to_bf16, d,
+                                                                          unit_offset) /
+                                                           gain));
+}
+
 } // namespace ninfer::ops

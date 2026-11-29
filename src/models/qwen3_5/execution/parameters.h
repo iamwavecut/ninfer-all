@@ -2,6 +2,7 @@
 
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
+#include "ninfer/ops/loop.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <array>
@@ -83,6 +84,60 @@ struct BlockParameters {
     std::size_t rank = 0;
 };
 
+// A loop adapter's operands for one visit of a stored layer (TextConfig::loop): FP32 views of the
+// stored parameters, gate rows selected for the visit's pass.
+struct LoopLora {
+    // [inputs, rank] and [rank, outputs]; null down for a role the visit does not update.
+    Tensor down, up;
+    // An attention query update: the gate rows, read through the same u.
+    Tensor up_gate;
+    ops::LowRankGate gate;
+};
+
+struct LoopMixer {
+    Tensor norm, down, up;
+    ops::LoopGateRow kappa, gamma;
+};
+
+struct LoopEntry {
+    Tensor state_norm, anchor_norm, down, up;
+    ops::LoopGateRow state_gate, mix_gate;
+};
+
+struct LoopVisitParameters {
+    std::uint32_t pass = 0;
+    // The visit's residual becomes the anchor before it runs: the first core visit of pass 0.
+    bool anchor = false;
+    // A later pass's first core visit: the workspace entry replaces the residual first.
+    std::optional<LoopEntry> entry;
+    // A later pass's core visit: the cross-pass mixer, before the layer.
+    std::optional<LoopMixer> mixer;
+    // The low-rank updates of the layer's projections, by LoopLoraRole.
+    std::array<LoopLora, kLoopLoraRoles> lora;
+    bool updates = false;
+    // After the visit: pass 0's output is kept as LoopCD's reference (--loop-cd-ref first with
+    // three or more passes); the last pass's output is contrasted (LoopCD-Hidden).
+    bool keep_first = false;
+    bool contrast   = false;
+
+    [[nodiscard]] const LoopLora* update(LoopLoraRole role) const noexcept {
+        const LoopLora& lora_role = lora[static_cast<std::size_t>(role)];
+        return lora_role.down.data != nullptr ? &lora_role : nullptr;
+    }
+};
+
+struct LoopParameters {
+    // One per text layer (visit).
+    std::vector<LoopVisitParameters> visits;
+    std::uint32_t passes    = 1;
+    float cd_omega          = 0;
+    bool cd_reference_first = false;
+    bool cd_rms_match       = true;
+
+    // The last pass is contrasted (LoopCD-Hidden), by each lane's weight.
+    [[nodiscard]] bool contrasts() const noexcept { return passes > 1 && cd_omega != 0; }
+};
+
 // A vocabulary head divided over the tensor-parallel ranks: rank r projects rows
 // [rows[r], rows[r + 1]) with shares[r] on its own device (TextContext::project_head).
 struct HeadShares {
@@ -112,6 +167,8 @@ struct TextParameters {
     std::size_t rank_count = 1;
     // Stage s owns layers [stage_begin[s], stage_end(s)).
     std::vector<std::uint32_t> stage_begin{0};
+    // A loop adapter: `layers` are its visits, each a copy of its stored layer's operands.
+    std::optional<LoopParameters> loop;
 
     [[nodiscard]] bool split_execution() const noexcept { return rank_count > 1; }
     [[nodiscard]] bool tensor_parallel() const noexcept { return !rank_layers.empty(); }

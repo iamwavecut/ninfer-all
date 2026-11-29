@@ -113,6 +113,14 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             add_tensor(builder, spec.logits_dtype, {spec.output_rows, 1}, "step logits");
     }
     layout.text_kv_table_row = add_tensor(builder, DType::I32, {1}, "step Text KV table row");
+    if (spec.loop_lanes != 0) {
+        layout.loop_lane_omega =
+            add_tensor(builder, DType::FP32,
+                       {checked_i32(spec.loop_lanes, "RoundState loop lanes")}, "LoopCD lane weights");
+        layout.loop_column_rows = add_tensor(
+            builder, DType::I32, {checked_i32(spec.loop_columns, "RoundState loop columns")},
+            "LoopCD column rows");
+    }
     if (!spec.causal_scoring) {
         layout.backend_kv_table_row =
             add_tensor(builder, DType::I32, {1}, "step backend KV table row");
@@ -513,6 +521,10 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     }
     rope_delta        = layout.rope_delta.bind(backing);
     text_kv_table_row = layout.text_kv_table_row.bind(backing);
+    if (layout.spec.loop_lanes != 0) {
+        loop_lane_omega  = layout.loop_lane_omega.bind(backing);
+        loop_column_rows = layout.loop_column_rows.bind(backing);
+    }
     if (!layout.spec.causal_scoring) {
         token                = layout.token.bind(backing);
         pos                  = layout.pos.bind(backing);

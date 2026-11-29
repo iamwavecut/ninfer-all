@@ -748,6 +748,73 @@ private:
     const Model& model_;
 };
 
+// The loop adapter's operands for every visit: the stored parameters' FP32 views and, for a later
+// pass, the rows of its gate tables (LoopConfig::pass_slot, remaining_slot).
+LoopParameters loop_parameters(const Prepare& prepare, const LoopConfig& config,
+                               const LoopWeights& weights) {
+    const auto row = [&](WeightId table, std::uint32_t slot) {
+        const Tensor t = prepare.tensor(table);
+        return t.slice(1, static_cast<std::int32_t>(slot), 1).view({t.ne[0]});
+    };
+    const auto gate_row = [&](const LoopGateWeights& gate, std::uint32_t pass) {
+        return ops::LoopGateRow{prepare.tensor(gate.base), row(gate.pass, config.pass_slot(pass)),
+                                row(gate.remaining, config.remaining_slot(pass))};
+    };
+    LoopParameters out;
+    out.passes             = config.passes;
+    out.cd_omega           = config.cd_omega;
+    out.cd_reference_first = config.cd_reference_first;
+    out.cd_rms_match       = config.cd_rms_match;
+    out.visits.resize(config.visits.size());
+    const std::uint32_t last_core = config.core_end - 1;
+    for (std::size_t v = 0; v < config.visits.size(); ++v) {
+        const LoopVisit& visit       = config.visits[v];
+        LoopVisitParameters& visit_p = out.visits[v];
+        visit_p.pass                 = visit.pass;
+        const bool core = visit.layer >= config.core_begin && visit.layer < config.core_end;
+        if (!config.looping() || visit.layer < config.core_begin || visit.layer >= config.coda_end) {
+            continue;
+        }
+        const LoopLayerWeights& layer = weights.layers.at(visit.layer - config.core_begin);
+        if (core) {
+            visit_p.anchor     = visit.pass == 0 && visit.layer == config.core_begin;
+            visit_p.keep_first = visit.pass == 0 && visit.layer == last_core &&
+                                 config.cd_reference_first && config.passes >= 3;
+            visit_p.contrast   = visit.pass + 1 == config.passes && visit.layer == last_core &&
+                               config.cd_omega != 0;
+            if (visit.pass == 0) { continue; }
+            if (visit.layer == config.core_begin) {
+                visit_p.entry = LoopEntry{prepare.tensor(weights.state_norm),
+                                          prepare.tensor(weights.anchor_norm),
+                                          prepare.tensor(weights.down), prepare.tensor(weights.up),
+                                          gate_row(weights.state_gate, visit.pass),
+                                          gate_row(weights.mix_gate, visit.pass)};
+            }
+            const LoopMixerWeights& mixer = layer.mixer.value();
+            visit_p.mixer = LoopMixer{prepare.tensor(mixer.norm), prepare.tensor(mixer.down),
+                                      prepare.tensor(mixer.up), gate_row(mixer.kappa, visit.pass),
+                                      gate_row(mixer.gamma, visit.pass)};
+        }
+        for (std::size_t role = 0; role < kLoopLoraRoles; ++role) {
+            const auto& stored = layer.lora[role];
+            if (!stored) { continue; }
+            LoopLora& lora = visit_p.lora[role];
+            lora.down      = prepare.tensor(stored->down);
+            lora.up        = prepare.tensor(stored->up);
+            if (stored->up_gate.index != WeightId{}.index) {
+                lora.up_gate = prepare.tensor(stored->up_gate);
+            }
+            lora.gate.scale = config.lora_scale;
+            if (core) {
+                lora.gate.pass      = row(stored->pass_gate, config.pass_slot(visit.pass));
+                lora.gate.remaining = row(stored->remaining_gate, config.remaining_slot(visit.pass));
+            }
+            visit_p.updates = true;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source) {
@@ -779,6 +846,14 @@ Parameters::Parameters(const Model& source) : model(source) {
         text.layers.push_back(with_context("text/layers/" + std::to_string(i),
                                            [&] { return prepare.block(w.text.layers[i]); }));
         text.layers.back().rank = w.text.stages.placement(static_cast<std::uint32_t>(i)).stage;
+    }
+    if (const auto& loop = model.config().text.loop) {
+        text.loop = with_context("loop", [&] { return loop_parameters(prepare, *loop, *w.text.loop); });
+        // Every visit runs its stored layer's operands.
+        std::vector<BlockParameters> stored = std::move(text.layers);
+        text.layers.clear();
+        text.layers.reserve(loop->visits.size());
+        for (const LoopVisit& visit : loop->visits) { text.layers.push_back(stored.at(visit.layer)); }
     }
     if (!w.text.rank_layers.empty()) {
         text.rank_count    = w.text.rank_layers.size() + 1;

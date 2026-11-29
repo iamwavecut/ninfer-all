@@ -185,6 +185,9 @@ struct PreparedPromptData {
     // what the scales add to the prompt's cache identity: zero when every scale is zero.
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
+    // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it
+    // runs without LoopCD-Hidden, which lora_key carries.
+    bool loop_cd_off = false;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

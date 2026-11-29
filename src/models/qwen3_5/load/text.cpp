@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5::loading {
@@ -530,7 +531,7 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
     const auto& a          = config.attention.value();
     const auto h           = config.hidden_size;
     const auto ratio       = g.linear_num_value_heads / g.linear_num_key_heads;
-    const auto layers      = config.num_hidden_layers;
+    const auto layers      = config.stored_layers();
     const auto i           = dense != nullptr ? dense->intermediate_size : 0;
     // Per layer: the value columns of the GDN output projection and the rows of its key and value
     // projections; the FFN's rows of gate and up and columns of down.
@@ -548,7 +549,7 @@ std::vector<TensorShare> plan_tensor_shares(Bindings& b, const TextConfig& confi
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const std::string p = "text/layers/" + std::to_string(layer) + "/";
         auto& e             = ends[layer];
-        if (config.layer_types[layer] != MixerKind::FullAttention) {
+        if (config.stored_layer_type(layer) != MixerKind::FullAttention) {
             e.output   = b.column_ends(p + "gdn/output", {h, g.value_width()}, {p + "gdn/gated_output"});
             e.key_rows = both(b.row_ends(p + "gdn/query", {g.key_width(), h}),
                               b.row_ends(p + "gdn/key", {g.key_width(), h}));
@@ -698,6 +699,98 @@ HeadShareWeights bind_head_shares(Bindings& b, const std::string& name, std::uin
     return out;
 }
 
+// The loop adapter's parameters under loop/ (tools/convert/qwen3_5.py, _Builder.loop).
+LoopWeights bind_loop(Bindings& b, const TextConfig& config) {
+    const LoopConfig& loop = *config.loop;
+    const auto& a          = config.attention.value();
+    const auto& g          = config.gdn.value();
+    const std::uint64_t h = config.hidden_size, slots = loop.gate_slots;
+    const std::uint64_t inter = std::get<DenseConfig>(config.ffn).intermediate_size;
+    const auto fp32 = [&](const std::string& name, artifact::Shape shape) {
+        return b.direct("loop/" + name, std::move(shape), QType::FP32);
+    };
+    const auto gate = [&](const std::string& name, std::uint64_t width) {
+        return LoopGateWeights{fp32(name, {width}), fp32(name + "_pass", {slots, width}),
+                               fp32(name + "_remaining", {slots, width})};
+    };
+    LoopWeights out;
+    out.state_norm  = fp32("entry/state_norm", {h});
+    out.anchor_norm = fp32("entry/anchor_norm", {h});
+    out.down        = fp32("entry/down", {loop.entry_rank, 2 * h});
+    out.up          = fp32("entry/up", {h, loop.entry_rank});
+    out.state_gate  = gate("entry/state_gate", h);
+    out.mix_gate    = gate("entry/mix_gate", h);
+    // Each role's inputs and outputs.
+    const auto widths = [&](LoopLoraRole role) -> std::pair<std::uint64_t, std::uint64_t> {
+        switch (role) {
+        case LoopLoraRole::GdnQkv: return {h, g.conv_channels()};
+        case LoopLoraRole::GdnA:
+        case LoopLoraRole::GdnB: return {h, g.linear_num_value_heads};
+        case LoopLoraRole::GdnOutput: return {g.value_width(), h};
+        case LoopLoraRole::Query: return {h, a.query_width()};
+        case LoopLoraRole::Key:
+        case LoopLoraRole::Value: return {h, a.key_width()};
+        case LoopLoraRole::AttentionOutput: return {a.query_width(), h};
+        case LoopLoraRole::MlpUp: return {h, inter};
+        case LoopLoraRole::MlpDown: return {inter, h};
+        }
+        return {0, 0};
+    };
+    const auto role_name = [](LoopLoraRole role) -> const char* {
+        switch (role) {
+        case LoopLoraRole::GdnQkv: return "gdn/qkv";
+        case LoopLoraRole::GdnA: return "gdn/a";
+        case LoopLoraRole::GdnB: return "gdn/b";
+        case LoopLoraRole::GdnOutput: return "gdn/output";
+        case LoopLoraRole::Query: return "attention/query";
+        case LoopLoraRole::Key: return "attention/key";
+        case LoopLoraRole::Value: return "attention/value";
+        case LoopLoraRole::AttentionOutput: return "attention/output";
+        case LoopLoraRole::MlpUp: return "mlp/up";
+        case LoopLoraRole::MlpDown: return "mlp/down";
+        }
+        return "";
+    };
+    constexpr std::array kGdnRoles{LoopLoraRole::GdnQkv, LoopLoraRole::GdnA, LoopLoraRole::GdnB,
+                                   LoopLoraRole::GdnOutput, LoopLoraRole::MlpUp,
+                                   LoopLoraRole::MlpDown};
+    constexpr std::array kAttentionRoles{LoopLoraRole::Query, LoopLoraRole::Key,
+                                         LoopLoraRole::Value, LoopLoraRole::AttentionOutput,
+                                         LoopLoraRole::MlpUp, LoopLoraRole::MlpDown};
+    const std::uint64_t rank = loop.lora_rank;
+    for (std::uint32_t layer = loop.core_begin; layer < loop.coda_end; ++layer) {
+        const bool core         = layer < loop.core_end;
+        const std::string p     = "layers/" + std::to_string(layer) + "/";
+        LoopLayerWeights& entry = out.layers.emplace_back();
+        if (core) {
+            entry.mixer = LoopMixerWeights{fp32(p + "mixer/norm", {h}),
+                                           fp32(p + "mixer/down", {loop.mixer_rank, h}),
+                                           fp32(p + "mixer/up", {h, loop.mixer_rank}),
+                                           gate(p + "mixer/kappa", h), gate(p + "mixer/gamma", h)};
+        }
+        const bool attention = config.stored_layer_type(layer) == MixerKind::FullAttention;
+        for (const LoopLoraRole role : attention ? std::span<const LoopLoraRole>(kAttentionRoles)
+                                                 : std::span<const LoopLoraRole>(kGdnRoles)) {
+            const auto [inputs, outputs] = widths(role);
+            const std::string name       = p + role_name(role) + "_lora/";
+            LoopLoraWeights lora;
+            lora.down = fp32(name + "down", {rank, inputs});
+            if (role == LoopLoraRole::Query) {
+                lora.up      = fp32(name + "up_query", {outputs, rank});
+                lora.up_gate = fp32(name + "up_gate", {outputs, rank});
+            } else {
+                lora.up = fp32(name + "up", {outputs, rank});
+            }
+            if (core) {
+                lora.pass_gate      = fp32(name + "pass_gate", {slots, rank});
+                lora.remaining_gate = fp32(name + "remaining_gate", {slots, rank});
+            }
+            entry.lora[static_cast<std::size_t>(role)] = lora;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& options,
@@ -727,15 +820,15 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     out.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                   std::move(head_inputs));
     out.final_norm  = b.direct("text/final_norm", {config.hidden_size});
-    out.layers.reserve(config.num_hidden_layers);
-    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+    out.layers.reserve(config.stored_layers());
+    for (std::uint32_t i = 0; i < config.stored_layers(); ++i) {
         const std::string prefix = "text/layers/" + std::to_string(i) + "/";
         if (options.tensor_parallel) {
-            out.layers.push_back(bind_block_shares(b, config, prefix, config.layer_types[i],
+            out.layers.push_back(bind_block_shares(b, config, prefix, config.stored_layer_type(i),
                                                    out.tensor_shares, out.rank_layers));
             continue;
         }
-        out.layers.push_back(bind_block(b, config, prefix, config.layer_types[i]));
+        out.layers.push_back(bind_block(b, config, prefix, config.stored_layer_type(i)));
         // A layer lives on its stage. The embedding, final norm and head stay on rank 0 with the
         // round state, sampling and prefill buffers that reach them directly: the last stage sends
         // the residual back, one extra hop per forward pass.
@@ -744,6 +837,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
             place_layer(b, out.layers.back(), out.stages.placement(i).stage);
         }
     }
+    if (config.loop) { out.loop = bind_loop(b, config); }
     return out;
 }
 

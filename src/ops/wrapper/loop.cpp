@@ -232,4 +232,21 @@ void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& ome
     detail::loop_cd_hidden_launch(m, reference, omega, rms_match, stream);
 }
 
+void norm_reweight(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,
+                   bool unit_offset, Tensor& out, cudaStream_t stream) {
+    const char* op = "norm_reweight";
+    require(matrix(x, DType::BF16) && x.ne[0] > 0 && x.ne[1] >= 0, op,
+            "x must be a contiguous BF16 [D, T] tensor");
+    require(matrix(out, DType::BF16) && out.ne[0] == x.ne[0] && out.ne[1] == x.ne[1], op,
+            "out must be a contiguous BF16 tensor of x's shape");
+    for (const Tensor* weight : {&from_weight, &to_weight}) {
+        require(weight->data != nullptr &&
+                    (weight->dtype == DType::BF16 || weight->dtype == DType::FP32) &&
+                    weight->is_contiguous() && weight->numel() == x.ne[0],
+                op, "the weights must be contiguous BF16 or FP32 [D] tensors");
+    }
+    if (x.ne[1] == 0) { return; }
+    detail::norm_reweight_launch(x, from_weight, to_weight, unit_offset, out, stream);
+}
+
 } // namespace ninfer::ops

@@ -138,4 +138,16 @@ void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOme
     CUDA_CHECK(cudaGetLastError());
 }
 
+void norm_reweight_launch(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,
+                          bool unit_offset, Tensor& out, cudaStream_t stream) {
+    const std::int64_t count = x.numel();
+    const auto grid =
+        static_cast<unsigned>((count + kLoopColumnThreads - 1) / kLoopColumnThreads);
+    norm_reweight_kernel<<<grid, kLoopColumnThreads, 0, stream>>>(
+        bf16(x), from_weight.data, from_weight.dtype == DType::BF16, to_weight.data,
+        to_weight.dtype == DType::BF16, unit_offset, x.ne[0], count,
+        static_cast<__nv_bfloat16*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

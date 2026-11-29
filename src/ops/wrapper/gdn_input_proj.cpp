@@ -1670,7 +1670,9 @@ void gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& conv_wei
                                                &valid_columns, &initial_state_slots, &query,
                                                &key, &value};
     require_projected_nonoverlap(tensors, op);
-    for (const Tensor* tensor : {&projected, &conv_weight, &valid_columns, &query, &key, &value}) {
+    for (const Tensor* tensor : std::array<const Tensor*, 6>{&projected, &conv_weight,
+                                                             &valid_columns, &query, &key,
+                                                             &value}) {
         if (tensor->data != nullptr && overlaps(*tensor, snapshot_base_slots)) {
             throw std::invalid_argument(std::string(op) + ": operands must not overlap");
         }

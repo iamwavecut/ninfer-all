@@ -203,6 +203,12 @@ std::string control_vectors_digest(const models::qwen3_5::Steering* steering) {
 
 std::shared_ptr<const models::qwen3_5::Steering>
 load_engine_steering(const EngineOptions& options, const models::qwen3_5::TextConfig& text) {
+    // A loop adapter's visits have no steering sites or graft states of their own yet.
+    if (text.loop && (!options.lora_adapters.empty() || !options.control_vectors.empty() ||
+                      !options.grafts.empty())) {
+        throw std::invalid_argument(
+            "a model with a loop adapter runs without --lora, control vectors or grafts");
+    }
     if (options.lora_adapters.empty() && options.control_vectors.empty()) { return nullptr; }
     return std::make_shared<const models::qwen3_5::Steering>(models::qwen3_5::load_steering(
         options.lora_adapters, options.control_vectors, options.control_vector_layers, text));
@@ -229,6 +235,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    if (!options.loop_depth.defaulted()) {
+        out += ";loop=" + std::to_string(options.loop_depth.passes) + "," +
+               (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
+                                            : std::string("auto")) +
+               "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference));
+    }
     return out;
 }
 
@@ -594,7 +606,9 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
            .progress_anchor_tokens         = options.context_cache.progress_anchor_tokens,
            .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text),
-           .steering = steering})),
+           .steering = steering,
+           .loop_cd  = model->config().text.loop && model->config().text.loop->passes > 1 &&
+                      model->config().text.loop->cd_omega != 0})),
       capacity(options.max_context) {}
 
 ModelInstance::~ModelInstance() = default;

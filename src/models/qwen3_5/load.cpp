@@ -86,6 +86,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         !std::holds_alternative<MoeConfig>(text.ffn)) {
         throw std::invalid_argument("--expert-residency host/disk requires a MoE model");
     }
+    if (options.ranks > 1 && text.loop) {
+        throw std::invalid_argument("a loop adapter runs on one device");
+    }
     if (options.ranks > 1 && options.overlay_vision()) {
         // Overlay borrows weight memory from the primary device's evictable tail; a later stage
         // holds whole layers and nothing a Vision window could take. The two residency schemes are
@@ -96,7 +99,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     }
     out->weights.text =
         loading::bind_text(bindings, text, options,
-                           loading::plan_stage_plan(text.num_hidden_layers, options));
+                           loading::plan_stage_plan(text.stored_layers(), options));
     if (options.overlay_vision() && !out->config.vision) {
         throw std::invalid_argument("--vision-residency overlay requires a Vision artifact");
     }
@@ -308,7 +311,7 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
     artifact::Binder binder(reader);
     loading::Bindings bindings(binder, options);
     const TextWeights weights =
-        loading::bind_text(bindings, text, options, StagePlan(text.num_hidden_layers));
+        loading::bind_text(bindings, text, options, StagePlan(text.stored_layers()));
 
     std::vector<LayerCost> layers;
     layers.reserve(weights.layers.size());
@@ -317,7 +320,8 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
         for (const WeightId id : loading::layer_weights(weights.layers[layer])) {
             cost.weight_bytes += parameter_bytes(reader, bindings, id);
         }
-        if (text.layer_types[layer] == MixerKind::FullAttention && text.attention) {
+        if (text.stored_layer_type(static_cast<std::uint32_t>(layer)) == MixerKind::FullAttention &&
+            text.attention) {
             // One page group of this layer: every plane of a page, for every KV head, as stored.
             const PagedKVStorageLayout storage = paged_kv_storage_layout(
                 sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
@@ -359,7 +363,7 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
         try {
             return solve_stage_plan(layers, budgets).plan;
         } catch (const std::runtime_error&) {
-            return StagePlan::even(text.num_hidden_layers, free_bytes.size());
+            return StagePlan::even(text.stored_layers(), free_bytes.size());
         }
     }();
     std::vector<std::uint32_t> counts;
@@ -413,7 +417,7 @@ SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
     artifact::Binder binder(reader);
     loading::Bindings bindings(binder, options);
     const TextWeights weights =
-        loading::bind_text(bindings, text, options, StagePlan(text.num_hidden_layers));
+        loading::bind_text(bindings, text, options, StagePlan(text.stored_layers()));
     const auto bytes = [&](WeightId id) { return parameter_bytes(reader, bindings, id); };
 
     SplitSizes out;

@@ -29,4 +29,7 @@ void loop_mix_launch(Tensor& x, const Tensor& previous, const Tensor& norm, cons
 void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega,
                            bool rms_match, cudaStream_t stream);
 
+void norm_reweight_launch(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,
+                          bool unit_offset, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

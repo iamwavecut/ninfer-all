@@ -159,6 +159,10 @@ EngineOptions with_family_attention(EngineOptions options) {
         throw std::invalid_argument("--loop-kv applies to Inkling2ForCausalLM artifacts, the one "
                                     "family with a looped core");
     }
+    if (!options.loop_depth.defaulted() && own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-passes, --loop-cd-omega and --loop-cd-ref apply to "
+                                    "Qwen3_5ForCausalLM artifacts with a loop adapter");
+    }
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(

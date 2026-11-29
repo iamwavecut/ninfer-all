@@ -344,6 +344,45 @@ int run_cd(std::int32_t hidden, std::int32_t columns, std::int32_t row_width,
     return failures;
 }
 
+// norm_reweight against x * g_to / g_from in FP64, BF16 or FP32 weights, a zero from-gain channel.
+int run_reweight(std::int32_t hidden, std::int32_t columns, bool unit_offset, bool bf16_weights,
+                 std::uint32_t seed) {
+    const std::string label = "norm_reweight D=" + std::to_string(hidden) + " T=" +
+                              std::to_string(columns) + (unit_offset ? " unit" : "") +
+                              (bf16_weights ? " bf16" : " fp32");
+    const auto x  = uniform(std::size_t(hidden) * columns, seed, -8.0F, 8.0F, true);
+    auto from     = uniform(hidden, seed + 1, -0.9F, 2.0F, bf16_weights);
+    const auto to = uniform(hidden, seed + 2, -0.9F, 2.0F, bf16_weights);
+    // Channel 3's from-gain is zero.
+    from[3]               = unit_offset ? -1.0F : 0.0F;
+    const auto gain       = [&](float w) { return unit_offset ? 1.0 + double(w) : double(w); };
+    std::vector<double> expected(x.size());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        for (std::int32_t d = 0; d < hidden; ++d) {
+            const std::size_t i = std::size_t(t) * hidden + d;
+            const double g      = gain(from[d]);
+            expected[i]         = g == 0.0 ? 0.0 : double(x[i]) * gain(to[d]) / g;
+        }
+    }
+    DeviceBuffer dx = to_device_bf16(x), dout(x.size() * 2);
+    DeviceBuffer dfrom = bf16_weights ? to_device_bf16(from) : to_device_f32(from);
+    DeviceBuffer dto   = bf16_weights ? to_device_bf16(to) : to_device_f32(to);
+    const DType wtype  = bf16_weights ? DType::BF16 : DType::FP32;
+    Tensor out(dout.p, DType::BF16, {hidden, columns});
+    ops::norm_reweight(Tensor(dx.p, DType::BF16, {hidden, columns}),
+                       Tensor(dfrom.p, wtype, {hidden}), Tensor(dto.p, wtype, {hidden}),
+                       unit_offset, out, nullptr);
+    // In place.
+    Tensor in_place(dx.p, DType::BF16, {hidden, columns});
+    ops::norm_reweight(in_place, Tensor(dfrom.p, wtype, {hidden}), Tensor(dto.p, wtype, {hidden}),
+                       unit_offset, in_place, nullptr);
+    cuda_synchronize();
+    int failures = verify_pointwise(label, from_device_bf16(dout, x.size()), expected, bf16_store());
+    failures += verify_pointwise(label + " in place", from_device_bf16(dx, x.size()), expected,
+                                 bf16_store());
+    return failures;
+}
+
 int run_refusals() {
     int failures      = 0;
     const auto refuse = [&](const char* label, const std::function<void()>& call) {
@@ -407,6 +446,9 @@ int main() {
     failures += run_cd(5120, 6, 1, {0.15F, 0.0F, 0.3F}, {0, 1, 2, 0, 5, 2}, true, 50);
     failures += run_cd(5120, 8, 2, {0.15F}, {0, 0, 0, 0}, true, 51);
     failures += run_cd(5120, 3, 1, {-0.2F, 0.4F}, {0, 1, 1}, false, 52);
+    failures += run_reweight(5120, 1, true, false, 60);
+    failures += run_reweight(5120, 37, true, true, 61);
+    failures += run_reweight(2048, 5, false, false, 62);
     failures += run_refusals();
     std::cout << (failures ? "FAIL" : "OK") << " loop\n";
     return failures ? 1 : 0;

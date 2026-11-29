@@ -76,6 +76,8 @@ struct LoadOptions {
     // How a prompt chunk's partial sums cross between the devices
     // (`--tensor-parallel-prompt-partials`).
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    // A loop adapter's run (`--loop-passes`, `--loop-cd-omega`, `--loop-cd-ref`).
+    LoopDepthOptions loop_depth;
 
     bool operator==(const LoadOptions&) const = default;
 
@@ -194,7 +196,8 @@ struct LoadOptions {
             .tensor_split    = options.tensor_split,
             .tensor_attention = options.tensor_attention,
             .tensor_parallel_transport = options.tensor_parallel_transport,
-            .tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials};
+            .tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials,
+            .loop_depth = options.loop_depth};
 }
 
 } // namespace ninfer::models
