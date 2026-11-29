@@ -339,7 +339,9 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
             const void* data;
         };
         std::vector<Activation> activations;
-        if (quantized_x != nullptr) { activations.push_back({nullptr, false, quantized_x}); }
+        if (quantized_x != nullptr) {
+            activations.push_back({nullptr, transposed(*products.front().weight, t), quantized_x});
+        }
         std::vector<GgufVectorProduct> queued;
         queued.reserve(products.size());
         for (const auto& p : products) {
@@ -451,7 +453,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
 }
 
 void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, const void* quantized_x) {
     GgufProduct product{&w, &out, 0, GgufEpilogue::Store};
     if (out.dtype == DType::FP32) {
         if (!out.is_contiguous() || out.ne[0] != w.n || out.ne[1] != x.ne[1]) {
@@ -460,13 +462,13 @@ void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& 
         product.f32      = static_cast<float*>(out.data);
         product.f32_rows = out.ne[0];
     }
-    gguf_project(x, {&product, 1}, workspace, stream);
+    gguf_project(x, {&product, 1}, workspace, stream, quantized_x);
 }
 
 void gguf_linear_add(const Tensor& x, const Weight& w, Tensor& residual,
-                     WorkspaceArena& workspace, cudaStream_t stream) {
+                     WorkspaceArena& workspace, cudaStream_t stream, const void* quantized_x) {
     const GgufProduct product{&w, &residual, 0, GgufEpilogue::Accumulate};
-    gguf_project(x, {&product, 1}, workspace, stream);
+    gguf_project(x, {&product, 1}, workspace, stream, quantized_x);
 }
 
 std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* up,
@@ -484,7 +486,7 @@ std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* 
 
 void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& out,
                  WorkspaceArena& workspace, cudaStream_t stream,
-                 gguf::GateActivation activation) {
+                 gguf::GateActivation activation, const void* quantized_x) {
     require_activation(x, "gguf swiglu");
     require_gguf(gate, "gguf swiglu gate");
     const std::int32_t t    = x.ne[1];
@@ -498,11 +500,14 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     if (up == nullptr) {
         if (gate.n != 2 * rows) { throw std::invalid_argument("gguf swiglu: parent is not [gate; up]"); }
         if (t <= gguf::vector_columns(gguf_type(gate.qtype))) {
-            void* vector_input =
-                workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;
-            gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), gate.k, t,
-                                             gate.input_columns, vector_input, stream,
-                                             transposed(gate, t));
+            const void* vector_input = quantized_x;
+            if (vector_input == nullptr || gate.input_columns != nullptr) {
+                void* own = workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;
+                gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), gate.k,
+                                                 t, gate.input_columns, own, stream,
+                                                 transposed(gate, t));
+                vector_input = own;
+            }
             gguf::vector_swiglu(gguf_type(gate.qtype), gate.qdata, row_bytes(gate), rows, gate.k,
                                 vector_input, t, static_cast<__nv_bfloat16*>(out.data), rows,
                                 stream, activation);
@@ -530,7 +535,7 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     products[1].epilogue   = GgufEpilogue::GateProduct;
     products[1].gate       = gate_plane;
     products[1].activation = activation;
-    gguf_project(x, products, workspace, stream);
+    gguf_project(x, products, workspace, stream, quantized_x);
 }
 
 void gguf_embedding(const Weight& table, const Tensor& ids, Tensor& out, cudaStream_t stream) {

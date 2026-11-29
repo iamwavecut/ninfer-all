@@ -3,6 +3,7 @@
 
 #include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/rmsnorm.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_runtime_api.h>
 
@@ -618,14 +619,23 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
                                    Tensor& g, Tensor& beta, DeviceExecutionView execution,
-                                   const Tensor* signs) {
+                                   const Tensor* signs, void* vector_input, bool transposed) {
     const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
     const Bf16GdnNormGatingPlan plan = bf16_gdn_norm_gating_resolve_plan(problem);
     if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27) {
         bf16_gdn_norm_gating_proj_27_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                            dt_bias, g, beta, signs, execution.stream);
+                                            dt_bias, g, beta, signs, execution.stream,
+                                            vector_input, transposed);
         return;
     }
+    // The other routes quantize the h they wrote, in its final basis.
+    const auto quantize = [&] {
+        if (vector_input != nullptr) {
+            gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(h.data), h.ne[0],
+                                             h.ne[1], nullptr, vector_input, execution.stream,
+                                             transposed);
+        }
+    };
     // The other routes finish the control projection from the primal h first.
     const auto rotate = [&] {
         if (signs != nullptr) { hadamard_transform(h, *signs, false, h, execution.stream); }
@@ -635,6 +645,7 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
         execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
                          execution);
         rotate();
+        quantize();
         return;
     }
 
@@ -651,6 +662,7 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                          execution);
     }
     rotate();
+    quantize();
 }
 
 } // namespace ninfer::ops::detail

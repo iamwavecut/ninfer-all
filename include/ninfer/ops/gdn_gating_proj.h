@@ -82,29 +82,39 @@ void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const Tensor& A_l
  * boundary. A contiguous [hidden,W,B] block is presented as the matrix with T=W*B; each
  * column has its own norm and controls. DFlash2 target verification uses W=2..16, B=1..8
  * (T<=128), without restricting the positive-T matrix contract.
+ *
+ * A non-null `vector_input` also receives h as the GGUF vector products' q8_1 activation
+ * (gguf::vector_activation_bytes(hidden, T) bytes, 16-byte aligned), byte for byte what
+ * gguf::quantize_vector_activation writes from the stored h, so that the input projection reading it
+ * skips its own quantization; `transposed` writes the transposed form (ops::gguf_vector_input).
  */
 void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
                           const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
                           const Tensor& dt_bias, WorkspaceArena& ws, Tensor& h, Tensor& g,
-                          Tensor& beta, DeviceExecutionView execution);
+                          Tensor& beta, DeviceExecutionView execution,
+                          void* vector_input = nullptr, bool transposed = false);
 
 /** The Qwen3.8-27B and Qwen3.6-35B-A3B contiguous-parent storage forms described above. */
 void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
                           const Weight& ab_weight, const Tensor& A_log, const Tensor& dt_bias,
                           WorkspaceArena& ws, Tensor& h, Tensor& g, Tensor& beta,
-                          DeviceExecutionView execution);
+                          DeviceExecutionView execution, void* vector_input = nullptr,
+                          bool transposed = false);
 
 
 /**
  * gdn_norm_gating_proj over the split A/B parents with h written in the rotated basis of the input
  * projection that consumes it: the forward hadamard_transform of h with `signs` (BF16 [5120],
  * +1/-1). g and beta come from the primal h exactly as in gdn_norm_gating_proj, and h is
- * bit-identical to that op followed by hadamard_transform. signs and h are 16-byte aligned.
+ * bit-identical to that op followed by hadamard_transform. signs and h are 16-byte aligned. A
+ * non-null `vector_input` receives the rotated h's q8_1 activation as gdn_norm_gating_proj writes
+ * the primal one.
  */
 void gdn_norm_gating_proj_rotated(const Tensor& x, const Tensor& norm_weight, float eps,
                                   const Weight& a_weight, const Weight& b_weight,
                                   const Tensor& A_log, const Tensor& dt_bias, const Tensor& signs,
                                   WorkspaceArena& ws, Tensor& h, Tensor& g, Tensor& beta,
-                                  DeviceExecutionView execution);
+                                  DeviceExecutionView execution, void* vector_input = nullptr,
+                                  bool transposed = false);
 
 } // namespace ninfer::ops

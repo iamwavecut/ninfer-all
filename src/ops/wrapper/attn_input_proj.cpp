@@ -656,7 +656,7 @@ std::size_t attn_input_proj_workspace_capacity_bytes(const PartProjectionWeights
 
 void attn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, WorkspaceArena& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const void* vector_input) {
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
     const std::int32_t query_rows = q.ne[0];
@@ -668,7 +668,7 @@ void attn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tens
     require_matrix(v, kv_rows, cols, "v");
     require_part_attention(weights, x.ne[0], query_rows, kv_rows);
     Tensor* const outputs[] = {&q, &gate, &k, &v};
-    detail::project_parts(x, weights, outputs, workspace, stream);
+    detail::project_parts(x, weights, outputs, workspace, stream, vector_input);
 }
 
 } // namespace ninfer::ops

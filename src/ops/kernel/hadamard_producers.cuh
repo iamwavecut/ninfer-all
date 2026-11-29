@@ -27,13 +27,15 @@ inline constexpr int kRmsnormHadamardThreads = 5 * kHadamardQuarterWarps * kWarp
 // 5120-wide row) on the first 256 threads, then the forward transform of the row by five groups of
 // four warps: the normalised row is staged in shared memory as BF16 and group b transforms block
 // b. The other warps enter the reduction with a zero so it runs in the 256-thread op's order.
-template <RmsEpilogue Epilogue>
+// Quantize also writes each row as column `row` of q8 (gguf::Q8Sink, k = 5120); so do the
+// producers below, each its own columns.
+template <RmsEpilogue Epilogue, bool Quantize = false>
 __launch_bounds__(kRmsnormHadamardThreads) __global__
     void rmsnorm_hadamard_5120_kernel(const __nv_bfloat162* __restrict__ x,
                                       const __nv_bfloat162* __restrict__ weight,
                                       const __nv_bfloat16* __restrict__ signs,
                                       __nv_bfloat16* __restrict__ out, std::int64_t rows,
-                                      float eps) {
+                                      float eps, gguf::Q8Sink q8) {
     constexpr int kBlock          = 256;
     constexpr int kWidth          = kRmsnormHadamardWidth;
     constexpr int kPairs          = kWidth / 2;
@@ -88,8 +90,10 @@ __launch_bounds__(kRmsnormHadamardThreads) __global__
         *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(staged) +
                                         block_base + quarter * kWarpSize * 8 + lane * 8),
         v);
-    hadamard_quarter_forward_store(v, signs + block_base, out + row * kWidth + block_base,
-                                   transform[group], quarter, lane, [] { __syncthreads(); });
+    hadamard_quarter_forward_store<Quantize>(v, signs + block_base, out + row * kWidth + block_base,
+                                             transform[group], quarter, lane,
+                                             [] { __syncthreads(); }, q8, static_cast<int>(row),
+                                             block_base);
 }
 
 inline constexpr int kGatedRmsnormHadamardHeadDim    = 128;
@@ -99,6 +103,7 @@ inline constexpr int kGatedRmsnormHadamardRowsPerCta = 16;
 // forward transform over each token's heads laid end to end. Sixteen rows per CTA are two
 // 1024-blocks of one token, so the launcher requires the per-token head count to be a multiple of
 // sixteen.
+template <bool Quantize = false>
 __launch_bounds__(kGatedRmsnormHadamardRowsPerCta* kWarpSize) __global__
     void gated_rmsnorm_hadamard_d128_kernel(const __nv_bfloat162* __restrict__ x,
                                             const __nv_bfloat162* __restrict__ weight,
@@ -106,7 +111,7 @@ __launch_bounds__(kGatedRmsnormHadamardRowsPerCta* kWarpSize) __global__
                                             const __nv_bfloat16* __restrict__ signs,
                                             __nv_bfloat16* __restrict__ out,
                                             std::int32_t heads_per_column, std::int64_t rows,
-                                            float eps) {
+                                            float eps, gguf::Q8Sink q8) {
     constexpr int kD               = kGatedRmsnormHadamardHeadDim;
     constexpr int kPairs           = kD / 2;
     constexpr int kMaxPairsPerLane = 4;
@@ -172,8 +177,11 @@ __launch_bounds__(kGatedRmsnormHadamardRowsPerCta* kWarpSize) __global__
         for (int j = 0; j < 8; ++j) { v[j] = 0.0f; }
     }
     if (active) {
-        hadamard_quarter_forward_store(v, signs + offset, out + column * width + offset,
-                                       transform[group], quarter, lane, [] { __syncthreads(); });
+        hadamard_quarter_forward_store<Quantize>(v, signs + offset, out + column * width + offset,
+                                                 transform[group], quarter, lane,
+                                                 [] { __syncthreads(); }, q8,
+                                                 static_cast<int>(column),
+                                                 static_cast<int>(offset));
     } else {
         __syncthreads();
         __syncthreads();
@@ -185,11 +193,12 @@ __launch_bounds__(kGatedRmsnormHadamardRowsPerCta* kWarpSize) __global__
 // input of a Hadamard-rotated checkpoint in one pass over the SwiGLU plane. One CTA of four warps
 // per (column, 1024-block) item; warp w computes the SwiGLU values of its quarter (rounded to BF16
 // as the two-op composition stores them) and the quarter transform writes the block.
+template <bool Quantize = false>
 __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
     void silu_mul_hadamard_quarter_kernel(const __nv_bfloat16* __restrict__ plane,
                                           const __nv_bfloat16* __restrict__ signs,
                                           __nv_bfloat16* __restrict__ out, std::int64_t items,
-                                          std::int32_t blocks_per_column) {
+                                          std::int32_t blocks_per_column, gguf::Q8Sink q8) {
     __shared__ HadamardQuarterShared shared;
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const int warp          = static_cast<int>(threadIdx.x) / kWarpSize;
@@ -210,19 +219,23 @@ __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
     float v[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) { v[j] = __bfloat162float(__float2bfloat16_rn(silu(g[j]) * u[j])); }
-    hadamard_quarter_forward_store(v, signs + block_base, out + column * width + block_base, shared,
-                                   warp, lane, [] { __syncthreads(); });
+    hadamard_quarter_forward_store<Quantize>(v, signs + block_base,
+                                             out + column * width + block_base, shared, warp, lane,
+                                             [] { __syncthreads(); }, q8,
+                                             static_cast<int>(column),
+                                             static_cast<int>(block_base));
 }
 
 // sigmoid_mul's BF16 product x * sigmoid(gate), then the forward transform: one CTA of four warps
 // per (column, 1024-block). out may alias x exactly; every warp reads its quarter before the first
 // barrier of the transform, and the block is written after it.
+template <bool Quantize = false>
 __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
     void sigmoid_mul_hadamard_quarter_kernel(const __nv_bfloat16* __restrict__ gate,
                                              const __nv_bfloat16* x,
                                              const __nv_bfloat16* __restrict__ signs,
                                              __nv_bfloat16* out, std::int64_t items,
-                                             std::int32_t blocks_per_column) {
+                                             std::int32_t blocks_per_column, gguf::Q8Sink q8) {
     __shared__ HadamardQuarterShared shared;
     const int lane          = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
     const int warp          = static_cast<int>(threadIdx.x) / kWarpSize;
@@ -246,8 +259,10 @@ __launch_bounds__(kHadamardQuarterWarps* kWarpSize) __global__
         v[j] = __bfloat162float(__float2bfloat16_rn(a[j] * sigmoid(g[j])));
     }
     const std::int64_t block_base = static_cast<std::int64_t>(block) * kHadamardTransformBlock;
-    hadamard_quarter_forward_store(v, signs + block_base, out + base, shared, warp, lane,
-                                   [] { __syncthreads(); });
+    hadamard_quarter_forward_store<Quantize>(v, signs + block_base, out + base, shared, warp, lane,
+                                             [] { __syncthreads(); }, q8,
+                                             static_cast<int>(column),
+                                             static_cast<int>(block_base));
 }
 
 // Rows of a Hadamard-rotated T2G128 table (a token embedding stored in the rotated basis) restored

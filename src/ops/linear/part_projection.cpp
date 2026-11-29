@@ -51,7 +51,7 @@ bool gguf_parts(const PartProjectionWeights& weights) {
 
 void project_parts(const Tensor& x, const PartProjectionWeights& weights,
                    std::span<Tensor* const> outputs, WorkspaceArena& workspace,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, const void* vector_input) {
     if (gguf_parts(weights)) {
         std::vector<GgufProduct> products;
         products.reserve(weights.parts.size());
@@ -62,7 +62,7 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
             product.row    = part.row;
             products.push_back(product);
         }
-        gguf_project(x, products, workspace, stream);
+        gguf_project(x, products, workspace, stream, vector_input);
         return;
     }
     const std::int32_t columns = x.ne[1];

@@ -1490,9 +1490,10 @@ PartGdnGeometry require_part_gdn(const PartProjectionWeights& weights) {
 }
 
 void part_gdn_project(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv,
-                      Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                      Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                      const void* vector_input = nullptr) {
     Tensor* const outputs[] = {&qkv, &z};
-    detail::project_parts(x, weights, outputs, workspace, stream);
+    detail::project_parts(x, weights, outputs, workspace, stream, vector_input);
 }
 
 } // namespace
@@ -1505,14 +1506,14 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(const PartProjectionWeights&
 }
 
 void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream) {
+                    WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input) {
     const PartGdnGeometry rows = require_part_gdn(weights);
     const std::int32_t cols    = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
     require_matrix(x, rows.hidden, cols, "x");
     require_matrix(qkv, rows.qkv, cols, "qkv");
     require_matrix(z, rows.z, cols, "z");
-    part_gdn_project(x, weights, qkv, z, workspace, stream);
+    part_gdn_project(x, weights, qkv, z, workspace, stream, vector_input);
 }
 
 std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(

@@ -73,8 +73,11 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *   caller-owned activation storage and may use private projection storage. There is no persistent
  *   state side effect.
  */
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for the weights: GGUF weights that read it take it instead of quantizing x. Other formats
+// ignore it.
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
-                   WorkspaceArena& ws, cudaStream_t stream);
+                   WorkspaceArena& ws, cudaStream_t stream, const void* vector_input = nullptr);
 
 /**
  * A16-only convenience form. Q4/Q8 and row-scaled FP8 retain their complete positive-T domain.
@@ -94,7 +97,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
  * linear_swiglu_pair_workspace_capacity_bytes().
  */
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,
-                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream);
+                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream,
+                   const void* vector_input = nullptr);
 
 [[nodiscard]] std::size_t linear_swiglu_pair_workspace_capacity_bytes(
     QType gate_qtype, QType up_qtype, std::int32_t rows, std::int32_t input_rows,

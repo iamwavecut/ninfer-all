@@ -7,6 +7,7 @@
 #include "ninfer/ops/weight_input.h"
 
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 
@@ -744,6 +745,99 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
     return failures;
 }
 
+// A non-null vector_input leaves h, g and beta word for word as they are without it, and holds
+// exactly the q8_1 vector activation gguf::quantize_vector_activation makes of that h, in the
+// planar or the transposed form, on the fused route and on the routes that quantize the h they
+// wrote; `rotated` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis.
+int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecutionView execution,
+                          bool rotated, bool transposed) {
+    constexpr float kEps               = 1.0e-6f;
+    const Geometry& geometry           = kQwen27;
+    const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
+    const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
+    std::vector<float> x(h_elements), norm_weight(geometry.hidden);
+    std::vector<float> a_weight(std::size_t(geometry.heads) * geometry.hidden),
+        b_weight(a_weight.size());
+    std::vector<float> a_log(geometry.heads), dt_bias(geometry.heads);
+    fill_uniform(x, seed, -1.0f, 1.0f);
+    fill_uniform(norm_weight, seed + 1, -0.2f, 0.2f);
+    fill_uniform(a_weight, seed + 2, -0.015f, 0.015f);
+    fill_uniform(b_weight, seed + 3, -0.015f, 0.015f);
+    fill_uniform(a_log, seed + 4, -2.0f, 1.0f);
+    fill_uniform(dt_bias, seed + 5, -1.0f, 1.0f);
+    std::vector<float> signs(geometry.hidden);
+    fill_uniform(signs, seed + 6, -1.0f, 1.0f);
+    for (float& sign : signs) sign = sign < 0.0f ? -1.0f : 1.0f;
+    // A zero block (d = 0) and one value far above the rest of its block.
+    std::fill(x.begin(), x.begin() + 32, 0.0f);
+    x[100] = 900.0f;
+    round_to_bf16(x);
+    round_to_bf16(norm_weight);
+    round_to_bf16(a_weight);
+    round_to_bf16(b_weight);
+    DeviceBuffer device_x = to_device(bf16_bits(x)), device_norm = to_device(bf16_bits(norm_weight)),
+                 device_a = to_device(bf16_bits(a_weight)), device_b = to_device(bf16_bits(b_weight)),
+                 device_a_log = to_device(a_log), device_dt_bias = to_device(dt_bias),
+                 device_signs = to_device(bf16_bits(signs));
+    DeviceBuffer h_plain(h_elements * 2), g_plain(control_elements * 4),
+        beta_plain(control_elements * 4), h_vector(h_elements * 2), g_vector(control_elements * 4),
+        beta_vector(control_elements * 4);
+    const std::size_t q8_bytes = ops::gguf::vector_activation_bytes(geometry.hidden, tokens);
+    GuardedDeviceBuffer q8(q8_bytes);
+    DeviceBuffer q8_reference(q8_bytes);
+    q8.fill(0xff);
+    Tensor tx(device_x.p, DType::BF16, {geometry.hidden, tokens}),
+        tn(device_norm.p, DType::BF16, {geometry.hidden}),
+        ta(device_a_log.p, DType::FP32, {geometry.heads}),
+        td(device_dt_bias.p, DType::FP32, {geometry.heads});
+    Tensor thp(h_plain.p, DType::BF16, {geometry.hidden, tokens}),
+        tgp(g_plain.p, DType::FP32, {geometry.heads, tokens}),
+        tbp(beta_plain.p, DType::FP32, {geometry.heads, tokens});
+    Tensor thv(h_vector.p, DType::BF16, {geometry.hidden, tokens}),
+        tgv(g_vector.p, DType::FP32, {geometry.heads, tokens}),
+        tbv(beta_vector.p, DType::FP32, {geometry.heads, tokens});
+    const auto wa = bf16_weight(device_a.p, geometry.heads, geometry.hidden);
+    const auto wb = bf16_weight(device_b.p, geometry.heads, geometry.hidden);
+    const auto capacity =
+        std::max<std::size_t>(ops::gdn_norm_gating_proj_workspace_capacity_bytes(
+                                  geometry.heads, geometry.hidden, tokens, tokens),
+                              256);
+    DeviceBuffer scratch(capacity);
+    WorkspaceArena workspace(DeviceSpan{scratch.p, capacity});
+    const Tensor ts(device_signs.p, DType::BF16, {geometry.hidden});
+    const auto run = [&](Tensor& h, Tensor& g, Tensor& beta, void* vector_input) {
+        if (rotated) {
+            ops::gdn_norm_gating_proj_rotated(tx, tn, kEps, wa, wb, ta, td, ts, workspace, h, g,
+                                              beta, execution, vector_input, transposed);
+        } else {
+            ops::gdn_norm_gating_proj(tx, tn, kEps, wa, wb, ta, td, workspace, h, g, beta,
+                                      execution, vector_input, transposed);
+        }
+    };
+    run(thp, tgp, tbp, nullptr);
+    ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(h_plain.p),
+                                          geometry.hidden, tokens, nullptr, q8_reference.p,
+                                          execution.stream, transposed);
+    run(thv, tgv, tbv, q8.data());
+    cuda_synchronize(execution.stream);
+    const std::string label = std::string(rotated ? "gdn_norm_gating_proj_rotated"
+                                                  : "gdn_norm_gating_proj") +
+                              " vector input T=" + std::to_string(tokens) +
+                              (transposed ? " transposed" : "");
+    int failures = verify_exact((label + " h").c_str(), from_device<std::uint16_t>(h_vector, h_elements),
+                                from_device<std::uint16_t>(h_plain, h_elements));
+    failures += verify_exact((label + " g").c_str(),
+                             from_device<std::uint32_t>(g_vector, control_elements),
+                             from_device<std::uint32_t>(g_plain, control_elements));
+    failures += verify_exact((label + " beta").c_str(),
+                             from_device<std::uint32_t>(beta_vector, control_elements),
+                             from_device<std::uint32_t>(beta_plain, control_elements));
+    failures += verify_exact((label + " q8").c_str(), from_device<std::uint8_t>(q8.data(), q8_bytes),
+                             from_device<std::uint8_t>(q8_reference, q8_bytes));
+    failures += q8.verify_guards(label + " q8 guards");
+    return failures;
+}
+
 int main() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
@@ -805,6 +899,16 @@ int main() {
 
     for (int tokens : {1, 2, 3, 8, 14, 15, 28, 29, 64, 200, 1024})
         failures += run_rotated_norm_case(tokens, 0x9000u + tokens, norm_execution);
+    // T 1 and 2 take the fused route's one- and two-token tiles, 3 and 8 its two-token tile with a
+    // partial last one, 64 a route that quantizes the h it wrote.
+    for (int tokens : {1, 2, 3, 8, 64}) {
+        for (const bool rotated : {false, true}) {
+            for (const bool transposed : {false, true}) {
+                failures += run_vector_input_case(tokens, 0x9400u + tokens, norm_execution,
+                                                  rotated, transposed);
+            }
+        }
+    }
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating_proj correctness\n";
     return failures == 0 ? 0 : 1;

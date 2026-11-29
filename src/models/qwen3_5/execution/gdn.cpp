@@ -116,12 +116,14 @@ std::size_t gdn_record_workspace_bytes(const GdnParameters& parameters, const Gd
 }
 
 void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis) {
+                    WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis,
+                    const void* vector_input) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
     if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
-        ops::gdn_input_proj(x, *parts, qkv, z, workspace, stream);
+        ops::gdn_input_proj(x, *parts, qkv, z, workspace, stream,
+                            x.data == hidden.data ? vector_input : nullptr);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj(x, pair->first, pair->second, qkv, z, pair->policy, workspace, stream);
@@ -134,22 +136,24 @@ void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tenso
 InputBasis gdn_norm_control(const Tensor& residual, const Tensor& norm, float epsilon,
                             const GdnParameters& parameters, Tensor& hidden, Tensor& g,
                             Tensor& beta, WorkspaceArena& workspace,
-                            DeviceExecutionView execution) {
+                            DeviceExecutionView execution, void* vector_input, bool transposed) {
     const Tensor& signs = projection_signs(parameters.projection);
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.control)) {
         if (rotated(signs)) {
             ops::gdn_norm_gating_proj_rotated(residual, norm, epsilon, pair->first, pair->second,
                                               parameters.a_log, parameters.dt_bias, signs,
-                                              workspace, hidden, g, beta, execution);
+                                              workspace, hidden, g, beta, execution, vector_input,
+                                              transposed);
             return InputBasis::Rotated;
         }
         ops::gdn_norm_gating_proj(residual, norm, epsilon, pair->first, pair->second,
                                   parameters.a_log, parameters.dt_bias, workspace, hidden, g, beta,
-                                  execution);
+                                  execution, vector_input, transposed);
     } else {
         const auto& single = std::get<LinearParameters>(parameters.control);
         ops::gdn_norm_gating_proj(residual, norm, epsilon, single.weight, parameters.a_log,
-                                  parameters.dt_bias, workspace, hidden, g, beta, execution);
+                                  parameters.dt_bias, workspace, hidden, g, beta, execution,
+                                  rotated(signs) ? nullptr : vector_input, transposed);
     }
     return InputBasis::Primal;
 }

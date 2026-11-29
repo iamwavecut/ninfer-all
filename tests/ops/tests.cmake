@@ -20,6 +20,7 @@ set(ninfer_op_tests
   moe_expert_prefetch
   rmsnorm
   rmsnorm_pack_tail
+  rmsnorm_quantize
   gated_rmsnorm
   l2norm
   gated_delta_net

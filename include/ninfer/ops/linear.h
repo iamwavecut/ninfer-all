@@ -104,9 +104,12 @@ namespace ninfer::ops {
  * @param[in] policy Permitted private activation-compute profiles.
  * @param[in,out] workspace Caller-owned transient arena.
  * @param[in] stream CUDA stream on which execution is enqueued.
+ * @param[in] vector_input When given, x's GGUF q8_1 vector activation in the form
+ * gguf_vector_input names for `w`: a GGUF weight that reads it takes it instead of quantizing x.
+ * Other formats ignore it.
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-            WorkspaceArena& workspace, cudaStream_t stream);
+            WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input = nullptr);
 
 /**
  * @brief Applies the A16-only form of the bias-free matrix projection.
@@ -147,5 +150,14 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
 
 // LinearShareUnits (ninfer/ops/linear_policy.h) of a `format` matrix.
 [[nodiscard]] LinearShareUnits linear_share_units(QType format) noexcept;
+
+// The GGUF q8_1 vector activation of its input that a product of `w` over `tokens` columns reads
+// when the op producing the input writes it (ops::rmsnorm_quantize, gdn_norm_gating_proj, the
+// Hadamard producers): the `vector_input` of linear, linear_add, linear_swiglu and the input
+// projections' part forms. None for a product that quantizes its own (not GGUF, an input gather,
+// a width past its vector kernel, the sm_70 route); otherwise the planar form or PTQ1_0's
+// transposed one (gguf::vector_activation_transposed).
+enum class GgufVectorInput { None, Planar, Transposed };
+[[nodiscard]] GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens);
 
 } // namespace ninfer::ops

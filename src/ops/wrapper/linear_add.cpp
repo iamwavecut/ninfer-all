@@ -226,7 +226,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, Workspac
 }
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPolicy policy,
-                WorkspaceArena& ws, cudaStream_t stream) {
+                WorkspaceArena& ws, cudaStream_t stream, const void* vector_input) {
     validate_policy(policy);
     const std::int32_t t = x.ne[1];
     if (t <= 0) { throw std::invalid_argument("linear_add: T must be positive"); }
@@ -237,7 +237,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     if (is_gguf(w.qtype)) {
-        detail::gguf_linear_add(x, w, residual_out, ws, stream);
+        detail::gguf_linear_add(x, w, residual_out, ws, stream, vector_input);
         return;
     }
 

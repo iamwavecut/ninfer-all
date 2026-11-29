@@ -390,6 +390,44 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         check(cudaDeviceSynchronize(), "linear_swiglu pair");
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         failures += run_check("swiglu pair T=" + std::to_string(t), to_float(host), swiglu);
+
+        // A product handed x's vector activation (the q8 form a norm writes beside x, in the form
+        // the product reads) computes the bits it computes from x.
+        if (const auto form = ops::gguf_vector_input(gate, t); form != ops::GgufVectorInput::None) {
+            DeviceBuffer q8(ops::gguf::vector_activation_bytes(kK, t));
+            ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), kK, t,
+                                                  nullptr, q8.p, nullptr,
+                                                  form == ops::GgufVectorInput::Transposed);
+            const auto same = [&](const std::string& label, const auto& run) {
+                std::vector<__nv_bfloat16> without(host.size()), with(host.size());
+                for (const bool quantized : {false, true}) {
+                    out_device.copy_from_host(residual.data(),
+                                              residual.size() * sizeof(__nv_bfloat16));
+                    run(quantized ? q8.p : nullptr);
+                    check(cudaDeviceSynchronize(), label.c_str());
+                    out_device.copy_to_host((quantized ? with : without).data(),
+                                            host.size() * sizeof(__nv_bfloat16));
+                }
+                if (std::memcmp(with.data(), without.data(), with.size() * sizeof(with[0])) != 0) {
+                    std::cerr << "FAIL " << c.name << " " << label << " T=" << t
+                              << ": the vector input changes the product\n";
+                    ++failures;
+                }
+            };
+            same("linear vector input", [&](const void* q) {
+                ops::linear(x, gate, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("linear_add vector input", [&](const void* q) {
+                ops::linear_add(x, gate, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("swiglu vector input", [&](const void* q) {
+                ops::linear_swiglu(x, both, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("swiglu pair vector input", [&](const void* q) {
+                ops::linear_swiglu(x, gate, up, out, ops::LinearPolicy::A16Only, workspace, nullptr,
+                                   q);
+            });
+        }
     }
     // The planned capacity covers every call; the slack above it only keeps a shortfall from
     // aborting the numerical checks before this one reports it.

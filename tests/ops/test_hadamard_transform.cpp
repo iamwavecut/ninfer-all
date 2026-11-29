@@ -8,6 +8,7 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_fp16.h>
 
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -209,6 +211,35 @@ int run_round_trip(std::int32_t k, std::int64_t columns, std::uint32_t seed) {
                              /*gross_relative_to_max_reference*/ 2.0 * kBf16GrossRelativeFloor});
 }
 
+// A producer handed a q8 activation (`run(vector_input, transposed)`, which writes `out` again)
+// stores the same out and, beside it, the bytes gguf::quantize_vector_activation writes from that
+// out, in the planar and the transposed form.
+int check_vector_input(const std::string& label, const void* out, std::int32_t width,
+                       std::int64_t columns, const std::function<void(void*, bool)>& run,
+                       cudaStream_t stream) {
+    const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(columns);
+    const auto columns32    = static_cast<int>(columns);
+    const std::size_t bytes = ops::gguf::vector_activation_bytes(width, columns32);
+    const auto before       = from_device<std::uint16_t>(out, count);
+    int failures            = 0;
+    for (const bool transposed : {false, true}) {
+        const std::string form = label + (transposed ? " q8 transposed" : " q8");
+        GuardedDeviceBuffer q8(bytes);
+        q8.fill(0xff);
+        DeviceBuffer reference(bytes);
+        run(q8.data(), transposed);
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(out), width,
+                                              columns32, nullptr, reference.p, stream, transposed);
+        cuda_synchronize(stream);
+        failures += verify_exact((form + " keeps out").c_str(),
+                                 from_device<std::uint16_t>(out, count), before);
+        failures += verify_exact(form.c_str(), from_device<std::uint8_t>(q8.data(), bytes),
+                                 from_device<std::uint8_t>(reference, bytes));
+        failures += q8.verify_guards(form + " guards");
+    }
+    return failures;
+}
+
 // silu(gate) * up rounded to BF16, then the forward transform: the composition's definition.
 int run_silu_mul_case(std::int32_t width, std::int64_t columns, bool replay, std::uint32_t seed) {
     const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(columns);
@@ -262,6 +293,12 @@ int run_silu_mul_case(std::int32_t width, std::int64_t columns, bool replay, std
     failures +=
         verify_exact((label + " preserves signs").c_str(),
                      from_device<std::uint16_t>(device_signs, sign_words.size()), sign_words);
+    failures += check_vector_input(
+        label, output.data(), width, columns,
+        [&](void* q8, bool transposed) {
+            ops::silu_mul_hadamard(plane_tensor, sign_tensor, out, device.stream, q8, transposed);
+        },
+        device.stream);
     return failures;
 }
 
@@ -320,6 +357,13 @@ int run_rmsnorm_hadamard_case(std::int32_t width, std::int64_t columns, bool uni
                                            from_device<std::uint16_t>(fused.data(), count),
                                            device_words(composed, count));
     failures += fused.verify_guards(label + " guards");
+    failures += check_vector_input(
+        label, fused.data(), width, columns,
+        [&](void* q8, bool transposed) {
+            ops::rmsnorm_hadamard(tx, tw, 1.0e-6F, unit_offset, ts, tf, device.stream, q8,
+                                  transposed);
+        },
+        device.stream);
     return failures;
 }
 
@@ -361,6 +405,13 @@ int run_gated_rmsnorm_hadamard_case(std::int32_t heads, std::int64_t columns, st
                                 from_device<std::uint16_t>(fused.data(), count),
                                 device_words(composed, count));
     failures += fused.verify_guards(label + " guards");
+    failures += check_vector_input(
+        label, fused.data(), width, columns,
+        [&](void* q8, bool transposed) {
+            ops::gated_rmsnorm_hadamard(tx, tw, tz, 1.0e-6F, ts, tf, device.stream, q8,
+                                        transposed);
+        },
+        device.stream);
     return failures;
 }
 
@@ -397,7 +448,15 @@ int run_sigmoid_mul_hadamard_case(std::int32_t width, std::int64_t columns, bool
     int failures =
         verify_exact((label + " matches the composition").c_str(),
                      from_device<std::uint16_t>(result, count), device_words(composed, count));
-    if (!in_place) failures += fused.verify_guards(label + " guards");
+    if (!in_place) {
+        failures += fused.verify_guards(label + " guards");
+        failures += check_vector_input(
+            label, fused.data(), width, columns,
+            [&](void* q8, bool transposed) {
+                ops::sigmoid_mul_hadamard(tg, tx, ts, tf, device.stream, q8, transposed);
+            },
+            device.stream);
+    }
     return failures;
 }
 

@@ -8,6 +8,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
@@ -1600,11 +1601,26 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                             ops::attn_input_proj_fused_rmsnorm_int8_eligible(
                                 single->weight, single->policy, T);
     Tensor h;
+    void* vector_input       = nullptr;
+    const auto input_form    = vector_input_form(p.projection, T);
+    const bool input_lanes   = input_form == ops::GgufVectorInput::Transposed;
     if (!fused_nvfp4 && !fused_int8) {
         h = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), T);
+        // GGUF parts read the q8 activation the norm writes beside h, in the basis they read.
+        if (input_form != ops::GgufVectorInput::None &&
+            (input_basis == InputBasis::Rotated ||
+             ops::rmsnorm_quantize_supported(w.input_norm, true, false))) {
+            vector_input = work_.alloc_bytes(ops::gguf::vector_activation_bytes(
+                                                 dimension(config_.hidden_size), T))
+                               .data;
+        }
     }
     if (input_basis == InputBasis::Rotated) {
-        ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s);
+        ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s,
+                              vector_input, input_lanes);
+    } else if (vector_input != nullptr) {
+        ops::rmsnorm_quantize(x, w.input_norm, config_.rms_norm_eps, true, nullptr, h,
+                              vector_input, dimension(config_.hidden_size), s, input_lanes);
     } else if (!fused_nvfp4 && !fused_int8) {
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
     }
@@ -1630,7 +1646,8 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                                 single->weight, q_flat, gate_flat, k_flat, v_flat,
                                                 single->policy, work_, s);
     } else {
-        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis);
+        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis,
+                             vector_input);
     }
 
     const auto results = workspace::text_attention_results(work_, config, T);
@@ -1754,8 +1771,16 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     const bool wide = wide_residual_verification(ph, row_width(T), row_width(T));
     Tensor gated    = a.view({dimension(config.attention->query_width()), T});
     if (rotated_output) {
-        ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
-        project_residual(gated, p.output, x, InputBasis::Rotated, wide);
+        // A GGUF output projection reads the q8 activation the gate writes beside its output.
+        const auto form = residual_partial_ == nullptr ? ops::gguf_vector_input(p.output.weight, T)
+                                                       : ops::GgufVectorInput::None;
+        void* output_vector =
+            form == ops::GgufVectorInput::None
+                ? nullptr
+                : work_.alloc_bytes(ops::gguf::vector_activation_bytes(gated.ne[0], T)).data;
+        ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s, output_vector,
+                                  form == ops::GgufVectorInput::Transposed);
+        project_residual(gated, p.output, x, InputBasis::Rotated, wide, output_vector);
         return;
     }
     project_residual(gated, p.output, x, InputBasis::Primal, wide);
@@ -1789,9 +1814,10 @@ void TextContext::attn_merge_output(const BlockParameters& w, Tensor& x,
 }
 
 void TextContext::project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
-                                   InputBasis basis, bool wide_verification) {
+                                   InputBasis basis, bool wide_verification,
+                                   const void* vector_input) {
     if (residual_partial_ == nullptr) {
-        project_add(input, p, x, work_, ctx_.stream, basis, wide_verification);
+        project_add(input, p, x, work_, ctx_.stream, basis, wide_verification, vector_input);
         return;
     }
     auto scope     = work_.scope();
@@ -1811,8 +1837,18 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor h           = control.hidden;
     Tensor g           = control.g;
     Tensor beta        = control.beta;
-    const InputBasis projection_basis = gdn_norm_control(x, w.input_norm, config.rms_norm_eps, p,
-                                                         h, g, beta, work_, ctx_.execution_view());
+    // A decode or prompt call's GGUF parts read the q8 activation the norm writes beside h.
+    void* vector_input    = nullptr;
+    const auto input_form = vector_input_form(p.projection, T);
+    if (ph != Phase::Verify && &config == &config_ && input_form != ops::GgufVectorInput::None) {
+        vector_input =
+            work_.alloc_bytes(ops::gguf::vector_activation_bytes(dimension(config_.hidden_size), T))
+                .data;
+    }
+    const InputBasis projection_basis =
+        gdn_norm_control(x, w.input_norm, config.rms_norm_eps, p, h, g, beta, work_,
+                         ctx_.execution_view(), vector_input,
+                         input_form == ops::GgufVectorInput::Transposed);
     if (&config != &config_) {
         const auto heads     = static_cast<std::size_t>(config.gdn->linear_num_value_heads);
         const auto all_heads = static_cast<std::size_t>(config_.gdn->linear_num_value_heads);
@@ -1882,7 +1918,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     } else {
         Tensor qkv    = workspace::gdn_prefill_conv(work_, config, T);
         Tensor z_flat = z.view({dimension(config.gdn->value_width()), T});
-        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis);
+        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, vector_input);
         const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
         if (!active_segments_.empty()) {
             for (const SegmentBinding& segment : active_segments_) {
@@ -2046,15 +2082,33 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     .view({dimension(config.gdn->linear_value_head_dim),
                            dimension(config.gdn->linear_num_value_heads), T});
     Tensor normalized = on.view({dimension(config.gdn->value_width()), T});
+    // A GGUF output projection reads the q8 activation the norm writes beside its output.
+    const auto output_form = residual_partial_ == nullptr
+                                 ? ops::gguf_vector_input(p.output.weight, T)
+                                 : ops::GgufVectorInput::None;
+    const bool output_lanes = output_form == ops::GgufVectorInput::Transposed;
+    void* output_vector     = nullptr;
     if (rotated(p.output.hadamard_signs)) {
+        if (output_form != ops::GgufVectorInput::None) {
+            output_vector =
+                work_.alloc_bytes(ops::gguf::vector_activation_bytes(normalized.ne[0], T)).data;
+        }
         ops::gated_rmsnorm_hadamard(o, p.norm, z, config.rms_norm_eps, p.output.hadamard_signs,
-                                    normalized, s);
-        project_residual(normalized, p.output, x, InputBasis::Rotated, false);
+                                    normalized, s, output_vector, output_lanes);
+        project_residual(normalized, p.output, x, InputBasis::Rotated, false, output_vector);
         return;
     }
-    ops::gated_rmsnorm(o, p.norm, z, ops::GateActivation::Silu, config.rms_norm_eps, on, s);
+    if (output_form != ops::GgufVectorInput::None &&
+        ops::rmsnorm_quantize_supported(p.norm, false, true)) {
+        output_vector =
+            work_.alloc_bytes(ops::gguf::vector_activation_bytes(normalized.ne[0], T)).data;
+        ops::rmsnorm_quantize(o, p.norm, config.rms_norm_eps, false, &z, on, output_vector,
+                              normalized.ne[0], s, output_lanes);
+    } else {
+        ops::gated_rmsnorm(o, p.norm, z, ops::GateActivation::Silu, config.rms_norm_eps, on, s);
+    }
     project_residual(normalized, p.output, x, InputBasis::Primal,
-                     wide_residual_verification(ph, row_width(T), row_width(T)));
+                     wide_residual_verification(ph, row_width(T), row_width(T)), output_vector);
 }
 
 ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
@@ -2067,11 +2121,19 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
                            const ops::SparseMoeHints& hints) {
     const TextConfig& config = layer_config();
     Tensor h                 = workspace::post_mixer_hidden(work_, config, x.ne[1]);
+    // A GGUF Dense gate_up reads the q8 activation the norm writes beside h.
+    const auto input_form  = residual_partial_ == nullptr ? ffn_vector_input(weights.ffn, x.ne[1])
+                                                          : ops::GgufVectorInput::None;
+    const bool input_lanes = input_form == ops::GgufVectorInput::Transposed;
     if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
+        void* vector_input =
+            input_form == ops::GgufVectorInput::None
+                ? nullptr
+                : work_.alloc_bytes(ops::gguf::vector_activation_bytes(h.ne[0], x.ne[1])).data;
         ops::rmsnorm_hadamard(x, weights.post_attention_norm, config.rms_norm_eps, true, *signs, h,
-                              ctx_.stream);
+                              ctx_.stream, vector_input, input_lanes);
         ffn(h, weights.ffn, x, hints, work_, ctx_.stream, false, phase == Phase::Verify,
-            InputBasis::Rotated, false, experts_, nullptr, residual_partial_);
+            InputBasis::Rotated, false, experts_, nullptr, residual_partial_, vector_input);
         return;
     }
     // The integer gate_up route normalises while it quantises, so the BF16 normed row never exists:
@@ -2097,9 +2159,17 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
             InputBasis::Primal, wide, experts_, &norm, nullptr);
         return;
     }
-    ops::rmsnorm(x, weights.post_attention_norm, config.rms_norm_eps, true, h, ctx_.stream);
+    void* vector_input = nullptr;
+    if (input_form != ops::GgufVectorInput::None &&
+        ops::rmsnorm_quantize_supported(weights.post_attention_norm, true, false)) {
+        vector_input = work_.alloc_bytes(ops::gguf::vector_activation_bytes(h.ne[0], x.ne[1])).data;
+        ops::rmsnorm_quantize(x, weights.post_attention_norm, config.rms_norm_eps, true, nullptr, h,
+                              vector_input, h.ne[0], ctx_.stream, input_lanes);
+    } else {
+        ops::rmsnorm(x, weights.post_attention_norm, config.rms_norm_eps, true, h, ctx_.stream);
+    }
     ffn(h, weights.ffn, x, hints, work_, ctx_.stream, false, phase == Phase::Verify,
-        InputBasis::Primal, wide, experts_, nullptr, residual_partial_);
+        InputBasis::Primal, wide, experts_, nullptr, residual_partial_, vector_input);
 }
 
 void TextContext::embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream) {

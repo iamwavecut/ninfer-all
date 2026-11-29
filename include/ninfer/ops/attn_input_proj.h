@@ -175,11 +175,13 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
  * Part form: query, gate, key and value are parts (see PartProjectionWeights; outputs 0 = q,
  * 1 = gate, 2 = k, 3 = v). GGUF parents, each block type its own, project through the GGUF linear
  * routes against one q8_1 quantization of x per activation layout; BF16 and row-split Q4/Q5/Q6/Q8
- * parts each through Linear.
+ * parts each through Linear. `vector_input`, when given, is x's GGUF q8_1 vector activation in the
+ * form ops::gguf_vector_input names for every part: GGUF parts that read it take it instead of
+ * quantizing x.
  */
 void attn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, WorkspaceArena& workspace,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const void* vector_input = nullptr);
 
 [[nodiscard]] std::size_t attn_input_proj_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);

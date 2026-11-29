@@ -60,10 +60,10 @@ struct GgufShape {
 
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
-// (gguf::quantize_vector_activation of x without a gather, not transposed) passes it as
-// `quantized_x`; up to the products' gguf::vector_columns the products without a gather then read
-// it instead of a new one, except those that read a transposed activation
-// (gguf::vector_activation_transposed).
+// (gguf::quantize_vector_activation of x without a gather, transposed where
+// gguf::vector_activation_transposed says so for the first product's type at T) passes it as
+// `quantized_x`; up to the products' gguf::vector_columns the products without a gather that read
+// that form then read it instead of a new one.
 void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                   WorkspaceArena& workspace, cudaStream_t stream,
                   const void* quantized_x = nullptr);
@@ -85,16 +85,21 @@ struct GgufVectorProduct {
 void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
                          cudaStream_t stream);
 
+// `quantized_x`: x's vector activation, as gguf_project takes it.
 void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const void* quantized_x = nullptr);
+// `quantized_x`: x's vector activation, as gguf_project takes it.
 void gguf_linear_add(const Tensor& x, const Weight& w, Tensor& residual,
-                     WorkspaceArena& workspace, cudaStream_t stream);
+                     WorkspaceArena& workspace, cudaStream_t stream,
+                     const void* quantized_x = nullptr);
 
 // out = act(gate x) * (up x), act SiLU unless `activation` says GELU (tanh). `up` null means
 // `gate` is one [gate; up] parent of 2 * out rows.
+// `quantized_x`: x's vector activation, as gguf_project takes it.
 void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& out,
                  WorkspaceArena& workspace, cudaStream_t stream,
-                 gguf::GateActivation activation = gguf::GateActivation::Silu);
+                 gguf::GateActivation activation = gguf::GateActivation::Silu,
+                 const void* quantized_x = nullptr);
 // `up` null: `gate` is the one [gate; up] parent.
 [[nodiscard]] std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* up,
                                                       std::int32_t min_tokens,

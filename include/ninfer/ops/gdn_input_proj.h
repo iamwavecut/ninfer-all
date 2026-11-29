@@ -325,8 +325,12 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
 [[nodiscard]] std::size_t gdn_input_proj_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
 
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for every part (gdn_norm_gating_proj writes it): GGUF parts that read it take it instead
+// of quantizing x.
 void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream);
+                    WorkspaceArena& workspace, cudaStream_t stream,
+                    const void* vector_input = nullptr);
 
 [[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,

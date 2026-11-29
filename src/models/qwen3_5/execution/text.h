@@ -355,9 +355,11 @@ private:
                    : config_;
     }
     // A mixer's output projection: added to the residual, or in a tensor-parallel pass written to
-    // the rank's FP32 partial, which the exchange adds.
+    // the rank's FP32 partial, which the exchange adds. `vector_input`: input's GGUF q8_1 vector
+    // activation in the form ops::gguf_vector_input names, which the residual projection reads.
     void project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
-                          InputBasis basis, bool wide_verification);
+                          InputBasis basis, bool wide_verification,
+                          const void* vector_input = nullptr);
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;

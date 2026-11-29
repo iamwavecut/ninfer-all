@@ -5,6 +5,7 @@
 #include "ops/common/math.cuh"
 #include "core/pdl.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cuda_bf16.h>
 
@@ -34,14 +35,28 @@ __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weig
     return value;
 }
 
+// The q8 activation a normed output also lands in (gguf::Q8Sink): the output read as
+// [k, out.numel() / k] columns, the bytes gguf::quantize_vector_activation would write from the
+// stored BF16 output. Output pair `pair` of row `row` (d values a row) is element (row d + 2 pair)
+// of the activation. The 16 lanes of each half of the warp hold the 16 pairs of one 32-value
+// block (every route that writes q8 lays its pairs out so).
+__device__ __forceinline__ void rms_store_q8(const gguf::Q8Sink& q8, __nv_bfloat162 value,
+                                             std::int64_t row, int d, int pair) {
+    const std::int64_t at = row * d + 2 * pair;
+    const float2 v        = __bfloat1622float2(value);
+    q8.pair(v.x, v.y, static_cast<int>(at % q8.k), static_cast<int>(at / q8.k));
+}
+
 // Fast geometry for D in {64, 128, 192, 256}. One warp owns one row, keeps the input in
 // registers, and uses only warp shuffles for the reduction. Block is a scheduling choice rather
-// than part of the row geometry.
-template <RmsEpilogue Epilogue, int Block, bool Prefetch, int FixedD = 0>
+// than part of the row geometry. Quantize also writes the output's q8 form (gguf::Q8Sink; D a
+// multiple of 64, so that every lane holds a pair of each trip).
+template <RmsEpilogue Epilogue, int Block, bool Prefetch, int FixedD = 0, bool Quantize = false>
 __launch_bounds__(Block) __global__
     void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                     const __nv_bfloat162* z, __nv_bfloat162* out,
-                                    std::int32_t input_d, std::int64_t rows, float eps) {
+                                    std::int32_t input_d, std::int64_t rows, float eps,
+                                    gguf::Q8Sink q8) {
     pdl::enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
@@ -94,9 +109,11 @@ __launch_bounds__(Block) __global__
             const float2 wf = __bfloat1622float2(w_pair);
             float2 zf{0.0f, 0.0f};
             if constexpr (rms_has_gate(Epilogue)) { zf = __bfloat1622float2(z_pair); }
-            out[row_base + pair] =
+            const __nv_bfloat162 value =
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
+            out[row_base + pair] = value;
+            if constexpr (Quantize) { rms_store_q8(q8, value, row, d, pair); }
         }
     }
 }
@@ -147,11 +164,15 @@ __launch_bounds__(Block) __global__
 
 // Fast geometry for wide rows. One CTA owns one row and keeps up to MaxPairsPerThread BF16x2
 // values per lane. The launcher admits only widths evenly divisible by the CTA vector span.
-template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, bool Prefetch, int FixedD = 0>
+// Quantize also writes the output's q8 form (gguf::Q8Sink): a trip's pairs are 32 consecutive ones
+// a warp.
+template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, bool Prefetch, int FixedD = 0,
+          bool Quantize = false>
 __launch_bounds__(Block) __global__
     void rmsnorm_cta_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                    const __nv_bfloat162* z, __nv_bfloat162* out,
-                                   std::int32_t input_d, std::int64_t rows, float eps) {
+                                   std::int32_t input_d, std::int64_t rows, float eps,
+                                   gguf::Q8Sink q8) {
     pdl::enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
@@ -208,9 +229,11 @@ __launch_bounds__(Block) __global__
             const float2 wf = __bfloat1622float2(w_pair);
             float2 zf{0.0f, 0.0f};
             if constexpr (rms_has_gate(Epilogue)) { zf = __bfloat1622float2(z_pair); }
-            out[row_base + pair] =
+            const __nv_bfloat162 value =
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
+            out[row_base + pair] = value;
+            if constexpr (Quantize) { rms_store_q8(q8, value, row, d, pair); }
         }
     }
 }

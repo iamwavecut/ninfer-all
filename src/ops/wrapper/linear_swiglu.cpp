@@ -164,14 +164,15 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 }
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
-                   WorkspaceArena& ws, cudaStream_t stream) {
+                   WorkspaceArena& ws, cudaStream_t stream, const void* vector_input) {
     validate_policy(policy);
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t   = x.ne[1];
     if (is_gguf(gate_up_weight.qtype)) {
-        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream);
+        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
+                            gguf::GateActivation::Silu, vector_input);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -300,10 +301,12 @@ bool fp32_pair(QType gate, QType up) {
 } // namespace
 
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,
-                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream) {
+                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream,
+                   const void* vector_input) {
     validate_policy(policy);
     if (is_gguf(gate_weight.qtype) && is_gguf(up_weight.qtype)) {
-        detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream);
+        detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream,
+                            gguf::GateActivation::Silu, vector_input);
         return;
     }
     if (!fp32_pair(gate_weight.qtype, up_weight.qtype)) {
