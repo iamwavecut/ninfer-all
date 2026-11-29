@@ -99,6 +99,17 @@ sums](flint.md#f16-activation-sums)).
   Inkling 2 at 211.5, against 167.8-181.5 and 79.4-81.5 on either kernel and 78.7 on the vector
   kernels before wide calls had the CPU share ([host experts at up to 64
   requests](performance.md#gemma-4-flint-and-inkling-2-with-host-experts-at-up-to-64-requests)).
+- **Activations from their producers.** In a Qwen3.5-core call of up to eight columns, the kernel
+  that produces a GGUF product's input (the RMSNorm, the fused Hadamard rotations of Bonsai's
+  rotated rows, the SiLU and sigmoid gates, the GDN gating) writes its `q8_1` form, and the product
+  reads it without a separate quantization launch. The kernels compute `d = amax / 127` and the
+  codes `round(x / d)` without a division, by a correctly rounded reciprocal and one FMA
+  correction, which gives the division's bits for every BF16 input (`ninfer_q8_1_value_test` checks
+  every pair of BF16 values; magnitudes below 2^-112 keep the division). The RMSNorm of a 5,120-wide
+  row splits its `q8_1` stores over five CTAs: on an RTX 5090 it takes 1.55 µs, against 1.04 µs
+  plus 0.88 µs for the separate quantization. Single-request decode on an RTX 5090 went from 183.3
+  to 189.0-189.1 tok/s for Ternary Bonsai 2.5 27B (`PTQ1_0`) and from 104.8-104.9 to 105.3-105.4
+  for the GSQ-RCO IQ3_S Qwen3.8-27B, both orders of an A/B, with the same greedy tokens.
 - **Token table** rows are dequantized exactly; a Bonsai table of `PTQ1_0` rows, stored rotated,
   is restored by its Hadamard signs as it is gathered.
 

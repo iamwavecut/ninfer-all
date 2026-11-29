@@ -9,10 +9,14 @@ namespace ninfer::models::qwen3_5::execution {
 [[nodiscard]] std::size_t
 attention_projection_workspace_bytes(const AttentionParameters& parameters, std::int32_t first,
                                      std::int32_t last);
+// `vector_input`: hidden's GGUF q8_1 vector activation in the form vector_input_form names for the
+// projection (ops::rmsnorm_quantize or rmsnorm_hadamard wrote it), read where `basis` leaves hidden
+// as it is.
 void attention_projection(const Tensor& hidden, const AttentionParameters& parameters,
                           Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
                           WorkspaceArena& workspace, cudaStream_t stream,
-                          InputBasis basis = InputBasis::Primal);
+                          InputBasis basis = InputBasis::Primal,
+                          const void* vector_input = nullptr);
 
 void text_rope(const Tensor& positions, const RopeConfig& config, const ops::RopeYarn& yarn,
                Tensor& query, cudaStream_t stream);

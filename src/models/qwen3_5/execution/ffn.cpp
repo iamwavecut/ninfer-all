@@ -11,7 +11,9 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/silu_mul.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5::execution {
@@ -21,8 +23,30 @@ bool rotated_dense(const DenseParameters& p) {
     return rotated(p.gate_up.hadamard_signs) || rotated(p.down.hadamard_signs);
 }
 
+// The most bytes the q8 vector activation of a `k`-wide input that `form_at(t)` reads takes at a
+// width in [first, last]: none past the vector kernels' columns.
+template <class Form>
+std::size_t vector_input_bytes(std::int32_t k, std::int32_t first, std::int32_t last,
+                               Form form_at) {
+    std::size_t bytes = 0;
+    for (std::int32_t t = first; t <= std::min(last, ops::gguf::kMaxTypeVectorColumns); ++t) {
+        if (form_at(t) != ops::GgufVectorInput::None) {
+            bytes = std::max(bytes, ops::gguf::vector_activation_bytes(k, t));
+        }
+    }
+    return bytes;
+}
+
+// The form of the q8 activation of the SwiGLU output that silu_mul_hadamard writes for a rotated
+// down projection at `tokens` columns.
+ops::GgufVectorInput down_vector_input(const DenseParameters& p, std::int32_t tokens) {
+    return rotated(p.down.hadamard_signs) ? ops::gguf_vector_input(p.down.weight, tokens)
+                                          : ops::GgufVectorInput::None;
+}
+
 // A Hadamard-rotated Dense FFN projects gate/up into one plane from the rotated input; when down
-// is rotated, silu_mul_hadamard writes its input already in the rotated basis.
+// is rotated, silu_mul_hadamard writes its input already in the rotated basis, with its q8 form
+// where the down projection reads one.
 std::size_t rotated_dense_workspace_bytes(const DenseParameters& p, std::int32_t first,
                                           std::int32_t last, bool wide_verification) {
     const auto& gu   = p.gate_up.weight;
@@ -37,6 +61,8 @@ std::size_t rotated_dense_workspace_bytes(const DenseParameters& p, std::int32_t
                                         gu.qtype, gu.n, gu.k, p.gate_up.policy, first, last)));
     }
     (void)layout.alloc(DType::BF16, {gu.n / 2, last});
+    (void)layout.alloc_bytes(vector_input_bytes(
+        down.k, first, last, [&](std::int32_t t) { return down_vector_input(p, t); }));
     (void)layout.alloc_bytes(ops::linear_add_workspace_capacity_bytes(
         down.qtype, down.n, down.k, residual_projection_policy(p.down, wide_verification), first,
         last));
@@ -45,7 +71,7 @@ std::size_t rotated_dense_workspace_bytes(const DenseParameters& p, std::int32_t
 
 void rotated_dense_ffn(const Tensor& hidden, const DenseParameters& p, Tensor& residual,
                        WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis,
-                       bool wide_verification) {
+                       bool wide_verification, const void* vector_input) {
     const auto columns      = hidden.ne[1];
     const auto& gu          = p.gate_up.weight;
     const auto intermediate = gu.n / 2;
@@ -53,17 +79,27 @@ void rotated_dense_ffn(const Tensor& hidden, const DenseParameters& p, Tensor& r
     {
         auto call      = workspace.scope();
         const Tensor x = rotated_input(hidden, p.gate_up.hadamard_signs, workspace, stream, basis);
-        ops::linear(x, gu, plane, p.gate_up.policy, workspace, stream);
+        ops::linear(x, gu, plane, p.gate_up.policy, workspace, stream,
+                    x.data == hidden.data ? vector_input : nullptr);
     }
     Tensor activation = workspace.alloc(DType::BF16, {intermediate, columns});
+    void* down_input  = nullptr;
     if (rotated(p.down.hadamard_signs)) {
-        ops::silu_mul_hadamard(plane, p.down.hadamard_signs, activation, stream);
+        const auto form = down_vector_input(p, columns);
+        if (form != ops::GgufVectorInput::None) {
+            down_input =
+                workspace.alloc_bytes(ops::gguf::vector_activation_bytes(intermediate, columns))
+                    .data;
+        }
+        ops::silu_mul_hadamard(plane, p.down.hadamard_signs, activation, stream, down_input,
+                               form == ops::GgufVectorInput::Transposed);
     } else {
         ops::silu_mul(plane.slice(0, 0, intermediate), plane.slice(0, intermediate, intermediate),
                       activation, stream);
     }
     ops::linear_add(activation, p.down.weight, residual,
-                    residual_projection_policy(p.down, wide_verification), workspace, stream);
+                    residual_projection_policy(p.down, wide_verification), workspace, stream,
+                    down_input);
 }
 
 } // namespace
@@ -102,8 +138,13 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
     const auto& p    = std::get<DenseParameters>(parameters);
     const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
+    // The caller's q8 activation of the input (ffn_vector_input) stays live beside this scratch.
+    const std::size_t input_q8 =
+        mtp || partial ? 0 : vector_input_bytes(gu.k, first, last, [&](std::int32_t t) {
+            return ffn_vector_input(parameters, t);
+        });
     if (rotated_dense(p) && !partial) {
-        return rotated_dense_workspace_bytes(p, first, last, wide_verification);
+        return input_q8 + rotated_dense_workspace_bytes(p, first, last, wide_verification);
     }
     if (is_gguf(gu.qtype) || partial) {
         // A share rotates its input and its SwiGLU output when its parameters are rotated.
@@ -129,7 +170,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
                         : ops::linear_add_workspace_capacity_bytes(down.qtype, down.n, down.k,
                                                                    p.down.policy, first, last)));
         }
-        return layout.peak_bytes(1);
+        return input_q8 + layout.peak_bytes(1);
     }
     WorkspaceLayoutBuilder layout;
     if (mtp || gu.qtype == QType::Q6_G64_FP16) {
@@ -174,10 +215,21 @@ const Tensor* ffn_input_signs(const FfnParameters& parameters) {
                : nullptr;
 }
 
+ops::GgufVectorInput ffn_vector_input(const FfnParameters& parameters, std::int32_t tokens) {
+    const auto* dense = std::get_if<DenseParameters>(&parameters);
+    if (dense == nullptr || (dense->up && rotated_dense(*dense))) {
+        return ops::GgufVectorInput::None;
+    }
+    const auto form = ops::gguf_vector_input(dense->gate_up.weight, tokens);
+    return !dense->up || ops::gguf_vector_input(dense->up->weight, tokens) == form
+               ? form
+               : ops::GgufVectorInput::None;
+}
+
 void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual,
          const ops::SparseMoeHints& hints, WorkspaceArena& workspace, cudaStream_t stream, bool mtp,
          bool verify, InputBasis basis, bool wide_verification, NativeExpertRuntime* experts,
-         const InputNorm* input_norm, Tensor* partial) {
+         const InputNorm* input_norm, Tensor* partial, const void* vector_input) {
     auto scope         = workspace.scope();
     const auto columns = hidden.ne[1];
     if (input_norm != nullptr) {
@@ -259,7 +311,8 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
     }
     const auto& p = std::get<DenseParameters>(parameters);
     if (rotated_dense(p)) {
-        rotated_dense_ffn(hidden, p, residual, workspace, stream, basis, wide_verification);
+        rotated_dense_ffn(hidden, p, residual, workspace, stream, basis, wide_verification,
+                          vector_input);
         return;
     }
     const auto& gu   = p.gate_up.weight;
@@ -270,9 +323,10 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
             auto call = workspace.scope();
             if (p.up) {
                 ops::linear_swiglu(hidden, gu, p.up->weight, activation, p.gate_up.policy,
-                                   workspace, stream);
+                                   workspace, stream, vector_input);
             } else {
-                ops::linear_swiglu(hidden, gu, activation, p.gate_up.policy, workspace, stream);
+                ops::linear_swiglu(hidden, gu, activation, p.gate_up.policy, workspace, stream,
+                                   vector_input);
             }
         }
         ops::linear_add(activation, down, residual, p.down.policy, workspace, stream);

@@ -16,14 +16,20 @@ namespace ninfer::models::qwen3_5::execution {
                                                      const GdnConfig& config, std::int32_t batch,
                                                      std::int32_t first_width,
                                                      std::int32_t last_width);
+// `vector_input`: hidden's GGUF q8_1 vector activation in the form vector_input_form names for the
+// projection (gdn_norm_control wrote it), read where `basis` leaves hidden as it is.
 void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tensor& qkv, Tensor& z,
                     WorkspaceArena& workspace, cudaStream_t stream,
-                    InputBasis basis = InputBasis::Primal);
-// Returns the basis `hidden` is written in: rotated when the input projection is.
+                    InputBasis basis = InputBasis::Primal, const void* vector_input = nullptr);
+// Returns the basis `hidden` is written in: rotated when the input projection is and the split
+// control parents rotate it. A non-null `vector_input` also receives hidden's GGUF q8_1 vector
+// activation in that basis, transposed where `transposed` says so; a rotated projection behind the
+// single control parent, which the projection rotates itself, receives none.
 [[nodiscard]] InputBasis gdn_norm_control(const Tensor& residual, const Tensor& norm, float epsilon,
                                           const GdnParameters& parameters, Tensor& hidden,
                                           Tensor& g, Tensor& beta, WorkspaceArena& workspace,
-                                          DeviceExecutionView execution);
+                                          DeviceExecutionView execution,
+                                          void* vector_input = nullptr, bool transposed = false);
 void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& parameters,
                              const GdnConfig& config, Tensor& conv_states,
                              const Tensor& valid_columns, const Tensor& initial_slots,

@@ -2,6 +2,7 @@
 
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "ninfer/ops/linear.h"
 
 namespace ninfer::models::qwen3_5::execution {
 
@@ -26,11 +27,19 @@ struct InputNorm {
 // copy verification (see residual_projection_policy). With `partial`, a dense FFN share writes its
 // down projection, and an expert share its experts' sum, to that FP32 [hidden, T] matrix instead of
 // adding it to `residual` (a tensor-parallel rank's share, which the exchange adds).
+// `vector_input`: hidden's GGUF q8_1 vector activation in the form ffn_vector_input names, which a
+// GGUF Dense gate_up reads where it takes hidden as it is.
 void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual,
          const ops::SparseMoeHints& hints, WorkspaceArena& workspace, cudaStream_t stream,
          bool mtp = false, bool verify = false, InputBasis basis = InputBasis::Primal,
          bool wide_verification = false, NativeExpertRuntime* experts = nullptr,
-         const InputNorm* input_norm = nullptr, Tensor* partial = nullptr);
+         const InputNorm* input_norm = nullptr, Tensor* partial = nullptr,
+         const void* vector_input = nullptr);
+// The form of the q8_1 vector activation of its input that ffn's Dense GGUF gate_up (and up)
+// reads at `tokens` columns (ops::gguf_vector_input), None for any other FFN. ffn_workspace_bytes
+// holds room for it; a tensor-parallel share reads none.
+[[nodiscard]] ops::GgufVectorInput ffn_vector_input(const FfnParameters& parameters,
+                                                   std::int32_t tokens);
 // The sign vector of a rotated Dense FFN's input projection, or null.
 [[nodiscard]] const Tensor* ffn_input_signs(const FfnParameters& parameters);
 

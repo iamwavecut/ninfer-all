@@ -100,7 +100,7 @@ __launch_bounds__(kQuantizeThreads) __global__
             xi = x[std::int64_t(from) * k + i];
             if (scale != nullptr) { xi = __fmul_rn(xi, scale[i]); }
         }
-        quantize_q8_1_value(xi, i, column, qs, ds, k, transposed);
+        quantize_q8_1_value<false>(xi, i, column, qs, ds, k, transposed);
     }
 }
 

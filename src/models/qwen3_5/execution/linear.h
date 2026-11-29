@@ -32,13 +32,33 @@ inline void project(const Tensor& input, const LinearParameters& p, Tensor& outp
 
 // `wide_verification` keeps the neural path's residual activation precision in a wide
 // single-row copy verification (see residual_projection_policy).
+// `vector_input`: the GGUF q8_1 vector activation of `input` in the form ops::gguf_vector_input
+// names for the weight, read where the product takes `input` as it is.
 inline void project_add(const Tensor& input, const LinearParameters& p, Tensor& residual,
                         WorkspaceArena& workspace, cudaStream_t stream,
-                        InputBasis basis = InputBasis::Primal, bool wide_verification = false) {
+                        InputBasis basis = InputBasis::Primal, bool wide_verification = false,
+                        const void* vector_input = nullptr) {
     auto scope     = workspace.scope();
     const Tensor x = rotated_input(input, p.hadamard_signs, workspace, stream, basis);
     ops::linear_add(x, p.weight, residual, residual_projection_policy(p, wide_verification),
-                    workspace, stream);
+                    workspace, stream, x.data == input.data ? vector_input : nullptr);
+}
+
+// The form of the GGUF q8_1 vector activation of its input that every product of an input
+// projection reads at `tokens` columns (ops::gguf_vector_input, one form for all its parts), or
+// None: the op that produces the input in the basis the parts read then writes it
+// (ops::rmsnorm_quantize, gdn_norm_gating_proj, the Hadamard producers).
+[[nodiscard]] inline ops::GgufVectorInput
+vector_input_form(const ops::ProjectionWeights& projection, std::int32_t tokens) {
+    const auto* parts = std::get_if<ops::PartProjectionWeights>(&projection);
+    if (parts == nullptr || parts->parts.empty()) { return ops::GgufVectorInput::None; }
+    const auto form = ops::gguf_vector_input(parts->parts.front().weight, tokens);
+    for (const auto& part : parts->parts) {
+        if (ops::gguf_vector_input(part.weight, tokens) != form) {
+            return ops::GgufVectorInput::None;
+        }
+    }
+    return form;
 }
 
 inline void project_swiglu(const Tensor& input, const LinearParameters& p, Tensor& output,

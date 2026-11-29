@@ -20,6 +20,7 @@ set(ninfer_op_tests
   moe_expert_prefetch
   rmsnorm
   rmsnorm_pack_tail
+  rmsnorm_quantize
   gated_rmsnorm
   l2norm
   gated_delta_net
@@ -48,6 +49,10 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+ninfer_add_op_test(ninfer_q8_1_value_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_gguf_moe_geglu_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_geglu.cpp"

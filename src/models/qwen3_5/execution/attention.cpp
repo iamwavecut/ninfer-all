@@ -73,12 +73,14 @@ std::size_t attention_projection_workspace_bytes(const AttentionParameters& para
 
 void attention_projection(const Tensor& hidden, const AttentionParameters& parameters,
                           Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
-                          WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis) {
+                          WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis,
+                          const void* vector_input) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
     if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
-        ops::attn_input_proj(x, *parts, query, gate, key, value, workspace, stream);
+        ops::attn_input_proj(x, *parts, query, gate, key, value, workspace, stream,
+                             x.data == hidden.data ? vector_input : nullptr);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::attn_input_proj(x, pair->first, pair->second, query, gate, key, value, pair->policy,

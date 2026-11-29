@@ -68,7 +68,8 @@ void hadamard_transform(const Tensor& x, const Tensor& signs, bool inverse, Tens
  * Workspace:
  *   None. No persistent state side effect.
  */
-void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cudaStream_t stream);
+void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cudaStream_t stream,
+                       void* vector_input = nullptr, bool transposed = false);
 
 
 /**
@@ -93,13 +94,21 @@ void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cu
  *
  * Effects: writes all of out; inputs and signs are preserved (x only when out does not alias it).
  * No workspace or persistent state.
+ *
+ * A non-null `vector_input` (here and in silu_mul_hadamard) also receives out as the GGUF vector
+ * products' q8_1 activation of [K, columns] (gguf::vector_activation_bytes, 16-byte aligned, not
+ * overlapping out), transposed where `transposed` says so (ops::gguf_vector_input): byte for byte
+ * what gguf::quantize_vector_activation writes from the stored out.
  */
 void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
-                      const Tensor& signs, Tensor& out, cudaStream_t stream);
+                      const Tensor& signs, Tensor& out, cudaStream_t stream,
+                      void* vector_input = nullptr, bool transposed = false);
 void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
-                            const Tensor& signs, Tensor& out, cudaStream_t stream);
+                            const Tensor& signs, Tensor& out, cudaStream_t stream,
+                            void* vector_input = nullptr, bool transposed = false);
 void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const Tensor& signs, Tensor& out,
-                          cudaStream_t stream);
+                          cudaStream_t stream, void* vector_input = nullptr,
+                          bool transposed = false);
 
 
 /**
