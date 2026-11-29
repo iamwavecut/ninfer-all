@@ -410,6 +410,16 @@ group-wise artifact from 416.5-416.7 to 420.0-420.9, Ternary Bonsai 2.5 27B from
 group-wise artifact went from 169.9-170.5 to 171.6-172.0, Bonsai from 77.9-78.0 to 78.1-78.3 and
 the 27B ran 46.4-46.5 either way.
 
+The GDN norm and both controls of Qwen3.6-35B-A3B's decode and verification calls (up to 16
+columns) run one SIMT kernel: one CTA a head computes the RMS norm of its columns and both control
+projections, with no split partials or grid barrier, in place of the split-32 MMA route that did
+this before. The norm sums in another order, within the Op's criterion, so the greedy text differs
+from the earlier route's. Greedy decode without drafts, both orders, measured before the two
+changes above: on an RTX 5090 NVFP4 went from 404.1-407.1 to 417.5-417.7 tok/s and the group-wise
+artifact from 416.3-416.6 to 424.6-425.3; on an RTX A5000 the group-wise artifact went from
+169.3-169.7 to 172.3-172.4. With three MTP drafts the RTX 5090 ran NVFP4 at 608.0-620.0 tok/s
+against 587.7-588.7 (repeats of one setting vary by about 5%).
+
 A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
 call's chunks before its first scored position) runs its last layer only up to the key/value
 append: that layer's attention output, output projection and FFN feed only the head. A short chunk
