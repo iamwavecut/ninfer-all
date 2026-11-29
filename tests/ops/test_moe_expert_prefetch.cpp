@@ -1,10 +1,11 @@
 // moe_guess_experts against an exact host ranking: each row's per_row best experts in decreasing
 // order, by logit or by sigmoid(logit) + bias, ties to the lower index, for 128 to 512 experts,
 // one to eight rows and one to sixteen experts a row, including tied scores; the ids past the
-// requested ones are untouched. moe_expert_prefetch over tables with null entries, repeated and
-// out-of-range ids and spans that are not whole 16-byte words leaves every byte of the experts and
-// the guarded buffers around them unchanged. moe_prefetch_budget is 0 for experts larger than the
-// device's L2 cache and never above 16.
+// requested ones are untouched. moe_expert_prefetch over tables with null entries and over a
+// strided plane, repeated and out-of-range ids and spans that are not whole 16-byte words leaves
+// every byte of the experts and the guarded buffers around them unchanged, and refuses a stride
+// shorter than its span. moe_prefetch_budget is 0 for experts larger than the device's L2 cache
+// and never above 16.
 #include "core/device_launch.h"
 #include "ninfer/ops/moe_expert_prefetch.h"
 #include "ops/op_tester.h"
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -119,12 +121,22 @@ int prefetch() {
     const std::vector<std::int32_t> ids = {3, 7, 3, -1, 63, kExperts, 12, 0, 7, 40};
     GuardedDeviceBuffer d_ids(ids.size() * 4);
     d_ids.copy_from_host(ids.data(), d_ids.bytes());
+    // Projection 2 stores its experts one after another, 1,000 bytes apart from an odd base; each
+    // span stops 40 bytes short of the next expert.
+    constexpr std::int64_t kStride = 1000;
+    GuardedDeviceBuffer bank2(std::size_t(kExperts) * kStride + 5);
+    std::vector<std::uint8_t> host2(bank2.bytes());
+    for (std::size_t i = 0; i < host2.size(); ++i) { host2[i] = std::uint8_t(i * 5 + 11); }
+    bank2.copy_from_host(host2.data(), host2.size());
     ops::ExpertPrefetch args;
     args.tables[0]   = static_cast<const void* const*>(d_t0.data());
     args.tables[1]   = static_cast<const void* const*>(d_t1.data());
+    args.bases[2]    = static_cast<const std::uint8_t*>(bank2.data()) + 5;
+    args.strides[2]  = kStride;
     args.bytes[0]    = bytes[0];
     args.bytes[1]    = bytes[1];
-    args.projections = 2;
+    args.bytes[2]    = kStride - 40;
+    args.projections = 3;
     args.experts     = kExperts;
     args.ids         = static_cast<const std::int32_t*>(d_ids.data());
     args.count       = int(ids.size());
@@ -132,12 +144,27 @@ int prefetch() {
     cuda_synchronize();
     int failures = 0;
     if (from_device<std::uint8_t>(bank0.data(), host0.size()) != host0 ||
-        from_device<std::uint8_t>(bank1.data(), host1.size()) != host1) {
+        from_device<std::uint8_t>(bank1.data(), host1.size()) != host1 ||
+        from_device<std::uint8_t>(bank2.data(), host2.size()) != host2) {
         std::cerr << "moe_expert_prefetch: an expert's bytes changed\n";
         ++failures;
     }
-    for (auto* buffer : {&bank0, &bank1, &d_t0, &d_t1, &d_ids}) {
+    for (auto* buffer : {&bank0, &bank1, &bank2, &d_t0, &d_t1, &d_ids}) {
         failures += buffer->verify_guards("moe_expert_prefetch");
+    }
+    // A stride shorter than its span, or a projection with neither a table nor a base, is refused.
+    for (const bool short_stride : {true, false}) {
+        ops::ExpertPrefetch bad = args;
+        if (short_stride) {
+            bad.strides[2] = bad.bytes[2] - 1;
+        } else {
+            bad.bases[2] = nullptr;
+        }
+        try {
+            ops::moe_expert_prefetch(bad, nullptr);
+            std::cerr << "moe_expert_prefetch: accepted an invalid strided projection\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
     }
     return failures;
 }

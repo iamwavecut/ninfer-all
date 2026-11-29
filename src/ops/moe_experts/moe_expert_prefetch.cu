@@ -45,6 +45,8 @@ __global__ void __launch_bounds__(kGuessThreads)
 
 struct Spans {
     const void* const* tables[ExpertPrefetch::kMaxProjections];
+    const unsigned char* bases[ExpertPrefetch::kMaxProjections];
+    std::int64_t strides[ExpertPrefetch::kMaxProjections];
     std::int64_t bytes[ExpertPrefetch::kMaxProjections];
 };
 
@@ -66,7 +68,9 @@ __global__ void __launch_bounds__(kReadThreads)
             for (int j = 0; j < i && !seen; ++j) { seen = ids[j] == x; }
             if (seen) { continue; }
             for (int p = 0; p < projections; ++p) {
-                const auto* base = static_cast<const unsigned char*>(s.tables[p][x]);
+                const auto* base = s.tables[p] != nullptr
+                                       ? static_cast<const unsigned char*>(s.tables[p][x])
+                                       : s.bases[p] + std::int64_t(x) * s.strides[p];
                 if (base == nullptr || s.bytes[p] < 16) { continue; }
                 const auto first =
                     (reinterpret_cast<std::uintptr_t>(base) + 15) & ~std::uintptr_t(15);
@@ -160,11 +164,16 @@ void moe_expert_prefetch(const ExpertPrefetch& args, cudaStream_t stream) {
     }
     Spans s{};
     for (int p = 0; p < args.projections; ++p) {
-        if (args.tables[p] == nullptr || args.bytes[p] < 0) {
-            throw std::invalid_argument("moe_expert_prefetch: a projection without a table");
+        const bool strided = args.tables[p] == nullptr && args.bases[p] != nullptr &&
+                             args.bytes[p] <= args.strides[p];
+        if ((args.tables[p] == nullptr && !strided) || args.bytes[p] < 0) {
+            throw std::invalid_argument(
+                "moe_expert_prefetch: a projection without a table or a stride past its span");
         }
-        s.tables[p] = args.tables[p];
-        s.bytes[p]  = args.bytes[p];
+        s.tables[p]  = args.tables[p];
+        s.bases[p]   = static_cast<const unsigned char*>(args.bases[p]);
+        s.strides[p] = args.strides[p];
+        s.bytes[p]   = args.bytes[p];
     }
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));

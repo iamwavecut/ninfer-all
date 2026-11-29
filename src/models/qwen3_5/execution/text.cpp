@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/expert_read_ahead.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/linear.h"
@@ -1649,6 +1650,8 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis,
                              vector_input);
     }
+    // The layer's guessed experts are read beside the rest of the attention.
+    if (read_ahead_ != nullptr) { read_ahead_->read(s); }
 
     const auto results = workspace::text_attention_results(work_, config, T);
     Tensor qn =
@@ -1816,6 +1819,8 @@ void TextContext::attn_merge_output(const BlockParameters& w, Tensor& x,
 void TextContext::project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
                                    InputBasis basis, bool wide_verification,
                                    const void* vector_input) {
+    // A guess of the layer's experts reads the residual this writes.
+    if (read_ahead_ != nullptr) { read_ahead_->release(ctx_.stream); }
     if (residual_partial_ == nullptr) {
         project_add(input, p, x, work_, ctx_.stream, basis, wide_verification, vector_input);
         return;
@@ -1968,6 +1973,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                           kc, vc, s);
         }
     }
+    // The layer's guessed experts are read beside the rest of the GDN.
+    if (read_ahead_ != nullptr) { read_ahead_->read(s); }
 
     Tensor q_recurrent = qc.view({dimension(config.gdn->linear_key_head_dim),
                                   dimension(config.gdn->linear_num_key_heads), T});
@@ -2244,6 +2251,11 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     const std::uint32_t end = parameters_.text.stage_end(stage);
     // The adapters' measures start from the residual the stage receives.
     steer(ops::SteerResidualStep::Measure, 0, -1, x);
+    // A one-column pass guesses each MoE layer's experts from the residual before the layer.
+    ExpertReadAhead* const read_ahead = !prefill && x.ne[1] == 1 ? read_ahead_ : nullptr;
+    if (read_ahead != nullptr) {
+        read_ahead->guess(parameters_.text.stage_begin[stage], x, ctx_.stream);
+    }
     for (std::uint32_t layer = parameters_.text.stage_begin[stage]; layer < end; ++layer) {
         const auto& block  = parameters_.text.layers[layer];
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
@@ -2289,12 +2301,16 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
             if constexpr (Tap::enabled) {
                 tap.capture_layer(static_cast<int>(layer), x, ctx_.stream);
             }
+            if (read_ahead != nullptr && layer + 1 < end) {
+                read_ahead->guess(layer + 1, x, ctx_.stream);
+            }
         } catch (const std::exception& error) {
             throw std::runtime_error("text/layers/" + std::to_string(layer) +
                                      (prefill ? " prefill" : " verify") +
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
     }
+    if (read_ahead != nullptr) { read_ahead->join(ctx_.stream); }
     // Later passes are stream-ordered behind this one.
     layer_ready_ = {};
 }

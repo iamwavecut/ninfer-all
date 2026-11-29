@@ -1022,20 +1022,18 @@ void launch_d2_d3(const Tensor& x, const SparseMoeWeights& weights,
     }
 }
 
-// Hidden rows one D4 block takes. NVFP4 interleaves rows inside a 512-byte scale tile so that rows
-// r and r+1 share one 32-byte sector, so a block takes both; the row-split planes store a scale
-// per row, so a second row would only cost them grid.
-template <class Codec>
-inline constexpr int kDecodeDownRows = 1;
-template <>
-inline constexpr int kDecodeDownRows<Nvfp4Codec> = 2;
+// Hidden rows one D4 block takes: a warp's rows share each activation load, and each row's sum is
+// the same whatever the count. On an RTX 5090 greedy decode of Qwen3.6-35B-A3B ran 402.2, 408.9,
+// 411.0 and 405.1 tok/s at 1, 2, 4 and 8 rows (NVFP4), and 407.7, 412.1, 416.2 and 411.6 with the
+// row-split groupwise planes.
+inline constexpr int kDecodeDownRows = 4;
 
 template <class Codec, class SharedCodec = Q8Codec>
 void launch_d4_dependent_codec(const SparseMoeWeights& weights, Tensor& destination,
                                const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,
                                const void* prefetch_data, std::size_t prefetch_bytes,
                                const SparseMoeShareArgs& share) {
-    constexpr int kRows       = kDecodeDownRows<Codec>;
+    constexpr int kRows       = kDecodeDownRows;
     const auto* ids           = static_cast<const int*>(workspace.ids.data);
     const auto* alpha         = static_cast<const float*>(workspace.alpha.data);
     const auto* shared_scale  = static_cast<const float*>(workspace.shared_scale.data);
@@ -1314,6 +1312,14 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
     default:
         throw std::invalid_argument("sparse_moe: unsupported small-T D4 codec");
     }
+}
+
+void sparse_moe_router_scores_launch(const Tensor& x, const Weight& router, float* scores,
+                                     cudaStream_t stream) {
+    sparse_moe_d1_kernel<<<kRouterRows, kD1Warps * 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(router.qdata),
+        scores, nullptr, 0);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,

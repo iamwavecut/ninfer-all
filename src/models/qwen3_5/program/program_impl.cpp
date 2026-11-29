@@ -549,6 +549,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         replay_fold.has_value() != replay_records.has_value()) {
         throw std::logic_error("ReplaySSM records do not match the sequence plan");
     }
+    if (device.size() == 1) {
+        read_ahead = execution::ExpertReadAhead::plan(parameters, device.device);
+    }
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);
         if (replay_records) {
