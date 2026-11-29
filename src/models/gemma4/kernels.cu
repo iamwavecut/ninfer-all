@@ -1220,7 +1220,7 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
     const float4 zero  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool moe     = a.moe_rows != nullptr || a.moe_fixed != nullptr;
     const float scalar = a.scalar[0];
-    float4 y[N], m[N], w_dense[N], w_moe[N], h[N], w_post[N], w_next[N];
+    float4 y[N], m[N], w_dense[N], w_moe[N], h[N], w_post[N], w_next[N], w_guess[N];
 #pragma unroll
     for (int j = 0; j < N; ++j) {
         const int i      = threadIdx.x + j * blockDim.x;
@@ -1231,6 +1231,7 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
         h[j]       = valid ? ld4(a.h + row, i) : zero;
         w_post[j]  = valid ? ld4(a.w_post, i) : zero;
         w_next[j]  = valid && a.next_norm != nullptr ? ld4(a.next_norm, i) : zero;
+        w_guess[j] = valid && a.guess_x != nullptr ? ld4(a.guess_scale, i) : zero;
         m[j]       = zero;
         if (moe && valid) {
             if (a.moe_rows != nullptr) {
@@ -1286,6 +1287,10 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
         const float4 nxt = valid ? mul4(scale4(h[j], inv), w_next[j]) : zero;
         if (valid && a.next_out != nullptr) { store_bf16x4(a.next_out + row + 4 * i, nxt); }
         if (a.next_q.qs != nullptr) { store_q8x4(a.next_q, a.hidden, blockIdx.x, i, nxt, valid); }
+        if (valid && a.guess_x != nullptr) {
+            reinterpret_cast<float4*>(a.guess_x + row)[i] =
+                scale4(mul4(scale4(h[j], inv), w_guess[j]), rsqrtf(hidden));
+        }
     }
 }
 
@@ -1526,6 +1531,17 @@ void attn_residual(const AttnResidualArgs& args, cudaStream_t stream) {
                                  attn_residual_kernel<2>, args);
     }
     check_launch("attn_residual");
+}
+
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream) {
+    if (tokens > kRouteDecodeTokens || hidden % 4 != 0) {
+        throw std::invalid_argument("gemma4 route_logits: at most 64 tokens over whole float4s");
+    }
+    const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
+    ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+                             hidden, tokens, router, experts, logits);
+    check_launch("route logits");
 }
 
 void route(const float* x, int hidden, int tokens, const float* router, const float* expert_scale,

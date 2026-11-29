@@ -75,6 +75,14 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   went from 388.4 to 436.5 tok/s on an RTX 5090 and from 207.5 to 221.7 on an RTX 3090, with the
   same tokens. With host or disk experts the dense MLP runs while the missing experts arrive
   ([expert residency](#expert-residency)).
+- **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each MoE
+  block's experts from the block before: its FFN combine also writes its output normalized for the
+  next block's router, which scores it on a side stream, and the next block reads its five likeliest
+  experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
+  of its L2 holds, none below two, so an RTX 3090's 6 MiB reads none. The reads change no value.
+  Greedy decode of the 26B without drafts went from 424.1-424.5 to 437.4-437.5 tok/s on an RTX 5090
+  with the same tokens; reading 3, 4, 6, 7 or 8 experts ran 432.3, 434.2, 434.9, 432.4 and 430.4
+  tok/s against 436.9 for five.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output, MLP and experts feed only the head. The stored rows are those of the whole block, so

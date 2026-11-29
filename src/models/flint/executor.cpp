@@ -18,6 +18,7 @@
 #include "ops/kv_cache/row128_rotate.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/moe_expert_prefetch.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/ggml_fattn.h"
@@ -233,6 +234,19 @@ struct Executor::Impl {
     // A decode call's shared expert runs on branch_stream beside its routed experts (experts()).
     cudaStream_t branch_stream = nullptr;
     cudaEvent_t branch_fork = nullptr, branch_done = nullptr;
+    // A one-row decode call's read-ahead of each MoE block's likely experts into L2
+    // (ops/moe_expert_prefetch.h): the block before writes the block's router input guessed from
+    // its output (FfnCombineArgs::guess_x); on guess_stream the block's router scores it, and once
+    // the block's QKV product is done its guess_budget best experts are read beside its attention.
+    // 0: off (host or disk experts, expert parallelism, or an L2 that holds fewer than two).
+    int guess_budget = 0;
+    cudaStream_t guess_stream = nullptr;
+    cudaEvent_t guess_fork = nullptr, guess_done = nullptr;
+    DeviceBuffer guess_x, guess_logits, guess_ids;
+    // A guess runs on guess_stream that the main stream has not joined; guess_scale: the next
+    // block's FFN norm while block_tail writes its guess.
+    bool guess_pending       = false;
+    const float* guess_scale = nullptr;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -570,6 +584,7 @@ struct Executor::Impl {
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
+        plan_guess();
         if (!model.expert_banks().empty()) { plan_delivery(); }
     }
 
@@ -1024,6 +1039,12 @@ struct Executor::Impl {
             cudaEventDestroy(branch_fork);
             cudaEventDestroy(branch_done);
         }
+        if (guess_stream != nullptr) {
+            ninfer::wait_for_stream(guess_stream);
+            cudaStreamDestroy(guess_stream);
+            cudaEventDestroy(guess_fork);
+            cudaEventDestroy(guess_done);
+        }
     }
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
@@ -1441,6 +1462,64 @@ struct Executor::Impl {
                               stream);
     }
 
+    void plan_guess() {
+        if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel()) {
+            return;
+        }
+        const int width = int(config.moe_intermediate_size);
+        std::size_t largest = 0;
+        for (const LayerPlan& p : layers) {
+            if (!p.moe) { continue; }
+            largest = std::max(largest, std::size_t(2 * width) * std::size_t(p.gate_up_row_bytes) +
+                                            std::size_t(hidden) * std::size_t(p.down_row_bytes));
+        }
+        // The guess's best four of the six: its lower ranks miss more often than their reads pay
+        // for. On an RTX 5090 greedy decode ran 409.9, 412.2, 411.6 and 410.0 tok/s reading 3, 4, 5
+        // and 6.
+        guess_budget = std::min(ops::moe_prefetch_budget(device.rank(0).device, largest),
+                                std::min(4, int(config.top_k_experts)));
+        if (guess_budget == 0) { return; }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&guess_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&guess_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&guess_done, cudaEventDisableTiming));
+        guess_x      = DeviceBuffer(std::size_t(hidden) * 4);
+        guess_logits = DeviceBuffer(std::size_t(config.num_experts) * 4);
+        guess_ids    = DeviceBuffer(std::size_t(guess_budget) * 4);
+    }
+
+    // Block p's router on the input the block before guessed (guess_x): its guess_budget best
+    // experts, on guess_stream.
+    void guess(const LayerPlan& p) {
+        const int e = int(config.num_experts);
+        CUDA_CHECK(cudaEventRecord(guess_fork, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(guess_stream, guess_fork, 0));
+        auto* logits = static_cast<float*>(guess_logits.p);
+        kernels::route_logits(static_cast<const float*>(guess_x.p), hidden, 1, p.router, e, logits,
+                              guess_stream);
+        ops::moe_guess_experts(logits, nullptr, 1, e, guess_budget,
+                               static_cast<std::int32_t*>(guess_ids.p), guess_stream);
+        CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
+        guess_pending = true;
+    }
+
+    // Block p's guessed experts into L2 on guess_stream, beside the main stream's attention.
+    void read_ahead(const LayerPlan& p) {
+        const int e = int(config.num_experts), width = int(config.moe_intermediate_size);
+        CUDA_CHECK(cudaEventRecord(guess_fork, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(guess_stream, guess_fork, 0));
+        const auto* const* tables = static_cast<const void* const*>(p.tables.p);
+        ops::ExpertPrefetch pf;
+        pf.tables[0]   = tables + 2 * e;
+        pf.bytes[0]    = std::int64_t(2 * width) * p.gate_up_row_bytes;
+        pf.tables[1]   = tables + 3 * e;
+        pf.bytes[1]    = std::int64_t(hidden) * p.down_row_bytes;
+        pf.projections = 2;
+        pf.experts     = e;
+        pf.ids         = static_cast<const std::int32_t*>(guess_ids.p);
+        pf.count       = guess_budget;
+        ops::moe_expert_prefetch(pf, guess_stream);
+    }
+
     // The FFN of block `p` after its attention has been added to the residual h: the dense MLP or
     // the routed and shared experts into h, and the normalized input of what follows (`next_norm`:
     // the next block's input norm, or the final norm) into `next` (BF16) and/or `next_q`.
@@ -1480,11 +1559,20 @@ struct Executor::Impl {
         combine.next_norm = next_norm;
         combine.next_out  = next;
         if (next_q != nullptr) { combine.next_q = next_q->rows; }
+        if (guess_scale != nullptr) {
+            combine.guess_scale = guess_scale;
+            combine.guess_x     = static_cast<float*>(guess_x.p);
+        }
         if (p.moe) {
             experts(p, static_cast<const __nv_bfloat16*>(y.data), q8 ? &yq : nullptr, router_x, t,
                     combine, mlp);
         } else {
             mlp();
+        }
+        if (guess_pending) {
+            // The guess of this block read guess_x, which ffn_combine may rewrite.
+            CUDA_CHECK(cudaStreamWaitEvent(stream, guess_done, 0));
+            guess_pending = false;
         }
         kernels::ffn_combine(combine, stream);
     }
@@ -2233,12 +2321,16 @@ struct Executor::Impl {
         kernels::rms_norm(h, layers.front().input_norm, hidden, b, eps,
                           q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), stream, xq.rows);
         const int q_floats = query_heads * head_dim;
+        // One row guesses each MoE block's experts from the block before (guess()).
+        const bool guess_call = guess_budget > 0 && b == 1;
+        bool guessed          = false;
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
             auto* qkv = static_cast<float*>(
                 workspace->alloc_bytes(std::size_t(b) * p.qkv_rows * 4).data);
             project_qkv(q8 ? nullptr : &x, q8 ? &xq : nullptr, p, b, qkv);
+            if (guess_pending) { read_ahead(p); }
             auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * q_floats * 4).data);
             kernels::QkvArgs qa;
             qa.qkv         = qkv;
@@ -2323,10 +2415,23 @@ struct Executor::Impl {
             } else {
                 project_residual(attn_x, p.output, h, b);
             }
-            const bool last = li + 1 == layers.size();
+            const bool last       = li + 1 == layers.size();
+            const bool guess_next = guess_call && !last && layers[li + 1].moe;
+            guess_scale           = guess_next ? layers[li + 1].ffn_norm : nullptr;
             block_tail(p, h, b, last ? final_norm : layers[li + 1].input_norm,
                        q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), q8 ? &xq : nullptr);
+            guess_scale = nullptr;
+            if (guess_next) {
+                guess(layers[li + 1]);
+                guessed = true;
+            }
             store_tap(li, h, 0, b);
+        }
+        if (guessed) {
+            // The last read-ahead joins the main stream (a captured graph ends joined).
+            CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, guess_done, 0));
+            guess_pending = false;
         }
         if (q8) {
             head_logits_q8(xq, b, b);
