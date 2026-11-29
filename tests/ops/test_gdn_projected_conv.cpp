@@ -1,7 +1,8 @@
-// The GDN convolution over projected rows (gdn_projected_conv.h), the step the fused input
-// projections run between their GEMM and the recurrence: the 27B and 35B layers, whose rows are
-// template constants, and tensor-parallel shares passed at run time (a 27B layer's half and
-// quarter, three key heads with nine value heads, and five with ten).
+// The GDN convolution over projected rows (ops::gdn_projected_conv_snapshot and _record), the step
+// the fused input projections run between their GEMM and the recurrence and the one a caller runs
+// over a plane it projected itself: the 27B and 35B layers, whose rows are template constants, and
+// tensor-parallel shares passed at run time (a 27B layer's half and quarter, three key heads with
+// nine value heads, and five with ten).
 //
 // The oracle is the definition in FP64 on the BF16 inputs: out = silu(w0*s0 + w1*s1 + w2*s2 + w3*p)
 // per channel and column, from the window the row's initial slot names, rounded once to BF16 and
@@ -10,7 +11,7 @@
 // columns must be exact zeros. The snapshot form must publish after valid column j the window
 // (s1, s2, p) to slot base+j exactly, as BF16 copies; the record form must leave the state alone.
 
-#include "ops/gdn_input_proj/gdn_projected_conv.h"
+#include "ninfer/ops/gdn_input_proj.h"
 
 #include "core/tensor.h"
 
@@ -132,12 +133,11 @@ int run_case(const Profile& profile, std::int32_t width, std::int32_t batch, boo
     Tensor key_t(d_key.p, DType::BF16, {profile.key, width, batch});
     Tensor value_t(d_value.p, DType::BF16, {profile.value, width, batch});
     if (snapshot) {
-        ops::detail::gdn_projected_conv_snapshot_launch(projected_t, weight_t, states_t, valid_t,
-                                                        initial_t, base_t, query_t, key_t,
-                                                        value_t, nullptr);
+        ops::gdn_projected_conv_snapshot(projected_t, weight_t, states_t, valid_t, initial_t, base_t,
+                                         query_t, key_t, value_t, nullptr);
     } else {
-        ops::detail::gdn_projected_conv_record_launch(projected_t, weight_t, states_t, valid_t,
-                                                      initial_t, query_t, key_t, value_t, nullptr);
+        ops::gdn_projected_conv_record(projected_t, weight_t, states_t, valid_t, initial_t, query_t,
+                                       key_t, value_t, nullptr);
     }
     check(cudaDeviceSynchronize(), "launch");
 
@@ -213,14 +213,18 @@ int main() {
             for (const bool snapshot : {true, false}) {
                 // The four-column single-row route, single rows at other widths, and batches.
                 failures += run_case(profile, 4, 1, false, snapshot, ++seed);
-                failures += run_case(profile, 1, 1, false, snapshot, ++seed);
                 failures += run_case(profile, 7, 1, true, snapshot, ++seed);
                 failures += run_case(profile, 16, 1, false, snapshot, ++seed);
                 failures += run_case(profile, 4, 3, true, snapshot, ++seed);
                 failures += run_case(profile, 2, 8, false, snapshot, ++seed);
-                // Ordinary decode rounds past eight rows (ops::kMaximumDecodeRows).
-                failures += run_case(profile, 1, 33, true, snapshot, ++seed);
-                failures += run_case(profile, 1, 64, false, snapshot, ++seed);
+                if (snapshot) {
+                    // One-column rows: a decode step, past eight rows (ops::kMaximumDecodeRows).
+                    failures += run_case(profile, 1, 1, false, snapshot, ++seed);
+                    failures += run_case(profile, 1, 33, true, snapshot, ++seed);
+                    failures += run_case(profile, 1, 64, false, snapshot, ++seed);
+                } else {
+                    failures += run_case(profile, 40, 1, true, snapshot, ++seed);
+                }
             }
         }
     } catch (const std::exception& error) {

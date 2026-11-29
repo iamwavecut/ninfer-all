@@ -364,4 +364,26 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
                                 const void* vector_input = nullptr,
                                 GraphBranch* z_branch = nullptr);
 
+/**
+ * Projected forms: the convolution, SiLU and q/k/value split of the snapshot and record forms over
+ * a q/k/value plane the caller projected, BF16 [C,W,B] with C = query + key + value rows (whole
+ * layer or a tensor-parallel share) -- a projection the caller adjusted, such as a loop adapter's
+ * low-rank update of it. `projected` is the snapshot form's input; the record form reads
+ * `conv_record`, the history columns it then holds, and does not modify it. The oracle and every
+ * state, selector, valid-column and output contract are those of the part forms' convolution:
+ * ideal[c,t] = SiLU(sum_j weight[c,j] u[c,t-3+j]) over the row's initial window and the plane,
+ * stored once as BF16, exact zeros in invalid tails, published windows exact BF16 copies. Domain:
+ * the snapshot form's B/W rows (ops::batch_rows_admitted); the record form's B=1..8, W=2..16 and
+ * B=1, W=17..64. Inputs, outputs and state must not overlap. No workspace.
+ */
+void gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& conv_weight,
+                                 Tensor& conv_states, const Tensor& valid_columns,
+                                 const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                 Tensor& value, cudaStream_t stream);
+void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_weight,
+                               const Tensor& conv_states, const Tensor& valid_columns,
+                               const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                               Tensor& value, cudaStream_t stream);
+
 } // namespace ninfer::ops
