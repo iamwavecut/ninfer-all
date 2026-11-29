@@ -21,11 +21,13 @@
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/session_slot_record.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -140,6 +142,24 @@ void require_digest(const Impl& impl, std::uint32_t slot, std::string_view expec
 }
 
 } // namespace session_slots
+
+// The tokens the slots' sequences hold in device KV (RuntimeStats::device_kv_occupied_tokens):
+// each slot's fed tokens, a retained conversation's included. On the worker.
+template <class Impl>
+[[nodiscard]] std::uint64_t device_kv_tokens(const Impl& impl) {
+    std::uint64_t tokens = 0;
+    for (const auto& slot : impl.slots) { tokens += slot.fed.size(); }
+    return tokens;
+}
+
+// The positions the slots' device KV holds (MemorySummary::kv_capacity): each sequence keeps a
+// cache of its own for max_context positions.
+template <class Impl>
+[[nodiscard]] std::uint32_t device_kv_capacity(const Impl& impl) {
+    const std::uint64_t tokens = std::uint64_t(impl.max_context) * impl.slots.size();
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(tokens, std::numeric_limits<std::uint32_t>::max()));
+}
 
 // Publishes the slots' states for slot_states(); on the worker, after a step.
 template <class Impl>

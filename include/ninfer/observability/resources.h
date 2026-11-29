@@ -68,7 +68,9 @@ struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
     KvCapacityMode kv_capacity_mode           = KvCapacityMode::Explicit;
-    std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
+    // Resolved page-aligned Main KV capacity; for an Engine without KV pages (kv_capacity_page_groups
+    // 0) max_context times its sequences, each of which keeps a cache of its own.
+    std::uint32_t kv_capacity                 = 0;
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;

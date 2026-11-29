@@ -157,6 +157,7 @@ bool report_has_activity(const ThroughputReport& report) {
            report.current.host_state_occupied_slots != report.previous.host_state_occupied_slots ||
            report.current.device_main_kv_occupied_pages !=
                report.previous.device_main_kv_occupied_pages ||
+           report.current.device_kv_occupied_tokens != report.previous.device_kv_occupied_tokens ||
            report.current.device_main_kv_lease_pages !=
                report.previous.device_main_kv_lease_pages ||
            report.current.device_backend_kv_occupied_pages !=

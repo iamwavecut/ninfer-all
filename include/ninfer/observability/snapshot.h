@@ -172,6 +172,10 @@ struct RuntimeStats {
     std::uint32_t host_state_occupied_slots            = 0;
     std::uint32_t device_main_kv_occupied_pages        = 0;
     std::uint32_t device_backend_kv_occupied_pages     = 0;
+    // Tokens the device KV holds in an Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1,
+    // Inkling 2, Qwen3.8-Flash-Next): the sum of its sequences' cached lengths, a retained
+    // conversation's included. Zero where KV pages count the occupancy.
+    std::uint64_t device_kv_occupied_tokens            = 0;
     // Un-written growth reservation held by active requests, split out of the occupied totals
     // above. Occupancy alone cannot distinguish KV that exists from KV a request is merely still
     // entitled to, which is what made context-cache starvation invisible in the request log.
