@@ -3,6 +3,7 @@
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/kv_cache/row128_codec.cuh"
 #include "ops/common/silu.h"
 
@@ -680,55 +681,52 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
     }
 }
 
-// The rank of `mine`, expert e's logit, among values[0, kTopkMaxExperts) (larger first, lower id on
-// equal values), as route_topk_kernel ranks it: the values past the experts are -inf, which never
-// rank before an expert. Unrolled float4 reads keep a lone block's loads in flight.
-__device__ __forceinline__ int rank_among(const float* values, float mine, int e) {
-    const float4* v4 = reinterpret_cast<const float4*>(values);
-    int rank         = 0;
-#pragma unroll
-    for (int j4 = 0; j4 < kTopkMaxExperts / 4; ++j4) {
-        const float4 o = v4[j4];
-        const int j    = 4 * j4;
-        rank += (o.x > mine) | ((o.x == mine) & (j < e));
-        rank += (o.y > mine) | ((o.y == mine) & (j + 1 < e));
-        rank += (o.z > mine) | ((o.z == mine) & (j + 2 < e));
-        rank += (o.w > mine) | ((o.w == mine) & (j + 3 < e));
-    }
-    return rank;
-}
-
 // Decode routing after the logits, by one block of kTopkMaxExperts threads: each token's top_k as
-// route_topk_kernel picks them, then the pairs grouped by expert as moe_sort_routes lists them
-// (bounds, pairs per expert, active experts ascending). Other blocks wrote the logits: they are
-// read from L2.
+// route_topk_kernel picks them (ranked among each warp's best top_k, ops/common/route_rank.cuh),
+// then the pairs grouped by expert as moe_sort_routes lists them (bounds, pairs per expert, active
+// experts ascending). Other blocks wrote the logits: they are read from L2.
 __device__ void select_routes(const float* logits, int tokens, int experts, int top_k,
                               std::int32_t* __restrict__ ids, float* __restrict__ weights,
                               std::int32_t* __restrict__ bounds, std::int32_t* __restrict__ sorted,
                               std::int32_t* __restrict__ active,
                               std::int32_t* __restrict__ active_count,
                               const ExpertRouteBias& held) {
-    __shared__ __align__(16) float v[kTopkMaxExperts];
+    constexpr int kWarps = kTopkMaxExperts / 32;
+    __shared__ float cand[kRouteTokens][kWarps * 8];
+    __shared__ int cand_id[kRouteTokens][kWarps * 8];
     __shared__ float chosen[kRouteTokens * 8];
     __shared__ int chosen_id[kRouteTokens * 8];
     __shared__ int cursor[kTopkMaxExperts];
-    __shared__ int warp_total[kTopkMaxExperts / 32][2];
+    __shared__ int warp_total[kWarps][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
-    for (int t = 0; t < tokens; ++t) {
-        const float logit =
+    float logit[kRouteTokens], mine[kRouteTokens];
+    int in_warp[kRouteTokens];
+#pragma unroll
+    for (int t = 0; t < kRouteTokens; ++t) {
+        if (t >= tokens) { break; }
+        logit[t] =
             e < experts ? ops::route_order(__ldcg(logits + std::int64_t(t) * experts + e)) : 0.0f;
-        v[e] = e < experts ? route_selection(logit, e, held) : -INFINITY;
-        __syncthreads();
-        if (e < experts) {
-            const float mine = v[e];
-            const int rank   = rank_among(v, mine, e);
+        mine[t] = e < experts ? route_selection(logit[t], e, held) : -INFINITY;
+        in_warp[t] = ops::warp_route_rank(mine[t]);
+        if (in_warp[t] < top_k) {
+            cand[t][warp * top_k + in_warp[t]]    = mine[t];
+            cand_id[t][warp * top_k + in_warp[t]] = e;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < kRouteTokens; ++t) {
+        if (t >= tokens) { break; }
+        if (e < experts && in_warp[t] < top_k) {
+            const int rank =
+                ops::candidate_route_rank(cand[t], cand_id[t], kWarps * top_k, mine[t], e);
             if (rank < top_k) {
-                chosen[t * top_k + rank]    = sigmoid(logit);
+                chosen[t * top_k + rank]    = sigmoid(logit[t]);
                 chosen_id[t * top_k + rank] = e;
             }
         }
-        __syncthreads();
     }
+    __syncthreads();
     const int pairs = tokens * top_k;
     if (e < pairs) {
         const int base = (e / top_k) * top_k;

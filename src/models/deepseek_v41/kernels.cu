@@ -2,6 +2,7 @@
 
 #include "core/device_launch.h"
 #include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
 
 #include <cublas_v2.h>
@@ -1265,26 +1266,29 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
                              float* __restrict__ weights, const float* __restrict__ image_bias,
                              const std::uint8_t* __restrict__ image, ExpertRouteBias held) {
-    __shared__ float sel[kMaxExperts];
+    __shared__ float cand[kMaxExperts / 32 * kMaxTopK];
+    __shared__ int cand_id[kMaxExperts / 32 * kMaxTopK];
     __shared__ float chosen_s[kMaxTopK];
     __shared__ int chosen_id[kMaxTopK];
     const int t = blockIdx.x, e = threadIdx.x;
     if (image != nullptr && image[t]) { bias = image_bias; }
-    float s = 0.0f;
+    float s = 0.0f, mine = -INFINITY;
     if (e < experts) {
         const float x  = logits[std::int64_t(t) * experts + e];
         const float sp = x > 20.0f ? x : log1pf(expf(x));
         s              = sqrtf(sp);
-        sel[e]         = ops::route_order(s + bias[e] + expert_route_bonus(held, e));
+        mine           = ops::route_order(s + bias[e] + expert_route_bonus(held, e));
+    }
+    // The top_k ranked among each warp's best top_k (ops/common/route_rank.cuh).
+    const int in_warp = ops::warp_route_rank(mine);
+    if (in_warp < top_k) {
+        cand[(e >> 5) * top_k + in_warp]    = mine;
+        cand_id[(e >> 5) * top_k + in_warp] = e;
     }
     __syncthreads();
-    if (e < experts) {
-        const float mine = sel[e];
-        int rank         = 0;
-        for (int j = 0; j < experts; ++j) {
-            const float other = sel[j];
-            rank += (other > mine || (other == mine && j < e)) ? 1 : 0;
-        }
+    if (e < experts && in_warp < top_k) {
+        const int rank =
+            ops::candidate_route_rank(cand, cand_id, int(blockDim.x >> 5) * top_k, mine, e);
         if (rank < top_k) {
             chosen_s[rank]  = s;
             chosen_id[rank] = e;

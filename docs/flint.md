@@ -60,6 +60,12 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **Router clears the expert sums.** The decode call's router kernel, whose last block selects the
   routes, also zeroes the block's fixed-point expert sums, so the graph has no memset node per MoE
   block. Greedy decode on an RTX 5090 went from 411.7-411.9 to 421.9 tok/s with the same tokens.
+- **Routes ranked among each warp's best.** The router's selection ranks each expert among the
+  candidates of its block's warps, each warp's best eight by 31 shuffles, not against every
+  expert: an expert below eight overall is below eight among the candidates, so the routes are the
+  same, in the same order. Greedy decode on an RTX 5090 went from 419.2-419.4 to 420.5-421.2
+  tok/s, both orders, with the same tokens. Inkling 2's and DeepSeek-V4.1's routers rank the same
+  way; Gemma 4's ran 0.9-1.1% slower so on an RTX A5000 and keeps its vector reads.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output and experts feed only the head. The stored rows are those of the whole block, so caches and

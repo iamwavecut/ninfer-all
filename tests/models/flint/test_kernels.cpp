@@ -8,7 +8,8 @@
 //    K and V rows at their cache slots (ring, two sequences, a branch pass's own slots).
 //  - route and route_select: sigmoid scores of the top six logits renormalized, the expert
 //    grouping of the pairs, the decode and the tiled prompt logits; route_select's logits, experts
-//    and weights equal to route()'s bit for bit, its block count zero again after each launch and
+//    and weights equal to route()'s bit for bit (also with router rows repeated across warps,
+//    whose equal logits go to the lower id), its block count zero again after each launch and
 //    the expert sum it is given cleared; a decode call of 9 to 64 tokens routing each group of
 //    eight as a call of those alone does; with a NaN row (an overflowed hidden state), that token's
 //    experts 0..top_k-1, the other tokens' as without it.
@@ -320,11 +321,16 @@ std::map<int, double> top_experts(const std::vector<float>& x, const std::vector
     return want;
 }
 
-void route(int tokens, bool select, std::mt19937& rng) {
+void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden);
     for (auto& v : x) { v = normal(rng); }
     for (auto& v : router) { v = 0.02f * normal(rng); }
+    // With `ties`, expert e's row is expert (e % 7)'s: equal logits across warps, lower id first.
+    for (int e = 7; ties && e < kExperts; ++e) {
+        std::copy_n(router.begin() + std::ptrdiff_t(e % 7) * kHidden, kHidden,
+                    router.begin() + std::ptrdiff_t(e) * kHidden);
+    }
     const int pairs = tokens * kTopK;
     DeviceBuffer dx(x.size() * 4), dr(router.size() * 4),
         logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4),
@@ -413,7 +419,8 @@ void route(int tokens, bool select, std::mt19937& rng) {
         ok = ok && listed == count && int(seen.size()) == pairs && bounds[0] == 0 &&
              bounds[kExperts] == pairs;
     }
-    report(ok, std::string(select ? "route_select" : "route") + " T=" + std::to_string(tokens));
+    report(ok, std::string(select ? "route_select" : "route") + " T=" + std::to_string(tokens) +
+                   (ties ? " ties" : ""));
 }
 
 // A decode call of 9 to 64 tokens: each group of eight tokens gets the logits, experts and weights
@@ -982,6 +989,7 @@ int main() {
         qkv(false, 0, {300, 301, 302, 300, 301}, rng, {300, 301, 302, 303, 304});
 
         for (const int tokens : {1, 3, 8}) { route(tokens, true, rng); }
+        for (const int tokens : {1, 8}) { route(tokens, true, rng, true); }
         for (const int tokens : {1, 8, 9, 100}) { route(tokens, false, rng); }
         for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
         route_nan(false, rng);

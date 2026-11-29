@@ -8,6 +8,7 @@
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/mma.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cublas_v2.h>
@@ -2458,21 +2459,24 @@ __global__ void route_kernel(RouteArgs a) {
     ninfer::pdl::arch_enter_glue();
     zero_sums(a);
     const int t = blockIdx.x, e = threadIdx.x;
-    __shared__ float selections[kRouteThreads];
+    __shared__ float cand[kRouteThreads / 32 * 8];
+    __shared__ int cand_id[kRouteThreads / 32 * 8];
     __shared__ int chosen[8];
     __shared__ float chosen_p[8];
     const float logit = e < a.experts ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
     const float selection =
         e < a.experts ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
-    selections[e]         = selection;
+    // Ranked among each warp's best top_k (ops/common/route_rank.cuh).
+    const int in_warp = ops::warp_route_rank(selection);
+    if (in_warp < a.top_k) {
+        cand[(e >> 5) * a.top_k + in_warp]    = selection;
+        cand_id[(e >> 5) * a.top_k + in_warp] = e;
+    }
     __syncthreads();
-    if (e < a.experts) {
-        int rank = 0;
-        for (int j = 0; j < a.experts; ++j) {
-            const float other = selections[j];
-            rank += other > selection || (other == selection && j < e) ? 1 : 0;
-        }
+    if (e < a.experts && in_warp < a.top_k) {
+        const int rank = ops::candidate_route_rank(cand, cand_id, int(blockDim.x >> 5) * a.top_k,
+                                                   selection, e);
         if (rank < a.top_k) {
             chosen[rank]   = e;
             chosen_p[rank] = p;
@@ -2503,7 +2507,8 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     zero_sums(a);
     constexpr int E = kSortedRouteExperts;
     const int t = int(threadIdx.x) / E, e = int(threadIdx.x) % E;
-    __shared__ float selections[kSortedRouteRows][E];
+    __shared__ float cand[kSortedRouteRows][E / 32 * 8];
+    __shared__ int cand_id[kSortedRouteRows][E / 32 * 8];
     __shared__ int pick[kSortedRouteRows][E]; // the choice's k, -1 when not chosen
     __shared__ int chosen[kSortedRouteRows][8];
     __shared__ float chosen_p[kSortedRouteRows][8];
@@ -2512,15 +2517,17 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     const float logit = expert ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
     const float selection = expert ? p + a.bias[e] + expert_route_bonus(a.held, e) : -INFINITY;
-    selections[t][e]      = selection;
+    // Row t's top_k ranked among each of its warps' best top_k (ops/common/route_rank.cuh).
+    const int in_warp = ops::warp_route_rank(selection);
+    if (in_warp < a.top_k) {
+        cand[t][(e >> 5) * a.top_k + in_warp]    = selection;
+        cand_id[t][(e >> 5) * a.top_k + in_warp] = e;
+    }
     __syncthreads();
     int rank = -1;
-    if (expert) {
-        int r = 0;
-        for (int j = 0; j < a.experts; ++j) {
-            const float other = selections[t][j];
-            r += other > selection || (other == selection && j < e) ? 1 : 0;
-        }
+    if (expert && in_warp < a.top_k) {
+        const int r =
+            ops::candidate_route_rank(cand[t], cand_id[t], E / 32 * a.top_k, selection, e);
         if (r < a.top_k) {
             rank           = r;
             chosen[t][r]   = e;

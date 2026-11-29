@@ -23,7 +23,8 @@
 //  - residual over plain products, 2^-32 fixed-point sums and weighted pair rows, starting a block
 //    or adding to it, keeping the history, with the next depth mix fused; keep_products and
 //    keep_history.
-//  - route: sigmoid scores, the selection bias, ties broken by the lower id, the weights' scales;
+//  - route: sigmoid scores, the selection bias, ties broken by the lower id (across warps), the
+//    weights' scales;
 //    the sorted route of up to eight rows against route and gguf::moe_sort_routes; the sums both
 //    launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
@@ -1202,9 +1203,9 @@ void residual_case(const std::string& name, const RowsCase& c, Product kind, boo
 void route_case(int tokens, bool scales, std::mt19937& rng) {
     auto logits = normal(std::size_t(tokens) * kExperts, 2.0f, rng);
     auto bias   = normal(kExperts, 0.05f, rng);
-    // Row 0: experts 9 and 3 tie on the selection; the lower id goes first.
-    logits[9] = logits[3] = 6.0f;
-    bias[9] = bias[3] = 0.5f;
+    // Row 0: experts 100, 40, 9 and 3 tie on the selection, in three warps; lower ids go first.
+    logits[100] = logits[40] = logits[9] = logits[3] = 6.0f;
+    bias[100] = bias[40] = bias[9] = bias[3] = 0.5f;
     std::uniform_real_distribution<float> unit(0.5f, 2.0f);
     std::vector<float> gu_scale(kExperts), down_scale(kExperts);
     for (auto& v : gu_scale) { v = unit(rng); }
@@ -1268,7 +1269,8 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
             wrong += gp[at] != (scales ? gu_scale[x] : 1.0f) ? 1 : 0;
         }
     }
-    report(wrong == 0 && e.rel() < 1e-6 && gi[0] == 3 && gi[1] == 9 && route_zeroed,
+    report(wrong == 0 && e.rel() < 1e-6 && gi[0] == 3 && gi[1] == 9 && gi[2] == 40 &&
+               gi[3] == 100 && route_zeroed,
            "route " + std::to_string(tokens) + " row(s)" + (scales ? " with expert scales" : "") +
                ": " + std::to_string(wrong) + " wrong, weights " + num(e.rel()) +
                (near ? ", " + std::to_string(near) + " near ties skipped" : "") +
