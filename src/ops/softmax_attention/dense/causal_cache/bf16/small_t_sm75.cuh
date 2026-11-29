@@ -48,17 +48,33 @@ __device__ __forceinline__ void load_q(const Split<CacheInput>& s, __nv_bfloat16
     // The grid spans the call's KV heads.
     const int kv_heads = static_cast<int>(gridDim.x);
     const int q_heads  = kv_heads * Geometry::GroupSize;
-    for (int idx = tid; idx < Br * D; idx += Threads) {
-        const int row = idx / D;
-        const int d   = idx - row * D;
-        int q_head    = 0;
-        int token     = 0;
-        causal_small_t_tc_row_to_qt<Geometry>(row, s.tokens, s.kv_head, q_head, token);
-        __nv_bfloat16 value = __float2bfloat16(0.0f);
-        if (row < s.row_count && causal_valid_q_head<Geometry>(s.kv_head, q_head, kv_heads)) {
-            value = s.q[causal_q_index(q_head, d, token, q_heads)];
+    // Q rows in 16-byte chunks, kQBatch loads of a thread issued before it stores any: one batch
+    // covers the eight rows of a one-token tile.
+    constexpr int kQBatch = 4;
+    static_assert((Br * (D / 8)) % (kQBatch * Threads) == 0);
+#pragma unroll 1
+    for (int base = tid; base < Br * (D / 8); base += kQBatch * Threads) {
+        int4 values[kQBatch];
+#pragma unroll
+        for (int i = 0; i < kQBatch; ++i) {
+            const int chunk = base + i * Threads;
+            const int row   = chunk / (D / 8);
+            const int d     = (chunk - row * (D / 8)) * 8;
+            int q_head      = 0;
+            int token       = 0;
+            causal_small_t_tc_row_to_qt<Geometry>(row, s.tokens, s.kv_head, q_head, token);
+            values[i] = make_int4(0, 0, 0, 0);
+            if (row < s.row_count && causal_valid_q_head<Geometry>(s.kv_head, q_head, kv_heads)) {
+                values[i] = load_vec<int4>(&s.q[causal_q_index(q_head, d, token, q_heads)]);
+            }
         }
-        qkv_s[row * D + causal_small_t_tc_swz(row, d)] = value;
+#pragma unroll
+        for (int i = 0; i < kQBatch; ++i) {
+            const int chunk = base + i * Threads;
+            const int row   = chunk / (D / 8);
+            const int d     = (chunk - row * (D / 8)) * 8;
+            store_vec(&qkv_s[row * D + causal_small_t_tc_swz(row, d)], values[i]);
+        }
     }
     __syncthreads();
     const int lane     = tid & 31;
