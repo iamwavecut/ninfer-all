@@ -72,7 +72,14 @@ sums](flint.md#f16-activation-sums)).
   69.0-69.3 to 69.8-70.2 on an RTX 4090 and from 46.8-46.9 to 47.4 on an RTX A5000, both orders,
   with the same tokens with and without MTP drafts; Ternary Bonsai 2.5 27B went from 78.4 to
   79.0-79.1 on the A5000 and from 189.9-190.0 to 189.6 on the 5090, and Qwen3.6-35B-A3B's groupwise
-  artifact ran 435.8-436.0 either way on the 5090. Qwen3.8-Flash-Next quantizes its GDN input
+  artifact ran 435.8-436.0 either way on the 5090. The attention layer's gate products that read
+  the norm's `q8_1` take a branch the same way: it forks from the start of the query, key and value
+  products and joins before the attention, which applies the gate, so they run beside the query
+  and key norms and the rotation. Greedy decode of the 27B in IQ3_S went from 47.3-47.4 to
+  47.5-47.7 tok/s on an RTX A5000 and from 108.7 to 108.9 on an RTX 5090, Ternary Bonsai 2.5 27B
+  from 79.0-79.2 to 79.3-79.4 on the A5000 and from 185.2 to 186.5 on the 5090, with the same
+  tokens; an RTX 4090 ran the 27B 70.0-70.2 either way, and Qwen3.6-35B-A3B's groupwise artifact
+  ran 435.9-436.0 on the 5090. Qwen3.8-Flash-Next quantizes its GDN input
   inside the projection and keeps its order. `PTQ1_0` has kernels of its own: its bytes hold five
   values that lie 16 (or 8) apart, so a slice's eight words come from different bytes and digits in
   each slice. One column (up to eight before sm_80) takes the lane kernel
