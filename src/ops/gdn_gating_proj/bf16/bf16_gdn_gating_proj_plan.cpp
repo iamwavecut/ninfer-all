@@ -459,6 +459,8 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
     switch (schedule) {
     case Bf16GdnNormGatingScheduleId::FusedSimt27:
         return "gdn_norm_gating_proj.bf16.fused_simt_27";
+    case Bf16GdnNormGatingScheduleId::FusedSimt35:
+        return "gdn_norm_gating_proj.bf16.fused_simt_35";
     case Bf16GdnNormGatingScheduleId::Composed:
         return "gdn_norm_gating_proj.bf16.composed";
     case Bf16GdnNormGatingScheduleId::MmaCooperativeSplit32:
@@ -550,6 +552,10 @@ Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProbl
     std::int32_t norm_splits             = 0;
     if (is_27(problem) && problem.cols <= 42)
         return {Bf16GdnNormGatingScheduleId::FusedSimt27, control, 0};
+    // The 35B's decode columns: one CTA a head computes the norm and both controls, one launch
+    // with no split partials (RTX 5090 +2.6% NVFP4 decode, RTX A5000 +1.3% group-wise).
+    if (is_35(problem) && problem.cols <= kFusedSimt35Columns)
+        return {Bf16GdnNormGatingScheduleId::FusedSimt35, control, 0};
     // Split 32 launches 64 CTAs per 64 columns: fewer than 32 SMs at two CTAs each (an RTX 3060's
     // 28) cannot hold it, and the composed route takes the resident gating plan.
     if (is_35(problem) && problem.cols <= 16 &&
@@ -624,6 +630,12 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
     const Bf16GdnNormGatingPlan plan = bf16_gdn_norm_gating_resolve_plan(problem);
     if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27) {
         bf16_gdn_norm_gating_proj_27_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
+                                            dt_bias, g, beta, signs, execution.stream,
+                                            vector_input, transposed);
+        return;
+    }
+    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt35) {
+        bf16_gdn_norm_gating_proj_35_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
                                             dt_bias, g, beta, signs, execution.stream,
                                             vector_input, transposed);
         return;

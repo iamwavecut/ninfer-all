@@ -645,9 +645,10 @@ int verify_plan_across_sm_counts() {
         }
         check(threw, std::string(g.label) + ": an over-large candidate was accepted");
     }
-    // The fused 35B norm + gating route launches split 32 only where its grid is resident (an RTX
-    // 3060's 28 SMs hold 56 of its 64 CTAs); otherwise the norm runs first and the gating keeps
-    // its resident plan.
+    // The 35B's narrow calls take the fused SIMT route (one CTA a head) on every device. Wider
+    // ones up to 16 columns launch split 32 only where its grid is resident (an RTX 3060's 28 SMs
+    // hold 56 of its 64 CTAs); otherwise the norm runs first and the gating keeps its resident
+    // plan.
     using NormId = ninfer::ops::detail::Bf16GdnNormGatingScheduleId;
     for (const std::int32_t sms : kSmCounts) {
         for (std::int32_t cols = 1; cols <= 64; ++cols) {
@@ -655,8 +656,11 @@ int verify_plan_across_sm_counts() {
                 {k35.heads, k35.rows, cols}, sms);
             const std::string where = "35B norm gating: " + std::to_string(sms) + " SMs, " +
                                       std::to_string(cols) + " columns";
+            const bool simt  = cols <= ninfer::ops::detail::kFusedSimt35Columns;
             const bool fused = cols <= 16 && grid_fits(k35, Id::MmaCooperativeSplit32, cols, sms);
-            check(plan.schedule == (fused ? NormId::MmaCooperativeSplit32 : NormId::Composed),
+            check(plan.schedule == (simt    ? NormId::FusedSimt35
+                                    : fused ? NormId::MmaCooperativeSplit32
+                                            : NormId::Composed),
                   where + " chose the wrong route");
             check(grid_fits(k35, plan.control.schedule, cols, sms),
                   where + " got a control grid that is not resident");
@@ -672,9 +676,9 @@ int verify_plan_across_sm_counts() {
 
 // gdn_norm_gating_proj_rotated must write g and beta word for word as gdn_norm_gating_proj does,
 // and h as gdn_norm_gating_proj followed by hadamard_transform, on every norm/control route.
-int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecutionView execution) {
+int run_rotated_norm_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed,
+                          DeviceExecutionView execution) {
     constexpr float kEps               = 1.0e-6f;
-    const Geometry& geometry           = kQwen27;
     const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
     const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
     std::vector<float> x(h_elements), norm_weight(geometry.hidden), signs(geometry.hidden);
@@ -731,7 +735,8 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
     ops::gdn_norm_gating_proj_rotated(tx, tn, kEps, wa, wb, ta, td, ts, workspace, thr, tgr, tbr,
                                       execution);
     cuda_synchronize(execution.stream);
-    const std::string label = "gdn_norm_gating_proj_rotated T=" + std::to_string(tokens);
+    const std::string label = std::string(geometry.label) + " gdn_norm_gating_proj_rotated T=" +
+                              std::to_string(tokens);
     int failures            = verify_exact((label + " h").c_str(),
                                            from_device<std::uint16_t>(h_rotated.data(), h_elements),
                                            from_device<std::uint16_t>(h_composed, h_elements));
@@ -749,10 +754,9 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
 // exactly the q8_1 vector activation gguf::quantize_vector_activation makes of that h, in the
 // planar or the transposed form, on the fused route and on the routes that quantize the h they
 // wrote; `rotated` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis.
-int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecutionView execution,
-                          bool rotated, bool transposed) {
+int run_vector_input_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed,
+                          DeviceExecutionView execution, bool rotated, bool transposed) {
     constexpr float kEps               = 1.0e-6f;
-    const Geometry& geometry           = kQwen27;
     const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
     const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
     std::vector<float> x(h_elements), norm_weight(geometry.hidden);
@@ -820,8 +824,8 @@ int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
                                           execution.stream, transposed);
     run(thv, tgv, tbv, q8.data());
     cuda_synchronize(execution.stream);
-    const std::string label = std::string(rotated ? "gdn_norm_gating_proj_rotated"
-                                                  : "gdn_norm_gating_proj") +
+    const std::string label = std::string(geometry.label) +
+                              (rotated ? " gdn_norm_gating_proj_rotated" : " gdn_norm_gating_proj") +
                               " vector input T=" + std::to_string(tokens) +
                               (transposed ? " transposed" : "");
     int failures = verify_exact((label + " h").c_str(), from_device<std::uint16_t>(h_vector, h_elements),
@@ -898,14 +902,20 @@ int main() {
                                              tokens == 15);
 
     for (int tokens : {1, 2, 3, 8, 14, 15, 28, 29, 64, 200, 1024})
-        failures += run_rotated_norm_case(tokens, 0x9000u + tokens, norm_execution);
+        failures += run_rotated_norm_case(kQwen27, tokens, 0x9000u + tokens, norm_execution);
+    // The 35B's fused SIMT route (one- and two-token tiles, a partial last one at 3 and 15), the
+    // split-32 route past it (17) and the composed one (64).
+    for (int tokens : {1, 2, 3, 15, 16, 17, 64})
+        failures += run_rotated_norm_case(kQwen35, tokens, 0x9200u + tokens, norm_execution);
     // T 1 and 2 take the fused route's one- and two-token tiles, 3 and 8 its two-token tile with a
     // partial last one, 64 a route that quantizes the h it wrote.
-    for (int tokens : {1, 2, 3, 8, 64}) {
-        for (const bool rotated : {false, true}) {
-            for (const bool transposed : {false, true}) {
-                failures += run_vector_input_case(tokens, 0x9400u + tokens, norm_execution,
-                                                  rotated, transposed);
+    for (const Geometry* geometry : {&kQwen27, &kQwen35}) {
+        for (int tokens : {1, 2, 3, 8, 64}) {
+            for (const bool rotated : {false, true}) {
+                for (const bool transposed : {false, true}) {
+                    failures += run_vector_input_case(*geometry, tokens, 0x9400u + tokens,
+                                                      norm_execution, rotated, transposed);
+                }
             }
         }
     }

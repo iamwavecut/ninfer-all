@@ -15,6 +15,12 @@ void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_wei
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
                                          Tensor& beta, const Tensor* signs, cudaStream_t stream,
                                          void* vector_input = nullptr, bool transposed = false);
+// The same fused SIMT route over the 35B-A3B's 2048 rows and 32 heads.
+void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_weight, float eps,
+                                         Tensor& h, const Weight& a_weight, const Weight& b_weight,
+                                         const Tensor& alog, const Tensor& bias, Tensor& g,
+                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                         void* vector_input = nullptr, bool transposed = false);
 
 enum class Bf16GdnGatingTokenVariant {
     None,
