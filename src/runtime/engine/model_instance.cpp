@@ -1249,7 +1249,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                         options.hybrid_experts.cpu_threads},
-            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct});
+            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
+            options.use_cuda_graph);
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {

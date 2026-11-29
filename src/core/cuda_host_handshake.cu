@@ -2,9 +2,12 @@
 
 #include "core/cuda_host_handshake.cuh"
 #include "core/device_wait.h"
+#include "core/host_service_watch.h"
 
+#include <chrono>
 #include <new>
 #include <thread>
+#include <utility>
 
 namespace ninfer {
 namespace {
@@ -24,6 +27,12 @@ void wait_host(Mailbox& box, bool complete) {
     while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) {
         std::this_thread::yield();
     }
+}
+
+std::int64_t steady_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 __global__ void publish_request(DeviceMailbox mailbox, std::uint32_t tag, std::uint32_t width,
@@ -46,19 +55,43 @@ __global__ void retire_request(DeviceMailbox mailbox) {
 }
 } // namespace
 
-CudaHostHandshake::CudaHostHandshake(const RankContext& rank, std::uint32_t* sequence)
-    : sequence_(sequence), ordinal_(rank.device) {
+CudaHostHandshake::CudaHostHandshake(const RankContext& rank, std::uint32_t* sequence,
+                                     std::string owner)
+    : sequence_(sequence), ordinal_(rank.device), owner_(std::move(owner)),
+      phase_since_ns_(steady_ns()) {
     DeviceBinding bind(rank.device);
     CUDA_CHECK(cudaHostAlloc(&host_, sizeof(Mailbox), cudaHostAllocMapped | cudaHostAllocPortable));
     try {
         ::new (host_) Mailbox();
         CUDA_CHECK(cudaHostGetDevicePointer(&device_, host_, 0));
+        watch_host_service(ordinal_, this, [this] { return describe(); });
     } catch (...) {
         ninfer::free_host_memory(host_);
         throw;
     }
 }
-CudaHostHandshake::~CudaHostHandshake() { if (host_) { ninfer::free_host_memory(host_); } }
+CudaHostHandshake::~CudaHostHandshake() {
+    unwatch_host_service(this);
+    if (host_) { ninfer::free_host_memory(host_); }
+}
+
+void CudaHostHandshake::phase(const char* name) noexcept {
+    phase_since_ns_.store(steady_ns(), std::memory_order_relaxed);
+    phase_.store(name, std::memory_order_release);
+}
+
+std::string CudaHostHandshake::describe() const {
+    auto& box = *static_cast<Mailbox*>(host_);
+    const auto word = [](std::uint32_t& value) {
+        return std::to_string(Atomic(value).load(cuda::memory_order_acquire));
+    };
+    const std::int64_t since = phase_since_ns_.load(std::memory_order_relaxed);
+    return owner_ + ": requested " + word(box.requested) + " (tag " + std::to_string(box.tag) +
+           ", width " + std::to_string(box.width) + "), prepared " + word(box.prepared) +
+           ", completed " + word(box.completed) + ", retired " + word(box.retired) +
+           ", released " + word(box.released) + "; " + phase_.load(std::memory_order_acquire) +
+           " for " + std::to_string((steady_ns() - since) / 1'000'000'000) + " s";
+}
 
 handshake::DeviceMailbox CudaHostHandshake::device() const noexcept {
     return {static_cast<Mailbox*>(device_), sequence_};

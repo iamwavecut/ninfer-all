@@ -799,6 +799,7 @@ struct Executor::Impl {
         transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
         transport.elastic         = growing;
         transport.disk            = options.expert_disk;
+        transport.device_waits    = options.cuda_graphs;
         const float dma_share     = options.expert_dma_share.value_or(0.0F);
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
             throw std::invalid_argument("Flint: the DMA share must be 0..1 and CPU threads 0..256");
@@ -848,8 +849,7 @@ struct Executor::Impl {
     static constexpr std::size_t kKernelReserve = std::size_t(64) << 20;
 
     // What the device keeps free beside the planned memory: the CUDA graphs' reserve where this run
-    // captures them (graphs are off for --no-cuda-graph, and for host or disk experts where a
-    // device's copies queue behind one another), else the kernels' reserve.
+    // captures them (graphs are off for --no-cuda-graph), else the kernels' reserve.
     [[nodiscard]] std::size_t launch_reserve() const {
         return options.cuda_graphs ? kGraphReserve : kKernelReserve;
     }

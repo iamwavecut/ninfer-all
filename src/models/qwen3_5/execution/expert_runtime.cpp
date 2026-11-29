@@ -11,7 +11,7 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
                                          std::span<const std::uint64_t> keep_free_by_rank,
                                          std::optional<std::uint64_t> cache_bytes,
                                          NativeExpertProfile profile, NativeExpertCpu cpu,
-                                         const ExpertDiskReads& disk)
+                                         const ExpertDiskReads& disk, bool device_waits)
     : profile_(std::move(profile)) {
     const auto& source = model.expert_sources();
     if (profile_.counts && profile_.counts->size() != source.layers.size()) {
@@ -54,6 +54,7 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
         options.keep_free_bytes = expert_add(keep_free_by_rank[rank], 512ULL << 20);
         options.elastic = elastic_;
         options.disk            = disk;
+        options.device_waits    = device_waits;
         const bool computes = std::any_of(cpu_layers[rank].begin(), cpu_layers[rank].end(),
                                           ops::detail::SparseMoeStreamCpu::computes);
         // One device only: every stage's delivery would start its own CPU pool.

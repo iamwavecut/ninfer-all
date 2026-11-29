@@ -122,8 +122,12 @@ struct ExpertDeliveryOptions {
     // streams that read their sources in place (core/mapped_host_copy.h, SegmentCopies) instead of
     // the copy engine. Where a device's copies queue behind one another (serialized_copy_queue),
     // a copy-engine copy could wait behind the copies a replayed graph queued after a layer's
-    // device-side wait for the call, and the wait would never end. Unset: copy_kernel_default().
+    // device-side wait for the call, and the wait would never end. Unset:
+    // copy_kernel_default(device_waits).
     std::optional<bool> copy_kernel;
+    // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
+    // graphs); without, only the host waits for them.
+    bool device_waits = true;
 };
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;

@@ -585,7 +585,8 @@ struct ExpertDelivery::Impl {
         cached_experts  = static_cast<std::int32_t*>(lists.p);
         missing_experts = cached_experts + 1 + max_experts;
         handshake.emplace(rank,
-                          reinterpret_cast<std::uint32_t*>(missing_experts + 1 + max_experts));
+                          reinterpret_cast<std::uint32_t*>(missing_experts + 1 + max_experts),
+                          "expert delivery");
         // Mapped: the split writes it.
         needed_host = std::make_unique<PinnedHostBuffer>(std::size_t(max_experts) * 4);
         std::memset(needed_host->data(), 0, needed_host->size());
@@ -789,7 +790,7 @@ struct ExpertDelivery::Impl {
         }
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));
-        copy_kernel = options.copy_kernel.value_or(copy_kernel_default());
+        copy_kernel = options.copy_kernel.value_or(copy_kernel_default(options.device_waits));
         copies      = create_copy_stream(copy_kernel);
         try {
             rounds = create_copy_stream(copy_kernel);
@@ -2034,14 +2035,18 @@ struct ExpertDelivery::Impl {
                 spinning = true;
             }
             bool served_ok = false;
+            handshake->phase(copy_kernel ? "serving the request, copies by kernel"
+                                         : "serving the request, copies by the copy engine");
             try { check(); serve(*request); served_ok = true; }
             catch (...) { fail(&*request); }
             handshake->prepared(request->sequence);
             served = request->sequence;
             if (served_ok) {
+                handshake->phase("post work: the next layer's bank, promotions, cache rounds");
                 try { post(); }
                 catch (...) { fail(nullptr); }
             }
+            handshake->phase("waiting for a request");
             finished.store(served, std::memory_order_release);
             active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         }

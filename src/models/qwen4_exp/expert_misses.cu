@@ -379,7 +379,7 @@ struct ExpertMisses::Impl {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
         pair_capacity = options.token_capacity * kTop;
-        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default());
+        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true));
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         cpu_tokens    = std::min(options.token_capacity, kCpuMissTokens);
         // The largest expert's staged bytes, its file bytes, its largest projection's direct
