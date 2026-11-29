@@ -145,6 +145,11 @@ void route(const float* x, int hidden, int tokens, const float* router, int expe
            float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
            const ExpertRouteBias& held = {}, bool decode = false);
 
+// route()'s logits alone: FP32 [T][E] = router . x for up to 64 tokens, as route() computes them
+// for a decode call.
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream);
+
 // route() for at most 8 tokens in one launch (the same logits, experts and weights bit for bit),
 // with the pairs also grouped by expert into the arrays of a gguf::MoeRouting (bounds [E + 1],
 // sorted [T * top_k], active [E], active_count [1]), as moe_sort_routes would group them. `done`: a
@@ -219,6 +224,11 @@ struct FfnCombineArgs {
     const float* next_norm  = nullptr;
     __nv_bfloat16* next_out = nullptr;
     Q8Rows next_q;
+    // The next MoE block's router input guessed from the new h, as block_tail's rms_norm computes
+    // it from the h its attention leaves: rms_norm(h) * guess_scale, FP32 [T][H], when given
+    // (ops/moe_expert_prefetch.h).
+    const float* guess_scale = nullptr;
+    float* guess_x           = nullptr;
 };
 void ffn_combine(const FfnCombineArgs& args, cudaStream_t stream);
 

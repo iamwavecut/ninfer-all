@@ -906,6 +906,7 @@ __global__ void ffn_combine_kernel(FfnCombineArgs a) {
     const float4 zero      = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     // The norm's weight is loaded before the reduction, whose barriers would hold the load.
     const float4 w_next    = i < q ? ld4(a.next_norm, i) : zero;
+    const float4 w_guess   = i < q && a.guess_x != nullptr ? ld4(a.guess_scale, i) : zero;
     float4 h               = zero;
     if (i < q) {
         h = ld4(a.h + row, i);
@@ -923,6 +924,9 @@ __global__ void ffn_combine_kernel(FfnCombineArgs a) {
     const float4 nxt = i < q ? mul4(scale4(h, inv), w_next) : zero;
     if (i < q && a.next_out != nullptr) { store_bf16x4(a.next_out + row + 4 * i, nxt); }
     if (a.next_q.qs != nullptr) { store_q8x4(a.next_q, a.hidden, blockIdx.x, i, nxt, i < q); }
+    if (i < q && a.guess_x != nullptr) {
+        reinterpret_cast<float4*>(a.guess_x + row)[i] = mul4(scale4(h, inv), w_guess);
+    }
 }
 
 } // namespace
@@ -1040,6 +1044,17 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
     default: throw std::invalid_argument("flint kv_load: not a Flint plane coding");
     }
     check_launch("kv_load");
+}
+
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream) {
+    if (tokens > kRouteDecodeTokens || hidden % 4 != 0) {
+        throw std::invalid_argument("flint route_logits: at most 64 tokens over whole float4s");
+    }
+    const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
+    ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+                             hidden, tokens, router, experts, logits);
+    check_launch("route logits");
 }
 
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
