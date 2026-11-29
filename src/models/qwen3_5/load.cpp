@@ -783,9 +783,12 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
+    artifact::MaterializeOptions settled = materialize;
+    settled.device_shortage_hint         = loading::device_experts_hint(
+        data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
-                                         std::move(pool), materialize);
+                                         std::move(pool), settled);
     auto experts = loading::expert_sources(reader, data->pending, data->weights, backing,
                                             data->options, data->artifact_path);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);

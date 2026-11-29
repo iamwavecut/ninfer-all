@@ -838,6 +838,25 @@ const void* MaterializedArtifact::pinned_device_alias(const void* data, std::siz
     return pinned_->device_alias(static_cast<std::size_t>(addr - base), bytes);
 }
 
+namespace {
+
+// A device's weights did not get their memory. When the device has less free memory than they
+// need, the refusal names both and the caller's hint; any other failure passes through.
+[[noreturn]] void refuse_device_shortage(int device, std::uint64_t needed, const std::string& hint,
+                                         const std::exception& error) {
+    std::size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess || needed <= free) {
+        (void)cudaGetLastError();
+        throw;
+    }
+    throw ArtifactError("the weights need " + std::to_string(needed >> 20) + " MiB on device " +
+                        std::to_string(device) + ", which has " + std::to_string(free >> 20) +
+                        " MiB free (" + error.what() + ")" +
+                        (hint.empty() ? std::string() : "; " + hint));
+}
+
+} // namespace
+
 MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& plan,
                                  DeviceContext& device, const StartupObserver* startup_observer,
                                  std::unique_ptr<EvictableWeightPool> backing,
@@ -898,19 +917,26 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             }
             out.pool_      = std::move(backing);
             out.arenas_[0] = std::make_unique<DeviceArena>(out.pool_->arena());
-        } else if (capacity && options.suspendable) {
-            // Fixed addresses whose memory a model suspend gives back; the weights are uploaded
-            // again from the retained artifact when it resumes.
-            const ScopedRank bound(device, rank);
-            out.regions_[rank] = VmmRegion(
-                static_cast<std::size_t>(capacity),
-                VmmRegion::Options{.device = device.rank(rank).device, .peers = {}});
-            out.arenas_[rank] = std::make_unique<DeviceArena>(out.regions_[rank].span());
         } else if (capacity) {
             // Each rank's arena must live in that rank's memory, so it is allocated while that
             // device is current.
             const ScopedRank bound(device, rank);
-            out.arenas_[rank] = std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
+            try {
+                if (options.suspendable) {
+                    // Fixed addresses whose memory a model suspend gives back; the weights are
+                    // uploaded again from the retained artifact when it resumes.
+                    out.regions_[rank] = VmmRegion(
+                        static_cast<std::size_t>(capacity),
+                        VmmRegion::Options{.device = device.rank(rank).device, .peers = {}});
+                    out.arenas_[rank] = std::make_unique<DeviceArena>(out.regions_[rank].span());
+                } else {
+                    out.arenas_[rank] =
+                        std::make_unique<DeviceArena>(static_cast<std::size_t>(capacity));
+                }
+            } catch (const std::exception& error) {
+                refuse_device_shortage(device.rank(rank).device, capacity,
+                                       options.device_shortage_hint, error);
+            }
         }
         // Plan offsets are authoritative: an evictable tail starts at an aligned boundary that a
         // bump allocator would not reproduce. The arena accounts the whole planned extent.

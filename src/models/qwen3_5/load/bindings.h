@@ -6,6 +6,7 @@
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/weights.h"
+#include "ninfer/model_enums.h"
 #include "ops/common/device_tier.h"
 
 #include <map>
@@ -206,6 +207,13 @@ void apply_vision_overlay_placement(Bindings& bindings, const ModelWeights& weig
 [[nodiscard]] std::vector<BoundWeight>
 resolve_weights(std::vector<PendingWeight>&& pending,
                 const artifact::MaterializedArtifact& materialized);
+// artifact::MaterializeOptions::device_shortage_hint of a model that loads its routed experts on
+// the device; empty for a dense model or experts kept off it.
+[[nodiscard]] inline std::string device_experts_hint(ExpertResidency experts, bool routed) {
+    if (experts != ExpertResidency::Device || !routed) { return {}; }
+    return "the routed experts can stay in host memory or in the artifact's files "
+           "(--expert-residency host|disk)";
+}
 
 [[nodiscard]] NativeExpertSources expert_sources(const artifact::Reader& reader,
                                                   std::span<const PendingWeight> pending,

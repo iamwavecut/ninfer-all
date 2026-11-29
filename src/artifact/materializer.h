@@ -142,6 +142,9 @@ struct MaterializeOptions {
     // segment can still lock: the host's available memory and its first refusal still end the
     // block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes.
     std::optional<std::uint64_t> files_after_bytes;
+    // Appended to the refusal when a device's weights need more than its free memory: what the
+    // caller's options could keep off that device (its routed experts, for example).
+    std::string device_shortage_hint;
 };
 
 class MaterializedArtifact {
