@@ -119,7 +119,9 @@ MoE, Gemma MoE, Flint, DeepSeek-V4.1-Flash and Inkling 2 with host or disk exper
 missing experts while a replayed graph waits for them on the device; on Windows and under WSL2
 their delivery runs every copy of a call and of the work after it (layer banks, promotions, the
 cache's rounds) as the same kernel, reading the pinned block at its device addresses, and they keep
-their CUDA Graphs (`NINFER_MISS_COPY_KERNEL` forces either copy here too). A decode or verification
+their CUDA Graphs (`NINFER_MISS_COPY_KERNEL` forces either copy here too). Without CUDA Graphs
+(`--no-cuda-graph`) only the host waits for their delivery, so it copies with the copy engine there
+(`NINFER_MISS_COPY_KERNEL=1` keeps the kernel). A decode or verification
 call's launch is a grid of 32 blocks at the device's greatest stream priority; a prompt chunk's
 copies (its layer banks) run on an eighth of the device's multiprocessors, at least 4 blocks, so
 the chunk's kernels keep the rest. Forced on Linux with Inkling 2 Mini GSQ-RCO IQ2_S, host experts
@@ -142,7 +144,11 @@ now run on 16 blocks there. This repository has no Windows or WSL2 host:
 only the kernel under WDDM, where a contributor ran the second on an RTX 4090 D, and Edge0-145B
 with host experts served there with CUDA Graphs. Inkling 2 ran under Windows 11 in a
 [field report](performance/field-reports.md#rtx-3070-ti-windows-11) with eager passes, before its
-delivery copied with the kernel; the five families' kernel copies have not run on Windows or WSL2.
+delivery copied with the kernel. With the kernel's copies, Windows 11 users reported Inkling 2
+with host experts serving with CUDA Graphs on two RTX 5060 Ti, and the stall watch ending the
+first graph replays of Inkling 2 (`ninfer_bench`, host experts, an RTX 5070) and the CUDA Graphs'
+warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357); the
+[stall message](cli.md#device-stall-watch) names the state of each delivery.
 A process started
 by a low-priority parent (a Task Scheduler task at its default priority, a service, some IDE
 terminals) inherits I/O priority Low, and Windows throttles its reads; the Engine raises such a

@@ -38,10 +38,12 @@ private:
     std::size_t size_ = 0;
 };
 
-// Whether a host service that a replayed graph's device-side wait depends on copies with
-// SegmentCopies instead of the copy engine: NINFER_MISS_COPY_KERNEL=0|1 forces either copy for A/B
-// runs and diagnosis, else serialized_copy_queue().
-[[nodiscard]] bool copy_kernel_default();
+// Whether a host service copies with SegmentCopies instead of the copy engine:
+// NINFER_MISS_COPY_KERNEL=0|1 forces either copy for A/B runs and diagnosis; else where
+// serialized_copy_queue() holds and a replayed graph may wait on the device for the service
+// (`device_waits`). Without CUDA Graphs only the host waits for the service, so no copy-engine
+// copy can sit behind a device-side wait.
+[[nodiscard]] bool copy_kernel_default(bool device_waits);
 
 // A non-blocking stream for such a service's copies on the current device. With `kernel` (its
 // copies are SegmentCopies launches) it has the device's greatest priority, so the copies' few
