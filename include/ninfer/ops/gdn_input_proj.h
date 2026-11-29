@@ -336,12 +336,14 @@ void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tenso
     const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
     std::int32_t max_width);
 
+// `vector_input`, as for gdn_input_proj: x's q8_1 vector activation over its batch * width
+// columns in order, which the GGUF parts that read it take instead of quantizing x.
 void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& weights,
                                   const Tensor& conv_weight, Tensor& conv_states,
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, const void* vector_input = nullptr);
 
 [[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
@@ -351,6 +353,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
                                 const Tensor& conv_weight, const Tensor& conv_states,
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                const void* vector_input = nullptr);
 
 } // namespace ninfer::ops

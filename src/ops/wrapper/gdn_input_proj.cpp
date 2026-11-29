@@ -1532,7 +1532,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& 
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const void* vector_input) {
     const PartGdnGeometry rows  = require_part_gdn(weights);
     const ConvGeometry geometry = require_snapshot_input(x, rows.hidden);
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
@@ -1549,7 +1549,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& 
                              snapshot_base_slots, query, key, value, z, rows.query_key,
                              rows.query_key, rows.value, geometry, ws, stream,
                              [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
-                                 part_gdn_project(x_flat, weights, projected, z_flat, ws, stream);
+                                 part_gdn_project(x_flat, weights, projected, z_flat, ws, stream,
+                                                  vector_input);
                              });
 }
 
@@ -1566,7 +1567,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
                                 const Tensor& conv_weight, const Tensor& conv_states,
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream) {
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                const void* vector_input) {
     const PartGdnGeometry rows  = require_part_gdn(weights);
     const ConvGeometry geometry = require_record_input(x, rows.hidden);
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
@@ -1586,7 +1588,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
     compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                    query, key, value, z, geometry, workspace, stream,
                    [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
-                       part_gdn_project(x_flat, weights, record_flat, z_flat, workspace, stream);
+                       part_gdn_project(x_flat, weights, record_flat, z_flat, workspace, stream,
+                                        vector_input);
                    });
 }
 

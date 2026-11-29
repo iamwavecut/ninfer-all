@@ -1840,7 +1840,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     // A decode or prompt call's GGUF parts read the q8 activation the norm writes beside h.
     void* vector_input    = nullptr;
     const auto input_form = vector_input_form(p.projection, T);
-    if (ph != Phase::Verify && &config == &config_ && input_form != ops::GgufVectorInput::None) {
+    if (&config == &config_ && input_form != ops::GgufVectorInput::None) {
         vector_input =
             work_.alloc_bytes(ops::gguf::vector_activation_bytes(dimension(config_.hidden_size), T))
                 .data;
@@ -1908,12 +1908,13 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             gdn_projection_record(projection_input, p, *config.gdn, conv_states, valid,
                                   *active_linear_state_source_slots_, records.conv, query_output,
                                   key_output, value_output, gate_output, work_, s,
-                                  projection_basis);
+                                  projection_basis, vector_input);
         } else {
             gdn_projection_snapshot(
                 projection_input, p, *config.gdn, conv_states, valid,
                 *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
-                query_output, key_output, value_output, gate_output, work_, s, projection_basis);
+                query_output, key_output, value_output, gate_output, work_, s, projection_basis,
+                vector_input);
         }
     } else {
         Tensor qkv    = workspace::gdn_prefill_conv(work_, config, T);

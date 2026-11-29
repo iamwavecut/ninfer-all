@@ -163,7 +163,7 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                              const Tensor& valid_columns, const Tensor& initial_slots,
                              const Tensor& destination_slots, Tensor& query, Tensor& key,
                              Tensor& value, Tensor& z, WorkspaceArena& workspace,
-                             cudaStream_t stream, InputBasis basis) {
+                             cudaStream_t stream, InputBasis basis, const void* vector_input) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
@@ -172,7 +172,8 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
     if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_snapshot(x, *parts, parameters.convolution, conv_states,
                                           valid_columns, initial_slots, destination_slots, query,
-                                          key, value, z, scratch, stream);
+                                          key, value, z, scratch, stream,
+                                          x.data == hidden.data ? vector_input : nullptr);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_snapshot(
@@ -191,7 +192,7 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
                            const Tensor& valid_columns, const Tensor& initial_slots,
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                            Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
-                           InputBasis basis) {
+                           InputBasis basis, const void* vector_input) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
@@ -200,7 +201,8 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
     if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_record(x, *parts, parameters.convolution, conv_states,
                                         valid_columns, initial_slots, conv_record, query, key,
-                                        value, z, scratch, stream);
+                                        value, z, scratch, stream,
+                                        x.data == hidden.data ? vector_input : nullptr);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_record(x, pair->first, pair->second, parameters.convolution,
