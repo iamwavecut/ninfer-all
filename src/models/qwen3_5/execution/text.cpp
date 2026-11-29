@@ -8,6 +8,7 @@
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/workspace.h"
 
+#include "core/graph_branch.h"
 #include "core/nvtx.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "models/qwen3_5/execution/visual_scatter.h"
@@ -1879,6 +1880,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
+    // In a captured graph the output gate's GGUF products run beside the convolution and the
+    // recurrence and join before the gated norm (docs/gguf.md).
+    GraphBranch z_branch;
     if (ph == Phase::Verify) {
         if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
             throw std::logic_error(
@@ -1913,18 +1917,18 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             gdn_projection_record(projection_input, p, *config.gdn, conv_states, valid,
                                   *active_linear_state_source_slots_, records.conv, query_output,
                                   key_output, value_output, gate_output, work_, s,
-                                  projection_basis, vector_input);
+                                  projection_basis, vector_input, &z_branch);
         } else {
             gdn_projection_snapshot(
                 projection_input, p, *config.gdn, conv_states, valid,
                 *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
                 query_output, key_output, value_output, gate_output, work_, s, projection_basis,
-                vector_input);
+                vector_input, &z_branch);
         }
     } else {
         Tensor qkv    = workspace::gdn_prefill_conv(work_, config, T);
         Tensor z_flat = z.view({dimension(config.gdn->value_width()), T});
-        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, vector_input);
+        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, vector_input, &z_branch);
         const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
         if (!active_segments_.empty()) {
             for (const SegmentBinding& segment : active_segments_) {
@@ -2086,6 +2090,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             /*normalize_qk=*/true, work_, recurrent_state_in, recurrent_state_out, o, s);
     }
 
+    z_branch.join(s);
     Tensor on = workspace::gdn_normalized_output(work_, config, T)
                     .view({dimension(config.gdn->linear_value_head_dim),
                            dimension(config.gdn->linear_num_value_heads), T});

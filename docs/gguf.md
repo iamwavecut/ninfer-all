@@ -58,7 +58,16 @@ sums](flint.md#f16-activation-sums)).
   sm_90 they keep their order, since an RTX 3090 ran Inkling 2 2.6% and 4.0% slower with branches.
   On an RTX 5090, greedy decode of the 27B in IQ3_S went from 105.7-106.1 to 107.9 tok/s and
   Inkling 2 Mini from 224.0 to 226.2-226.4, both orders, with the same tokens; Ternary Bonsai 2.5
-  27B ran 189.0-189.1 either way. `PTQ1_0` has kernels of its own: its bytes hold five
+  27B ran 189.0-189.1 either way. A Qwen3.5-core GDN layer's output gate (`z`) products that read
+  the norm's `q8_1` take a branch of the captured graph on every architecture
+  (`core/graph_branch.h`): the branch forks from the start of the layer's query, key and value
+  products and joins before the gated norm, so they run beside the convolution and the recurrence.
+  Greedy decode of the 27B in IQ3_S went from 108.4 to 109.9-110.0 tok/s on an RTX 5090, from
+  69.0-69.3 to 69.8-70.2 on an RTX 4090 and from 46.8-46.9 to 47.4 on an RTX A5000, both orders,
+  with the same tokens with and without MTP drafts; Ternary Bonsai 2.5 27B went from 78.4 to
+  79.0-79.1 on the A5000 and from 189.9-190.0 to 189.6 on the 5090, and Qwen3.6-35B-A3B's groupwise
+  artifact ran 435.8-436.0 either way on the 5090. Qwen3.8-Flash-Next quantizes its GDN input
+  inside the projection and keeps its order. `PTQ1_0` has kernels of its own: its bytes hold five
   values that lie 16 (or 8) apart, so a slice's eight words come from different bytes and digits in
   each slice. One column (up to eight before sm_80) takes the lane kernel
   (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`): a lane takes whole 128-value blocks and walks their

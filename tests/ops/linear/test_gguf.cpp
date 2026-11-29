@@ -5,6 +5,7 @@
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
+#include "core/graph_branch.h"
 #include "core/host_pages.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
@@ -631,6 +632,147 @@ int run_grouped_project(std::uint32_t seed) {
     return failures;
 }
 
+// The graph edges between kernel and memset nodes, as (from, to) pairs of node indices in
+// cudaGraphGetNodes order.
+std::vector<std::pair<std::size_t, std::size_t>> graph_edges(cudaGraph_t graph,
+                                                             std::vector<cudaGraphNode_t>& nodes) {
+    std::size_t count = 0;
+    check(cudaGraphGetNodes(graph, nullptr, &count), "graph nodes");
+    nodes.resize(count);
+    check(cudaGraphGetNodes(graph, nodes.data(), &count), "graph nodes");
+    std::size_t edges = 0;
+#if CUDART_VERSION >= 13000
+    check(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &edges), "graph edges");
+#else
+    check(cudaGraphGetEdges(graph, nullptr, nullptr, &edges), "graph edges");
+#endif
+    std::vector<cudaGraphNode_t> from(edges), to(edges);
+#if CUDART_VERSION >= 13000
+    check(cudaGraphGetEdges(graph, from.data(), to.data(), nullptr, &edges), "graph edges");
+#else
+    check(cudaGraphGetEdges(graph, from.data(), to.data(), &edges), "graph edges");
+#endif
+    const auto index = [&](cudaGraphNode_t n) {
+        return std::size_t(std::find(nodes.begin(), nodes.end(), n) - nodes.begin());
+    };
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    for (std::size_t i = 0; i < edges; ++i) { pairs.emplace_back(index(from[i]), index(to[i])); }
+    return pairs;
+}
+
+// gguf_vector_project with a product on a GraphBranch: launched directly it runs in stream order;
+// captured between two memset nodes, its kernel depends only on the first memset, as the other
+// product's does, and after GraphBranch::join the second memset depends on both kernels. Every
+// output matches its product launched alone, bit for bit. K = 5120, IQ3_S, T = 1 and 3.
+int run_branched_project(std::uint32_t seed) {
+    constexpr std::int32_t kK = 5120;
+    const TypeCase* c = nullptr;
+    const auto all    = cases();
+    for (const auto& x : all) {
+        if (x.qtype == QType::GGUF_IQ3_S) { c = &x; }
+    }
+    if (c == nullptr) { throw std::logic_error("branched project: missing IQ3_S"); }
+    constexpr std::int32_t kRows[] = {96, 64};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    for (const std::int32_t rows : kRows) {
+        const auto host = random_blocks(*c, rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        weights.push_back(gguf_weight(c->qtype, blocks.back().p, rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x(x_host.size() * sizeof(__nv_bfloat16));
+        x.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, t));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), kK, t, nullptr,
+                                              act.p, nullptr);
+        const std::size_t floats = std::size_t(kRows[0] + kRows[1]) * t;
+        DeviceBuffer want(floats * sizeof(float)), direct(want.bytes), captured(want.bytes);
+        DeviceBuffer marks(64);
+        const auto products_into = [&](DeviceBuffer& out, GraphBranch* branch) {
+            std::vector<ops::detail::GgufVectorProduct> products;
+            for (std::size_t i = 0, row = 0; i < weights.size(); row += kRows[i], ++i) {
+                ops::gguf::VectorOutput o;
+                o.f32           = static_cast<float*>(out.p) + row * t;
+                o.column_stride = kRows[i];
+                products.push_back({&weights[i], act.p, o, i == 1 ? branch : nullptr});
+            }
+            return products;
+        };
+        for (const auto& p : products_into(want, nullptr)) {
+            const auto shape = gguf_block_shape(p.weight->qtype);
+            ops::gguf::vector_product(ops::detail::gguf_type(p.weight->qtype), p.weight->qdata,
+                                      std::int64_t(kK / shape.elements) * shape.bytes, p.weight->n,
+                                      kK, act.p, t, p.out, nullptr);
+        }
+        GraphBranch eager;
+        ops::detail::gguf_vector_project(products_into(direct, &eager), t, nullptr);
+        eager.join(nullptr);
+        check(cudaDeviceSynchronize(), "branched vector project");
+
+        cudaStream_t stream  = nullptr;
+        cudaGraph_t graph    = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+        GraphBranch branch;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+        check(cudaMemsetAsync(marks.p, 0, 32, stream), "first memset");
+        ops::detail::gguf_vector_project(products_into(captured, &branch), t, stream);
+        branch.join(stream);
+        check(cudaMemsetAsync(static_cast<std::byte*>(marks.p) + 32, 0, 32, stream),
+              "second memset");
+        check(cudaStreamEndCapture(stream, &graph), "end capture");
+        std::vector<cudaGraphNode_t> nodes;
+        const auto edges = graph_edges(graph, nodes);
+        std::vector<std::size_t> kernels, memsets;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            cudaGraphNodeType type{};
+            check(cudaGraphNodeGetType(nodes[i], &type), "node type");
+            (type == cudaGraphNodeTypeKernel ? kernels : memsets).push_back(i);
+        }
+        const auto edge = [&](std::size_t a, std::size_t b) {
+            return std::find(edges.begin(), edges.end(), std::pair{a, b}) != edges.end();
+        };
+        bool shape = kernels.size() == 2 && memsets.size() == 2 && edges.size() == 4;
+        if (shape) {
+            // The first memset is the one no edge enters.
+            std::size_t first = memsets[0], second = memsets[1];
+            if (edge(kernels[0], first) || edge(kernels[1], first)) { std::swap(first, second); }
+            shape = edge(first, kernels[0]) && edge(first, kernels[1]) &&
+                    edge(kernels[0], second) && edge(kernels[1], second);
+        }
+        if (!shape) {
+            std::cerr << "FAIL branched project T=" << t << ": " << kernels.size() << " kernels, "
+                      << memsets.size() << " memsets, " << edges.size()
+                      << " edges; the branch is not beside the other product\n";
+            ++failures;
+        }
+        check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        check(cudaGraphLaunch(exec, stream), "graph launch");
+        check(cudaStreamSynchronize(stream), "graph");
+        check(cudaGraphExecDestroy(exec), "exec destroy");
+        check(cudaGraphDestroy(graph), "graph destroy");
+        check(cudaStreamDestroy(stream), "stream destroy");
+        std::vector<float> a(floats), b(floats), g(floats);
+        want.copy_to_host(a.data(), want.bytes);
+        direct.copy_to_host(b.data(), direct.bytes);
+        captured.copy_to_host(g.data(), captured.bytes);
+        if (std::memcmp(a.data(), b.data(), want.bytes) != 0 ||
+            std::memcmp(a.data(), g.data(), want.bytes) != 0) {
+            std::cerr << "FAIL branched project T=" << t
+                      << " differs from one launch per product\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 // Column j of a PTQ1_0 vector product is the same at every width one kernel takes: a column's
 // arithmetic does not depend on the other columns. K = 5120 and 17408 at 96 rows, every width from
 // the kernel's first (2 where the tensor cores take 2 to 20 columns and one column the lane kernel,
@@ -835,6 +977,11 @@ int main() {
         {
             const int f = run_grouped_project(seed++);
             std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project grouped by type\n";
+            failures += f;
+        }
+        {
+            const int f = run_branched_project(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project on a graph branch\n";
             failures += f;
         }
         // The latent widths of Edge0's routed experts: gate and up K = 1792 (145B) or 1280 (120B) in
