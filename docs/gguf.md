@@ -53,7 +53,12 @@ sums](flint.md#f16-activation-sums)).
   alone, so the outputs are the same bits. On an RTX 5090, greedy decode of the 27B in IQ3_S ran
   105.9 tok/s with only neighbouring products sharing and 106.7 with these launches, Inkling 2 Mini
   224.3 and 226.0, in both orders; Gemma 4 26B-A4B ran 439.0 and 439.1 (438.8 in the reverse
-  order), and Flint 422.1 and 421.9 (421.7). `PTQ1_0` has kernels of its own: its bytes hold five
+  order), and Flint 422.1 and 421.9 (421.7). In a graph captured on an sm_90+ device the launches
+  of one input's groups run as parallel branches of the graph, the group of fewest rows first; below
+  sm_90 they keep their order, since an RTX 3090 ran Inkling 2 2.6% and 4.0% slower with branches.
+  On an RTX 5090, greedy decode of the 27B in IQ3_S went from 105.7-106.1 to 107.9 tok/s and
+  Inkling 2 Mini from 224.0 to 226.2-226.4, both orders, with the same tokens; Ternary Bonsai 2.5
+  27B ran 189.0-189.1 either way. `PTQ1_0` has kernels of its own: its bytes hold five
   values that lie 16 (or 8) apart, so a slice's eight words come from different bytes and digits in
   each slice. One column (up to eight before sm_80) takes the lane kernel
   (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`): a lane takes whole 128-value blocks and walks their
