@@ -939,12 +939,14 @@ struct FlintCore::Impl {
             ++running;
             ++(slot.request->decoding ? decoding : prefilling);
         }
+        const std::uint64_t kv_tokens = device_kv_tokens(*this);
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
+        stats.device_kv_occupied_tokens = kv_tokens;
     }
 
     // Drops every stored image of a prefix of the request's prompt.
@@ -3218,7 +3220,7 @@ MemorySummary FlintCore::memory_summary() const {
     MemorySummary out;
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
-    out.kv_capacity = impl_->max_context;
+    out.kv_capacity = device_kv_capacity(*impl_);
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     {

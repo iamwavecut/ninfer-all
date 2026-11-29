@@ -167,6 +167,25 @@ int main() {
                           gpu_body.find("# TYPE ninfer:gpu_power_watts gauge") != std::string::npos,
                       "a field NVML did not read gives no sample, not a zero");
 
+    // An Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next)
+    // counts its device KV in tokens, the compatibility gauges included, and publishes no pools
+    // it does not have.
+    LoadCapacity pageless      = capacity;
+    pageless.kv_capacity_pages = 0;
+    LoadSample unpaged         = sample;
+    unpaged.stats.device_main_kv_occupied_pages = 0;
+    unpaged.stats.device_kv_occupied_tokens     = 65536;
+    const auto own = samples(metrics.render(pageless, unpaged));
+    failures += check(own.at("llamacpp:kv_cache_tokens") == 65536.0 &&
+                          own.at("llamacpp:kv_cache_usage_ratio") == 0.5 &&
+                          own.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 65536.0 &&
+                          own.count("ninfer:context_occupancy{pool=\"device_main_kv_pages\"}") == 0 &&
+                          own.count("ninfer:context_occupancy{pool=\"device_state_slots\"}") == 0 &&
+                          own.count("ninfer:context_occupancy{pool=\"host_kv_bytes\"}") == 1,
+                      "an Engine without KV pages reports its device KV tokens");
+    failures += check(values.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 32768.0,
+                      "a paged Engine's KV tokens follow its pages");
+
     const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}));
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&
                           empty.at("llamacpp:prompt_tokens_seconds") == 0.0 &&
