@@ -102,7 +102,8 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
             // Fixed width removes the dynamic pair-count predicates. Ten pairs per thread
             // with hoisted gains wins the hidden-row sweep through prefill. The q8 form (decode
             // widths only) splits each row's stores over five CTAs: on an RTX 5090 one CTA
-            // writing all ten trips' q8 took 3.24 us a call against 1.04 without them.
+            // writing all ten trips' q8 took 3.24 us a call, five take 1.55, against 1.04 without
+            // the q8 plus 0.88 for the separate quantization.
             const auto run = [&]<bool Q>() {
                 constexpr int kSlices = Q ? 5 : 1;
                 CUDA_CHECK(pdl::launch_consumer(
