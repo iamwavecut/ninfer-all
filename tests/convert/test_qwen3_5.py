@@ -179,6 +179,33 @@ def test_mtp_companion_replaces_the_checkpoint_head(tmp_path):
             assert torch.equal(_values(model, "text/layers/1/attention/query"), query)
 
 
+def test_mtp_companion_gain_norms_become_offsets(tmp_path):
+    # The looped release's calibrated head stores its norms as gains (1 + w); an HF head stores w.
+    def head(path, values):
+        names = ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm",
+                 "layers.0.input_layernorm", "layers.0.post_attention_layernorm")
+        tensors = {f"mtp.{name}.weight": values(16) for name in names}
+        tensors |= {f"mtp.layers.0.self_attn.{name}.weight": values(8)
+                    for name in ("q_norm", "k_norm")}
+        save_file(tensors, path)
+        return tensors
+
+    gains = head(tmp_path / "gains.safetensors", lambda n: torch.linspace(0.6, 2.0, n))
+    offsets = head(tmp_path / "offsets.safetensors", lambda n: torch.linspace(-0.4, 1.0, n))
+    with _checkpoint(tmp_path / "source", _config(), {}) as source:
+        for path, stored, shift in (("gains", gains, 1.0), ("offsets", offsets, 0.0)):
+            with SafetensorsSource(tmp_path / f"{path}.safetensors") as companion:
+                model = build_model(
+                    source, components=("text", "mtp"), companions={"mtp": companion}
+                )
+                for name, role in (("mtp.norm.weight", "mtp/final_norm"),
+                                   ("mtp.pre_fc_norm_hidden.weight", "mtp/hidden_norm"),
+                                   ("mtp.layers.0.self_attn.k_norm.weight",
+                                    "mtp/layers/0/attention/key_norm")):
+                    assert torch.allclose(_values(model, role).float(),
+                                          stored[name] - shift, atol=1e-2), (path, role)
+
+
 def test_expert_bank_uses_expert_major_gate_up_and_down_ranges(tmp_path):
     gate_up = torch.arange(3 * 16 * 16).float().reshape(3, 16, 16)
     down = torch.arange(3 * 16 * 8).float().reshape(3, 16, 8)

@@ -7,6 +7,7 @@ Official checkpoint names and quantization assignments live in official_recipes.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from math import isqrt
 from pathlib import Path
 from typing import Mapping
@@ -1032,6 +1033,49 @@ class _Builder:
                 )
 
 
+def _offset_source(source: LogicalSource) -> LogicalSource:
+    return LogicalSource(
+        source.shape, source.label, lambda begin, end: source.read_values(begin, end) - 1.0
+    )
+
+
+def _offset_gain_norms(model: Model, store, prefix: str) -> None:
+    """A separately published head may store its RMSNorm weights as gains (1 + w) instead of
+    Qwen3.5's offsets w (the looped release's calibrated MTP head does). Like the release's own
+    loader, a head whose input, query and final norms are each under 5% negative is read as gains
+    and stored as offsets."""
+    norms = [
+        name
+        for name in model.parameters
+        if name.startswith(prefix) and name.endswith("_norm") and not model.parameters[name].inputs
+    ]
+    probes = {
+        "layers/0/input_norm": "mtp.layers.0.input_layernorm.weight",
+        "layers/0/attention/query_norm": "mtp.layers.0.self_attn.q_norm.weight",
+        "final_norm": "mtp.norm.weight",
+    }
+    if not all(store.has(source) for source in probes.values()):
+        return
+    negative = max(
+        float((model.parameters[prefix + name].source.values() < 0).double().mean())
+        for name in probes
+    )
+    if negative > 0.05:
+        return
+    for name in norms:
+        parameter = model.parameters[name]
+        factory   = parameter.source_factory
+        model.parameters[name] = replace(
+            parameter,
+            source=_offset_source(parameter.source),
+            source_factory=None
+            if factory is None
+            else lambda selected, format=None, factory=factory: _offset_source(
+                factory(selected, format)
+            ),
+        )
+
+
 def build_model(
     base: SafetensorsSource,
     *,
@@ -1130,6 +1174,8 @@ def build_model(
         ):
             builder.add("mtp/" + role, head, "mtp." + field + ".weight", (h,))
         builder.block("mtp/layers/0/", "mtp.layers.0.", head, config, "full_attention")
+        if "mtp" in companions:
+            _offset_gain_norms(model, companions["mtp"], "mtp/")
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
     if "loop" in selected:
