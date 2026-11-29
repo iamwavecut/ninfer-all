@@ -1,6 +1,7 @@
 #include "core/device_wait.h"
 
 #include "core/device.h"
+#include "core/host_service_watch.h"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +27,7 @@
 #        define NOMINMAX
 #    endif
 #    include <windows.h>
+#    pragma comment(lib, "advapi32.lib")
 #else
 #    include <sys/syscall.h>
 #    include <unistd.h>
@@ -123,12 +125,20 @@ struct Probe {
     std::atomic<std::int64_t> pending_since{0};
 };
 
+// A host service a stall message names (watch_host_service).
+struct HostService {
+    const void* key = nullptr;
+    int device      = -1;
+    std::function<std::string()> describe;
+};
+
 struct Registry {
     // When a host service last answered each device; 0 before its first answer.
     std::array<std::atomic<std::int64_t>, kTrackedDevices> answered{};
-    // Guards states and monitoring.
+    // Guards states, services and monitoring.
     std::mutex mutex;
     std::vector<const DeviceWaitState*> states;
+    std::vector<HostService> services;
     bool monitoring = false;
     // Guards the probes' holders and resources, probing and exiting; taken before `mutex`.
     std::mutex probe_mutex;
@@ -159,24 +169,81 @@ std::string device_list(const DeviceWaitState& state) {
     return devices;
 }
 
-[[noreturn]] void end_waiting_process(const DeviceWaitState& state, std::int64_t waited_ns) {
+long long seconds_of(std::int64_t ns) noexcept { return static_cast<long long>(ns / 1'000'000'000); }
+
+#ifdef _WIN32
+// Windows' hardware-accelerated GPU scheduling, which changes how WDDM queues a device's work:
+// "on", "off", or "unset" (the system's default).
+const char* gpu_scheduling() noexcept {
+    DWORD mode = 0;
+    DWORD size = sizeof(mode);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                     L"HwSchMode", RRF_RT_REG_DWORD, nullptr, &mode, &size) != ERROR_SUCCESS) {
+        return "unset";
+    }
+    return mode == 2 ? "on" : "off";
+}
+#endif
+
+// What a stall message adds to its first line: every wait in progress, every watched host service
+// with its device's last answer, and the driver model. `watched.mutex` is held.
+void describe_stall(const Registry& watched, std::int64_t now) {
+    for (const DeviceWaitState* state : watched.states) {
+        const std::int64_t since = state->waiting_since.load(std::memory_order_acquire);
+        if (since == 0) { continue; }
+        std::fprintf(stderr, "ninfer:   wait: %s, %lld s for CUDA device %s (%s)\n",
+                     state->label.c_str(), seconds_of(now - since), device_list(*state).c_str(),
+                     state->kind.load(std::memory_order_relaxed));
+    }
+    for (const HostService& service : watched.services) {
+        std::string line;
+        try {
+            line = service.describe();
+        } catch (...) {
+            line = "(its state could not be read)";
+        }
+        const std::int64_t answered =
+            service.device >= 0 && std::size_t(service.device) < kTrackedDevices
+                ? watched.answered[std::size_t(service.device)].load(std::memory_order_acquire)
+                : 0;
+        const std::string last =
+            answered == 0 ? std::string("never answered")
+                          : "last answered " + std::to_string(seconds_of(now - answered)) + " s ago";
+        std::fprintf(stderr, "ninfer:   host service of CUDA device %d, %s: %s\n", service.device,
+                     last.c_str(), line.c_str());
+    }
+    // No CUDA call: a stalled device may hold the driver's locks.
+#ifdef _WIN32
+    std::fprintf(stderr, "ninfer:   driver model: WDDM, hardware-accelerated GPU scheduling %s\n",
+                 gpu_scheduling());
+#else
+    std::fprintf(stderr, "ninfer:   driver model: %s\n",
+                 ::access("/dev/dxg", F_OK) == 0 ? "WSL2 (WDDM)" : "native Linux");
+#endif
+}
+
+[[noreturn]] void end_waiting_process(const Registry& watched, const DeviceWaitState& state,
+                                      std::int64_t now, std::int64_t waited_ns) {
     std::fprintf(stderr,
                  "ninfer: %s has waited %lld s for CUDA device %s (%s) while no host service "
                  "answered it: the device stopped finishing work, which CUDA reports as no error. "
                  "Ending the process; a new one recovers the device.\n",
-                 state.label.c_str(), static_cast<long long>(waited_ns / 1'000'000'000),
-                 device_list(state).c_str(), state.kind.load(std::memory_order_relaxed));
+                 state.label.c_str(), seconds_of(waited_ns), device_list(state).c_str(),
+                 state.kind.load(std::memory_order_relaxed));
+    describe_stall(watched, now);
     std::fflush(stderr);
     std::abort();
 }
 
-[[noreturn]] void end_probed_process(std::size_t device, std::int64_t waited_ns) {
+[[noreturn]] void end_probed_process(const Registry& watched, std::size_t device, std::int64_t now,
+                                     std::int64_t waited_ns) {
     std::fprintf(stderr,
                  "ninfer: CUDA device %zu has not finished a probe (a copy to the device, a kernel "
                  "and a copy back, on a stream of their own) in %lld s while no host service "
                  "answered it: the device stopped finishing work, which CUDA reports as no error. "
                  "Ending the process; a new one recovers the device.\n",
-                 device, static_cast<long long>(waited_ns / 1'000'000'000));
+                 device, seconds_of(waited_ns));
+    describe_stall(watched, now);
     std::fflush(stderr);
     std::abort();
 }
@@ -206,7 +273,9 @@ void monitor(Registry& watched) {
                         std::max(quiet, watched.answered[device].load(std::memory_order_acquire));
                 }
             }
-            if (now - quiet >= state->limit_ns) { end_waiting_process(*state, now - since); }
+            if (now - quiet >= state->limit_ns) {
+                end_waiting_process(watched, *state, now, now - since);
+            }
         }
         const std::int64_t probe_limit = watched.probe_limit_ns.load(std::memory_order_acquire);
         if (probe_limit == 0) { continue; }
@@ -216,7 +285,7 @@ void monitor(Registry& watched) {
             if (since == 0) { continue; }
             const std::int64_t quiet = std::max(
                 {since, resumed, watched.answered[device].load(std::memory_order_acquire)});
-            if (now - quiet >= probe_limit) { end_probed_process(device, now - since); }
+            if (now - quiet >= probe_limit) { end_probed_process(watched, device, now, now - since); }
         }
     }
 }
@@ -495,6 +564,18 @@ cudaError_t launch_graph(cudaGraphExec_t graph, cudaStream_t stream) noexcept {
 void note_host_service_progress(int device) noexcept {
     if (device < 0 || std::size_t(device) >= kTrackedDevices) { return; }
     registry().answered[device].store(now_ns(), std::memory_order_release);
+}
+
+void watch_host_service(int device, const void* key, std::function<std::string()> describe) {
+    Registry& watched = registry();
+    const std::lock_guard lock(watched.mutex);
+    watched.services.push_back({key, device, std::move(describe)});
+}
+
+void unwatch_host_service(const void* key) noexcept {
+    Registry& watched = registry();
+    const std::lock_guard lock(watched.mutex);
+    std::erase_if(watched.services, [key](const HostService& service) { return service.key == key; });
 }
 
 void hold_device_probe(int device, const void* holder) {

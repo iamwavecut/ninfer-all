@@ -256,7 +256,8 @@ struct HybridExperts::Impl {
             rank.sequence = DeviceBuffer(sizeof(std::uint32_t));
             rank.sequence.fill();
             rank.handshake = std::make_unique<CudaHostHandshake>(
-                device.rank(r), static_cast<std::uint32_t*>(rank.sequence.p));
+                device.rank(r), static_cast<std::uint32_t*>(rank.sequence.p),
+                "Qwen3.8-Flash-Next host experts");
             for (auto& event : rank.staged) { event = std::make_unique<CudaCompletionEvent>(device.rank(r)); }
         }
         routes = std::make_unique<PinnedHostBuffer>(kTop * tokens * sizeof(std::int32_t));
@@ -565,6 +566,7 @@ struct HybridExperts::Impl {
         const bool cpu_allowed = request.flags & 1U;
         const bool observe = observing.load(std::memory_order_acquire);
         bool computing = false, prepared = false, succeeded = false;
+        handshake.phase("preparing the request");
         const std::lock_guard state_lock(state_mutex);
         try {
             // A failed graph still drains every subsequent exchange with inert operands. Its
@@ -586,6 +588,7 @@ struct HybridExperts::Impl {
             }
             if (!dma_jobs.empty()) { stage(layer, rank, static_cast<Weight*>(entries->data())); }
             handshake.prepared(request.sequence);
+            handshake.phase("computing the CPU share and reducing it");
             prepared = true;
             if (computing) { pool.finish(); computing = false; }
             check_cancelled();
@@ -610,6 +613,7 @@ struct HybridExperts::Impl {
         cancelled = nullptr;
         handshake.prepared(request.sequence);
         handshake.completed(request.sequence);
+        handshake.phase("waiting for the device to retire the request");
         // Never synchronize the compute stream here: its graph may already contain the next
         // request, which only this supervisor can prepare. Retire acknowledges just this layer.
         while (!handshake.retired(request.sequence) && !gpu_finished.load(std::memory_order_acquire) &&
@@ -624,6 +628,7 @@ struct HybridExperts::Impl {
             } catch (...) { remember_failure(); }
         }
         handshake.release(request.sequence);
+        handshake.phase("waiting for a request");
     }
 
     void supervise() noexcept {

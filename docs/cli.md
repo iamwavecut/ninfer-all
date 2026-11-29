@@ -682,9 +682,13 @@ A device that stops finishing work raises no CUDA error, so the CLI, the HTTP se
 end the process instead: when a wait of any thread for the device, or a probe the process submits
 to every device it uses every 5 s, lasts 120 s while no host service answers the device ([Stop the
 server](serving.md#stop-the-server) shows the messages). `NINFER_DEVICE_STALL_SECONDS` sets that
-limit in whole seconds, and `0` turns the waits' watch and the probes off. Set it under tools that
-slow the device many times over, such as Nsight Compute and compute-sanitizer, where one wait can
-last minutes:
+limit in whole seconds, and `0` turns the waits' watch and the probes off. Below its first line the
+message lists every wait in progress (the thread, its seconds, the device and the kind of wait),
+each host service of host or disk experts (the sequences its device requested, it prepared and
+completed, the device retired and it released, and what it has done for how many seconds), and the
+driver model: native Linux, WSL2, or WDDM with whether Windows' hardware-accelerated GPU
+scheduling is on. Set the limit under tools that slow the device many times over, such as Nsight
+Compute and compute-sanitizer, where one wait can last minutes:
 
 ```bash
 NINFER_DEVICE_STALL_SECONDS=0 ncu --set full \

@@ -6,6 +6,7 @@
 // the test lets it go -- the state of the 2026-11-07 AI Farm incident. Each case runs in a child
 // process (the stall ends its process), started before the parent touches CUDA.
 
+#include "core/cuda_host_handshake.h"
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "cuda_availability.h"
@@ -93,11 +94,22 @@ private:
 
 // Child cases: each returns its exit status, unless a watch ends the process first.
 
-// The stream never finishes: the watch must end the process past its one-second limit.
+// The stream never finishes: the watch must end the process past its one-second limit, naming
+// the other wait in progress and the device's host services in its message.
 int stall() {
     ninfer::DeviceContext device(0);
     const ninfer::DeviceWaitWatch watch(device, "test worker", milliseconds(1000));
     const HeldDevice held(device);
+    unsigned int* sequence = nullptr;
+    CUDA_CHECK(cudaMalloc(&sequence, sizeof(*sequence)));
+    CUDA_CHECK(cudaMemset(sequence, 0, sizeof(*sequence)));
+    ninfer::CudaHostHandshake handshake(device.rank(0), sequence, "test service");
+    handshake.phase("serving a test request");
+    std::thread other([&] {
+        const ninfer::DeviceWaitWatch named(device, "test copier", milliseconds(60000));
+        (void)ninfer::wait_for_stream(held.stream());
+    });
+    other.detach();
     (void)ninfer::wait_for_stream(held.stream());
     std::fprintf(stderr, "the stalled wait returned\n");
     return 3;
@@ -307,6 +319,17 @@ int main() {
     failures += check(says(stalled, "ninfer: the test worker (thread ") &&
                           says(stalled, ") has waited 1 s for CUDA device 0 (a stream)"),
                       "the stall message does not name the thread, device and wait", stalled);
+    failures += check(says(stalled, "ninfer:   wait: the test copier (thread ") &&
+                          says(stalled, " for CUDA device 0 (a stream)\n"),
+                      "the stall message does not list the other wait in progress", stalled);
+    failures += check(says(stalled, "ninfer:   host service of CUDA device 0, never answered: "
+                                    "test service: requested 0 (tag 0, width 0), prepared 0, "
+                                    "completed 0, retired 0, released 0; serving a test request "
+                                    "for "),
+                      "the stall message does not describe the device's host service", stalled);
+    failures += check(says(stalled, "ninfer:   driver model: native Linux\n") ||
+                          says(stalled, "ninfer:   driver model: WSL2 (WDDM)\n"),
+                      "the stall message does not name the driver model", stalled);
     failures +=
         check(stalled.seconds < 10.0, "the stall took too long to end the process", stalled);
 
