@@ -581,11 +581,17 @@ std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
         return bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, std::max(min_cols, 43),
                                                         max_cols);
     }
-    if (heads == 32 && input_rows == 2048 && min_cols <= 16) {
-        const std::int32_t fused_cols = std::min<std::int32_t>(max_cols, 16);
-        maximum                       = std::max(
-            maximum,
-            bf16_gdn_norm_gating_resolve_plan({heads, input_rows, fused_cols}).workspace_bytes);
+    if (heads == 32 && input_rows == 2048) {
+        // The fused SIMT columns use no workspace.
+        if (max_cols <= kFusedSimt35Columns) return 0;
+        min_cols = std::max(min_cols, kFusedSimt35Columns + 1);
+        maximum  = bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
+        if (min_cols <= 16) {
+            const std::int32_t fused_cols = std::min<std::int32_t>(max_cols, 16);
+            maximum                       = std::max(
+                maximum,
+                bf16_gdn_norm_gating_resolve_plan({heads, input_rows, fused_cols}).workspace_bytes);
+        }
     }
     return maximum;
 }
