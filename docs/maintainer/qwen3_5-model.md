@@ -379,6 +379,21 @@ logits hold them, so the sampler, argmax, draft acceptance, logprobs and scoring
 proposal heads keep their own choice (`fp32_proposal_logits`). Ordinary decode repeats this
 schedule for one new token. CUDA Graph replay uses the same selected model implementation.
 
+A one-column decode pass on one device whose sparse MoE layers keep their experts resident reads
+each layer's likeliest experts into L2 ahead of its MoE (`execution/expert_read_ahead`): once a
+layer has written the residual, a side stream normalizes it with the next layer's post-attention
+norm, scores it with that layer's router and keeps its best experts, which the next layer reads
+into L2 beside its mixer. It reads three NVFP4 or five group-wise experts, at most as many as a
+quarter of the card's L2 holds and none below two, so an RTX 3090 or RTX A5000 (6 MiB) reads none.
+The reads change no value. The decode down products take four hidden rows a block (two in NVFP4
+and one in the row-split planes before), sharing each activation load; every row's sum is the
+same. Greedy decode of Qwen3.6-35B-A3B without drafts, both orders, the same tokens: on an RTX 5090
+NVFP4 went from 399.8 to 407.2-408.2 tok/s and the official group-wise artifact from 400.9-401.3
+to 416.3-416.6; on an RTX A5000 (four rows only) the group-wise artifact went from 167.7-168.0 to
+169.8-170.4. On the RTX 5090, reading two to six experts ran 410.4, 410.9, 409.9, 409.9 and 407.4
+tok/s in NVFP4 against 408.2 reading none, and 415.0, 416.0, 417.4, 418.4 and 414.8 in the
+group-wise artifact against 409.8.
+
 A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
 call's chunks before its first scored position) runs its last layer only up to the key/value
 append: that layer's attention output, output projection and FFN feed only the head. A short chunk
