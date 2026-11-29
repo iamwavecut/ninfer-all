@@ -1,5 +1,6 @@
 #include "ops/linear/gguf/gguf_linear.h"
 
+#include "core/graph_branch.h"
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/linear/sm70/sm70_gemm.h"
@@ -54,70 +55,34 @@ bool branches_pay() {
 class CaptureBranches {
 public:
     explicit CaptureBranches(cudaStream_t stream) : stream_(stream) {
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        check_capture(cudaStreamIsCapturing(stream, &status), "cudaStreamIsCapturing");
-        active_ = status == cudaStreamCaptureStatusActive && branches_pay();
-        if (active_) { dependencies(base_, &base_edges_); }
+        active_ = capturing(stream) && branches_pay();
+        if (active_) { base_ = capture_dependencies(stream); }
     }
     [[nodiscard]] bool active() const noexcept { return active_; }
     // Before each branch after the first.
     void next() {
         if (!active_) { return; }
         keep_leaves();
-        set(base_, base_edges_);
+        set_capture_dependencies(stream_, base_);
     }
     void join() {
         if (!active_) { return; }
         keep_leaves();
-        std::sort(leaves_.begin(), leaves_.end());
-        leaves_.erase(std::unique(leaves_.begin(), leaves_.end()), leaves_.end());
-        set(leaves_, {});
+        std::sort(leaves_.nodes.begin(), leaves_.nodes.end());
+        leaves_.nodes.erase(std::unique(leaves_.nodes.begin(), leaves_.nodes.end()),
+                            leaves_.nodes.end());
+        set_capture_dependencies(stream_, leaves_);
     }
 
 private:
-    void dependencies(std::vector<cudaGraphNode_t>& nodes, std::vector<cudaGraphEdgeData>* edges) {
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        const cudaGraphNode_t* list    = nullptr;
-        std::size_t count              = 0;
-#if CUDART_VERSION >= 13000
-        const cudaGraphEdgeData* data = nullptr;
-        check_capture(cudaStreamGetCaptureInfo(stream_, &status, nullptr, nullptr, &list, &data,
-                                               &count),
-                      "cudaStreamGetCaptureInfo");
-        if (edges != nullptr) {
-            edges->clear();
-            if (data != nullptr) { edges->assign(data, data + count); }
-        }
-#else
-        check_capture(cudaStreamGetCaptureInfo(stream_, &status, nullptr, nullptr, &list, &count),
-                      "cudaStreamGetCaptureInfo");
-        (void)edges;
-#endif
-        nodes.assign(list, list + count);
-    }
-    void set(std::vector<cudaGraphNode_t>& nodes, const std::vector<cudaGraphEdgeData>& edges) {
-#if CUDART_VERSION >= 13000
-        check_capture(cudaStreamUpdateCaptureDependencies(
-                          stream_, nodes.data(), edges.empty() ? nullptr : edges.data(),
-                          nodes.size(), cudaStreamSetCaptureDependencies),
-                      "cudaStreamUpdateCaptureDependencies");
-#else
-        (void)edges;
-        check_capture(cudaStreamUpdateCaptureDependencies(stream_, nodes.data(), nodes.size(),
-                                                          cudaStreamSetCaptureDependencies),
-                      "cudaStreamUpdateCaptureDependencies");
-#endif
-    }
     void keep_leaves() {
-        std::vector<cudaGraphNode_t> last;
-        dependencies(last, nullptr);
-        leaves_.insert(leaves_.end(), last.begin(), last.end());
+        const CaptureDependencies last = capture_dependencies(stream_);
+        leaves_.nodes.insert(leaves_.nodes.end(), last.nodes.begin(), last.nodes.end());
     }
 
     cudaStream_t stream_;
     bool active_ = false;
-    std::vector<cudaGraphNode_t> base_, leaves_;
-    std::vector<cudaGraphEdgeData> base_edges_;
+    CaptureDependencies base_, leaves_;
 };
 
 // Columns up to which a call of these products takes the vector kernels: the narrowest type's.
@@ -387,7 +352,29 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
 
 void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
                          cudaStream_t stream) {
-    for (const auto& p : products) { require_gguf(*p.weight, "gguf vector product"); }
+    for (const auto& p : products) {
+        require_gguf(*p.weight, "gguf vector product");
+        if (p.branch != nullptr && p.out.epilogue != gguf::Epilogue::Store) {
+            throw std::invalid_argument("gguf vector product: a branch takes Store products only");
+        }
+    }
+    if (std::any_of(products.begin(), products.end(),
+                    [](const GgufVectorProduct& p) { return p.branch != nullptr; })) {
+        const CaptureDependencies from =
+            capturing(stream) ? capture_dependencies(stream) : CaptureDependencies{};
+        std::vector<GgufVectorProduct> line, forked;
+        for (const auto& p : products) { (p.branch == nullptr ? line : forked).push_back(p); }
+        gguf_vector_project(line, t, stream);
+        while (!forked.empty()) {
+            GraphBranch* branch = forked.front().branch;
+            std::vector<GgufVectorProduct> mine, rest;
+            for (const auto& p : forked) { (p.branch == branch ? mine : rest).push_back(p); }
+            for (auto& p : mine) { p.branch = nullptr; }
+            branch->fork(stream, from, [&] { gguf_vector_project(mine, t, stream); });
+            forked.swap(rest);
+        }
+        return;
+    }
     const auto same = [](const Weight& a, const Weight& b) {
         return a.qtype == b.qtype && a.k == b.k && row_bytes(a) == row_bytes(b);
     };
@@ -493,7 +480,12 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                 activations.push_back({w.input_columns, lanes, data});
                 found = activations.end() - 1;
             }
-            queued.push_back({&w, found->data, output(p, 0)});
+            // Only the caller's activation outlives this call, as a branch needs it to.
+            GraphBranch* branch = found->data == quantized_x && p.f32 == nullptr &&
+                                          p.epilogue == GgufEpilogue::Store
+                                      ? p.branch
+                                      : nullptr;
+            queued.push_back({&w, found->data, output(p, 0), branch});
         }
         gguf_vector_project(queued, t, stream);
         return;

@@ -7,6 +7,7 @@
 // above.
 
 #include "core/arena.h"
+#include "core/graph_branch.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
@@ -42,6 +43,10 @@ struct GgufProduct {
     float* f32            = nullptr;
     std::int32_t f32_rows = 0;
     gguf::GateActivation activation = gguf::GateActivation::Silu; // GateProduct only
+    // A BF16 Store product that reads the caller's quantized_x may run on this branch of the
+    // capture (gguf_vector_project), which the caller joins before it reads `out`; otherwise it
+    // runs in line.
+    GraphBranch* branch = nullptr;
 };
 
 // What a workspace query needs of a product: its format and [rows, k]. A gather of the input
@@ -75,14 +80,17 @@ struct GgufVectorProduct {
     const Weight* weight   = nullptr;
     const void* activation = nullptr;
     gguf::VectorOutput out;
+    GraphBranch* branch = nullptr; // a Store product's branch, as GgufProduct::branch
 };
 
 // gguf::vector_product for each product, t <= gguf::vector_columns of each: the stored products
 // between two whose epilogue reads an output (Accumulate, or a GateProduct's gate plane, which an
 // earlier product may write) run in any order, those of one block type, K and row size sharing
 // launches (up to gguf::kMaxVectorJobs), and on a capturing stream of an sm_90+ device each such
-// group is a parallel branch of the graph; a product whose epilogue reads an output runs alone, after the ones before
-// it. No product reads another's output as its activation.
+// group is a parallel branch of the graph; a product whose epilogue reads an output runs alone,
+// after the ones before it. No product reads another's output as its activation. The products with
+// a `branch` are forked onto it (GraphBranch::fork) after the others, from the dependencies the
+// stream had at the call, so on a capturing stream the others' successors do not wait for them.
 void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
                          cudaStream_t stream);
 

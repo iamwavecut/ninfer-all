@@ -1491,9 +1491,10 @@ PartGdnGeometry require_part_gdn(const PartProjectionWeights& weights) {
 
 void part_gdn_project(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv,
                       Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
-                      const void* vector_input = nullptr) {
-    Tensor* const outputs[] = {&qkv, &z};
-    detail::project_parts(x, weights, outputs, workspace, stream, vector_input);
+                      const void* vector_input, GraphBranch* z_branch) {
+    Tensor* const outputs[]       = {&qkv, &z};
+    GraphBranch* const branches[] = {nullptr, z_branch};
+    detail::project_parts(x, weights, outputs, workspace, stream, vector_input, branches);
 }
 
 } // namespace
@@ -1506,14 +1507,15 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(const PartProjectionWeights&
 }
 
 void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input) {
+                    WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input,
+                    GraphBranch* z_branch) {
     const PartGdnGeometry rows = require_part_gdn(weights);
     const std::int32_t cols    = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
     require_matrix(x, rows.hidden, cols, "x");
     require_matrix(qkv, rows.qkv, cols, "qkv");
     require_matrix(z, rows.z, cols, "z");
-    part_gdn_project(x, weights, qkv, z, workspace, stream, vector_input);
+    part_gdn_project(x, weights, qkv, z, workspace, stream, vector_input, z_branch);
 }
 
 std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
@@ -1532,7 +1534,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& 
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream, const void* vector_input) {
+                                  cudaStream_t stream, const void* vector_input,
+                                  GraphBranch* z_branch) {
     const PartGdnGeometry rows  = require_part_gdn(weights);
     const ConvGeometry geometry = require_snapshot_input(x, rows.hidden);
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
@@ -1550,7 +1553,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& 
                              rows.query_key, rows.value, geometry, ws, stream,
                              [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
                                  part_gdn_project(x_flat, weights, projected, z_flat, ws, stream,
-                                                  vector_input);
+                                                  vector_input, z_branch);
                              });
 }
 
@@ -1568,7 +1571,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                                 Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
-                                const void* vector_input) {
+                                const void* vector_input, GraphBranch* z_branch) {
     const PartGdnGeometry rows  = require_part_gdn(weights);
     const ConvGeometry geometry = require_record_input(x, rows.hidden);
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
@@ -1589,7 +1592,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& we
                    query, key, value, z, geometry, workspace, stream,
                    [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
                        part_gdn_project(x_flat, weights, record_flat, z_flat, workspace, stream,
-                                        vector_input);
+                                        vector_input, z_branch);
                    });
 }
 

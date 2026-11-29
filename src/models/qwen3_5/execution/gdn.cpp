@@ -117,13 +117,13 @@ std::size_t gdn_record_workspace_bytes(const GdnParameters& parameters, const Gd
 
 void gdn_projection(const Tensor& hidden, const GdnParameters& parameters, Tensor& qkv, Tensor& z,
                     WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis,
-                    const void* vector_input) {
+                    const void* vector_input, GraphBranch* z_branch) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
     if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj(x, *parts, qkv, z, workspace, stream,
-                            x.data == hidden.data ? vector_input : nullptr);
+                            x.data == hidden.data ? vector_input : nullptr, z_branch);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj(x, pair->first, pair->second, qkv, z, pair->policy, workspace, stream);
@@ -163,7 +163,8 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                              const Tensor& valid_columns, const Tensor& initial_slots,
                              const Tensor& destination_slots, Tensor& query, Tensor& key,
                              Tensor& value, Tensor& z, WorkspaceArena& workspace,
-                             cudaStream_t stream, InputBasis basis, const void* vector_input) {
+                             cudaStream_t stream, InputBasis basis, const void* vector_input,
+                             GraphBranch* z_branch) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
@@ -173,7 +174,8 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
         ops::gdn_input_proj_conv_snapshot(x, *parts, parameters.convolution, conv_states,
                                           valid_columns, initial_slots, destination_slots, query,
                                           key, value, z, scratch, stream,
-                                          x.data == hidden.data ? vector_input : nullptr);
+                                          x.data == hidden.data ? vector_input : nullptr,
+                                          z_branch);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_snapshot(
@@ -192,7 +194,7 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
                            const Tensor& valid_columns, const Tensor& initial_slots,
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                            Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
-                           InputBasis basis, const void* vector_input) {
+                           InputBasis basis, const void* vector_input, GraphBranch* z_branch) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
@@ -202,7 +204,7 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
         ops::gdn_input_proj_conv_record(x, *parts, parameters.convolution, conv_states,
                                         valid_columns, initial_slots, conv_record, query, key,
                                         value, z, scratch, stream,
-                                        x.data == hidden.data ? vector_input : nullptr);
+                                        x.data == hidden.data ? vector_input : nullptr, z_branch);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_record(x, pair->first, pair->second, parameters.convolution,

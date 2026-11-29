@@ -31,6 +31,7 @@ endif()
 add_library(ninfer_core STATIC
   arena.cu
   expert_parallel.cpp
+  graph_branch.cpp
   stage_link.cu
   tensor_split.cpp
   dtype.cpp
