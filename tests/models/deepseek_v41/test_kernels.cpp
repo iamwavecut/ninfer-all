@@ -1596,14 +1596,18 @@ void attention_output(bool token_major, std::mt19937& rng) {
 
 // ---- Routing and experts ------------------------------------------------------------------------
 
-// The router of `tokens` rows; with `ties`, every logit equal and no bias: the lowest ids.
+// The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
+// e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
 // With `images`, every third row is an image's, which selects by the image routing bias.
 void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
     std::vector<std::uint8_t> image(static_cast<std::size_t>(tokens));
-    for (auto& v : logits) { v = ties ? 0.5f : normal(rng); }
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        const int t = int(i / kExperts), e = int(i % kExperts);
+        logits[i]   = ties ? (e % 7 == t % 7 ? 1.0f : 0.5f) : normal(rng);
+    }
     for (auto& v : bias) { v = ties ? 0.0f : uniform(rng); }
     for (auto& v : image_bias) { v = 4.0f * uniform(rng); }
     for (int t = 0; images && t < tokens; ++t) { image[std::size_t(t)] = t % 3 == 1; }
@@ -2504,6 +2508,7 @@ int main() {
         route(1, false, rng);
         route(40, false, rng);
         route(1, true, rng);
+        route(9, true, rng);
         route(9, false, rng, true);
         route_nan(rng);
         swiglu(5, true, rng);

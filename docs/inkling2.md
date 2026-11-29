@@ -73,7 +73,11 @@ tokenization, the chat template, output parsing and the serving protocols.
   took decode on an RTX 3090 from 88.9 to 111.4 tok/s with the same tokens
   ([measurements](#measurements)); the shared launches then added 1.9% without drafts on an RTX
   PRO 4500 Blackwell (126.6 to 129.0 tok/s) and 2.2% on an RTX 4090 (139.4-139.9 to 142.8-142.9
-  tok/s), and 1.1-1.4% with DSpark, again with the same tokens.
+  tok/s), and 1.1-1.4% with DSpark, again with the same tokens. The route kernel ranks each
+  expert among the candidates of its block's warps, each warp's best eight, as Flint's router does
+  ([Flint](flint.md#what-runs)): greedy decode without drafts went from 224.0-224.4 to 224.9-225.0
+  tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
+  tokens.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
