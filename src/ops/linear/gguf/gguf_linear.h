@@ -77,11 +77,11 @@ struct GgufVectorProduct {
     gguf::VectorOutput out;
 };
 
-// gguf::vector_product for each product in order, t <= gguf::vector_columns of each: consecutive
-// stored products of one block type and row size share a launch (up to gguf::kMaxVectorJobs); a
-// product whose epilogue reads an output (Accumulate, or a GateProduct's gate plane, which an
-// earlier product may write) runs after the ones before it. No product reads another's output as
-// its activation.
+// gguf::vector_product for each product, t <= gguf::vector_columns of each: the stored products
+// between two whose epilogue reads an output (Accumulate, or a GateProduct's gate plane, which an
+// earlier product may write) run in any order, those of one block type, K and row size sharing
+// launches (up to gguf::kMaxVectorJobs); a product whose epilogue reads an output runs alone, after
+// the ones before it. No product reads another's output as its activation.
 void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
                          cudaStream_t stream);
 
