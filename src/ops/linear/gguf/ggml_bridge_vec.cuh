@@ -987,9 +987,9 @@ __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
     vec_rows<type, T, Fused, KS, Cooperative>(p, blockIdx.x, gridDim.x, table);
 }
 
-// Up to kMaxVecJobs products of one runtime K in one launch: blocks [p.first[j], p.first[j + 1])
-// take product j's rows as kernel() takes a product's.
-template <ggml_type type, int T, bool Cooperative>
+// Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
+// [p.first[j], p.first[j + 1]) take product j's rows as kernel() takes a product's.
+template <ggml_type type, int T, int KS, bool Cooperative>
 __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     using D              = Decoder<type>;
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1017,7 +1017,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     }
     if (job.prefetch) { prefetch_first_rows<false>(job, b - first); }
     ninfer::pdl::arch_enter();
-    vec_rows<type, T, false, 0, Cooperative>(job, b - first, last - first, table);
+    vec_rows<type, T, false, KS, Cooperative>(job, b - first, last - first, table);
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false>
@@ -1079,11 +1079,11 @@ inline constexpr int kVecJobsBlocksPerSm = 10;
 
 // One launch of products [begin, end) of `args`: past the resident blocks each keeps its share of
 // them, at least one block.
-template <ggml_type type, int T, bool Cooperative>
+template <ggml_type type, int T, int KS, bool Cooperative>
 void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, jobs_kernel<type, T, Cooperative>,
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, jobs_kernel<type, T, KS, Cooperative>,
                                                             kVecWarps * 32, 0),
               "vector occupancy");
         return std::max(blocks, 1);
@@ -1107,13 +1107,13 @@ void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t str
         part.first[i + 1] = part.first[i] + blocks;
     }
     ninfer::pdl::launch_arch(part.first[part.count], kVecWarps * 32, 0, stream,
-                             jobs_kernel<type, T, Cooperative>, part);
+                             jobs_kernel<type, T, KS, Cooperative>, part);
     check(cudaGetLastError(), "vector products launch");
 }
 
 // Consecutive products share a launch while their blocks fit kVecJobsBlocksPerSm per SM; a
 // product left alone takes the one-product kernel.
-template <ggml_type type, int T, bool Cooperative>
+template <ggml_type type, int T, int KS, bool Cooperative>
 void jobs_launch(const VecJobs& args, cudaStream_t stream) {
     constexpr int per_block = kVecWarps * 2;
     const int budget        = kVecJobsBlocksPerSm * device_facts().sm_count;
@@ -1127,20 +1127,21 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
             ++end;
         }
         if (end - begin == 1) {
-            launch<type, T, false, 0, Cooperative>(args.job[begin], stream);
+            launch<type, T, false, KS, Cooperative>(args.job[begin], stream);
         } else {
-            jobs_launch_range<type, T, Cooperative>(args, begin, end, stream);
+            jobs_launch_range<type, T, KS, Cooperative>(args, begin, end, stream);
         }
         begin = end;
     }
 }
 
-// A static K (the 27B text matrices') keeps the unrolled kernel, one launch per product.
+// A static K (the 27B text matrices') keeps the unrolled kernel: the 5120-wide inputs, which feed
+// several products of a layer, share launches as a runtime K does; the others launch per product.
 template <ggml_type type, int T, bool Cooperative>
 void jobs_k(const VecJobs& args, cudaStream_t stream) {
     if constexpr (kVecStaticK<type>) {
         switch (args.job[0].k) {
-        case 5120:
+        case 5120: return jobs_launch<type, T, 5120, Cooperative>(args, stream);
         case 6144:
         case 10240:
         case 17408:
@@ -1151,7 +1152,7 @@ void jobs_k(const VecJobs& args, cudaStream_t stream) {
         default: break;
         }
     }
-    jobs_launch<type, T, Cooperative>(args, stream);
+    jobs_launch<type, T, 0, Cooperative>(args, stream);
 }
 
 template <ggml_type type, bool Cooperative>

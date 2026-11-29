@@ -294,27 +294,50 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
 
 void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
                          cudaStream_t stream) {
-    std::vector<gguf::VectorJob> jobs;
-    const Weight* group = nullptr;
-    const auto flush    = [&] {
-        if (jobs.empty()) { return; }
-        gguf::vector_products(gguf_type(group->qtype), row_bytes(*group), group->k, jobs, t, stream);
-        jobs.clear();
+    for (const auto& p : products) { require_gguf(*p.weight, "gguf vector product"); }
+    const auto same = [](const Weight& a, const Weight& b) {
+        return a.qtype == b.qtype && a.k == b.k && row_bytes(a) == row_bytes(b);
     };
-    for (const auto& p : products) {
-        const Weight& w = *p.weight;
-        require_gguf(w, "gguf vector product");
-        if (!jobs.empty() &&
-            (p.out.epilogue != gguf::Epilogue::Store ||
-             jobs.back().out.epilogue != gguf::Epilogue::Store || group->qtype != w.qtype ||
-             group->k != w.k || row_bytes(*group) != row_bytes(w) ||
-             jobs.size() == std::size_t(gguf::kMaxVectorJobs))) {
-            flush();
+    std::vector<gguf::VectorJob> jobs;
+    std::vector<bool> taken(products.size(), false);
+    for (std::size_t begin = 0; begin < products.size();) {
+        // A product whose epilogue reads an output launches alone, in its place.
+        if (products[begin].out.epilogue != gguf::Epilogue::Store) {
+            const Weight& w = *products[begin].weight;
+            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out};
+            gguf::vector_products(gguf_type(w.qtype), row_bytes(w), w.k, {&job, 1}, t, stream);
+            ++begin;
+            continue;
         }
-        group = &w;
-        jobs.push_back({w.qdata, w.n, p.activation, p.out});
+        // The Store products up to the next one write disjoint outputs and read only activations,
+        // so their order is free: those of one block type, K and row size share launches, in the
+        // place of the first.
+        std::size_t end = begin;
+        while (end < products.size() && products[end].out.epilogue == gguf::Epilogue::Store) {
+            ++end;
+        }
+        for (std::size_t first = begin; first < end; ++first) {
+            if (taken[first]) { continue; }
+            const Weight& group = *products[first].weight;
+            for (std::size_t i = first; i < end; ++i) {
+                const auto& p = products[i];
+                if (taken[i] || !same(group, *p.weight)) { continue; }
+                taken[i] = true;
+                jobs.push_back({p.weight->qdata, p.weight->n, p.activation, p.out});
+                if (jobs.size() == std::size_t(gguf::kMaxVectorJobs)) {
+                    gguf::vector_products(gguf_type(group.qtype), row_bytes(group), group.k, jobs, t,
+                                          stream);
+                    jobs.clear();
+                }
+            }
+            if (!jobs.empty()) {
+                gguf::vector_products(gguf_type(group.qtype), row_bytes(group), group.k, jobs, t,
+                                      stream);
+                jobs.clear();
+            }
+        }
+        begin = end;
     }
-    flush();
 }
 
 void gguf_project(const Tensor& x, std::span<const GgufProduct> products,

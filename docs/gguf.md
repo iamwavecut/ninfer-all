@@ -47,9 +47,13 @@ sums](flint.md#f16-activation-sums)).
   idle (every format but `Q2_K` and `IQ2_XS`, whose slice products the compiler forms differently
   in another position). A `[gate; up]` pair of one type is one launch that writes
   `silu(gate) * up`. A layer's separate products of one input format (Inkling's query, gate,
-  relative, key and value rows; Gemma 4's and Flint's query, key and value parts of one block
-  type) share launches of up to four products and 10 blocks per SM, each product's rows computed
-  as alone, so the outputs are the same bits. `PTQ1_0` has kernels of its own: its bytes hold five
+  relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
+  5120-wide inputs) share launches of up to four products and 10 blocks per SM by block type, K and
+  row size, whatever products of other types lie between them, each product's rows computed as
+  alone, so the outputs are the same bits. On an RTX 5090, greedy decode of the 27B in IQ3_S ran
+  105.9 tok/s with only neighbouring products sharing and 106.7 with these launches, Inkling 2 Mini
+  224.3 and 226.0, in both orders; Gemma 4 26B-A4B ran 439.0 and 439.1 (438.8 in the reverse
+  order), and Flint 422.1 and 421.9 (421.7). `PTQ1_0` has kernels of its own: its bytes hold five
   values that lie 16 (or 8) apart, so a slice's eight words come from different bytes and digits in
   each slice. One column (up to eight before sm_80) takes the lane kernel
   (`src/ops/linear/gguf/ggml_bridge_ptq1.cuh`): a lane takes whole 128-value blocks and walks their

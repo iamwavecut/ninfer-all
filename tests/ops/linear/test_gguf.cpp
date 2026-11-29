@@ -30,6 +30,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -523,6 +524,84 @@ int run_jobs(const TypeCase& c, std::uint32_t seed, std::int32_t kK, std::int32_
     return failures;
 }
 
+// gguf_vector_project over products of two block types in alternating order, with an Accumulate
+// product between them: the stored products of one type share launches across the other type's,
+// none across the Accumulate product, and every output matches its product launched alone, bit for
+// bit. K = 5120 takes the static-K kernels of both types.
+int run_grouped_project(std::uint32_t seed) {
+    constexpr std::int32_t kK = 5120;
+    const TypeCase* a = nullptr;
+    const TypeCase* b = nullptr;
+    const auto all    = cases();
+    for (const auto& c : all) {
+        if (c.qtype == QType::GGUF_IQ2_XXS) { a = &c; }
+        if (c.qtype == QType::GGUF_IQ3_S) { b = &c; }
+    }
+    if (a == nullptr || b == nullptr) { throw std::logic_error("grouped project: missing cases"); }
+    struct Part {
+        const TypeCase* c;
+        std::int32_t rows;
+        ops::gguf::Epilogue epilogue;
+    };
+    const Part parts[] = {{a, 768, ops::gguf::Epilogue::Store},  {b, 128, ops::gguf::Epilogue::Store},
+                          {a, 71, ops::gguf::Epilogue::Store},   {b, 25, ops::gguf::Epilogue::Store},
+                          {a, 40, ops::gguf::Epilogue::Accumulate}, {b, 96, ops::gguf::Epilogue::Store},
+                          {a, 33, ops::gguf::Epilogue::Store}};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    std::int32_t total = 0;
+    for (const Part& p : parts) {
+        const auto host = random_blocks(*p.c, p.rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        total += p.rows;
+    }
+    for (std::size_t i = 0; i < std::size(parts); ++i) {
+        weights.push_back(gguf_weight(parts[i].c->qtype, blocks[i].p, parts[i].rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3, 8}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x(x_host.size() * sizeof(__nv_bfloat16));
+        x.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, t));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), kK, t, nullptr,
+                                              act.p, nullptr);
+        std::vector<float> start(std::size_t(total) * t);
+        for (auto& v : start) { v = normal(rng); }
+        DeviceBuffer one(start.size() * sizeof(float)), grouped(one.bytes);
+        one.copy_from_host(start.data(), one.bytes);
+        grouped.copy_from_host(start.data(), grouped.bytes);
+        std::vector<ops::detail::GgufVectorProduct> products;
+        for (std::size_t i = 0, row = 0; i < std::size(parts); row += parts[i].rows, ++i) {
+            ops::gguf::VectorOutput o;
+            o.f32           = static_cast<float*>(one.p) + row * t;
+            o.column_stride = parts[i].rows;
+            o.epilogue      = parts[i].epilogue;
+            const auto shape = gguf_block_shape(weights[i].qtype);
+            ops::gguf::vector_product(ops::detail::gguf_type(weights[i].qtype), weights[i].qdata,
+                                      std::int64_t(kK / shape.elements) * shape.bytes, weights[i].n,
+                                      kK, act.p, t, o, nullptr);
+            o.f32 = static_cast<float*>(grouped.p) + row * t;
+            products.push_back({&weights[i], act.p, o});
+        }
+        ops::detail::gguf_vector_project(products, t, nullptr);
+        check(cudaDeviceSynchronize(), "grouped vector project");
+        std::vector<float> want(start.size()), got(start.size());
+        one.copy_to_host(want.data(), one.bytes);
+        grouped.copy_to_host(got.data(), grouped.bytes);
+        if (std::memcmp(want.data(), got.data(), one.bytes) != 0) {
+            std::cerr << "FAIL gguf_vector_project T=" << t
+                      << " differs from one launch per product\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 // Column j of a PTQ1_0 vector product is the same at every width one kernel takes: a column's
 // arithmetic does not depend on the other columns. K = 5120 and 17408 at 96 rows, every width from
 // the kernel's first (2 where the tensor cores take 2 to 20 columns and one column the lane kernel,
@@ -716,13 +795,18 @@ int main() {
         }
         for (const auto& c : cases()) {
             for (const auto [k, first] : {std::pair{2304, 201}, std::pair{2304, 9000},
-                                          std::pair{5120, 201}}) {
+                                          std::pair{5120, 201}, std::pair{5120, 9000}}) {
                 if (k % gguf_block_shape(c.qtype).elements != 0) { continue; }
                 const int f = run_jobs(c, seed++, k, first);
                 std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " vector_products K="
                           << k << " rows " << first << "\n";
                 failures += f;
             }
+        }
+        {
+            const int f = run_grouped_project(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project grouped by type\n";
+            failures += f;
         }
         // The latent widths of Edge0's routed experts: gate and up K = 1792 (145B) or 1280 (120B) in
         // NVFP4 or Q3_K, down K = 640 in NVFP4 or IQ4_NL.
