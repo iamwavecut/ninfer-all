@@ -645,10 +645,8 @@ int verify_plan_across_sm_counts() {
         }
         check(threw, std::string(g.label) + ": an over-large candidate was accepted");
     }
-    // The 35B's narrow calls take the fused SIMT route (one CTA a head) on every device. Wider
-    // ones up to 16 columns launch split 32 only where its grid is resident (an RTX 3060's 28 SMs
-    // hold 56 of its 64 CTAs); otherwise the norm runs first and the gating keeps its resident
-    // plan.
+    // The 35B's decode and verification calls take the fused SIMT route (one CTA a head) on every
+    // device; wider ones run the norm first and keep the gating's resident plan.
     using NormId = ninfer::ops::detail::Bf16GdnNormGatingScheduleId;
     for (const std::int32_t sms : kSmCounts) {
         for (std::int32_t cols = 1; cols <= 64; ++cols) {
@@ -656,11 +654,8 @@ int verify_plan_across_sm_counts() {
                 {k35.heads, k35.rows, cols}, sms);
             const std::string where = "35B norm gating: " + std::to_string(sms) + " SMs, " +
                                       std::to_string(cols) + " columns";
-            const bool simt  = cols <= ninfer::ops::detail::kFusedSimt35Columns;
-            const bool fused = cols <= 16 && grid_fits(k35, Id::MmaCooperativeSplit32, cols, sms);
-            check(plan.schedule == (simt    ? NormId::FusedSimt35
-                                    : fused ? NormId::MmaCooperativeSplit32
-                                            : NormId::Composed),
+            const bool simt         = cols <= ninfer::ops::detail::kFusedSimt35Columns;
+            check(plan.schedule == (simt ? NormId::FusedSimt35 : NormId::Composed),
                   where + " chose the wrong route");
             check(grid_fits(k35, plan.control.schedule, cols, sms),
                   where + " got a control grid that is not resident");

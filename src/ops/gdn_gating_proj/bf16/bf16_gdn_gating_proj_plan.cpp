@@ -463,8 +463,6 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
         return "gdn_norm_gating_proj.bf16.fused_simt_35";
     case Bf16GdnNormGatingScheduleId::Composed:
         return "gdn_norm_gating_proj.bf16.composed";
-    case Bf16GdnNormGatingScheduleId::MmaCooperativeSplit32:
-        return "gdn_norm_gating_proj.bf16.mma.cooperative_split32";
     }
     return "gdn_norm_gating_proj.bf16.unknown";
 }
@@ -547,35 +545,21 @@ Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProbl
 
 Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem,
                                                         std::int32_t sm_count) {
-    Bf16GdnGatingPlan control            = bf16_gdn_gating_resolve_plan(problem, sm_count);
-    Bf16GdnNormGatingScheduleId schedule = Bf16GdnNormGatingScheduleId::Composed;
-    std::int32_t norm_splits             = 0;
+    const Bf16GdnGatingPlan control = bf16_gdn_gating_resolve_plan(problem, sm_count);
     if (is_27(problem) && problem.cols <= 42)
         return {Bf16GdnNormGatingScheduleId::FusedSimt27, control, 0};
-    // The 35B's decode columns: one CTA a head computes the norm and both controls, one launch
-    // with no split partials (RTX 5090 +2.6% NVFP4 decode, RTX A5000 +1.3% group-wise).
+    // The 35B's decode and verification columns: one CTA a head computes the norm and both
+    // controls in one launch with no split partials (decode RTX 5090 +3.0% NVFP4 and +2.0%
+    // group-wise, RTX A5000 +1.7% group-wise).
     if (is_35(problem) && problem.cols <= kFusedSimt35Columns)
         return {Bf16GdnNormGatingScheduleId::FusedSimt35, control, 0};
-    // Split 32 launches 64 CTAs per 64 columns: fewer than 32 SMs at two CTAs each (an RTX 3060's
-    // 28) cannot hold it, and the composed route takes the resident gating plan.
-    if (is_35(problem) && problem.cols <= 16 &&
-        candidate_is_legal(Bf16GdnGatingScheduleId::MmaCooperativeSplit32, problem, sm_count)) {
-        control  = bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId::MmaCooperativeSplit32,
-                                                     problem, sm_count);
-        schedule = Bf16GdnNormGatingScheduleId::MmaCooperativeSplit32;
-        norm_splits = 32;
-    }
-    const std::size_t norm_partial_bytes =
-        static_cast<std::size_t>(norm_splits) * problem.cols * sizeof(float);
-    return {schedule, control, control.workspace_bytes + norm_partial_bytes};
+    return {Bf16GdnNormGatingScheduleId::Composed, control, control.workspace_bytes};
 }
 
 std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
                                                           std::int32_t input_rows,
                                                           std::int32_t min_cols,
                                                           std::int32_t max_cols) {
-    std::size_t maximum =
-        bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
     if (heads == 48 && input_rows == 5120) {
         if (max_cols <= 42) return 0;
         return bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, std::max(min_cols, 43),
@@ -584,16 +568,10 @@ std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
     if (heads == 32 && input_rows == 2048) {
         // The fused SIMT columns use no workspace.
         if (max_cols <= kFusedSimt35Columns) return 0;
-        min_cols = std::max(min_cols, kFusedSimt35Columns + 1);
-        maximum  = bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
-        if (min_cols <= 16) {
-            const std::int32_t fused_cols = std::min<std::int32_t>(max_cols, 16);
-            maximum                       = std::max(
-                maximum,
-                bf16_gdn_norm_gating_resolve_plan({heads, input_rows, fused_cols}).workspace_bytes);
-        }
+        return bf16_gdn_gating_capacity_workspace_bytes(
+            heads, input_rows, std::max(min_cols, kFusedSimt35Columns + 1), max_cols);
     }
-    return maximum;
+    return bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, min_cols, max_cols);
 }
 
 void bf16_gdn_gating_execute_plan(const Bf16GdnGatingPlan& plan, const Tensor& x,
@@ -658,27 +636,9 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
     const auto rotate = [&] {
         if (signs != nullptr) { hadamard_transform(h, *signs, false, h, execution.stream); }
     };
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::Composed) {
-        rmsnorm(x, norm_weight, eps, true, h, execution.stream);
-        execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
-                         execution);
-        rotate();
-        quantize();
-        return;
-    }
-
-    auto scratch_scope = ws.scope();
-    DeviceSpan scratch{};
-    if (plan.workspace_bytes != 0) { scratch = ws.alloc_bytes(plan.workspace_bytes); }
-    if (!bf16_gdn_norm_gating_proj_35_mma_split32_launch(
-            plan.control.token_variant, x, norm_weight, eps, h, a_weight, b_weight, A_log, dt_bias,
-            scratch.data, g, beta, execution.multiprocessor_count, execution.stream)) {
-        rmsnorm(x, norm_weight, eps, true, h, execution.stream);
-        const Bf16GdnGatingPlan fallback =
-            bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId::MmaUnsplit, problem);
-        execute_resolved(fallback, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
-                         execution);
-    }
+    rmsnorm(x, norm_weight, eps, true, h, execution.stream);
+    execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
+                     execution);
     rotate();
     quantize();
 }
