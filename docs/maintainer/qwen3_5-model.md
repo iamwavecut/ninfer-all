@@ -394,6 +394,13 @@ to 416.3-416.6; on an RTX A5000 (four rows only) the group-wise artifact went fr
 tok/s in NVFP4 against 408.2 reading none, and 415.0, 416.0, 417.4, 418.4 and 414.8 in the
 group-wise artifact against 409.8.
 
+The one-column GDN and attention output projections of Qwen3.6-35B-A3B (row-split Q8, 2048 rows
+by K = 4096, with the residual add) run the decode kernel, which issues all of a row's loads at
+once with the arithmetic of the SIMT slab kernel they took before, so the sums keep their bits.
+Greedy decode without drafts, both orders, the same tokens: on an RTX 5090 NVFP4 went from
+407.4-408.0 to 412.8-414.5 tok/s and the group-wise artifact from 415.8-416.6 to 422.0-422.3; on an
+RTX A5000 the group-wise artifact went from 169.7-170.0 to 173.3-173.4.
+
 A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
 call's chunks before its first scored position) runs its last layer only up to the key/value
 append: that layer's attention output, output projection and FFN feed only the head. A short chunk
