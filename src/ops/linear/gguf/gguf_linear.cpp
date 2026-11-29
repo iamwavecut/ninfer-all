@@ -4,6 +4,8 @@
 #include "core/qtype.h"
 #include "ops/linear/sm70/sm70_gemm.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -26,6 +28,96 @@ std::int64_t row_bytes(const Weight& w) {
 }
 
 bool matrix_kernel(const Weight& w) { return gguf::has_matrix_kernel(gguf_type(w.qtype)); }
+
+void check_capture(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("gguf vector branches: ") + what + ": " +
+                                 cudaGetErrorString(status));
+    }
+}
+
+// Whether the current device is sm_90 or newer. Graph branches of the vector products pay there
+// (an RTX 5090: Qwen3.8-27B IQ3_S +1.5%, Inkling 2 +1.2% decode) and cost below it (an RTX 3090:
+// Inkling 2 -2.6% and -4.0% in the two orders).
+bool branches_pay() {
+    int device = 0, major = 0;
+    check_capture(cudaGetDevice(&device), "cudaGetDevice");
+    check_capture(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device),
+                  "cudaDeviceGetAttribute");
+    return major >= 9;
+}
+
+// Launches on a capturing stream of an sm_90+ device as parallel branches of its graph: each
+// branch starts from the nodes the stream's next node would have depended on, and after join() the
+// stream's next node depends on the last nodes of every branch. Elsewhere the branches run in
+// order.
+class CaptureBranches {
+public:
+    explicit CaptureBranches(cudaStream_t stream) : stream_(stream) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        check_capture(cudaStreamIsCapturing(stream, &status), "cudaStreamIsCapturing");
+        active_ = status == cudaStreamCaptureStatusActive && branches_pay();
+        if (active_) { dependencies(base_, &base_edges_); }
+    }
+    // Before each branch after the first.
+    void next() {
+        if (!active_) { return; }
+        keep_leaves();
+        set(base_, base_edges_);
+    }
+    void join() {
+        if (!active_) { return; }
+        keep_leaves();
+        std::sort(leaves_.begin(), leaves_.end());
+        leaves_.erase(std::unique(leaves_.begin(), leaves_.end()), leaves_.end());
+        set(leaves_, {});
+    }
+
+private:
+    void dependencies(std::vector<cudaGraphNode_t>& nodes, std::vector<cudaGraphEdgeData>* edges) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        const cudaGraphNode_t* list    = nullptr;
+        std::size_t count              = 0;
+#if CUDART_VERSION >= 13000
+        const cudaGraphEdgeData* data = nullptr;
+        check_capture(cudaStreamGetCaptureInfo(stream_, &status, nullptr, nullptr, &list, &data,
+                                               &count),
+                      "cudaStreamGetCaptureInfo");
+        if (edges != nullptr) {
+            edges->clear();
+            if (data != nullptr) { edges->assign(data, data + count); }
+        }
+#else
+        check_capture(cudaStreamGetCaptureInfo(stream_, &status, nullptr, nullptr, &list, &count),
+                      "cudaStreamGetCaptureInfo");
+        (void)edges;
+#endif
+        nodes.assign(list, list + count);
+    }
+    void set(std::vector<cudaGraphNode_t>& nodes, const std::vector<cudaGraphEdgeData>& edges) {
+#if CUDART_VERSION >= 13000
+        check_capture(cudaStreamUpdateCaptureDependencies(
+                          stream_, nodes.data(), edges.empty() ? nullptr : edges.data(),
+                          nodes.size(), cudaStreamSetCaptureDependencies),
+                      "cudaStreamUpdateCaptureDependencies");
+#else
+        (void)edges;
+        check_capture(cudaStreamUpdateCaptureDependencies(stream_, nodes.data(), nodes.size(),
+                                                          cudaStreamSetCaptureDependencies),
+                      "cudaStreamUpdateCaptureDependencies");
+#endif
+    }
+    void keep_leaves() {
+        std::vector<cudaGraphNode_t> last;
+        dependencies(last, nullptr);
+        leaves_.insert(leaves_.end(), last.begin(), last.end());
+    }
+
+    cudaStream_t stream_;
+    bool active_ = false;
+    std::vector<cudaGraphNode_t> base_, leaves_;
+    std::vector<cudaGraphEdgeData> base_edges_;
+};
 
 // Columns up to which a call of these products takes the vector kernels: the narrowest type's.
 std::int32_t vector_columns(std::span<const GgufProduct> products) {
@@ -298,43 +390,59 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
     const auto same = [](const Weight& a, const Weight& b) {
         return a.qtype == b.qtype && a.k == b.k && row_bytes(a) == row_bytes(b);
     };
-    std::vector<gguf::VectorJob> jobs;
+    const auto launch = [&](const Weight& w, std::span<const gguf::VectorJob> jobs) {
+        for (std::size_t i = 0; i < jobs.size(); i += gguf::kMaxVectorJobs) {
+            const std::size_t n = std::min<std::size_t>(gguf::kMaxVectorJobs, jobs.size() - i);
+            gguf::vector_products(gguf_type(w.qtype), row_bytes(w), w.k, jobs.subspan(i, n), t,
+                                  stream);
+        }
+    };
+    struct Group {
+        const Weight* weight;
+        std::vector<gguf::VectorJob> jobs;
+        std::int64_t rows = 0;
+    };
     std::vector<bool> taken(products.size(), false);
     for (std::size_t begin = 0; begin < products.size();) {
         // A product whose epilogue reads an output launches alone, in its place.
         if (products[begin].out.epilogue != gguf::Epilogue::Store) {
             const Weight& w = *products[begin].weight;
             const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out};
-            gguf::vector_products(gguf_type(w.qtype), row_bytes(w), w.k, {&job, 1}, t, stream);
+            launch(w, {&job, 1});
             ++begin;
             continue;
         }
         // The Store products up to the next one write disjoint outputs and read only activations,
-        // so their order is free: those of one block type, K and row size share launches, in the
-        // place of the first.
+        // so their order is free: those of one block type, K and row size share launches, and in a
+        // graph captured on an sm_90+ device the groups run as parallel branches, the fewest rows
+        // first.
         std::size_t end = begin;
         while (end < products.size() && products[end].out.epilogue == gguf::Epilogue::Store) {
             ++end;
         }
+        std::vector<Group> groups;
         for (std::size_t first = begin; first < end; ++first) {
             if (taken[first]) { continue; }
-            const Weight& group = *products[first].weight;
+            Group& group = groups.emplace_back(Group{products[first].weight, {}});
             for (std::size_t i = first; i < end; ++i) {
                 const auto& p = products[i];
-                if (taken[i] || !same(group, *p.weight)) { continue; }
+                if (taken[i] || !same(*group.weight, *p.weight)) { continue; }
                 taken[i] = true;
-                jobs.push_back({p.weight->qdata, p.weight->n, p.activation, p.out});
-                if (jobs.size() == std::size_t(gguf::kMaxVectorJobs)) {
-                    gguf::vector_products(gguf_type(group.qtype), row_bytes(group), group.k, jobs, t,
-                                          stream);
-                    jobs.clear();
-                }
+                group.jobs.push_back({p.weight->qdata, p.weight->n, p.activation, p.out});
+                group.rows += p.weight->n;
             }
-            if (!jobs.empty()) {
-                gguf::vector_products(gguf_type(group.qtype), row_bytes(group), group.k, jobs, t,
-                                      stream);
-                jobs.clear();
+        }
+        std::stable_sort(groups.begin(), groups.end(),
+                         [](const Group& a, const Group& b) { return a.rows < b.rows; });
+        if (groups.size() == 1) {
+            launch(*groups.front().weight, groups.front().jobs);
+        } else {
+            CaptureBranches branches(stream);
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                if (g > 0) { branches.next(); }
+                launch(*groups[g].weight, groups[g].jobs);
             }
+            branches.join();
         }
         begin = end;
     }

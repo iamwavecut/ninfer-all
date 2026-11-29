@@ -527,7 +527,9 @@ int run_jobs(const TypeCase& c, std::uint32_t seed, std::int32_t kK, std::int32_
 // gguf_vector_project over products of two block types in alternating order, with an Accumulate
 // product between them: the stored products of one type share launches across the other type's,
 // none across the Accumulate product, and every output matches its product launched alone, bit for
-// bit. K = 5120 takes the static-K kernels of both types.
+// bit, launched directly and (T = 3) from a captured graph, whose groups are parallel branches on
+// an sm_90+ device.
+// K = 5120 takes the static-K kernels of both types.
 int run_grouped_project(std::uint32_t seed) {
     constexpr std::int32_t kK = 5120;
     const TypeCase* a = nullptr;
@@ -588,7 +590,34 @@ int run_grouped_project(std::uint32_t seed) {
             o.f32 = static_cast<float*>(grouped.p) + row * t;
             products.push_back({&weights[i], act.p, o});
         }
-        ops::detail::gguf_vector_project(products, t, nullptr);
+        if (t == 3) {
+            // Captured, where the groups become parallel branches of the graph, after a direct run
+            // (into a scratch copy) sets the launch facts the launchers keep.
+            DeviceBuffer warm(one.bytes);
+            warm.copy_from_host(start.data(), warm.bytes);
+            std::vector<ops::detail::GgufVectorProduct> scratch = products;
+            for (std::size_t i = 0; i < scratch.size(); ++i) {
+                scratch[i].out.f32 = static_cast<float*>(warm.p) +
+                                     (products[i].out.f32 - static_cast<float*>(grouped.p));
+            }
+            ops::detail::gguf_vector_project(scratch, t, nullptr);
+            check(cudaDeviceSynchronize(), "warm-up");
+            cudaStream_t stream = nullptr;
+            cudaGraph_t graph   = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+            ops::detail::gguf_vector_project(products, t, stream);
+            check(cudaStreamEndCapture(stream, &graph), "end capture");
+            check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            check(cudaGraphLaunch(exec, stream), "graph launch");
+            check(cudaStreamSynchronize(stream), "graph");
+            check(cudaGraphExecDestroy(exec), "exec destroy");
+            check(cudaGraphDestroy(graph), "graph destroy");
+            check(cudaStreamDestroy(stream), "stream destroy");
+        } else {
+            ops::detail::gguf_vector_project(products, t, nullptr);
+        }
         check(cudaDeviceSynchronize(), "grouped vector project");
         std::vector<float> want(start.size()), got(start.size());
         one.copy_to_host(want.data(), one.bytes);
