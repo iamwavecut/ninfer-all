@@ -15,7 +15,6 @@ enum class Q8LinearAddScheduleId {
     SplitKMmaCapacity,
     GroupedSplitK,
     MediumSplitK,
-    SimtR8C4,
     MmaR32C64,
     MmaR32C80,
     MmaR32C96,
