@@ -1975,7 +1975,7 @@ struct Executor::Impl {
             routing.active_count = base + e + 1 + pairs + e;
             kernels::route_select(router_x, hidden, t, p.router, p.expert_scale, e, k, logits, ids,
                                   weights, base, base + e + 1, base + e + 1 + pairs,
-                                  base + e + 1 + pairs + e, stream, held);
+                                  base + e + 1 + pairs + e, stream, held, fixed);
         } else {
             kernels::route(router_x, hidden, t, p.router, p.expert_scale, e, k, logits, ids,
                            weights, stream, held, !prompt_pass);
@@ -2020,7 +2020,8 @@ struct Executor::Impl {
         const int max_active = std::min(pairs, e);
         if (vector) {
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
-            CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
+            // route_select cleared the sum of a narrow call.
+            if (!narrow) { CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream)); }
             gguf::MoeOutput out;
             out.weighted = fixed;
             out.weights = weights;
