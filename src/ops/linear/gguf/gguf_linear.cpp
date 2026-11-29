@@ -59,6 +59,7 @@ public:
         active_ = status == cudaStreamCaptureStatusActive && branches_pay();
         if (active_) { dependencies(base_, &base_edges_); }
     }
+    [[nodiscard]] bool active() const noexcept { return active_; }
     // Before each branch after the first.
     void next() {
         if (!active_) { return; }
@@ -432,12 +433,15 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
                 group.rows += p.weight->n;
             }
         }
-        std::stable_sort(groups.begin(), groups.end(),
-                         [](const Group& a, const Group& b) { return a.rows < b.rows; });
         if (groups.size() == 1) {
             launch(*groups.front().weight, groups.front().jobs);
         } else {
+            // Branches start with the fewest rows; elsewhere the groups keep their order.
             CaptureBranches branches(stream);
+            if (branches.active()) {
+                std::stable_sort(groups.begin(), groups.end(),
+                                 [](const Group& a, const Group& b) { return a.rows < b.rows; });
+            }
             for (std::size_t g = 0; g < groups.size(); ++g) {
                 if (g > 0) { branches.next(); }
                 launch(*groups[g].weight, groups[g].jobs);
