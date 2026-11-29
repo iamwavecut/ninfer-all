@@ -38,14 +38,27 @@ __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weig
 // The q8 activation a normed output also lands in (gguf::Q8Sink): the output read as
 // [k, out.numel() / k] columns, the bytes gguf::quantize_vector_activation would write from the
 // stored BF16 output. Output pair `pair` of row `row` (d values a row) is element (row d + 2 pair)
-// of the activation. The 16 lanes of each half of the warp hold the 16 pairs of one 32-value
-// block (every route that writes q8 lays its pairs out so).
-__device__ __forceinline__ void rms_store_q8(const gguf::Q8Sink& q8, __nv_bfloat162 value,
-                                             std::int64_t row, int d, int pair) {
-    const std::int64_t at = row * d + 2 * pair;
-    const float2 v        = __bfloat1622float2(value);
-    q8.pair(v.x, v.y, static_cast<int>(at % q8.k), static_cast<int>(at / q8.k));
-}
+// of the activation, below 2^31 (the launcher admits no larger q8 output). The 16 lanes of each
+// half of the warp hold the 16 pairs of one 32-value block (every route that writes q8 lays its
+// pairs out so); a lane collects its pairs of every trip and writes them in one
+// gguf::quantize_q8_1_pairs call, the first `count` of them (the same count in every lane).
+template <int N>
+struct RmsQ8Pairs {
+    float2 value[N];
+    int at[N];
+    int column[N];
+
+    __device__ __forceinline__ void hold(int n, const gguf::Q8Sink& q8, __nv_bfloat162 stored,
+                                         std::int64_t row, int d, int pair) {
+        const int element = static_cast<int>(row) * d + 2 * pair;
+        value[n]          = __bfloat1622float2(stored);
+        at[n]             = element % q8.k;
+        column[n]         = element / q8.k;
+    }
+    __device__ __forceinline__ void write(const gguf::Q8Sink& q8, int count) const {
+        q8.pairs(value, at, column, count);
+    }
+};
 
 // Fast geometry for D in {64, 128, 192, 256}. One warp owns one row, keeps the input in
 // registers, and uses only warp shuffles for the reduction. Block is a scheduling choice rather
@@ -92,6 +105,7 @@ __launch_bounds__(Block) __global__
     float inv = lane == 0 ? rsqrtf(sum / static_cast<float>(d) + eps) : 0.0f;
     inv       = __shfl_sync(kFullWarpMask, inv, 0);
 
+    [[maybe_unused]] RmsQ8Pairs<kMaxPairsPerLane> q8_pairs;
 #pragma unroll
     for (int k = 0; k < kMaxPairsPerLane; ++k) {
         const int pair = lane + k * kWarpSize;
@@ -113,9 +127,11 @@ __launch_bounds__(Block) __global__
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
             out[row_base + pair] = value;
-            if constexpr (Quantize) { rms_store_q8(q8, value, row, d, pair); }
+            if constexpr (Quantize) { q8_pairs.hold(k, q8, value, row, d, pair); }
         }
     }
+    // D is a multiple of 64, so every lane holds the same number of pairs.
+    if constexpr (Quantize) { q8_pairs.write(q8, pairs / kWarpSize); }
 }
 
 // Implements: include/ninfer/ops/rmsnorm.h
@@ -212,6 +228,7 @@ __launch_bounds__(Block) __global__
     __syncthreads();
     const float inv = inv_shared;
 
+    [[maybe_unused]] RmsQ8Pairs<MaxPairsPerThread> q8_pairs;
 #pragma unroll
     for (int k = 0; k < MaxPairsPerThread; ++k) {
         if (k < pairs_per_thread) {
@@ -233,9 +250,10 @@ __launch_bounds__(Block) __global__
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
             out[row_base + pair] = value;
-            if constexpr (Quantize) { rms_store_q8(q8, value, row, d, pair); }
+            if constexpr (Quantize) { q8_pairs.hold(k, q8, value, row, d, pair); }
         }
     }
+    if constexpr (Quantize) { q8_pairs.write(q8, pairs_per_thread); }
 }
 
 // Implements: include/ninfer/ops/rmsnorm.h

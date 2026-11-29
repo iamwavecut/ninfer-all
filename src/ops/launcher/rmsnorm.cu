@@ -257,10 +257,11 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
     if (vector_input != nullptr) {
         const std::int64_t n = out.numel();
         if (vector_k <= 0 || vector_k % (transposed ? 128 : 32) != 0 || vector_k % d != 0 ||
-            n % vector_k != 0 || (reinterpret_cast<std::uintptr_t>(vector_input) & 15) != 0) {
+            n % vector_k != 0 || n > std::numeric_limits<std::int32_t>::max() ||
+            (reinterpret_cast<std::uintptr_t>(vector_input) & 15) != 0) {
             throw std::invalid_argument("rmsnorm: the q8 activation needs K a multiple of 32 (128 "
-                                        "transposed) and of D, whole columns and a 16-byte "
-                                        "aligned base");
+                                        "transposed) and of D, whole columns, fewer than 2^31 "
+                                        "values and a 16-byte aligned base");
         }
         const auto columns = static_cast<int>(n / vector_k);
         q8.qs = static_cast<std::int8_t*>(vector_input);

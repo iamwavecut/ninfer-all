@@ -178,17 +178,20 @@ hadamard_quarter_forward_store(float (&v)[8], const __nv_bfloat16* __restrict__ 
             }
         }
     }
+    float2 stored[kHadamardQuarterWarps];
+    int at[kHadamardQuarterWarps];
+    int columns[kHadamardQuarterWarps];
 #pragma unroll
     for (int r = 0; r < kHadamardQuarterWarps; ++r) {
         const __nv_bfloat162 packed =
             __floats2bfloat162_rn(__fmul_rn(t[r][0], kHadamardTransformNormalizer),
                                   __fmul_rn(t[r][1], kHadamardTransformNormalizer));
         *reinterpret_cast<__nv_bfloat162*>(out_block + r * kWarpSize * 8 + e) = packed;
-        if constexpr (Quantize) {
-            const float2 stored = __bfloat1622float2(packed);
-            q8.pair(stored.x, stored.y, first + r * kWarpSize * 8 + e, column);
-        }
+        stored[r]  = __bfloat1622float2(packed);
+        at[r]      = first + r * kWarpSize * 8 + e;
+        columns[r] = column;
     }
+    if constexpr (Quantize) { q8.pairs(stored, at, columns); }
 }
 
 template <bool SignsAfter, int WarpsPerCta>

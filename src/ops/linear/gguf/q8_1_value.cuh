@@ -61,42 +61,92 @@ __device__ __forceinline__ void quantize_q8_1_value(float xi, int i, int column,
 // 16, 8, 4, 2 are lane offsets 8, 4, 2, 1 here, run on each value of the pair, and its last one
 // (offset 1) is the in-lane sum of the two, so the sum keeps its bits; the maximum is exact in any
 // order. Every lane of the warp takes part; both halves quantize their own block.
+//
+// quantize_q8_1_pairs takes N such pairs of a lane at once, pair n at (i[n], column[n]), and
+// writes the first `count` of them (count the same in every lane): the same bytes as N calls,
+// with the N chains of shuffles interleaved so that their latencies overlap. A producer that
+// holds several pairs a lane writes them through it; one call a pair keeps the warp waiting on
+// each chain in turn.
+template <int N>
+__device__ __forceinline__ void quantize_q8_1_pairs(const float2 (&x)[N], const int (&i)[N],
+                                                    const int (&column)[N],
+                                                    std::int8_t* __restrict__ qs,
+                                                    half2* __restrict__ ds, int k,
+                                                    bool transposed = false, int count = N) {
+    float amax[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) { amax[n] = fmaxf(fabsf(x[n].x), fabsf(x[n].y)); }
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            amax[n] = fmaxf(amax[n], __shfl_xor_sync(0xffffffffu, amax[n], offset, 32));
+        }
+    }
+    float d[N];
+    short pair[N];
+    int total[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        d[n]                 = amax[n] / 127.0f;
+        const std::int8_t q0 = amax[n] == 0.0f ? 0 : static_cast<std::int8_t>(roundf(x[n].x / d[n]));
+        const std::int8_t q1 = amax[n] == 0.0f ? 0 : static_cast<std::int8_t>(roundf(x[n].y / d[n]));
+        pair[n]              = static_cast<short>((std::uint8_t(q1) << 8) | std::uint8_t(q0));
+        total[n]             = q0 + q1;
+    }
+    if (transposed) {
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+#pragma unroll
+            for (int n = 0; n < N; ++n) {
+                total[n] += __shfl_xor_sync(0xffffffffu, total[n], offset, 32);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            if (n >= count) { break; }
+            const int e = i[n] % 128;
+            *reinterpret_cast<short*>(qs + std::int64_t(column[n]) * k + (e / 16) * (k / 128) * 16 +
+                                      (i[n] / 128) * 16 + e % 16) = pair[n];
+            if (i[n] % 32 == 0) {
+                ds[std::int64_t(column[n]) * (k / 32) + i[n] / 32] = __halves2half2(
+                    __float2half(d[n]), __short_as_half(static_cast<short>(total[n])));
+            }
+        }
+        return;
+    }
+    float s0[N], s1[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        s0[n] = x[n].x;
+        s1[n] = x[n].y;
+    }
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            s0[n] += __shfl_xor_sync(0xffffffffu, s0[n], offset, 32);
+            s1[n] += __shfl_xor_sync(0xffffffffu, s1[n], offset, 32);
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        if (n >= count) { break; }
+        *reinterpret_cast<short*>(qs + std::int64_t(column[n]) * k + i[n]) = pair[n];
+        if (i[n] % 32 == 0) {
+            ds[std::int64_t(column[n]) * (k / 32) + i[n] / 32] = make_half2(d[n], s0[n] + s1[n]);
+        }
+    }
+}
+
 __device__ __forceinline__ void quantize_q8_1_pair(float x0, float x1, int i, int column,
                                                    std::int8_t* __restrict__ qs,
                                                    half2* __restrict__ ds, int k,
                                                    bool transposed = false) {
-    float amax = fmaxf(fabsf(x0), fabsf(x1));
-#pragma unroll
-    for (int offset = 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
-    }
-    const float d       = amax / 127.0f;
-    const std::int8_t q0 = amax == 0.0f ? 0 : static_cast<std::int8_t>(roundf(x0 / d));
-    const std::int8_t q1 = amax == 0.0f ? 0 : static_cast<std::int8_t>(roundf(x1 / d));
-    const auto pair      = static_cast<short>((std::uint8_t(q1) << 8) | std::uint8_t(q0));
-    if (transposed) {
-        int total = q0 + q1;
-#pragma unroll
-        for (int offset = 8; offset > 0; offset >>= 1) {
-            total += __shfl_xor_sync(0xffffffffu, total, offset, 32);
-        }
-        const int e = i % 128;
-        *reinterpret_cast<short*>(qs + std::int64_t(column) * k + (e / 16) * (k / 128) * 16 +
-                                  (i / 128) * 16 + e % 16) = pair;
-        if (i % 32 == 0) {
-            ds[std::int64_t(column) * (k / 32) + i / 32] =
-                __halves2half2(__float2half(d), __short_as_half(static_cast<short>(total)));
-        }
-        return;
-    }
-    float s0 = x0, s1 = x1;
-#pragma unroll
-    for (int offset = 8; offset > 0; offset >>= 1) {
-        s0 += __shfl_xor_sync(0xffffffffu, s0, offset, 32);
-        s1 += __shfl_xor_sync(0xffffffffu, s1, offset, 32);
-    }
-    *reinterpret_cast<short*>(qs + std::int64_t(column) * k + i) = pair;
-    if (i % 32 == 0) { ds[std::int64_t(column) * (k / 32) + i / 32] = make_half2(d, s0 + s1); }
+    const float2 x[1]   = {make_float2(x0, x1)};
+    const int at[1]     = {i};
+    const int column_[1] = {column};
+    quantize_q8_1_pairs<1>(x, at, column_, qs, ds, k, transposed);
 }
 
 // Where a producer kernel writes the q8_1 activation of its BF16 output beside it: the planar form
@@ -111,6 +161,13 @@ struct Q8Sink {
     // Values i and i + 1 of column `column` as quantize_q8_1_pair takes them.
     __device__ __forceinline__ void pair(float x0, float x1, int i, int column) const {
         quantize_q8_1_pair(x0, x1, i, column, qs, ds, k, transposed);
+    }
+
+    // A lane's N pairs, the first `count` written, as quantize_q8_1_pairs takes them.
+    template <int N>
+    __device__ __forceinline__ void pairs(const float2 (&x)[N], const int (&i)[N],
+                                          const int (&column)[N], int count = N) const {
+        quantize_q8_1_pairs<N>(x, i, column, qs, ds, k, transposed, count);
     }
 };
 
