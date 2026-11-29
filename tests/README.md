@@ -355,6 +355,19 @@ NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_STOP_CONTEXT_CACHE=hybri
   --output-on-failure
 ```
 
+`ninfer_engine_departure_real_test` checks, for the families with an Engine core of their own, a
+conversation whose requests each change it before their last message: the second request departs
+from the first inside an earlier message and keeps the state before that departure, and the third,
+which departs from the second after it and too far back for a rewind, resumes at that state rather
+than at the system prompt. `NINFER_DEPARTURE_ARTIFACT` names the artifact, and the test is skipped
+without it; `NINFER_DEPARTURE_NGRAM_TABLE` names a table artifact (`off` runs the model without its
+table) and `NINFER_DEPARTURE_EXPERTS=host` or `disk` places the routed experts:
+
+```bash
+NINFER_DEPARTURE_ARTIFACT=$PWD/out/inkling2.ninfer NINFER_DEPARTURE_EXPERTS=host \
+  ctest --test-dir build -R ninfer_engine_departure_real_test --output-on-failure
+```
+
 `ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two
 equal greedy replies, the second (which resumes the prompt from the same cached state as the next
 request) is asked again with a string of it banned; the banned reply agrees with it up to the token
