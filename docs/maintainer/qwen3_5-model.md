@@ -401,6 +401,15 @@ Greedy decode without drafts, both orders, the same tokens: on an RTX 5090 NVFP4
 407.4-408.0 to 412.8-414.5 tok/s and the group-wise artifact from 415.8-416.6 to 422.0-422.3; on an
 RTX A5000 the group-wise artifact went from 169.7-170.0 to 173.3-173.4.
 
+The BF16 small-T attention partials stage their query rows in 16-byte copies, all issued before
+the page IDs are staged (element loads paid one L2 round trip per few elements before the first
+key tile could start); the scores are the same. Greedy decode without drafts, both orders, the same
+tokens: on an RTX 5090 Qwen3.6-35B-A3B NVFP4 went from 407.9-408.0 to 410.9-411.9 tok/s, its
+group-wise artifact from 416.5-416.7 to 420.0-420.9, Ternary Bonsai 2.5 27B from 189.0-189.1 to
+189.8-190.0 and the Qwen3.8-27B in IQ3_S from 107.6-107.9 to 107.9-108.0; on an RTX A5000 the
+group-wise artifact went from 169.9-170.5 to 171.6-172.0, Bonsai from 77.9-78.0 to 78.1-78.3 and
+the 27B ran 46.4-46.5 either way.
+
 A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
 call's chunks before its first scored position) runs its last layer only up to the key/value
 append: that layer's attention output, output projection and FFN feed only the head. A short chunk
