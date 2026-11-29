@@ -370,7 +370,7 @@ of Windows' memory however much WSL2 is given, so 48 GB of experts on a 64 GB Wi
 pin whole ([#358](https://github.com/iamwavecut/ninfer-all/issues/358)). `--expert-host-mib N` pins
 at most `N` MiB and replaces the segment estimate; the available memory and the host's first refusal
 still end the block. The block registers in parts of about 1 GiB, and a part the host refuses ends
-it. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
+it and gives up to 4 GiB of the parts before it back for what startup pins later. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
 experts do, through the device expert cache: each is copied from its pinned bytes where the block
 holds it and read from the artifact's files where it does not, and the startup line names both
 amounts and what ended the block. The results equal the host and disk runs; host-only options

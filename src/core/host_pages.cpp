@@ -111,12 +111,16 @@ void HostPages::pin(bool device_mapped) {
 }
 
 std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t limit,
-                                  bool device_mapped) {
+                                  bool device_mapped, std::size_t refusal_headroom,
+                                  std::size_t floor) {
     if (!registrations_.empty()) { throw std::logic_error("HostPages: the block is pinned"); }
     // Two registrations may not share a page, so each part but the block's last ends on one.
     const std::size_t page = page_bytes();
     ranges_.reserve(ends.size());
+    std::vector<std::size_t> pinned_before; // `pinned` before each registration
+    pinned_before.reserve(ends.size());
     std::size_t pinned = 0, registered = 0;
+    bool refused = false;
     for (std::size_t i = 0; i < ends.size(); ++i) {
         const std::size_t end = ends[i];
         if (end <= pinned || end > bytes_) {
@@ -130,10 +134,24 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
                 registrations_.push_back(std::make_unique<HostMemoryRegistration>(
                     data_ + registered, through - registered, device_mapped));
                 ranges_.push_back({registered, through});
-            } catch (const std::exception&) { break; }
+                pinned_before.push_back(pinned);
+            } catch (const std::exception&) {
+                refused = true;
+                break;
+            }
             registered = through;
         }
         pinned = end;
+    }
+    if (refused) {
+        std::size_t released = 0;
+        while (released < refusal_headroom && !ranges_.empty() && ranges_.back().begin >= floor) {
+            released += ranges_.back().end - ranges_.back().begin;
+            pinned = pinned_before.back();
+            registrations_.pop_back();
+            ranges_.pop_back();
+            pinned_before.pop_back();
+        }
     }
     // The pages past the pinned bytes go back; one a pinned part shares stays.
     const std::size_t kept = (pinned + page - 1) / page * page;

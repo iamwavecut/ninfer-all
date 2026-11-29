@@ -191,6 +191,36 @@ void pinned_or_files(DeviceContext& device) {
                 "a refused part did not end the pinned block after the parts before it");
         require(pending == cudaSuccess, "a refused part left its error pending");
     }
+    {
+        // After a refusal the parts before it give back at least the headroom, the last first,
+        // and none that begins below the floor; without a refusal the headroom stays pinned.
+        constexpr std::size_t kPart = 64 << 10;
+
+        struct Case {
+            std::size_t headroom, floor, refused_at, pinned;
+        };
+
+        for (const Case c : {Case{kPart, 0, 3, 2 * kPart}, Case{kPart + 1, 0, 3, kPart},
+                             Case{3 * kPart, kPart, 3, kPart}, Case{0, 0, 3, 3 * kPart},
+                             Case{kPart, 0, 4, 4 * kPart}}) {
+            HostPages pages(4 * kPart);
+            if (c.refused_at < 4) {
+                CUDA_CHECK(cudaHostRegister(pages.data() + c.refused_at * kPart, kPart,
+                                            cudaHostRegisterDefault));
+            }
+            const std::array<std::size_t, 4> ends{kPart, 2 * kPart, 3 * kPart, 4 * kPart};
+            const std::size_t pinned =
+                pages.pin_prefix(ends, 4 * kPart, false, c.headroom, c.floor);
+            const bool released_locked = pinned < 3 * kPart && page_locked(pages.data() + pinned);
+            if (c.refused_at < 4) {
+                CUDA_CHECK(cudaHostUnregister(pages.data() + c.refused_at * kPart));
+            }
+            require(pinned == c.pinned && pages.size() == c.pinned &&
+                        (pinned == 0 || page_locked(pages.data())),
+                    "a refusal gave back the wrong parts");
+            require(!released_locked, "a part given back after a refusal stayed page-locked");
+        }
+    }
 }
 
 // Overlay Vision residency plans: an evict-ranked object lands in a chunk-aligned arena tail that

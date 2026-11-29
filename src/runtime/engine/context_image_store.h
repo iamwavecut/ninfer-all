@@ -285,12 +285,31 @@ public:
         return (bytes + kPageBytes - 1) / kPageBytes * kPageBytes;
     }
 
-    // Pins the reserve now; throws when the host cannot pin it.
-    void pin_reserve() {
-        const std::uint64_t pinned = host_pinned();
-        if (host_reserve_ > pinned) {
-            pin_pages(static_cast<std::size_t>((host_reserve_ - pinned) / kPageBytes));
+    // Pins the reserve now, in parts of up to kReservePartPages pages. When the host refuses a
+    // part (Windows and WSL2 charge page-locked memory to the GPU's shared segment, about half of
+    // Windows' memory), the last part this call pinned goes back for what the process pins later,
+    // and the budget shrinks to the pages still pinned, which the images then share; no later pin
+    // is tried. Returns the budget's bytes the host refused, 0 when it pinned the whole reserve.
+    std::uint64_t pin_reserve() {
+        const std::uint64_t asked = host_budget_;
+        std::size_t part          = 0; // the pages of the last part this call pinned
+        while (host_reserve_ > host_pinned()) {
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
+                kReservePartPages, (host_reserve_ - host_pinned()) / kPageBytes));
+            try {
+                pin_pages(count);
+            } catch (const std::exception&) {
+                if (part != 0) {
+                    free_pages_.resize(free_pages_.size() - part);
+                    chunks_.pop_back();
+                }
+                host_budget_ = host_reserve_ = host_pinned();
+                pin_ahead_failed_            = true;
+                return asked - host_budget_;
+            }
+            part = count;
         }
+        return 0;
     }
 
     // Whether the idle worker pins another chunk: the pinned pages hold less than the budget, so
@@ -600,6 +619,8 @@ public:
 
 private:
     static constexpr std::size_t kPinAheadPages = 8;
+    // 1 GiB.
+    static constexpr std::size_t kReservePartPages = 128;
 
     // The pages pin_ahead() pins: a chunk, or what is left of the budget.
     [[nodiscard]] std::size_t pages_ahead() const noexcept {

@@ -1004,9 +1004,12 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         pinned = pinned_layout.end;
     } else if (out.pinned_) {
         // The required prefix, then each part of objects that may stay in the files while the
-        // host pins it; the pages past the last pinned part go back.
+        // host pins it; the pages past the last pinned part go back. A part the host refuses
+        // gives kPinnedHeadroomBytes of the parts before it back, as the estimate of what the
+        // GPU's shared memory segment can lock keeps it, for what startup pins later.
         pinned = out.pinned_->pin_prefix(pinned_layout.part_ends, pinned_layout.end,
-                                         /*device_mapped=*/true);
+                                         /*device_mapped=*/true, kPinnedHeadroomBytes,
+                                         pinned_layout.required_end);
         if (pinned < pinned_layout.required_end) {
             throw ArtifactError("failed to pin " + std::to_string(pinned_layout.required_end >> 20) +
                                 " MiB of host memory: the host refused it");
