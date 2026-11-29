@@ -50,6 +50,13 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   routed experts, and joins it before the FFN combine. Greedy decode on an RTX 5090 went from
   363.3 to 407.7 tok/s with the same tokens. With host or disk experts the shared expert runs while
   the missing experts arrive ([expert residency](#expert-residency)).
+- **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each MoE
+  block's experts from the block before: its FFN combine also writes its output normalized for the
+  next block's router, which scores it on a side stream, and the next block reads its four likeliest
+  experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
+  of its L2 holds, none below two. The reads change no value. Greedy decode on an RTX 5090 went from
+  400.9-401.1 to 412.1-412.3 tok/s with the same tokens; reading 3, 5 or 6 experts ran 409.9, 411.6
+  and 410.0 tok/s against 412.2 for four.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output and experts feed only the head. The stored rows are those of the whole block, so caches and

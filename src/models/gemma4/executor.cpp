@@ -1756,8 +1756,8 @@ struct Executor::Impl {
                                             std::size_t(hidden) * std::size_t(p.down_row_bytes));
         }
         // The guess's best five of the eight: its lower ranks miss more often than their reads
-        // pay for. On an RTX 5090, whose L2 holds seven of the 26B's experts, greedy decode ran
-        // 432.3, 434.2, 436.9, 434.9, 432.4 and 430.4 tok/s reading 3, 4, 5, 6, 7 and 8.
+        // pay for. On an RTX 5090, a quarter of whose L2 holds seven of the 26B's experts, greedy
+        // decode ran 432.3, 434.2, 436.9, 434.9, 432.4 and 430.4 tok/s reading 3, 4, 5, 6, 7 and 8.
         guess_budget = std::min(ops::moe_prefetch_budget(device.rank(0).device, largest),
                                 std::min(5, int(config.top_k_experts)));
         if (guess_budget == 0) { return; }
