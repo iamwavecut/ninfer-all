@@ -100,11 +100,14 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
     if constexpr (!rms_has_gate(Epilogue)) {
         if (aligned2 && d == 5120) {
             // Fixed width removes the dynamic pair-count predicates. Ten pairs per thread
-            // with hoisted gains wins the hidden-row sweep through prefill.
+            // with hoisted gains wins the hidden-row sweep through prefill. The q8 form (decode
+            // widths only) splits each row's stores over five CTAs: on an RTX 5090 one CTA
+            // writing all ten trips' q8 took 3.24 us a call against 1.04 without them.
             const auto run = [&]<bool Q>() {
+                constexpr int kSlices = Q ? 5 : 1;
                 CUDA_CHECK(pdl::launch_consumer(
-                    {dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream},
-                    rmsnorm_cta_bf16x2_kernel<Epilogue, 256, 10, true, 5120, Q>,
+                    {dim3(static_cast<unsigned>(rows), kSlices), dim3(256), 0, stream},
+                    rmsnorm_cta_bf16x2_kernel<Epilogue, 256, 10, true, 5120, Q, kSlices>,
                     reinterpret_cast<const __nv_bfloat162*>(x_bf16),
                     reinterpret_cast<const __nv_bfloat162*>(w_bf16), nullptr,
                     reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps, q8));

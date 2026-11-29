@@ -181,9 +181,12 @@ __launch_bounds__(Block) __global__
 // Fast geometry for wide rows. One CTA owns one row and keeps up to MaxPairsPerThread BF16x2
 // values per lane. The launcher admits only widths evenly divisible by the CTA vector span.
 // Quantize also writes the output's q8 form (gguf::Q8Sink): a trip's pairs are 32 consecutive ones
-// a warp.
+// a warp. With Slices > 1 (a fixed width of MaxPairsPerThread trips) CTA (row, s) of the grid
+// reduces the whole row as the one CTA does, so the sum has the same bits, and normalizes and
+// stores only trips [s, s + 1) * MaxPairsPerThread / Slices: the trips' q8 writes, a latency chain
+// of shuffles each, are then spread over Slices multiprocessors.
 template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, bool Prefetch, int FixedD = 0,
-          bool Quantize = false>
+          bool Quantize = false, int Slices = 1>
 __launch_bounds__(Block) __global__
     void rmsnorm_cta_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                    const __nv_bfloat162* z, __nv_bfloat162* out,
@@ -192,6 +195,12 @@ __launch_bounds__(Block) __global__
     pdl::enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
+    static_assert(Slices == 1 || (FixedD / 2 == MaxPairsPerThread * Block &&
+                                  MaxPairsPerThread % Slices == 0));
+    constexpr int kSliceTrips = MaxPairsPerThread / Slices;
+    const int slice           = Slices > 1 ? static_cast<int>(blockIdx.y) : 0;
+    // Whether trip k is this CTA's to normalize and store.
+    const auto owns = [slice](int k) { return Slices == 1 || k / kSliceTrips == slice; };
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
     if (row >= rows) { return; }
 
@@ -213,8 +222,10 @@ __launch_bounds__(Block) __global__
             const int pair = static_cast<int>(threadIdx.x) + k * Block;
             values[k]      = x[row_base + pair];
             if constexpr (Prefetch) {
-                weights[k] = weight[pair];
-                if constexpr (rms_has_gate(Epilogue)) { gates[k] = z[row_base + pair]; }
+                if (owns(k)) {
+                    weights[k] = weight[pair];
+                    if constexpr (rms_has_gate(Epilogue)) { gates[k] = z[row_base + pair]; }
+                }
             }
             const float2 xf = __bfloat1622float2(values[k]);
             sum += xf.x * xf.x + xf.y * xf.y;
@@ -228,10 +239,10 @@ __launch_bounds__(Block) __global__
     __syncthreads();
     const float inv = inv_shared;
 
-    [[maybe_unused]] RmsQ8Pairs<MaxPairsPerThread> q8_pairs;
+    [[maybe_unused]] RmsQ8Pairs<kSliceTrips> q8_pairs;
 #pragma unroll
     for (int k = 0; k < MaxPairsPerThread; ++k) {
-        if (k < pairs_per_thread) {
+        if (k < pairs_per_thread && owns(k)) {
             const int pair  = static_cast<int>(threadIdx.x) + k * Block;
             const float2 xf = __bfloat1622float2(values[k]);
             __nv_bfloat162 w_pair;
@@ -250,10 +261,10 @@ __launch_bounds__(Block) __global__
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
             out[row_base + pair] = value;
-            if constexpr (Quantize) { q8_pairs.hold(k, q8, value, row, d, pair); }
+            if constexpr (Quantize) { q8_pairs.hold(k % kSliceTrips, q8, value, row, d, pair); }
         }
     }
-    if constexpr (Quantize) { q8_pairs.write(q8, pairs_per_thread); }
+    if constexpr (Quantize) { q8_pairs.write(q8, Slices > 1 ? kSliceTrips : pairs_per_thread); }
 }
 
 // Implements: include/ninfer/ops/rmsnorm.h

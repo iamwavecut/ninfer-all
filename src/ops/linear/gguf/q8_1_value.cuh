@@ -14,13 +14,48 @@
 
 namespace ninfer::ops::gguf {
 
+// ggml's q8_1 numbers of a block of BF16 values without a division where that gives the same
+// numbers. The scale d = amax / 127 (amax = max|x|) is the product amax * c, c the float nearest
+// 1/127, corrected by one FMA: amax / 127 rounded to nearest for every BF16 amax. A value
+// q = round(x / d) rounds the product x * r, r the reciprocal of d rounded to nearest, corrected by
+// one FMA: x / d rounded to nearest for every BF16 x of a block whose amax is at least 2^-112; below
+// that (and only there) the division itself. Both were checked over every pair of BF16 numbers
+// with |x| <= amax. Only for BF16 values: every caller's are.
+__device__ __forceinline__ float q8_1_scale(float amax) {
+    constexpr float c = 1.0f / 127.0f;
+    const float d0    = __fmul_rn(amax, c);
+    return __fmaf_rn(__fmaf_rn(-d0, 127.0f, amax), c, d0);
+}
+
+// round(x0 / d) and round(x1 / d) of the block of maximum amax and scale d = q8_1_scale(amax), or
+// with Bf16 false (values that need not be BF16 numbers) by the division throughout.
+template <bool Bf16 = true>
+__device__ __forceinline__ void q8_1_round(float x0, float x1, float amax, float d,
+                                           std::int8_t& q0, std::int8_t& q1) {
+    if (amax == 0.0f) {
+        q0 = q1 = 0;
+        return;
+    }
+    if (!Bf16 || amax < 0x1p-112f) {
+        q0 = static_cast<std::int8_t>(roundf(x0 / d));
+        q1 = static_cast<std::int8_t>(roundf(x1 / d));
+        return;
+    }
+    const float r  = __frcp_rn(d);
+    const float p0 = __fmul_rn(x0, r), p1 = __fmul_rn(x1, r);
+    q0 = static_cast<std::int8_t>(roundf(__fmaf_rn(__fmaf_rn(-p0, d, x0), r, p0)));
+    q1 = static_cast<std::int8_t>(roundf(__fmaf_rn(__fmaf_rn(-p1, d, x1), r, p1)));
+}
+
 // Value i of column `column` (k values a column): qs[column][i] = round(x / d) and, from the
 // block's first lane, ds[column][i / 32] = (d, sum) with d = max|x| / 127 over the block and sum
 // its unquantized total, both reduced over the warp's lanes in ggml's xor order. Every lane of the
-// warp takes part. `transposed` writes PTQ1_0's lane form instead
+// warp takes part. Bf16: the block's values are BF16 numbers (q8_1_scale, q8_1_round); without
+// it d and q are divisions. `transposed` writes PTQ1_0's lane form instead
 // (gguf::vector_activation_transposed, k a multiple of 128): value e of 128-value block b at
 // qs[column][(e / 16) * (k / 128) * 16 + 16 b + e % 16], and in place of the sum the exact total of
 // the block's 32 int8 values, an int16 in the half's bits.
+template <bool Bf16 = true>
 __device__ __forceinline__ void quantize_q8_1_value(float xi, int i, int column,
                                                     std::int8_t* __restrict__ qs,
                                                     half2* __restrict__ ds, int k,
@@ -30,8 +65,9 @@ __device__ __forceinline__ void quantize_q8_1_value(float xi, int i, int column,
     for (int offset = 16; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset, 32));
     }
-    const float d = amax / 127.0f;
-    const std::int8_t q = amax == 0.0f ? 0 : static_cast<std::int8_t>(roundf(xi / d));
+    const float d = Bf16 ? q8_1_scale(amax) : amax / 127.0f;
+    std::int8_t q, unused;
+    q8_1_round<Bf16>(xi, xi, amax, d, q, unused);
     if (transposed) {
         int total = q;
 #pragma unroll
@@ -88,11 +124,11 @@ __device__ __forceinline__ void quantize_q8_1_pairs(const float2 (&x)[N], const 
     int total[N];
 #pragma unroll
     for (int n = 0; n < N; ++n) {
-        d[n]                 = amax[n] / 127.0f;
-        const std::int8_t q0 = amax[n] == 0.0f ? 0 : static_cast<std::int8_t>(roundf(x[n].x / d[n]));
-        const std::int8_t q1 = amax[n] == 0.0f ? 0 : static_cast<std::int8_t>(roundf(x[n].y / d[n]));
-        pair[n]              = static_cast<short>((std::uint8_t(q1) << 8) | std::uint8_t(q0));
-        total[n]             = q0 + q1;
+        d[n] = q8_1_scale(amax[n]);
+        std::int8_t q0, q1;
+        q8_1_round(x[n].x, x[n].y, amax[n], d[n], q0, q1);
+        pair[n]  = static_cast<short>((std::uint8_t(q1) << 8) | std::uint8_t(q0));
+        total[n] = q0 + q1;
     }
     if (transposed) {
 #pragma unroll

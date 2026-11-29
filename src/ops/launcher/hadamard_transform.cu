@@ -71,9 +71,15 @@ void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float e
     const auto q8  = gguf::make_q8_sink(vector_input, kRmsnormHadamardWidth, static_cast<int>(rows),
                                         transposed);
     const auto run = [&]<RmsEpilogue Epilogue, bool Quantize>() {
-        rmsnorm_hadamard_5120_kernel<Epilogue, Quantize>
-            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
-                                                                                  rows, eps, q8);
+        if constexpr (Quantize) {
+            rmsnorm_hadamard_5120_group_kernel<Epilogue>
+                <<<dim3(static_cast<unsigned>(rows), kRmsnormHadamardWidth / kHadamardTransformBlock),
+                   kRmsnormHadamardGroupThreads, 0, stream>>>(x2, w2, s, o, rows, eps, q8);
+        } else {
+            rmsnorm_hadamard_5120_kernel<Epilogue, false>
+                <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
+                                                                                      rows, eps, q8);
+        }
     };
     const bool quantize = vector_input != nullptr;
     if (unit_offset) {

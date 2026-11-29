@@ -96,6 +96,81 @@ __launch_bounds__(kRmsnormHadamardThreads) __global__
                                              block_base);
 }
 
+// rmsnorm_hadamard_5120_kernel<Epilogue, true> with the row's five 1024-blocks over five CTAs of
+// 256 threads, CTA (row, g) block g: every CTA reduces the whole row as the 256-thread op does, so
+// the norm has the same bits, stages its block's 512 pairs and transforms it with its first four
+// warps (a named barrier of 128 threads), which write the block's q8 beside it. One CTA a row put
+// the q8 writes of all five blocks, a latency chain of shuffles each, on one multiprocessor.
+inline constexpr int kRmsnormHadamardGroupThreads = 256;
+
+template <RmsEpilogue Epilogue>
+__launch_bounds__(kRmsnormHadamardGroupThreads) __global__
+    void rmsnorm_hadamard_5120_group_kernel(const __nv_bfloat162* __restrict__ x,
+                                            const __nv_bfloat162* __restrict__ weight,
+                                            const __nv_bfloat16* __restrict__ signs,
+                                            __nv_bfloat16* __restrict__ out, std::int64_t rows,
+                                            float eps, gguf::Q8Sink q8) {
+    constexpr int kBlock          = kRmsnormHadamardGroupThreads;
+    constexpr int kWidth          = kRmsnormHadamardWidth;
+    constexpr int kPairs          = kWidth / 2;
+    constexpr int kPairsPerThread = kPairs / kBlock;
+    constexpr int kGroupPairs     = kHadamardTransformBlock / 2;
+    constexpr int kGroupTrips     = kGroupPairs / kBlock;
+    static_assert(kPairsPerThread * kBlock == kPairs && kGroupTrips * kBlock == kGroupPairs);
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
+    const int group        = static_cast<int>(blockIdx.y);
+    if (row >= rows) { return; }
+
+    const std::int64_t row_base = row * static_cast<std::int64_t>(kPairs);
+    __nv_bfloat162 values[kPairsPerThread];
+    __nv_bfloat162 weights[kGroupTrips];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kPairsPerThread; ++k) {
+        const int pair  = static_cast<int>(threadIdx.x) + k * kBlock;
+        values[k]       = x[row_base + pair];
+        const float2 xf = __bfloat1622float2(values[k]);
+        sum += xf.x * xf.x + xf.y * xf.y;
+    }
+#pragma unroll
+    for (int j = 0; j < kGroupTrips; ++j) {
+        weights[j] = weight[group * kGroupPairs + static_cast<int>(threadIdx.x) + j * kBlock];
+    }
+
+    __shared__ float warp_sums[kBlock / kWarpSize];
+    __shared__ float inv_shared;
+    __shared__ alignas(16) __nv_bfloat162 staged[kGroupPairs];
+    __shared__ HadamardQuarterShared transform;
+    const float block_sum = block_reduce_sum<kBlock>(sum, warp_sums);
+    if (threadIdx.x == 0) { inv_shared = rsqrtf(block_sum / static_cast<float>(kWidth) + eps); }
+    __syncthreads();
+    const float inv = inv_shared;
+#pragma unroll
+    for (int k = 0; k < kPairsPerThread; ++k) {
+        if (k / kGroupTrips != group) { continue; }
+        const int j     = k % kGroupTrips;
+        const float2 xf = __bfloat1622float2(values[k]);
+        const float2 wf = __bfloat1622float2(weights[j]);
+        staged[static_cast<int>(threadIdx.x) + j * kBlock] =
+            __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, 0.0f),
+                                  rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, 0.0f));
+    }
+    __syncthreads();
+
+    const int lane = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp = static_cast<int>(threadIdx.x) / kWarpSize;
+    if (warp >= kHadamardQuarterWarps) { return; }
+    const int block_base = group * kHadamardTransformBlock;
+    float v[8];
+    hadamard_unpack8(*reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(staged) +
+                                                     warp * kWarpSize * 8 + lane * 8),
+                     v);
+    hadamard_quarter_forward_store<true>(
+        v, signs + block_base, out + row * kWidth + block_base, transform, warp, lane,
+        [] { asm volatile("bar.sync 1, %0;" ::"n"(kHadamardQuarterWarps * kWarpSize)); }, q8,
+        static_cast<int>(row), block_base);
+}
+
 inline constexpr int kGatedRmsnormHadamardHeadDim    = 128;
 inline constexpr int kGatedRmsnormHadamardRowsPerCta = 16;
 
