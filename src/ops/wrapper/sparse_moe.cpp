@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "ninfer/ops/sparse_moe_read_ahead.h"
 
 #include "core/nvtx.h"
 #include "core/qtype.h"
@@ -428,6 +429,46 @@ void sparse_moe(const Tensor& x, const SparseMoeWeights& weights, SparseMoeEpilo
                 cudaStream_t stream) {
     sparse_moe_impl(x, weights, epilogue, destination, hints, detail::SparseMoeCandidate::Automatic,
                     workspace, stream);
+}
+
+void sparse_moe_router_scores(const Tensor& x, const SparseMoeWeights& weights, float* scores,
+                              cudaStream_t stream) {
+    if (require_tensor(x, "x") != 1 || scores == nullptr) {
+        throw std::invalid_argument("sparse_moe_router_scores: one column and a scores buffer");
+    }
+    std::vector<AddressRange> ranges;
+    require_router(weights.router_shared_gate, ranges);
+    detail::sparse_moe_router_scores_launch(x, weights.router_shared_gate, scores, stream);
+}
+
+ExpertPrefetch sparse_moe_expert_spans(const SparseMoeWeights& weights) {
+    std::vector<AddressRange> ranges;
+    validate_weights(weights, ranges);
+    ExpertPrefetch spans;
+    spans.experts   = kExperts;
+    const auto add = [&](const void* base, std::size_t plane_bytes) {
+        if (base == nullptr || plane_bytes == 0) { return; }
+        const int j      = spans.projections++;
+        spans.bases[j]   = base;
+        spans.strides[j] = static_cast<std::int64_t>(plane_bytes / kExperts);
+        spans.bytes[j]   = spans.strides[j];
+    };
+    const auto bank = [&](const Weight& w, std::int32_t rows, std::int32_t k, const char* name) {
+        if (w.qtype == QType::NVFP4) {
+            const detail::Nvfp4WeightGeometry g = detail::validate_nvfp4_weight(w, name, true);
+            add(w.qdata, g.code_plane_bytes);
+            add(w.scales, g.scale_plane_bytes);
+            return;
+        }
+        const QuantGeometry g    = quant_geometry(w.qtype);
+        const std::size_t groups = static_cast<std::size_t>(rows) * k / g.group_size;
+        add(w.qdata, groups * g.code_bytes_per_group);
+        add(w.qhigh, groups * g.high_bytes_per_group);
+        add(w.scales, groups * 2);
+    };
+    bank(weights.routed_gate_up, kRoutedGateRows, kHidden, "sparse_moe routed_gate_up");
+    bank(weights.routed_down, kRoutedDownRows, kIntermediate, "sparse_moe routed_down");
+    return spans;
 }
 
 void sparse_moe_share(const Tensor& x, const SparseMoeWeights& weights, const SparseMoeShare& share,

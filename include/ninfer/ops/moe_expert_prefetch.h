@@ -27,12 +27,16 @@ void moe_guess_experts(const float* logits, const float* bias, int rows, int exp
  * moe_expert_prefetch reads into L2 the weights of each distinct expert among ids[0, count)
  * (count <= 128; an id outside [0, experts) is skipped): for each projection j < projections,
  * expert x's bytes start at tables[j][x] (device arrays of `experts` pointers; a null pointer is
- * skipped) and span bytes[j]. Only whole 16-byte words inside each span are read, so no read
- * leaves the expert's own bytes. One launch of one block per multiprocessor.
+ * skipped), or, where tables[j] is null, at bases[j] + x * strides[j] (a plane that stores its
+ * experts one after another, bytes[j] <= strides[j]), and span bytes[j]. Only whole 16-byte words
+ * inside each span are read, so no read leaves the expert's own bytes. One launch of one block per
+ * multiprocessor.
  */
 struct ExpertPrefetch {
-    static constexpr int kMaxProjections       = 3;
+    static constexpr int kMaxProjections       = 6;
     const void* const* tables[kMaxProjections] = {};
+    const void* bases[kMaxProjections]         = {};
+    std::int64_t strides[kMaxProjections]      = {};
     std::int64_t bytes[kMaxProjections]        = {};
     int projections                            = 0;
     int experts                                = 0;

@@ -48,6 +48,8 @@ struct ExecutionCore {
     NativeExpertRuntime* experts = nullptr;
     // Null without LoRA adapters or control vectors.
     const SteeringView* steering = nullptr;
+    // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
+    ExpertReadAhead* read_ahead = nullptr;
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,

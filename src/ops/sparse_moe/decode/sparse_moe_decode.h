@@ -60,6 +60,9 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
                                          cudaStream_t stream,
                                          const int* adaptive_route_jobs  = nullptr,
                                          const SparseMoeShareArgs& share = {});
+// The D1 router scores of one column (sparse_moe_router_scores), without D1's shared-down warm-up.
+void sparse_moe_router_scores_launch(const Tensor& x, const Weight& router, float* scores,
+                                     cudaStream_t stream);
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
                               const SparseMoeDecodePlan& plan,
                               const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,

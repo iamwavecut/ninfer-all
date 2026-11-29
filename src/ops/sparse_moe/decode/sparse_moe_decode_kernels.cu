@@ -1314,6 +1314,14 @@ void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor
     }
 }
 
+void sparse_moe_router_scores_launch(const Tensor& x, const Weight& router, float* scores,
+                                     cudaStream_t stream) {
+    sparse_moe_d1_kernel<<<kRouterRows, kD1Warps * 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(router.qdata),
+        scores, nullptr, 0);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
                               const SparseMoeDecodePlan& plan,
                               const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,

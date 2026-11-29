@@ -32,6 +32,7 @@
 namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
+class ExpertReadAhead;
 
 using Phase = qwen3_5::TextPhase;
 
@@ -140,6 +141,9 @@ public:
     ~TextContext();
 
     void set_expert_runtime(NativeExpertRuntime* experts) noexcept { experts_ = experts; }
+    // Present on one device whose MoE layers keep resident experts: a one-column pass reads each
+    // MoE layer's guessed experts into L2 beside its mixer (ExpertReadAhead).
+    void set_read_ahead(ExpertReadAhead* read_ahead) noexcept { read_ahead_ = read_ahead; }
 
     TextContext(const TextContext&)            = delete;
     TextContext& operator=(const TextContext&) = delete;
@@ -457,6 +461,7 @@ private:
     DeviceContext& ctx_;
     const Parameters& parameters_;
     NativeExpertRuntime* experts_ = nullptr;
+    ExpertReadAhead* read_ahead_  = nullptr;
     const TextConfig& config_;
     WorkspaceArena& work_;
     qwen3_5::PagedKVCacheView kv_;
