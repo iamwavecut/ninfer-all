@@ -575,7 +575,8 @@ struct Executor::Impl {
                 workspace_bytes + launch_reserve() + unbacked() > free_bytes) {
                 throw InsufficientMemory(
                     "Flint: the workspace of " + std::to_string(workspace_bytes >> 20) +
-                    " MiB and " + std::to_string(launch_reserve() >> 20) +
+                    " MiB, " + std::to_string(unbacked() >> 20) +
+                    " MiB for the growing caches and " + std::to_string(launch_reserve() >> 20) +
                     " MiB kept free for CUDA graphs and kernel loading need more than the " +
                     std::to_string(free_bytes >> 20) +
                     " MiB free after the caches; lower --max-concurrency or --max-context");
