@@ -3255,6 +3255,17 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   16,384 took 17.0 s instead of 14.9 s, since the state kept there makes blocks 21 to 39 run the
   two chunks before it ([the prefill tail](deepseek-v41.md#the-prefill-tail)); a different question
   then took 4.6 s instead of 13.7 s.
+- **An edit before the last message.** A prompt that departs from what a sequence or an image
+  read before its last message (an earlier message edited or dropped) resumes before that
+  departure, and also keeps an image at the last multiple of 256 tokens at or before it, past where
+  it resumed and at least 1,024 tokens in (128 on Qwen3.8-Flash-Next); never inside an image or
+  video, and none within 64 tokens of another state the prompt keeps. The conversation's next
+  prompt, which keeps that edit and departs after it, resumes there instead of at the shared
+  prefix. Inkling 2 with host experts on an RTX 3060, three requests of a conversation whose
+  fourth and then sixth message changed
+  ([#547](https://github.com/iamwavecut/ninfer-all/issues/547)): the third, 60,444 tokens, reused
+  30,464 instead of 11,162 and took 31.9 s instead of 49.3 s; the second, which keeps the image,
+  took 48.7 s against 49.0 s.
 - **Disk tier.** With `--disk-kv-path DIR` the least recently used images go to files, one each,
   in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`;
   without it they are dropped. A clean stop writes the images still only in host memory there too.
