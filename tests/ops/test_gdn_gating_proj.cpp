@@ -645,9 +645,8 @@ int verify_plan_across_sm_counts() {
         }
         check(threw, std::string(g.label) + ": an over-large candidate was accepted");
     }
-    // The fused 35B norm + gating route launches split 32 only where its grid is resident (an RTX
-    // 3060's 28 SMs hold 56 of its 64 CTAs); otherwise the norm runs first and the gating keeps
-    // its resident plan.
+    // The 35B's decode and verification calls take the fused SIMT route (one CTA a head) on every
+    // device; wider ones run the norm first and keep the gating's resident plan.
     using NormId = ninfer::ops::detail::Bf16GdnNormGatingScheduleId;
     for (const std::int32_t sms : kSmCounts) {
         for (std::int32_t cols = 1; cols <= 64; ++cols) {
@@ -655,8 +654,8 @@ int verify_plan_across_sm_counts() {
                 {k35.heads, k35.rows, cols}, sms);
             const std::string where = "35B norm gating: " + std::to_string(sms) + " SMs, " +
                                       std::to_string(cols) + " columns";
-            const bool fused = cols <= 16 && grid_fits(k35, Id::MmaCooperativeSplit32, cols, sms);
-            check(plan.schedule == (fused ? NormId::MmaCooperativeSplit32 : NormId::Composed),
+            const bool simt         = cols <= ninfer::ops::detail::kFusedSimt35Columns;
+            check(plan.schedule == (simt ? NormId::FusedSimt35 : NormId::Composed),
                   where + " chose the wrong route");
             check(grid_fits(k35, plan.control.schedule, cols, sms),
                   where + " got a control grid that is not resident");
@@ -748,11 +747,11 @@ int run_rotated_norm_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
 // A non-null vector_input leaves h, g and beta word for word as they are without it, and holds
 // exactly the q8_1 vector activation gguf::quantize_vector_activation makes of that h, in the
 // planar or the transposed form, on the fused route and on the routes that quantize the h they
-// wrote; `rotated` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis.
-int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecutionView execution,
-                          bool rotated, bool transposed) {
+// wrote; `rotated` runs gdn_norm_gating_proj_rotated, whose h is in the rotated basis. A parent
+// geometry runs the overload of one [a; b] parent weight (the 35B's storage), never rotated.
+int run_vector_input_case(const Geometry& geometry, std::int32_t tokens, std::uint32_t seed,
+                          DeviceExecutionView execution, bool rotated, bool transposed) {
     constexpr float kEps               = 1.0e-6f;
-    const Geometry& geometry           = kQwen27;
     const std::size_t h_elements       = std::size_t(geometry.hidden) * tokens;
     const std::size_t control_elements = std::size_t(geometry.heads) * tokens;
     std::vector<float> x(h_elements), norm_weight(geometry.hidden);
@@ -775,10 +774,13 @@ int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
     round_to_bf16(norm_weight);
     round_to_bf16(a_weight);
     round_to_bf16(b_weight);
+    auto parent_bits         = bf16_bits(a_weight);
+    const auto b_weight_bits = bf16_bits(b_weight);
+    parent_bits.insert(parent_bits.end(), b_weight_bits.begin(), b_weight_bits.end());
     DeviceBuffer device_x = to_device(bf16_bits(x)), device_norm = to_device(bf16_bits(norm_weight)),
-                 device_a = to_device(bf16_bits(a_weight)), device_b = to_device(bf16_bits(b_weight)),
-                 device_a_log = to_device(a_log), device_dt_bias = to_device(dt_bias),
-                 device_signs = to_device(bf16_bits(signs));
+                 device_a = to_device(bf16_bits(a_weight)), device_b = to_device(b_weight_bits),
+                 device_parent = to_device(parent_bits), device_a_log = to_device(a_log),
+                 device_dt_bias = to_device(dt_bias), device_signs = to_device(bf16_bits(signs));
     DeviceBuffer h_plain(h_elements * 2), g_plain(control_elements * 4),
         beta_plain(control_elements * 4), h_vector(h_elements * 2), g_vector(control_elements * 4),
         beta_vector(control_elements * 4);
@@ -798,6 +800,7 @@ int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
         tbv(beta_vector.p, DType::FP32, {geometry.heads, tokens});
     const auto wa = bf16_weight(device_a.p, geometry.heads, geometry.hidden);
     const auto wb = bf16_weight(device_b.p, geometry.heads, geometry.hidden);
+    const auto wab = bf16_weight(device_parent.p, 2 * geometry.heads, geometry.hidden);
     const auto capacity =
         std::max<std::size_t>(ops::gdn_norm_gating_proj_workspace_capacity_bytes(
                                   geometry.heads, geometry.hidden, tokens, tokens),
@@ -806,7 +809,10 @@ int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
     WorkspaceArena workspace(DeviceSpan{scratch.p, capacity});
     const Tensor ts(device_signs.p, DType::BF16, {geometry.hidden});
     const auto run = [&](Tensor& h, Tensor& g, Tensor& beta, void* vector_input) {
-        if (rotated) {
+        if (geometry.parent_weight) {
+            ops::gdn_norm_gating_proj(tx, tn, kEps, wab, ta, td, workspace, h, g, beta, execution,
+                                      vector_input, transposed);
+        } else if (rotated) {
             ops::gdn_norm_gating_proj_rotated(tx, tn, kEps, wa, wb, ta, td, ts, workspace, h, g,
                                               beta, execution, vector_input, transposed);
         } else {
@@ -820,8 +826,8 @@ int run_vector_input_case(std::int32_t tokens, std::uint32_t seed, DeviceExecuti
                                           execution.stream, transposed);
     run(thv, tgv, tbv, q8.data());
     cuda_synchronize(execution.stream);
-    const std::string label = std::string(rotated ? "gdn_norm_gating_proj_rotated"
-                                                  : "gdn_norm_gating_proj") +
+    const std::string label = std::string(geometry.label) +
+                              (rotated ? " gdn_norm_gating_proj_rotated" : " gdn_norm_gating_proj") +
                               " vector input T=" + std::to_string(tokens) +
                               (transposed ? " transposed" : "");
     int failures = verify_exact((label + " h").c_str(), from_device<std::uint16_t>(h_vector, h_elements),
@@ -899,13 +905,16 @@ int main() {
 
     for (int tokens : {1, 2, 3, 8, 14, 15, 28, 29, 64, 200, 1024})
         failures += run_rotated_norm_case(tokens, 0x9000u + tokens, norm_execution);
-    // T 1 and 2 take the fused route's one- and two-token tiles, 3 and 8 its two-token tile with a
-    // partial last one, 64 a route that quantizes the h it wrote.
-    for (int tokens : {1, 2, 3, 8, 64}) {
-        for (const bool rotated : {false, true}) {
-            for (const bool transposed : {false, true}) {
-                failures += run_vector_input_case(tokens, 0x9400u + tokens, norm_execution,
-                                                  rotated, transposed);
+    // T 1 and 2 take the fused routes' one- and two-token tiles, 3 and 8 their two-token tile with
+    // a partial last one, 64 a route that quantizes the h it wrote; the 35B has no rotated form.
+    for (const Geometry* geometry : {&kQwen27, &kQwen35}) {
+        for (int tokens : {1, 2, 3, 8, 64}) {
+            for (const bool rotated : {false, true}) {
+                if (rotated && geometry->parent_weight) continue;
+                for (const bool transposed : {false, true}) {
+                    failures += run_vector_input_case(*geometry, tokens, 0x9400u + tokens,
+                                                      norm_execution, rotated, transposed);
+                }
             }
         }
     }

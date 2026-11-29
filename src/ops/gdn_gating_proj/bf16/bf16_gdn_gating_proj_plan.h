@@ -40,9 +40,12 @@ struct Bf16GdnGatingPlan {
 
 enum class Bf16GdnNormGatingScheduleId {
     FusedSimt27,
+    FusedSimt35,
     Composed,
-    MmaCooperativeSplit32,
 };
+
+// The widest call of the 35B-A3B (2048 rows, 32 heads) that takes FusedSimt35.
+inline constexpr std::int32_t kFusedSimt35Columns = 16;
 
 struct Bf16GdnNormGatingPlan {
     Bf16GdnNormGatingScheduleId schedule;
@@ -68,7 +71,7 @@ std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::in
                                                      std::int32_t min_cols, std::int32_t max_cols);
 const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId schedule) noexcept;
 Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem);
-// The fused 35B split-32 route needs its whole grid resident; elsewhere the norm runs first.
+// The composed route takes the gating plan resident on a device with `sm_count` multiprocessors.
 Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem,
                                                         std::int32_t sm_count);
 std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
