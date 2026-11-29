@@ -1627,6 +1627,9 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
     }
 
+    // In a captured graph the gate's GGUF products run beside the query and key norm and rotation
+    // and join before the attention, which applies the gate (docs/gguf.md).
+    GraphBranch gate_branch;
     Tensor q         = projection.query.view({dimension(config.attention->head_dim),
                                               dimension(config.attention->num_attention_heads), T});
     Tensor gate      = projection.gate.view({dimension(config.attention->head_dim),
@@ -1649,7 +1652,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                                 single->policy, work_, s);
     } else {
         attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis,
-                             vector_input);
+                             vector_input, &gate_branch);
     }
     // The layer's guessed experts are read beside the rest of the attention.
     if (read_ahead_ != nullptr) { read_ahead_->read(s); }
@@ -1671,6 +1674,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     Tensor a = results.attention.view({dimension(config.attention->head_dim),
                                        dimension(config.attention->num_attention_heads), T});
     const bool rotated_output = rotated(p.output.hadamard_signs);
+    gate_branch.join(s);
     const Tensor& kv_table_rows =
         active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
     if (kv_only) {
