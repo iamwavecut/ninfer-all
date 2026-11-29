@@ -230,6 +230,9 @@ struct Executor::Impl {
     // first row.
     DeviceBuffer d_tokens, d_positions, d_sequences, d_slots, d_starts;
     DeviceBuffer route_done; // kernels::route_select's block count
+    // A decode call's shared expert runs on branch_stream beside its routed experts (experts()).
+    cudaStream_t branch_stream = nullptr;
+    cudaEvent_t branch_fork = nullptr, branch_done = nullptr;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -529,6 +532,9 @@ struct Executor::Impl {
         route_done             = DeviceBuffer(4);
         route_done.fill();
         h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&branch_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&branch_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&branch_done, cudaEventDisableTiming));
         staged      = std::make_unique<CudaCompletionEvent>(device);
         logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
         for (LayerPlan& p : layers) {
@@ -1012,6 +1018,12 @@ struct Executor::Impl {
             cudaStreamDestroy(expert_peers[r].stream);
         }
         divided_head.reset();
+        if (branch_stream != nullptr) {
+            ninfer::wait_for_stream(branch_stream);
+            cudaStreamDestroy(branch_stream);
+            cudaEventDestroy(branch_fork);
+            cudaEventDestroy(branch_done);
+        }
     }
     Impl(const Impl&)            = delete;
     Impl& operator=(const Impl&) = delete;
@@ -1526,6 +1538,29 @@ struct Executor::Impl {
                     (!prompt_pass || options.expert_route_bias_prompts)
                 ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
                 : ExpertRouteBias{};
+        auto* middle = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(pairs) * width * 2).data);
+        void* act2                = nullptr;
+        unsigned long long* fixed = nullptr;
+        if (vector) {
+            act2  = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
+            fixed = static_cast<unsigned long long*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
+        }
+        // A decode call of device experts runs the shared expert on branch_stream while the router
+        // and the routed experts run here: both read only the normalized residual's rows, the
+        // shared expert adds its down rows to h, and the routed experts write their own sum, which
+        // ffn_combine adds to h after the join. Every buffer of this call is allocated above, so
+        // the shared expert's own scratch overlaps none of them.
+        const bool branch = narrow && vector && !delivery && !model.expert_parallel();
+        if (branch) {
+            CUDA_CHECK(cudaEventRecord(branch_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(branch_stream, branch_fork, 0));
+            std::swap(stream, branch_stream);
+            shared();
+            std::swap(stream, branch_stream);
+            CUDA_CHECK(cudaEventRecord(branch_done, branch_stream));
+        }
         gguf::MoeRouting routing;
         if (narrow) {
             auto* base = static_cast<std::int32_t*>(routing_space);
@@ -1575,13 +1610,8 @@ struct Executor::Impl {
                                      gate_up_aligned};
         const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, width, down_aligned};
         const int max_active = std::min(pairs, e);
-        auto* middle = static_cast<__nv_bfloat16*>(
-            workspace->alloc_bytes(std::size_t(pairs) * width * 2).data);
         if (vector) {
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
-            void* act2  = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
-            auto* fixed = static_cast<unsigned long long*>(
-                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
             gguf::MoeOutput out;
             out.weighted = fixed;
@@ -1623,6 +1653,9 @@ struct Executor::Impl {
                 if (call->cpu != nullptr) {
                     kernels::add_fixed(fixed, call->products, call->cpu, std::int64_t(t) * hidden, stream);
                 }
+            } else if (branch) {
+                compute(routing);
+                CUDA_CHECK(cudaStreamWaitEvent(stream, branch_done, 0));
             } else {
                 compute(routing);
                 shared();
@@ -1643,7 +1676,7 @@ struct Executor::Impl {
         kernels::swiglu_rows(gu, pairs, width, middle,
                              gguf::matrix_activation_f16_sums(p.down_type) ? weights : nullptr,
                              stream);
-        void* act2 = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
+        act2 = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
         gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
                                              stream);
         auto* rows = static_cast<float*>(

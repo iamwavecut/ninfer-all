@@ -263,6 +263,9 @@ struct Executor::Impl {
     std::optional<VisionTower> vision;
     bool vision_media = false;
     cudaEvent_t media_begin = nullptr, media_end = nullptr;
+    // A decode call's dense MLP runs on branch_stream beside its routed experts (experts()).
+    cudaStream_t branch_stream = nullptr;
+    cudaEvent_t branch_fork = nullptr, branch_done = nullptr;
     bool media_timed = false;
     // The blocks run a prompt chunk (forward), not a decode or verification pass, whose routers
     // take the route bias (ExecutorOptions::expert_route_bias).
@@ -695,6 +698,9 @@ struct Executor::Impl {
         d_slots                = DeviceBuffer(rows * 4);
         d_starts               = DeviceBuffer(rows * 4);
         h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&branch_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&branch_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&branch_done, cudaEventDisableTiming));
         if (options.vision_max_patches > 0) {
             if (!model.vision_config()) {
                 throw std::invalid_argument("gemma4 executor: media needs the model's vision tower");
@@ -1090,6 +1096,12 @@ struct Executor::Impl {
         if (delivery || growing) { ninfer::wait_for_stream(stream); }
         if (media_begin != nullptr) { cudaEventDestroy(media_begin); }
         if (media_end != nullptr) { cudaEventDestroy(media_end); }
+        if (branch_stream != nullptr) {
+            ninfer::wait_for_stream(branch_stream);
+            cudaStreamDestroy(branch_stream);
+            cudaEventDestroy(branch_fork);
+            cudaEventDestroy(branch_done);
+        }
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             if (expert_peers[r].stream == nullptr) { continue; }
             RankBinding bind(device, r);
@@ -1843,6 +1855,29 @@ struct Executor::Impl {
                 : ExpertRouteBias{};
         const bool narrow = t <= gguf::kMaxVectorColumns;
         const bool vector = vector_call(p, t);
+        const int width_pairs = pairs * width;
+        auto* middle = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(width_pairs) * 2).data);
+        void* middle_q = nullptr;
+        unsigned long long* fixed = nullptr;
+        if (vector) {
+            middle_q = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
+            fixed = static_cast<unsigned long long*>(
+                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
+        }
+        // A decode call of device experts runs the dense MLP on branch_stream while the router and
+        // the routed experts run here: both read only the attention residual's rows and write
+        // their own outputs, which ffn_combine reads after the join. Every buffer of this call is
+        // allocated above, so the MLP's own scratch overlaps none of them.
+        const bool branch = narrow && vector && !delivery && !model.expert_parallel();
+        if (branch) {
+            CUDA_CHECK(cudaEventRecord(branch_fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(branch_stream, branch_fork, 0));
+            std::swap(stream, branch_stream);
+            mlp();
+            std::swap(stream, branch_stream);
+            CUDA_CHECK(cudaEventRecord(branch_done, branch_stream));
+        }
         gguf::MoeRouting routing;
         if (narrow) {
             auto* base = static_cast<std::int32_t*>(routing_space);
@@ -1895,13 +1930,8 @@ struct Executor::Impl {
                                      gate_up_aligned};
         const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, width, down_aligned};
         const int max_active = std::min(pairs, e);
-        auto* middle = static_cast<__nv_bfloat16*>(
-            workspace->alloc_bytes(std::size_t(pairs) * width * 2).data);
         if (vector) {
             const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
-            void* act2 = workspace->alloc_bytes(gguf::vector_activation_bytes(width, pairs)).data;
-            auto* fixed = static_cast<unsigned long long*>(
-                workspace->alloc_bytes(std::size_t(t) * hidden * 8).data);
             CUDA_CHECK(cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream));
             gguf::MoeOutput out;
             out.weighted = fixed;
@@ -1909,8 +1939,8 @@ struct Executor::Impl {
             const auto compute = [&](const gguf::MoeRouting& part) {
                 gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
                                         middle, chunk, stream, gguf::GateActivation::GeluTanh);
-                gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, stream);
-                gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
+                gguf::quantize_vector_activation(middle, width, pairs, nullptr, middle_q, stream);
+                gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, middle_q, pairs,
                                          out, chunk, stream);
             };
             if (call) {
@@ -1932,6 +1962,9 @@ struct Executor::Impl {
                 if (call->cpu != nullptr) {
                     kernels::add_fixed(fixed, call->products, call->cpu, std::int64_t(t) * hidden, stream);
                 }
+            } else if (branch) {
+                compute(routing);
+                CUDA_CHECK(cudaStreamWaitEvent(stream, branch_done, 0));
             } else {
                 compute(routing);
                 mlp();

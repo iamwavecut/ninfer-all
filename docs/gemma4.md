@@ -69,6 +69,12 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   programmatic dependent of the one before it
   ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
   Greedy decode with MTP drafts on an RTX 5090 went from 371.1 to 382.7 tok/s with the same tokens.
+- **Dense MLP beside the routed experts.** A decode or verification call of up to 8 rows with
+  device experts runs the block's dense MLP on a second stream of its graph, beside the router and
+  the routed experts, and joins it before the FFN combine. Greedy decode of the 26B without drafts
+  went from 388.4 to 436.5 tok/s on an RTX 5090 and from 207.5 to 221.7 on an RTX 3090, with the
+  same tokens. With host or disk experts the dense MLP runs while the missing experts arrive
+  ([expert residency](#expert-residency)).
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output, MLP and experts feed only the head. The stored rows are those of the whole block, so

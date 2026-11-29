@@ -45,6 +45,11 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   programmatic dependent of the one before it
   ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
   Greedy decode on an RTX 5090 went from 334.9 to 358.0 tok/s with the same tokens.
+- **Shared expert beside the routed experts.** A decode or verification call of up to 8 rows with
+  device experts runs the shared expert on a second stream of its graph, beside the router and the
+  routed experts, and joins it before the FFN combine. Greedy decode on an RTX 5090 went from
+  363.3 to 407.7 tok/s with the same tokens. With host or disk experts the shared expert runs while
+  the missing experts arrive ([expert residency](#expert-residency)).
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output and experts feed only the head. The stored rows are those of the whole block, so caches and
