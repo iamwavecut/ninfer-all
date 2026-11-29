@@ -109,7 +109,9 @@ sums](flint.md#f16-activation-sums)).
   row splits its `q8_1` stores over five CTAs: on an RTX 5090 it takes 1.55 µs, against 1.04 µs
   plus 0.88 µs for the separate quantization. Single-request decode on an RTX 5090 went from 183.3
   to 189.0-189.1 tok/s for Ternary Bonsai 2.5 27B (`PTQ1_0`) and from 104.8-104.9 to 105.3-105.4
-  for the GSQ-RCO IQ3_S Qwen3.8-27B, both orders of an A/B, with the same greedy tokens.
+  for the GSQ-RCO IQ3_S Qwen3.8-27B, both orders of an A/B, with the same greedy tokens. The decode
+  GDN input projection's parts reading the GDN gating's `q8_1` as well (a prompt call's did before)
+  took them to 190.2 and 105.8 tok/s.
 - **Token table** rows are dequantized exactly; a Bonsai table of `PTQ1_0` rows, stored rotated,
   is restored by its Hadamard signs as it is gathered.
 
