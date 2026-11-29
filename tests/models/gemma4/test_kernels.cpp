@@ -4,9 +4,10 @@
 //    and long contexts and two sequences in one batch; the BF16 rows and the q8_1 rows; and keys
 //    derived from the values (K = V blocks: RoPE(V * k_norm), proportional over 64 of 256 pairs).
 //  - route_select: the logits, the top-k ids and weights and the expert grouping of the pairs, and
-//    the same ids and weights as route() bit for bit; a decode call of 9 to 64 tokens routing each
-//    group of eight as a call of those alone does; route and route_select with a NaN row (an
-//    overflowed hidden state): that token selects experts 0..top_k-1, the other tokens as they do
+//    the same ids and weights as route() bit for bit, with the expert sum it is given cleared; a
+//    decode call of 9 to 64 tokens routing each group of eight as a call of those alone does;
+//    route and route_select with a NaN row (an overflowed hidden state): that token selects
+//    experts 0..top_k-1, the other tokens as they do
 //    without it.
 //  - a branch pass's rows (several branches one after another past the state, each continuing it
 //    at the state's end): qkv_post's rotation at the branch position with the value stored at the
@@ -466,17 +467,24 @@ void route(int tokens, std::mt19937& rng) {
     const int pairs = tokens * kTopK;
     DeviceBuffer dx(x.size() * 4), dr(router.size() * 4), dsc(scale.size() * 4),
         logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4),
-        routing((kExperts + 1 + pairs + kExperts + 1) * 4);
+        routing((kExperts + 1 + pairs + kExperts + 1) * 4),
+        clear(std::size_t(tokens) * kHidden * 8);
     dx.copy_from_host(x.data(), x.size() * 4);
     dr.copy_from_host(router.data(), router.size() * 4);
     dsc.copy_from_host(scale.data(), scale.size() * 4);
+    clear.fill(0xA5);
     auto* base = static_cast<std::int32_t*>(routing.p);
     k::route_select(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
                     static_cast<const float*>(dsc.p), kExperts, kTopK, static_cast<float*>(logits.p),
                     static_cast<std::int32_t*>(ids.p), static_cast<float*>(weights.p), base,
                     base + kExperts + 1, base + kExperts + 1 + pairs,
-                    base + kExperts + 1 + pairs + kExperts, nullptr);
+                    base + kExperts + 1 + pairs + kExperts, nullptr, {},
+                    static_cast<unsigned long long*>(clear.p));
     check(cudaDeviceSynchronize(), "route_select");
+    std::vector<unsigned long long> cleared(std::size_t(tokens) * kHidden, 1);
+    clear.copy_to_host(cleared.data(), cleared.size() * 8);
+    const bool zeroed =
+        std::all_of(cleared.begin(), cleared.end(), [](unsigned long long v) { return v == 0; });
     std::vector<std::int32_t> got_ids(pairs), arrays(kExperts + 1 + pairs + kExperts + 1);
     std::vector<float> got_w(pairs);
     ids.copy_to_host(got_ids.data(), pairs * 4);
@@ -536,6 +544,8 @@ void route(int tokens, std::mt19937& rng) {
     ids2.copy_to_host(ref_ids.data(), pairs * 4);
     weights2.copy_to_host(ref_w.data(), pairs * 4);
     ok = ok && ref_ids == got_ids && std::memcmp(ref_w.data(), got_w.data(), pairs * 4) == 0;
+    // The expert sum it was given is zero.
+    ok = ok && zeroed;
     std::cout << (ok ? "OK   " : "FAIL ") << "route_select T=" << tokens << '\n';
     failures += ok ? 0 : 1;
 }

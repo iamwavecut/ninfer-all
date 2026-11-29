@@ -787,9 +787,14 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
                                     std::int32_t* __restrict__ sorted,
                                     std::int32_t* __restrict__ active,
                                     std::int32_t* __restrict__ active_count,
-                                    unsigned* __restrict__ done, ExpertRouteBias held) {
+                                    unsigned* __restrict__ done, ExpertRouteBias held,
+                                    unsigned long long* __restrict__ clear, int clear_count) {
     ninfer::pdl::arch_enter_glue();
     __shared__ bool last;
+    for (int i = int(blockIdx.x * blockDim.x + threadIdx.x); i < clear_count;
+         i += int(gridDim.x * blockDim.x)) {
+        clear[i] = 0;
+    }
     router_row(x, hidden, tokens, router, experts, blockIdx.x, logits);
     __threadfence();
     __syncthreads();
@@ -1081,14 +1086,16 @@ void route(const float* x, int hidden, int tokens, const float* router, int expe
 void route_select(const float* x, int hidden, int tokens, const float* router, int experts,
                   int top_k, float* logits, std::int32_t* ids, float* weights, std::int32_t* bounds,
                   std::int32_t* sorted, std::int32_t* active, std::int32_t* active_count,
-                  std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held) {
+                  std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held,
+                  unsigned long long* clear) {
     if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
         throw std::invalid_argument("flint route_select: at most 8 tokens, 8 of 256 experts");
     }
     ninfer::pdl::launch_arch(experts, kTopkMaxExperts, 0, stream, route_decode_kernel, x, hidden,
                              tokens, router, experts, top_k, logits, ids, weights, bounds, sorted,
-                             active, active_count, done, held);
+                             active, active_count, done, held, clear,
+                             clear != nullptr ? tokens * hidden : 0);
     check_launch("route_select");
 }
 

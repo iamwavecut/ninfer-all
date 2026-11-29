@@ -57,6 +57,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   of its L2 holds, none below two. The reads change no value. Greedy decode on an RTX 5090 went from
   400.9-401.1 to 412.1-412.3 tok/s with the same tokens; reading 3, 5 or 6 experts ran 409.9, 411.6
   and 410.0 tok/s against 412.2 for four.
+- **Router clears the expert sums.** The decode call's router kernel, whose last block selects the
+  routes, also zeroes the block's fixed-point expert sums, so the graph has no memset node per MoE
+  block. Greedy decode on an RTX 5090 went from 411.7-411.9 to 421.9 tok/s with the same tokens.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output and experts feed only the head. The stored rows are those of the whole block, so caches and

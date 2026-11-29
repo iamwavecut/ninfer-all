@@ -1126,8 +1126,10 @@ __global__ void route_select_kernel(const float* __restrict__ logits, int tokens
                                     std::int32_t* __restrict__ sorted,
                                     std::int32_t* __restrict__ active,
                                     std::int32_t* __restrict__ active_count,
-                                    ExpertRouteBias held) {
+                                    ExpertRouteBias held, unsigned long long* __restrict__ clear,
+                                    int clear_count) {
     ninfer::pdl::arch_enter_glue();
+    for (int i = threadIdx.x; i < clear_count; i += blockDim.x) { clear[i] = 0; }
     __shared__ __align__(16) float v[kRouteTokens][kTopkMaxExperts];
     __shared__ float chosen[kRouteTokens * 8];
     __shared__ int chosen_id[kRouteTokens * 8];
@@ -1569,7 +1571,7 @@ void route_select(const float* x, int hidden, int tokens, const float* router,
                   const float* expert_scale, int experts, int top_k, float* logits,
                   std::int32_t* ids, float* weights, std::int32_t* bounds, std::int32_t* sorted,
                   std::int32_t* active, std::int32_t* active_count, cudaStream_t stream,
-                  const ExpertRouteBias& held) {
+                  const ExpertRouteBias& held, unsigned long long* clear) {
     if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
         throw std::invalid_argument("gemma4 route_select: at most 8 tokens, 8 of 256 experts");
@@ -1580,7 +1582,7 @@ void route_select(const float* x, int hidden, int tokens, const float* router,
     const int threads = (std::max(experts, tokens * top_k) + 31) / 32 * 32;
     ninfer::pdl::launch_arch(1, threads, 0, stream, route_select_kernel, logits, tokens, experts,
                              top_k, expert_scale, ids, weights, bounds, sorted, active,
-                             active_count, held);
+                             active_count, held, clear, clear != nullptr ? tokens * hidden : 0);
     check_launch("route select");
 }
 

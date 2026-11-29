@@ -83,6 +83,9 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   Greedy decode of the 26B without drafts went from 424.1-424.5 to 437.4-437.5 tok/s on an RTX 5090
   with the same tokens; reading 3, 4, 6, 7 or 8 experts ran 432.3, 434.2, 434.9, 432.4 and 430.4
   tok/s against 436.9 for five.
+- **Router clears the expert sums.** The decode call's router kernel also zeroes the block's
+  fixed-point expert sums, so the graph has no memset node per MoE block. Greedy decode of the 26B
+  without drafts on an RTX 5090 went from 437.6 to 439.0-439.2 tok/s with the same tokens.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output, MLP and experts feed only the head. The stored rows are those of the whole block, so

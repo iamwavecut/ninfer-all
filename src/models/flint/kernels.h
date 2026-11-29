@@ -154,11 +154,13 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 // with the pairs also grouped by expert into the arrays of a gguf::MoeRouting (bounds [E + 1],
 // sorted [T * top_k], active [E], active_count [1]), as moe_sort_routes would group them. `done`: a
 // zeroed device word, zero again when the launch ends (its blocks count themselves there).
+// `clear`, when given, is set to zero ([tokens][hidden]): the fixed-point sum the call's expert
+// products then add into, cleared without a memset of its own on the decode path.
 void route_select(const float* x, int hidden, int tokens, const float* router, int experts,
                   int top_k, float* logits, std::int32_t* ids, float* weights,
                   std::int32_t* bounds, std::int32_t* sorted, std::int32_t* active,
                   std::int32_t* active_count, std::uint32_t* done, cudaStream_t stream,
-                  const ExpertRouteBias& held = {});
+                  const ExpertRouteBias& held = {}, unsigned long long* clear = nullptr);
 
 // A matrix activation that keeps each 32 values' sum in F16 (Q4_K, Q5_K and the like,
 // gguf::matrix_activation_f16_sums) is kept to sums of at most this magnitude: a row or column with

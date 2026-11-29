@@ -235,12 +235,14 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 
 // route() for at most 8 tokens, with the pairs also grouped by expert into the arrays of a
 // gguf::MoeRouting (bounds [E + 1], sorted [T * top_k], active [E], active_count [1]), as
-// moe_sort_routes would group them, without its separate launch.
+// moe_sort_routes would group them, without its separate launch. `clear`, when given, is set to
+// zero ([tokens][hidden]): the fixed-point sum the call's expert products then add into, cleared
+// without a memset of its own on the decode path.
 void route_select(const float* x, int hidden, int tokens, const float* router,
                   const float* expert_scale, int experts, int top_k, float* logits,
                   std::int32_t* ids, float* weights, std::int32_t* bounds, std::int32_t* sorted,
                   std::int32_t* active, std::int32_t* active_count, cudaStream_t stream,
-                  const ExpertRouteBias& held = {});
+                  const ExpertRouteBias& held = {}, unsigned long long* clear = nullptr);
 
 // out[p][r] = bf16(gelu_tanh(x[p][r]) * x[p][width + r]) for pairs p of [2 * width] FP32 rows.
 void geglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, cudaStream_t stream);
