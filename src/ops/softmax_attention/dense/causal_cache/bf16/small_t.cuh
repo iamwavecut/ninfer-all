@@ -305,6 +305,24 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
             pos                             = sp.pos;
             input                           = sp.input;
             const std::int32_t* block_table = sp.block_table;
+            // Q rows in 16-byte chunks, issued before the page IDs are staged and all in flight
+            // at once: element loads paid one L2 round trip per few elements before the first key
+            // tile could start.
+#    pragma unroll 1
+            for (int chunk = tid; chunk < Br * (D / 8); chunk += Threads) {
+                const int row = chunk / (D / 8);
+                const int d   = (chunk - row * (D / 8)) * 8;
+                int q_head    = 0;
+                int token     = 0;
+                causal_small_t_tc_row_to_qt<Geometry>(row, tokens, kv_head, q_head, token);
+                __nv_bfloat16* dst = &qkv_s[row * D + causal_small_t_tc_swz(row, d)];
+                if (row < row_count && causal_valid_q_head<Geometry>(kv_head, q_head, kv_heads)) {
+                    ninfer::ops::cp_async<16>(dst, &q[causal_q_index(q_head, d, token, q_heads)]);
+                } else {
+                    store_vec(dst, make_int4(0, 0, 0, 0));
+                }
+            }
+            ninfer::ops::cp_commit();
             const int first_page            = first_tile >> kPagedKVPageShift;
             const int page_count    = ((split_end - 1) >> kPagedKVPageShift) - first_page + 1;
             const bool staged_pages = page_count <= PageIds;
@@ -324,18 +342,7 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
                     causal_small_t_own_pages<Bc>(physical_pages_s, page_count, split_end, sp.partition);
             }
 
-            for (int idx = tid; idx < Br * D; idx += Threads) {
-                const int row = idx / D;
-                const int d   = idx - row * D;
-                int q_head    = 0;
-                int token     = 0;
-                causal_small_t_tc_row_to_qt<Geometry>(row, tokens, kv_head, q_head, token);
-                __nv_bfloat16 value = __float2bfloat16(0.0f);
-                if (row < row_count && causal_valid_q_head<Geometry>(kv_head, q_head, kv_heads)) {
-                    value = q[causal_q_index(q_head, d, token, q_heads)];
-                }
-                qkv_s[row * D + causal_small_t_tc_swz(row, d)] = value;
-            }
+            ninfer::ops::cp_wait<0>();
             __syncthreads();
 
             const int gid = lane >> 2;
