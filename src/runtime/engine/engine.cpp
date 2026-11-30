@@ -4,6 +4,7 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
 #include "core/io_priority.h"
 #include "core/nvtx.h"
@@ -11,6 +12,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
@@ -599,13 +601,14 @@ public:
             gemma               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = gemma->frontend.sampling_defaults();
-            // options() reports whether decode runs in CUDA Graphs, here and for the families
-            // below as for the Qwen3.5 path: an executor turns them off where a replayed graph
-            // could wait on expert copies queued behind it (host or disk experts on Windows and
-            // WSL2).
-            options.use_cuda_graph = gemma->executor->options().cuda_graphs;
+            // options() reports whether decode runs in CUDA Graphs (On or Off), here and for the
+            // families below as for the Qwen3.5 path: the core resolved CudaGraphMode::Auto
+            // (resolve_cuda_graphs) before it built the executor.
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(gemma->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Gemma4Core>(*gemma, device, options);
@@ -618,9 +621,11 @@ public:
             flint               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = flint->frontend.sampling_defaults();
-            options.use_cuda_graph = flint->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(flint->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<FlintCore>(*flint, device, options);
@@ -633,9 +638,11 @@ public:
             inkling             = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = inkling->frontend.sampling_defaults();
-            options.use_cuda_graph = inkling->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(inkling->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Inkling2Core>(*inkling, device, options);
@@ -648,9 +655,11 @@ public:
             deepseek            = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = deepseek->frontend.sampling_defaults();
-            options.use_cuda_graph = deepseek->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(deepseek->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<DeepSeekV41Core>(*deepseek, device, options);
@@ -663,9 +672,11 @@ public:
             flash               = std::move(constructed.instance);
             load                = std::move(constructed.load);
             load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = flash->frontend.sampling_defaults();
-            options.use_cuda_graph = flash->executor->options().cuda_graphs;
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(flash->executor->options().cuda_graphs);
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Qwen4ExpCore>(*flash, device, options);
@@ -705,6 +716,7 @@ public:
         active            = std::move(constructed.instance);
         load              = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
+        load.driver_model   = driver_model_description();
         model_metadata    = std::move(constructed.model_metadata);
         sampling_defaults = active->frontend.sampling_defaults();
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);

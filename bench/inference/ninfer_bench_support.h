@@ -77,7 +77,7 @@ struct BenchOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts; // --expert-dma-share, --expert-cpu-threads
     int device            = 0;
-    bool use_cuda_graph   = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     bool prefill_a8       = true;
     bool prefill_cublas   = false;
     bool prefill_cublas_projections = true;
@@ -148,9 +148,9 @@ void validate_prompt_lengths(const std::vector<BenchTest>& tests, std::size_t co
 std::vector<TokenId> load_corpus_ids(const std::string& path);
 std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prompt);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
-// Records the decode route the Engine runs, from its resolved options (Engine::options()): the
-// Engine turns CUDA Graphs off itself where they cannot serve (host or disk experts on Windows and
-// WSL2), whatever --cuda-graph asked for. A run with decode tests primes the graph it runs.
+// Records the decode route the Engine runs, from its resolved options (Engine::options()): without
+// --cuda-graph or --no-cuda-graph the Engine decides (host or disk experts on Windows and WSL2
+// decode eagerly). A run with decode tests primes the graph it runs.
 void record_decode_route(BenchEnvironment& env, const EngineOptions& engine,
                          const std::vector<BenchTest>& tests);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);

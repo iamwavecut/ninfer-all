@@ -107,7 +107,8 @@ Result run(const Scenario& scenario, const char* artifact, const std::vector<Tok
     options.max_concurrency = scenario.concurrency;
     options.expert_residency = scenario.residency;
     options.expert_cache_bytes = scenario.cache;
-    options.use_cuda_graph = scenario.graphs;
+    options.cuda_graph_mode =
+        scenario.graphs ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
     options.context_cache.enabled = false;
     if (scenario.mtp) {
         options.speculative.backend = SpeculativeBackend::Mtp;

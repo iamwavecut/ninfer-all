@@ -78,6 +78,19 @@ enum class ExpertResidency : std::uint8_t {
     Disk,
 };
 
+// Whether decode replays CUDA Graphs.
+enum class CudaGraphMode : std::uint8_t {
+    // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and
+    // Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1-Flash or Inkling 2 keep their routed experts in
+    // host memory or on disk: those passes run eagerly and wait for the experts on the host.
+    // Startup resolves it to On or Off (Engine::options()).
+    Auto,
+    // Graphs for every model and placement.
+    On,
+    // Eager decode.
+    Off,
+};
+
 // Disk experts on Linux: whether the NVMe drive writes the experts a pass reads straight into
 // device memory (peer-to-peer DMA through the kernel modules in kernel/ninfer-direct) instead of
 // through host memory.

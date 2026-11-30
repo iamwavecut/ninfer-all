@@ -343,6 +343,8 @@ std::string usage_text(std::string_view program) {
         << "  --full-draft-head           use the full output head for drafts\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
+        << "  --cuda-graph                graph decode also for host or disk experts on Windows "
+           "and WSL2, which decode eagerly by default\n"
         << "  --no-prefill-a8             full prefill tiles keep their A16 routes\n"
         << "  --prefill-cublas            hand wide prefill GEMMs to cuBLAS (quality trade; wants "
            "a "
@@ -482,7 +484,9 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                    })) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");
-        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) { options.use_cuda_graph = on; })) {
+        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                       options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+                   })) {
         } else if (product::switch_option(arg, "profile-measured", [&](bool on) { options.profile_measured = on; })) {
         } else if (arg == "-o" || arg == "--output") {
             const std::string selected = value("--output");
@@ -620,7 +624,7 @@ std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& spec
 
 void record_decode_route(BenchEnvironment& env, const EngineOptions& engine,
                          const std::vector<BenchTest>& tests) {
-    env.use_cuda_graph = engine.use_cuda_graph;
+    env.use_cuda_graph = engine.cuda_graph_mode == CudaGraphMode::On;
     const bool decodes = std::ranges::any_of(tests, &BenchTest::has_decode);
     env.decode_graph_prime_output_tokens =
         env.use_cuda_graph && decodes ? decode_graph_prime_output_tokens(env.speculative) : 0;

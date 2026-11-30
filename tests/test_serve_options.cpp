@@ -104,7 +104,7 @@ int launch_configuration_tests() {
                       {.source = "preset [small]", .arguments = {"--no-cuda-graph"}},
                       {.source = "command line", .arguments = {"--max-context", "8192"}}}});
     failures += check(model.artifact_path == "small.ninfer" && model.max_context == 8192 &&
-                          !model.use_cuda_graph,
+                          model.cuda_graph_mode == ninfer::CudaGraphMode::Off,
                       "a router model's layers were not merged in order");
 
     const std::string contradictory = write("contradictory.ini", "spec = none\ndraft-tokens = 4\n");
@@ -1896,10 +1896,17 @@ int main() {
     const ServeOptions graph_allowance =
         parse({"ninfer-serve", "model.ninfer", "--cuda-graph-allowance-mib", "512"});
     failures += check(graph_allowance.cuda_graph_allowance_mib == 512 &&
-                          graph_allowance.use_cuda_graph,
+                          graph_allowance.cuda_graph_mode == ninfer::CudaGraphMode::Auto,
                       "--cuda-graph-allowance-mib did not preserve its value");
     failures += check(defaults.cuda_graph_allowance_mib == 0,
                       "omitted --cuda-graph-allowance-mib must keep the computed allowance");
+    failures += check(defaults.cuda_graph_mode == ninfer::CudaGraphMode::Auto &&
+                          parse({"ninfer-serve", "model.ninfer", "--cuda-graph"}).cuda_graph_mode ==
+                              ninfer::CudaGraphMode::On &&
+                          parse({"ninfer-serve", "model.ninfer", "--no-cuda-graph"})
+                                  .cuda_graph_mode == ninfer::CudaGraphMode::Off,
+                      "--cuda-graph and --no-cuda-graph must force graphs on and off, and their "
+                      "absence leave the choice to the Engine");
     failures += check(serve_usage_text("ninfer-serve").find("--cuda-graph-allowance-mib") !=
                           std::string::npos,
                       "serve help omits --cuda-graph-allowance-mib");

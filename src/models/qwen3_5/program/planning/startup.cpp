@@ -2129,7 +2129,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .mtp_attention_window       = planned_mtp_attention_window(options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
-        .use_cuda_graph             = options.use_cuda_graph,
+        .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
         .measured_graph_price       = measured_graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,

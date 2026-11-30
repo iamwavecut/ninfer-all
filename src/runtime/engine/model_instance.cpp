@@ -9,6 +9,7 @@
 #include "core/arena.h"
 #include "ops/common/device_route.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/device_profile.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/prefill_pacing.h"
@@ -121,7 +122,7 @@ void validate_options(const EngineOptions& options) {
         throw std::invalid_argument(
             "Engine media_live_bytes must be nonzero when Vision is enabled");
     }
-    if (options.cuda_graph_allowance_bytes != 0 && !options.use_cuda_graph) {
+    if (options.cuda_graph_allowance_bytes != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
         throw std::invalid_argument(
             "Engine cuda_graph_allowance_bytes requires CUDA graphs to be enabled");
     }
@@ -370,7 +371,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;
-        options.use_cuda_graph       = false;
+        options.cuda_graph_mode      = CudaGraphMode::Off;
         options.context_cache        = ContextCacheOptions{.enabled = false};
         break;
     default:
@@ -960,6 +961,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
+        // CudaGraphMode::Auto resolves before planning prices the graphs.
+        options.cuda_graph_mode = resolved_cuda_graph_mode(
+            resolve_cuda_graphs(options, !instance->model->expert_sources().layers.empty()));
         planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
         overlay_window_bytes =
             models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
@@ -1278,7 +1282,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                         options.hybrid_experts.cpu_threads},
             ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-            options.use_cuda_graph);
+            options.cuda_graph_mode == CudaGraphMode::On);
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {

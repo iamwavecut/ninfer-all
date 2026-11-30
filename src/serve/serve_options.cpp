@@ -275,6 +275,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
+           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
+           "                                Windows and WSL2, which decode eagerly by default\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
@@ -1558,7 +1560,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             vision_max_merged_explicit       = true;
             continue;
         }
-        if (product::switch_option(arg, "cuda-graph", [&](bool on) { options.use_cuda_graph = on; })) {
+        if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+            })) {
             continue;
         }
         if (arg == "--gpu-clock-floor") {
@@ -2181,7 +2185,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw product::OptionConflict({"default-reasoning-effort", "thinking"},
                                       "--default-reasoning-effort conflicts with --no-thinking");
     }
-    if (options.cuda_graph_allowance_mib != 0 && !options.use_cuda_graph) {
+    if (options.cuda_graph_allowance_mib != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
         throw product::OptionConflict(
             {"cuda-graph-allowance-mib", "cuda-graph"},
             "--cuda-graph-allowance-mib requires CUDA graphs (omit --no-cuda-graph)");

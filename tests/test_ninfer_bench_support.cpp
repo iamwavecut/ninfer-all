@@ -110,7 +110,8 @@ int test_cli_contract() {
     failures += expect(parsed.speculative.draft_tokens == 5, "MTP window");
     failures += expect(parsed.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                        "optimized proposal head");
-    failures += expect(parsed.device == 1 && !parsed.use_cuda_graph, "device and graph settings");
+    failures += expect(parsed.device == 1 && parsed.cuda_graph_mode == ninfer::CudaGraphMode::Off,
+                       "device and graph settings");
     failures += expect(parsed.profile_measured, "profile-measured flag");
     failures +=
         expect(parsed.output == qb::OutputFormat::Json && parsed.output_file == "report.json",
@@ -569,8 +570,8 @@ int test_human_and_csv_reports() {
 }
 
 
-// The reports name the decode route the Engine runs (its resolved options), not --cuda-graph: an
-// Engine that turned graphs off itself (host or disk experts on Windows and WSL2) decodes eagerly.
+// The reports name the decode route the Engine runs (its resolved options), not the requested mode:
+// an Engine that resolved Auto to eager (host or disk experts on Windows and WSL2) decodes eagerly.
 int test_engine_decode_route() {
     int failures = 0;
     failures += expect_string(qb::decode_path_name(false, {}), "eager", "eager decode route");
@@ -579,6 +580,7 @@ int test_engine_decode_route() {
     const std::vector<qb::BenchTest> tests{{qb::TestKind::Prefill, 512, 0, "pp512"},
                                            {qb::TestKind::Decode, 0, 3, "tg3"}};
     ninfer::EngineOptions engine;
+    engine.cuda_graph_mode   = ninfer::CudaGraphMode::On;
     qb::BenchEnvironment env = sample_environment();
     qb::record_decode_route(env, engine, tests);
     failures += expect(env.use_cuda_graph, "an Engine running graphs");
@@ -589,7 +591,7 @@ int test_engine_decode_route() {
     qb::record_decode_route(env, engine, {{qb::TestKind::Prefill, 512, 0, "pp512"}});
     failures += expect_u32(env.decode_graph_prime_output_tokens, 0, "prefill primes no graph");
 
-    engine.use_cuda_graph = false;
+    engine.cuda_graph_mode = ninfer::CudaGraphMode::Off;
     env                   = sample_environment();
     qb::record_decode_route(env, engine, tests);
     failures += expect(!env.use_cuda_graph && env.decode_graph_prime_output_tokens == 0,
@@ -623,13 +625,13 @@ int test_launch_configuration() {
     const auto from_file = parse_for_test({"ninfer_bench", "--config", file});
     failures += expect(from_file.artifact_path == "from-file.ninfer" &&
                            from_file.n_prompt == std::vector<int>({512, 2048}) &&
-                           !from_file.use_cuda_graph,
+                           from_file.cuda_graph_mode == ninfer::CudaGraphMode::Off,
                        "a configuration file's options did not reach ninfer_bench");
     const auto overridden = parse_for_test({"ninfer_bench", "--config", file, "-p", "128",
                                             "--weights", "cli.ninfer", "--cuda-graph"});
     failures += expect(overridden.artifact_path == "cli.ninfer" &&
                            overridden.n_prompt == std::vector<int>({128}) &&
-                           overridden.use_cuda_graph,
+                           overridden.cuda_graph_mode == ninfer::CudaGraphMode::On,
                        "-p, --weights and --cuda-graph must replace the file's settings");
     std::ofstream(file) << "model = from-file.ninfer\n";
     failures += expect_throws<std::invalid_argument>(

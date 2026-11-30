@@ -377,7 +377,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.iq1m_matrix     = options.iq1m_expert_matrix;
     executor.expert_cache_bytes =
         options.expert_cache_bytes.value_or(models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
-    executor.cuda_graphs = options.use_cuda_graph;
+    // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
+    // host experts served with them on Windows (#357).
+    executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
     executor.sampled_drafts = options.gumbel_sampling;
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;

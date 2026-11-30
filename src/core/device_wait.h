@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <string>
 
 namespace ninfer {
 
@@ -72,6 +73,11 @@ private:
 // experts, a CPU share of expert products). The device may wait for such answers inside a watched
 // wait, so the wait is not a stall while they continue.
 void note_host_service_progress(int device) noexcept;
+
+// The driver model this process reaches its GPUs through, for the startup log and stall messages:
+// "WDDM, hardware-accelerated GPU scheduling on|off|unset" on Windows, "WSL2 (WDDM)" under WSL2,
+// else "native Linux". Calls no CUDA function, so a stalled device's driver locks cannot hold it.
+[[nodiscard]] std::string driver_model_description();
 
 // The stall limit of every watch that names none: NINFER_DEVICE_STALL_SECONDS, or kStallLimit
 // while it is unset; zero turns the watches off. Throws std::invalid_argument when the variable is

@@ -78,7 +78,7 @@ int main() {
     engine_options.kv_cache                                        = options.kv_cache;
     engine_options.speculative                                     = options.speculative;
     engine_options.enable_vision                                   = options.enable_vision;
-    engine_options.use_cuda_graph                                  = options.use_cuda_graph;
+    engine_options.cuda_graph_mode                                 = options.cuda_graph_mode;
     engine_options.context_cache.device_state_slots                = 2;
     engine_options.context_cache.host_state_slots                  = 3;
     engine_options.context_cache.host_kv_capacity_bytes            = 64ULL << 20;

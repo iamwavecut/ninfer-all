@@ -68,7 +68,8 @@ int launch_configuration_tests() {
                           from_file.speculative.draft_tokens == 4 &&
                           from_file.devices == std::vector<int>({0, 1}) &&
                           from_file.stop_strings.size() == 1 && from_file.thinking_budget == 512U &&
-                          !from_file.use_cuda_graph && from_file.enable_vision &&
+                          from_file.cuda_graph_mode == ninfer::CudaGraphMode::Off &&
+                          from_file.enable_vision &&
                           from_file.vision_residency == ninfer::VisionResidency::Overlay,
                       "a configuration file's options, artifact and false switch were not applied");
 
@@ -84,7 +85,8 @@ int launch_configuration_tests() {
     failures += check(overridden.stop_strings.size() == 2 &&
                           overridden.stop_strings[0].text == "beta",
                       "a repeatable option on the command line must replace the file's list");
-    failures += check(overridden.use_cuda_graph, "--cuda-graph must undo a file's false switch");
+    failures += check(overridden.cuda_graph_mode == ninfer::CudaGraphMode::On,
+                      "--cuda-graph must undo a file's false switch");
     failures += check(overridden.speculative.backend == ninfer::SpeculativeBackend::None &&
                           overridden.speculative.draft_tokens == 0,
                       "--spec none must also take the file's draft settings away");
