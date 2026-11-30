@@ -1,11 +1,13 @@
 """Qwen3.5 architecture adapter: mathematical config, source axes, and packing groups.
 
-Dense/MoE text, Vision, MTP, DFlash, and DFlash2 share this explicit mapping.
+Dense/MoE text, Vision, MTP, DFlash, DFlash2 and a recurrent-depth loop adapter share this
+explicit mapping.
 Official checkpoint names and quantization assignments live in official_recipes.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from math import isqrt
 from pathlib import Path
 from typing import Mapping
@@ -176,6 +178,81 @@ def vision_config(source: dict, text: dict) -> dict:
     return result
 
 
+# A recurrent-depth loop adapter (jasontitus/loopedqwen, `gated_workspace` mode): the defaults its
+# v3.1.2 release serves with, three passes with LoopCD-Hidden at omega 0.15 against the pass before
+# the last, RMS-matched.
+LOOP_ARCHITECTURE = "LoopedQwen3_5Adapter"
+LOOP_DEFAULT_PASSES = 3
+LOOP_CD_OMEGA = 0.15
+
+# The LoRA targets of `lora_targets: routing_and_out`: (logical role, source module).
+_LOOP_GDN_TARGETS = (
+    ("gdn/qkv", "linear_attn.in_proj_qkv"),
+    ("gdn/a", "linear_attn.in_proj_a"),
+    ("gdn/b", "linear_attn.in_proj_b"),
+    ("gdn/output", "linear_attn.out_proj"),
+)
+_LOOP_ATTENTION_TARGETS = (
+    ("attention/query", "self_attn.q_proj"),
+    ("attention/key", "self_attn.k_proj"),
+    ("attention/value", "self_attn.v_proj"),
+    ("attention/output", "self_attn.o_proj"),
+)
+_LOOP_MLP_TARGETS = (("mlp/up", "mlp.up_proj"), ("mlp/down", "mlp.down_proj"))
+
+
+def loop_config(raw: dict, target: dict) -> dict:
+    """The `loop` component's config from a loop adapter's metadata file (version 2: `loop_config`
+    and `T_max`, written beside the adapter's safetensors)."""
+    if raw.get("version") != 2 or not isinstance(raw.get("loop_config"), dict):
+        raise ValueError("loop adapter metadata: expected version 2 with loop_config")
+    lc = raw["loop_config"]
+    for key, value in (
+        ("mode", "gated_workspace"),
+        ("lora_targets", "routing_and_out"),
+        ("per_pass_conditioning", True),
+        ("enable_dflash_bridges", False),
+    ):
+        if lc.get(key) != value:
+            raise ValueError(f"loop adapter metadata: {key} must be {value!r}")
+    if "num_experts" in target:
+        raise ValueError("a loop adapter requires Qwen3.5 Dense mathematics")
+    begin = _positive(lc.get("core_start"), "loop.core_start")
+    end = _positive(lc.get("core_end"), "loop.core_end")
+    coda = int(lc.get("coda_lora_layers", 0))
+    if not begin < end or coda < 0 or end + coda > target["num_hidden_layers"]:
+        raise ValueError("loop adapter core and coda layers lie outside the target")
+    rank = _positive(lc.get("lora_rank"), "loop.lora_rank")
+    if int(lc.get("coda_lora_rank", rank)) != rank:
+        raise ValueError("loop adapter coda LoRA rank differs from the core's")
+    for name in ("lora_rank", "mixer_rank", "entry_rank"):
+        if _positive(lc.get(name), "loop." + name) % 4 or lc[name] > 128:
+            raise ValueError(f"loop adapter {name} must be a multiple of four up to 128")
+    alpha = float(lc.get("lora_alpha", 0))
+    if not alpha > 0:
+        raise ValueError("loop adapter lora_alpha must be positive")
+    max_passes = _positive(lc.get("max_passes"), "loop.max_passes")
+    trained = _positive(raw.get("T_max", lc.get("T_max")), "loop.T_max")
+    if not 2 <= trained <= max_passes or LOOP_DEFAULT_PASSES > max_passes:
+        raise ValueError("loop adapter T_max must lie in [2, max_passes]")
+    return {
+        "architectures": [LOOP_ARCHITECTURE],
+        "core_layers": [begin, end],
+        "coda_lora_layers": coda,
+        "lora_rank": rank,
+        "lora_alpha": alpha,
+        "mixer_rank": _positive(lc.get("mixer_rank"), "loop.mixer_rank"),
+        "entry_rank": _positive(lc.get("entry_rank"), "loop.entry_rank"),
+        # Per-pass gate rows: pass p of T reads row min(p - 1, T_max - 2) of the pass table and
+        # row min(T - 1 - p, T_max - 2) of the remaining table.
+        "gate_slots": max_passes - 1,
+        "trained_passes": trained,
+        "max_passes": max_passes,
+        "passes": LOOP_DEFAULT_PASSES,
+        "loop_cd": {"omega": LOOP_CD_OMEGA, "reference": "previous", "rms_match": True},
+    }
+
+
 def draft_config(raw: dict, target: dict, backend: str) -> dict:
     architecture = "DFlash2DraftModel" if backend == "dflash2" else "DFlashDraftModel"
     _fixed(raw, "architectures", [architecture], backend)
@@ -307,6 +384,8 @@ class _Builder:
         if selected is original or not _has_model_config(selected):
             return
         component = name.split("/", 1)[0]
+        if component == "loop":
+            return
         target = self.model.config
         if component in ("text", "mtp"):
             expected = target
@@ -691,6 +770,84 @@ class _Builder:
         else:
             self.dense(prefix, source_prefix, store, h, config["intermediate_size"])
 
+    def loop(self, store, config, target):
+        """A loop adapter's parameters, FP32 as stored: the workspace entry, each core layer's
+        cross-pass mixer and per-pass LoRA, and the coda layers' LoRA. Every adapter tensor maps to
+        exactly one parameter."""
+        h, rank = target["hidden_size"], config["lora_rank"]
+        slots = config["gate_slots"]
+        begin, end = config["core_layers"]
+        d, heads = target["head_dim"], target["num_attention_heads"]
+        q, kv = heads * d, target["num_key_value_heads"] * d
+        kg = target["linear_num_key_heads"] * target["linear_key_head_dim"]
+        vg = target["linear_num_value_heads"] * target["linear_value_head_dim"]
+        nv, inter = target["linear_num_value_heads"], target["intermediate_size"]
+        widths = {
+            "gdn/qkv": (h, 2 * kg + vg),
+            "gdn/a": (h, nv),
+            "gdn/b": (h, nv),
+            "gdn/output": (vg, h),
+            "attention/query": (h, 2 * q),
+            "attention/key": (h, kv),
+            "attention/value": (h, kv),
+            "attention/output": (q, h),
+            "mlp/up": (h, inter),
+            "mlp/down": (inter, h),
+        }
+        used = set()
+
+        def add(name, source, shape, **kwargs):
+            used.add(source)
+            self.add("loop/" + name, store, source, shape, direct="fp32", **kwargs)
+
+        e, w = "entry/", "workspace_entry."
+        add(e + "state_norm", w + "norm_s.weight", (h,))
+        add(e + "anchor_norm", w + "norm_a.weight", (h,))
+        add(e + "down", w + "entry_a", (config["entry_rank"], 2 * h))
+        add(e + "up", w + "entry_b", (h, config["entry_rank"]))
+        for role, field in (("state_gate", "g_state"), ("mix_gate", "g_mix")):
+            add(e + role, w + field + "_base", (h,))
+            add(e + role + "_pass", w + field + "_pass", (slots, h))
+            add(e + role + "_remaining", w + field + "_rem", (slots, h))
+        for layer in range(begin, end + config["coda_lora_layers"]):
+            core = layer < end
+            prefix = f"layers/{layer}/"
+            source = f"core_steps.{layer - begin}." if core else f"coda.{layer - end}."
+            if core:
+                m = source + "mixer."
+                add(prefix + "mixer/norm", m + "norm.weight", (h,))
+                add(prefix + "mixer/down", m + "mix_a", (config["mixer_rank"], h))
+                add(prefix + "mixer/up", m + "mix_b", (h, config["mixer_rank"]))
+                for role, base, field in (("kappa", "delta_kappa", "dkappa"),
+                                          ("gamma", "gamma", "gamma")):
+                    add(prefix + "mixer/" + role, m + base, (h,))
+                    add(prefix + "mixer/" + role + "_pass", m + field + "_pass", (slots, h))
+                    add(prefix + "mixer/" + role + "_remaining", m + field + "_rem", (slots, h))
+                source += "layer."
+            kind = target["layer_types"][layer]
+            targets = (
+                _LOOP_GDN_TARGETS if kind == "linear_attention" else _LOOP_ATTENTION_TARGETS
+            ) + _LOOP_MLP_TARGETS
+            for role, module in targets:
+                inputs, outputs = widths[role]
+                name, module = prefix + role + "_lora/", source + module + "."
+                add(name + "down", module + "lora_a", (rank, inputs))
+                if role == "attention/query":
+                    # The query and gate rows of each head, as text/layers/*/attention splits them.
+                    for part, gate in (("up_query", 0), ("up_gate", 1)):
+                        add(name + part, module + "lora_b", (q, rank),
+                            source_shape=(2 * q, rank),
+                            rows=tuple((head * 2 * d + gate * d, head * 2 * d + (gate + 1) * d)
+                                       for head in range(heads)))
+                else:
+                    add(name + "up", module + "lora_b", (outputs, rank))
+                if core:
+                    add(name + "pass_gate", module + "pass_delta", (slots, rank))
+                    add(name + "remaining_gate", module + "rem_delta", (slots, rank))
+        unused = sorted(set(store.weight_map) - used)
+        if unused:
+            raise ValueError(f"loop adapter tensors without a parameter: {unused[:4]}")
+
     def vision(self, store, config, output_width):
         h, intermediate = config["hidden_size"], config["intermediate_size"]
         ps, pt = config["patch_size"], config["temporal_patch_size"]
@@ -879,13 +1036,61 @@ class _Builder:
                 )
 
 
+def _offset_source(source: LogicalSource) -> LogicalSource:
+    return LogicalSource(
+        source.shape, source.label, lambda begin, end: source.read_values(begin, end) - 1.0
+    )
+
+
+def _offset_gain_norms(model: Model, store, prefix: str) -> None:
+    """A separately published head may store its RMSNorm weights as gains (1 + w) instead of
+    Qwen3.5's offsets w (the looped release's calibrated MTP head does). Like the release's own
+    loader, a head whose input, query and final norms are each under 5% negative is read as gains
+    and stored as offsets."""
+    norms = [
+        name
+        for name in model.parameters
+        if name.startswith(prefix) and name.endswith("_norm") and not model.parameters[name].inputs
+    ]
+    probes = {
+        "layers/0/input_norm": "mtp.layers.0.input_layernorm.weight",
+        "layers/0/attention/query_norm": "mtp.layers.0.self_attn.q_norm.weight",
+        "final_norm": "mtp.norm.weight",
+    }
+    if not all(store.has(source) for source in probes.values()):
+        return
+    negative = max(
+        float((model.parameters[prefix + name].source.values() < 0).double().mean())
+        for name in probes
+    )
+    if negative > 0.05:
+        return
+    for name in norms:
+        parameter = model.parameters[name]
+        factory   = parameter.source_factory
+        model.parameters[name] = replace(
+            parameter,
+            source=_offset_source(parameter.source),
+            source_factory=None
+            if factory is None
+            else lambda selected, format=None, factory=factory: _offset_source(
+                factory(selected, format)
+            ),
+        )
+
+
 def build_model(
     base: SafetensorsSource,
     *,
     components: tuple[str, ...] = ("text",),
     companions: Mapping[str, SafetensorsSource] | None = None,
     resource_overrides: Mapping[str, str | Path] | None = None,
+    loop_metadata: dict | None = None,
+    mtp_hidden: str = "final_norm",
 ) -> Model:
+    """`loop_metadata` is the loop adapter's metadata (component `loop`, from companions["loop"]);
+    `mtp_hidden` is the hidden state the MTP head reads: the final-normed state the base release's
+    head reads, or `pre_norm`, the last layer's residual (a head calibrated on it)."""
     selected = set(components)
     if "text" not in selected or selected - {
         "text",
@@ -893,11 +1098,20 @@ def build_model(
         "mtp",
         "dflash",
         "dflash2",
+        "loop",
     }:
         raise ValueError("select text and supported optional components")
+    if mtp_hidden not in ("final_norm", "pre_norm") or (
+        mtp_hidden != "final_norm" and "mtp" not in selected
+    ):
+        raise ValueError("mtp_hidden is final_norm or pre_norm, and pre_norm requires mtp")
     companions = {} if companions is None else companions
     config = text_config(base.config, mtp="mtp" in selected)
     records = {"text": {"config": config}}
+    if "loop" in selected:
+        if "loop" not in companions or loop_metadata is None:
+            raise ValueError("selected loop requires its adapter source and metadata")
+        records["loop"] = {"config": loop_config(loop_metadata, config), "target": "text"}
     if "vision" in selected:
         records["vision"] = {
             "config": vision_config(base.config, config),
@@ -906,6 +1120,8 @@ def build_model(
     if "mtp" in selected:
         architecture = "Qwen3_5MoeMTP" if "num_experts" in config else "Qwen3_5MTP"
         records["mtp"] = {"config": {"architectures": [architecture]}, "target": "text"}
+        if mtp_hidden == "pre_norm":
+            records["mtp"]["config"]["hidden_input"] = "pre_norm"
     for backend in ("dflash", "dflash2"):
         if backend in selected:
             if backend not in companions:
@@ -961,8 +1177,12 @@ def build_model(
         ):
             builder.add("mtp/" + role, head, "mtp." + field + ".weight", (h,))
         builder.block("mtp/layers/0/", "mtp.layers.0.", head, config, "full_attention")
+        if "mtp" in companions:
+            _offset_gain_norms(model, companions["mtp"], "mtp/")
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
+    if "loop" in selected:
+        builder.loop(companions["loop"], records["loop"]["config"], config)
     for backend in ("dflash", "dflash2"):
         if backend in selected:
             if (

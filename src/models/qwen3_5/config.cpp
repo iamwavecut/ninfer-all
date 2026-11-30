@@ -184,6 +184,114 @@ TextConfig text(const Json& value, bool mtp) {
     return out;
 }
 
+// The loop adapter's config with the run `options` chooses, and the text model's layers turned
+// into its visits.
+void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& options) {
+    require_members(value,
+                    {"architectures", "core_layers", "coda_lora_layers", "lora_rank", "lora_alpha",
+                     "mixer_rank", "entry_rank", "gate_slots", "trained_passes", "max_passes",
+                     "passes", "loop_cd"},
+                    {}, "loop config");
+    if (architecture(value) != "LoopedQwen3_5Adapter") {
+        throw ArtifactError("unknown loop adapter architecture");
+    }
+    if (text.architecture != Architecture::Qwen3_5 || !text.gdn || !text.attention) {
+        throw ArtifactError("a loop adapter needs Qwen3.5 Dense mathematics");
+    }
+    LoopConfig loop;
+    loop.stored_layers = text.num_hidden_layers;
+    const auto& core   = value.at("core_layers");
+    if (!core.is_array() || core.size() != 2) {
+        throw ArtifactError("loop core_layers must be [begin, end]");
+    }
+    loop.core_begin = integer(core[0], "loop core begin", false);
+    loop.core_end   = integer(core[1], "loop core end");
+    loop.coda_end =
+        loop.core_end + integer(value.at("coda_lora_layers"), "loop coda layers", false);
+    if (loop.core_begin >= loop.core_end || loop.coda_end > loop.stored_layers) {
+        throw ArtifactError("loop core and coda layers lie outside the text model");
+    }
+    loop.lora_rank  = dimension(value, "lora_rank");
+    loop.mixer_rank = dimension(value, "mixer_rank");
+    loop.entry_rank = dimension(value, "entry_rank");
+    for (const auto rank : {loop.lora_rank, loop.mixer_rank, loop.entry_rank}) {
+        if (rank > 128 || rank % 4 != 0) {
+            throw ArtifactError("loop adapter ranks are multiples of four up to 128");
+        }
+    }
+    if (3 * loop.lora_rank > 128) { throw ArtifactError("loop LoRA rank exceeds 40"); }
+    loop.lora_scale     = positive_float(value, "lora_alpha") / static_cast<float>(loop.lora_rank);
+    loop.gate_slots     = dimension(value, "gate_slots");
+    loop.trained_passes = dimension(value, "trained_passes");
+    loop.max_passes     = dimension(value, "max_passes");
+    if (loop.trained_passes < 2 || loop.trained_passes > loop.max_passes ||
+        loop.gate_slots + 1 != loop.max_passes) {
+        throw ArtifactError("loop pass counts are inconsistent");
+    }
+    loop.passes = options.passes != 0 ? options.passes : dimension(value, "passes");
+    if (loop.passes > loop.max_passes) {
+        throw ArtifactError("--loop-passes " + std::to_string(loop.passes) +
+                            " exceeds the adapter's " + std::to_string(loop.max_passes));
+    }
+    const auto& cd = value.at("loop_cd");
+    require_members(cd, {"omega", "reference", "rms_match"}, {}, "LoopCD config");
+    if (!cd.at("omega").is_number() || !cd.at("rms_match").is_boolean()) {
+        throw ArtifactError("LoopCD omega is a number and rms_match a boolean");
+    }
+    const std::string reference = artifact::require_id(cd.at("reference"), "LoopCD reference");
+    if (reference != "previous" && reference != "first") {
+        throw ArtifactError("LoopCD reference is previous or first");
+    }
+    loop.cd_reference_first = options.cd_reference == LoopCdReference::Artifact
+                                  ? reference == "first"
+                                  : options.cd_reference == LoopCdReference::First;
+    loop.cd_rms_match = cd.at("rms_match").get<bool>();
+    if (options.cd_omega) {
+        if (*options.cd_omega != 0 && loop.passes < 2) {
+            throw ArtifactError("--loop-cd-omega contrasts passes: it needs --loop-passes 2 or more");
+        }
+        loop.cd_omega = *options.cd_omega;
+    } else {
+        loop.cd_omega = loop.passes >= 3 ? cd.at("omega").get<float>() : 0.0F;
+    }
+    if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
+
+    const std::vector<MixerKind> stored = text.layer_types;
+    for (std::uint32_t layer = 0; layer < loop.stored_layers; ++layer) {
+        if (layer < loop.core_begin || layer >= loop.core_end) {
+            if (layer == loop.core_end) {
+                for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                    for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                        loop.visits.push_back({core, pass});
+                    }
+                }
+            }
+            loop.visits.push_back({layer, 0});
+            continue;
+        }
+        loop.visits.push_back({layer, 0});
+    }
+    if (loop.core_end == loop.stored_layers) {
+        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+            for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                loop.visits.push_back({core, pass});
+            }
+        }
+    }
+    text.num_hidden_layers     = static_cast<std::uint32_t>(loop.visits.size());
+    text.full_attention_layers = text.linear_attention_layers = 0;
+    text.layer_types.clear();
+    text.compact_layer_indices.clear();
+    for (const LoopVisit& visit : loop.visits) {
+        const MixerKind kind = stored[visit.layer];
+        text.layer_types.push_back(kind);
+        text.compact_layer_indices.push_back(kind == MixerKind::FullAttention
+                                                 ? text.full_attention_layers++
+                                                 : text.linear_attention_layers++);
+    }
+    text.loop = std::move(loop);
+}
+
 VisionConfig vision(const Json& value) {
     require_members(value,
                     {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
@@ -409,10 +517,24 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (directory.components.contains("loop")) {
+            apply_loop(out.text, companion(directory, "loop").config, options.loop_depth);
+        } else if (!options.loop_depth.defaulted()) {
+            throw ArtifactError("--loop-passes, --loop-cd-omega and --loop-cd-ref need a loop "
+                                "adapter, and this artifact has none");
+        }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
-            require_members(config, {"architectures"}, {}, "MTP config");
+            require_members(config, {"architectures"}, {"hidden_input"}, "MTP config");
+            if (config.contains("hidden_input")) {
+                const std::string input = artifact::require_id(config.at("hidden_input"),
+                                                               "MTP hidden_input");
+                if (input != "pre_norm" && input != "final_norm") {
+                    throw ArtifactError("MTP hidden_input is pre_norm or final_norm");
+                }
+                out.mtp_pre_norm = input == "pre_norm";
+            }
             if (architecture(config) != (out.text.architecture == Architecture::Qwen3_5Moe
                                              ? "Qwen3_5MoeMTP"
                                              : "Qwen3_5MTP")) {
@@ -435,15 +557,22 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             options.speculative == SpeculativeBackend::DFlash2) {
             out.draft = draft(companion(directory, options.speculative_component()).config,
                               {out.text.hidden_size, out.text.vocab_size,
-                               out.text.num_hidden_layers},
+                               out.text.stored_layers()},
                               options.speculative == SpeculativeBackend::DFlash2);
         }
         if (options.speculative == SpeculativeBackend::DSpine) {
             const auto drafter = dspine::read_config(options.draft_model);
             dspine::check_target(drafter, out.text.hidden_size, out.text.vocab_size,
-                                 out.text.num_hidden_layers,
+                                 out.text.stored_layers(),
                                  architecture_name(out.text.architecture));
             out.draft = draft(drafter);
+        }
+        // A drafter taps stored layers' outputs; with a loop adapter they leave the residual at
+        // their last visit.
+        if (out.draft && out.text.loop) {
+            for (std::uint32_t& tap : out.draft->target_layer_ids) {
+                tap = out.text.loop->visit_of(tap);
+            }
         }
         return out;
     } catch (const std::exception& error) {

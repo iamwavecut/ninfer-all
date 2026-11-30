@@ -255,6 +255,12 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.cuda_graphs   = options.use_cuda_graph;
     executor.kv_cache      = options.kv_cache;
     executor.loop_kv       = options.loop_kv;
+    executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);
+    executor.loop_cd_reference =
+        options.loop_depth.cd_reference == LoopCdReference::Previous &&
+                model->config().num_passes >= 2
+            ? model->config().num_passes - 2
+            : 0;
     executor.draft_tokens  = dspine ? speculative.draft_tokens : lookup_drafts;
     executor.dspine        = dspine;
     executor.dspark        = dspark;
@@ -350,6 +356,14 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (executor.loop_cd_omega != 0.0F) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Warning,
+            "Inkling 2: LoopCD-Hidden with omega %g against pass %u of %u: the last pass's core "
+            "output moves away from that pass's (the output differs from the model's)",
+            double(executor.loop_cd_omega), executor.loop_cd_reference + 1,
+            model->config().num_passes);
+    }
     if (executor.loop_kv != LoopKvCache::PerPass) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Warning,
@@ -794,6 +808,10 @@ struct Inkling2Core::Impl {
                 (spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string()) +
                     (options.loop_kv != LoopKvCache::PerPass
                          ? std::string("-loop-") + loop_kv_name(options.loop_kv)
+                         : std::string()) +
+                    (executor->options().loop_cd_omega != 0.0F
+                         ? "-cd" + std::to_string(executor->options().loop_cd_omega) + "-" +
+                               std::to_string(executor->options().loop_cd_reference)
                          : std::string()));
             store.configure(
                 context_image_store_options(cache, budget, budget, profile), profile,

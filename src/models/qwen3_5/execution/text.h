@@ -290,11 +290,13 @@ public:
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink);
+    // `draft_hidden`: `hidden` is the MTP head's own output of the step before (a draft chain),
+    // not the target's.
     void mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidden,
                                   const Tensor& cache_positions, const Tensor& rope_positions,
                                   const Tensor& valid_columns, const Tensor& kv_table_rows,
                                   ops::CausalAttentionExecutionEnvelope envelope,
-                                  Tensor& mtp_hidden);
+                                  Tensor& mtp_hidden, bool draft_hidden = false);
     // An ordinary round's alignment: the MTP layer's K and V at each row's one column, which the
     // next speculative round attends to. A divided layer runs whole (mtp_hidden is its scratch).
     void mtp_align_decode_batch(const Tensor& ids, const Tensor& hidden,
@@ -333,6 +335,24 @@ private:
     // factors (frontend/steering.h); `layer` adds that layer's control vector to a Write, -1 none.
     void steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer, Tensor& x);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
+    // The running visit's low-rank update of `role` (TextConfig::loop), or null.
+    [[nodiscard]] const LoopLora* loop_update(LoopLoraRole role) const noexcept {
+        return loop_visit_ != nullptr ? loop_visit_->update(role) : nullptr;
+    }
+    // u = [A_0; A_1; ...] input, FP32 [sum of ranks, T] in the workspace, for the roles' updates
+    // that read `input` (null roles skipped); `offsets` receives each role's first rank row.
+    Tensor loop_project(const Tensor& input, std::span<const LoopLora* const> roles,
+                        std::span<std::int32_t> offsets);
+    // destination += up (g .* u[offset, offset + rank)) for one role's update.
+    void loop_expand(const Tensor& u, std::int32_t offset, const LoopLora& lora, const Tensor& up,
+                     Tensor& destination);
+    // An output projection's update: x += B (g .* A input).
+    void loop_output_update(const Tensor& input, const LoopLora& lora, Tensor& x);
+    // A Dense FFN with the visit's updates of up and down, unfused (mlp_tail).
+    void loop_mlp(const BlockParameters& weights, Tensor& x, Phase phase);
+    // LoopCD-Hidden of the last pass's output against `reference`, by each column's lane
+    // (RoundState::loop_lane_omega).
+    void loop_contrast(Tensor& x, const Tensor& reference);
 
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
     [[nodiscard]] std::int32_t row_width(std::int32_t columns) const noexcept {
@@ -489,6 +509,8 @@ private:
     // During prefill_final_batch: each column's KV table row, the lane its steering scales are read
     // from.
     const Tensor* active_column_rows_                                              = nullptr;
+    // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
+    const Tensor* active_loop_lane_omega_                                          = nullptr;
     std::int32_t rope_delta_                                                       = 0;
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
@@ -525,6 +547,10 @@ private:
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     const SteeringView* steering_               = nullptr;
+    // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
+    bool mtp_draft_hidden_                      = false;
+    // The visit run_stage_layers is issuing when it carries low-rank updates.
+    const LoopVisitParameters* loop_visit_      = nullptr;
     // A tensor-parallel pass: the rank whose share is being issued, and where its output
     // projections write their FP32 partial instead of adding to the residual.
     std::size_t tensor_rank_  = 0;

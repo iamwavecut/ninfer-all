@@ -1884,7 +1884,8 @@ private:
                           std::span<const TokenId> penalized = {});
     void set_device_i32(Tensor& tensor, std::int32_t value);
     // Writes the adapter scales `prompt` runs under to the lane scales of the sequence's KV table
-    // row on every rank, ahead of its passes; a no-op without adapters.
+    // row on every rank, and its LoopCD-Hidden weight, ahead of its passes; a no-op without
+    // either.
     void write_lane_scales(const SequenceState& sequence, const PreparedPromptData& prompt);
     // Binds and uploads the loaded adapters and control vectors on every rank, before the graphs
     // that read them are captured.

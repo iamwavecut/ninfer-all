@@ -1040,7 +1040,8 @@ public:
           automatic_long_anchors(options.automatic_long_anchors),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
-          grafts(std::move(options.grafts)), steering(std::move(options.steering)) {
+          grafts(std::move(options.grafts)), steering(std::move(options.steering)),
+          loop_cd(options.loop_cd) {
         if (progress_anchor_tokens != 0 && progress_anchor_tokens < kMinimumProgressAnchorTokens) {
             throw std::invalid_argument("progress anchors need a stride of at least " +
                                         std::to_string(kMinimumProgressAnchorTokens) + " tokens");
@@ -1284,6 +1285,18 @@ public:
     std::uint32_t progress_anchor_tokens         = 0;
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
+    bool loop_cd = false;
+
+    // A chat prompt that does not start in reasoning runs without LoopCD-Hidden; its states differ
+    // from the same tokens' with it, so its cache identity does too. After assign_lora.
+    void assign_loop_cd(PreparedPromptData& prompt) const {
+        if (!loop_cd || prompt.starts_in_reasoning) { return; }
+        prompt.loop_cd_off = true;
+        // An odd constant mixed into the adapter identity (zero without adapters).
+        constexpr std::uint64_t kLoopCdOff = 0x9e3779b97f4a7c15ULL;
+        prompt.lora_key[0] ^= kLoopCdOff;
+        prompt.lora_key[1] ^= kLoopCdOff >> 1;
+    }
 
     // The request's adapter scales and their cache identity; before the prompt's block keys,
     // which carry that identity.
@@ -1569,6 +1582,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
         result.starts_in_reasoning = processed.starts_in_reasoning;
+        impl_->assign_loop_cd(result);
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
@@ -1602,6 +1616,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             messages, render_options(options, impl_->tool_call_syntax(), rendered_markers),
             control);
         result.starts_in_reasoning  = rendered.starts_in_reasoning;
+        impl_->assign_loop_cd(result);
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
             *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U);
@@ -1897,6 +1912,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.graft_frontier      = source.graft_frontier;
     data.lora_scales         = source.lora_scales;
     data.lora_key            = source.lora_key;
+    data.loop_cd_off         = source.loop_cd_off;
     // A later rewind at or after this one resumes from the end of this prompt.
     if (!generated.empty() && data.identity.reusable) {
         const auto frontier = static_cast<std::uint32_t>(count - 1U);

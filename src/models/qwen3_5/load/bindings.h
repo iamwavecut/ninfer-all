@@ -152,6 +152,11 @@ private:
 [[nodiscard]] StagePlan plan_stage_plan(std::uint32_t layers, const LoadOptions& options);
 // Every parameter a whole layer owns: what moves with it when the layer is placed on a stage.
 [[nodiscard]] std::vector<WeightId> layer_weights(const BlockWeights& block);
+// Every loop adapter parameter of stored layer `layer`: its mixer and low-rank updates, and the
+// entry's at the core's first layer.
+[[nodiscard]] std::vector<WeightId> loop_layer_weights(const LoopWeights& weights,
+                                                       const LoopConfig& loop,
+                                                       std::uint32_t layer);
 // Pinned residency keeps the tower in the page-locked Host block, one contiguous group per stage
 // (patch/position embedding, each layer, merger) in binding order.
 // `output_hidden` is the text model's hidden width, which the merger projects to.

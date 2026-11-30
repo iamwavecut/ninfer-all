@@ -238,7 +238,18 @@ needs only the checkpoint's configuration and tokenizer files here. PQ2_0 and PT
 ternary values and scales; PTQ1_0 packs them in 1.75 bits per weight instead of 2.125.
 
 A named source whose path ends in `.gguf` opens as a GGUF file; the recipe validates its header,
-tensor set and Hadamard metadata before reading anything.
+tensor set and Hadamard metadata before reading anything. Both Bonsai releases also take the
+looped Qwen3.8-27B adapter ([a loop adapter](#a-loop-adapter)).
+
+### A loop adapter
+
+A Qwen3.5-core dense model takes a recurrent-depth loop adapter as its `loop` component:
+`--components ...,loop --source loop=ADAPTER.safetensors` stores the adapter's tensors as
+published (FP32), with its metadata from the `.json` of the same name beside it, and the
+loader checks them against the model's geometry. `--mtp-hidden pre_norm` marks an MTP head that
+reads the last layer's residual before the final norm, as the Looped-Qwen3.8-27B release's
+calibrated head does (`--source mtp=model-mtp.safetensors`); the default, `final_norm`, is the base
+releases'. Commands and the published artifacts: [Looped Qwen3.8-27B](looped-qwen.md#converting).
 
 ### A mixed-precision Qwen3.8-27B GGUF
 
@@ -249,8 +260,10 @@ table, output head and, in an `-mtp` file, the MTP head keep their blocks: each 
 matching `gguf_*` format in the `gguf_blocks_v1` layout, so a row of the artifact is a row of the
 GGUF, byte for byte, and nothing is requantized. The one exception is the GDN controls
 (`ssm_alpha`, `ssm_beta`), which the Engine takes in BF16: an export that stores them as Q8_0
-blocks, as Underdog-Saluki's releases do, has their values rounded to BF16. An untied BF16 output
-head, which some community builds keep beside their blocks, is stored as `bf16` with the same
+blocks, as Underdog-Saluki's releases do, has their values rounded to BF16.
+`--source mtp=HEAD.safetensors` replaces the file's MTP head with another one, such as the looped
+release's calibrated head, whose projections take the official recipe's Q8 rows. An untied BF16
+output head, which some community builds keep beside their blocks, is stored as `bf16` with the same
 words; no other unquantized type is accepted. All eighteen `gguf_*` block types are supported:
 Q8_0, Q2_0, Q4_0, Q5_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL
 and IQ4_XS ([GGUF block formats](gguf.md)). The recipe undoes llama.cpp's Qwen3.5 exporter

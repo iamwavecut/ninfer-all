@@ -159,6 +159,17 @@ EngineOptions with_family_attention(EngineOptions options) {
         throw std::invalid_argument("--loop-kv applies to Inkling2ForCausalLM artifacts, the one "
                                     "family with a looped core");
     }
+    // Inkling 2 runs its release's passes; LoopCD-Hidden may guide its last.
+    if (inkling2 && options.loop_depth.passes != 0) {
+        throw std::invalid_argument("--loop-passes applies to Qwen3_5ForCausalLM artifacts with a "
+                                    "loop adapter; Inkling 2 runs its core three times");
+    }
+    if (!options.loop_depth.defaulted() && !inkling2 &&
+        own_family_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-passes, --loop-cd-omega and --loop-cd-ref apply to "
+                                    "Qwen3_5ForCausalLM artifacts with a loop adapter, the "
+                                    "LoopCD flags also to Inkling2ForCausalLM");
+    }
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(

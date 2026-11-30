@@ -4,6 +4,7 @@
 // the Engine options, the statistics and the model loaders share.
 
 #include <cstdint>
+#include <optional>
 
 namespace ninfer {
 
@@ -179,6 +180,34 @@ enum class LoopKvCache : std::uint8_t {
     LastFull,
     // LastFull, and the core's sliding-window layers share the last pass's ring the same way.
     LastAll,
+};
+
+// A recurrent-depth loop adapter's LoopCD-Hidden (the artifact's `loop` component): the state the
+// last pass's output is contrasted with (--loop-cd-ref).
+enum class LoopCdReference : std::uint8_t {
+    // The artifact's choice.
+    Artifact,
+    // The output of the pass before the last.
+    Previous,
+    // The output of the first pass.
+    First,
+};
+
+// How a Qwen3.5-core model with a loop adapter runs it: passes over the adapter's core layers and
+// LoopCD-Hidden's weight and reference. Unset values take the artifact's (--loop-passes,
+// --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD values only: unset, it runs without
+// LoopCD, and Artifact names its first pass.
+struct LoopDepthOptions {
+    // 0: the artifact's pass count; 1 runs the base model.
+    std::uint32_t passes = 0;
+    // Unset: the artifact's weight with three or more passes, 0 below.
+    std::optional<float> cd_omega;
+    LoopCdReference cd_reference = LoopCdReference::Artifact;
+
+    bool operator==(const LoopDepthOptions&) const = default;
+    [[nodiscard]] bool defaulted() const noexcept {
+        return passes == 0 && !cd_omega && cd_reference == LoopCdReference::Artifact;
+    }
 };
 
 } // namespace ninfer

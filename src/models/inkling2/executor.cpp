@@ -220,18 +220,19 @@ struct Spark {
 };
 
 // The residual states of a call: buffers of [T][H] FP32 rows, and which of them the blocks, the
-// current state, the prelude's output and the previous pass's states are.
+// current state, the prelude's output, the previous pass's states and LoopCD's reference pass's
+// (its current state and core blocks after the first) are.
 struct States {
     std::array<float*, kPool> buffers{};
-    std::vector<int> blocks, prelude_blocks, bank;
-    int cur = -1, prelude_cur = -1, bank_last = -1;
+    std::vector<int> blocks, prelude_blocks, bank, ref_blocks;
+    int cur = -1, prelude_cur = -1, bank_last = -1, ref_cur = -1;
 
     [[nodiscard]] bool used(int i) const {
         const auto in = [i](const std::vector<int>& list) {
             return std::find(list.begin(), list.end(), i) != list.end();
         };
-        return i == cur || i == prelude_cur || i == bank_last || in(blocks) ||
-               in(prelude_blocks) || in(bank);
+        return i == cur || i == prelude_cur || i == bank_last || i == ref_cur || in(blocks) ||
+               in(prelude_blocks) || in(bank) || in(ref_blocks);
     }
     [[nodiscard]] int acquire() const {
         for (int i = 0; i < kPool; ++i) {
@@ -360,6 +361,14 @@ struct Executor::Impl {
              options.draft_tokens + 1 > model.dflash2_config()->block_size)) {
             throw std::invalid_argument("inkling2 executor: DFlash2 drafting needs the model's "
                                         "drafter and 1 to its block less one drafts a round");
+        }
+        if (options.loop_cd_omega != 0.0F &&
+            (config.num_passes < 2 || options.loop_cd_reference + 1 >= config.num_passes)) {
+            throw std::invalid_argument(
+                config.num_passes < 2
+                    ? "Inkling 2: --loop-cd-omega needs a looped core; this model runs its layers "
+                      "once"
+                    : "inkling2 executor: LoopCD's reference is a pass before the last");
         }
         stream = device.stream;
         const int device_id = device.rank(0).device;
@@ -2956,14 +2965,43 @@ struct Executor::Impl {
         ra.mix.split = c.split;
         if (v + 1 < visits.size() && guesses(c, v + 1)) { guess(c, v + 1); }
         experts(lp, c, ra);
-        const bool last = v + 1 == visits.size();
-        if (last) {
+        const bool last     = v + 1 == visits.size();
+        const bool cd_end   = options.loop_cd_omega != 0.0F && config.core(vp.layer) &&
+                            vp.layer + 1 == config.core_end;
+        const bool contrast = cd_end && vp.pass + 1 == config.num_passes;
+        if (contrast) {
+            // LoopCD rewrites the states the next mix reads: that mix runs after it.
+        } else if (last) {
             ra.mix = output_mix_args(c);
         } else if (fuses_next(v)) {
             ra.mix         = attention_mix(c, v + 1);
             c.inputs_ready = true;
         }
         piece_residual(c, ra, nullptr);
+        if (cd_end && vp.pass == options.loop_cd_reference) {
+            s.ref_cur = s.cur;
+            s.ref_blocks.assign(s.blocks.begin() + std::ptrdiff_t(s.prelude_blocks.size() + 1),
+                                s.blocks.end());
+        }
+        if (contrast) {
+            kernels::LoopContrast lc;
+            lc.cur     = s.buffers[s.cur];
+            lc.ref_cur = s.buffers[s.ref_cur];
+            const std::size_t first = s.prelude_blocks.size() + 1;
+            for (std::size_t j = first; j < s.blocks.size(); ++j) {
+                lc.blocks[lc.count]     = s.buffers[s.blocks[j]];
+                lc.ref_blocks[lc.count] = s.buffers[s.ref_blocks.at(j - first)];
+                ++lc.count;
+            }
+            lc.tokens = t;
+            lc.hidden = hidden;
+            lc.omega  = options.loop_cd_omega;
+            kernels::loop_contrast(lc, stream);
+            // The coda's blocks may take the reference's states (stream-ordered after this).
+            s.ref_cur = -1;
+            s.ref_blocks.clear();
+            if (last) { kernels::mix(output_mix_args(c), stream); }
+        }
     }
 
     // A residual update of call c (ra.y the product, else ra's MoE output) and the mix ra carries:

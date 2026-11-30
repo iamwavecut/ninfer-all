@@ -5,6 +5,7 @@
 #include "models/qwen3_5/config.h"
 #include "ninfer/ops/linear_policy.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -124,6 +125,53 @@ struct HeadShareWeights {
     std::vector<std::uint64_t> rows;
 };
 
+// A loop adapter's parameters (TextConfig::loop), FP32 as stored. A low-rank update is a down
+// matrix [rank, inputs] and an up matrix [outputs, rank]; an attention query update's up matrix is
+// split into the query rows and the gate rows of each head. Gate tables hold one row per pass slot.
+enum class LoopLoraRole : std::uint8_t {
+    GdnQkv,
+    GdnA,
+    GdnB,
+    GdnOutput,
+    Query,
+    Key,
+    Value,
+    AttentionOutput,
+    MlpUp,
+    MlpDown,
+};
+inline constexpr std::size_t kLoopLoraRoles = 10;
+
+struct LoopLoraWeights {
+    WeightId down, up;
+    // Attention query updates only: the gate rows of up.
+    WeightId up_gate;
+    // Core layers only: [gate slots, rank] each.
+    WeightId pass_gate, remaining_gate;
+};
+
+struct LoopGateWeights {
+    WeightId base, pass, remaining;
+};
+
+struct LoopMixerWeights {
+    WeightId norm, down, up;
+    LoopGateWeights kappa, gamma;
+};
+
+struct LoopLayerWeights {
+    // Core layers only.
+    std::optional<LoopMixerWeights> mixer;
+    std::array<std::optional<LoopLoraWeights>, kLoopLoraRoles> lora;
+};
+
+struct LoopWeights {
+    WeightId state_norm, anchor_norm, down, up;
+    LoopGateWeights state_gate, mix_gate;
+    // Stored layers [core_begin, coda_end).
+    std::vector<LoopLayerWeights> layers;
+};
+
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
     WeightUseId output_head_use;
@@ -142,6 +190,10 @@ struct TextWeights {
     // Which stage's device holds each whole layer. The identity mapping for one device, which is
     // what keeps every consumer a no-op there; `--devices` adds stages.
     StagePlan stages{1};
+    // The loop adapter, with TextConfig::loop. `layers` above are the stored layers then. With
+    // tensor parallelism rank 0's copy, and rank_loop[r - 1] rank r's (bind_loop).
+    std::optional<LoopWeights> loop;
+    std::vector<LoopWeights> rank_loop;
 };
 
 struct MtpWeights {

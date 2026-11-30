@@ -35,7 +35,10 @@ rule, its report names the rule and the reason.
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU performance, with an
 optional layer pipeline across several GPUs on Linux. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. Native MoE routed experts may reside
+use the same architecture, binding and execution path.
+A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`): its core
+layers run one to eight passes a token, each pass's visits with keys, values and states of their own,
+with the adapter's low-rank updates and LoopCD-Hidden on the last pass. Native MoE routed experts may reside
 on the GPU, in pinned host memory, or in the artifact's files, brought into whole-layer device
 banks beside an optional persistent device cache (`--expert-residency host|disk`). Router and
 shared experts remain resident; the GPU runs all model arithmetic, including the MTP MoE, except
@@ -107,8 +110,9 @@ release's message blocks, reasoning and JSON tool-call blocks that the model ope
 one to 64 sequences in prompt chunks of 2048 tokens with its full-attention visits' KV in MXFP8
 (the default), `int8`, `rk8v4` or `rk4v4` planes or F16, the windowed rings F16, drafts with the
 release's DSpark drafter (the `dspark` component; without `--spec` while one request runs) or by
-context lookup, encodes images with the release's vision tower (the `vision` component; resident or
-streamed from pinned memory), and has no rotation scaling, video or pipeline stages; several GPUs
+context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-omega`), encodes
+images with the release's vision tower (the `vision` component; resident or streamed from pinned
+memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
 Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
 routed experts that the device cache lacks, CPU threads may compute a share from the host copy

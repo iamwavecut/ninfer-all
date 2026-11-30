@@ -38,6 +38,10 @@ struct RoundStateSpec {
     bool causal_scoring          = false;
     // The head's logits: FP32 where its format writes the unrounded sums, else BF16.
     DType logits_dtype = DType::BF16;
+    // LoopCD-Hidden (TextConfig::loop): its lanes (KV table rows) and a batched prefill's columns;
+    // zero lanes without.
+    std::uint32_t loop_lanes   = 0;
+    std::uint32_t loop_columns = 0;
 };
 
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
@@ -203,6 +207,8 @@ struct RoundStateLayout {
     TensorRegion logits;
     TensorRegion text_kv_table_row;
     TensorRegion backend_kv_table_row;
+    TensorRegion loop_lane_omega;
+    TensorRegion loop_column_rows;
     TensorRegion logprob_ids;
     TensorRegion logprob_values;
     TensorRegion logprob_lse;
@@ -370,6 +376,11 @@ struct RoundState {
     Tensor logits;
     Tensor text_kv_table_row;
     Tensor backend_kv_table_row;
+    // LoopCD-Hidden's weight of each lane, FP32 [lanes] by KV table row (a request writes its own
+    // when it starts: zero with thinking off), and I32 [columns], the row of each column of a
+    // batched prefill. Empty without LoopCD.
+    Tensor loop_lane_omega;
+    Tensor loop_column_rows;
     // The logprob records a round gathers when a request asks for them: I32 and FP32
     // [kLogprobTopK, rows] and FP32 [rows], rows covering the widest round's [width, batch]; the
     // gather runs while the I32 [1] flag is nonzero.

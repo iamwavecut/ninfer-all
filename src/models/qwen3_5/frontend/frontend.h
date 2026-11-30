@@ -61,6 +61,9 @@ struct FrontendOptions {
     // The loaded LoRA adapters and control vectors; null without either. A request's
     // PromptOptions::lora scales the adapters.
     std::shared_ptr<const Steering> steering;
+    // The model's loop adapter contrasts its last pass (LoopCD-Hidden): a chat prompt with
+    // thinking off runs without it (PreparedPromptData::loop_cd_off).
+    bool loop_cd = false;
 };
 
 struct FrontendResources;
