@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
+#include "core/graph_branch.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
 #include "core/weight.h"
@@ -346,8 +347,16 @@ private:
     // destination += up (g .* u[offset, offset + rank)) for one role's update.
     void loop_expand(const Tensor& u, std::int32_t offset, const LoopLora& lora, const Tensor& up,
                      Tensor& destination);
-    // An output projection's update: x += B (g .* A input).
-    void loop_output_update(const Tensor& input, const LoopLora& lora, Tensor& x);
+    // An output projection's update x += B (g .* A input): loop_output_begin() captures the
+    // product A input beside the projection, before it runs; loop_output_finish() joins the
+    // product and adds the update after it. A null role does nothing.
+    struct LoopOutput {
+        const LoopLora* lora = nullptr;
+        Tensor u;
+        GraphBranch branch;
+    };
+    [[nodiscard]] LoopOutput loop_output_begin(const Tensor& input, const LoopLora* lora);
+    void loop_output_finish(LoopOutput& update, Tensor& x);
     // A Dense FFN with the visit's updates of up and down, unfused (mlp_tail).
     void loop_mlp(const BlockParameters& weights, Tensor& x, Phase phase);
     // LoopCD-Hidden of the last pass's output against `reference`, by each column's lane
