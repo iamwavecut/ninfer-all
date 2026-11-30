@@ -33,6 +33,7 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
 #include "text/structured_output.h"
 
@@ -187,7 +188,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     models::flint::ExecutorOptions executor;
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
-    executor.cuda_graphs   = options.use_cuda_graph;
+    executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = dspine ? speculative.draft_tokens : lookup_drafts;
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;

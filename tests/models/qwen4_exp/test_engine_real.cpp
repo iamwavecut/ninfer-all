@@ -123,7 +123,7 @@ public:
 void sampling_test(const char* artifact) {
     for (bool graphs : {true, false}) {
         auto o = options(artifact, 1);
-        o.use_cuda_graph = graphs;
+        o.cuda_graph_mode = graphs ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
         ninfer::Engine engine(o);
         auto requests = cases();
         for (std::size_t c = 0; c < 5; ++c) {

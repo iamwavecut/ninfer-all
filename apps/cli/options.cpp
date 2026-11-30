@@ -236,6 +236,8 @@ std::string usage_text(const char* argv0) {
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs\n"
+           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
+           "                                Windows and WSL2, which decode eagerly by default\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -703,7 +705,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
             }
         } else if (product::switch_option(arg, "cuda-graph",
-                                          [&](bool on) { options.use_cuda_graph = on; })) {
+                                          [&](bool on) {
+                                              options.cuda_graph_mode =
+                                                  on ? CudaGraphMode::On : CudaGraphMode::Off;
+                                          })) {
         } else if (arg == "--gpu-clock-floor") {
             options.gpu_clock_floor_mhz = parse_u32(value(arg), "gpu-clock-floor");
             if (options.gpu_clock_floor_mhz == 0 || options.gpu_clock_floor_mhz > 5000) {

@@ -423,7 +423,8 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--vision-residency resident\|overlay\|cpu` | `overlay` keeps the Vision tower host-pinned and borrows device memory per image from the evictable text weight tail (no resident Vision cost; needs CUDA VMM); for Gemma 4 the tower's blocks stay pinned and stream through a two-block device window. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` encodes on CPU threads from host FP32 weights, with no device Vision memory and `--vision-max-merged` capped at 256 unless given. Qwen3.8-Flash-Next keeps its tower resident; DeepSeek-V4.1 keeps it resident or, with `overlay`, streams its blocks from pinned memory through a two-block device window, and refuses `cpu` ([DeepSeek-V4.1](deepseek-v41.md#images)) | `resident` |
 | `--vision-cpu` | `--vision` with `--vision-residency cpu` | off |
 | `--vision-max-merged N` | merged-token budget of one media item; larger media downscales at preprocessing. Gemma 4: the most soft tokens an image or video frame may take, rounded down to its budgets 70, 140, 280, 560, 1120 (an image takes 280, 70 with `detail: low` and this bound with `detail: high`; a video frame 70). DeepSeek-V4.1: the most prompt positions an image's span takes, at most the release's 1024 (a quarter with `detail: low`) | 16384 |
-| `--no-cuda-graph` | disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 64 MiB free for kernel loading instead of their 320 MiB graph reserve | graphs on |
+| `--no-cuda-graph` | disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 64 MiB free for kernel loading instead of their 320 MiB graph reserve | graphs on, except host or disk experts under WDDM |
+| `--cuda-graph` | CUDA Graph decode also where it is off by default: Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 with host or disk experts on Windows and under WSL2, where such graphs hung ([Windows](build-windows.md#build)) | see `--no-cuda-graph` |
 | `--gpu-clock-floor MHZ` | hold the graphics clock of the model's GPUs at MHZ or more while requests run and for 2 s after the last one (NVML locked clocks; an idle card then returns to the driver's clocks and idle power), so the stages of a layer pipeline do not wait at idle clocks (four RTX 3060 under Windows idled at 210 MHz between stages; two RTX 4090 under Linux kept their boost clocks without it, and decode stayed within 0.6 %). Giving the clocks back resets the cards' locked clocks, including a lock set before the start; a killed process leaves them locked until `nvidia-smi -rgc`. Needs administrator rights on Windows and root on Linux (a container usually lacks them); without them the start reports it and keeps the driver's clocks | off |
 | `--wddm-evictable-budget` | Windows builds: budget the KV cache against dedicated memory less the weights and a 512 MiB desktop floor, committing the device arenas at startup; another process taking memory can then slow generation | off |
 | `--chat-template FILE` | use a local Jinja template | artifact template |
@@ -677,7 +678,8 @@ while waiting.
 NINFER_CUDA_SYNC=blocking ./build/apps/ninfer models/qwen3_8_27b.ninfer --prompt "Hello"
 ```
 
-The Engine-ready log reports the selected mode. Empty or unrecognized values, or failure to apply
+The Engine-ready log reports the selected mode and the driver model (native Linux, WSL2, or WDDM
+with whether Windows' hardware-accelerated GPU scheduling is on). Empty or unrecognized values, or failure to apply
 the schedule, fail startup. This controls device scheduling (including stream synchronization);
 it does not override individual CUDA event creation flags.
 
@@ -690,8 +692,9 @@ server](serving.md#stop-the-server) shows the messages). `NINFER_DEVICE_STALL_SE
 limit in whole seconds, and `0` turns the waits' watch and the probes off. Below its first line the
 message lists every wait in progress (the thread, its seconds, the device and the kind of wait),
 each host service of host or disk experts (the sequences its device requested, it prepared and
-completed, the device retired and it released, and what it has done for how many seconds), and the
-driver model: native Linux, WSL2, or WDDM with whether Windows' hardware-accelerated GPU
+completed, the device retired and it released, and what it has done for how many seconds: the step
+of the request it serves and whether it copies by kernel or with the copy engine), and the driver
+model: native Linux, WSL2, or WDDM with whether Windows' hardware-accelerated GPU
 scheduling is on. Set the limit under tools that slow the device many times over, such as Nsight
 Compute and compute-sanitizer, where one wait can last minutes:
 

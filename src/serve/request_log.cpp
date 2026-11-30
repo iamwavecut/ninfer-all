@@ -814,7 +814,7 @@ std::string format_server_start_json(
         {"log_stats_interval_ms", options.log_stats_interval_ms},
         {"kv_cache", kv_cache_name(engine_options.kv_cache)},
         {"vision", engine_options.enable_vision},
-        {"cuda_graph", engine_options.use_cuda_graph},
+        {"cuda_graph", engine_options.cuda_graph_mode == ninfer::CudaGraphMode::On},
         {"lm_head_q4", engine_options.lm_head_q4},
         {"lm_head_q6", engine_options.lm_head_q6},
         {"embedding_q4", engine_options.embedding_q4},

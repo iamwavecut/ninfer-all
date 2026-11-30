@@ -93,7 +93,7 @@ Drafts use the optimized proposal head when the artifact stores one; `--lm-head-
 and `--full-draft-head` keeps the full output head. CUDA Graph decode is enabled by default. The
 reports' `decode_path` (`cuda_graph` or `eager`, after the speculative backend) and `use_cuda_graph`
 name the route the Engine ran, from `Engine::options()`: host or disk experts on Windows and WSL2
-decode eagerly even without `--no-cuda-graph`.
+decode eagerly unless `--cuda-graph` asks for graphs.
 
 `--expert-residency host|disk` keeps a MoE model's routed experts in pinned host memory or in the
 artifact's files, as the CLI does; `--expert-cache-mib` sizes the device expert cache, and

@@ -20,6 +20,7 @@ enum class VisionResidency : std::uint8_t;
 enum class EmbeddingResidency : std::uint8_t;
 enum class ExpertResidency : std::uint8_t;
 enum class ExpertDirect : std::uint8_t;
+enum class CudaGraphMode : std::uint8_t;
 enum class TensorAttention : std::uint8_t;
 enum class TensorParallelTransport : std::uint8_t;
 enum class TensorParallelPartials : std::uint8_t;

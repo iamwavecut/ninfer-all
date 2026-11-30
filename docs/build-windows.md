@@ -120,12 +120,15 @@ expert block is registered as mapped, and kernels read it at the device address 
 registered part: under WDDM that address may differ from the host's, and an RTX 4090 D faulted
 reading the host address. Native Qwen
 MoE, Gemma MoE, Flint, DeepSeek-V4.1-Flash and Inkling 2 with host or disk experts deliver the
-missing experts while a replayed graph waits for them on the device; on Windows and under WSL2
-their delivery runs every copy of a call and of the work after it (layer banks, promotions, the
-cache's rounds) as the same kernel, reading the pinned block at its device addresses, and they keep
-their CUDA Graphs (`NINFER_MISS_COPY_KERNEL` forces either copy here too). Without CUDA Graphs
-(`--no-cuda-graph`) only the host waits for their delivery, so it copies with the copy engine there
-(`NINFER_MISS_COPY_KERNEL=1` keeps the kernel). A decode or verification
+missing experts while a replayed graph waits for them on the device, and on Windows such graphs
+hung (below), so on Windows and under WSL2 these placements decode without CUDA Graphs unless
+`--cuda-graph` asks for them: only the host waits for the delivery, which copies with the copy
+engine (`NINFER_MISS_COPY_KERNEL=1` forces the kernel), and Gemma MoE, Flint, DeepSeek-V4.1-Flash
+and Inkling 2 keep 64 MiB free for kernel loading instead of their 320 MiB graph reserve. With
+`--cuda-graph` their delivery runs every copy of a call and of the work after it (layer banks,
+promotions, the cache's rounds) as the same kernel, reading the pinned block at its device addresses
+(`NINFER_MISS_COPY_KERNEL` forces either copy here too). What graphs gain over eager decode there
+has not been measured. A decode or verification
 call's launch is a grid of 32 blocks at the device's greatest stream priority; a prompt chunk's
 copies (its layer banks) run on an eighth of the device's multiprocessors, at least 4 blocks, so
 the chunk's kernels keep the rest. Forced on Linux with Inkling 2 Mini GSQ-RCO IQ2_S, host experts
@@ -151,8 +154,10 @@ with host experts served there with CUDA Graphs. Inkling 2 ran under Windows 11 
 delivery copied with the kernel. With the kernel's copies, Windows 11 users reported Inkling 2
 with host experts serving with CUDA Graphs on two RTX 5060 Ti, and the stall watch ending the
 first graph replays of Inkling 2 (`ninfer_bench`, host experts, an RTX 5070) and the CUDA Graphs'
-warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357); the
-[stall message](cli.md#device-stall-watch) names the state of each delivery.
+warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357), which is why
+those placements decode eagerly there by default. The [stall message](cli.md#device-stall-watch)
+names the step of each delivery's request and how it copies, and the Engine-ready log the driver
+model and Windows' hardware-accelerated GPU scheduling.
 A process started
 by a low-priority parent (a Task Scheduler task at its default priority, a service, some IDE
 terminals) inherits I/O priority Low, and Windows throttles its reads; the Engine raises such a

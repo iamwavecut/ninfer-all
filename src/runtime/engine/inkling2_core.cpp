@@ -35,6 +35,7 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
 #include "text/structured_output.h"
 
@@ -252,7 +253,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     models::inkling2::ExecutorOptions executor;
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
-    executor.cuda_graphs   = options.use_cuda_graph;
+    executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.kv_cache      = options.kv_cache;
     executor.loop_kv       = options.loop_kv;
     executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);

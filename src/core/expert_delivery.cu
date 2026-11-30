@@ -1729,6 +1729,12 @@ struct ExpertDelivery::Impl {
         if (options.cpu.balance) { split.computed(work_done, microseconds); }
     }
 
+    // The step of a request a stall message names (CudaHostHandshake::phase), with how this
+    // delivery copies: a service stuck outside its watched waits shows which CUDA work it began.
+    void step(const char* by_kernel, const char* by_engine) noexcept {
+        handshake->phase(copy_kernel ? by_kernel : by_engine);
+    }
+
     void serve(const CudaHostHandshake::Request& request) {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
@@ -1755,7 +1761,11 @@ struct ExpertDelivery::Impl {
         }
         delta.routes = routes;
         const bool wide = 2 * routes >= std::uint32_t(experts);
+        step("serving, copies by kernel: querying earlier copies' events",
+             "serving, copies by the copy engine: querying earlier copies' events");
         land(!wide);
+        step("serving, copies by kernel: assigning the call's experts",
+             "serving, copies by the copy engine: assigning the call's experts");
         ++stamp;
         for (int e = 0; e < experts; ++e) {
             const auto l = layer.lent_of[std::size_t(e)];
@@ -1877,17 +1887,27 @@ struct ExpertDelivery::Impl {
             if (timed) { record(copies_done, copies); }
             learn();
         };
+        step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
+             "serving, copies by the copy engine: reading the misses, issuing their copies, the "
+             "CPU share");
         if (layer.cpu && host_flag) {
             compute_cpu(li, cpu, request.width, needed, delta, issue);
         } else {
             issue();
         }
+        step("serving, copies by kernel: uploading the call's tables",
+             "serving, copies by the copy engine: uploading the call's tables");
         if (ranges_dirty) {
             transfer(copies, lent_ranges.p, host_ranges->data(), host_ranges->size(),
                      cudaMemcpyHostToDevice);
             ranges_dirty = false;
         }
         upload_tables();
+        step("serving, copies by kernel: launching the call's copy kernel",
+             "serving, copies by the copy engine: launching the call's copies");
+        launch(copies);
+        step("serving, copies by kernel: waiting for the call's copies",
+             "serving, copies by the copy engine: waiting for the call's copies");
         finish(copies);
         if (timed) {
             float milliseconds = 0;

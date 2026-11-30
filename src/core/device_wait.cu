@@ -212,14 +212,7 @@ void describe_stall(const Registry& watched, std::int64_t now) {
         std::fprintf(stderr, "ninfer:   host service of CUDA device %d, %s: %s\n", service.device,
                      last.c_str(), line.c_str());
     }
-    // No CUDA call: a stalled device may hold the driver's locks.
-#ifdef _WIN32
-    std::fprintf(stderr, "ninfer:   driver model: WDDM, hardware-accelerated GPU scheduling %s\n",
-                 gpu_scheduling());
-#else
-    std::fprintf(stderr, "ninfer:   driver model: %s\n",
-                 ::access("/dev/dxg", F_OK) == 0 ? "WSL2 (WDDM)" : "native Linux");
-#endif
+    std::fprintf(stderr, "ninfer:   driver model: %s\n", driver_model_description().c_str());
 }
 
 [[noreturn]] void end_waiting_process(const Registry& watched, const DeviceWaitState& state,
@@ -559,6 +552,14 @@ cudaError_t unregister_host_memory(void* memory) noexcept {
 cudaError_t launch_graph(cudaGraphExec_t graph, cudaStream_t stream) noexcept {
     const DeviceWaitScope scope("a CUDA Graph launch");
     return cudaGraphLaunch(graph, stream);
+}
+
+std::string driver_model_description() {
+#ifdef _WIN32
+    return std::string("WDDM, hardware-accelerated GPU scheduling ") + gpu_scheduling();
+#else
+    return ::access("/dev/dxg", F_OK) == 0 ? "WSL2 (WDDM)" : "native Linux";
+#endif
 }
 
 void note_host_service_progress(int device) noexcept {

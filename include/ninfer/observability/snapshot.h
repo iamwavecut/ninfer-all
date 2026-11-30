@@ -329,6 +329,8 @@ struct LoadSummary {
     std::string architecture;
     std::string model_name;
     std::string cuda_sync_mode;
+    // How the process reaches its GPUs: WDDM with Windows' GPU scheduling, WSL2 or native Linux.
+    std::string driver_model;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
     // SHA-256 (hex) over the control vectors every request runs with (EngineOptions::
