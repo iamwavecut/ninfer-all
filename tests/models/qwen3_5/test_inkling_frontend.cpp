@@ -776,11 +776,7 @@ void test_tool_calls() {
         // repaired and accepted, including when  is omitted.
         std::string streamed;
         const auto terminal = run(open +
-                                  R"({"name":"ask_user","args":{"message":"How should per-call LLM)
-                                  R"(selection work?","requestedSchema":{"properties":{"scope":{"oneOf":[{"const":)
-                                  R"("param","title":"Per-call parameter"},{"const":"env","title":"Per-call)
-                                  R"(parameter + settings.yaml"}]},"scope_detail":{"type":"string","title":"Allow)
-                                  R"(per-model selection?"}}})" +
+                                  R"({"name":"ask_user","args":{"message":"How should per-call LLM selection work?","requestedSchema":{"properties":{"scope":{"oneOf":[{"const":"param","title":"Per-call parameter"},{"const":"env","title":"Per-call parameter + settings.yaml"}]},"scope_detail":{"type":"string","title":"Allow per-model selection?"}}}})" +
                                   close,
                                   streamed);
         expect(terminal.tool_calls.size() == 1, "recovered nested call");
@@ -795,7 +791,7 @@ void test_tool_calls() {
         // End-of-generation closes a call missing both  and trailing braces.
         std::string streamed;
         auto terminal = run(open +
-                            R"({"name":"get_weather","args":{"city":"Lima"})",
+                            "{\"name\":\"get_weather\",\"args\":{\"city\":\"Lima\"}",
                             streamed);
         expect(terminal.tool_calls.size() == 1 && streamed.empty() &&
                    terminal.tool_calls[0].name == "get_weather",
@@ -810,8 +806,8 @@ void test_tool_calls() {
                    terminal.diagnostics.forced_call_closed,
                "forced call closed by the decoder");
         streamed.clear();
-        terminal = run(R"({"name":"get_)", streamed, "get_weather");
-        expect(terminal.tool_calls.empty() && streamed == R"({"name":"get_)",
+        const auto failed = run(R"({"name":"get_)", streamed, "get_weather");
+        expect(failed.tool_calls.empty() && streamed == R"({"name":"get_)",
                "a failed forced call returns only the model's bytes: " + streamed);
     }
 }
