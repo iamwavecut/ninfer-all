@@ -375,6 +375,9 @@ int main() {
     failures += selection_case(5, 512, 2047);
     failures += selection_case(5, 700, 2400, true);
     failures += selection_case(128, 700, 2400, true);
+    // Ties kept across the selection's per-warp segments, and a row that ends mid-warp.
+    failures += selection_case(5, 2048, 9000, true);
+    failures += selection_case(1, 8191, 40000);
     failures += selection_case(128, 8192, 32700);
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
