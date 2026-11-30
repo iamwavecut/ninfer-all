@@ -521,7 +521,19 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         layout = inspect_prompt_layout(output, media);
     }
     RenderedChat result;
-    result.starts_in_reasoning          = layout.starts_in_reasoning;
+    result.starts_in_reasoning = layout.starts_in_reasoning;
+    // Inkling decides itself whether to think, at every effort (its effort 0 may still open a
+    // thinking block). Flint and Gemma 4 open their reasoning in a new turn while the template
+    // has thinking on: Flint's has no switch (thinking off closes an empty block), Gemma's
+    // thinks only when asked.
+    const bool new_turn = !continuation && options.add_generation_prompt;
+    if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
+        result.model_opens_reasoning = true;
+    } else if (options.tool_call_syntax == ToolCallSyntax::Flint) {
+        result.model_opens_reasoning = new_turn && context.value("enable_thinking", true);
+    } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {
+        result.model_opens_reasoning = new_turn && context.value("enable_thinking", false);
+    }
     result.media_placeholders           = layout.media_placeholders;
     result.rewrite_execution_boundaries = layout.execution_boundaries;
     result.message_boundaries.resize(messages.size() + 1);

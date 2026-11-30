@@ -483,6 +483,54 @@ void test_thinking_control() {
     }
 }
 
+// Commits `tokens` one at a time: '1' where the session reports its reasoning closed after a
+// token, '0' where not.
+std::string closed_after(auto& session, const std::vector<ninfer::TokenId>& tokens) {
+    std::string closed;
+    for (const ninfer::TokenId token : tokens) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        closed += session.reasoning_closed() ? '1' : '0';
+    }
+    return closed;
+}
+
+// Flint opens <think> itself while thinking is on, and post-thinking sampling switches at its
+// </think>, or at the first answer byte when it answers without reasoning (a line break is not
+// one).
+void test_reasoning_closed() {
+    const auto frontend = flint_frontend();
+    const auto input    = [](std::optional<bool> thinking) {
+        ninfer::PromptInput prompt;
+        prompt.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+        prompt.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        prompt.options.enable_thinking = thinking;
+        return prompt;
+    };
+    const auto prompt = frontend.prepare(input(std::nullopt));
+    expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
+           "Flint opens its reasoning itself while thinking is on");
+    expect(!frontend.prepare(input(false)).summary().model_opens_reasoning,
+           "thinking off closes an empty block in the prompt");
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        auto tokens = tokens_of({kThinkOpenId}, "ab");
+        tokens.push_back(kThinkCloseId);
+        tokens.push_back('O');
+        const std::string closed = closed_after(session, tokens);
+        expect(closed == "00011", "</think> closes the reasoning: " + closed);
+    }
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        const std::string closed = closed_after(session, tokens_of({}, "\nHi"));
+        expect(closed == "011", "an answer without reasoning closes at its first byte: " + closed);
+    }
+}
+
 // A call the model opens before </think>: with tools declared the call ends the reasoning, as
 // </think> would, and becomes a structured call; without tools its markup stays in the reasoning.
 void test_call_in_open_thought() {
@@ -538,6 +586,7 @@ int main() {
         test_chat_template();
         test_tool_calls();
         test_thinking_control();
+        test_reasoning_closed();
         test_call_in_open_thought();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

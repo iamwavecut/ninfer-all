@@ -129,6 +129,8 @@ struct RenderedChat {
     std::string text;
     std::vector<text::ByteSpan> literal_spans;
     bool starts_in_reasoning = false;
+    // PromptSummary::model_opens_reasoning: the model opens its reasoning itself after this prompt.
+    bool model_opens_reasoning = false;
     std::vector<MediaPlaceholderByteSpec> media_placeholders;
     std::vector<MediaTokenRunByteSpec> media_token_runs;
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;

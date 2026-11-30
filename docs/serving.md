@@ -2921,8 +2921,12 @@ it would otherwise make. The request log records the resolved value.
 
 A thinking request samples its reasoning and its answer with one preset. Post-thinking sampling
 switches the device sampler once, at the first decode round after the model closes its reasoning
-block, to a second preset: the thinking preset with temperature `0.2`. Tokens that a speculative
-round accepts together with the close keep the reasoning sampler. It is off by default. The server enables
+block, to a second preset: the thinking preset with temperature `0.2`. A model that opens its
+reasoning itself (Inkling 2, and Flint and Gemma 4 while thinking is on) switches when it closes its
+first reasoning block, or at its first answer byte when it answers without reasoning. Gemma 4,
+Flint, Inkling 2, DeepSeek-V4.1 and Qwen3.8-Flash-Next decode such a request without drafts until
+the switch; on the other models, tokens that a speculative round accepts together with the close
+keep the reasoning sampler. It is off by default. The server enables
 it for every thinking request with `--post-thinking` or any `--post-thinking-*` override; a single
 request enables it with a `post_thinking` object on Chat Completions, Responses or Messages:
 
@@ -2934,7 +2938,8 @@ The object accepts `temperature` (`0` or more), `top_p`, `top_k`, `min_p`,
 `presence_penalty`, `frequency_penalty` and `seed`; an empty object selects the preset. Request
 fields override the server's post-thinking flags, omitted fields come from the preset, an omitted
 seed continues the request's seed, and `--greedy` forces temperature `0` in both phases. A request
-without thinking, or one whose reasoning never closes, keeps its original sampler. The JSONL
+without thinking (a raw completion prompt included), or one whose reasoning never closes, keeps its
+original sampler. The JSONL
 `request_done` record reports `post_thinking_sampling` when the switch happened.
 
 For `C=--max-concurrency` and `H=--device-state-slots`, total Device StateImage capacity is `C+H`:

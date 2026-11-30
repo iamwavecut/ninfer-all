@@ -105,6 +105,19 @@ int main() {
                       }),
                       "non-finite sampling override was accepted");
 
+    // Every model's post-thinking preset is its thinking preset with temperature 0.2, also for the
+    // families whose thinking and non-thinking presets are one.
+    for (const Architecture architecture :
+         {Architecture::Qwen3_5, Architecture::Qwen3_5Moe, Architecture::Qwen4Exp,
+          Architecture::Gemma4, Architecture::Flint, Architecture::DeepSeekV41,
+          Architecture::Inkling2}) {
+        const auto defaults             = default_sampling(architecture);
+        ninfer::SamplingPreset expected = defaults.thinking;
+        expected.temperature            = 0.2F;
+        failures += check(same_preset(defaults.post_thinking, expected),
+                          "post-thinking preset is not the thinking preset at temperature 0.2");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -339,10 +339,11 @@ struct HeldEngine {
     std::shared_ptr<void> clock_floor;
 };
 
+// `reasoning`: the reply may reason, so post-thinking sampling applies (PreparedPrompt::Impl).
 // `gumbel`: EngineOptions::gumbel_sampling.
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options,
-                                                        bool gumbel) {
+                                                        SamplingMode mode, bool reasoning,
+                                                        RequestOptions options, bool gumbel) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -361,7 +362,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.sampling =
         runtime::resolve_sampling(defaults, mode, options.execution.sampling);
     resolved.execution.sampling.gumbel = gumbel;
-    if (mode == SamplingMode::Thinking && options.execution.post_thinking_sampling) {
+    if (reasoning && options.execution.post_thinking_sampling) {
         SamplingOverrides post_thinking = *options.execution.post_thinking_sampling;
         if (!post_thinking.seed) { post_thinking.seed = resolved.execution.sampling.seed; }
         resolved.execution.post_thinking_sampling =
@@ -410,11 +411,15 @@ public:
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
          models::qwen3_5::PreparedPrompt prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
+          reasoning(summary.starts_in_reasoning || summary.model_opens_reasoning),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
+    // The reply may reason: the prompt opens the reasoning or leaves it to the model. Only then
+    // does post-thinking sampling apply; a raw token prompt does neither.
+    bool reasoning = false;
     models::qwen3_5::PreparedPrompt value;
 };
 
@@ -1042,8 +1047,9 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     auto prepared      = impl_->frontend().prepare(std::move(input), control);
     PromptSummary info = prepared.summary();
-    const SamplingMode sampling_mode =
-        info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
+    const SamplingMode sampling_mode = info.starts_in_reasoning || info.model_opens_reasoning
+                                           ? SamplingMode::Thinking
+                                           : SamplingMode::NonThinking;
     if (info.prompt_tokens > impl_->capacity()) {
         throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
     }
@@ -1207,6 +1213,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
         }
         Resolved entry{.options = resolve_request_options(impl_->sampling_defaults,
                                                           submission.prompt.impl_->sampling_mode,
+                                                          submission.prompt.impl_->reasoning,
                                                           std::move(submission.options),
                                                           impl_->options.gumbel_sampling)};
         entry.sampling        = entry.options.execution.sampling;
@@ -1315,6 +1322,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     prompts.reserve(branches.size());
     auto read         = std::make_shared<std::vector<runtime::ReadBranch>>(branches.size());
     SamplingMode mode = SamplingMode::Thinking;
+    bool reasoning    = false;
     for (std::size_t index = 0; index < branches.size(); ++index) {
         GenerationBranch& branch = branches[index];
         if (branch.prompt.impl_ == nullptr) {
@@ -1329,7 +1337,10 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
                                context_capacity_error(branch.prompt.impl_->summary.prompt_tokens,
                                                       impl_->options.max_context));
         }
-        if (index == 0) { mode = branch.prompt.impl_->sampling_mode; }
+        if (index == 0) {
+            mode      = branch.prompt.impl_->sampling_mode;
+            reasoning = branch.prompt.impl_->reasoning;
+        }
         (*read)[index].readout_tokens = std::move(branch.readout_tokens);
         prompts.push_back(std::move(branch.prompt.impl_->value));
     }
@@ -1343,7 +1354,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     }
     options.execution.speculative_drafting = false;
     runtime::ResolvedRequestOptions resolved =
-        resolve_request_options(impl_->sampling_defaults, mode, std::move(options),
+        resolve_request_options(impl_->sampling_defaults, mode, reasoning, std::move(options),
                                 impl_->options.gumbel_sampling);
     const ResolvedSamplingParameters sampling = resolved.execution.sampling;
     if (sampling.temperature > 0.0F || sampling.presence_penalty != 0.0F ||
