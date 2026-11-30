@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <map>
 #include <memory>
@@ -211,6 +212,43 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         }
         return records;
     };
+    // Runs `requests` as generations, a lane's worth (--max-concurrency) at a time, each window
+    // submitted as one group, and returns their outcomes in order.
+    const auto run_generations = [&](std::span<const GenerationRequest> requests) {
+        std::vector<GenerationOutcome> outcomes;
+        outcomes.reserve(requests.size());
+        const std::size_t lanes =
+            std::max<std::size_t>(1, static_cast<std::size_t>(service.options().max_concurrency));
+        for (std::size_t begin = 0; begin < requests.size();) {
+            const std::size_t end = std::min(begin + lanes, requests.size());
+            std::vector<StagedRequest> staged;
+            for (std::size_t index = begin; index < end; ++index) {
+                staged.push_back(service.stage(requests[index], GenerationConsumerMode::Aggregate,
+                                               {.phase_timings = true}, cancelled, read_cache));
+            }
+            std::vector<PreparedRequest> batch = service.submit_group(std::move(staged));
+            std::vector<std::shared_ptr<RequestLifecycle>> lifecycles;
+            for (std::size_t offset = 0; offset < batch.size(); ++offset) {
+                lifecycles.push_back(begin_request(make_request_log_context(
+                    ++request_seq_, protocol, requests[begin + offset], metadata, batch[offset])));
+            }
+            for (std::size_t offset = 0; offset < batch.size(); ++offset) {
+                GenerationOutcome outcome;
+                try {
+                    outcome = service.run(batch[offset], nullptr, cancelled);
+                } catch (const ApiException& exception) {
+                    lifecycles[offset]->failure(make_generation_request_failure(exception.error()));
+                    throw;
+                }
+                lifecycles[offset]->done(outcome);
+                input_tokens += outcome.prompt_tokens;
+                output_tokens += outcome.completion_tokens;
+                outcomes.push_back(std::move(outcome));
+            }
+            begin = end;
+        }
+        return outcomes;
+    };
     // The reads of the questions `which` names, in order, and the first read of each.
     const auto reads_of = [&](std::span<const std::size_t> which, std::vector<std::size_t>& first) {
         std::vector<BranchRead> reads;
@@ -340,6 +378,65 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
             for (BranchRead& read : alone) { read.memo = false; }
             const std::vector<ninfer::TokenLogprob> again = run_reads(alone);
             answers[q]                                    = answer_of(q, again, 0);
+        }
+        // An answer still below reasoning_margin is asked again with thinking on: the model
+        // reasons about the question, and its labels are read exactly at the first token after
+        // the reasoning, a read that continues the question's prompt by the generated tokens up
+        // to the answer. A reasoning that reaches no answer leaves the answer as it was.
+        std::vector<std::size_t> uncertain;
+        for (std::size_t q = 0; q < request.questions.size(); ++q) {
+            if (answers[q].margin < request.reasoning_margin) { uncertain.push_back(q); }
+        }
+        if (!uncertain.empty()) {
+            std::vector<GenerationRequest> reasoning;
+            reasoning.reserve(uncertain.size());
+            for (const std::size_t q : uncertain) {
+                reasoning.push_back(
+                    make_decision_reasoning(request, request.questions[q], conversation_read));
+            }
+            const std::vector<GenerationOutcome> thought = run_generations(reasoning);
+            std::vector<GenerationRequest> reasoned;
+            reasoned.reserve(uncertain.size());
+            std::vector<BranchRead> after;
+            // Per question that reached an answer: its first read, its index in `uncertain`
+            // and how many generated tokens came before the answer.
+            std::vector<std::size_t> after_first;
+            std::vector<std::size_t> after_of;
+            std::vector<std::size_t> before_answer;
+            for (std::size_t k = 0; k < uncertain.size(); ++k) {
+                const std::size_t q = uncertain[k];
+                const std::optional<std::size_t> end =
+                    decision_reasoning_end(thought[k].tokens, thought[k].content_logprobs);
+                if (!end) { continue; }
+                reasoned.push_back(
+                    make_decision_reasoned_read(reasoning[k], nodes[q].front().readout));
+                after_first.push_back(after.size());
+                after_of.push_back(k);
+                before_answer.push_back(*end);
+                const auto reasoning_tokens = std::span(thought[k].tokens).first(*end);
+                for (const DecisionReadNode& node : nodes[q]) {
+                    std::vector<ninfer::TokenId> continuation(reasoning_tokens.begin(),
+                                                              reasoning_tokens.end());
+                    continuation.insert(continuation.end(), node.continuation.begin(),
+                                        node.continuation.end());
+                    after.push_back(BranchRead{.request      = &reasoned.back(),
+                                               .continuation = std::move(continuation),
+                                               .readout      = node.readout});
+                }
+            }
+            if (!after.empty()) {
+                const std::vector<ninfer::TokenLogprob> read_after = run_reads(after);
+                for (std::size_t r = 0; r < after_of.size(); ++r) {
+                    const std::size_t k     = after_of[r];
+                    const std::size_t q     = uncertain[k];
+                    DecisionAnswer answer   = answer_of(q, read_after, after_first[r]);
+                    answer.reasoned         = true;
+                    answer.reasoning_tokens = static_cast<std::uint32_t>(before_answer[r]);
+                    answer.one_pass_probabilities = std::move(answers[q].probabilities);
+                    answer.one_pass_margin        = answers[q].margin;
+                    answers[q]                    = std::move(answer);
+                }
+            }
         }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());

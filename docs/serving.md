@@ -1941,7 +1941,7 @@ own visibility threshold. `/v1/decisions` keeps its existing choice/predicate/sc
 
 ### Read configuration and responses
 
-Four fields change how the questions are asked, in both endpoints:
+Five settings change how the questions are asked, in both endpoints:
 
 - `conversation`: an OpenAI chat completion request body (`messages`, and `tools` and
   `chat_template_kwargs` as the agent sent them). Its messages come first, rendered as that
@@ -1961,20 +1961,32 @@ Four fields change how the questions are asked, in both endpoints:
 - `recheck_margin` (0 to 1, default 0): an answer whose `margin` lies below it is read again alone,
   outside any shared pass, and that read is its answer, so near ties do not depend on what else ran
   with them.
+- `reasoning_margin` (0 to 1, default 0) with `reasoning_budget` (1 to 65,536 tokens, default
+  1,024): an answer whose `margin` still lies below `reasoning_margin` after any recheck is asked
+  again with thinking on. The model reasons about the same question greedily in up to
+  `reasoning_budget` tokens (the family's control span closes a reasoning cut short), and the
+  labels are read exactly at the first token of the answer that follows, which becomes the answer:
+  a read whose prompt is the question's, continued by the generated tokens up to that answer.
+  `diagnostics.<id>.reasoning` then holds `tokens` (those generated before the answer),
+  `one_pass_probabilities` (the answer without reasoning, in the question's option order) and
+  `one_pass_margin`, from which a client can mix the two. A reasoning that reaches no answer leaves
+  the answer as it was. Each such question costs a generation and a read; a lane's worth
+  (`--max-concurrency`) of the generations run at once.
 
 The response holds `answers` by question id: a `choice` with the most likely option, its
 `probabilities` by option (summing to 1) and `confidence`; a `noul` with `noul` (the probability of
 yes) and the same `probabilities` and `confidence`; a `score` with `score` (the expected level index,
 weighted by probability), the `legend` and `probabilities` by level index, and `confidence`. Every
 choice/noul/score answer also carries `margin`, its most likely option's probability less the
-second's, by which a client can send a near tie on to a generation with reasoning. Probabilities are the softmax over
+second's, by which `reasoning_margin` or a client sends a near tie on to reasoning. Probabilities are the softmax over
 the labels; `confidence` is the chosen label's probability over
 the whole vocabulary, its share of the labels times `diagnostics.<id>.label_mass`, the probability
 the model put on the labels at all. `diagnostics.<id>.argmax_is_label` says whether the model's most
 likely token was one of the labels, and `readout` whether the labels were read exactly (`exact`) or
 from the top alternatives (`top_k`, where a label outside them counts as likely as the least likely
 alternative, its upper bound). `usage.input_tokens` sums the prompts of every read and
-`output_tokens` counts one token per label read (including subsequent digits and optional rechecks).
+reasoning, and `output_tokens` counts one token per label read (including subsequent digits and
+optional rechecks) and every token a reasoning generated.
 The probabilities are those of a general chat model
 under this prompt, not calibrated to any data. The Qwen3.5 family reads them from FP32 logits; the
 other families' head logits are BF16, so two options such a model scores within one BF16 step (about

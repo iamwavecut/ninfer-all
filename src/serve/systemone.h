@@ -13,6 +13,7 @@
 #include "serve/request_json.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -32,6 +33,12 @@ inline constexpr std::size_t kMaximumDecisionLevels    = 10;
 inline constexpr std::size_t kMaximumDecisionIdLength  = 100;
 // Each read's request holds its own copy of the media's bytes: their size times the reads.
 inline constexpr std::size_t kMaximumDecisionMediaCopies = std::size_t{512} << 20;
+// Tokens of reasoning a question asked again with thinking on may take (reasoning_budget).
+inline constexpr std::uint32_t kDefaultDecisionReasoningBudget = 1024;
+inline constexpr std::uint32_t kMaximumDecisionReasoningBudget = 65536;
+// Output tokens such a question may take past its reasoning budget: the family's control span
+// that closes reasoning cut short, the answer block's opening and the label.
+inline constexpr std::uint32_t kDecisionReasoningSlack = 64;
 
 enum class DecisionDialect { SystemOne, OpenAI };
 
@@ -91,6 +98,11 @@ struct DecisionRequest {
     // An answer whose margin lies below this is read again alone, outside any shared pass, so
     // near ties do not depend on what else ran with them; 0 reads every answer once.
     double recheck_margin = 0.0;
+    // An answer whose margin (after any recheck) lies below this is asked again with thinking on:
+    // the model reasons about the question in up to `reasoning_budget` tokens, and its labels are
+    // read exactly at the first token after the reasoning. 0 reasons about none.
+    double reasoning_margin        = 0.0;
+    std::uint32_t reasoning_budget = kDefaultDecisionReasoningBudget;
 };
 
 // Strict: unknown fields are refused. Images come as data URLs or HTTP(S) URLs, videos as data
@@ -156,6 +168,12 @@ struct DecisionAnswer {
     // The most likely option's probability less the second's: a client escalates an answer below
     // its own threshold (to a generation with reasoning, for example).
     double margin = 0.0;
+    // Read after reasoning (DecisionRequest::reasoning_margin): the tokens the model generated
+    // before the answer, and the answer read without reasoning, which this one replaced.
+    bool reasoned                  = false;
+    std::uint32_t reasoning_tokens = 0;
+    std::vector<double> one_pass_probabilities;
+    double one_pass_margin = 0.0;
 };
 
 // The answer of one read from its first token's record, `label_tokens` aligned with
@@ -169,6 +187,30 @@ struct DecisionAnswer {
 [[nodiscard]] DecisionAnswer read_decision(std::span<const ninfer::TokenLogprob* const> records,
                                            std::span<const DecisionReadNode> nodes,
                                            const DecisionLabels& labels);
+
+// The request that asks `question` again with thinking on (DecisionRequest::reasoning_margin):
+// make_decision_read's prompt, reasoning greedily in up to the request's reasoning_budget tokens
+// (the family's control span closes reasoning cut short), and the content tokens' records, by
+// which decision_reasoning_end finds where the answer starts. It reads out no labels: its first
+// token is reasoning.
+[[nodiscard]] GenerationRequest make_decision_reasoning(const DecisionRequest& request,
+                                                        const DecisionQuestion& question,
+                                                        const GenerationRequest* conversation =
+                                                            nullptr);
+
+// The read of the labels after that reasoning: `reasoning`'s prompt, which a BranchRead continues
+// by the generated tokens up to the answer, one token with `label_tokens` read out exactly.
+[[nodiscard]] GenerationRequest make_decision_reasoned_read(const GenerationRequest& reasoning,
+                                                            std::vector<ninfer::TokenId>
+                                                                label_tokens);
+
+// How many of the reasoning request's `generated` tokens come before its answer: those before
+// the first content token whose text is not only white space. `content`, the content tokens'
+// records, is the last run of `generated` that equals them (stop and closing tokens may follow).
+// nullopt when there is no such token: the reasoning reached no answer.
+[[nodiscard]] std::optional<std::size_t>
+decision_reasoning_end(std::span<const ninfer::TokenId> generated,
+                       std::span<const ninfer::TokenLogprob> content);
 
 // Runoff's first step, Consider: the request that judges `option` of `question` alone, a noul
 // read whose labels are decision_labels of a noul.

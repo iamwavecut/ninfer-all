@@ -507,6 +507,119 @@ void responses() {
            "OpenAI's diagnostics in question order");
 }
 
+// reasoning_margin: the fields, the request that reasons about a question, the read after the
+// reasoning, where the answer starts among the generated tokens, and what the response reports.
+void reasoning() {
+    const DecisionRequest plain = parse_systemone_request(RequestJson::parse(kSystemOne));
+    expect(plain.reasoning_margin == 0.0 &&
+               plain.reasoning_budget == kDefaultDecisionReasoningBudget,
+           "no reasoning unless asked, a default budget");
+    const DecisionRequest asked = parse_systemone_request(RequestJson::parse(
+        R"({"state": "s", "reasoning_margin": 0.4, "reasoning_budget": 256,
+            "questions": {"q": {"type": "noul", "instructions": "i"}}})"));
+    expect(close_to(asked.reasoning_margin, 0.4) && asked.reasoning_budget == 256,
+           "System One's reasoning margin and budget");
+    const DecisionRequest openai = parse_decisions_request(RequestJson::parse(
+        R"({"input": "s", "reasoning_margin": 1, "reasoning_budget": 65536,
+            "questions": [{"type": "predicate", "instructions": "i"}]})"));
+    expect(close_to(openai.reasoning_margin, 1.0) && openai.reasoning_budget == 65536,
+           "OpenAI's dialect takes them too");
+    // The parameter a System One request with `field` set is refused for.
+    const auto refused = [](const std::string& field) {
+        const std::string body = R"({"state": "s", )" + field +
+                                 R"(, "questions": {"q": {"type": "noul", "instructions": "i"}}})";
+        return systemone_refusal(body.c_str()).param;
+    };
+    for (const char* value : {"1.5", "-0.1", "\"0.2\""}) {
+        expect(refused(std::string(R"("reasoning_margin": )") + value) == "reasoning_margin",
+               "a reasoning margin outside 0 to 1 is refused");
+    }
+    for (const char* value : {"0", "65537", "2.5", "true"}) {
+        expect(refused(std::string(R"("reasoning_budget": )") + value) == "reasoning_budget",
+               "a reasoning budget outside 1 to 65536 tokens is refused");
+    }
+    expect(decisions_refusal(R"({"input": "s", "reasoning_budget": -1,
+                                 "questions": [{"type": "predicate", "instructions": "i"}]})")
+                   .param == "reasoning_budget",
+           "OpenAI's dialect refuses it too");
+
+    DecisionRequest request             = parse_systemone_request(RequestJson::parse(kSystemOne));
+    request.reasoning_budget            = 300;
+    const DecisionQuestion& team        = request.questions[0];
+    const GenerationRequest read        = make_decision_read(request, team, {65, 66});
+    const GenerationRequest reasons     = make_decision_reasoning(request, team);
+    const auto system_text = [](const GenerationRequest& r) {
+        return r.messages.at(0).content.at(0).text;
+    };
+    expect(reasons.messages.size() == read.messages.size() &&
+               system_text(reasons) == system_text(read) && user_text(reasons) == user_text(read),
+           "the reasoning asks the read's question in the read's words");
+    expect(reasons.enable_thinking == true && reasons.thinking_budget == 300u &&
+               reasons.max_tokens == 300 + static_cast<int>(kDecisionReasoningSlack) &&
+               reasons.logprobs && reasons.readout_tokens.empty() && !reasons.raw_output &&
+               !reasons.open_answer && reasons.speculative_drafting &&
+               reasons.sampling.temperature == 0.0,
+           "it reasons greedily within the budget and keeps its content tokens' records");
+    GenerationRequest chat;
+    ChatTurn said;
+    said.role = ninfer::ChatRole::User;
+    said.content.push_back(ContentPart{.kind = ContentKind::Text, .text = "An agent's turn"});
+    chat.messages.push_back(std::move(said));
+    chat.chat_template_kwargs_json = R"({"enable_thinking": false, "custom": 1})";
+    const GenerationRequest about  = make_decision_reasoning(request, team, &chat);
+    const Json kwargs              = Json::parse(about.chat_template_kwargs_json);
+    expect(!kwargs.contains("enable_thinking") && kwargs["custom"] == 1 &&
+               resolve_prompt_semantics(about, ServeOptions{}).enable_thinking == true,
+           "a conversation's own thinking switch yields to the reasoning's");
+    const GenerationRequest after = make_decision_reasoned_read(reasons, {65, 66});
+    expect(user_text(after) == user_text(read) && after.enable_thinking == true &&
+               !after.thinking_budget && after.max_tokens == 1 && after.raw_output &&
+               after.logprobs && after.readout_tokens == std::vector<ninfer::TokenId>({65, 66}) &&
+               !after.speculative_drafting,
+           "the read after the reasoning: its prompt, one token, the labels read out");
+
+    const auto content = [](std::vector<std::pair<ninfer::TokenId, std::string>> tokens) {
+        std::vector<ninfer::TokenLogprob> records(tokens.size());
+        for (std::size_t k = 0; k < tokens.size(); ++k) {
+            records[k].id    = tokens[k].first;
+            records[k].bytes = tokens[k].second;
+        }
+        return records;
+    };
+    // Reasoning 1 2, its close 3, the answer B (66), the stop token 9.
+    const std::vector<ninfer::TokenId> generated = {1, 2, 3, 66, 9};
+    expect(decision_reasoning_end(generated, content({{66, "B"}})) == std::optional<std::size_t>(3),
+           "the answer starts at its first content token, a stop token after it");
+    expect(decision_reasoning_end(std::vector<ninfer::TokenId>{1, 2, 3, 66},
+                                  content({{66, "B"}})) == std::optional<std::size_t>(3),
+           "or with no stop token");
+    expect(decision_reasoning_end(std::vector<ninfer::TokenId>{1, 2, 3, 7, 66, 9},
+                                  content({{7, "\n\n"}, {66, "B"}})) ==
+               std::optional<std::size_t>(4),
+           "white space before the answer belongs to the reasoning's end");
+    expect(decision_reasoning_end(std::vector<ninfer::TokenId>{66, 1, 66, 9},
+                                  content({{66, "B"}})) == std::optional<std::size_t>(2),
+           "the content is the tail, not an earlier equal token");
+    expect(!decision_reasoning_end(generated, {}) &&
+               !decision_reasoning_end(std::vector<ninfer::TokenId>{1, 7}, content({{7, " "}})) &&
+               !decision_reasoning_end(generated, content({{70, "C"}})),
+           "no answer: no content, only white space, or content the tokens do not end with");
+
+    std::vector<DecisionAnswer> answers(3);
+    answers[0] = {.probabilities = {0.1, 0.9}, .label_mass = 0.95, .argmax_is_label = true,
+                  .margin = 0.8, .reasoned = true, .reasoning_tokens = 412,
+                  .one_pass_probabilities = {0.55, 0.45}, .one_pass_margin = 0.1};
+    answers[1] = {.probabilities = {0.9, 0.1}, .label_mass = 0.5, .margin = 0.8};
+    answers[2] = {.probabilities = {0.2, 0.5, 0.3}, .label_mass = 1.0, .margin = 0.2};
+    const Json body = Json::parse(make_decision_response(request, answers, 120, 3));
+    const Json& reasoning = body["diagnostics"]["team"]["reasoning"];
+    expect(body["answers"]["team"]["choice"] == "shipping" && reasoning["tokens"] == 412 &&
+               close_to(reasoning["one_pass_probabilities"][0].get<double>(), 0.55) &&
+               close_to(reasoning["one_pass_margin"].get<double>(), 0.1) &&
+               !body["diagnostics"]["urgent"].contains("reasoning"),
+           "an answer read after reasoning reports its reasoning and its one-pass read");
+}
+
 } // namespace
 
 // Images and video as data URLs: where each endpoint takes them, their order, and their place in
@@ -706,6 +819,7 @@ int main() {
         boxes();
         reading();
         responses();
+        reasoning();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

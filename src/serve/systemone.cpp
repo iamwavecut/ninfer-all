@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -370,6 +371,27 @@ double parse_recheck_margin(const Json& body) {
     return value.get<double>();
 }
 
+double parse_reasoning_margin(const Json& body) {
+    if (!present(body, "reasoning_margin")) { return 0.0; }
+    const Json& value = body.at("reasoning_margin");
+    if (!value.is_number() || value.get<double>() < 0.0 || value.get<double>() > 1.0) {
+        bad_request("reasoning_margin must be a number from 0 to 1", "reasoning_margin");
+    }
+    return value.get<double>();
+}
+
+std::uint32_t parse_reasoning_budget(const Json& body) {
+    if (!present(body, "reasoning_budget")) { return kDefaultDecisionReasoningBudget; }
+    const Json& value = body.at("reasoning_budget");
+    if (!value.is_number_integer() || value.get<std::int64_t>() < 1 ||
+        value.get<std::int64_t>() > kMaximumDecisionReasoningBudget) {
+        bad_request("reasoning_budget must be an integer from 1 to " +
+                        std::to_string(kMaximumDecisionReasoningBudget),
+                    "reasoning_budget");
+    }
+    return static_cast<std::uint32_t>(value.get<std::int64_t>());
+}
+
 void require_question_count(std::size_t count, const char* param) {
     if (count == 0) { bad_request(std::string(param) + " must hold at least one question", param); }
     if (count > kMaximumDecisionQuestions) {
@@ -511,7 +533,7 @@ DecisionRequest parse_systemone_request(const Json& body) {
     refuse_unknown_fields(body,
                           {"model", "state", "files", "images", "questions", "instructions",
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
-                           "layout", "runoff"},
+                           "layout", "runoff", "reasoning_margin", "reasoning_budget"},
                           "");
     if (present(body, "joint")) {
         if (!body.at("joint").is_boolean()) {
@@ -537,9 +559,11 @@ DecisionRequest parse_systemone_request(const Json& body) {
         take_state_media(state, out.media);
         out.state = required_text(Json{{"state", std::move(state)}}, "state", "state");
     }
-    out.recheck_margin = parse_recheck_margin(body);
-    out.layout         = parse_layout(body, out.conversation.has_value());
-    out.runoff         = parse_runoff(body);
+    out.recheck_margin   = parse_recheck_margin(body);
+    out.reasoning_margin = parse_reasoning_margin(body);
+    out.reasoning_budget = parse_reasoning_budget(body);
+    out.layout           = parse_layout(body, out.conversation.has_value());
+    out.runoff           = parse_runoff(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -651,7 +675,8 @@ DecisionRequest parse_decisions_request(const Json& body) {
     refuse_media(body, {"images", "files", "audio", "videos"});
     refuse_unknown_fields(body,
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
-                           "conversation", "layout", "runoff"},
+                           "conversation", "layout", "runoff", "reasoning_margin",
+                           "reasoning_budget"},
                           "");
     DecisionRequest out;
     out.dialect = DecisionDialect::OpenAI;
@@ -662,9 +687,11 @@ DecisionRequest parse_decisions_request(const Json& body) {
     out.conversation = parse_conversation(body);
     if (!present(body, "input") && !out.conversation) { bad_request("input is required", "input"); }
     if (present(body, "input")) { out.state = openai_input(body.at("input"), out.media); }
-    out.recheck_margin = parse_recheck_margin(body);
-    out.layout         = parse_layout(body, out.conversation.has_value());
-    out.runoff         = parse_runoff(body);
+    out.recheck_margin   = parse_recheck_margin(body);
+    out.reasoning_margin = parse_reasoning_margin(body);
+    out.reasoning_budget = parse_reasoning_budget(body);
+    out.layout           = parse_layout(body, out.conversation.has_value());
+    out.runoff           = parse_runoff(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -863,6 +890,62 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     // The server's default graft would be a hidden prefix the question does not expect.
     out.graft = std::string();
     return out;
+}
+
+GenerationRequest make_decision_reasoning(const DecisionRequest& request,
+                                          const DecisionQuestion& question,
+                                          const GenerationRequest* conversation) {
+    GenerationRequest out = make_decision_read(request, question, {}, conversation);
+    // A conversation's own thinking switch would conflict with this one.
+    if (!out.chat_template_kwargs_json.empty()) {
+        Json kwargs = Json::parse(out.chat_template_kwargs_json);
+        if (kwargs.is_object() && kwargs.erase("enable_thinking") != 0) {
+            out.chat_template_kwargs_json = kwargs.dump();
+        }
+    }
+    out.enable_thinking   = true;
+    out.thinking_budget   = request.reasoning_budget;
+    out.max_tokens        = static_cast<int>(request.reasoning_budget + kDecisionReasoningSlack);
+    out.top_logprobs      = 0;
+    out.readout_tokens.clear();
+    // The model writes its reasoning, and on Inkling 2 the answer block's header, itself.
+    out.raw_output           = false;
+    out.open_answer          = false;
+    out.speculative_drafting = true;
+    return out;
+}
+
+GenerationRequest make_decision_reasoned_read(const GenerationRequest& reasoning,
+                                              std::vector<ninfer::TokenId> label_tokens) {
+    // The prompt renders from the messages and thinking alone, so it is the reasoning request's.
+    GenerationRequest out = reasoning;
+    out.thinking_budget.reset();
+    out.max_tokens           = 1;
+    out.readout_tokens       = std::move(label_tokens);
+    out.raw_output           = true;
+    out.speculative_drafting = false;
+    return out;
+}
+
+std::optional<std::size_t> decision_reasoning_end(std::span<const ninfer::TokenId> generated,
+                                                  std::span<const ninfer::TokenLogprob> content) {
+    const auto blank = [](const std::string& bytes) {
+        return std::all_of(bytes.begin(), bytes.end(), [](char c) {
+            return c == ' ' || c == '\n' || c == '\t' || c == '\r';
+        });
+    };
+    std::size_t lead = 0;
+    while (lead < content.size() && blank(content[lead].bytes)) { ++lead; }
+    if (lead == content.size() || content.size() > generated.size()) { return std::nullopt; }
+    // The content ends the generated tokens, but for stop and closing tokens after it.
+    for (std::size_t start = generated.size() - content.size() + 1; start-- > 0;) {
+        bool same = true;
+        for (std::size_t k = 0; k < content.size() && same; ++k) {
+            same = generated[start + k] == content[k].id;
+        }
+        if (same) { return start + lead; }
+    }
+    return std::nullopt;
 }
 
 std::vector<DecisionReadNode>
@@ -1169,6 +1252,19 @@ std::string make_decision_response(const DecisionRequest& request,
     OutJson rendered    = system_one ? OutJson::object() : OutJson::array();
     // By question id for System One; in question order for OpenAI's dialect, like its answers.
     OutJson diagnostics = system_one ? OutJson::object() : OutJson::array();
+    // A read's label mass, argmax and readout; after reasoning, also the tokens before the answer
+    // and the answer read without reasoning (its probabilities in the question's option order).
+    const auto read_detail = [](const DecisionAnswer& read) {
+        OutJson detail = {{"label_mass", read.label_mass},
+                          {"argmax_is_label", read.argmax_is_label},
+                          {"readout", read.exact ? "exact" : "top_k"}};
+        if (read.reasoned) {
+            detail["reasoning"] = {{"tokens", read.reasoning_tokens},
+                                   {"one_pass_probabilities", read.one_pass_probabilities},
+                                   {"one_pass_margin", read.one_pass_margin}};
+        }
+        return detail;
+    };
     for (std::size_t q = 0; q < answers.size(); ++q) {
         const DecisionQuestion& question = request.questions[q];
         const DecisionAnswer& answer     = answers[q];
@@ -1231,9 +1327,7 @@ std::string make_decision_response(const DecisionRequest& request,
                                            {"modal", value(mode)},
                                            {"mean", value(nearest)},
                                            {"median", value(median)}};
-                detail[kBoxEdges[edge]] = {{"label_mass", read.label_mass},
-                                           {"argmax_is_label", read.argmax_is_label},
-                                           {"readout", read.exact ? "exact" : "top_k"}};
+                detail[kBoxEdges[edge]] = read_detail(read);
             }
             // Sort crossed edges for a valid rectangle, while reporting the model's original edges.
             if (selected[0] > selected[1]) { std::swap(box["top"], box["bottom"]); }
@@ -1260,9 +1354,7 @@ std::string make_decision_response(const DecisionRequest& request,
             answer.probabilities.begin());
         const double confidence = answer.probabilities[best] * answer.label_mass;
         OutJson entry;
-        OutJson diagnostic = {{"label_mass", answer.label_mass},
-                              {"argmax_is_label", answer.argmax_is_label},
-                              {"readout", answer.exact ? "exact" : "top_k"}};
+        OutJson diagnostic = read_detail(answer);
         if (system_one) {
             switch (question.type) {
             case DecisionType::Box:
