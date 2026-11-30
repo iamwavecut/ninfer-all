@@ -2,10 +2,11 @@
 
 Every text projection, the token table, the output head and the MTP head of an ``-mtp`` build are
 stored as the exporter's own blocks, one ggml type per tensor, so no weight is re-quantised: a row
-of the artifact is byte for byte a row of the GGUF. An untied BF16 output head, which some
-community builds keep, stays BF16, its words exact. llama.cpp's Qwen3.5 exporter conventions are
-undone where they touch rows or small tensors: value heads return to the grouped order,
-zero-centred norms drop their stored ``1 + w`` and ``ssm_a`` becomes ``A_log`` again.
+of the artifact is byte for byte a row of the GGUF. ``--source mtp`` replaces the GGUF's MTP head
+with a safetensors one, whose projections take the official recipe's Q8 rows. An untied BF16 output
+head, which some community builds keep, stays BF16, its words exact. llama.cpp's Qwen3.5 exporter
+conventions are undone where they touch rows or small tensors: value heads return to the grouped
+order, zero-centred norms drop their stored ``1 + w`` and ``ssm_a`` becomes ``A_log`` again.
 
 ``ssm_out`` is the exception. Its tiled value heads are its input columns, which a row copy cannot
 move without re-quantising. Its encoded rows keep the stored order, and their import gives the Use an
@@ -885,10 +886,16 @@ def qwen3_8_27b_gguf(model, recipe, sources):
     validate(gguf)
     vocabulary = stored_vocabulary(gguf)
     check_vocabulary(model, gguf, vocabulary)
-    mtp = "mtp" in model.components
+    # The GGUF's own MTP head (block 64), unless `--source mtp` names another one, which takes the
+    # official recipe's Q8 projections.
+    mtp = "mtp" in model.components and "mtp" not in sources
     if mtp and not has_mtp(gguf):
         raise ValueError(f"{gguf.path}: the MTP component needs an -mtp GGUF (blk.64.nextn.*)")
     _companions(model, recipe, sources)
+    if "mtp" in model.components and not mtp:
+        for name, parameter in model.parameters.items():
+            if name.startswith("mtp/") and parameter.projection:
+                recipe.assign(name, format=Q8, method=grouped_absmax)
     encoded, direct = text_sources(gguf, mtp=mtp, vocabulary=vocabulary)
     formats = {}
     for name, source in encoded.items():
