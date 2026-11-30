@@ -201,9 +201,10 @@ measured on the affected families, card classes and KV formats.
   internal changes, CI, build, tests, tooling and documentation get no item either. What's New is
   not a chronicle of the day's work: a date without a novelty gets no line.
 - Each date with a novelty gets one short line. Each item names the novelty in a few words and
-  links inline to the document with its details. Descriptions, mechanisms, measurements and
-  hardware belong in the linked documents, not in What's New. A later novelty of the same date adds
-  an item to that line or extends an existing item.
+  links inline to the document with its details. The item explains nothing: descriptions,
+  mechanisms, conditions, option values, lists of models or formats, measurements and hardware
+  belong in the linked documents, not in What's New. Speedups of one date share one "faster ..."
+  item. A later novelty of the same date adds an item to that line or extends an existing item.
 
 ### Tests and tooling
 
