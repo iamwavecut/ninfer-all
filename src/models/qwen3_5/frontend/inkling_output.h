@@ -28,6 +28,7 @@ inline constexpr std::string_view kInklingText      = "<|content_text|>";
 inline constexpr std::string_view kInklingToolError = "<|content_tool_error|>";
 inline constexpr std::string_view kInklingToolText  = "<|content_invoke_tool_text|>";
 inline constexpr std::string_view kInklingCallOpen  = "<|content_invoke_tool_json|>";
+inline constexpr std::string_view kInklingToolJsonEnd = "<|end_tool_json|>";
 inline constexpr std::string_view kInklingEnd       = "<|end_message|>";
 
 // The block markers, single tokens of Inkling's vocabulary; -1 where the vocabulary lacks one.

@@ -741,7 +741,7 @@ void test_tool_calls() {
     }
     for (const std::string body : {R"({"name":"get_weather","args":[1]})",
                                    R"({"args":{}})", R"({"name":"x","args":{},"extra":1})",
-                                   R"({"name":"x","args":{)"}) {
+                                   R"(not json at all)"}) {
         // An unreadable call returns to content as it was written.
         std::string streamed;
         const auto terminal = run("a" + open + body + close + "b", streamed);
@@ -761,6 +761,45 @@ void test_tool_calls() {
         terminal = run(open + R"({"name":"get_wea)", streamed);
         expect(terminal.tool_calls.empty() && streamed == open + R"({"name":"get_wea)",
                "incomplete call returns to content");
+    }
+    {
+        // A call closed by  (or end-of-stream) is accepted when the opener's closer is
+        // omitted: the model writes the JSON then a bare end marker.
+        std::string streamed;
+        const auto terminal = run(open + R"({"name":"get_weather","args":{"city":"Oslo"}})" + close,
+                                  streamed);
+        expect(terminal.tool_calls.size() == 1 && streamed.empty(),
+               "call closed by  is accepted: " + streamed);
+    }
+    {
+        // Brace-balancing recovery: a deeply nested call with missing trailing braces is
+        // repaired and accepted, including when  is omitted.
+        std::string streamed;
+        const auto terminal = run(open +
+                                  R"({"name":"ask_user","args":{"message":"How should per-call LLM)
+                                  R"(selection work?","requestedSchema":{"properties":{"scope":{"oneOf":[{"const":)
+                                  R"("param","title":"Per-call parameter"},{"const":"env","title":"Per-call)
+                                  R"(parameter + settings.yaml"}]},"scope_detail":{"type":"string","title":"Allow)
+                                  R"(per-model selection?"}}})" +
+                                  close,
+                                  streamed);
+        expect(terminal.tool_calls.size() == 1, "recovered nested call");
+        if (terminal.tool_calls.size() == 1) {
+            expect(terminal.tool_calls[0].name == "ask_user", "recovered call name");
+            expect(terminal.tool_calls[0].arguments_json.find("scope_detail") != std::string::npos,
+                   "recovered call args: " + terminal.tool_calls[0].arguments_json);
+        }
+        expect(streamed.empty(), "no leaked content: " + streamed);
+    }
+    {
+        // End-of-generation closes a call missing both  and trailing braces.
+        std::string streamed;
+        auto terminal = run(open +
+                            R"({"name":"get_weather","args":{"city":"Lima"})",
+                            streamed);
+        expect(terminal.tool_calls.size() == 1 && streamed.empty() &&
+                   terminal.tool_calls[0].name == "get_weather",
+               "call closed by end-of-generation");
     }
     {
         // A forced call: the prompt holds the opener; the model writes the JSON.
