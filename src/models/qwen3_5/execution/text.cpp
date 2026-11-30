@@ -2401,8 +2401,7 @@ Tensor TextContext::loop_project(const Tensor& input, std::span<const LoopLora* 
         rank += roles[i]->down.ne[1];
     }
     Tensor u = work_.alloc(DType::FP32, {rank, input.ne[1]});
-    ops::lowrank_project(input, std::span<const Tensor>(downs.data(), count), u, work_,
-                         ctx_.stream);
+    ops::lowrank_project(input, std::span<const Tensor>(downs.data(), count), u, ctx_.stream);
     return u;
 }
 

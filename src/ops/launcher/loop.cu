@@ -10,9 +10,6 @@ namespace ninfer::ops::detail {
 
 namespace {
 
-constexpr std::int32_t kDecodeColumns  = kLowRankColumns;
-constexpr std::int32_t kInputsPerSplit = 512;
-
 unsigned int blocks(std::int64_t items, int per_block) {
     return static_cast<unsigned int>((items + per_block - 1) / per_block);
 }
@@ -34,35 +31,54 @@ LowRankDowns single_down(const Tensor& down) {
     return downs;
 }
 
-// The product of `input` through `downs` into u [total rank, columns]: ordered partials and their
-// sum where the inputs split, straight into u otherwise.
+// The product of `input` through `downs` into u [total rank, columns]: a block per rank row and
+// column tile up to kLowRankRowsMaxWidth columns (K a multiple of four), 16 x 64 tiles otherwise.
 template <class Input>
 void project(Input input, const LowRankDowns& downs, std::int32_t inputs, std::int32_t columns,
-             float* u, float* partial, cudaStream_t stream) {
-    const std::int32_t per_split = lowrank_inputs_per_split(inputs, columns);
-    const std::int32_t splits    = (inputs + per_split - 1) / per_split;
-    const dim3 grid(blocks(columns, kLowRankColumns),
-                    static_cast<unsigned int>(downs.tile[downs.count]),
-                    static_cast<unsigned int>(splits));
-    lowrank_project_kernel<Input><<<grid, kLowRankThreads, 0, stream>>>(
-        input, downs, inputs, columns, per_split, splits > 1 ? partial : u);
-    CUDA_CHECK(cudaGetLastError());
-    if (splits > 1) {
-        const std::size_t elements = static_cast<std::size_t>(downs.total_rank) * columns;
-        lowrank_reduce_kernel<<<blocks(static_cast<std::int64_t>(elements), 256), 256, 0, stream>>>(
-            partial, splits, elements, u);
-        CUDA_CHECK(cudaGetLastError());
+             float* u, cudaStream_t stream) {
+    if (columns <= kLowRankRowsMaxWidth && inputs % 4 == 0) {
+        const dim3 grid(static_cast<unsigned int>(downs.total_rank),
+                        blocks(columns, kLowRankRowColumns));
+        lowrank_project_rows_kernel<Input>
+            <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
+    } else {
+        const dim3 grid(blocks(columns, kLowRankColumns),
+                        static_cast<unsigned int>(downs.tile[downs.count]));
+        lowrank_project_kernel<Input>
+            <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Lanes per output row for rank R (a multiple of four): R / 4 rounded up to a power of two, at
+// most a warp.
+int lanes(std::int32_t rank) {
+    int lanes = 1;
+    while (lanes < 32 && lanes * 4 < rank) { lanes *= 2; }
+    return lanes;
+}
+
+// Calls launch.template operator()<Lanes>() for the lanes of `rank`.
+template <class Launch>
+void with_lanes(std::int32_t rank, Launch&& launch) {
+    switch (lanes(rank)) {
+    case 1: launch.template operator()<1>(); break;
+    case 2: launch.template operator()<2>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 8: launch.template operator()<8>(); break;
+    case 16: launch.template operator()<16>(); break;
+    default: launch.template operator()<32>(); break;
+    }
+}
+
+dim3 lane_grid(std::int32_t outputs, std::int32_t rank, std::int32_t columns) {
+    return {blocks(outputs, kLowRankThreads / lanes(rank)), blocks(columns, kLoopExpandColumns)};
 }
 
 } // namespace
 
-std::int32_t lowrank_inputs_per_split(std::int32_t inputs, std::int32_t columns) {
-    return columns <= kDecodeColumns && inputs > kInputsPerSplit ? kInputsPerSplit : inputs;
-}
-
 void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
-                            float* partial, cudaStream_t stream) {
+                            cudaStream_t stream) {
     LowRankDowns table{};
     for (std::size_t i = 0; i < downs.size(); ++i) {
         table.data[i]     = f32(downs[i]);
@@ -74,7 +90,7 @@ void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tens
     table.count               = static_cast<std::int32_t>(downs.size());
     const std::int32_t inputs = x.ne[0];
     project(LowRankPlain{bf16(x), inputs}, table, inputs, x.ne[1], static_cast<float*>(u.data),
-            partial, stream);
+            stream);
 }
 
 void lowrank_expand_add_launch(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
@@ -82,18 +98,20 @@ void lowrank_expand_add_launch(const Tensor& u, std::int32_t rank_offset, const 
     const std::int32_t rank    = up.ne[0];
     const std::int32_t outputs = up.ne[1];
     const std::int32_t columns = destination.ne[1];
-    const dim3 grid(blocks(outputs, kLowRankThreads), blocks(columns, kLoopExpandColumns));
-    lowrank_expand_add_kernel<<<grid, kLowRankThreads, 0, stream>>>(
-        f32(u), u.ne[0], rank_offset, f32(up), f32(gate.pass), f32(gate.remaining), gate.scale, rank,
-        outputs, columns, destination.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
-        static_cast<__nv_bfloat16*>(destination.data));
+    with_lanes(rank, [&]<int Lanes>() {
+        lowrank_expand_add_kernel<Lanes><<<lane_grid(outputs, rank, columns), kLowRankThreads, 0, stream>>>(
+            f32(u), u.ne[0], rank_offset, f32(up), f32(gate.pass), f32(gate.remaining), gate.scale,
+            rank, outputs, columns,
+            destination.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+            static_cast<__nv_bfloat16*>(destination.data));
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
 void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
                        const Tensor& anchor_norm, const Tensor& down, const Tensor& up,
                        const LoopGateRow& state_gate, const LoopGateRow& mix_gate, Tensor& out,
-                       float* stats, float* u, float* partial, cudaStream_t stream) {
+                       float* stats, float* u, cudaStream_t stream) {
     const std::int32_t hidden  = anchor.ne[0];
     const std::int32_t columns = anchor.ne[1];
     const std::int32_t rank    = down.ne[1];
@@ -103,17 +121,18 @@ void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tenso
     // [ns; na] = [m w_s / rms_s(m); a w_a / rms_s(a)], scaled as the product reads them.
     const LowRankScaled input{bf16(previous), f32(state_norm), stats,     bf16(anchor),
                               f32(anchor_norm), stats + 1, hidden, 3};
-    project(input, single_down(down), 2 * hidden, columns, u, partial, stream);
-    const dim3 grid(blocks(hidden, kLowRankThreads), blocks(columns, kLoopExpandColumns));
-    loop_entry_finalize_kernel<<<grid, kLowRankThreads, 0, stream>>>(
-        bf16(anchor), bf16(previous), f32(state_norm), stats, u, f32(up), pointers(state_gate),
-        pointers(mix_gate), hidden, rank, columns, static_cast<__nv_bfloat16*>(out.data));
+    project(input, single_down(down), 2 * hidden, columns, u, stream);
+    with_lanes(rank, [&]<int Lanes>() {
+        loop_entry_finalize_kernel<Lanes><<<lane_grid(hidden, rank, columns), kLowRankThreads, 0, stream>>>(
+            bf16(anchor), bf16(previous), f32(state_norm), stats, u, f32(up), pointers(state_gate),
+            pointers(mix_gate), hidden, rank, columns, static_cast<__nv_bfloat16*>(out.data));
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
 void loop_mix_launch(Tensor& x, const Tensor& previous, const Tensor& norm, const Tensor& down,
                      const Tensor& up, const LoopGateRow& kappa, const LoopGateRow& gamma,
-                     float* stats, float* u, float* partial, cudaStream_t stream) {
+                     float* stats, float* u, cudaStream_t stream) {
     const std::int32_t hidden  = x.ne[0];
     const std::int32_t columns = x.ne[1];
     const std::int32_t rank    = down.ne[1];
@@ -121,11 +140,12 @@ void loop_mix_launch(Tensor& x, const Tensor& previous, const Tensor& norm, cons
                                                                        stats);
     CUDA_CHECK(cudaGetLastError());
     const LowRankScaled input{bf16(previous), f32(norm), stats, nullptr, nullptr, nullptr, hidden, 1};
-    project(input, single_down(down), hidden, columns, u, partial, stream);
-    const dim3 grid(blocks(hidden, kLowRankThreads), blocks(columns, kLoopExpandColumns));
-    loop_mix_finalize_kernel<<<grid, kLowRankThreads, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(x.data), u, f32(up), pointers(kappa), pointers(gamma), hidden,
-        rank, columns);
+    project(input, single_down(down), hidden, columns, u, stream);
+    with_lanes(rank, [&]<int Lanes>() {
+        loop_mix_finalize_kernel<Lanes><<<lane_grid(hidden, rank, columns), kLowRankThreads, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(x.data), u, f32(up), pointers(kappa), pointers(gamma),
+            hidden, rank, columns);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

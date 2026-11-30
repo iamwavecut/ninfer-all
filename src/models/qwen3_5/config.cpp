@@ -215,9 +215,11 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     loop.mixer_rank = dimension(value, "mixer_rank");
     loop.entry_rank = dimension(value, "entry_rank");
     for (const auto rank : {loop.lora_rank, loop.mixer_rank, loop.entry_rank}) {
-        if (rank > 128) { throw ArtifactError("loop adapter ranks are at most 128"); }
+        if (rank > 128 || rank % 4 != 0) {
+            throw ArtifactError("loop adapter ranks are multiples of four up to 128");
+        }
     }
-    if (3 * loop.lora_rank > 128) { throw ArtifactError("loop LoRA rank exceeds 42"); }
+    if (3 * loop.lora_rank > 128) { throw ArtifactError("loop LoRA rank exceeds 40"); }
     loop.lora_scale     = positive_float(value, "lora_alpha") / static_cast<float>(loop.lora_rank);
     loop.gate_slots     = dimension(value, "gate_slots");
     loop.trained_passes = dimension(value, "trained_passes");

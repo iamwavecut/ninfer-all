@@ -95,16 +95,30 @@ int run_project(std::int32_t inputs, const std::vector<std::int32_t>& ranks, std
                                   std::initializer_list<std::int32_t>{inputs, ranks[i]});
     }
     GuardedDeviceBuffer device_u(expected.size() * sizeof(float));
-    Workspace scratch(ops::lowrank_project_workspace_bytes(inputs, rank, columns, columns));
-    WorkspaceArena arena = scratch.arena();
     const Tensor xt(device_x.p, DType::BF16, {inputs, columns});
     Tensor ut(device_u.data(), DType::FP32, {rank, columns});
-    ops::lowrank_project(xt, down_tensors, ut, arena, nullptr);
+    ops::lowrank_project(xt, down_tensors, ut, nullptr);
     cuda_synchronize();
     std::vector<float> got_f(expected.size());
     device_u.copy_to_host(got_f.data(), got_f.size() * sizeof(float));
     const std::vector<double> got(got_f.begin(), got_f.end());
-    return verify_sums(label, got, expected, magnitude) + device_u.verify_guards(label);
+    int failures = verify_sums(label, got, expected, magnitude) + device_u.verify_guards(label);
+    if (columns > 1 && columns <= 64) {
+        // Column 0 alone gives the same values bit for bit: a decode step and a verification or
+        // batch column of the same token agree.
+        GuardedDeviceBuffer single_u(std::size_t(rank) * sizeof(float));
+        Tensor single(single_u.data(), DType::FP32, {rank, 1});
+        ops::lowrank_project(Tensor(device_x.p, DType::BF16, {inputs, 1}), down_tensors, single,
+                             nullptr);
+        cuda_synchronize();
+        std::vector<float> alone(rank);
+        single_u.copy_to_host(alone.data(), alone.size() * sizeof(float));
+        if (!std::equal(alone.begin(), alone.end(), got_f.begin())) {
+            std::cerr << label << ": column 0 differs from a one-column call\n";
+            ++failures;
+        }
+    }
+    return failures;
 }
 
 // --- lowrank_expand_add ---------------------------------------------------------------------
@@ -233,7 +247,7 @@ int run_entry(std::int32_t hidden, std::int32_t rank, std::int32_t columns, bool
     DeviceBuffer dws = to_device_f32(ws), dwa = to_device_f32(wa);
     DeviceBuffer dd = to_device_f32(down), du = to_device_f32(up);
     GuardedDeviceBuffer dout(expected.size() * sizeof(std::uint16_t));
-    Workspace scratch(ops::loop_entry_workspace_bytes(hidden, rank, columns, columns));
+    Workspace scratch(ops::loop_entry_workspace_bytes(rank, columns, columns));
     WorkspaceArena arena = scratch.arena();
     Tensor out(dout.data(), DType::BF16, {hidden, columns});
     ops::loop_entry(Tensor(da.p, DType::BF16, {hidden, columns}),
@@ -282,7 +296,7 @@ int run_mix(std::int32_t hidden, std::int32_t rank, std::int32_t columns, bool t
     }
     DeviceBuffer dx = to_device_bf16(x), dm = to_device_bf16(previous), dw = to_device_f32(w);
     DeviceBuffer dd = to_device_f32(down), du = to_device_f32(up);
-    Workspace scratch(ops::loop_mix_workspace_bytes(hidden, rank, columns, columns));
+    Workspace scratch(ops::loop_mix_workspace_bytes(rank, columns, columns));
     WorkspaceArena arena = scratch.arena();
     Tensor xt(dx.p, DType::BF16, {hidden, columns});
     ops::loop_mix(xt, Tensor(dm.p, DType::BF16, {hidden, columns}), Tensor(dw.p, DType::FP32, {hidden}),
@@ -403,7 +417,12 @@ int run_refusals() {
     refuse("lowrank_project rank 129", [&] {
         Tensor ut(u.p, DType::FP32, {129, 4});
         const std::array downs{Tensor(f.p, DType::FP32, {64, 64}), Tensor(f.p, DType::FP32, {64, 65})};
-        ops::lowrank_project(x, downs, ut, arena, nullptr);
+        ops::lowrank_project(x, downs, ut, nullptr);
+    });
+    refuse("lowrank_expand_add rank 6", [&] {
+        Tensor dt(a.p, DType::BF16, {64, 4});
+        ops::lowrank_expand_add(Tensor(u.p, DType::FP32, {6, 4}), 0,
+                                Tensor(f.p, DType::FP32, {6, 64}), {}, dt, nullptr);
     });
     refuse("lowrank_expand_add rows past u", [&] {
         Tensor dt(a.p, DType::BF16, {64, 4});
@@ -422,8 +441,9 @@ int main() {
     }
     int failures = 0;
     // The 27B adapter's products: stacked GDN/attention inputs (R 48), MLP down (K 17408), the
-    // output projections (K 6144), across the decode split (T <= 64) and the prompt tiles.
-    for (const std::int32_t columns : {1, 7, 64, 65, 300}) {
+    // output projections (K 6144), the mixer (R 128): row blocks over one to eight column tiles
+    // (T <= 64) and the prompt tiles past them.
+    for (const std::int32_t columns : {1, 7, 8, 9, 64, 65, 300}) {
         failures += run_project(5120, {16, 16, 16}, columns, 100 + columns);
     }
     failures += run_project(17408, {16}, 3, 7);
@@ -431,6 +451,7 @@ int main() {
     failures += run_project(6144, {16}, 2, 9);
     failures += run_project(5120, {128}, 33, 11);
     failures += run_project(100, {5, 20, 3}, 3, 10); // ragged tiles
+    failures += run_project(102, {5, 20, 3}, 3, 12); // K not a multiple of four: the tiles
     failures += run_expand(10240, 16, 48, 0, 1, true, 20);
     failures += run_expand(48, 16, 48, 16, 9, true, 21);
     failures += run_expand(17408, 16, 16, 0, 70, true, 22);
@@ -439,10 +460,16 @@ int main() {
     // Rows of a wider plane: the up rows of a gate/up plane, the b rows of the gating plane.
     failures += run_expand(17408, 16, 16, 0, 9, true, 25, 34816, 17408);
     failures += run_expand(48, 16, 48, 32, 4, true, 26, 96, 48);
+    // One lane a row (R 4), a partly idle group (R 48 over 16 lanes) and a warp a row (R 128).
+    failures += run_expand(5120, 4, 4, 0, 3, true, 27);
+    failures += run_expand(6144, 48, 48, 0, 2, false, 28);
+    failures += run_expand(5120, 128, 128, 0, 11, true, 29);
     for (const std::int32_t columns : {1, 9, 70}) {
         failures += run_entry(5120, 128, columns, columns != 9, 30 + columns);
         failures += run_mix(5120, 128, columns, columns != 9, 40 + columns);
     }
+    failures += run_entry(5120, 64, 3, true, 37);
+    failures += run_mix(2048, 32, 5, true, 47);
     failures += run_cd(5120, 6, 1, {0.15F, 0.0F, 0.3F}, {0, 1, 2, 0, 5, 2}, true, 50);
     failures += run_cd(5120, 8, 2, {0.15F}, {0, 0, 0, 0}, true, 51);
     failures += run_cd(5120, 3, 1, {-0.2F, 0.4F}, {0, 1, 1}, false, 52);

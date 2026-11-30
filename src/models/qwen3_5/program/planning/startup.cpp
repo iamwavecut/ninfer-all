@@ -613,26 +613,21 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 add_scratch(layout, p, first, last, wide_verification);
             }
         };
-        // A loop visit's low-rank updates: u (FP32, at most kLoopMaximumRank rows) and the
-        // product's scratch for an input of `inputs` rows.
-        const auto loop_update_scratch = [&](std::int32_t inputs) {
+        // A loop visit's low-rank update: u (FP32, at most 128 rank rows).
+        const auto loop_update_scratch = [&] {
             auto scope = layout.scope();
             (void)layout.alloc(DType::FP32, {128, last});
-            scratch(layout, ops::lowrank_project_workspace_bytes(inputs, 128, first, last));
         };
         const auto plan_block = [&](const execution::BlockParameters& block, bool attention_runs,
                                     const TextConfig& share,
                                     const execution::LoopVisitParameters* visit) {
             const bool updates = visit != nullptr && visit->updates;
             if (visit != nullptr && visit->entry) {
-                scratch(layout, ops::loop_entry_workspace_bytes(dimension(config.hidden_size),
-                                                                visit->entry->down.ne[1], first,
+                scratch(layout, ops::loop_entry_workspace_bytes(visit->entry->down.ne[1], first,
                                                                 last));
             }
             if (visit != nullptr && visit->mixer) {
-                scratch(layout, ops::loop_mix_workspace_bytes(dimension(config.hidden_size),
-                                                              visit->mixer->down.ne[1], first,
-                                                              last));
+                scratch(layout, ops::loop_mix_workspace_bytes(visit->mixer->down.ne[1], first, last));
             }
             if (attention_runs || std::holds_alternative<execution::GdnParameters>(block.mixer)) {
                 auto stage = layout.scope();
@@ -642,11 +637,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     const auto hidden = dimension(config.hidden_size);
                     (void)workspace::matrix(layout, DType::BF16, hidden, last);
                     (void)layout.alloc(DType::FP32, {128, last});
-                    scratch(layout, ops::lowrank_project_workspace_bytes(hidden, 128, first, last));
                     if (std::holds_alternative<execution::AttentionParameters>(block.mixer)) {
                         (void)workspace::matrix(layout, DType::BF16,
                                                 dimension(config.attention->query_width()), last);
-                        loop_update_scratch(dimension(config.attention->query_width()));
+                        loop_update_scratch();
                     } else {
                         const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
                         const auto heads = dimension(config.gdn->linear_num_value_heads);
@@ -675,7 +669,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last));
                         (void)workspace::matrix(layout, DType::BF16,
                                                 dimension(config.gdn->value_width()), last);
-                        loop_update_scratch(dimension(config.gdn->value_width()));
+                        loop_update_scratch();
                     }
                 }
                 if (const auto* attention =
@@ -743,10 +737,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     linear_scratch(layout, dense->gate_up, first, last);
                     if (dense->up) { linear_scratch(layout, *dense->up, first, last); }
                 }
-                loop_update_scratch(gu.k);
+                loop_update_scratch();
                 (void)layout.alloc(DType::BF16, {inter, last});
                 add_scratch(layout, dense->down, first, last, wide_verification);
-                loop_update_scratch(inter);
+                loop_update_scratch();
                 return;
             }
             scratch(layout,

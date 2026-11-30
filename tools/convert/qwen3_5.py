@@ -225,6 +225,9 @@ def loop_config(raw: dict, target: dict) -> dict:
     rank = _positive(lc.get("lora_rank"), "loop.lora_rank")
     if int(lc.get("coda_lora_rank", rank)) != rank:
         raise ValueError("loop adapter coda LoRA rank differs from the core's")
+    for name in ("lora_rank", "mixer_rank", "entry_rank"):
+        if _positive(lc.get(name), "loop." + name) % 4 or lc[name] > 128:
+            raise ValueError(f"loop adapter {name} must be a multiple of four up to 128")
     alpha = float(lc.get("lora_alpha", 0))
     if not alpha > 0:
         raise ValueError("loop adapter lora_alpha must be positive")

@@ -11,21 +11,17 @@
 
 namespace ninfer::ops::detail {
 
-// The inputs one split of a low-rank product covers at `columns` columns: every input (one split)
-// past a decode-width call.
-[[nodiscard]] std::int32_t lowrank_inputs_per_split(std::int32_t inputs, std::int32_t columns);
-
 void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
-                            float* partial, cudaStream_t stream);
+                            cudaStream_t stream);
 void lowrank_expand_add_launch(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                                const LowRankGate& gate, Tensor& destination, cudaStream_t stream);
 void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
                        const Tensor& anchor_norm, const Tensor& down, const Tensor& up,
                        const LoopGateRow& state_gate, const LoopGateRow& mix_gate, Tensor& out,
-                       float* stats, float* u, float* partial, cudaStream_t stream);
+                       float* stats, float* u, cudaStream_t stream);
 void loop_mix_launch(Tensor& x, const Tensor& previous, const Tensor& norm, const Tensor& down,
                      const Tensor& up, const LoopGateRow& kappa, const LoopGateRow& gamma,
-                     float* stats, float* u, float* partial, cudaStream_t stream);
+                     float* stats, float* u, cudaStream_t stream);
 void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega,
                            bool rms_match, cudaStream_t stream);
 

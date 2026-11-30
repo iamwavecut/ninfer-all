@@ -39,15 +39,13 @@ inline constexpr std::size_t kLowRankMaximumDowns = 4;
 
 // u[offset_i + r, t] = sum_k A_i[k, r] * x[k, t] for x BF16 [K, T] contiguous and each down matrix
 // A_i FP32 [K, R_i] contiguous (one to four, sum of R_i = R <= 128), u FP32 [R, T] contiguous: the
-// matrices' rank rows follow each other in u, offset_i = R_0 + ... + R_(i-1). Workspace:
-// lowrank_project_workspace_bytes(K, R, first, last) for T in [first, last].
-[[nodiscard]] std::size_t lowrank_project_workspace_bytes(std::int32_t inputs, std::int32_t rank,
-                                                          std::int32_t first, std::int32_t last);
+// matrices' rank rows follow each other in u, offset_i = R_0 + ... + R_(i-1). No workspace; column
+// t's values do not depend on the other columns of a call up to 64 columns.
 void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
-                     WorkspaceArena& workspace, cudaStream_t stream);
+                     cudaStream_t stream);
 
 // destination[n, t] = bf16(destination[n, t] + sum_r B[r, n] * g[r] * u[rank_offset + r, t]) for
-// B FP32 [R, N] contiguous, u FP32 [>= rank_offset + R, T] contiguous, destination BF16 [N, T]
+// B FP32 [R, N] contiguous (R a multiple of four up to 128), u FP32 [>= rank_offset + R, T] contiguous, destination BF16 [N, T]
 // with contiguous rows in each column and any column stride (rows of a wider plane); g from
 // `gate` (pass and remaining FP32 [R] or empty). Several expansions may read one u, each its own
 // rank rows. The destination is updated in place; no workspace.
@@ -62,11 +60,12 @@ struct LoopGateRow {
     Tensor remaining;
 };
 
-// Workspace of loop_entry and loop_mix for T in [first, last] with rank R and hidden H.
-[[nodiscard]] std::size_t loop_entry_workspace_bytes(std::int32_t hidden, std::int32_t rank,
-                                                     std::int32_t first, std::int32_t last);
-[[nodiscard]] std::size_t loop_mix_workspace_bytes(std::int32_t hidden, std::int32_t rank,
-                                                   std::int32_t first, std::int32_t last);
+// Workspace of loop_entry and loop_mix for T in [first, last] with rank R (a multiple of four up to
+// 128).
+[[nodiscard]] std::size_t loop_entry_workspace_bytes(std::int32_t rank, std::int32_t first,
+                                                     std::int32_t last);
+[[nodiscard]] std::size_t loop_mix_workspace_bytes(std::int32_t rank, std::int32_t first,
+                                                   std::int32_t last);
 
 /**
  * Workspace entry of a recurrent pass. With a = anchor[:, t], m = previous[:, t] (BF16 [H, T]):

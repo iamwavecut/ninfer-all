@@ -475,12 +475,12 @@ def _loop_metadata(**changes):
         "core_start": 1,
         "core_end": 3,
         "mode": "gated_workspace",
-        "mixer_rank": 3,
-        "entry_rank": 3,
-        "lora_rank": 2,
+        "mixer_rank": 8,
+        "entry_rank": 8,
+        "lora_rank": 4,
         "lora_alpha": 4.0,
         "lora_targets": "routing_and_out",
-        "coda_lora_rank": 2,
+        "coda_lora_rank": 4,
         "coda_lora_layers": 1,
         "per_pass_conditioning": True,
         "enable_dflash_bridges": False,
@@ -496,8 +496,8 @@ def _loop_tensors():
     shapes = {
         "workspace_entry.norm_s.weight": (h,),
         "workspace_entry.norm_a.weight": (h,),
-        "workspace_entry.entry_a": (3, 2 * h),
-        "workspace_entry.entry_b": (h, 3),
+        "workspace_entry.entry_a": (8, 2 * h),
+        "workspace_entry.entry_b": (h, 8),
     }
     for field in ("g_state", "g_mix"):
         shapes[f"workspace_entry.{field}_base"] = (h,)
@@ -511,21 +511,21 @@ def _loop_tensors():
     for step, modules in ((0, attention), (1, gdn)):
         m = f"core_steps.{step}.mixer."
         shapes[m + "norm.weight"] = (h,)
-        shapes[m + "mix_a"] = (3, h)
-        shapes[m + "mix_b"] = (h, 3)
+        shapes[m + "mix_a"] = (8, h)
+        shapes[m + "mix_b"] = (h, 8)
         for base, field in (("delta_kappa", "dkappa"), ("gamma", "gamma")):
             shapes[m + base] = (h,)
             shapes[m + field + "_pass"] = (slots, h)
             shapes[m + field + "_rem"] = (slots, h)
         for module, (inputs, outputs) in {**modules, **mlp}.items():
             p = f"core_steps.{step}.layer.{module}."
-            shapes[p + "lora_a"] = (2, inputs)
-            shapes[p + "lora_b"] = (outputs, 2)
-            shapes[p + "pass_delta"] = (slots, 2)
-            shapes[p + "rem_delta"] = (slots, 2)
+            shapes[p + "lora_a"] = (4, inputs)
+            shapes[p + "lora_b"] = (outputs, 4)
+            shapes[p + "pass_delta"] = (slots, 4)
+            shapes[p + "rem_delta"] = (slots, 4)
     for module, (inputs, outputs) in {**attention, **mlp}.items():
-        shapes[f"coda.0.{module}.lora_a"] = (2, inputs)
-        shapes[f"coda.0.{module}.lora_b"] = (outputs, 2)
+        shapes[f"coda.0.{module}.lora_a"] = (4, inputs)
+        shapes[f"coda.0.{module}.lora_b"] = (outputs, 4)
     return {
         name: torch.arange(index * 1000, index * 1000 + torch.Size(shape).numel(),
                            dtype=torch.float32).reshape(shape)
@@ -546,8 +546,8 @@ def test_loop_adapter_maps_every_tensor_as_stored(tmp_path):
             assert loop["target"] == "text"
             assert loop["config"] == {
                 "architectures": ["LoopedQwen3_5Adapter"], "core_layers": [1, 3],
-                "coda_lora_layers": 1, "lora_rank": 2, "lora_alpha": 4.0, "mixer_rank": 3,
-                "entry_rank": 3, "gate_slots": 3, "trained_passes": 3, "max_passes": 4,
+                "coda_lora_layers": 1, "lora_rank": 4, "lora_alpha": 4.0, "mixer_rank": 8,
+                "entry_rank": 8, "gate_slots": 3, "trained_passes": 3, "max_passes": 4,
                 "passes": 3,
                 "loop_cd": {"omega": 0.15, "reference": "previous", "rms_match": True},
             }
@@ -559,11 +559,11 @@ def test_loop_adapter_maps_every_tensor_as_stored(tmp_path):
             # (the query's up split in two); the coda layer 2 per target (query 3).
             assert len(names) == 10 + 2 * 9 + (6 * 4 + 1) + 6 * 4 + (6 * 2 + 1)
             b = tensors["core_steps.0.layer.self_attn.q_proj.lora_b"]
-            split = b.reshape(2, 2, 8, 2)
+            split = b.reshape(2, 2, 8, 4)
             assert torch.equal(_values(model, "loop/layers/1/attention/query_lora/up_query"),
-                               split[:, 0].reshape(16, 2))
+                               split[:, 0].reshape(16, 4))
             assert torch.equal(_values(model, "loop/layers/1/attention/query_lora/up_gate"),
-                               split[:, 1].reshape(16, 2))
+                               split[:, 1].reshape(16, 4))
             for name, source in (
                 ("loop/entry/down", "workspace_entry.entry_a"),
                 ("loop/entry/state_gate_remaining", "workspace_entry.g_state_rem"),
@@ -579,14 +579,14 @@ def test_loop_adapter_maps_every_tensor_as_stored(tmp_path):
 def test_loop_adapter_refuses_foreign_tensors_and_metadata(tmp_path):
     tensors = _loop_tensors()
     extra = tmp_path / "extra.safetensors"
-    save_file({**tensors, "coda.1.mlp.up_proj.lora_a": torch.zeros(2, 16)}, extra)
+    save_file({**tensors, "coda.1.mlp.up_proj.lora_a": torch.zeros(4, 16)}, extra)
     with _checkpoint(tmp_path / "source", _loop_config(), {}) as source:
         with SafetensorsSource(extra) as companion:
             with pytest.raises(ValueError, match="without a parameter"):
                 build_model(source, components=("text", "loop"),
                             companions={"loop": companion}, loop_metadata=_loop_metadata())
-            for change in ({"mode": "plain"}, {"core_end": 5}, {"coda_lora_rank": 4},
-                           {"per_pass_conditioning": False}):
+            for change in ({"mode": "plain"}, {"core_end": 5}, {"coda_lora_rank": 8},
+                           {"per_pass_conditioning": False}, {"mixer_rank": 6}):
                 with pytest.raises(ValueError):
                     build_model(source, components=("text", "loop"),
                                 companions={"loop": companion},

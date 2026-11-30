@@ -6,7 +6,6 @@
 #include "core/layout.h"
 #include "ops/launcher/loop.h"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -39,59 +38,24 @@ void require_gate(const LoopGateRow& row, std::int32_t hidden, const char* op) {
             op, "a gate row is FP32 [H] or empty");
 }
 
-// Split partials of a product at `columns` columns, in floats.
-std::size_t partial_floats(std::int32_t inputs, std::int32_t rank, std::int32_t columns) {
-    const std::int32_t per_split = detail::lowrank_inputs_per_split(inputs, columns);
-    const std::int32_t splits    = (inputs + per_split - 1) / per_split;
-    return splits > 1 ? static_cast<std::size_t>(splits) * rank * columns : 0;
-}
-
-std::size_t max_partial_floats(std::int32_t inputs, std::int32_t rank, std::int32_t first,
-                               std::int32_t last) {
-    std::size_t floats = 0;
-    for (const std::int32_t columns : {first, std::min(last, 64)}) {
-        if (columns >= first && columns <= last) {
-            floats = std::max(floats, partial_floats(inputs, rank, columns));
-        }
-    }
-    return floats;
-}
-
 void require_interval(std::int32_t first, std::int32_t last, const char* op) {
     require(first > 0 && last >= first, op, "invalid column interval");
 }
 
-template <class Layout>
-void carve_block(Layout& layout, std::int32_t stats, std::int32_t inputs, std::int32_t rank,
-                 std::int32_t columns) {
-    (void)layout.alloc_bytes(static_cast<std::size_t>(stats) * columns * sizeof(float));
-    (void)layout.alloc_bytes(static_cast<std::size_t>(rank) * columns * sizeof(float));
-    const std::size_t partial = partial_floats(inputs, rank, columns);
-    if (partial != 0) { (void)layout.alloc_bytes(partial * sizeof(float)); }
+// The statistics and u of an entry or mixer block at its widest call.
+std::size_t block_bytes(std::int32_t stats, std::int32_t rank, std::int32_t last) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(static_cast<std::size_t>(stats) * last * sizeof(float));
+    (void)layout.alloc_bytes(static_cast<std::size_t>(rank) * last * sizeof(float));
+    return layout.peak_bytes(256);
 }
 
-std::size_t block_bytes(std::int32_t stats, std::int32_t inputs, std::int32_t rank,
-                        std::int32_t first, std::int32_t last) {
-    std::size_t bytes = 0;
-    for (const std::int32_t columns : {first, std::min(last, 64), last}) {
-        if (columns < first || columns > last) { continue; }
-        WorkspaceLayoutBuilder layout;
-        carve_block(layout, stats, inputs, rank, columns);
-        bytes = std::max(bytes, layout.peak_bytes(256));
-    }
-    return bytes;
-}
+bool lane_rank(std::int64_t rank) { return rank > 0 && rank <= kMaximumRank && rank % 4 == 0; }
 
 } // namespace
 
-std::size_t lowrank_project_workspace_bytes(std::int32_t inputs, std::int32_t rank,
-                                            std::int32_t first, std::int32_t last) {
-    require_interval(first, last, "lowrank_project");
-    return max_partial_floats(inputs, rank, first, last) * sizeof(float);
-}
-
 void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
-                     WorkspaceArena& workspace, cudaStream_t stream) {
+                     cudaStream_t stream) {
     const char* op = "lowrank_project";
     require(matrix(x, DType::BF16) && x.ne[0] > 0 && x.ne[1] > 0, op,
             "x must be a contiguous BF16 [K, T] tensor");
@@ -106,19 +70,14 @@ void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
     require(rank <= kMaximumRank, op, "the down matrices' ranks sum to at most 128");
     require(matrix(u, DType::FP32) && u.ne[0] == rank && u.ne[1] == x.ne[1], op,
             "u must be a contiguous FP32 [R, T] tensor");
-    auto scope                = workspace.scope();
-    const std::size_t partial = partial_floats(x.ne[0], static_cast<std::int32_t>(rank), x.ne[1]);
-    float* partial_data       = partial == 0 ? nullptr
-                                             : static_cast<float*>(
-                                                   workspace.alloc_bytes(partial * sizeof(float)).data);
-    detail::lowrank_project_launch(x, downs, u, partial_data, stream);
+    detail::lowrank_project_launch(x, downs, u, stream);
 }
 
 void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                         const LowRankGate& gate, Tensor& destination, cudaStream_t stream) {
     const char* op = "lowrank_expand_add";
-    require(matrix(up, DType::FP32) && up.ne[0] > 0 && up.ne[0] <= kMaximumRank && up.ne[1] > 0,
-            op, "up must be a contiguous FP32 [R, N] tensor, R <= 128");
+    require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] > 0, op,
+            "up must be a contiguous FP32 [R, N] tensor, R a multiple of four up to 128");
     const std::int64_t element = 2;
     require(destination.data != nullptr && destination.dtype == DType::BF16 &&
                 destination.ne[0] == up.ne[1] && destination.ne[1] > 0 && destination.ne[2] == 1 &&
@@ -134,16 +93,14 @@ void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor&
     detail::lowrank_expand_add_launch(u, rank_offset, up, gate, destination, stream);
 }
 
-std::size_t loop_entry_workspace_bytes(std::int32_t hidden, std::int32_t rank, std::int32_t first,
-                                       std::int32_t last) {
+std::size_t loop_entry_workspace_bytes(std::int32_t rank, std::int32_t first, std::int32_t last) {
     require_interval(first, last, "loop_entry");
-    return block_bytes(3, 2 * hidden, rank, first, last);
+    return block_bytes(3, rank, last);
 }
 
-std::size_t loop_mix_workspace_bytes(std::int32_t hidden, std::int32_t rank, std::int32_t first,
-                                     std::int32_t last) {
+std::size_t loop_mix_workspace_bytes(std::int32_t rank, std::int32_t first, std::int32_t last) {
     require_interval(first, last, "loop_mix");
-    return block_bytes(1, hidden, rank, first, last);
+    return block_bytes(1, rank, last);
 }
 
 void loop_entry(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
@@ -162,9 +119,8 @@ void loop_entry(const Tensor& anchor, const Tensor& previous, const Tensor& stat
             "out must not alias anchor or previous");
     require(vector(state_norm, hidden) && vector(anchor_norm, hidden), op,
             "the norms must be FP32 [H]");
-    require(matrix(down, DType::FP32) && down.ne[0] == 2 * hidden && down.ne[1] > 0 &&
-                down.ne[1] <= kMaximumRank,
-            op, "down must be a contiguous FP32 [2H, R] tensor, R <= 128");
+    require(matrix(down, DType::FP32) && down.ne[0] == 2 * hidden && lane_rank(down.ne[1]), op,
+            "down must be a contiguous FP32 [2H, R] tensor, R a multiple of four up to 128");
     require(matrix(up, DType::FP32) && up.ne[0] == down.ne[1] && up.ne[1] == hidden, op,
             "up must be a contiguous FP32 [R, H] tensor");
     require_gate(state_gate, hidden, op);
@@ -173,12 +129,8 @@ void loop_entry(const Tensor& anchor, const Tensor& previous, const Tensor& stat
     const std::int32_t rank   = down.ne[1];
     auto* stats   = static_cast<float*>(workspace.alloc_bytes(std::size_t(3) * columns * 4).data);
     auto* u       = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
-    const std::size_t partial = partial_floats(2 * hidden, rank, columns);
-    auto* partial_data =
-        partial == 0 ? nullptr
-                     : static_cast<float*>(workspace.alloc_bytes(partial * sizeof(float)).data);
     detail::loop_entry_launch(anchor, previous, state_norm, anchor_norm, down, up, state_gate,
-                              mix_gate, out, stats, u, partial_data, stream);
+                              mix_gate, out, stats, u, stream);
 }
 
 void loop_mix(Tensor& x, const Tensor& previous, const Tensor& norm, const Tensor& down,
@@ -193,9 +145,8 @@ void loop_mix(Tensor& x, const Tensor& previous, const Tensor& norm, const Tenso
                 previous.data != x.data,
             op, "previous must be a contiguous BF16 [H, T] tensor apart from x");
     require(vector(norm, hidden), op, "norm must be FP32 [H]");
-    require(matrix(down, DType::FP32) && down.ne[0] == hidden && down.ne[1] > 0 &&
-                down.ne[1] <= kMaximumRank,
-            op, "down must be a contiguous FP32 [H, R] tensor, R <= 128");
+    require(matrix(down, DType::FP32) && down.ne[0] == hidden && lane_rank(down.ne[1]), op,
+            "down must be a contiguous FP32 [H, R] tensor, R a multiple of four up to 128");
     require(matrix(up, DType::FP32) && up.ne[0] == down.ne[1] && up.ne[1] == hidden, op,
             "up must be a contiguous FP32 [R, H] tensor");
     require_gate(kappa, hidden, op);
@@ -204,12 +155,7 @@ void loop_mix(Tensor& x, const Tensor& previous, const Tensor& norm, const Tenso
     const std::int32_t rank = down.ne[1];
     auto* stats = static_cast<float*>(workspace.alloc_bytes(std::size_t(columns) * 4).data);
     auto* u     = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
-    const std::size_t partial = partial_floats(hidden, rank, columns);
-    auto* partial_data =
-        partial == 0 ? nullptr
-                     : static_cast<float*>(workspace.alloc_bytes(partial * sizeof(float)).data);
-    detail::loop_mix_launch(x, previous, norm, down, up, kappa, gamma, stats, u, partial_data,
-                            stream);
+    detail::loop_mix_launch(x, previous, norm, down, up, kappa, gamma, stats, u, stream);
 }
 
 void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
