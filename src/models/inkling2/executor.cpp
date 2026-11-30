@@ -2997,6 +2997,9 @@ struct Executor::Impl {
             lc.hidden = hidden;
             lc.omega  = options.loop_cd_omega;
             kernels::loop_contrast(lc, stream);
+            // The coda's blocks may take the reference's states (stream-ordered after this).
+            s.ref_cur = -1;
+            s.ref_blocks.clear();
             if (last) { kernels::mix(output_mix_args(c), stream); }
         }
     }
