@@ -19,6 +19,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
 | RTX 5070, 12 GB; RTX 5060 Ti, 16 GB | Windows | Inkling 2 Mini UD-IQ4_XS, UD-Q4_K_XL | experts in host memory: CUDA Graphs, eager rates over two releases, the window | [RTX 5070 and RTX 5060 Ti](#rtx-5070-and-rtx-5060-ti-windows) |
 | RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
+| RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -579,6 +580,40 @@ The experts stay on the GPU, so the host-expert copies of
 bring the faster rate back. The runs were not interleaved, and the cause is not established; the
 [RTX 5080 report](#rtx-5080-wsl2) saw decode settle in two groups on a nearly full card under WSL2
 as well.
+
+## RTX 4080 SUPER: Inkling 2 speculation
+
+Reported by @phyrexia in
+[iamwavecut/ninfer-all#562](https://github.com/iamwavecut/ninfer-all/issues/562), 29 November 2026.
+
+- RTX 4080 SUPER 16 GB on a PCIe Gen3 x4 link, Linux, driver 580.196.07.
+- [Release 2026-11-29.6](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-11-29.6)
+  (`427692bbc0f0`), the Linux CUDA 12.9 package.
+- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-v3/tree/1bfa39d6ca13e2499b982ef0bd2ef303896d66eb),
+  the same target weights in every run.
+
+```bash
+ninfer-serve Inkling-2-Mini-UD-Q3_K_XL-ninfer-v3.ninfer \
+  --host 127.0.0.1 --port 8080 --max-context 8192 \
+  --max-concurrency 1 --kv-dtype mxfp8 --spec dflash2 --draft-tokens 5
+```
+
+with `--spec none`, `--spec dspark --draft-tokens 5` or `--spec dflash2 --draft-tokens 5`, one server
+for each. Tintero v0.2.1's `ik2_bench.py` (request `top_k` 64) sent 512 and 4,096 prompt tokens and
+asked for 129 output tokens, three repeats after the server reported ready; the same token IDs
+(synthetic code-review notes) in every run. Medians of the three repeats, tok/s of each phase:
+
+| Speculation | 512: prefill / decode | 4,096: prefill / decode | Peak sampled VRAM |
+|---|---:|---:|---:|
+| none | 4,038.96 / 120.76 | 4,476.08 / 116.58 | 15,563 MiB |
+| DSpark, 5 drafts | 4,046.35 / 293.96 | 3,964.62 / 289.70 | 15,579 MiB |
+| DFlash2, 5 drafts | 4,019.62 / 312.78 | 3,949.25 / 304.82 | 15,739 MiB |
+
+At 4,096 tokens the three DFlash2 decode samples ranged from 304.77 to 305.92 tok/s. DFlash2 decoded
+6.4% faster than DSpark at 512 tokens and 5.2% faster at 4,096, with 160 MiB more memory. At
+4,096 tokens both drafters measured 11.4-11.8% less prefill than no speculation; at 512 the three
+are within 0.7%. One workload of synthetic text at one sampling setting; the
+[Inkling 2 guide](../inkling2.md#dflash2) has where each drafter leads.
 
 ## Send a report
 
