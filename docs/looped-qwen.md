@@ -249,6 +249,20 @@ November 30, 2026; `T = 1` and `T = 3` three runs each, within 0.1 tok/s, the dr
 the entry, mixers and low-rank updates take the rest. With the low-rank products in line instead of
 beside their projections, `T = 3` decodes at 52.5 tok/s, 148.8 with MTP and 231.2 with DFlash2.
 
+Prompts through `ninfer-serve` after a warm-up request, thinking off, one RTX 4090 (450 W), a CUDA
+13.4 build, November 30, 2026, prompt tokens a second, two runs each at `T = 3` within 1%:
+
+| Artifact with the overlay | 2,278 tokens, `T = 1` | `T = 3` | 8,292 tokens, `T = 1` | `T = 3` |
+|---|---:|---:|---:|---:|
+| Official | 2,706 | 1,672 | 2,793 | 1,738 |
+| Ternary Bonsai 2.5 PTQ1_0 | 4,709 | 2,840 | 4,590 | 2,808 |
+
+`T = 3` reads prompts at 0.60 to 0.62 times `T = 1`, against the visits' bound of 0.67. A prompt
+chunk's low-rank products take 16 x 32 tiles whose warps split the inputs, and its expansions give
+each thread a row over eight columns; decode and verification keep the narrow kernels and their
+values. The first prompt of a process at `T = 3` also creates cuBLAS, which projects the updated
+Gated DeltaNet controls of 64 or more columns: 0.19 s on this host, inside the CLI's single prompt.
+
 ### Against the release's vLLM plugin
 
 The release's vLLM plugin (`7c8cecca`) over the BF16 checkpoint (`Qwen/Qwen3.8-27B` revision
