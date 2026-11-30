@@ -412,6 +412,7 @@ int main(int argc, char** argv) {
         engine_options.tensor_parallel          = cli.tensor_parallel;
         engine_options.tensor_split             = cli.tensor_split;
         engine_options.tensor_attention         = cli.tensor_attention;
+        engine_options.expert_placement         = cli.expert_placement;
         engine_options.tensor_parallel_transport = cli.tensor_parallel_transport;
         engine_options.tensor_parallel_prompt_partials = cli.tensor_parallel_prompt_partials;
         engine_options.invariant_attention      = cli.invariant_attention;

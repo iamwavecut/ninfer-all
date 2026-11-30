@@ -924,6 +924,15 @@ __global__ void keep_experts_kernel(const std::int32_t* __restrict__ ids, int pa
     out[p]      = e >= begin && e < end ? e - shift : -1;
 }
 
+__global__ void keep_held_kernel(const std::int32_t* __restrict__ ids, int pairs,
+                                 const std::int32_t* __restrict__ held,
+                                 std::int32_t* __restrict__ out) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= pairs) { return; }
+    const int e = ids[p];
+    out[p]      = held[e] != 0 ? e : -1;
+}
+
 // Block x takes token x; each thread a run of its values over every pair of the token.
 __global__ void weighted_rows_kernel(const float* __restrict__ rows,
                                      const std::int32_t* __restrict__ ids,
@@ -953,12 +962,12 @@ __global__ void add_fixed_parts_kernel(unsigned long long* __restrict__ sums, Fi
 
 } // namespace
 
-void moe_keep_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
-                      cudaStream_t stream) {
-    if (pairs <= 0 || begin < 0 || end < begin) {
-        throw std::invalid_argument("gguf moe_keep_experts: invalid pairs or range");
+void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* held,
+                      std::int32_t* out, cudaStream_t stream) {
+    if (pairs <= 0 || held == nullptr) {
+        throw std::invalid_argument("gguf moe_keep_experts: invalid pairs or flags");
     }
-    keep_experts_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, begin, end, 0, out);
+    keep_held_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, held, out);
     detail::check(cudaGetLastError(), "moe_keep_experts launch");
 }
 

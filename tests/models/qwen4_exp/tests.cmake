@@ -49,6 +49,10 @@ ninfer_add_test(ninfer_expert_profile_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_profile.cpp"
   LIBRARIES ninfer_model_runtime)
 
+ninfer_add_test(ninfer_expert_placement_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_placement.cpp"
+  LIBRARIES ninfer_model_runtime)
+
 ninfer_add_test(ninfer_expert_route_bias_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_route_bias.cpp"
   LIBRARIES ninfer_model_runtime)

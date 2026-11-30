@@ -36,4 +36,10 @@ void write_expert_profile(const std::filesystem::path& path,
 std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
                                                         std::span<const std::size_t> experts);
 
+// The counts an expert placement ranks each layer's experts by (ExpertPlacement::Hot): the profile
+// at `path` when one is given, else the built-in profile of `family`; throws when there is none.
+ExpertRouteCounts placement_profile(const std::filesystem::path& path,
+                                    const artifact::ArtifactId& artifact, std::string_view family,
+                                    std::span<const std::size_t> experts);
+
 } // namespace ninfer::models

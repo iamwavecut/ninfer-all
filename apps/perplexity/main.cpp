@@ -69,6 +69,7 @@ struct Options {
     bool tensor_parallel = false;
     std::vector<double> tensor_split;
     ninfer::TensorAttention tensor_attention = ninfer::TensorAttention::Heads;
+    ninfer::ExpertPlacement expert_placement = ninfer::ExpertPlacement::Contiguous;
     ninfer::TensorParallelTransport tensor_parallel_transport =
         ninfer::TensorParallelTransport::Auto;
     ninfer::TensorParallelPartials tensor_parallel_prompt_partials =
@@ -126,6 +127,7 @@ std::string usage_text() {
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
+           "       [--expert-placement contiguous|hot]\n"
            "       [--tensor-parallel-transport auto|host|peer-read|peer-write]\n"
            "       [--tensor-parallel-prompt-partials fp32|bf16|int8]\n"
            "       [--expert-residency device|host|disk] [--expert-cache-mib N|auto]\n"
@@ -295,6 +297,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (option == "--tensor-attention") {
             out.tensor_attention =
                 ninfer::product::parse_tensor_attention(value("--tensor-attention"));
+        } else if (option == "--expert-placement") {
+            out.expert_placement =
+                ninfer::product::parse_expert_placement(value("--expert-placement"));
         } else if (option == "--tensor-parallel-transport") {
             out.tensor_parallel_transport = ninfer::product::parse_tensor_parallel_transport(
                 value("--tensor-parallel-transport"));
@@ -382,6 +387,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     }
     ninfer::product::check_tensor_split(out.tensor_split, out.devices.size(), out.tensor_parallel);
     ninfer::product::check_tensor_attention(out.tensor_attention, out.tensor_parallel);
+    ninfer::product::check_expert_placement(out.expert_placement, out.tensor_parallel);
     ninfer::product::check_tensor_parallel_transport(out.tensor_parallel_transport,
                                                      out.tensor_parallel);
     ninfer::product::check_tensor_parallel_partials(out.tensor_parallel_prompt_partials,
@@ -508,6 +514,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.tensor_parallel               = options.tensor_parallel;
     engine_options.tensor_split                  = options.tensor_split;
     engine_options.tensor_attention              = options.tensor_attention;
+    engine_options.expert_placement              = options.expert_placement;
     engine_options.tensor_parallel_transport     = options.tensor_parallel_transport;
     engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     engine_options.invariant_attention           = options.invariant_attention;

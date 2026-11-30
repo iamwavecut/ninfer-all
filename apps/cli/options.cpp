@@ -222,6 +222,7 @@ std::string usage_text(const char* argv0) {
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(ninfer::product::kTensorAttentionHelp) +
+           std::string(ninfer::product::kExpertPlacementHelp) +
            std::string(ninfer::product::kTensorParallelTransportHelp) +
            std::string(ninfer::product::kTensorParallelPartialsHelp) +
            std::string(ninfer::product::kInvariantAttentionHelp) +
@@ -513,6 +514,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.tensor_split = ninfer::product::parse_tensor_split(value(arg));
         } else if (arg == "--tensor-attention") {
             options.tensor_attention = ninfer::product::parse_tensor_attention(value(arg));
+        } else if (arg == "--expert-placement") {
+            options.expert_placement = ninfer::product::parse_expert_placement(value(arg));
         } else if (arg == "--tensor-parallel-transport") {
             options.tensor_parallel_transport =
                 ninfer::product::parse_tensor_parallel_transport(value(arg));
@@ -801,6 +804,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     ninfer::product::check_tensor_split(options.tensor_split, options.devices.size(),
                                         options.tensor_parallel);
     ninfer::product::check_tensor_attention(options.tensor_attention, options.tensor_parallel);
+    ninfer::product::check_expert_placement(options.expert_placement, options.tensor_parallel);
     ninfer::product::check_tensor_parallel_transport(options.tensor_parallel_transport,
                                                      options.tensor_parallel);
     ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,

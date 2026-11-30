@@ -42,6 +42,7 @@ struct Options {
     // The relative size of each device's tensor-parallel share. Empty lets the engine choose.
     std::vector<double> tensor_split;
     ninfer::TensorAttention tensor_attention = ninfer::TensorAttention::Heads;
+    ninfer::ExpertPlacement expert_placement = ninfer::ExpertPlacement::Contiguous;
     ninfer::TensorParallelTransport tensor_parallel_transport =
         ninfer::TensorParallelTransport::Auto;
     ninfer::TensorParallelPartials tensor_parallel_prompt_partials =

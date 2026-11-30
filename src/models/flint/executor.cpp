@@ -133,6 +133,10 @@ struct LayerPlan {
     // Expert parallelism: rank r's tables (r > 0) in its device memory, entries of the experts it
     // holds (`tables` holds rank 0's); the other entries are null.
     std::vector<DeviceBuffer> peer_tables;
+    // Expert parallelism: rank r's [E] INT32 flags of the experts it holds, on its device, and
+    // their count.
+    std::vector<DeviceBuffer> expert_held;
+    std::vector<int> expert_held_count;
     // The F16 K and V caches: [sequences][kv heads][slots][D]. A quantized run's full block
     // (kv_format.h) stores its rows' codes and scales instead, K then V, each [sequences][kv
     // heads][slots][bytes of a row], seen by the kernels through k_plane and v_plane.
@@ -387,9 +391,9 @@ struct Executor::Impl {
                 p.width   = int(config.shared_intermediate_size);
                 p.router  = fp32(model, mw.router, e * hidden);
                 if (model.expert_residency() == ExpertResidency::Device) {
-                    // The tables of experts [first, last), held from `first` on by the two banks.
+                    // The tables of the rank's experts `held` (ascending ids), in that order in the two banks.
                     const auto bank_tables = [&](WeightId gate_up_id, WeightId down_id,
-                                                 std::uint32_t first, std::uint32_t last) {
+                                                 std::span<const std::uint32_t> held) {
                         const Weight gate_up = matrix(model, {gate_up_id});
                         const Weight down    = matrix(model, {down_id});
                         if (!is_gguf(gate_up.qtype) || !is_gguf(down.qtype)) {
@@ -408,15 +412,16 @@ struct Executor::Impl {
                                                         "formats");
                         }
                         std::vector<const void*> table(4 * std::size_t(e), nullptr);
-                        for (std::uint32_t x = first; x < last; ++x) {
+                        for (std::size_t local = 0; local < held.size(); ++local) {
+                            const std::uint32_t x = held[local];
                             const auto* gu =
                                 static_cast<const std::byte*>(gate_up.qdata) +
-                                std::int64_t(x - first) * 2 * width * p.gate_up_row_bytes;
+                                std::int64_t(local) * 2 * width * p.gate_up_row_bytes;
                             table[x]         = gu;
                             table[e + x]     = gu + std::int64_t(width) * p.gate_up_row_bytes;
                             table[2 * e + x] = gu;
                             table[3 * e + x] = static_cast<const std::byte*>(down.qdata) +
-                                               std::int64_t(x - first) * hidden * p.down_row_bytes;
+                                               std::int64_t(local) * hidden * p.down_row_bytes;
                         }
                         bool gate_up_aligned = true;
                         bool down_aligned    = true;
@@ -433,14 +438,24 @@ struct Executor::Impl {
                         return buffer;
                     };
                     if (!model.expert_parallel()) {
-                        p.tables = bank_tables(*mw.gate_up, *mw.down, 0, std::uint32_t(e));
+                        std::vector<std::uint32_t> all(static_cast<std::size_t>(e), 0U);
+                        std::iota(all.begin(), all.end(), 0U);
+                        p.tables = bank_tables(*mw.gate_up, *mw.down, all);
                     } else {
                         p.peer_tables.resize(device.size());
+                        p.expert_held.resize(device.size());
+                        p.expert_held_count.resize(device.size());
                         for (std::size_t r = 0; r < device.size(); ++r) {
-                            const auto [first, last] = model.expert_range(r);
+                            const auto held = model.experts_held(i - config.dense_layers, r);
                             RankBinding bind(device, r);
-                            (r == 0 ? p.tables : p.peer_tables[r]) = bank_tables(
-                                mw.gate_up_shares.at(r), mw.down_shares.at(r), first, last);
+                            (r == 0 ? p.tables : p.peer_tables[r]) =
+                                bank_tables(mw.gate_up_shares.at(r), mw.down_shares.at(r), held);
+                            std::vector<std::int32_t> flags(std::size_t(e), 0);
+                            for (const std::uint32_t x : held) { flags[x] = 1; }
+                            p.expert_held[r] = DeviceBuffer(flags.size() * sizeof(std::int32_t));
+                            p.expert_held[r].copy_from_host(flags.data(),
+                                                     flags.size() * sizeof(std::int32_t));
+                            p.expert_held_count[r] = int(held.size());
                         }
                     }
                 } else {
@@ -1218,21 +1233,23 @@ struct Executor::Impl {
     static constexpr std::size_t kHeadRoom = std::size_t(512) << 20;
 
     // One rank's part of a MoE call of block `p`: the call's pairs routed to the experts the rank
-    // holds (`range`), through its `tables`, weighted into the 2^-32 fixed-point sum `fixed`
-    // ([T][H]). Up to 8 tokens read the call's q8_1 activation `act`, wider calls its BF16 rows
-    // `x` (a wide vector call, vector_call(), quantizes them as rank 0 does). The F16-sum guards may
-    // scale `weights` in place. Each contribution is the one a single device computes and rounds,
-    // so the parts add up to its sum exactly.
-    void expert_part(const LayerPlan& p, const void* const* tables,
-                     std::pair<std::uint32_t, std::uint32_t> range, const void* act,
-                     const __nv_bfloat16* x, const std::int32_t* ids, float* weights, int t,
+    // holds (rank `rank` of LayerPlan::expert_held), through its `tables`, weighted into the
+    // 2^-32 fixed-point sum `fixed` ([T][H]). Up to 8 tokens read the call's q8_1 activation
+    // `act`, wider calls its BF16 rows `x` (a wide vector call, vector_call(), quantizes them as
+    // rank 0 does). The F16-sum guards may scale `weights` in place. Each contribution is the one
+    // a single device computes and rounds, so the parts add up to its sum exactly, whichever
+    // experts each rank holds.
+    void expert_part(const LayerPlan& p, std::size_t rank, const void* const* tables,
+                     const void* act, const __nv_bfloat16* x, const std::int32_t* ids,
+                     float* weights, int t,
                      unsigned long long* fixed, WorkspaceArena& space, cudaStream_t on) {
         auto scope  = space.scope();
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
         const int pairs = t * k;
         auto* mine = static_cast<std::int32_t*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
-        gguf::moe_keep_experts(ids, pairs, int(range.first), int(range.second), mine, on);
+        gguf::moe_keep_experts(ids, pairs, static_cast<const std::int32_t*>(p.expert_held[rank].p), mine,
+                               on);
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
             mine, pairs, e, space.alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data, on);
         const bool gate_up_aligned = p.gate_up_aligned16, down_aligned = p.down_aligned16;
@@ -1241,7 +1258,7 @@ struct Executor::Impl {
         const gguf::MoeTable gate_up{tables + 2 * e, p.gate_up_row_bytes, 2 * width, hidden,
                                      gate_up_aligned};
         const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, width, down_aligned};
-        const int max_active = std::max(1, std::min(pairs, int(range.second - range.first)));
+        const int max_active = std::max(1, std::min(pairs, p.expert_held_count[rank]));
         auto* middle =
             static_cast<__nv_bfloat16*>(space.alloc_bytes(std::size_t(pairs) * width * 2).data);
         if (vector_call(p, t)) {
@@ -1314,8 +1331,7 @@ struct Executor::Impl {
             ExpertPeer& peer = expert_peers[r];
             auto* input      = static_cast<std::byte*>(
                 expert_exchange->receive(r, layout.bytes, slot, peer.stream));
-            expert_part(p, static_cast<const void* const*>(p.peer_tables[r].p),
-                        model.expert_range(r), input, reinterpret_cast<const __nv_bfloat16*>(input),
+            expert_part(p, r, static_cast<const void* const*>(p.peer_tables[r].p), input, reinterpret_cast<const __nv_bfloat16*>(input),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
                         reinterpret_cast<float*>(input + layout.weights), t,
                         static_cast<unsigned long long*>(expert_exchange->part(r)), *peer.workspace,
@@ -1323,7 +1339,7 @@ struct Executor::Impl {
             expert_exchange->reply(r, part, slot, peer.stream);
         }
         auto* fixed = static_cast<unsigned long long*>(workspace->alloc_bytes(part).data);
-        expert_part(p, static_cast<const void* const*>(p.tables.p), model.expert_range(0), act, x,
+        expert_part(p, 0, static_cast<const void* const*>(p.tables.p), act, x,
                     ids, weights, t, fixed, *workspace, stream);
         shared();
         std::vector<const unsigned long long*> parts;
