@@ -1,7 +1,7 @@
 # NInfer-all
 
 A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,
-their fine-tunes and Ternary Bonsai 2 and 2.5), Qwen3.8-Flash-Next and Edge0's latent-MoE models built on it,
+their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter), Qwen3.8-Flash-Next and Edge0's latent-MoE models built on it,
 Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash and Thinking Machines' looped
 Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of memory. It serves the
 OpenAI, Anthropic and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
@@ -26,6 +26,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; no descriptions, mechanisms, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
+- **2026-11-30:** [Looped Qwen3.8-27B](docs/looped-qwen.md), Jason Titus's v3.1.2 adapter with LoopCD-Hidden, on the official and GSQ-RCO IQ3_S Qwen3.8-27B and on Ternary Bonsai 2 and 2.5, [published](#looped-qwen38-27b); [loop adapters](docs/looped-qwen.md#running) for Qwen3.5-core dense models (`--loop-passes`, `--loop-cd-omega`, `--loop-cd-ref`); Inkling 2's [LoopCD-Hidden](docs/inkling2.md#loopcd-hidden), an opt-in mode (`--loop-cd-omega`).
 - **2026-11-29:** Gemma 4 26B-A4B and Flint decoding faster with device experts ([Gemma 4](docs/gemma4.md#what-runs), [Flint](docs/flint.md#what-runs)); Qwen3.6-35B-A3B [decoding faster](docs/maintainer/qwen3_5-model.md#prefill-decode-and-mtp) with device experts; Qwen3.5-core GGUF models, Ternary Bonsai among them, and Inkling 2 [decoding faster](docs/gguf.md#products).
 - **2026-11-28:** Qwen3.5-core models [with MTP](docs/serving.md#execution-behavior) beside up to 64 requests, drafting while eight or fewer decode; [Gemma 4](docs/gemma4.md), [Flint](docs/flint.md), [Inkling 2](docs/inkling2.md), [DeepSeek-V4.1](docs/deepseek-v41.md) and [Flash-Next](docs/qwen3-8-flash-next.md) [decoding up to 64 requests at once](docs/performance.md#up-to-64-requests-at-once) (`--max-concurrency 1..64`); requests [parking](docs/serving.md#parking) for others when the KV pool runs short; prompt steps [paced to the decode round](docs/serving.md#execution-behavior) (`--prefill-stall-budget-ms round`, the default past eight requests); the router [drains a busy model](docs/serving.md#several-models-router) for a request that waited (`--models-switch-seconds`, `--models-hold-seconds`); Ternary Bonsai models [decoding faster under tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) (`--tensor-parallel`) and [decoding 40 to 56 requests faster](docs/performance.md#up-to-64-requests-at-once) on the RTX 3090 (6-13%); host and disk experts of Qwen3.6-35B-A3B, [Gemma 4, Flint and Inkling 2](docs/performance.md#gemma-4-flint-and-inkling-2-with-host-experts-at-up-to-64-requests) [decoding 32 to 64 requests faster](docs/performance.md#up-to-64-requests-with-host-experts); Gemma 4, Flint, Inkling 2 and DeepSeek-V4.1 [prefilling prompts that arrive together in shared passes](docs/performance.md#shared-prompt-passes); Flash-Next with device experts [prefilling prompts that arrive together in spans](docs/performance.md#prompt-spans-with-device-experts); Inkling 2 [prefilling faster](docs/inkling2.md#what-runs); Gemma 4, Flint and Inkling 2 with host or disk experts [prefilling long prompts in spans](docs/performance.md#prompt-spans-with-host-and-disk-experts).
 - **2026-11-27:** [Tess-4.5-26B-A3B](docs/inkling2.md#tess-45), an Inkling 2 Mini fine-tune, [published](#inkling-2-mini); Qwen3.5-core models [decoding up to 64 requests at once](docs/performance.md#up-to-64-requests-at-once) (`--max-concurrency 1..64|auto`); sampling with [top-k up to 64](docs/cli.md#common-options) (Gemma 4's release default), temperatures above 2 and presence and frequency penalties beyond ±2; Inkling 2's and DeepSeek-V4.1's DSpark drafts [drawn under `--gumbel-sampling`'s noise](docs/cli.md#speculative-decoding) (Inkling 2 at temperature 1.0: 126.1 to 129.9 tok/s); the CPU expert share's integer dots [by `vpdpbusd` on AVX-VNNI and AVX512-VNNI CPUs](docs/qwen3-8-flash-next.md#the-cpu-share) (one thread's rows +3.5% to +8.4% at the median); a [KV host tier](docs/cli.md#kv-host-tier) for Qwen3.5-core models (`--kv-host-mib`); artifacts named by their [Hugging Face repository](docs/cli.md#artifacts-from-the-hugging-face-hub) (`OWNER/REPO` or `OWNER/REPO:FILE`) in place of a path; Qwen3.5-core MTP drafts [reading the newest 4096 keys](docs/serving.md#mtp-attention-window) past 32,768 tokens by default (`--mtp-attention-window auto`); [routing biased toward the experts the GPU holds](docs/cli.md#route-bias-toward-held-experts) (`--expert-route-bias B`), an opt-in, lossy mode for host and disk experts in every MoE family (Qwen3.6-35B-A3B with a 3 GiB expert cache on an RTX 4080: 123.5 to 140.1 tok/s at +1.3% perplexity); Gemma 4 31B drafting with [DFlash and DSpark drafters](docs/gemma4.md#dflash-and-dspark-drafters-for-the-31b) converted into its artifact (`--spec dflash`, `--spec dspark`), in coder3101's heretic 31B, [published](#gemma-4).
@@ -204,7 +205,7 @@ Every card by name, with what has run on it:
 
 Each name links to its Hugging Face card. `hf download REPO FILE.ninfer --local-dir models` fetches a file, and the
 programs also take the repository itself in place of a path ([artifacts from the Hub](docs/cli.md#artifacts-from-the-hugging-face-hub)).
-The Bonsai, GSQ-RCO, Flash-Next, Edge0, Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 artifacts use formats that only this engine reads.
+The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 artifacts use formats that only this engine reads.
 Rows go from the fewest bits per weight to the most.
 ✓ means the artifact carries the component, — that it does not.
 Drafting lists the drafters the artifact carries; a linked one is an artifact of its own.
@@ -234,6 +235,19 @@ their Notes link it, and [N-gram tables](#n-gram-tables) lists them all.
 | [Uncensored, HauhauCS Aggressive](https://huggingface.co/WaveCut/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-DFlash2-NInfer-v3) | 19.03 | groupwise-int (Q4/Q5) | ✓ | MTP<br>DFlash2<br>Proposal head<br>[DSpine](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3) | The tune's MTP head |
 | [MXFP8-CRACK](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v3) | 16.96 | groupwise-int | ✓ | MTP<br>Proposal head<br>[DSpine](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3) | Without bundled DFlash2 adapter |
 | [DSpine Drafter (Tencent)](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3) | 2.27 | Q8 layers and a BF16 code bridge | — | — | Drafter artifact loaded with `--spec dspine --draft-model` beside any Qwen3.8-27B artifact |
+
+### Looped Qwen3.8-27B
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [Ternary Bonsai 2.5 PTQ1_0](https://huggingface.co/WaveCut/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3) | 6.40 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head |
+| [Ternary Bonsai 2.5 PQ2_0](https://huggingface.co/WaveCut/Looped-Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-v3) | 7.61 | ternary, 2.125 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head |
+| [Ternary Bonsai 2](https://huggingface.co/WaveCut/Looped-Ternary-Bonsai-2-27B-NInfer-v3) | 9.10 | ternary, 2.125 bits | ✓ | MTP<br>DFlash2<br>Proposal head | ProCreations' MTP head and DFlash2 adapter |
+| [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | 14.22 | GGUF blocks, 3.5 bits | ✓ | MTP<br>DFlash2<br>Proposal head | ISTA-DASLab's GGUF blocks with a Q6_K MTP head |
+| [Official](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-NInfer-v3) | 19.27 | groupwise-int (Q4/Q5) | ✓ | MTP<br>DFlash2<br>Proposal head | The official recipe with Qwen3.8-27B's MTP head; 24 of 30 on AIME 2025 against the base model's 19 |
+
+Each carries the v3.1 loop adapter: three passes over layers 24-39 with LoopCD-Hidden on the last,
+`--loop-passes 1` for the base model ([looped Qwen3.8-27B](docs/looped-qwen.md)).
 
 ### Qwen3.6-35B-A3B
 
@@ -512,7 +526,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 *Click a section to expand it.*
 
 <details>
-<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2 and 2.5, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 Mini</summary>
+<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2 and 2.5, loop adapters, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 Mini</summary>
 
 - **Qwen3.5 family.** Dense and MoE (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) with MTP,
   DFlash (35B-A3B) and DFlash2 (Qwen3.8-27B, 35B-A3B) drafters, Vision for images and video, and
@@ -535,6 +549,12 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   28-byte blocks, multiplied in place by kernels of their own. Both artifacts carry PrismML's MTP
   head in its Q4_0 blocks, the release's Vision tower and an exact proposal head
   ([measurements](docs/performance/bonsai-2-5-2026-11.md)).
+- **Loop adapters.** Jason Titus's [Looped Qwen3.8-27B](docs/looped-qwen.md) adapter runs the
+  core layers 24-39 three times a token with low-rank updates and LoopCD-Hidden on the last pass,
+  over any Qwen3.8-27B artifact of its geometry: the official and GSQ-RCO IQ3_S weights and Ternary
+  Bonsai 2 and 2.5. Every pass keeps its own keys, values and states; the context cache, CUDA
+  Graphs, every drafter, pipeline stages and tensor parallelism run per visit, and
+  `--loop-passes`, `--loop-cd-omega` and `--loop-cd-ref` change the depth and LoopCD at startup.
 - **Qwen3.8-Flash-Next.** The 125B-parameter MoE (512 experts, about 6B active) from the GSQ-RCO
   GGUF releases, with its experts on the GPUs, in pinned host memory with a GPU cache
   (`--expert-residency host`) or in the artifact's files read into a GPU cache

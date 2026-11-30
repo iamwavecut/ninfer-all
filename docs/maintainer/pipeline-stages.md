@@ -148,6 +148,18 @@ chunk, sent while the stage's later layers run; only what is still in flight whe
 layer finishes adds to the pass. Each tap's two slots pin twice the widest pass in host memory, 60 MiB
 for those three taps at that chunk, beside the residual links' own slots.
 
+### A loop adapter across stages
+
+A loop adapter ([looped Qwen3.8-27B](../looped-qwen.md)) runs the core layers 24-39 once per pass,
+each pass a run of visits with keys, values and states of their own. A stage owns stored layers
+with all their visits, so every pass of the core runs on one device: a cut lies at layer 24 or
+before it, or at layer 40 or after it. `default_stage_layers` hands `solve_stage_plan` the core as
+one item, its layers with every pass's KV page groups and states, and `check_loop_stages` refuses
+a `--stage-layers` cut inside it at startup. The entry's weights and the pass-to-pass states (the
+anchor and the last pass's output) live on the stage that holds the core; a layer's low-rank
+updates live on its own stage. A DFlash tap names a visit, so a tap on a later stage crosses as
+above.
+
 ## Verification
 
 - `ninfer_multi_gpu_test`, three suites in one executable (ranks share device 0, the staged protocol

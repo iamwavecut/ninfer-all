@@ -19,7 +19,8 @@ tokenization, the chat template, output parsing and the serving protocols.
 - **The model.** 24 stored layers of width 2304 run as 48 visits: the prelude (layers 0-5), the
   core (layers 6-17) three times with the same weights, then the coda (layers 18-23). Every visit
   has its own keys, values and convolution history (`--loop-kv` shares the core's keys and values
-  between its passes, [shared loop KV](#shared-loop-kv)). Attention has no rotation: 24 query heads over
+  between its passes, [shared loop KV](#shared-loop-kv); `--loop-cd-omega` guides the last pass,
+  [LoopCD-Hidden](#loopcd-hidden)). Attention has no rotation: 24 query heads over
   8 key/value heads of width 128, a 16-wide relative feature per query head that scores a learned
   table of 1,024 distances, a sink logit per query and head, Q and K clipped to an L2 norm, V
   RMS-normed, causal 4-tap convolutions over K, V and both residual updates (dynamic per-head taps
@@ -451,6 +452,28 @@ positions before a call, beside the last pass's older ones, brought `last-full` 
 longer the context, the less the near rows recover, and each earlier visit would need a second
 ring in every image, checkpoint and rewind, for a cost on the 40,000 bytes still six to eight
 times `rk4v4`'s.
+
+### LoopCD-Hidden
+
+`--loop-cd-omega X` guides the core's last pass away from an earlier one by LoopCD-Hidden
+([arXiv:2610.02185](https://arxiv.org/abs/2610.02185), Eq. 2), as mlx-serve's Inkling 2 plugin does
+([ddalcu/mlx-serve#1348](https://github.com/ddalcu/mlx-serve/pull/1348)). At the end of layer 17 on
+the third pass the current state `h` becomes `h + omega (h - h_ref)` in FP32, and each of the pass's
+finished core blocks after its first, which the coda's depth mixes read, becomes
+`(1 + omega) s(b) - omega s(b_ref)`, with `s` the mixes' unweighted norm; `h_ref` and `b_ref` are the
+states of the same layer on the first pass, or with `--loop-cd-ref prev` the second. The option is
+off unless given (the release did not train with it), applies to every request alike, and enters
+the context cache's identity; `--loop-passes` is refused, since the release runs its core three
+times. It changes the model's output, so the engine warns at startup.
+
+Greedy 200-token answers on an RTX 4090 (UD-IQ4_XS, MXFP8 KV): omega 0 gives the default's bits;
+omega 0.3 changes the answer, and gives the same one with and without CUDA Graphs and with DSpark or
+`--spec none`. DSpark accepts 2.23 tokens a round at omega 0.3 against the first pass, 2.26 against
+the second and 2.06 at omega 2, against 2.41 without LoopCD. Over the first 40,000 bytes of WikiText
+`00.txt` (9,718 tokens, 2,048-token windows at a 1,024-token stride) the mean NLL rises from
+1.880419 to 1.890585 (+0.54%) at omega 0.3 against the first pass and to 1.893730 (+0.71%) against
+the second; LoopCD targets reasoning, which this does not score. Divided over two RTX 3090s
+(`--tensor-parallel`) it gives the same answer with DSpark and without.
 
 ## Measurements
 
@@ -1106,7 +1129,8 @@ from the file, and copies brought 47.8 GiB to the card over its 384 tokens.
   the batched controller products and the sorted route against their one-block forms bit for bit;
   verification rows of two to four positions against decode rows bit for bit (FP32 partials of
   every split and the outputs) at every position of two spans, 200 positions with 16 splits and 48
-  with one; the CPU's expert products against the GPU's. `ninfer_inkling2_dspark_kernels_test`
+  with one; the CPU's expert products against the GPU's; LoopCD-Hidden's update of the current
+  state and the core blocks. `ninfer_inkling2_dspark_kernels_test`
   qualifies the drafter's kernels (its uniform-block attention over window rings and full caches,
   its mixes, rotations, the recurrent head's steps, ties to the lower id).
   `ninfer_inkling2_vision_kernels_test` qualifies the tower's kernels.
