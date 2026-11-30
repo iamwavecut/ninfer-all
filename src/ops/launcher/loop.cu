@@ -4,6 +4,9 @@
 #include "core/device_launch.h" // CUDA_CHECK
 #include "ops/kernel/loop.cuh"
 
+#include <array>
+
+#include <algorithm>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -28,6 +31,7 @@ LowRankDowns single_down(const Tensor& down) {
     downs.tile[1]    = static_cast<std::int32_t>(blocks(down.ne[1], kLowRankRows));
     downs.count      = 1;
     downs.total_rank = down.ne[1];
+    downs.stride     = down.ne[1];
     return downs;
 }
 
@@ -88,32 +92,90 @@ void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tens
         table.total_rank += downs[i].ne[1];
     }
     table.count               = static_cast<std::int32_t>(downs.size());
+    table.stride              = table.total_rank;
     const std::int32_t inputs = x.ne[0];
     project(LowRankPlain{bf16(x), inputs}, table, inputs, x.ne[1], static_cast<float*>(u.data),
             stream);
 }
 
-void lowrank_expand_add_launch(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
-                               const LowRankGate& gate, Tensor& destination, cudaStream_t stream) {
-    const std::int32_t rank    = up.ne[0];
-    const std::int32_t outputs = up.ne[1];
-    const std::int32_t columns = destination.ne[1];
+void lowrank_expand_add_launch(const Tensor& u, std::span<const LowRankExpansion> expansions,
+                               cudaStream_t stream) {
+    const std::int32_t rank    = expansions.front().up.ne[0];
+    const std::int32_t columns = expansions.front().destination->ne[1];
+    const bool fp32            = expansions.front().destination->dtype == DType::FP32;
+    const std::int64_t element = fp32 ? 4 : 2;
+    LowRankExpansions table{};
+    for (std::size_t i = 0; i < expansions.size(); ++i) {
+        const LowRankExpansion& e = expansions[i];
+        table.up[i]               = f32(e.up);
+        table.pass[i]             = f32(e.gate.pass);
+        table.remaining[i]        = f32(e.gate.remaining);
+        table.scale[i]            = e.gate.scale;
+        table.offset[i]           = e.rank_offset;
+        table.outputs[i]          = e.up.ne[1];
+        table.stride[i]           = e.destination->nb[1] / element;
+        table.destination[i]      = e.destination->data;
+        table.first_block[i + 1] =
+            table.first_block[i] +
+            static_cast<std::int32_t>(blocks(e.up.ne[1], kLowRankThreads / lanes(rank)));
+    }
+    table.count     = static_cast<std::int32_t>(expansions.size());
+    const dim3 grid(static_cast<unsigned int>(table.first_block[table.count]),
+                    blocks(columns, kLoopExpandColumns));
     const auto launch = [&]<class Out>() {
         with_lanes(rank, [&]<int Lanes>() {
             lowrank_expand_add_kernel<Lanes, Out>
-                <<<lane_grid(outputs, rank, columns), kLowRankThreads, 0, stream>>>(
-                    f32(u), u.ne[0], rank_offset, f32(up), f32(gate.pass), f32(gate.remaining),
-                    gate.scale, rank, outputs, columns,
-                    destination.nb[1] / static_cast<std::int64_t>(sizeof(Out)),
-                    static_cast<Out*>(destination.data));
+                <<<grid, kLowRankThreads, 0, stream>>>(f32(u), u.ne[0], table, rank, columns);
         });
     };
-    if (destination.dtype == DType::FP32) {
+    if (fp32) {
         launch.template operator()<float>();
     } else {
         launch.template operator()<__nv_bfloat16>();
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void lowrank_gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& u,
+                               const LowRankControl& a_update, const LowRankControl& b_update,
+                               const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
+                               Tensor& beta, cudaStream_t stream) {
+    const std::int32_t heads   = g.ne[0];
+    const std::int32_t columns = g.ne[1];
+    LowRankControls controls{};
+    const std::array<const Tensor*, 2> x{&a, &b};
+    const std::array<const LowRankControl*, 2> updates{&a_update, &b_update};
+    for (std::size_t role = 0; role < 2; ++role) {
+        controls.x[role]         = bf16(*x[role]);
+        controls.stride[role]    = x[role]->nb[1] / 2;
+        controls.up[role]        = f32(updates[role]->up);
+        controls.pass[role]      = f32(updates[role]->gate.pass);
+        controls.remaining[role] = f32(updates[role]->gate.remaining);
+        controls.scale[role]     = updates[role]->gate.scale;
+        controls.offset[role]    = updates[role]->rank_offset;
+    }
+    // Roles [first, last] share a launch when their ranks agree; a row's lanes follow its rank, as
+    // the role's own expansion takes them.
+    const auto run = [&](std::int32_t first, std::int32_t last, std::int32_t rank) {
+        with_lanes(rank, [&]<int Lanes>() {
+            const auto role_blocks =
+                static_cast<std::int32_t>(blocks(heads, kLowRankThreads / Lanes));
+            const dim3 grid(static_cast<unsigned int>(role_blocks * (last - first + 1)),
+                            blocks(columns, kLoopExpandColumns));
+            lowrank_gdn_gating_kernel<Lanes><<<grid, kLowRankThreads, 0, stream>>>(
+                f32(u), u.ne[0], controls, rank, first, role_blocks, f32(A_log), f32(dt_bias),
+                static_cast<float*>(g.data), static_cast<float*>(beta.data), heads, columns);
+        });
+        CUDA_CHECK(cudaGetLastError());
+    };
+    const std::int32_t a_rank = a_update.up.data != nullptr ? a_update.up.ne[0] : 0;
+    const std::int32_t b_rank = b_update.up.data != nullptr ? b_update.up.ne[0] : 0;
+    if (a_rank == 0 || b_rank == 0 || a_rank == b_rank) {
+        run(0, 1, std::max({a_rank, b_rank, 4}));
+    } else {
+        run(0, 0, a_rank);
+        run(1, 1, b_rank);
+    }
 }
 
 void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
@@ -149,10 +211,55 @@ void loop_mix_launch(Tensor& x, const Tensor& previous, const Tensor& norm, cons
     CUDA_CHECK(cudaGetLastError());
     const LowRankScaled input{bf16(previous), f32(norm), stats, nullptr, nullptr, nullptr, hidden, 1};
     project(input, single_down(down), hidden, columns, u, stream);
+    const Tensor ut(u, DType::FP32, {rank, columns});
+    loop_mix_apply_launch(x, ut, 0, up, kappa, gamma, stream);
+}
+
+void loop_mix_project_launch(const Tensor& previous, std::span<const LoopMixDown> mixers,
+                             Tensor& u, Tensor& stats, cudaStream_t stream) {
+    const std::int32_t hidden  = previous.ne[0];
+    const std::int32_t columns = previous.ne[1];
+    auto* const scale          = static_cast<float*>(stats.data);
+    loop_inverse_rms_kernel<<<columns, kLoopColumnThreads, 0, stream>>>(bf16(previous), hidden,
+                                                                       scale);
+    CUDA_CHECK(cudaGetLastError());
+    // Up to kLowRankTableEntries mixers a launch, each writing its own rows of u.
+    std::int32_t row = 0;
+    for (std::size_t first = 0; first < mixers.size(); first += kLowRankTableEntries) {
+        const std::size_t count =
+            std::min<std::size_t>(kLowRankTableEntries, mixers.size() - first);
+        LowRankMixers input{};
+        input.previous = bf16(previous);
+        input.scale    = scale;
+        input.hidden   = hidden;
+        LowRankDowns table{};
+        for (std::size_t i = 0; i < count; ++i) {
+            const Tensor& down = mixers[first + i].down;
+            input.weight[i]    = f32(mixers[first + i].norm);
+            table.data[i]      = f32(down);
+            table.rank[i]      = down.ne[1];
+            table.offset[i]    = table.total_rank;
+            table.tile[i + 1] =
+                table.tile[i] + static_cast<std::int32_t>(blocks(down.ne[1], kLowRankRows));
+            table.total_rank += down.ne[1];
+        }
+        table.count  = static_cast<std::int32_t>(count);
+        table.stride = u.ne[0];
+        project(input, table, hidden, columns, static_cast<float*>(u.data) + row, stream);
+        row += table.total_rank;
+    }
+}
+
+void loop_mix_apply_launch(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                           const LoopGateRow& kappa, const LoopGateRow& gamma,
+                           cudaStream_t stream) {
+    const std::int32_t hidden  = x.ne[0];
+    const std::int32_t columns = x.ne[1];
+    const std::int32_t rank    = up.ne[0];
     with_lanes(rank, [&]<int Lanes>() {
         loop_mix_finalize_kernel<Lanes><<<lane_grid(hidden, rank, columns), kLowRankThreads, 0, stream>>>(
-            static_cast<__nv_bfloat16*>(x.data), u, f32(up), pointers(kappa), pointers(gamma),
-            hidden, rank, columns);
+            static_cast<__nv_bfloat16*>(x.data), f32(u), u.ne[0], rank_offset, f32(up),
+            pointers(kappa), pointers(gamma), hidden, rank, columns);
     });
     CUDA_CHECK(cudaGetLastError());
 }

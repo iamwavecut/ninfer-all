@@ -1700,15 +1700,19 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     }
     if (loop_inputs) {
         loop_branch.join(s);
-        if (const LoopLora* q_update = input_updates[0]) {
-            loop_expand(loop_u, loop_offsets[0], *q_update, q_update->up, q_flat);
+        // The query, key and value updates land in one launch.
+        const std::array<Tensor*, 3> planes{&q_flat, &k_flat, &v_flat};
+        std::array<ops::LowRankExpansion, 3> expansions{};
+        std::size_t count = 0;
+        for (std::size_t role = 0; role < input_updates.size(); ++role) {
+            if (const LoopLora* update = input_updates[role]) {
+                expansions[count++] = {.rank_offset = loop_offsets[role],
+                                       .up          = update->up,
+                                       .gate        = update->gate,
+                                       .destination = planes[role]};
+            }
         }
-        if (const LoopLora* k_update = input_updates[1]) {
-            loop_expand(loop_u, loop_offsets[1], *k_update, k_update->up, k_flat);
-        }
-        if (const LoopLora* v_update = input_updates[2]) {
-            loop_expand(loop_u, loop_offsets[2], *v_update, v_update->up, v_flat);
-        }
+        ops::lowrank_expand_add_many(loop_u, std::span(expansions.data(), count), s);
     }
     // The layer's guessed experts are read beside the rest of the attention.
     if (read_ahead_ != nullptr) { read_ahead_->read(s); }
@@ -1930,7 +1934,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 .data;
     }
     // A loop visit's low-rank updates of the q/k/v plane and the a and b controls read the primal
-    // normed hidden; the controls are then projected and gated apart (ops::gdn_gating).
+    // normed hidden; the controls are then projected apart and gated with their updates
+    // (ops::lowrank_gdn_gating).
     const std::array<const LoopLora*, 3> input_updates{loop_update(LoopLoraRole::GdnQkv),
                                                        loop_update(LoopLoraRole::GdnA),
                                                        loop_update(LoopLoraRole::GdnB)};
@@ -1955,44 +1960,37 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         GraphBranch loop_branch;
         fork_here(loop_branch, s, [&] { loop_u = loop_project(h, input_updates, loop_offsets); });
         const auto heads = dimension(config_.gdn->linear_num_value_heads);
-        Tensor a         = work_.alloc(DType::BF16, {heads, T});
-        Tensor b         = work_.alloc(DType::BF16, {heads, T});
+        const auto control_update = [&](std::size_t role) {
+            const LoopLora* const update = input_updates[role];
+            return update != nullptr ? ops::LowRankControl{.rank_offset = loop_offsets[role],
+                                                           .up          = update->up,
+                                                           .gate        = update->gate}
+                                     : ops::LowRankControl{};
+        };
         {
             auto call = work_.scope();
             if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&p.control)) {
-                ops::linear(h, pair->first, a, pair->policy, work_, s);
-                ops::linear(h, pair->second, b, pair->policy, work_, s);
+                // Both controls in one launch where their own calls take the GEMV form.
+                Tensor a = work_.alloc(DType::BF16, {heads, T});
+                Tensor b = work_.alloc(DType::BF16, {heads, T});
+                const std::array<ops::LinearInto, 2> controls{
+                    ops::LinearInto{.weight = &pair->first, .out = &a, .policy = pair->policy},
+                    ops::LinearInto{.weight = &pair->second, .out = &b, .policy = pair->policy}};
+                ops::linear_together(h, controls, work_, s);
                 loop_branch.join(s);
-                if (const LoopLora* a_update = input_updates[1]) {
-                    loop_expand(loop_u, loop_offsets[1], *a_update, a_update->up, a);
-                }
-                if (const LoopLora* b_update = input_updates[2]) {
-                    loop_expand(loop_u, loop_offsets[2], *b_update, b_update->up, b);
-                }
+                ops::lowrank_gdn_gating(a, b, loop_u, control_update(1), control_update(2),
+                                        p.a_log, p.dt_bias, g, beta, s);
             } else {
                 // One parent: A in rows [0, heads), B in [heads, 2 heads).
                 const auto& single = std::get<LinearParameters>(p.control);
                 Tensor ab          = work_.alloc(DType::BF16, {2 * heads, T});
                 ops::linear(h, single.weight, ab, single.policy, work_, s);
                 loop_branch.join(s);
-                Tensor a_rows = ab.slice(0, 0, heads);
-                Tensor b_rows = ab.slice(0, heads, heads);
-                if (const LoopLora* a_update = input_updates[1]) {
-                    loop_expand(loop_u, loop_offsets[1], *a_update, a_update->up, a_rows);
-                }
-                if (const LoopLora* b_update = input_updates[2]) {
-                    loop_expand(loop_u, loop_offsets[2], *b_update, b_update->up, b_rows);
-                }
-                const std::size_t row = static_cast<std::size_t>(heads) * sizeof(__nv_bfloat16);
-                CUDA_CHECK(cudaMemcpy2DAsync(a.data, row, a_rows.data, 2 * row, row,
-                                             static_cast<std::size_t>(T),
-                                             cudaMemcpyDeviceToDevice, s));
-                CUDA_CHECK(cudaMemcpy2DAsync(b.data, row, b_rows.data, 2 * row, row,
-                                             static_cast<std::size_t>(T),
-                                             cudaMemcpyDeviceToDevice, s));
+                ops::lowrank_gdn_gating(ab.slice(0, 0, heads), ab.slice(0, heads, heads), loop_u,
+                                        control_update(1), control_update(2), p.a_log,
+                                        p.dt_bias, g, beta, s);
             }
         }
-        ops::gdn_gating(a, b, p.a_log, p.dt_bias, g, beta, s);
     } else {
         projection_basis = gdn_norm_control(x, w.input_norm, config.rms_norm_eps, p, h, g, beta,
                                             work_, ctx_.execution_view(), vector_input,
@@ -2451,6 +2449,44 @@ TextContext::LoopOutput TextContext::loop_output_begin(const Tensor& input,
     return update;
 }
 
+TextContext::LoopMixesTogether TextContext::loop_mixes_together(const LoopParameters& loop,
+                                                                std::int32_t columns) {
+    LoopMixesTogether mixes;
+    const std::int32_t rank = loop.pass_mixer_rank();
+    if (rank == 0 || columns > kLoopMixTogetherColumns) { return mixes; }
+    mixes.u     = work_.alloc(DType::FP32, {rank, columns});
+    mixes.stats = work_.alloc(DType::FP32, {columns});
+    return mixes;
+}
+
+void TextContext::loop_mixes_begin(LoopMixesTogether& mixes, const LoopParameters& loop,
+                                   std::size_t rank, std::size_t layer, const Tensor& previous) {
+    if (mixes.u.data == nullptr) { return; }
+    const std::vector<ops::LoopMixDown> downs = loop.pass_mixers(rank, layer);
+    mixes.next   = 0;
+    mixes.joined = downs.empty();
+    if (downs.empty()) { return; }
+    fork_here(mixes.branch, ctx_.stream, [&] {
+        ops::loop_mix_project(previous, downs, mixes.u, mixes.stats, ctx_.stream);
+    });
+}
+
+void TextContext::loop_mix(LoopMixesTogether& mixes, const LoopMixer& mixer, Tensor& x,
+                           const Tensor& previous) {
+    if (mixes.u.data == nullptr) {
+        auto scope = work_.scope();
+        ops::loop_mix(x, previous, mixer.norm, mixer.down, mixer.up, mixer.kappa, mixer.gamma,
+                      work_, ctx_.stream);
+        return;
+    }
+    if (!mixes.joined) {
+        mixes.branch.join(ctx_.stream);
+        mixes.joined = true;
+    }
+    ops::loop_mix_apply(x, mixes.u, mixes.next, mixer.up, mixer.kappa, mixer.gamma, ctx_.stream);
+    mixes.next += mixer.down.ne[1];
+}
+
 void TextContext::loop_output_finish(LoopOutput& update, Tensor& x) {
     if (update.lora == nullptr) { return; }
     update.branch.join(ctx_.stream);
@@ -2590,6 +2626,9 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                                                                    : nullptr;
     auto loop_scope = work_.scope();
     Tensor loop_anchor, loop_previous, loop_first;
+    // A narrow call's pass computes its mixers' products together at its entry, beside the entry,
+    // into u its mixers then read (LoopMixesTogether).
+    LoopMixesTogether mixes;
     if (loop != nullptr) {
         const auto hidden = dimension(config_.hidden_size);
         loop_anchor       = workspace::matrix(work_, DType::BF16, hidden, x.ne[1]);
@@ -2597,6 +2636,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
         if (loop->cd_reference_first && loop->passes >= 3) {
             loop_first = workspace::matrix(work_, DType::BF16, hidden, x.ne[1]);
         }
+        mixes = loop_mixes_together(*loop, x.ne[1]);
     }
     const auto copy_residual = [&](Tensor& destination) {
         CUDA_CHECK(cudaMemcpyAsync(destination.data, x.data, x.bytes(), cudaMemcpyDeviceToDevice,
@@ -2622,18 +2662,14 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                 if (visit->entry) {
                     // The previous pass ends here: its output enters the next from the anchor.
                     copy_residual(loop_previous);
+                    loop_mixes_begin(mixes, *loop, 0, layer, loop_previous);
                     auto scope = work_.scope();
                     const LoopEntry& entry = *visit->entry;
                     ops::loop_entry(loop_anchor, loop_previous, entry.state_norm,
                                     entry.anchor_norm, entry.down, entry.up, entry.state_gate,
                                     entry.mix_gate, x, work_, ctx_.stream);
                 }
-                if (visit->mixer) {
-                    auto scope             = work_.scope();
-                    const LoopMixer& mixer = *visit->mixer;
-                    ops::loop_mix(x, loop_previous, mixer.norm, mixer.down, mixer.up, mixer.kappa,
-                                  mixer.gamma, work_, ctx_.stream);
-                }
+                if (visit->mixer) { loop_mix(mixes, *visit->mixer, x, loop_previous); }
             }
             ScopedValue<const LoopVisitParameters*> loop_binding(
                 loop_visit_, visit != nullptr && visit->updates ? visit : nullptr);
@@ -3228,6 +3264,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     // Each replica's loop pass states (run_stage_layers), in its rank's scratch for the pass.
     struct LoopStates {
         Tensor anchor, previous, first;
+        LoopMixesTogether mixes;
     };
     std::vector<LoopStates> loop_states(loop != nullptr ? ranks : 0);
     for (std::size_t rank = 0; rank < loop_states.size(); ++rank) {
@@ -3239,6 +3276,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         if (loop->cd_reference_first && loop->passes >= 3) {
             loop_states[rank].first = workspace::matrix(work_, DType::BF16, hidden, x.ne[1]);
         }
+        loop_states[rank].mixes = loop_mixes_together(*loop, x.ne[1]);
     }
     const auto copy_replica = [&](const Tensor& replica, Tensor& destination) {
         CUDA_CHECK(cudaMemcpyAsync(destination.data, replica.data, replica.bytes(),
@@ -3328,6 +3366,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                         if (visit.anchor) { copy_replica(replica, states.anchor); }
                         if (visit.entry) {
                             copy_replica(replica, states.previous);
+                            loop_mixes_begin(states.mixes, *loop, rank, layer, states.previous);
                             const LoopEntry& entry = *visit.entry;
                             ops::loop_entry(states.anchor, states.previous, entry.state_norm,
                                             entry.anchor_norm, entry.down, entry.up,
@@ -3335,9 +3374,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                                             ctx_.stream);
                         }
                         if (visit.mixer) {
-                            const LoopMixer& mixer = *visit.mixer;
-                            ops::loop_mix(replica, states.previous, mixer.norm, mixer.down,
-                                          mixer.up, mixer.kappa, mixer.gamma, work_, ctx_.stream);
+                            loop_mix(states.mixes, *visit.mixer, replica, states.previous);
                         }
                     });
                 }

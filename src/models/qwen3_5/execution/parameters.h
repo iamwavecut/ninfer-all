@@ -5,6 +5,7 @@
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/weight_input.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <limits>
@@ -126,6 +127,10 @@ struct LoopVisitParameters {
     }
 };
 
+// Calls of at most this many columns (decode, verification) compute a pass's mixer products at
+// its entry, beside it; wider ones run each mixer whole (ops::loop_mix).
+inline constexpr std::int32_t kLoopMixTogetherColumns = 64;
+
 struct LoopParameters {
     // One per text layer (visit); with tensor parallelism rank 0's, and rank_visits[r - 1] rank
     // r's, each reading its own copy of the adapter's shares.
@@ -138,6 +143,35 @@ struct LoopParameters {
 
     // The last pass is contrasted (LoopCD-Hidden), by each lane's weight.
     [[nodiscard]] bool contrasts() const noexcept { return passes > 1 && cd_omega != 0; }
+    // The most rank rows one pass's mixers hold together: the u that computes them at once
+    // (ops::loop_mix_project).
+    [[nodiscard]] std::int32_t pass_mixer_rank() const noexcept {
+        std::int32_t most = 0, sum = 0;
+        std::uint32_t pass = 0;
+        for (const LoopVisitParameters& visit : visits) {
+            if (visit.pass != pass) {
+                pass = visit.pass;
+                sum  = 0;
+            }
+            if (visit.mixer) {
+                sum += visit.mixer->down.ne[1];
+                most = std::max(most, sum);
+            }
+        }
+        return most;
+    }
+    // The mixers of the pass that `layer` enters, in visit order: from the entry visit to the
+    // pass's last core visit (ops::loop_mix_project's order).
+    [[nodiscard]] std::vector<ops::LoopMixDown> pass_mixers(std::size_t rank,
+                                                            std::size_t layer) const {
+        const std::uint32_t pass = visit(rank, layer).pass;
+        const auto& all          = rank == 0 ? visits : rank_visits.at(rank - 1);
+        std::vector<ops::LoopMixDown> out;
+        for (std::size_t l = layer; l < all.size() && all[l].pass == pass && all[l].mixer; ++l) {
+            out.push_back({all[l].mixer->norm, all[l].mixer->down});
+        }
+        return out;
+    }
     [[nodiscard]] const LoopVisitParameters& visit(std::size_t rank, std::size_t layer) const {
         return rank == 0 ? visits.at(layer) : rank_visits.at(rank - 1).at(layer);
     }

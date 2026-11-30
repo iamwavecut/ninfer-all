@@ -75,23 +75,78 @@ void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
 
 void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                         const LowRankGate& gate, Tensor& destination, cudaStream_t stream) {
+    const LowRankExpansion expansion{
+        .rank_offset = rank_offset, .up = up, .gate = gate, .destination = &destination};
+    lowrank_expand_add_many(u, std::span<const LowRankExpansion>(&expansion, 1), stream);
+}
+
+void lowrank_expand_add_many(const Tensor& u, std::span<const LowRankExpansion> expansions,
+                             cudaStream_t stream) {
     const char* op = "lowrank_expand_add";
-    require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] > 0, op,
-            "up must be a contiguous FP32 [R, N] tensor, R a multiple of four up to 128");
-    const std::int64_t element = destination.dtype == DType::FP32 ? 4 : 2;
-    require(destination.data != nullptr &&
-                (destination.dtype == DType::BF16 || destination.dtype == DType::FP32) &&
-                destination.ne[0] == up.ne[1] && destination.ne[1] > 0 && destination.ne[2] == 1 &&
-                destination.ne[3] == 1 && destination.nb[0] == element &&
-                destination.nb[1] >= destination.ne[0] * element &&
-                destination.nb[1] % element == 0,
-            op, "destination must be a BF16 or FP32 [N, T] tensor with contiguous columns");
-    require(matrix(u, DType::FP32) && rank_offset >= 0 && rank_offset + up.ne[0] <= u.ne[0] &&
-                u.ne[1] == destination.ne[1],
-            op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
-    require(optional_vector(gate.pass, up.ne[0]) && optional_vector(gate.remaining, up.ne[0]), op,
-            "a gate row is FP32 [R] or empty");
-    detail::lowrank_expand_add_launch(u, rank_offset, up, gate, destination, stream);
+    require(!expansions.empty() && expansions.size() <= kLowRankMaximumExpansions, op,
+            "a launch takes one to four expansions");
+    const Tensor* const first = expansions.front().destination;
+    require(first != nullptr, op, "every expansion needs a destination");
+    for (const LowRankExpansion& expansion : expansions) {
+        const Tensor& up = expansion.up;
+        require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] > 0, op,
+                "up must be a contiguous FP32 [R, N] tensor, R a multiple of four up to 128");
+        require(up.ne[0] == expansions.front().up.ne[0], op, "the expansions share one rank");
+        require(expansion.destination != nullptr, op, "every expansion needs a destination");
+        const Tensor& destination  = *expansion.destination;
+        const std::int64_t element = destination.dtype == DType::FP32 ? 4 : 2;
+        require(destination.data != nullptr &&
+                    (destination.dtype == DType::BF16 || destination.dtype == DType::FP32) &&
+                    destination.dtype == first->dtype && destination.ne[0] == up.ne[1] &&
+                    destination.ne[1] > 0 && destination.ne[1] == first->ne[1] &&
+                    destination.ne[2] == 1 && destination.ne[3] == 1 &&
+                    destination.nb[0] == element &&
+                    destination.nb[1] >= destination.ne[0] * element &&
+                    destination.nb[1] % element == 0,
+                op,
+                "each destination must be a BF16 or FP32 [N, T] tensor with contiguous columns, "
+                "all of one dtype and width");
+        require(matrix(u, DType::FP32) && expansion.rank_offset >= 0 &&
+                    expansion.rank_offset + up.ne[0] <= u.ne[0] && u.ne[1] == destination.ne[1],
+                op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
+        require(optional_vector(expansion.gate.pass, up.ne[0]) &&
+                    optional_vector(expansion.gate.remaining, up.ne[0]),
+                op, "a gate row is FP32 [R] or empty");
+    }
+    detail::lowrank_expand_add_launch(u, expansions, stream);
+}
+
+void lowrank_gdn_gating(const Tensor& a, const Tensor& b, const Tensor& u,
+                        const LowRankControl& a_update, const LowRankControl& b_update,
+                        const Tensor& A_log, const Tensor& dt_bias, Tensor& g, Tensor& beta,
+                        cudaStream_t stream) {
+    const char* op = "lowrank_gdn_gating";
+    require(matrix(g, DType::FP32) && g.ne[0] > 0 && g.ne[1] > 0 && matrix(beta, DType::FP32) &&
+                beta.ne[0] == g.ne[0] && beta.ne[1] == g.ne[1] && beta.data != g.data,
+            op, "g and beta must be distinct contiguous FP32 [H, T] tensors");
+    const std::int32_t heads = g.ne[0];
+    for (const Tensor* control : {&a, &b}) {
+        require(control->data != nullptr && control->dtype == DType::BF16 &&
+                    control->ne[0] == heads && control->ne[1] == g.ne[1] && control->ne[2] == 1 &&
+                    control->ne[3] == 1 && control->nb[0] == 2 &&
+                    control->nb[1] >= std::int64_t(heads) * 2 && control->nb[1] % 2 == 0,
+                op, "a and b must be BF16 [H, T] tensors with contiguous columns");
+    }
+    require(vector(A_log, heads) && vector(dt_bias, heads), op, "A_log and dt_bias must be FP32 [H]");
+    for (const LowRankControl* update : {&a_update, &b_update}) {
+        if (update->up.data == nullptr) { continue; }
+        const Tensor& up = update->up;
+        require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] == heads, op,
+                "an update's up must be a contiguous FP32 [R, H] tensor, R a multiple of four up "
+                "to 128");
+        require(matrix(u, DType::FP32) && update->rank_offset >= 0 &&
+                    update->rank_offset + up.ne[0] <= u.ne[0] && u.ne[1] == g.ne[1],
+                op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
+        require(optional_vector(update->gate.pass, up.ne[0]) &&
+                    optional_vector(update->gate.remaining, up.ne[0]),
+                op, "a gate row is FP32 [R] or empty");
+    }
+    detail::lowrank_gdn_gating_launch(a, b, u, a_update, b_update, A_log, dt_bias, g, beta, stream);
 }
 
 std::size_t loop_entry_workspace_bytes(std::int32_t rank, std::int32_t first, std::int32_t last) {
@@ -157,6 +212,47 @@ void loop_mix(Tensor& x, const Tensor& previous, const Tensor& norm, const Tenso
     auto* stats = static_cast<float*>(workspace.alloc_bytes(std::size_t(columns) * 4).data);
     auto* u     = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
     detail::loop_mix_launch(x, previous, norm, down, up, kappa, gamma, stats, u, stream);
+}
+
+void loop_mix_project(const Tensor& previous, std::span<const LoopMixDown> mixers, Tensor& u,
+                      Tensor& stats, cudaStream_t stream) {
+    const char* op = "loop_mix_project";
+    require(matrix(previous, DType::BF16) && previous.ne[0] > 0 && previous.ne[1] > 0, op,
+            "previous must be a contiguous BF16 [H, T] tensor");
+    const std::int32_t hidden  = previous.ne[0];
+    const std::int32_t columns = previous.ne[1];
+    require(!mixers.empty(), op, "a product reads one or more mixers");
+    std::int64_t rank = 0;
+    for (const LoopMixDown& mixer : mixers) {
+        require(vector(mixer.norm, hidden), op, "a mixer's norm must be FP32 [H]");
+        require(matrix(mixer.down, DType::FP32) && mixer.down.ne[0] == hidden &&
+                    lane_rank(mixer.down.ne[1]),
+                op, "a mixer's down must be a contiguous FP32 [H, R] tensor, R a multiple of four up "
+                    "to 128");
+        rank += mixer.down.ne[1];
+    }
+    require(matrix(u, DType::FP32) && u.ne[0] >= rank && u.ne[1] == columns, op,
+            "u must be a contiguous FP32 [>= sum of R, T] tensor");
+    require(stats.data != nullptr && stats.dtype == DType::FP32 && stats.is_contiguous() &&
+                stats.numel() >= columns,
+            op, "stats must be a contiguous FP32 [>= T] tensor");
+    detail::loop_mix_project_launch(previous, mixers, u, stats, stream);
+}
+
+void loop_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                    const LoopGateRow& kappa, const LoopGateRow& gamma, cudaStream_t stream) {
+    const char* op = "loop_mix_apply";
+    require(matrix(x, DType::BF16) && x.ne[0] > 0 && x.ne[1] > 0, op,
+            "x must be a contiguous BF16 [H, T] tensor");
+    const std::int32_t hidden = x.ne[0];
+    require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] == hidden, op,
+            "up must be a contiguous FP32 [R, H] tensor, R a multiple of four up to 128");
+    require(matrix(u, DType::FP32) && rank_offset >= 0 && rank_offset + up.ne[0] <= u.ne[0] &&
+                u.ne[1] == x.ne[1],
+            op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
+    require_gate(kappa, hidden, op);
+    require_gate(gamma, hidden, op);
+    detail::loop_mix_apply_launch(x, u, rank_offset, up, kappa, gamma, stream);
 }
 
 void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
