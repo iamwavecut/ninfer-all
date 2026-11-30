@@ -739,7 +739,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 }
                 loop_update_scratch();
                 (void)layout.alloc(DType::BF16, {inter, last});
-                add_scratch(layout, dense->down, first, last, wide_verification);
+                residual_scratch(dense->down);
                 loop_update_scratch();
                 return;
             }
