@@ -195,7 +195,8 @@ enum class LoopCdReference : std::uint8_t {
 
 // How a Qwen3.5-core model with a loop adapter runs it: passes over the adapter's core layers and
 // LoopCD-Hidden's weight and reference. Unset values take the artifact's (--loop-passes,
-// --loop-cd-omega, --loop-cd-ref).
+// --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD values only: unset, it runs without
+// LoopCD, and Artifact names its first pass.
 struct LoopDepthOptions {
     // 0: the artifact's pass count; 1 runs the base model.
     std::uint32_t passes = 0;

@@ -141,6 +141,20 @@ struct ControlApply {
 };
 void control_apply(const ControlApply& args, cudaStream_t stream);
 
+// LoopCD-Hidden (arXiv:2610.02185, Eq. 2) at the end of the last pass's core, every row in FP32:
+// the current state cur += omega (cur - ref_cur), and each of the pass's core blocks after its
+// first, b = (1 + omega) s(b) - omega s(ref_b) against the reference pass's block ref_b, with
+// s(x) = x * rsqrt(mean x^2 + kMixEps) as the depth mix norms its states (no weight).
+struct LoopContrast {
+    float* cur = nullptr;
+    const float* ref_cur = nullptr;
+    float* blocks[kMaxStates]           = {};
+    const float* ref_blocks[kMaxStates] = {};
+    int count = 0, tokens = 0, hidden = 0;
+    float omega = 0;
+};
+void loop_contrast(const LoopContrast& args, cudaStream_t stream);
+
 // The call's rows: which sequence a row belongs to, and its physical position (a prompt chunk's
 // rows lie first + t, a decode or verification call's at their positions).
 __device__ __forceinline__ int row_sequence(const Rows& r, int t) {

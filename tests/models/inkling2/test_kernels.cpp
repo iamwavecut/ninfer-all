@@ -2,7 +2,8 @@
 // heads over 8 of width 128 with 16-wide relative features, a 1024-position window, 128 experts
 // choosing 8 of width 1152):
 //  - rms_norm's BF16, FP32 and q8_1 rows; mix (the depth attention over 1..8 states for 1..4
-//    queries: raw and normalized rows); the loop controllers' inputs and their update.
+//    queries: raw and normalized rows); the loop controllers' inputs and their update;
+//    loop_contrast (LoopCD-Hidden: the current state raw, the core blocks normed, omega 0.3 and -1).
 //  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by cuBLAS; gemm_f32_batch's products
 //    equal to gemm_f32's bit for bit.
 //  - The split rows of a short call (mix and residual over one-warp blocks): the row kernel's bits.
@@ -433,6 +434,52 @@ void control_case(int count, int tokens, std::mt19937& rng) {
     report(ec.rel() < 1e-6 && ef.rel() < 2e-6 && eb.rel() < 3e-3,
            "controllers of " + std::to_string(count) + " input(s): inputs " + num(ec.rel()) +
                ", update fp32 " + num(ef.rel()) + ", bf16 " + num(eb.rel()));
+}
+
+// loop_contrast: cur + omega (cur - ref) for the current state, (1 + omega) s(b) - omega s(r) for
+// each block, s the unweighted norm (kMixEps), against FP64.
+void loop_contrast_case(int count, int tokens, float omega, std::mt19937& rng) {
+    const std::size_t per = std::size_t(tokens) * kHidden;
+    std::vector<std::vector<float>> x, r;
+    std::vector<DeviceBuffer> dx, dr;
+    for (int j = 0; j <= count; ++j) {
+        x.push_back(normal(per, j == 0 ? 3.0f : 0.5f + float(j), rng));
+        r.push_back(normal(per, j == 0 ? 2.0f : 1.5f, rng));
+        dx.push_back(upload(x.back()));
+        dr.push_back(upload(r.back()));
+    }
+    k::LoopContrast lc;
+    lc.cur     = as<float>(dx[0]);
+    lc.ref_cur = as<float>(dr[0]);
+    for (int j = 0; j < count; ++j) {
+        lc.blocks[j]     = as<float>(dx[j + 1]);
+        lc.ref_blocks[j] = as<float>(dr[j + 1]);
+    }
+    lc.count  = count;
+    lc.tokens = tokens;
+    lc.hidden = kHidden;
+    lc.omega  = omega;
+    k::loop_contrast(lc, nullptr);
+    sync("loop_contrast");
+    Error ec, eb;
+    for (int j = 0; j <= count; ++j) {
+        const auto got = download<float>(dx[j], per);
+        for (int t = 0; t < tokens; ++t) {
+            const std::size_t row = std::size_t(t) * kHidden;
+            std::vector<double> xr(x[j].begin() + row, x[j].begin() + row + kHidden),
+                rr(r[j].begin() + row, r[j].begin() + row + kHidden);
+            const double sx = j == 0 ? 1.0 : rms_scale(xr.data(), kHidden, mi::kMixEps);
+            const double sr = j == 0 ? 1.0 : rms_scale(rr.data(), kHidden, mi::kMixEps);
+            for (int i = 0; i < kHidden; ++i) {
+                const double want = (1.0 + omega) * xr[i] * sx - double(omega) * rr[i] * sr;
+                (j == 0 ? ec : eb).add(got[row + i], want);
+            }
+        }
+    }
+    report(ec.rel() < 1e-6 && (count == 0 || eb.rel() < 2e-6),
+           "loop_contrast of " + std::to_string(count) + " block(s), " + std::to_string(tokens) +
+               " row(s), omega " + num(omega) + ": current " + num(ec.rel()) + ", blocks " +
+               num(eb.rel()));
 }
 
 // ---- Attention inputs ---------------------------------------------------------------------------
@@ -1852,6 +1899,10 @@ int main() {
         gemm_batch_case(kHidden, 11, 64, 2, rng);
         control_case(1, 3, rng);
         control_case(3, 7, rng);
+        loop_contrast_case(1, 1, 0.3f, rng);
+        loop_contrast_case(1, 37, 0.3f, rng);
+        loop_contrast_case(0, 5, -1.0f, rng);
+        loop_contrast_case(3, 9, 2.0f, rng);
 
         query_case(false, {0, 5, 1000}, 1.0f, false, rng);
         query_case(true, {0, 8190, 8191, 8192, 20000, 1048575}, 4.0f, false, rng);

@@ -70,6 +70,11 @@ struct ExecutorOptions {
     // sliding-window visits share the last pass's ring and its checkpoint the same way. The
     // convolution histories stay every visit's own.
     LoopKvCache loop_kv = LoopKvCache::PerPass;
+    // LoopCD-Hidden (--loop-cd-omega, --loop-cd-ref): at the end of the last pass's core, the
+    // current state and the pass's core blocks extrapolated by loop_cd_omega from those of pass
+    // loop_cd_reference (0: the first; kernels::loop_contrast), for every row. 0: off, the model's.
+    float loop_cd_omega             = 0.0F;
+    std::uint32_t loop_cd_reference = 0;
     // Proposed tokens a verification may carry per sequence after its anchor (0: no
     // verification); a verification's rows, the anchors and drafts of all its sequences, are at
     // most 8.

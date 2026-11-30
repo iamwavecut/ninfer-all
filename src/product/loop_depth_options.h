@@ -1,7 +1,8 @@
 #pragma once
 
 // --loop-passes, --loop-cd-omega and --loop-cd-ref, which ninfer, ninfer-serve and
-// ninfer-perplexity share: how a Qwen3.5-core model runs its loop adapter (LoopDepthOptions).
+// ninfer-perplexity share: how a Qwen3.5-core model runs its loop adapter, and LoopCD-Hidden on
+// Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -23,9 +24,11 @@ inline constexpr const char* kLoopDepthHelp =
     "  --loop-cd-omega X|auto        LoopCD-Hidden weight on the last pass (auto:\n"
     "                                the artifact's, 0.15, with three or more\n"
     "                                passes; 0 turns it off). A request with\n"
-    "                                thinking off runs without it\n"
+    "                                thinking off runs without it. Inkling 2:\n"
+    "                                off unless given, for every request\n"
     "  --loop-cd-ref prev|first      LoopCD-Hidden reference: the pass before the\n"
-    "                                last (default) or the first pass\n";
+    "                                last (default; Inkling 2: the first pass)\n"
+    "                                or the first pass\n";
 
 [[nodiscard]] inline const char* loop_cd_reference_name(LoopCdReference reference) {
     switch (reference) {

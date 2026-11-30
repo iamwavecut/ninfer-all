@@ -640,6 +640,31 @@ __global__ void __launch_bounds__(kRowBlock) control_apply_kernel(ControlApply a
                   mul4(scale4(y, n), wv), valid);
 }
 
+// Block (t, j): j = 0 the current state's row t, j > 0 core block j - 1's.
+__global__ void __launch_bounds__(kRowBlock) loop_contrast_kernel(LoopContrast a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, j = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
+    const bool valid = i < quads;
+    const std::int64_t row = std::int64_t(t) * a.hidden;
+    float* x       = j == 0 ? a.cur : a.blocks[j - 1];
+    const float* r = j == 0 ? a.ref_cur : a.ref_blocks[j - 1];
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 xv   = valid ? ld4(x + row, i) : zero;
+    const float4 rv   = valid ? ld4(r + row, i) : zero;
+    float sx = 1.0f, sr = 1.0f;
+    if (j > 0) {
+        float v[2] = {dot4(xv, xv), dot4(rv, rv)};
+        block_sums(v);
+        sx = rsqrtf(v[0] / float(a.hidden) + kMixEps);
+        sr = rsqrtf(v[1] / float(a.hidden) + kMixEps);
+    }
+    if (!valid) { return; }
+    const float4 s = scale4(xv, sx), q = scale4(rv, sr);
+    reinterpret_cast<float4*>(x + row)[i] =
+        make_float4(s.x + a.omega * (s.x - q.x), s.y + a.omega * (s.y - q.y),
+                    s.z + a.omega * (s.z - q.z), s.w + a.omega * (s.w - q.w));
+}
+
 // ---- Attention inputs ---------------------------------------------------------------------------
 
 // Q head h of row t, 128 threads: Q's value d, and the relative feature's in the first 16.
@@ -3370,6 +3395,16 @@ void control_apply(const ControlApply& args, cudaStream_t stream) {
     ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
                              control_apply_kernel, args);
     check_launch("control_apply");
+}
+
+void loop_contrast(const LoopContrast& args, cudaStream_t stream) {
+    if (args.tokens <= 0) { return; }
+    if (args.count < 0 || args.count > kMaxStates) {
+        throw std::invalid_argument("inkling2 loop_contrast: 0 to 8 core blocks");
+    }
+    ninfer::pdl::launch_arch(dim3(args.tokens, args.count + 1), row_threads(args.hidden), 0, stream,
+                             loop_contrast_kernel, args);
+    check_launch("loop_contrast");
 }
 
 void attention_inputs(const QueryArgs& q, const KvArgs& kv, cudaStream_t stream) {
