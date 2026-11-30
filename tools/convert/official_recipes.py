@@ -455,7 +455,16 @@ def qwen3_6_35b_a3b_nvfp4(model, recipe, sources):
             recipe.group(names)
 
 
+def loop_adapter(model, recipe, sources):
+    """A loop adapter overlay (--components loop or loop,mtp): its MTP head's projections in the
+    official Q8 format, the loop as stored (FP32)."""
+    if not model.overlay:
+        raise ValueError("loop_adapter converts a loop adapter overlay: --components loop[,mtp]")
+    _optional(model, recipe)
+
+
 RECIPES = {
+    "loop_adapter": loop_adapter,
     "qwen3_8_flash_next": qwen3_8_flash_next,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,

@@ -1,8 +1,8 @@
 #pragma once
 
-// --loop-passes, --loop-cd-omega and --loop-cd-ref, which ninfer, ninfer-serve and
-// ninfer-perplexity share: how a Qwen3.5-core model runs its loop adapter, and LoopCD-Hidden on
-// Inkling 2's looped core (LoopDepthOptions).
+// --loop-adapter, --loop-passes, --loop-cd-omega and --loop-cd-ref, which ninfer, ninfer-serve
+// and ninfer-perplexity share: the loop adapter a Qwen3.5-core model runs and how, and
+// LoopCD-Hidden on Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -17,9 +17,13 @@ namespace ninfer::product {
 
 // The help lines, in the 32-column layout of ninfer's and ninfer-serve's help.
 inline constexpr const char* kLoopDepthHelp =
+    "  --loop-adapter PATH           A loop adapter overlay (docs/looped-qwen.md),\n"
+    "                                or OWNER/REPO[:FILE] on the Hugging Face Hub:\n"
+    "                                its loop, and its MTP head if it has one,\n"
+    "                                replace the artifact's own\n"
     "  --loop-passes N               A model with a loop adapter (docs/looped-qwen.md):\n"
     "                                passes over its core layers (default: the\n"
-    "                                artifact's, 3 for Looped Qwen3.8-27B; 1 runs\n"
+    "                                adapter's, 3 for Looped Qwen3.8-27B; 1 runs\n"
     "                                the base model)\n"
     "  --loop-cd-omega X|auto        LoopCD-Hidden weight on the last pass (auto:\n"
     "                                the artifact's, 0.15, with three or more\n"
@@ -43,6 +47,12 @@ inline constexpr const char* kLoopDepthHelp =
 // leaves it to the caller.
 template <class Value>
 bool parse_loop_depth_option(std::string_view option, LoopDepthOptions& out, Value&& value) {
+    if (option == "--loop-adapter") {
+        const std::string path(value());
+        if (path.empty()) { throw std::invalid_argument("--loop-adapter needs a path"); }
+        out.adapter = path;
+        return true;
+    }
     if (option == "--loop-passes") {
         const std::string_view text(value());
         std::uint32_t passes = 0;

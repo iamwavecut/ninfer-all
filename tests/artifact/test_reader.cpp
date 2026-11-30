@@ -20,6 +20,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(__linux__)
 #    include <unistd.h>
@@ -319,6 +320,88 @@ void invalid_directories() {
 #endif
 }
 
+// An overlay's components replace the base's of the same names with their bindings and uses, its
+// objects read from its own file after the base's payload, and the identity covers both files.
+void overlays() {
+    Fixture base;
+    base.root["components"]["mtp"]      = {{"config", {{"source", "base"}}}, {"target", "text"}};
+    base.root["bindings"]["mtp/weight"] = {{"object", "divisors"}};
+    base.root["uses"].push_back({{"parameter", "mtp/weight"}, {"input", "mtp/hidden"}});
+    base.write(true);
+    Fixture overlay;
+    const auto tensor = [](const char* id, std::uint64_t offset) {
+        return Json{{"id", id},
+                    {"kind", "tensor"},
+                    {"shape", {2}},
+                    {"format", "fp32"},
+                    {"layout", "contiguous_le_v1"},
+                    {"offset", offset},
+                    {"bytes", 8}};
+    };
+    overlay.root = {
+        {"components",
+         {{"mtp", {{"config", {{"source", "overlay"}}}, {"target", "text"}}},
+          {"loop", {{"config", Json::object()}, {"target", "text"}}}}},
+        {"objects", Json::array({tensor("divisors", 0), tensor("gate", 256)})},
+        {"bindings",
+         {{"mtp/weight", {{"object", "divisors"}}}, {"loop/gate", {{"object", "gate"}}}}},
+        {"uses", Json::array({{{"parameter", "loop/gate"}, {"input", "loop/x"}}})},
+        {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 264}}})},
+        {"metadata", {{"overlay", true}}}};
+    overlay.payload.assign(overlay.payload.size(), std::byte{0});
+    put_word(overlay.payload, 0, 0x3f800000, 4);
+    put_word(overlay.payload, 4, 0x40a00000, 4);
+    put_word(overlay.payload, 256, 0x40c00000, 4);
+    put_word(overlay.payload, 260, 0x40e00000, 4);
+    overlay.write();
+    const std::vector<std::filesystem::path> layers{overlay.entry};
+
+    const Reader plain(base.entry);
+    const Reader merged(base.entry, layers);
+    const auto& directory = merged.directory();
+    require(directory.components.size() == 4 && directory.components.contains("loop") &&
+                directory.component("mtp").config.at("source") == "overlay",
+            "overlay components did not replace the base's");
+    require(!directory.uses.contains({"mtp/weight", "mtp/hidden"}) &&
+                directory.uses.contains({"loop/gate", "loop/x"}),
+            "replaced component kept its uses or the overlay lost its own");
+    const auto weight = merged.read_object(directory.bindings.at("mtp/weight").parts[0].object);
+    const auto gate   = merged.read_object(directory.bindings.at("loop/gate").parts[0].object);
+    require(std::equal(weight.begin(), weight.end(), overlay.payload.begin()) &&
+                std::equal(gate.begin(), gate.end(), overlay.payload.begin() + 256),
+            "overlay objects read the wrong bytes");
+    const auto q5 = merged.read_object(merged.find("q5"));
+    require(std::equal(q5.begin(), q5.end(), base.payload.begin() + 256),
+            "base object changed under an overlay");
+    require(merged.artifact_id() != plain.artifact_id() &&
+                merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
+            "overlay identity is not distinct and deterministic");
+    require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
+
+    rejects([&] { Reader alone(overlay.entry); }, "overlay opened as an artifact");
+    const std::vector<std::filesystem::path> artifact{base.entry};
+    rejects([&] { Reader twice(base.entry, artifact); }, "artifact attached as an overlay");
+    const auto bad_overlay = [&](auto mutate, const char* message) {
+        Json root = overlay.root;
+        mutate(root);
+        overlay.write(false, root.dump());
+        rejects([&] { Reader bad(base.entry, layers); }, message);
+    };
+    bad_overlay([](Json& root) { root["components"]["loop"]["target"] = "audio"; },
+                "overlay target missing from the base accepted");
+    bad_overlay([](Json& root) { root["components"]["loop"].erase("target"); },
+                "overlay component without a target accepted");
+    bad_overlay([](Json& root) { root["bindings"]["text/extra"] = {{"object", "gate"}}; },
+                "overlay binding outside its components accepted");
+    bad_overlay(
+        [](Json& root) {
+            root["uses"].push_back({{"parameter", "text/head"}, {"input", "mtp/final_hidden"}});
+        },
+        "overlay use outside its components accepted");
+    bad_overlay([](Json& root) { root["metadata"]["overlay"] = 1; },
+                "non-boolean overlay flag accepted");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -328,6 +411,7 @@ int main(int argc, char** argv) {
         concurrent_direct_reads();
         direct_reads_without_o_direct();
         invalid_directories();
+        overlays();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);

@@ -19,9 +19,15 @@ struct ReadSegment {
 
 // Owns the cold directory and lazily opened files. Runtime views borrow materialized storage,
 // never this Reader. Encodings are interpreted only for requested objects.
+//
+// Each overlay (parse_directory's DirectoryRole::Overlay) joins the base's directory in order: its
+// components replace the base's components of the same names, with their bindings and uses, and
+// its file follows the base's in the logical payload. The identity is then the base's and every
+// overlay's together.
 class Reader {
 public:
-    explicit Reader(const std::filesystem::path& path);
+    explicit Reader(const std::filesystem::path& path,
+                    std::span<const std::filesystem::path> overlays = {});
     ~Reader();
     Reader(Reader&&) noexcept;
     Reader& operator=(Reader&&) noexcept;

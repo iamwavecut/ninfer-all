@@ -613,11 +613,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 add_scratch(layout, p, first, last, wide_verification);
             }
         };
-        // A loop visit's low-rank update: u (FP32, at most 128 rank rows).
-        const auto loop_update_scratch = [&] {
-            auto scope = layout.scope();
-            (void)layout.alloc(DType::FP32, {128, last});
-        };
+        // A loop visit's low-rank update: u (FP32, at most 128 rank rows), held from before the
+        // projection it runs beside until the update lands.
+        const auto loop_update_u = [&] { (void)layout.alloc(DType::FP32, {128, last}); };
         const auto plan_block = [&](const execution::BlockParameters& block, bool attention_runs,
                                     const TextConfig& share,
                                     const execution::LoopVisitParameters* visit) {
@@ -640,7 +638,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     if (std::holds_alternative<execution::AttentionParameters>(block.mixer)) {
                         (void)workspace::matrix(layout, DType::BF16,
                                                 dimension(config.attention->query_width()), last);
-                        loop_update_scratch();
+                        loop_update_u();
                     } else {
                         const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
                         const auto heads = dimension(config.gdn->linear_num_value_heads);
@@ -669,7 +667,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                         scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last));
                         (void)workspace::matrix(layout, DType::BF16,
                                                 dimension(config.gdn->value_width()), last);
-                        loop_update_scratch();
+                        loop_update_u();
                     }
                 }
                 if (const auto* attention =
@@ -728,19 +726,20 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             const bool verify = phase == TextPhase::Verify;
             if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn);
                 updates && dense != nullptr) {
-                // TextContext::loop_mlp: gate and up, the activation, and the products' scratch.
+                // TextContext::loop_mlp: gate and up, the up update's u, the products' scratch,
+                // the activation and the down update's u.
                 const auto& gu           = dense->gate_up.weight;
                 const std::int32_t inter = dense->up ? gu.n : gu.n / 2;
                 (void)layout.alloc(DType::BF16, {2 * inter, last});
+                loop_update_u();
                 {
                     auto call = layout.scope();
                     linear_scratch(layout, dense->gate_up, first, last);
                     if (dense->up) { linear_scratch(layout, *dense->up, first, last); }
                 }
-                loop_update_scratch();
                 (void)layout.alloc(DType::BF16, {inter, last});
+                loop_update_u();
                 residual_scratch(dense->down);
-                loop_update_scratch();
                 return;
             }
             scratch(layout,

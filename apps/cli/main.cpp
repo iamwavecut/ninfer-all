@@ -378,6 +378,11 @@ int main(int argc, char** argv) {
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
         cli.artifact_path = ninfer::product::hub::resolve_artifact(
             cli.artifact_path.string(), [&](const std::string& line) { logger->info("{}", line); });
+        if (!cli.loop_depth.adapter.empty()) {
+            cli.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                cli.loop_depth.adapter.string(),
+                [&](const std::string& line) { logger->info("{}", line); });
+        }
         ninfer::PromptInput input =
             cli.messages_path.empty()
                 ? ninfer::product::prompt_from_text(cli.prompt, cli.enable_thinking)

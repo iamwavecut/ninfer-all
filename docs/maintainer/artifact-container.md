@@ -227,6 +227,23 @@ Target 引用须能找到对应组件，其数学关联由架构 binder 检查�
 组件声明表示产物提供它。启动选项决定本次启用的组件；text、所选组件及其实际共享数据参与
 加载。Writer 对所声明组件的数据完整性负责，binder 对启动所选功能检查数学与数据需求。
 
+### 4.3 组件覆盖层（overlay）
+
+`metadata.overlay` 为 `true` 的产物是组件覆盖层：它不能单独加载，只能附加到一个基础产物上
+（当前为 loop 适配器，`--loop-adapter`，见[Looped Qwen3.8-27B](../looped-qwen.md#running)）。
+`metadata.overlay` 若出现，必须是布尔值。覆盖层另有以下约束：
+
+1. 只有一个文件，没有续卷。
+2. 每个组件都有 target，且 target 不在覆盖层自身之中；它在附加时于基础产物中解析，
+   缺失则失败。
+3. 每个 binding 和 Use 的参数都属于覆盖层自己的组件（以 `组件 ID/` 开头）。
+
+Reader 按顺序合并每个覆盖层：先删除基础产物中同名的组件及其 bindings 和 Uses，再加入覆盖层的
+组件、bindings 和 Uses。覆盖层对象的 ID 加上 `overlay<i>:` 前缀，其逻辑 payload 接在基础
+payload（按 4096 对齐）之后，文件记录使用覆盖层的绝对路径。合并后产物的 artifact_id 由基础
+产物与各覆盖层的 artifact_id 依次组合而成，因此以产物身份为键的缓存把两者区分开；续卷 header
+仍与入口自身的 artifact_id 核对。以普通产物方式打开覆盖层，或把普通产物当作覆盖层附加，都会失败。
+
 ## 5. 物理对象
 
 ### 5.1 Tensor 对象

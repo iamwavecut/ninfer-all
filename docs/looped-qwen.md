@@ -34,36 +34,58 @@ states of their own: 64 + 16 (T - 1) visits, 96 at `T = 3`, so a token keeps 24 
 keys and values instead of 16 and a sequence 36 Gated DeltaNet states instead of 12. The visits
 alias the stored layers' weights; the context cache, checkpoints, CUDA Graphs, pipeline stages and
 tensor parallelism all work per visit. The adapter's matrices stay FP32; the low-rank products
-accumulate in FP32 and add into the BF16 planes they update with one rounding.
+accumulate in FP32 and add into the BF16 planes they update with one rounding. In a CUDA Graph each
+product `A x` runs beside the base projection that reads the same input, and the update lands once
+both are done.
 
-## Published artifacts
+## The published adapter
 
-| Artifact | File | Base weights | Drafting |
-|---|---:|---|---|
-| [Looped Qwen3.8-27B](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-NInfer-v3) | 19.27 GiB | the official groupwise-int recipe (Q4/Q5) | Qwen3.8-27B's MTP head, z-lab's DFlash2, proposal head |
-| [Looped Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | 14.22 GiB | ISTA-DASLab's GGUF blocks | ISTA-DASLab's Q6_K MTP head, z-lab's DFlash2, proposal head |
-| [Looped Ternary Bonsai 2.5 27B PTQ1_0](https://huggingface.co/WaveCut/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3) | 6.40 GiB | PrismML's PTQ1_0 blocks | PrismML's MTP head, proposal head |
-| [Looped Ternary Bonsai 2.5 27B PQ2_0](https://huggingface.co/WaveCut/Looped-Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-v3) | 7.61 GiB | PrismML's PQ2_0 as `t2_g128_fp16` | PrismML's MTP head, proposal head |
-| [Looped Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Looped-Ternary-Bonsai-2-27B-NInfer-v3) | 9.10 GiB | PrismML's PQ2_0 as `t2_g128_fp16` | ProCreations' MTP head and DFlash2, proposal head |
+[WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3)
+holds the v3.1 adapter as an overlay, `Looped-Qwen3.8-27B-v3.1.2-adapter-ninfer-v3.ninfer` (251,566,080
+bytes, 0.23 GiB): every tensor FP32 as published, `passes: 3`, LoopCD omega 0.15 against the previous
+pass. `--loop-adapter` attaches it to any of these artifacts:
 
-Every artifact carries the Vision tower and the v3.1 adapter (`passes: 3`, LoopCD omega 0.15 against
-the previous pass). Each keeps its base model's own MTP head: the release's calibrated head
-(`model-mtp.safetensors`, which reads the last layer's residual before the final norm) accepts
-fewer drafts in NInfer than every one of them, at `T = 3` and with thinking on or off
-([drafting](#drafting)); `--source mtp` converts it in their place.
+| Base artifact | Weights | Its drafters, kept with the loop |
+|---|---|---|
+| [Official Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | the official groupwise-int recipe (Q4/Q5) | Qwen3.8-27B's MTP head, z-lab's DFlash2, proposal head |
+| [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | ISTA-DASLab's GGUF blocks | ISTA-DASLab's Q6_K MTP head, z-lab's DFlash2, proposal head |
+| [Ternary Bonsai 2.5 27B PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3) | PrismML's PTQ1_0 blocks | PrismML's MTP head, proposal head |
+| [Ternary Bonsai 2.5 27B PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-v3) | PrismML's PQ2_0 as `t2_g128_fp16` | PrismML's MTP head, proposal head |
+| [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) | PrismML's PQ2_0 as `t2_g128_fp16` | ProCreations' MTP head and DFlash2, proposal head |
+
+The overlay carries no MTP head: each base keeps its own, which accepts more drafts at `T = 3` than the
+release's calibrated head (`model-mtp.safetensors`, which reads the last layer's residual before the
+final norm), with thinking on and off ([drafting](#drafting)).
 
 ## Converting
 
-`--components ...,loop --source loop=ckpt_200.safetensors` adds the adapter; the converter reads its
-metadata from `ckpt_200.json` beside it and stores every tensor as published. `--source
-mtp=model-mtp.safetensors --mtp-hidden pre_norm` replaces the MTP head with the release's calibrated
-one, which reads the residual before the final norm; the published artifacts keep their base
-model's head instead. The other options are the base model's
-([weight conversion](weight-conversion.md)).
+`--components loop` with the recipe `loop_adapter` writes the adapter as an overlay of its own; the
+converter reads the adapter's metadata from `ckpt_200.json` beside it and stores every tensor as
+published, in FP32. `--components loop,mtp --source mtp=model-mtp.safetensors --mtp-hidden pre_norm`
+adds the release's calibrated MTP head (its projections Q8, `q8_g32_fp16`), which reads the residual
+before the final norm. `--model` names the base checkpoint, whose config gives the widths; no base
+weight is read or written, and an overlay has no tokenizer or other frontend resources.
 
 ```bash
 hf download sliderforthewin/Looped-Qwen3.8-27B v3.1/ckpt_200.safetensors v3.1/ckpt_200.json \
-  --local-dir loop
+  model-mtp.safetensors --local-dir loop
+# The published overlay: the adapter alone.
+python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe loop_adapter --components loop \
+  --source loop=loop/v3.1/ckpt_200.safetensors --device cpu \
+  --name Looped-Qwen3.8-27B-v3.1.2-adapter-ninfer-v3 \
+  --out models/Looped-Qwen3.8-27B-v3.1.2-adapter-ninfer-v3.ninfer
+# The adapter with the calibrated MTP head, which replaces the base artifact's.
+python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe loop_adapter --components loop,mtp \
+  --source loop=loop/v3.1/ckpt_200.safetensors --source mtp=loop/model-mtp.safetensors \
+  --mtp-hidden pre_norm --device cpu \
+  --name looped-qwen3.8-27b-v3.1.2-mtp --out models/looped-qwen3.8-27b-v3.1.2-mtp.ninfer
+```
+
+`--components ...,loop` beside `text` bakes the adapter into a model's artifact instead, as the
+`loop` component; the other options are the base model's
+([weight conversion](weight-conversion.md)):
+
+```bash
 # The official recipe from the BF16 checkpoint, with its MTP head, Vision tower and z-lab's DFlash2 adapter.
 python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe qwen3_8_27b \
   --source loop=loop/v3.1/ckpt_200.safetensors \
@@ -81,7 +103,7 @@ python3 -m tools.convert --model /path/to/Qwen3.8-27B --recipe bonsai2_27b_terna
   --out models/Looped-Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer
 ```
 
-The GSQ-RCO artifact takes `--recipe qwen3_8_27b_gguf --source
+The GSQ-RCO IQ3_S model takes `--recipe qwen3_8_27b_gguf --source
 gguf=Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --source vision=mmproj-Qwen3.8-27B-BF16.gguf` and keeps the
 GGUF's MTP head; Bonsai 2 takes its PQ2_0 GGUF with ProCreations' MTP head and DFlash2 adapter as in
 [weight conversion](weight-conversion.md#ternary-bonsai-2-and-25-27b).
@@ -90,16 +112,25 @@ the unrotated inputs, which the engine normalizes or copies beside a rotated pro
 
 ## Running
 
-The engine runs the artifact's passes and LoopCD unless options say otherwise:
+`--loop-adapter` attaches an overlay to the model's artifact: its `loop`, and its `mtp` when it has
+one, replace the artifact's components of those names. The engine then runs the adapter's passes and
+LoopCD unless options say otherwise:
 
 | Option | Effect | Default |
 |---|---|---|
-| `--loop-passes N` | passes over the core, 1 to the adapter's 8; 1 runs the base model | the artifact's, 3 |
-| `--loop-cd-omega X\|auto` | LoopCD-Hidden weight on the last pass; 0 turns it off | `auto`: the artifact's 0.15 with three or more passes, 0 below |
-| `--loop-cd-ref prev\|first` | LoopCD's reference: the pass before the last or the first | the artifact's, `prev` |
+| `--loop-adapter PATH\|OWNER/REPO[:FILE]` | the overlay, a file or a Hugging Face repository's | the artifact's own `loop`, if any |
+| `--loop-passes N` | passes over the core, 1 to the adapter's 8; 1 runs the base model | the adapter's, 3 |
+| `--loop-cd-omega X\|auto` | LoopCD-Hidden weight on the last pass; 0 turns it off | `auto`: the adapter's 0.15 with three or more passes, 0 below |
+| `--loop-cd-ref prev\|first` | LoopCD's reference: the pass before the last or the first | the adapter's, `prev` |
 
-`ninfer`, `ninfer-serve` and `ninfer-perplexity` take them, and they enter the context cache's
-identity, so a cache made with other values does not load. A request with thinking off runs without
+```bash
+ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3 \
+  --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
+```
+
+`ninfer`, `ninfer-serve` and `ninfer-perplexity` take them. The overlay joins the artifact's
+identity, and the other values enter the context cache's, so a cache made without the overlay or
+with other values does not load. A request with thinking off runs without
 LoopCD, as the author's evaluations do: every decode lane carries its own weight. The pass count is
 fixed at startup because the keys, values and states are laid out per visit.
 
@@ -124,7 +155,7 @@ every replica. A rank without key/value heads binds no attention updates.
 
 ## Drafting
 
-Acceptance in tokens a round, greedy, thinking off, 384 tokens, the looped Qwen3.8-27B artifact:
+Acceptance in tokens a round, greedy, thinking off, 384 tokens, the official artifact with the adapter:
 
 | Drafter | Prose | Story | Code |
 |---|---:|---:|---:|
@@ -146,7 +177,8 @@ taps read each layer's last visit, and DSpine's target is the model's 64 stored 
 
 Each base model's own MTP head accepts more drafts at `T = 3` than the release's calibrated head,
 with thinking off (the three prompts above) and on (1,024 greedy tokens: the first problem of AIME
-2025 I, and a Python function merging intervals with a proof of it), so every artifact keeps its own:
+2025 I, and a Python function merging intervals with a proof of it), so the published overlay carries
+none and every base keeps its own:
 
 | MTP head, 3 drafts at `T = 3` | Prose | Story | Code | Thinking, AIME | Thinking, code |
 |---|---:|---:|---:|---:|---:|
@@ -166,23 +198,77 @@ On Bonsai the heads trained on Bonsai lead by more:
 | Bonsai 2, calibrated head | 2.16 | 2.39 |
 | Bonsai 2, ProCreations' DFlash2, 7 drafts | 3.36 | 4.20 |
 
+How a head's later draft steps read the hidden state does not close the gap. Over the eight prompts
+above (thinking off and on at `T = 3`, thinking off at `T = 2`) on the official base, 3 drafts, an RTX
+PRO 6000 Blackwell, November 30, 2026, the mean tokens a round:
+
+| MTP head and its draft steps' hidden state | Tokens a round |
+|---|---:|
+| Qwen3.8-27B's head, its own output (the engine's chain) | 2.72 |
+| calibrated head, its own output | 2.53 |
+| calibrated head, its own output re-weighted to the pre-norm residual | 2.47 |
+| calibrated head, the target's last hidden for every step (the release's vLLM chain) | 2.16 |
+| Qwen3.8-27B's head, the target's last hidden for every step | 2.41 |
+
+Qwen3.8-27B's head with the engine's chain leads in each of the eight.
+
 ## Measurements
+
+### The overlay and a baked adapter
+
+The overlay on each base gives what the same adapter baked into that base's artifact gives, byte for
+byte: the WikiText NLL below (the first 2,048 tokens of the first 16,000 bytes of `00.txt`, BF16 KV,
+`T = 3` with LoopCD), a greedy answer and the MTP drafts of another (3 drafts), RTX PRO 6000
+Blackwell, November 30, 2026:
+
+| Base | Mean NLL, overlay and baked | Greedy answer | MTP, drafted tokens and decode speed |
+|---|---:|---|---|
+| Official Qwen3.8-27B | 1.615317 | identical, two prompts | not run |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 1.618665 | identical | identical: 345, 169.7 and 169.6 tok/s |
+| Ternary Bonsai 2.5 PTQ1_0 | 2.060990 | identical | identical: 390, 202.3 tok/s |
+| Ternary Bonsai 2.5 PQ2_0 | 2.060262 | identical | identical: 404, 203.2 tok/s |
+| Ternary Bonsai 2 | 1.876473 | identical | identical: 363, 218.7 tok/s |
+
+The speed table, the comparison with the release's vLLM plugin and the AIME runs under the release's
+protocol ran with the overlay; the other measurements ran with the adapter baked into the base
+artifacts, which gives the same values.
 
 ### Speed
 
-| Looped Qwen3.8-27B, code prompt, 384 tokens | Decode, tok/s | Tokens a round |
+| Official artifact with the overlay, code prompt, 384 tokens | Decode, tok/s | Tokens a round |
 |---|---:|---:|
-| `T = 1` | 54.2 | |
-| `T = 3` | 34.1 | |
-| `T = 3`, Qwen3.8-27B's MTP head, 3 drafts | 93.7 | 3.17 |
-| `T = 3`, the calibrated MTP head, 3 drafts | 89.3 | 3.02 |
-| `T = 3`, DFlash2, 7 drafts | 129.1 | 4.56 |
-| `T = 1`, DFlash2, 7 drafts | 185.8 | 4.16 |
+| `T = 1` | 88.4 | |
+| `T = 3` | 55.0 | |
+| `T = 3`, Qwen3.8-27B's MTP head, 3 drafts | 154.5 | 3.27 |
+| `T = 3`, DFlash2, 7 drafts | 241.4 | 5.47 |
+| `T = 1`, DFlash2, 7 drafts | 356.1 | 4.97 |
 
-One run each on an RTX 4090 (450 W, PCIe 4.0 x16), greedy, thinking off, a CUDA 13.4.3 build for
-`75;80;86;89;120a`, November 30, 2026. `T = 3` decodes at 0.63 times `T = 1`; the visit count alone
-bounds it at 0.67 (64 of 96 visits), and the entry, mixers and low-rank updates take the rest.
-Looped Bonsai 2 decodes at 59.1 tok/s at `T = 3` and 158.1 to 196.8 with ProCreations' DFlash2.
+RTX PRO 6000 Blackwell Workstation Edition (600 W), greedy, thinking off, a CUDA 13.4 build,
+November 30, 2026; `T = 1` and `T = 3` three runs each, within 0.1 tok/s, the drafters one run.
+`T = 3` decodes at 0.62 times `T = 1`; the visit count alone bounds it at 0.67 (64 of 96 visits), and
+the entry, mixers and low-rank updates take the rest. With the low-rank products in line instead of
+beside their projections, `T = 3` decodes at 52.5 tok/s, 148.8 with MTP and 231.2 with DFlash2.
+
+### Against the release's vLLM plugin
+
+The release's vLLM plugin (`7c8cecca`) over the BF16 checkpoint (`Qwen/Qwen3.8-27B` revision
+`37561816`) against NInfer with the official Q4/Q5 artifact and the adapter, BF16 KV, one window each:
+the first 2,048 tokens of the first 16,000 bytes of WikiText `00.txt`, and 512 tokens of the plugin's
+own greedy reasoning at `T = 1` on the first problem of AIME 2025 I. Mean NLL, RTX PRO 6000 Blackwell,
+November 30, 2026:
+
+| Run | WikiText, vLLM BF16 | NInfer Q4/Q5 | Difference | Reasoning, vLLM BF16 | NInfer Q4/Q5 | Difference |
+|---|---:|---:|---:|---:|---:|---:|
+| `T = 1` | 1.598530 | 1.623464 | +0.024934 | 0.404505 | 0.430001 | +0.025496 |
+| `T = 2` | 1.596078 | 1.615331 | +0.019253 | 0.395738 | 0.420745 | +0.025007 |
+| `T = 3` | 1.594852 | 1.615698 | +0.020846 | 0.393325 | 0.418917 | +0.025592 |
+| `T = 3`, LoopCD 0.15, `prev` | 1.594581 | 1.615317 | +0.020736 | 0.394101 | 0.419052 | +0.024951 |
+
+More passes lower the NLL in both: from `T = 1` to `T = 3` with LoopCD the WikiText NLL falls
+0.003949 in vLLM and 0.008147 in NInfer, the reasoning NLL 0.010404 and 0.010949. What separates the two
+is the base model's Q4/Q5 weights: 0.019-0.026 nats a token at every pass count, 0.025 at `T = 1`
+without the loop; the loop adds no distance of its own. A Q8 reference could not run: the Gated DeltaNet and attention input projections have no Q8
+route (their paired form takes Q4 with Q5).
 
 ### Against an FP64 reference
 
@@ -211,10 +297,10 @@ repository's [evaluation coordinator](../eval/README.md), November 30, 2026:
 
 | Artifact and arm | Score | Output tokens, mean (median) | At the cap | Wall time |
 |---|---:|---:|---:|---:|
-| Looped Qwen3.8-27B, `T = 3` with LoopCD (the default) | 24/30 (80.0%) | 8,719 (5,650) | 3 | 759 s |
-| Looped Qwen3.8-27B, `T = 1` (the base model) | 19/30 (63.3%) | 13,496 (10,162) | 11 | 578 s |
-| Looped Bonsai 2.5 PTQ1_0, `T = 3` with LoopCD | 20/30 (66.7%) | 13,282 (9,371) | 9 | 1,512 s |
-| Looped Bonsai 2.5 PTQ1_0, `T = 1` | 20/30 (66.7%) | 14,151 (14,485) | 10 | 943 s |
+| Official with the adapter, `T = 3` with LoopCD (the default) | 24/30 (80.0%) | 8,719 (5,650) | 3 | 759 s |
+| Official with the adapter, `T = 1` (the base model) | 19/30 (63.3%) | 13,496 (10,162) | 11 | 578 s |
+| Bonsai 2.5 PTQ1_0 with the adapter, `T = 3` with LoopCD | 20/30 (66.7%) | 13,282 (9,371) | 9 | 1,512 s |
+| Bonsai 2.5 PTQ1_0 with the adapter, `T = 1` | 20/30 (66.7%) | 14,151 (14,485) | 10 | 943 s |
 
 The official artifact ran on an RTX PRO 6000 Blackwell Workstation Edition (600 W) with eight
 requests at once and DFlash2's seven drafts, Bonsai on an RTX 4090 (450 W) with four requests and
@@ -224,15 +310,36 @@ the same cap, one run of its own harness. On Bonsai
 2.5 it solves the same 20 with 6% fewer tokens. With one sample a problem, each problem is 3.3
 points.
 
+### AIME 2025 under the release's protocol
+
+The release's own AIME 2025 harness (`scripts/vllm_eval_grid.py` and `scripts/eval_public_coding.py`
+at `7c8cecca`: its prompt, reasoning effort `xhigh`, temperature 1.0, top-p 0.95, top-k 20, at most
+24,576 output tokens, seed 42 + i, its grader), all 30 problems once on one RTX PRO 6000 Blackwell
+Workstation Edition (600 W), November 30, 2026: the release's vLLM plugin over the BF16 checkpoint,
+all 30 at once, and NInfer with the official Q4/Q5 artifact and the overlay through `ninfer-serve`,
+eight requests at once with DFlash2's seven drafts:
+
+| Engine, weights and arm | Score | Output tokens, mean (median) | At the cap | Wall time |
+|---|---:|---:|---:|---:|
+| vLLM plugin, BF16, `T = 3` with LoopCD | 24/30 (80.0%) | 9,254 (5,670) | 6 | 1,518 s |
+| NInfer, Q4/Q5 with the overlay, `T = 3` with LoopCD | 24/30 (80.0%) | 9,471 (7,745) | 4 | 752 s |
+| vLLM plugin, BF16, `T = 1` | 22/30 (73.3%) | 14,138 (16,774) | 11 | 1,081 s |
+| NInfer, Q4/Q5, `T = 1` | 21/30 (70.0%) | 13,520 (14,940) | 9 | 596 s |
+
+At `T = 3` the two engines solve 21 problems in common and three others each; at `T = 1`, 19 in
+common, three others in vLLM and two in NInfer. The release reports 22 and 27 with this harness;
+its own plugin gives 22 and 24 here, so the loop gains two to three problems in both engines and
+neither run reproduces the release's 27.
+
 ### Several GPUs
 
-Two RTX 3090s without peer access, the looped Qwen3.8-27B artifact with the calibrated MTP head:
+Two RTX 3090s without peer access, the official artifact with the adapter and the calibrated MTP head:
 two pipeline stages give one device's answers byte for byte (thinking off and on, with MTP drafts)
 and its perplexity (1.894217 over 446 tokens of the reference text, cuts at 24 or 40 alike); tensor
 parallelism scores 1.895213 (+0.053%, the base model's tensor-parallel distance at `T = 1` is
 +0.048%), accepts the same 2.40 MTP tokens a round and decodes at 38.0 tok/s against one card's
-29.4. Looped Bonsai 2.5
-PTQ1_0 gives the same answer on one card, over two stages and under tensor parallelism.
+29.4. Bonsai 2.5 PTQ1_0 with the adapter gives the same answer on one card, over two stages and
+under tensor parallelism.
 
 ### Context cache and serving
 

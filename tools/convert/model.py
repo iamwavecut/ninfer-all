@@ -38,9 +38,18 @@ class Model:
     source_layers: tuple[int, ...] | None = None
     # What a recipe changed in a source resource, recorded in the artifact's provenance.
     resource_edits: dict = field(default_factory=dict)
+    # A component overlay (a loop adapter's): the text config of the base model whose artifact
+    # the engine attaches it to. None for an artifact.
+    overlay_target: dict | None = None
+
+    @property
+    def overlay(self) -> bool:
+        return self.overlay_target is not None
 
     @property
     def config(self) -> dict:
+        if self.overlay_target is not None:
+            return self.overlay_target
         return self.components["text"]["config"]
 
     def add(self, parameter: Parameter) -> None:

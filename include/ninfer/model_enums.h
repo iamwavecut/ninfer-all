@@ -4,6 +4,7 @@
 // the Engine options, the statistics and the model loaders share.
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 
 namespace ninfer {
@@ -193,11 +194,15 @@ enum class LoopCdReference : std::uint8_t {
     First,
 };
 
-// How a Qwen3.5-core model with a loop adapter runs it: passes over the adapter's core layers and
-// LoopCD-Hidden's weight and reference. Unset values take the artifact's (--loop-passes,
-// --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD values only: unset, it runs without
-// LoopCD, and Artifact names its first pass.
+// How a Qwen3.5-core model with a loop adapter runs it: the adapter, passes over its core layers
+// and LoopCD-Hidden's weight and reference. Unset values take the artifact's (--loop-adapter,
+// --loop-passes, --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD values only: unset,
+// it runs without LoopCD, and Artifact names its first pass.
 struct LoopDepthOptions {
+    // A loop adapter overlay (docs/looped-qwen.md): an artifact of a `loop` component, and
+    // optionally an `mtp` head, that the engine attaches to the model's artifact; its components
+    // replace the artifact's of the same names. Empty: the artifact's own adapter, if any.
+    std::filesystem::path adapter;
     // 0: the artifact's pass count; 1 runs the base model.
     std::uint32_t passes = 0;
     // Unset: the artifact's weight with three or more passes, 0 below.
@@ -206,7 +211,8 @@ struct LoopDepthOptions {
 
     bool operator==(const LoopDepthOptions&) const = default;
     [[nodiscard]] bool defaulted() const noexcept {
-        return passes == 0 && !cd_omega && cd_reference == LoopCdReference::Artifact;
+        return adapter.empty() && passes == 0 && !cd_omega &&
+               cd_reference == LoopCdReference::Artifact;
     }
 };
 

@@ -169,6 +169,15 @@ private:
     T previous_;
 };
 
+// Captures `work` beside the next nodes of the stream's line, from the nodes the line has reached;
+// `branch` joins it. On a stream that is not capturing, the work runs in stream order.
+template <class Work>
+void fork_here(GraphBranch& branch, cudaStream_t stream, Work&& work) {
+    const CaptureDependencies from =
+        capturing(stream) ? capture_dependencies(stream) : CaptureDependencies{};
+    branch.fork(stream, from, std::forward<Work>(work));
+}
+
 } // namespace
 
 void DFlashFeatureSink::begin(const Tensor& value) {
@@ -1645,6 +1654,22 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     } else if (!fused_nvfp4 && !fused_int8) {
         ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
     }
+    // The updates' product runs beside the projection and joins before the updates land.
+    Tensor loop_u;
+    std::array<std::int32_t, 3> loop_offsets{};
+    GraphBranch loop_branch;
+    if (loop_inputs) {
+        Tensor primal = h;
+        if (input_basis == InputBasis::Rotated) {
+            primal = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), T);
+        }
+        fork_here(loop_branch, s, [&] {
+            if (input_basis == InputBasis::Rotated) {
+                ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, primal, s);
+            }
+            loop_u = loop_project(primal, input_updates, loop_offsets);
+        });
+    }
 
     // In a captured graph the gate's GGUF products run beside the query and key norm and rotation
     // and join before the attention, which applies the gate (docs/gguf.md).
@@ -1673,15 +1698,8 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis,
                              vector_input, &gate_branch);
     }
-    Tensor loop_u;
-    std::array<std::int32_t, 3> loop_offsets{};
     if (loop_inputs) {
-        Tensor primal = h;
-        if (input_basis == InputBasis::Rotated) {
-            primal = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), T);
-            ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, primal, s);
-        }
-        loop_u = loop_project(primal, input_updates, loop_offsets);
+        loop_branch.join(s);
         if (const LoopLora* q_update = input_updates[0]) {
             loop_expand(loop_u, loop_offsets[0], *q_update, q_update->up, q_flat);
         }
@@ -1838,14 +1856,16 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             Tensor primal_heads = primal.view({a.ne[0], a.ne[1], a.ne[2]});
             ops::sigmoid_mul(gate, primal_heads, s);
         }
+        LoopOutput update = loop_output_begin(primal, output_update);
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s, output_vector,
                                   form == ops::GgufVectorInput::Transposed);
         project_residual(gated, p.output, x, InputBasis::Rotated, wide, output_vector);
-        if (output_update != nullptr) { loop_output_update(primal, *output_update, x); }
+        loop_output_finish(update, x);
         return;
     }
+    LoopOutput update = loop_output_begin(gated, output_update);
     project_residual(gated, p.output, x, InputBasis::Primal, wide);
-    if (output_update != nullptr) { loop_output_update(gated, *output_update, x); }
+    loop_output_finish(update, x);
 }
 
 void TextContext::attn_merge_output(const BlockParameters& w, Tensor& x,
@@ -1930,7 +1950,10 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             vector_input = nullptr;
             ops::rmsnorm(x, w.input_norm, config.rms_norm_eps, true, h, s);
         }
-        loop_u = loop_project(h, input_updates, loop_offsets);
+        // The updates' product runs beside the controls' projection and joins before the updates
+        // land.
+        GraphBranch loop_branch;
+        fork_here(loop_branch, s, [&] { loop_u = loop_project(h, input_updates, loop_offsets); });
         const auto heads = dimension(config_.gdn->linear_num_value_heads);
         Tensor a         = work_.alloc(DType::BF16, {heads, T});
         Tensor b         = work_.alloc(DType::BF16, {heads, T});
@@ -1939,6 +1962,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&p.control)) {
                 ops::linear(h, pair->first, a, pair->policy, work_, s);
                 ops::linear(h, pair->second, b, pair->policy, work_, s);
+                loop_branch.join(s);
                 if (const LoopLora* a_update = input_updates[1]) {
                     loop_expand(loop_u, loop_offsets[1], *a_update, a_update->up, a);
                 }
@@ -1950,6 +1974,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 const auto& single = std::get<LinearParameters>(p.control);
                 Tensor ab          = work_.alloc(DType::BF16, {2 * heads, T});
                 ops::linear(h, single.weight, ab, single.policy, work_, s);
+                loop_branch.join(s);
                 Tensor a_rows = ab.slice(0, 0, heads);
                 Tensor b_rows = ab.slice(0, heads, heads);
                 if (const LoopLora* a_update = input_updates[1]) {
@@ -2268,10 +2293,11 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             ops::gated_rmsnorm(o, p.norm, z, ops::GateActivation::Silu, config.rms_norm_eps,
                                primal_heads, s);
         }
+        LoopOutput update = loop_output_begin(primal, output_update);
         ops::gated_rmsnorm_hadamard(o, p.norm, z, config.rms_norm_eps, p.output.hadamard_signs,
                                     normalized, s, output_vector, output_lanes);
         project_residual(normalized, p.output, x, InputBasis::Rotated, false, output_vector);
-        if (output_update != nullptr) { loop_output_update(primal, *output_update, x); }
+        loop_output_finish(update, x);
         return;
     }
     if (output_form != ops::GgufVectorInput::None &&
@@ -2283,9 +2309,10 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     } else {
         ops::gated_rmsnorm(o, p.norm, z, ops::GateActivation::Silu, config.rms_norm_eps, on, s);
     }
+    LoopOutput update = loop_output_begin(normalized, output_update);
     project_residual(normalized, p.output, x, InputBasis::Primal,
                      wide_residual_verification(ph, row_width(T), row_width(T)), output_vector);
-    if (output_update != nullptr) { loop_output_update(normalized, *output_update, x); }
+    loop_output_finish(update, x);
 }
 
 ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
@@ -2410,15 +2437,27 @@ void TextContext::loop_expand(const Tensor& u, std::int32_t offset, const LoopLo
     ops::lowrank_expand_add(u, offset, up, lora.gate, destination, ctx_.stream);
 }
 
-void TextContext::loop_output_update(const Tensor& input, const LoopLora& lora, Tensor& x) {
-    auto scope                 = work_.scope();
-    const LoopLora* const role = &lora;
-    std::int32_t offset        = 0;
-    const Tensor u = loop_project(input, std::span<const LoopLora* const>(&role, 1),
-                                  std::span<std::int32_t>(&offset, 1));
+TextContext::LoopOutput TextContext::loop_output_begin(const Tensor& input,
+                                                      const LoopLora* lora) {
+    LoopOutput update;
+    update.lora = lora;
+    if (lora == nullptr) { return update; }
+    // u stays in the workspace until the caller's scope ends, past the join.
+    fork_here(update.branch, ctx_.stream, [&] {
+        std::int32_t offset = 0;
+        update.u            = loop_project(input, std::span<const LoopLora* const>(&lora, 1),
+                                           std::span<std::int32_t>(&offset, 1));
+    });
+    return update;
+}
+
+void TextContext::loop_output_finish(LoopOutput& update, Tensor& x) {
+    if (update.lora == nullptr) { return; }
+    update.branch.join(ctx_.stream);
     // A tensor-parallel rank's update of its input share joins its residual partial: the sum of
     // the ranks' parts is the whole update.
-    loop_expand(u, offset, lora, lora.up, residual_partial_ != nullptr ? *residual_partial_ : x);
+    loop_expand(update.u, 0, *update.lora, update.lora->up,
+                residual_partial_ != nullptr ? *residual_partial_ : x);
 }
 
 void TextContext::loop_contrast(Tensor& x, const Tensor& reference) {
@@ -2459,6 +2498,17 @@ void TextContext::loop_mlp(const BlockParameters& weights, Tensor& x, Phase phas
         gate         = plane.slice(0, 0, inter);
         up           = plane.slice(0, inter, inter);
     }
+    // The up update's product runs beside the gate and up projection and joins before it lands.
+    const LoopLora* const up_update = loop_update(LoopLoraRole::MlpUp);
+    Tensor up_u;
+    GraphBranch up_branch;
+    if (up_update != nullptr) {
+        fork_here(up_branch, s, [&] {
+            std::int32_t offset = 0;
+            up_u = loop_project(h, std::span<const LoopLora* const>(&up_update, 1),
+                                std::span<std::int32_t>(&offset, 1));
+        });
+    }
     {
         auto call       = work_.scope();
         const Tensor in = rotated_input(h, p.gate_up.hadamard_signs, work_, s);
@@ -2470,16 +2520,13 @@ void TextContext::loop_mlp(const BlockParameters& weights, Tensor& x, Phase phas
             ops::linear(in, gu, plane, p.gate_up.policy, work_, s);
         }
     }
-    if (const LoopLora* lora = loop_update(LoopLoraRole::MlpUp)) {
-        auto scope                 = work_.scope();
-        const LoopLora* const role = lora;
-        std::int32_t offset        = 0;
-        const Tensor u = loop_project(h, std::span<const LoopLora* const>(&role, 1),
-                                      std::span<std::int32_t>(&offset, 1));
-        loop_expand(u, offset, *lora, lora->up, up);
+    if (up_update != nullptr) {
+        up_branch.join(s);
+        loop_expand(up_u, 0, *up_update, up_update->up, up);
     }
     Tensor activation = work_.alloc(DType::BF16, {inter, columns});
     ops::silu_mul(gate, up, activation, s);
+    LoopOutput down_update = loop_output_begin(activation, loop_update(LoopLoraRole::MlpDown));
     {
         auto call         = work_.scope();
         const Tensor v    = rotated_input(activation, p.down.hadamard_signs, work_, s);
@@ -2491,9 +2538,7 @@ void TextContext::loop_mlp(const BlockParameters& weights, Tensor& x, Phase phas
             ops::linear_add(v, p.down.weight, x, policy, work_, s);
         }
     }
-    if (const LoopLora* lora = loop_update(LoopLoraRole::MlpDown)) {
-        loop_output_update(activation, *lora, x);
-    }
+    loop_output_finish(down_update, x);
 }
 
 TextContext::GdnShard TextContext::gdn_shard(std::uint32_t layer) const {
