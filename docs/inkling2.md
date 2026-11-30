@@ -57,8 +57,10 @@ tokenization, the chat template, output parsing and the serving protocols.
   those banks is an MXFP8 value, so the converter stores them as `mxfp8` rows (E4M3 codes, one
   E8M0 scale per 32 values), the same values in 33/64 of the bytes. A model whose attention
   output, experts or head is BF16 or MXFP8 runs every call on BF16 rows: Linear's A16 route
-  multiplies the BF16 matrices into FP32, a SIMT kernel the MXFP8 or BF16 experts (FP32 sums of
-  each expert's pairs, 32 at a time, the same bits from either form), and the integer matrix
+  multiplies the BF16 matrices into FP32, `ops::bf16_expert_rows` and `ops::mxfp8_expert_rows`
+  the BF16 or MXFP8 experts (FP32 sums of each expert's pairs, the same bits from either form: on
+  CUDA cores, and on sm_80 and newer cards on tensor cores from 1,024 pairs a call, or where the
+  [device profile](device-profiles.md#what-is-calibrated) names `mma`), and the integer matrix
   kernels the GGUF matrices at every width. BF16 query, gate, relative, key or value projections
   beside GGUF matrices elsewhere (the GSQ-RCO releases' relative projections) leave the other
   products their q8_1 form: a call of up to eight tokens writes its BF16 rows beside its q8_1 rows,
@@ -930,6 +932,12 @@ one run each, against the artifact with BF16 banks under master's build of that 
 All six runs wrote the same text. With host or disk experts the MXFP8 cache held all 3,072
 experts (100% hits) and the BF16 cache 2,341 (99.2%), and the 25-token prompt prefilled at 330 to
 344 tok/s against 52 to 109: a prompt chunk copies whole layer banks, half as large in MXFP8.
+
+On sm_80 and newer cards, products of 1,024 expert pairs or more run on tensor cores. On a rented
+RTX 5070 (250 W, Linux, a CUDA 13.4.3 build), November 30, 2026,
+`ninfer_bench -p 4096 -n 32 --expert-residency host` prefilled 4,096 tokens at 1,925.8 and
+1,925.5 tok/s against 1,659.1 and 1,663.3 on CUDA cores (+15.9%, runs ordered A B B A), and
+decoded at 41.63 tok/s in all four runs.
 
 - **Memory.** 17.7 GiB of weights (21.3 with BF16 banks), 18.4 GiB with the tower and DSpark; one
   sequence plans 19.3 GiB of the GPU at 12,288 tokens with `--spec none`, and 20.2, 20.6 and

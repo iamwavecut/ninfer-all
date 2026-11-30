@@ -51,6 +51,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         }
         add("gguf_moe_matrix/iq1_m", {"async"});
         add("gguf_matrix/ptq1_0", {"async"}); // dense products only
+        // Routed experts over BF16 and MXFP8 rows (ops/moe_experts/dense_rows.h): CUDA cores
+        // against tensor cores per call width in pairs.
+        add("moe_dense_rows/bf16", {"simt", "mma"});
+        add("moe_dense_rows/mxfp8", {"simt", "mma"});
     }
 
     if (!volta) {
