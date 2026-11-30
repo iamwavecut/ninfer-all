@@ -39,8 +39,9 @@ inline constexpr std::size_t kLowRankMaximumDowns = 4;
 
 // u[offset_i + r, t] = sum_k A_i[k, r] * x[k, t] for x BF16 [K, T] contiguous and each down matrix
 // A_i FP32 [K, R_i] contiguous (one to four, sum of R_i = R <= 128), u FP32 [R, T] contiguous: the
-// matrices' rank rows follow each other in u, offset_i = R_0 + ... + R_(i-1). No workspace; column
-// t's values do not depend on the other columns of a call up to 64 columns.
+// matrices' rank rows follow each other in u, offset_i = R_0 + ... + R_(i-1). No workspace. Column
+// t's values do not depend on the other columns of the call; a call of more than 64 columns sums in
+// another fixed order than a narrower one.
 void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
                      cudaStream_t stream);
 
@@ -50,7 +51,9 @@ void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
 // (rows of a wider plane); g from `gate` (pass and remaining FP32 [R] or empty). An FP32
 // destination (a tensor-parallel rank's residual partial) takes the sum unrounded. Several
 // expansions may read one u, each its own rank rows. The destination is updated in place; no
-// workspace.
+// workspace. Column t's values do not depend on the other columns of the call; a call of more than
+// 64 columns sums the rank values in another fixed order than a narrower one, and so do
+// loop_entry, loop_mix, loop_mix_apply and lowrank_gdn_gating.
 void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                         const LowRankGate& gate, Tensor& destination, cudaStream_t stream);
 

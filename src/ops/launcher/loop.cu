@@ -4,10 +4,10 @@
 #include "core/device_launch.h" // CUDA_CHECK
 #include "ops/kernel/loop.cuh"
 
-#include <array>
-
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <mutex>
 
 namespace ninfer::ops::detail {
 
@@ -35,21 +35,44 @@ LowRankDowns single_down(const Tensor& down) {
     return downs;
 }
 
+// Whether a call takes the wide kernels: more columns than the narrow ones cover.
+bool wide(std::int32_t columns) { return columns > kLowRankNarrowColumns; }
+
+// Lets `kernel` take the wide product's dynamic shared memory on the current device, once.
+template <class Kernel>
+void allow_wide_shared(Kernel kernel) {
+    constexpr int kDevices = 64;
+    static std::array<std::once_flag, kDevices> once;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (device < 0 || device >= kDevices) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        kLowRankWideSharedBytes));
+        return;
+    }
+    std::call_once(once[static_cast<std::size_t>(device)], [&] {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        kLowRankWideSharedBytes));
+    });
+}
+
 // The product of `input` through `downs` into u [total rank, columns]: a block per rank row and
-// column tile up to kLowRankRowsMaxWidth columns (K a multiple of four), 16 x 64 tiles otherwise.
+// column tile up to kLowRankNarrowColumns columns (K a multiple of four), 16 x 32 tiles otherwise.
 template <class Input>
 void project(Input input, const LowRankDowns& downs, std::int32_t inputs, std::int32_t columns,
              float* u, cudaStream_t stream) {
-    if (columns <= kLowRankRowsMaxWidth && inputs % 4 == 0) {
+    if (!wide(columns) && inputs % 4 == 0) {
         const dim3 grid(static_cast<unsigned int>(downs.total_rank),
                         blocks(columns, kLowRankRowColumns));
         lowrank_project_rows_kernel<Input>
             <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
     } else {
-        const dim3 grid(blocks(columns, kLowRankColumns),
+        allow_wide_shared(lowrank_project_wide_kernel<Input>);
+        const dim3 grid(blocks(columns, kLowRankWideColumns),
                         static_cast<unsigned int>(downs.tile[downs.count]));
-        lowrank_project_kernel<Input>
-            <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
+        lowrank_project_wide_kernel<Input>
+            <<<grid, kLowRankWideWarps * kWarpSize, kLowRankWideSharedBytes, stream>>>(
+                input, downs, inputs, columns, u);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -77,6 +100,15 @@ void with_lanes(std::int32_t rank, Launch&& launch) {
 
 dim3 lane_grid(std::int32_t outputs, std::int32_t rank, std::int32_t columns) {
     return {blocks(outputs, kLowRankThreads / lanes(rank)), blocks(columns, kLoopExpandColumns)};
+}
+
+dim3 wide_grid(std::int32_t outputs, std::int32_t columns) {
+    return {blocks(outputs, kWideExpandRows), blocks(columns, kWideExpandColumns)};
+}
+
+// Output rows one expansion block covers at this width.
+int expansion_rows(std::int32_t rank, std::int32_t columns) {
+    return wide(columns) ? kWideExpandRows : kLowRankThreads / lanes(rank);
 }
 
 } // namespace
@@ -117,12 +149,19 @@ void lowrank_expand_add_launch(const Tensor& u, std::span<const LowRankExpansion
         table.destination[i]      = e.destination->data;
         table.first_block[i + 1] =
             table.first_block[i] +
-            static_cast<std::int32_t>(blocks(e.up.ne[1], kLowRankThreads / lanes(rank)));
+            static_cast<std::int32_t>(blocks(e.up.ne[1], expansion_rows(rank, columns)));
     }
     table.count     = static_cast<std::int32_t>(expansions.size());
-    const dim3 grid(static_cast<unsigned int>(table.first_block[table.count]),
-                    blocks(columns, kLoopExpandColumns));
     const auto launch = [&]<class Out>() {
+        if (wide(columns)) {
+            const dim3 grid(static_cast<unsigned int>(table.first_block[table.count]),
+                            blocks(columns, kWideExpandColumns));
+            lowrank_expand_add_wide_kernel<Out>
+                <<<grid, kLowRankThreads, 0, stream>>>(f32(u), u.ne[0], table, rank, columns);
+            return;
+        }
+        const dim3 grid(static_cast<unsigned int>(table.first_block[table.count]),
+                        blocks(columns, kLoopExpandColumns));
         with_lanes(rank, [&]<int Lanes>() {
             lowrank_expand_add_kernel<Lanes, Out>
                 <<<grid, kLowRankThreads, 0, stream>>>(f32(u), u.ne[0], table, rank, columns);
@@ -157,6 +196,16 @@ void lowrank_gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& u
     // Roles [first, last] share a launch when their ranks agree; a row's lanes follow its rank, as
     // the role's own expansion takes them.
     const auto run = [&](std::int32_t first, std::int32_t last, std::int32_t rank) {
+        if (wide(columns)) {
+            const auto role_blocks = static_cast<std::int32_t>(blocks(heads, kWideExpandRows));
+            const dim3 grid(static_cast<unsigned int>(role_blocks * (last - first + 1)),
+                            blocks(columns, kWideExpandColumns));
+            lowrank_gdn_gating_wide_kernel<<<grid, kLowRankThreads, 0, stream>>>(
+                f32(u), u.ne[0], controls, rank, first, role_blocks, f32(A_log), f32(dt_bias),
+                static_cast<float*>(g.data), static_cast<float*>(beta.data), heads, columns);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         with_lanes(rank, [&]<int Lanes>() {
             const auto role_blocks =
                 static_cast<std::int32_t>(blocks(heads, kLowRankThreads / Lanes));
@@ -192,6 +241,13 @@ void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tenso
     const LowRankScaled input{bf16(previous), f32(state_norm), stats,     bf16(anchor),
                               f32(anchor_norm), stats + 1, hidden, 3};
     project(input, single_down(down), 2 * hidden, columns, u, stream);
+    if (wide(columns)) {
+        loop_entry_finalize_wide_kernel<<<wide_grid(hidden, columns), kLowRankThreads, 0, stream>>>(
+            bf16(anchor), bf16(previous), f32(state_norm), stats, u, f32(up), pointers(state_gate),
+            pointers(mix_gate), hidden, rank, columns, static_cast<__nv_bfloat16*>(out.data));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     with_lanes(rank, [&]<int Lanes>() {
         loop_entry_finalize_kernel<Lanes><<<lane_grid(hidden, rank, columns), kLowRankThreads, 0, stream>>>(
             bf16(anchor), bf16(previous), f32(state_norm), stats, u, f32(up), pointers(state_gate),
@@ -256,6 +312,13 @@ void loop_mix_apply_launch(Tensor& x, const Tensor& u, std::int32_t rank_offset,
     const std::int32_t hidden  = x.ne[0];
     const std::int32_t columns = x.ne[1];
     const std::int32_t rank    = up.ne[0];
+    if (wide(columns)) {
+        loop_mix_finalize_wide_kernel<<<wide_grid(hidden, columns), kLowRankThreads, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(x.data), f32(u), u.ne[0], rank_offset, f32(up),
+            pointers(kappa), pointers(gamma), hidden, rank, columns);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     with_lanes(rank, [&]<int Lanes>() {
         loop_mix_finalize_kernel<Lanes><<<lane_grid(hidden, rank, columns), kLowRankThreads, 0, stream>>>(
             static_cast<__nv_bfloat16*>(x.data), f32(u), u.ne[0], rank_offset, f32(up),

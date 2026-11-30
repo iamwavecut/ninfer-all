@@ -1,14 +1,15 @@
 #pragma once
 
 // Implements: include/ninfer/ops/loop.h
-// The low-rank product of up to 64 columns (decode, verification, decode batches) gives each rank
-// row a block that streams the row's inputs four at a time over up to eight columns and sums them
-// in a fixed order; wider calls take 16 x 64 output tiles over 64-input steps. A pass's mixer
-// products run as one product over a table of their down matrices, each scaled by its own norm.
-// The expansion and the entry, mixer and gating epilogues give each output row a group of lanes
-// over its rank values (four each, from a shared column tile of the gated u), summed by a
-// butterfly; several expansions of one u share a launch by block ranges. LoopCD takes a column a
-// block.
+// The low-rank product of up to 64 columns (decode, verification, narrow decode batches) gives each
+// rank row a block that streams the row's inputs four at a time over up to eight columns and sums
+// them in a fixed order; wider calls (prompt chunks) take 16 x 32 output tiles whose sixteen warps
+// split the inputs and add their partial tiles in warp order. A pass's mixer products run as one
+// product over a table of their down matrices, each scaled by its own norm. Up to 64 columns, the
+// expansion and the entry, mixer and gating epilogues give each output row a group of lanes over
+// its rank values (four each, from a shared column tile of the gated u), summed by a butterfly;
+// wider calls give each thread a row over eight columns, summing its rank values in order. Several
+// expansions of one u share a launch by block ranges. LoopCD takes a column a block.
 
 #include "ninfer/ops/loop.h"
 #include "ops/common/math.cuh"
@@ -24,12 +25,24 @@
 namespace ninfer::ops {
 
 inline constexpr int kLowRankRows    = 16;
-inline constexpr int kLowRankColumns = 64;
-inline constexpr int kLowRankInputs  = 64;
 inline constexpr int kLowRankThreads = 256;
-// Columns one block of the row product covers, and the widest call that takes the row product.
-inline constexpr int kLowRankRowColumns   = 8;
-inline constexpr int kLowRankRowsMaxWidth = 64;
+// Columns one block of the row product covers, and the widest call that takes the row product and
+// the lanes' expansions; wider calls take the wide kernels.
+inline constexpr int kLowRankRowColumns     = 8;
+inline constexpr int kLowRankNarrowColumns  = 64;
+// A wide product's columns a block, warps a block (each summing its own share of the inputs) and
+// inputs a warp stages at a time; the staging takes dynamic shared memory past the static 48 KiB.
+inline constexpr int kLowRankWideColumns = 32;
+inline constexpr int kLowRankWideWarps   = 16;
+inline constexpr int kLowRankChunk       = 16;
+inline constexpr int kLowRankWideWarpFloats =
+    kLowRankChunk * ((kLowRankRows + 4) + (kLowRankWideColumns + 4));
+inline constexpr int kLowRankWideSharedBytes =
+    kLowRankWideWarps * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
+// A wide expansion's output rows and columns a block: a thread a row over eight columns.
+inline constexpr int kWideExpandRows    = 64;
+inline constexpr int kWideExpandColumns = 32;
+inline constexpr int kWideExpandPitch   = kWideExpandColumns + 4;
 inline constexpr int kLoopMaximumRank = 128;
 // Columns one expansion block keeps in shared memory.
 inline constexpr int kLoopExpandColumns = 8;
@@ -113,57 +126,140 @@ struct LowRankDowns {
     std::int32_t stride;
 };
 
-// out[r, t] = sum over k of A[k, r] * input(k, t), a 16 x 64 tile of u per block.
+// out[r, t] = sum over k of A[k, r] * input(k, t) for a call wider than kLowRankNarrowColumns (or
+// K not a multiple of four): a 16 x 32 tile of u per block. Warp w sums the 16-input chunks w,
+// w + 16, w + 32, ... in its registers (input k ascending in a chunk, one FMA a product), staging
+// each chunk in its own shared memory while it reads the next; the block adds the sixteen warps'
+// partial tiles in warp order. A column's values do not depend on the other columns.
 template <class Input>
-__launch_bounds__(kLowRankThreads) __global__
-    void lowrank_project_kernel(Input input, LowRankDowns downs, std::int32_t inputs,
-                                std::int32_t columns, float* __restrict__ out) {
-    __shared__ float a_tile[kLowRankInputs][kLowRankRows + 1];
-    __shared__ float x_tile[kLowRankInputs][kLowRankColumns + 1];
-    const int tid      = static_cast<int>(threadIdx.x);
-    const int row      = tid % kLowRankRows;
-    const int group    = tid / kLowRankRows; // four columns each
-    const int tile     = static_cast<int>(blockIdx.y);
-    int matrix         = 0;
+__launch_bounds__(kLowRankWideWarps * kWarpSize) __global__
+    void lowrank_project_wide_kernel(Input input, LowRankDowns downs, std::int32_t inputs,
+                                     std::int32_t columns, float* __restrict__ out) {
+    constexpr int Warps         = kLowRankWideWarps;
+    constexpr int Threads       = Warps * kWarpSize;
+    constexpr int Chunk         = kLowRankChunk;
+    constexpr int APitch        = kLowRankRows + 4;        // [k][r], rows of 16-byte multiples
+    constexpr int XPitch        = kLowRankWideColumns + 4; // [k][t]
+    constexpr int PartialPitch  = kLowRankRows + 1;        // [t][r]
+    constexpr int WarpFloats    = kLowRankWideWarpFloats;
+    static_assert(WarpFloats == Chunk * (APitch + XPitch));
+    static_assert(kLowRankWideColumns * PartialPitch <= WarpFloats, "a partial tile fits a stage");
+    static_assert(kLowRankRows * Chunk == 2 * 4 * kWarpSize, "two float4 of A a lane");
+    static_assert(kLowRankWideColumns * Chunk == 4 * 4 * kWarpSize, "four load4 of x a lane");
+    extern __shared__ float4 shared_vectors[];
+    float* const shared = reinterpret_cast<float*>(shared_vectors);
+    const int lane  = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp  = static_cast<int>(threadIdx.x) / kWarpSize;
+    const int tile  = static_cast<int>(blockIdx.y);
+    int matrix      = 0;
     while (matrix + 1 < downs.count && tile >= downs.tile[matrix + 1]) { ++matrix; }
     const float* __restrict__ down = downs.data[matrix];
-    const auto in      = input.bind(matrix);
-    const int rank     = downs.rank[matrix];
-    const int r0       = (tile - downs.tile[matrix]) * kLowRankRows;
-    const int t0       = static_cast<int>(blockIdx.x) * kLowRankColumns;
-    const int k_end    = inputs;
-    float acc[4]       = {0.0F, 0.0F, 0.0F, 0.0F};
-    for (int k0 = 0; k0 < k_end; k0 += kLowRankInputs) {
-        for (int i = tid; i < kLowRankInputs * kLowRankRows; i += kLowRankThreads) {
-            const int k = i % kLowRankInputs;
-            const int r = i / kLowRankInputs;
-            const int gk = k0 + k;
-            a_tile[k][r] = gk < k_end && r0 + r < rank
-                               ? down[static_cast<std::size_t>(r0 + r) * inputs + gk]
-                               : 0.0F;
-        }
-        for (int i = tid; i < kLowRankInputs * kLowRankColumns; i += kLowRankThreads) {
-            const int k  = i % kLowRankInputs;
-            const int c  = i / kLowRankInputs;
-            const int gk = k0 + k;
-            x_tile[k][c] = gk < k_end && t0 + c < columns ? in(gk, t0 + c) : 0.0F;
-        }
-        __syncthreads();
-#pragma unroll 8
-        for (int k = 0; k < kLowRankInputs; ++k) {
-            const float a = a_tile[k][row];
+    const auto in        = input.bind(matrix);
+    const int rank       = downs.rank[matrix];
+    const int r0         = (tile - downs.tile[matrix]) * kLowRankRows;
+    const int t0         = static_cast<int>(blockIdx.x) * kLowRankWideColumns;
+    const bool vector    = inputs % 4 == 0;
+    float* const a_stage = shared + warp * WarpFloats;
+    float* const x_stage = a_stage + Chunk * APitch;
+    // A lane's staged values: A rows (i / 4) of inputs 4 (i % 4) .. + 3 of the chunk for
+    // i = lane, lane + 32, and x columns (i / 4) of the same inputs for i = lane + 32 j.
+    float a_next[2][4];
+    float x_next[4][4];
+    const auto fetch = [&](int chunk) {
+        const int k0 = chunk * Chunk;
 #pragma unroll
-            for (int c = 0; c < 4; ++c) { acc[c] += a * x_tile[k][group * 4 + c]; }
+        for (int j = 0; j < 2; ++j) {
+            const int i = lane + kWarpSize * j;
+            const int r = r0 + i / 4;
+            const int k = k0 + (i % 4) * 4;
+            const float* row = down + static_cast<std::size_t>(r) * inputs;
+            if (r < rank && vector && k < inputs) {
+                const float4 v = *reinterpret_cast<const float4*>(row + k);
+                a_next[j][0]   = v.x;
+                a_next[j][1]   = v.y;
+                a_next[j][2]   = v.z;
+                a_next[j][3]   = v.w;
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    a_next[j][e] = r < rank && k + e < inputs ? row[k + e] : 0.0F;
+                }
+            }
         }
-        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = lane + kWarpSize * j;
+            const int t = t0 + i / 4;
+            const int k = k0 + (i % 4) * 4;
+            if (t < columns && vector && k < inputs) {
+                in.load4(k, t, x_next[j]);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    x_next[j][e] = t < columns && k + e < inputs ? in(k + e, t) : 0.0F;
+                }
+            }
+        }
+    };
+    const int lr     = lane % 4; // rank rows 4 lr .. 4 lr + 3 of the tile
+    const int lt     = lane / 4; // columns 4 lt .. 4 lt + 3 of the tile
+    float acc[4][4]  = {};
+    const int chunks = (inputs + Chunk - 1) / Chunk;
+    if (warp < chunks) { fetch(warp); }
+    for (int chunk = warp; chunk < chunks; chunk += Warps) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = lane + kWarpSize * j;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                a_stage[((i % 4) * 4 + e) * APitch + i / 4] = a_next[j][e];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = lane + kWarpSize * j;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                x_stage[((i % 4) * 4 + e) * XPitch + i / 4] = x_next[j][e];
+            }
+        }
+        __syncwarp();
+        if (chunk + Warps < chunks) { fetch(chunk + Warps); }
+#pragma unroll
+        for (int k = 0; k < Chunk; ++k) {
+            const float4 a = *reinterpret_cast<const float4*>(a_stage + k * APitch + lr * 4);
+            const float4 x = *reinterpret_cast<const float4*>(x_stage + k * XPitch + lt * 4);
+            const float av[4] = {a.x, a.y, a.z, a.w};
+            const float xv[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) { acc[i][c] = fmaf(av[i], xv[c], acc[i][c]); }
+            }
+        }
+        __syncwarp();
     }
-    if (r0 + row >= rank) { return; }
-    const int r      = downs.offset[matrix] + r0 + row;
-    const int stride = downs.stride;
+    __syncthreads();
+    float* const partial = shared + warp * WarpFloats;
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const int t = t0 + group * 4 + c;
-        if (t < columns) { out[static_cast<std::size_t>(t) * stride + r] = acc[c]; }
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            partial[(lt * 4 + c) * PartialPitch + lr * 4 + i] = acc[i][c];
+        }
+    }
+    __syncthreads();
+    for (int o = static_cast<int>(threadIdx.x); o < kLowRankRows * kLowRankWideColumns;
+         o += Threads) {
+        const int r = o % kLowRankRows;
+        const int c = o / kLowRankRows;
+        float total = 0.0F;
+#pragma unroll
+        for (int w = 0; w < Warps; ++w) { total += shared[w * WarpFloats + c * PartialPitch + r]; }
+        if (r0 + r < rank && t0 + c < columns) {
+            out[static_cast<std::size_t>(t0 + c) * downs.stride + downs.offset[matrix] + r0 + r] =
+                total;
+        }
     }
 }
 
@@ -515,6 +611,198 @@ __launch_bounds__(kLowRankThreads) __global__ void loop_mix_finalize_kernel(
 #pragma unroll
     for (int c = 0; c < kLoopExpandColumns; ++c) {
         const int t = t0 + c;
+        if (t >= columns) { continue; }
+        const std::size_t index = static_cast<std::size_t>(t) * hidden + i;
+        const float value       = __bfloat162float(x[index]);
+        x[index]                = __float2bfloat16_rn(value + dk * value + g * delta[c]);
+    }
+}
+
+// --- Wide expansions (more than kLowRankNarrowColumns columns) ---------------------------------
+// A block covers 64 output rows and 32 columns of one expansion; warp w takes rows 32 (w % 2) ..
+// + 31 (a row a lane) and columns 8 (w / 2) .. + 7, and a thread sums its row's rank values in
+// order, one FMA a product, against the block's gated column tile.
+
+// tile[r][c] = scale * (1 + pass[r] + remaining[r]) * u[offset + r, t0 + c], zero past the call's
+// columns; a null pass and remaining with scale one stage u as it is.
+__device__ __forceinline__ void wide_gated_tile(const float* __restrict__ u, std::int32_t u_rows,
+                                                std::int32_t offset, const float* pass,
+                                                const float* remaining, float scale,
+                                                std::int32_t rank, std::int32_t columns, int t0,
+                                                float* tile) {
+    for (int i = threadIdx.x; i < rank * kWideExpandColumns; i += blockDim.x) {
+        const int r   = i % rank;
+        const int c   = i / rank;
+        const float g = scale * (1.0F + loop_gate_value(nullptr, pass, remaining, r));
+        tile[r * kWideExpandPitch + c] =
+            t0 + c < columns ? g * u[static_cast<std::size_t>(t0 + c) * u_rows + offset + r]
+                             : 0.0F;
+    }
+}
+
+// The thread's row offset within the block and first column within the tile.
+__device__ __forceinline__ int wide_row() {
+    return (static_cast<int>(threadIdx.x) / kWarpSize % 2) * kWarpSize +
+           (static_cast<int>(threadIdx.x) & (kWarpSize - 1));
+}
+__device__ __forceinline__ int wide_column() {
+    return static_cast<int>(threadIdx.x) / kWarpSize / 2 * 8;
+}
+
+// delta[c] = sum over r ascending of B[n, r] * tile[r][c0 + c] for B FP32 [R, N] (row n contiguous
+// over its R values, R a multiple of four).
+__device__ __forceinline__ void wide_delta(const float* __restrict__ up, std::int32_t rank,
+                                           std::int32_t n, bool valid, int c0, const float* tile,
+                                           float (&delta)[8]) {
+#pragma unroll
+    for (int c = 0; c < 8; ++c) { delta[c] = 0.0F; }
+    if (!valid) { return; }
+    const float* row = up + static_cast<std::size_t>(n) * rank;
+    for (int r = 0; r < rank; r += 4) {
+        const float4 b    = *reinterpret_cast<const float4*>(row + r);
+        const float bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float* values = tile + (r + e) * kWideExpandPitch + c0;
+            const float4 low    = *reinterpret_cast<const float4*>(values);
+            const float4 high   = *reinterpret_cast<const float4*>(values + 4);
+            delta[0]            = fmaf(bv[e], low.x, delta[0]);
+            delta[1]            = fmaf(bv[e], low.y, delta[1]);
+            delta[2]            = fmaf(bv[e], low.z, delta[2]);
+            delta[3]            = fmaf(bv[e], low.w, delta[3]);
+            delta[4]            = fmaf(bv[e], high.x, delta[4]);
+            delta[5]            = fmaf(bv[e], high.y, delta[5]);
+            delta[6]            = fmaf(bv[e], high.z, delta[6]);
+            delta[7]            = fmaf(bv[e], high.w, delta[7]);
+        }
+    }
+}
+
+template <class Out>
+__launch_bounds__(kLowRankThreads) __global__ void lowrank_expand_add_wide_kernel(
+    const float* __restrict__ u, std::int32_t u_rows, LowRankExpansions expansions,
+    std::int32_t rank, std::int32_t columns) {
+    __shared__ __align__(16) float tile[kLoopMaximumRank * kWideExpandPitch];
+    const int block = static_cast<int>(blockIdx.x);
+    int e           = 0;
+#pragma unroll
+    for (int i = 1; i < static_cast<int>(kLowRankMaximumExpansions); ++i) {
+        if (i < expansions.count && block >= expansions.first_block[i]) { e = i; }
+    }
+    const int t0 = static_cast<int>(blockIdx.y) * kWideExpandColumns;
+    wide_gated_tile(u, u_rows, expansions.offset[e], expansions.pass[e], expansions.remaining[e],
+                    expansions.scale[e], rank, columns, t0, tile);
+    __syncthreads();
+    const int outputs = expansions.outputs[e];
+    const int n       = (block - expansions.first_block[e]) * kWideExpandRows + wide_row();
+    const int c0      = wide_column();
+    float delta[8];
+    wide_delta(expansions.up[e], rank, n, n < outputs, c0, tile, delta);
+    if (n >= outputs) { return; }
+    Out* const destination    = static_cast<Out*>(expansions.destination[e]);
+    const std::int64_t stride = expansions.stride[e];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int t = t0 + c0 + c;
+        if (t < columns) {
+            Out& value = destination[t * stride + n];
+            if constexpr (std::is_same_v<Out, float>) {
+                value += delta[c];
+            } else {
+                value = __float2bfloat16_rn(__bfloat162float(value) + delta[c]);
+            }
+        }
+    }
+}
+
+__launch_bounds__(kLowRankThreads) __global__ void lowrank_gdn_gating_wide_kernel(
+    const float* __restrict__ u, std::int32_t u_rows, LowRankControls controls,
+    std::int32_t rank, std::int32_t first_role, std::int32_t role_blocks,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ g,
+    float* __restrict__ beta, std::int32_t heads, std::int32_t columns) {
+    __shared__ __align__(16) float tile[kLoopMaximumRank * kWideExpandPitch];
+    const int role        = first_role + static_cast<int>(blockIdx.x) / role_blocks;
+    const int block       = static_cast<int>(blockIdx.x) % role_blocks;
+    const int t0          = static_cast<int>(blockIdx.y) * kWideExpandColumns;
+    const float* const up = controls.up[role];
+    if (up != nullptr) {
+        wide_gated_tile(u, u_rows, controls.offset[role], controls.pass[role],
+                        controls.remaining[role], controls.scale[role], rank, columns, t0, tile);
+    }
+    __syncthreads();
+    const int n  = block * kWideExpandRows + wide_row();
+    const int c0 = wide_column();
+    float delta[8];
+    wide_delta(up, rank, n, up != nullptr && n < heads, c0, tile, delta);
+    if (n >= heads) { return; }
+    const __nv_bfloat16* const x = controls.x[role];
+    const std::int64_t stride    = controls.stride[role];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int t = t0 + c0 + c;
+        if (t >= columns) { continue; }
+        __nv_bfloat16 value = x[t * stride + n];
+        if (up != nullptr) { value = __float2bfloat16_rn(__bfloat162float(value) + delta[c]); }
+        const float v           = __bfloat162float(value);
+        const std::size_t index = static_cast<std::size_t>(t) * heads + n;
+        if (role == 0) {
+            const float sp = softplus(v + dt_bias[n]);
+            g[index]       = -expf(A_log[n]) * sp;
+        } else {
+            beta[index] = sigmoid(v);
+        }
+    }
+}
+
+__launch_bounds__(kLowRankThreads) __global__ void loop_entry_finalize_wide_kernel(
+    const __nv_bfloat16* __restrict__ anchor, const __nv_bfloat16* __restrict__ previous,
+    const float* __restrict__ state_norm, const float* __restrict__ stats,
+    const float* __restrict__ u, const float* __restrict__ up, LoopGatePointers state_gate,
+    LoopGatePointers mix_gate, std::int32_t hidden, std::int32_t rank, std::int32_t columns,
+    __nv_bfloat16* __restrict__ out) {
+    __shared__ __align__(16) float tile[kLoopMaximumRank * kWideExpandPitch];
+    const int t0 = static_cast<int>(blockIdx.y) * kWideExpandColumns;
+    wide_gated_tile(u, rank, 0, nullptr, nullptr, 1.0F, rank, columns, t0, tile);
+    __syncthreads();
+    const int i  = static_cast<int>(blockIdx.x) * kWideExpandRows + wide_row();
+    const int c0 = wide_column();
+    float delta[8];
+    wide_delta(up, rank, i, i < hidden, c0, tile, delta);
+    if (i >= hidden) { return; }
+    const float gs =
+        tanhf(loop_gate_value(state_gate.base, state_gate.pass, state_gate.remaining, i));
+    const float gm = loop_gate_value(mix_gate.base, mix_gate.pass, mix_gate.remaining, i);
+    const float ws = state_norm[i];
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int t = t0 + c0 + c;
+        if (t >= columns) { continue; }
+        const std::size_t index = static_cast<std::size_t>(t) * hidden + i;
+        const float* column     = stats + static_cast<std::size_t>(t) * 3;
+        const float a           = __bfloat162float(anchor[index]);
+        const float s_hat = __bfloat162float(previous[index]) * ws * column[0] * column[2];
+        out[index]        = __float2bfloat16_rn(a + gs * (s_hat - a) + gm * delta[c]);
+    }
+}
+
+__launch_bounds__(kLowRankThreads) __global__ void loop_mix_finalize_wide_kernel(
+    __nv_bfloat16* __restrict__ x, const float* __restrict__ u, std::int32_t u_rows,
+    std::int32_t offset, const float* __restrict__ up, LoopGatePointers kappa,
+    LoopGatePointers gamma, std::int32_t hidden, std::int32_t rank, std::int32_t columns) {
+    __shared__ __align__(16) float tile[kLoopMaximumRank * kWideExpandPitch];
+    const int t0 = static_cast<int>(blockIdx.y) * kWideExpandColumns;
+    wide_gated_tile(u, u_rows, offset, nullptr, nullptr, 1.0F, rank, columns, t0, tile);
+    __syncthreads();
+    const int i  = static_cast<int>(blockIdx.x) * kWideExpandRows + wide_row();
+    const int c0 = wide_column();
+    float delta[8];
+    wide_delta(up, rank, i, i < hidden, c0, tile, delta);
+    if (i >= hidden) { return; }
+    const float dk = loop_gate_value(kappa.base, kappa.pass, kappa.remaining, i);
+    const float g  = loop_gate_value(gamma.base, gamma.pass, gamma.remaining, i);
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int t = t0 + c0 + c;
         if (t >= columns) { continue; }
         const std::size_t index = static_cast<std::size_t>(t) * hidden + i;
         const float value       = __bfloat162float(x[index]);

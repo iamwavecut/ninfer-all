@@ -121,6 +121,21 @@ int run_project(std::int32_t inputs, const std::vector<std::int32_t>& ranks, std
             ++failures;
         }
     }
+    if (columns > 65) {
+        // A wide call's first 65 columns alone give the same values bit for bit: a prompt chunk's
+        // column does not depend on the chunk's width past 64.
+        GuardedDeviceBuffer narrow_u(std::size_t(rank) * 65 * sizeof(float));
+        Tensor narrow(narrow_u.data(), DType::FP32, {rank, 65});
+        ops::lowrank_project(Tensor(device_x.p, DType::BF16, {inputs, 65}), down_tensors, narrow,
+                             nullptr);
+        cuda_synchronize();
+        std::vector<float> part(std::size_t(rank) * 65);
+        narrow_u.copy_to_host(part.data(), part.size() * sizeof(float));
+        if (!std::equal(part.begin(), part.end(), got_f.begin())) {
+            std::cerr << label << ": the first 65 columns differ from a 65-column call\n";
+            ++failures;
+        }
+    }
     return failures;
 }
 
@@ -800,6 +815,11 @@ int main() {
     failures += run_project(5120, {128}, 33, 11);
     failures += run_project(100, {5, 20, 3}, 3, 10); // ragged tiles
     failures += run_project(102, {5, 20, 3}, 3, 12); // K not a multiple of four: the tiles
+    // Prompt chunks: the MLP down product over 1024 columns, the mixer's 128 rows, ragged tiles and
+    // K past a chunk's last whole four.
+    failures += run_project(17408, {16}, 1024, 13);
+    failures += run_project(5120, {128}, 130, 14);
+    failures += run_project(102, {5, 20, 3}, 97, 15);
     failures += run_expand(10240, 16, 48, 0, 1, true, 20);
     failures += run_expand(48, 16, 48, 16, 9, true, 21);
     failures += run_expand(17408, 16, 16, 0, 70, true, 22);
@@ -815,7 +835,14 @@ int main() {
     // A tensor-parallel rank's FP32 residual partial.
     failures += run_expand(5120, 16, 16, 0, 9, true, 30, 0, 0, true);
     failures += run_expand(5120, 16, 48, 32, 1, false, 31, 0, 0, true);
-    for (const std::int32_t columns : {1, 9, 70}) {
+    // Prompt chunks past 64 columns: the up rows of a gate/up plane, ranks 48 and 128, an FP32
+    // partial, and rows that leave a block partly idle.
+    failures += run_expand(17408, 16, 16, 0, 1024, true, 32, 34816, 17408);
+    failures += run_expand(6144, 48, 48, 0, 97, false, 33);
+    failures += run_expand(5120, 128, 128, 0, 130, true, 34);
+    failures += run_expand(5120, 16, 48, 32, 65, true, 35, 0, 0, true);
+    failures += run_expand(100, 16, 16, 0, 70, true, 36);
+    for (const std::int32_t columns : {1, 9, 70, 130}) {
         failures += run_entry(5120, 128, columns, columns != 9, 30 + columns);
         failures += run_mix(5120, 128, columns, columns != 9, 40 + columns);
     }
@@ -827,16 +854,21 @@ int main() {
     failures += run_mix_together(5120, 16, 128, 9, 71);
     failures += run_mix_together(2048, 17, 32, 64, 72);
     failures += run_mix_together(1024, 3, 16, 65, 73);
+    failures += run_mix_together(2048, 4, 128, 130, 74);
     // The attention's query, key and value updates (one plane a wider one's rows), an FP32 pair.
     failures += run_expand_many({6144, 1024, 1024}, 16, 1, false, 80);
     failures += run_expand_many({6144, 1024, 1024}, 16, 9, false, 81);
     failures += run_expand_many({48, 48, 48, 48}, 16, 70, false, 82);
     failures += run_expand_many({5120, 5120}, 16, 3, true, 83);
+    failures += run_expand_many({6144, 1024, 1024}, 16, 97, false, 84);
+    failures += run_expand_many({5120, 5120}, 16, 130, true, 85);
     // The GDN controls: both updated, split and plane layouts, one or no update, ranks apart.
-    for (const std::int32_t columns : {1, 8, 9, 70}) {
+    for (const std::int32_t columns : {1, 8, 9, 70, 130}) {
         failures += run_gdn_gating(48, columns, 16, 16, false, 90 + columns);
         failures += run_gdn_gating(48, columns, 16, 16, true, 190 + columns);
     }
+    failures += run_gdn_gating(48, 97, 16, 8, true, 99);
+    failures += run_gdn_gating(24, 70, 0, 16, false, 100);
     failures += run_gdn_gating(48, 3, 16, 0, false, 95);
     failures += run_gdn_gating(24, 5, 0, 16, true, 96);
     failures += run_gdn_gating(48, 2, 0, 0, false, 97);
