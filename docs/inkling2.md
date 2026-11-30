@@ -136,7 +136,10 @@ tokenization, the chat template, output parsing and the serving protocols.
   documented ticket's three questions answer at confidences of 0.996 to 1.0), streaming, stop
   strings, causal scoring (`ninfer-perplexity`), and the model's tool calls: a block whose header
   names the function and whose JSON body (`<|content_invoke_tool_json|>{"name":...,"args":{...}}`)
-  becomes an OpenAI tool call. With
+  becomes an OpenAI tool call. A body the model closes with `<|end_message|>` while it lacks only
+  the closing braces or brackets after its last whole value is read with them appended (the
+  request log counts it as a recovered call); a body that ends inside a value, or that the output
+  limit cuts off, returns as text. With
   `--structured-output`, a response format and strict tool arguments hold under their grammars: a
   strict call's JSON names a declared function with its arguments under the tool's schema, and
   beside a response format the turn's call blocks come before the text block that holds the

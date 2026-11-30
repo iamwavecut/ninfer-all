@@ -739,16 +739,55 @@ void test_tool_calls() {
                    "call arguments: " + terminal.tool_calls[0].arguments_json);
         }
     }
-    for (const std::string body : {R"({"name":"get_weather","args":[1]})",
-                                   R"({"args":{}})", R"({"name":"x","args":{},"extra":1})",
-                                   R"({"name":"x","args":{)"}) {
-        // An unreadable call returns to content as it was written.
+    for (const std::string body :
+         {R"({"name":"get_weather","args":[1]})", R"({"args":{}})",
+          R"({"name":"x","args":{},"extra":1})", R"({"name":"x","args":{)",
+          R"({"name":"x","args":{"a":"b")", R"({"name":"x","args":{"a":1)",
+          R"({"name":"x","args":{"a":[1,)", R"({"name":"x","args":[}})",
+          R"({"name":"x","args":{"a":"}")"}) {
+        // An unreadable call returns to content as it was written, also one the model closed in
+        // the middle of a value or with a closer that matches no opener.
         std::string streamed;
         const auto terminal = run("a" + open + body + close + "b", streamed);
         expect(terminal.tool_calls.empty() && streamed == "a" + open + body + close + "b" &&
                    terminal.diagnostics.fallback_reason ==
                        ninfer::ToolCallParseFallbackReason::MalformedStructure,
                "unreadable call returns to content: " + streamed);
+    }
+    {
+        // A call the model closed whose JSON lacks only the closers after its last whole value
+        // is read with them; strings may hold braces and escaped quotes.
+        const std::string args = R"({"city":"Oslo","when":{"days":[1,2]},"note":"}{ \"]"})";
+        const std::string body = R"({"name":"get_weather","args":)" + args + "}";
+        for (const std::string tail : {"", " \n"}) {
+            const std::string cut = body.substr(0, body.size() - 1) + tail;
+            std::string streamed;
+            const auto terminal = run("a" + open + cut + close + "b", streamed);
+            expect(streamed == "ab" && terminal.tool_calls.size() == 1 &&
+                       terminal.diagnostics.recovered &&
+                       terminal.diagnostics.recovered_call_count == 1 &&
+                       terminal.diagnostics.fallback_reason ==
+                           ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                   "closed call missing its closers is read: " + streamed);
+            if (terminal.tool_calls.size() == 1) {
+                expect(terminal.tool_calls[0].arguments_json == args,
+                       "repaired call arguments: " + terminal.tool_calls[0].arguments_json);
+            }
+        }
+        // The same JSON cut off before the model closed the call stays content: generation
+        // stopped, so its arguments may be incomplete.
+        std::string streamed;
+        const std::string cut = body.substr(0, body.size() - 1);
+        const auto terminal   = run(open + cut, streamed);
+        expect(terminal.tool_calls.empty() && streamed == open + cut,
+               "a call cut off before its close is not repaired: " + streamed);
+        // A complete call reads strictly, with no recovery recorded.
+        streamed.clear();
+        const auto strict = run(open + body + close, streamed);
+        expect(strict.tool_calls.size() == 1 && !strict.diagnostics.recovered &&
+                   strict.diagnostics.recovered_call_count == 0 &&
+                   strict.diagnostics.fallback_reason == ninfer::ToolCallParseFallbackReason::None,
+               "a complete call is not a recovery");
     }
     {
         // An unterminated call that reads completely is a call; one that does not is content.
