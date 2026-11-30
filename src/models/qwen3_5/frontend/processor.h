@@ -198,7 +198,8 @@ struct ProcessorOptions {
 void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens);
 
 struct ProcessedInput {
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning   = false;
+    bool model_opens_reasoning = false;
     std::vector<int> input_ids;
     std::vector<std::uint8_t> token_types;
     // Axis-major [3, input_ids.size()] in temporal, height, width order.

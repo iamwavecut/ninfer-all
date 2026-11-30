@@ -481,6 +481,44 @@ const std::string kTool =
 
 void test_call_grammars(const ninfer::models::qwen3_5::Frontend& frontend);
 
+// Commits `tokens` one at a time: '1' where the session reports its reasoning closed after a
+// token, '0' where not.
+std::string closed_after(auto& session, const std::vector<ninfer::TokenId>& tokens) {
+    std::string closed;
+    for (const ninfer::TokenId token : tokens) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        closed += session.reasoning_closed() ? '1' : '0';
+    }
+    return closed;
+}
+
+// Post-thinking sampling switches when Inkling closes its first thinking block, or when it begins
+// a text block without one; the headers and the block openers before either are not a close.
+void test_reasoning_closed() {
+    const auto frontend = inkling_frontend();
+    const auto prompt   = frontend.prepare(user_prompt("Hi"));
+    const auto session  = [&] {
+        return frontend.make_output_session(prompt, {},
+                                            ninfer::OutputOptions{.tool_name_max_length = 64});
+    };
+    {
+        auto thinking = session();
+        const std::string closed =
+            closed_after(thinking, joined({{kModelId, kThinkingId},
+                                           bytes("ab"),
+                                           {kEndId, kModelId, kTextId},
+                                           bytes("OK"),
+                                           {kEndId}}));
+        expect(closed == "0000111111", "a thinking block closes at its end: " + closed);
+    }
+    {
+        auto direct              = session();
+        const std::string closed = closed_after(direct, joined({{kModelId, kTextId}, bytes("Hi")}));
+        expect(closed == "0011", "an answer without thinking closes at its first byte: " + closed);
+    }
+}
+
 void test_prompt_and_output() {
     const auto frontend = inkling_frontend();
     const auto prompt   = frontend.prepare(user_prompt("Hi"));
@@ -495,6 +533,14 @@ void test_prompt_and_output() {
                            {kEndId}}),
                "prompt tokens");
         expect(!prompt.summary().starts_in_reasoning, "an Inkling prompt does not reason");
+        expect(prompt.summary().model_opens_reasoning, "Inkling opens its reasoning itself");
+        auto quiet                    = user_prompt("Hi");
+        quiet.options.enable_thinking = false;
+        expect(frontend.prepare(std::move(quiet)).summary().model_opens_reasoning,
+               "Inkling may open a thinking block at its lowest effort");
+        const auto raw = frontend.prepare_tokens(
+            std::vector<ninfer::TokenId>(ids.begin(), ids.end()), false, false, true, std::nullopt);
+        expect(!raw.summary().model_opens_reasoning, "a token prompt leaves no reasoning to open");
     }
     {
         // A read of the answer's first token: the prompt opens a text block for it, and the token
@@ -1065,6 +1111,7 @@ int main() {
         test_whole_words();
         test_chat_template();
         test_prompt_and_output();
+        test_reasoning_closed();
         test_tool_calls();
         test_image_processing();
         test_image_prompt();

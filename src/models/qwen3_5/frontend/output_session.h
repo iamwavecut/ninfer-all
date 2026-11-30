@@ -101,7 +101,9 @@ public:
     // The banned-word rewinds the session made and the delay they added (BadWordsStats); zero for
     // a request without bad_words.
     [[nodiscard]] BadWordsStats bad_words_stats() const noexcept;
-    // True once a session that began inside a reasoning block has committed its close.
+    // True once a session that began inside a reasoning block has committed its close. For a model
+    // that opens its own reasoning (Inkling, Flint, Gemma): once it has committed a reasoning
+    // block's close, an early close, or the start of an answer it began without reasoning.
     [[nodiscard]] bool reasoning_closed() const noexcept;
     // The reasoning opener a model that opens its own reasoning (Inkling, Flint, Gemma) cannot
     // write again after an early close.

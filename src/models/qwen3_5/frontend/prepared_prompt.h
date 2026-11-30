@@ -177,7 +177,8 @@ struct PreparedPromptData {
     PreparedContextCache context_cache;
     PreparedTapHints tap_hints;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning   = false;
+    bool model_opens_reasoning = false;
     PrepareStats prepare;
     std::string graft_name;
     std::uint32_t graft_frontier = 0;

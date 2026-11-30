@@ -781,14 +781,9 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
         // Inkling 2 opens its thinking blocks itself, whatever the prompt ends with; Flint and
         // Gemma 4 open their reasoning themselves while the template leaves thinking on. Their chat
         // requests keep their thinking budget.
-        const std::string architecture = engine_->load_summary().architecture;
-        const bool model_opens_thinking =
-            !request.raw_prompt &&
-            (architecture == "Inkling2ForCausalLM" ||
-             ((architecture == "FlintForCausalLM" || architecture == "Gemma4ForCausalLM") &&
-              semantics.enable_thinking != false));
-        prepared.enable_thinking = prompt.summary().starts_in_reasoning || model_opens_thinking;
-        if (model_opens_thinking && semantics.enable_thinking == false) {
+        const ninfer::PromptSummary summary = prompt.summary();
+        prepared.enable_thinking = summary.starts_in_reasoning || summary.model_opens_reasoning;
+        if (summary.model_opens_reasoning && semantics.enable_thinking == false) {
             // `enable_thinking: false` or a forced call set the lowest effort, at which Inkling may
             // still open a thinking block: the budget and the loop guard hold for it as well.
             request_options.execution.thinking.budget = request.thinking_budget
