@@ -54,6 +54,22 @@ void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
 void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                         const LowRankGate& gate, Tensor& destination, cudaStream_t stream);
 
+// One expansion of lowrank_expand_add_many: its rank rows of u, up matrix and gate, and the
+// destination it adds into.
+struct LowRankExpansion {
+    std::int32_t rank_offset = 0;
+    Tensor up;
+    LowRankGate gate;
+    Tensor* destination = nullptr;
+};
+// The most expansions one lowrank_expand_add_many call takes.
+inline constexpr std::size_t kLowRankMaximumExpansions = 4;
+// lowrank_expand_add for one to four expansions of one u in one launch: each destination receives
+// the bytes its own lowrank_expand_add call writes. The up matrices share one rank R; the
+// destinations share one dtype (BF16 or FP32) and do not overlap each other or u.
+void lowrank_expand_add_many(const Tensor& u, std::span<const LowRankExpansion> expansions,
+                             cudaStream_t stream);
+
 // A per-channel vector v[i] = base[i] + pass[i] + remaining[i] (FP32 [H] each; pass and remaining
 // may be empty), the effective value of one pass's gate.
 struct LoopGateRow {
@@ -97,6 +113,59 @@ void loop_entry(const Tensor& anchor, const Tensor& previous, const Tensor& stat
 void loop_mix(Tensor& x, const Tensor& previous, const Tensor& norm, const Tensor& down,
               const Tensor& up, const LoopGateRow& kappa, const LoopGateRow& gamma,
               WorkspaceArena& workspace, cudaStream_t stream);
+
+// One cross-pass mixer's down side: its norm weight w FP32 [H] and down matrix FP32 [H, R].
+struct LoopMixDown {
+    Tensor norm;
+    Tensor down;
+};
+/**
+ * The products of several cross-pass mixers that read the same previous pass (one pass's mixers),
+ * computed together: with m = previous[:, t] and offset_i = R_0 + ... + R_(i-1),
+ *
+ *   u[offset_i + r, t] = sum_k down_i[k, r] * m[k, t] * w_i[k] / sqrt(mean(m^2) + 1e-5)
+ *
+ * u is FP32 [>= sum of R_i, T] contiguous. `stats` is FP32 [>= T] contiguous scratch that holds
+ * 1 / sqrt(mean(m^2) + 1e-5) per column until the call completes. Mixer i's rows are the bytes of
+ * the u loop_mix computes for it; loop_mix_apply lands each mixer from them.
+ */
+void loop_mix_project(const Tensor& previous, std::span<const LoopMixDown> mixers, Tensor& u,
+                      Tensor& stats, cudaStream_t stream);
+/**
+ * One cross-pass mixer's update from its rank rows of a loop_mix_project u, in place on x (BF16
+ * [H, T] contiguous):
+ *
+ *   x <- bf16(x + kappa * x + gamma * up^T u[rank_offset .. rank_offset + R, t])
+ *
+ * up FP32 [R, H]; u FP32 [>= rank_offset + R, T] contiguous. After loop_mix_project, the bytes
+ * loop_mix writes.
+ */
+void loop_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                    const LoopGateRow& kappa, const LoopGateRow& gamma, cudaStream_t stream);
+
+// A Gated DeltaNet control's low-rank update for lowrank_gdn_gating: its rank rows of u, up matrix
+// FP32 [R, H] and gate; an empty `up` leaves the control as it is.
+struct LowRankControl {
+    std::int32_t rank_offset = 0;
+    Tensor up;
+    LowRankGate gate;
+};
+/**
+ * Gated DeltaNet gates from the a and b controls with a loop visit's low-rank updates of them, the
+ * bytes of lowrank_expand_add into a and into b followed by gdn_gating:
+ *
+ *   a'[h, t] = bf16(a[h, t] + sum_r Ua[r, h] * ga[r] * u[oa + r, t]),   b' likewise
+ *   g[h, t]  = -exp(A_log[h]) * softplus(a'[h, t] + dt_bias[h]),        beta[h, t] = sigmoid(b'[h, t])
+ *
+ * a and b are BF16 [H, T] with contiguous rows in each column and any column stride (the a and b
+ * rows of one plane); they are read, not written. u is FP32 [>= offset + R, T] contiguous for each
+ * update; A_log and dt_bias FP32 [H]; g and beta contiguous FP32 [H, T]. The oracle evaluates the
+ * formula naively in FP64 with a' and b' rounded once to BF16.
+ */
+void lowrank_gdn_gating(const Tensor& a, const Tensor& b, const Tensor& u,
+                        const LowRankControl& a_update, const LowRankControl& b_update,
+                        const Tensor& A_log, const Tensor& dt_bias, Tensor& g, Tensor& beta,
+                        cudaStream_t stream);
 
 /**
  * LoopCD-Hidden, in place on m (BF16 [H, T]) against reference (BF16 [H, T]):

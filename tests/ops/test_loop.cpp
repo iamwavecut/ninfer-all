@@ -1,5 +1,6 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
+#include "ninfer/ops/gdn_gating.h"
 #include "ninfer/ops/loop.h"
 #include "ops/op_tester.h"
 
@@ -7,8 +8,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -316,6 +319,308 @@ int run_mix(std::int32_t hidden, std::int32_t rank, std::int32_t columns, bool t
     return verify_pointwise(label, from_device_bf16(dx, expected.size()), expected, bf16_store());
 }
 
+// --- loop_mix_project and loop_mix_apply ----------------------------------------------------
+
+// A pass's mixers computed together: their u rows against FP64, and x after each mixer lands
+// byte for byte as loop_mix writes it. More than sixteen mixers take more than one launch.
+int run_mix_together(std::int32_t hidden, std::int32_t mixers, std::int32_t rank,
+                     std::int32_t columns, std::uint32_t seed) {
+    const std::string label = "loop_mix_project H=" + std::to_string(hidden) + " mixers=" +
+                              std::to_string(mixers) + " R=" + std::to_string(rank) + " T=" +
+                              std::to_string(columns);
+    const auto x        = uniform(std::size_t(hidden) * columns, seed, -8.0F, 8.0F, true);
+    const auto previous = uniform(std::size_t(hidden) * columns, seed + 1, -12.0F, 12.0F, true);
+    struct Mixer {
+        std::vector<float> w, down, up;
+        GateRow kappa, gamma;
+        DeviceBuffer dw, dd, du;
+        Mixer(std::int32_t hidden, std::int32_t rank, std::uint32_t seed)
+            : w(uniform(hidden, seed, 0.2F, 1.8F)),
+              down(uniform(std::size_t(hidden) * rank, seed + 1, -0.03F, 0.03F)),
+              up(uniform(std::size_t(rank) * hidden, seed + 2, -0.1F, 0.1F)),
+              kappa(hidden, seed + 3, 0.2F, seed % 2 == 0), gamma(hidden, seed + 6, 0.5F, true),
+              dw(to_device_f32(w)), dd(to_device_f32(down)), du(to_device_f32(up)) {}
+    };
+    std::vector<std::unique_ptr<Mixer>> all;
+    for (std::int32_t i = 0; i < mixers; ++i) {
+        all.push_back(std::make_unique<Mixer>(hidden, rank, seed + 10 + 10 * std::uint32_t(i)));
+    }
+    const std::int32_t total = mixers * rank;
+    std::vector<double> expected(std::size_t(total) * columns), magnitude(expected.size());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        std::vector<double> m(hidden);
+        for (std::int32_t k = 0; k < hidden; ++k) { m[k] = previous[std::size_t(t) * hidden + k]; }
+        const double inverse = 1.0 / std::sqrt(mean_square(m) + 1e-5);
+        for (std::int32_t i = 0; i < mixers; ++i) {
+            for (std::int32_t r = 0; r < rank; ++r) {
+                double sum = 0.0, size = 0.0;
+                for (std::int32_t k = 0; k < hidden; ++k) {
+                    const double term = double(all[i]->down[std::size_t(r) * hidden + k]) * m[k] *
+                                        double(all[i]->w[k]) * inverse;
+                    sum += term;
+                    size += std::abs(term);
+                }
+                expected[std::size_t(t) * total + std::size_t(i) * rank + r]  = sum;
+                magnitude[std::size_t(t) * total + std::size_t(i) * rank + r] = size;
+            }
+        }
+    }
+    DeviceBuffer dm = to_device_bf16(previous), together = to_device_bf16(x), alone = to_device_bf16(x);
+    GuardedDeviceBuffer du(std::size_t(total) * columns * sizeof(float));
+    DeviceBuffer stats(std::size_t(columns) * sizeof(float));
+    const Tensor previous_t(dm.p, DType::BF16, {hidden, columns});
+    Tensor u(du.data(), DType::FP32, {total, columns});
+    Tensor stats_t(stats.p, DType::FP32, {columns});
+    std::vector<ops::LoopMixDown> downs;
+    for (const auto& mixer : all) {
+        downs.push_back({Tensor(mixer->dw.p, DType::FP32, {hidden}),
+                         Tensor(mixer->dd.p, DType::FP32, {hidden, rank})});
+    }
+    ops::loop_mix_project(previous_t, downs, u, stats_t, nullptr);
+    Workspace scratch(ops::loop_mix_workspace_bytes(rank, columns, columns));
+    Tensor xt(together.p, DType::BF16, {hidden, columns});
+    Tensor xr(alone.p, DType::BF16, {hidden, columns});
+    for (std::int32_t i = 0; i < mixers; ++i) {
+        const Mixer& mixer = *all[i];
+        const Tensor up(mixer.du.p, DType::FP32, {rank, hidden});
+        ops::loop_mix_apply(xt, u, i * rank, up, mixer.kappa.row(hidden), mixer.gamma.row(hidden),
+                            nullptr);
+        WorkspaceArena arena = scratch.arena();
+        ops::loop_mix(xr, previous_t, downs[i].norm, downs[i].down, up, mixer.kappa.row(hidden),
+                      mixer.gamma.row(hidden), arena, nullptr);
+    }
+    cuda_synchronize();
+    std::vector<float> got_u(expected.size());
+    du.copy_to_host(got_u.data(), got_u.size() * sizeof(float));
+    int failures = verify_sums(label, std::vector<double>(got_u.begin(), got_u.end()), expected,
+                               magnitude) +
+                   du.verify_guards(label);
+    const auto a = from_device<std::uint16_t>(together, x.size());
+    const auto b = from_device<std::uint16_t>(alone, x.size());
+    if (a != b) {
+        std::cerr << label << ": the mixers' updates differ from loop_mix's bytes\n";
+        ++failures;
+    }
+    return failures;
+}
+
+// --- lowrank_expand_add_many ----------------------------------------------------------------
+
+// Several expansions of one u in one launch against one lowrank_expand_add call each, byte for
+// byte: destinations of different widths, the second the rows of a wider plane.
+int run_expand_many(const std::vector<std::int32_t>& outputs, std::int32_t rank,
+                    std::int32_t columns, bool fp32, std::uint32_t seed) {
+    const std::string label = "lowrank_expand_add_many count=" + std::to_string(outputs.size()) +
+                              " R=" + std::to_string(rank) + " T=" + std::to_string(columns) +
+                              (fp32 ? " FP32" : "");
+    const auto count         = static_cast<std::int32_t>(outputs.size());
+    const std::int32_t u_rows = rank * count + 8;
+    const auto u              = uniform(std::size_t(u_rows) * columns, seed, -3.0F, 3.0F);
+    DeviceBuffer device_u     = to_device_f32(u);
+    const Tensor ut(device_u.p, DType::FP32, {u_rows, columns});
+    struct Expansion {
+        std::vector<float> up, pass, remaining, destination;
+        DeviceBuffer dup, dpass, drem, together, alone;
+        std::int32_t plane_rows;
+    };
+    std::vector<std::unique_ptr<Expansion>> all;
+    std::vector<ops::LowRankExpansion> list;
+    std::vector<Tensor> together(count), alone(count);
+    for (std::int32_t i = 0; i < count; ++i) {
+        const std::uint32_t s = seed + 10 * std::uint32_t(i + 1);
+        auto e        = std::make_unique<Expansion>();
+        e->up         = uniform(std::size_t(outputs[i]) * rank, s, -0.2F, 0.2F);
+        e->pass       = uniform(rank, s + 1, -0.5F, 0.5F);
+        e->remaining  = uniform(rank, s + 2, -0.5F, 0.5F);
+        e->plane_rows = i == 1 ? 2 * outputs[i] : outputs[i];
+        e->destination =
+            uniform(std::size_t(e->plane_rows) * columns, s + 3, -4.0F, 4.0F, true);
+        e->dup      = to_device_f32(e->up);
+        e->dpass    = to_device_f32(e->pass);
+        e->drem     = to_device_f32(e->remaining);
+        e->together = fp32 ? to_device_f32(e->destination) : to_device_bf16(e->destination);
+        e->alone    = fp32 ? to_device_f32(e->destination) : to_device_bf16(e->destination);
+        const DType dtype = fp32 ? DType::FP32 : DType::BF16;
+        const std::int32_t row = i == 1 ? outputs[i] : 0;
+        together[i] = Tensor(e->together.p, dtype, {e->plane_rows, columns}).slice(0, row, outputs[i]);
+        alone[i]    = Tensor(e->alone.p, dtype, {e->plane_rows, columns}).slice(0, row, outputs[i]);
+        ops::LowRankGate gate{.scale = 2.0F};
+        if (i % 2 == 0) {
+            gate.pass      = Tensor(e->dpass.p, DType::FP32, {rank});
+            gate.remaining = Tensor(e->drem.p, DType::FP32, {rank});
+        }
+        const Tensor up(e->dup.p, DType::FP32, {rank, outputs[i]});
+        list.push_back({.rank_offset = 8 + i * rank, .up = up, .gate = gate, .destination = &together[i]});
+        all.push_back(std::move(e));
+    }
+    ops::lowrank_expand_add_many(ut, list, nullptr);
+    for (std::int32_t i = 0; i < count; ++i) {
+        ops::lowrank_expand_add(ut, list[i].rank_offset, list[i].up, list[i].gate, alone[i], nullptr);
+    }
+    cuda_synchronize();
+    int failures = 0;
+    for (std::int32_t i = 0; i < count; ++i) {
+        const std::size_t bytes = std::size_t(all[i]->plane_rows) * columns * (fp32 ? 4 : 2);
+        const auto a = from_device<std::uint8_t>(all[i]->together, bytes);
+        const auto b = from_device<std::uint8_t>(all[i]->alone, bytes);
+        if (a != b) {
+            std::cerr << label << ": expansion " << i << " differs from its own call\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// --- lowrank_gdn_gating ---------------------------------------------------------------------
+
+double bf16_ulp(double v) {
+    const double magnitude = std::max(std::abs(v), 1e-30);
+    return std::ldexp(1.0, std::ilogb(magnitude) - 7);
+}
+
+double softplus64(double z) { return z > 20.0 ? z : std::log1p(std::exp(z)); }
+
+// The gates from updated controls against FP64 (a' and b' rounded once to BF16, one BF16 step of
+// slack where the FP32 and FP64 sums round apart), and byte for byte against lowrank_expand_add
+// into a and b followed by gdn_gating. Rank 0 is a control without an update; `plane` gives a and b
+// as the rows of one [2H, T] plane.
+int run_gdn_gating(std::int32_t heads, std::int32_t columns, std::int32_t a_rank,
+                   std::int32_t b_rank, bool plane, std::uint32_t seed) {
+    const std::string label = "lowrank_gdn_gating H=" + std::to_string(heads) + " T=" +
+                              std::to_string(columns) + " R=" + std::to_string(a_rank) + "," +
+                              std::to_string(b_rank) + (plane ? " plane" : "");
+    const std::int32_t u_rows = a_rank + b_rank + 4;
+    const auto u       = uniform(std::size_t(u_rows) * columns, seed, -3.0F, 3.0F);
+    const auto ab      = uniform(std::size_t(2 * heads) * columns, seed + 1, -6.0F, 6.0F, true);
+    const auto up_a    = uniform(std::size_t(std::max(a_rank, 4)) * heads, seed + 2, -0.2F, 0.2F);
+    const auto up_b    = uniform(std::size_t(std::max(b_rank, 4)) * heads, seed + 3, -0.2F, 0.2F);
+    const auto pass    = uniform(std::max({a_rank, b_rank, 4}), seed + 4, -0.5F, 0.5F);
+    const auto rem     = uniform(std::max({a_rank, b_rank, 4}), seed + 5, -0.5F, 0.5F);
+    const auto a_log   = uniform(heads, seed + 6, -2.0F, 1.0F);
+    const auto dt_bias = uniform(heads, seed + 7, -1.0F, 1.0F);
+    const float scale  = 2.0F;
+    const std::int32_t a_offset = 4, b_offset = 4 + a_rank;
+    // Plane layout: column t holds a's rows then b's; split layout: a then b, each [H, T].
+    const auto control = [&](int role, std::int32_t h, std::int32_t t) {
+        return plane ? double(ab[std::size_t(t) * 2 * heads + role * heads + h])
+                     : double(ab[std::size_t(role) * heads * columns + std::size_t(t) * heads + h]);
+    };
+    std::vector<double> expected_g(std::size_t(heads) * columns), expected_beta(expected_g.size());
+    std::vector<double> slack_g(expected_g.size()), slack_beta(expected_g.size());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        for (std::int32_t h = 0; h < heads; ++h) {
+            double updated[2];
+            for (int role = 0; role < 2; ++role) {
+                const std::int32_t rank   = role == 0 ? a_rank : b_rank;
+                const std::int32_t offset = role == 0 ? a_offset : b_offset;
+                const auto& up            = role == 0 ? up_a : up_b;
+                double delta              = 0.0;
+                for (std::int32_t r = 0; r < rank; ++r) {
+                    const double g = double(scale) * (1.0 + double(pass[r]) + double(rem[r]));
+                    delta += double(up[std::size_t(h) * rank + r]) * g *
+                             double(u[std::size_t(t) * u_rows + offset + r]);
+                }
+                std::vector<float> v{float(control(role, h, t) + delta)};
+                if (rank != 0) { round_to_bf16(v); }
+                updated[role] = rank != 0 ? double(v[0]) : control(role, h, t);
+            }
+            const std::size_t i = std::size_t(t) * heads + h;
+            const double z      = updated[0] + double(dt_bias[h]);
+            const double decay  = std::exp(double(a_log[h]));
+            const double sig_z  = 1.0 / (1.0 + std::exp(-z));
+            const double beta   = 1.0 / (1.0 + std::exp(-updated[1]));
+            expected_g[i]       = -decay * softplus64(z);
+            expected_beta[i]    = beta;
+            slack_g[i]    = decay * sig_z * (a_rank != 0 ? bf16_ulp(updated[0]) : 0.0);
+            slack_beta[i] = beta * (1.0 - beta) * (b_rank != 0 ? bf16_ulp(updated[1]) : 0.0);
+        }
+    }
+    DeviceBuffer dab = to_device_bf16(ab), reference_ab = to_device_bf16(ab);
+    DeviceBuffer du = to_device_f32(u), dua = to_device_f32(up_a), dub = to_device_f32(up_b);
+    DeviceBuffer dpass = to_device_f32(pass), drem = to_device_f32(rem);
+    DeviceBuffer dlog = to_device_f32(a_log), dbias = to_device_f32(dt_bias);
+    const std::size_t gate_bytes = std::size_t(heads) * columns * sizeof(float);
+    GuardedDeviceBuffer g(gate_bytes), beta(gate_bytes);
+    DeviceBuffer g_ref(gate_bytes), beta_ref(gate_bytes);
+    const auto views = [&](void* base, Tensor& a, Tensor& b) {
+        if (plane) {
+            const Tensor whole(base, DType::BF16, {2 * heads, columns});
+            a = whole.slice(0, 0, heads);
+            b = whole.slice(0, heads, heads);
+        } else {
+            a = Tensor(base, DType::BF16, {heads, columns});
+            b = Tensor(static_cast<std::uint16_t*>(base) + std::size_t(heads) * columns,
+                       DType::BF16, {heads, columns});
+        }
+    };
+    Tensor a, b, a_ref, b_ref;
+    views(dab.p, a, b);
+    views(reference_ab.p, a_ref, b_ref);
+    const Tensor ut(du.p, DType::FP32, {u_rows, columns});
+    const auto update = [&](std::int32_t rank, std::int32_t offset, const DeviceBuffer& up) {
+        ops::LowRankControl c;
+        if (rank == 0) { return c; }
+        c.rank_offset    = offset;
+        c.up             = Tensor(up.p, DType::FP32, {rank, heads});
+        c.gate.scale     = scale;
+        c.gate.pass      = Tensor(dpass.p, DType::FP32, {rank});
+        c.gate.remaining = Tensor(drem.p, DType::FP32, {rank});
+        return c;
+    };
+    const ops::LowRankControl ua = update(a_rank, a_offset, dua), ub = update(b_rank, b_offset, dub);
+    const Tensor log_t(dlog.p, DType::FP32, {heads}), bias_t(dbias.p, DType::FP32, {heads});
+    Tensor gt(g.data(), DType::FP32, {heads, columns}), bt(beta.data(), DType::FP32, {heads, columns});
+    ops::lowrank_gdn_gating(a, b, ut, ua, ub, log_t, bias_t, gt, bt, nullptr);
+    // The composition: the expansions into contiguous copies of a and b, then gdn_gating.
+    DeviceBuffer ca(std::size_t(heads) * columns * 2), cb(std::size_t(heads) * columns * 2);
+    Tensor ca_t(ca.p, DType::BF16, {heads, columns}), cb_t(cb.p, DType::BF16, {heads, columns});
+    const auto contiguous = [&](const Tensor& from, Tensor& to) {
+        cuda_check(cudaMemcpy2D(to.data, std::size_t(heads) * 2, from.data, std::size_t(from.nb[1]),
+                                std::size_t(heads) * 2, std::size_t(columns), cudaMemcpyDeviceToDevice),
+                   "cudaMemcpy2D");
+    };
+    contiguous(a_ref, ca_t);
+    contiguous(b_ref, cb_t);
+    if (a_rank != 0) { ops::lowrank_expand_add(ut, a_offset, ua.up, ua.gate, ca_t, nullptr); }
+    if (b_rank != 0) { ops::lowrank_expand_add(ut, b_offset, ub.up, ub.gate, cb_t, nullptr); }
+    Tensor gr(g_ref.p, DType::FP32, {heads, columns}), br(beta_ref.p, DType::FP32, {heads, columns});
+    ops::gdn_gating(ca_t, cb_t, log_t, bias_t, gr, br, nullptr);
+    cuda_synchronize();
+    std::vector<float> got_g(std::size_t(heads) * columns), got_beta(got_g.size());
+    g.copy_to_host(got_g.data(), gate_bytes);
+    beta.copy_to_host(got_beta.data(), gate_bytes);
+    int failures = g.verify_guards(label) + beta.verify_guards(label);
+    const auto check = [&](const char* name, const std::vector<float>& got,
+                           const std::vector<double>& expected, const std::vector<double>& slack) {
+        int bad = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            const double limit = 1e-6 + 1e-5 * std::abs(expected[i]) + slack[i];
+            if (!(std::abs(double(got[i]) - expected[i]) <= limit)) {
+                if (bad < 3) {
+                    std::cerr << label << ": " << name << '[' << i << "] is " << got[i]
+                              << ", expected " << expected[i] << '\n';
+                }
+                ++bad;
+            }
+        }
+        return bad == 0 ? 0 : 1;
+    };
+    failures += check("g", got_g, expected_g, slack_g) +
+                check("beta", got_beta, expected_beta, slack_beta);
+    if (from_device<float>(g_ref, got_g.size()) != got_g ||
+        from_device<float>(beta_ref, got_beta.size()) != got_beta) {
+        std::cerr << label << ": the gates differ from the expansions and gdn_gating\n";
+        ++failures;
+    }
+    const auto untouched = from_device<std::uint16_t>(dab, ab.size());
+    const auto original  = from_device<std::uint16_t>(reference_ab, ab.size());
+    if (untouched != original) {
+        std::cerr << label << ": a or b changed\n";
+        ++failures;
+    }
+    return failures;
+}
+
 // --- loop_cd_hidden -------------------------------------------------------------------------
 
 int run_cd(std::int32_t hidden, std::int32_t columns, std::int32_t row_width,
@@ -439,6 +744,39 @@ int run_refusals() {
         ops::lowrank_expand_add(Tensor(u.p, DType::FP32, {16, 4}), 8,
                                 Tensor(f.p, DType::FP32, {16, 64}), {}, dt, nullptr);
     });
+    refuse("lowrank_expand_add_many ranks apart", [&] {
+        Tensor d0(a.p, DType::BF16, {32, 4}), d1(static_cast<std::uint16_t*>(a.p) + 128, DType::BF16, {32, 4});
+        const std::array list{
+            ops::LowRankExpansion{.rank_offset = 0, .up = Tensor(f.p, DType::FP32, {8, 32}), .destination = &d0},
+            ops::LowRankExpansion{.rank_offset = 8, .up = Tensor(f.p, DType::FP32, {4, 32}), .destination = &d1}};
+        ops::lowrank_expand_add_many(Tensor(u.p, DType::FP32, {16, 4}), list, nullptr);
+    });
+    refuse("lowrank_expand_add_many five expansions", [&] {
+        Tensor dt(a.p, DType::BF16, {64, 4});
+        const ops::LowRankExpansion one{.up = Tensor(f.p, DType::FP32, {4, 64}), .destination = &dt};
+        const std::array list{one, one, one, one, one};
+        ops::lowrank_expand_add_many(Tensor(u.p, DType::FP32, {16, 4}), list, nullptr);
+    });
+    refuse("lowrank_gdn_gating FP32 control", [&] {
+        Tensor g(f.p, DType::FP32, {16, 4}), beta(static_cast<float*>(f.p) + 64, DType::FP32, {16, 4});
+        ops::lowrank_gdn_gating(Tensor(u.p, DType::FP32, {16, 4}), Tensor(a.p, DType::BF16, {16, 4}),
+                                Tensor(u.p, DType::FP32, {16, 4}), {}, {},
+                                Tensor(static_cast<float*>(f.p) + 128, DType::FP32, {16}),
+                                Tensor(static_cast<float*>(f.p) + 144, DType::FP32, {16}), g, beta,
+                                nullptr);
+    });
+    refuse("loop_mix_project u too short", [&] {
+        DeviceBuffer stats(4 * sizeof(float));
+        Tensor ut(u.p, DType::FP32, {8, 4}), st(stats.p, DType::FP32, {4});
+        const std::array mixers{ops::LoopMixDown{Tensor(f.p, DType::FP32, {64}),
+                                                 Tensor(f.p, DType::FP32, {64, 16})}};
+        ops::loop_mix_project(x, mixers, ut, st, nullptr);
+    });
+    refuse("loop_mix_apply rows past u", [&] {
+        const ops::LoopGateRow gate{.base = Tensor(f.p, DType::FP32, {64})};
+        ops::loop_mix_apply(x, Tensor(u.p, DType::FP32, {16, 4}), 8, Tensor(f.p, DType::FP32, {16, 64}),
+                            gate, gate, nullptr);
+    });
     return failures;
 }
 
@@ -483,6 +821,26 @@ int main() {
     }
     failures += run_entry(5120, 64, 3, true, 37);
     failures += run_mix(2048, 32, 5, true, 47);
+    // A pass's sixteen mixers of the 27B adapter at decode and verification widths, seventeen
+    // over two launches, and the prompt tiles past 64 columns.
+    failures += run_mix_together(5120, 16, 128, 1, 70);
+    failures += run_mix_together(5120, 16, 128, 9, 71);
+    failures += run_mix_together(2048, 17, 32, 64, 72);
+    failures += run_mix_together(1024, 3, 16, 65, 73);
+    // The attention's query, key and value updates (one plane a wider one's rows), an FP32 pair.
+    failures += run_expand_many({6144, 1024, 1024}, 16, 1, false, 80);
+    failures += run_expand_many({6144, 1024, 1024}, 16, 9, false, 81);
+    failures += run_expand_many({48, 48, 48, 48}, 16, 70, false, 82);
+    failures += run_expand_many({5120, 5120}, 16, 3, true, 83);
+    // The GDN controls: both updated, split and plane layouts, one or no update, ranks apart.
+    for (const std::int32_t columns : {1, 8, 9, 70}) {
+        failures += run_gdn_gating(48, columns, 16, 16, false, 90 + columns);
+        failures += run_gdn_gating(48, columns, 16, 16, true, 190 + columns);
+    }
+    failures += run_gdn_gating(48, 3, 16, 0, false, 95);
+    failures += run_gdn_gating(24, 5, 0, 16, true, 96);
+    failures += run_gdn_gating(48, 2, 0, 0, false, 97);
+    failures += run_gdn_gating(48, 4, 16, 8, true, 98);
     failures += run_cd(5120, 6, 1, {0.15F, 0.0F, 0.3F}, {0, 1, 2, 0, 5, 2}, true, 50);
     failures += run_cd(5120, 8, 2, {0.15F}, {0, 0, 0, 0}, true, 51);
     failures += run_cd(5120, 3, 1, {-0.2F, 0.4F}, {0, 1, 1}, false, 52);

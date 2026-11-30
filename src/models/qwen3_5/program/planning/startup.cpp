@@ -772,6 +772,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             if (loop->cd_reference_first && loop->passes >= 3) {
                 (void)workspace::matrix(layout, DType::BF16, hidden, last);
             }
+            // A narrow call's mixer products of a pass and their statistics
+            // (TextContext::loop_mixes_together).
+            const std::int32_t mix_rank = loop->pass_mixer_rank();
+            if (mix_rank != 0 && first <= execution::kLoopMixTogetherColumns) {
+                const std::int32_t columns = std::min(last, execution::kLoopMixTogetherColumns);
+                (void)layout.alloc(DType::FP32, {mix_rank, columns});
+                (void)layout.alloc(DType::FP32, {columns});
+            }
         }
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
             plan_block(parameters.text.layers[layer], holds_attention(0),

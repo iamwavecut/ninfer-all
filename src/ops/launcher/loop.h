@@ -13,8 +13,12 @@ namespace ninfer::ops::detail {
 
 void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
                             cudaStream_t stream);
-void lowrank_expand_add_launch(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
-                               const LowRankGate& gate, Tensor& destination, cudaStream_t stream);
+void lowrank_expand_add_launch(const Tensor& u, std::span<const LowRankExpansion> expansions,
+                               cudaStream_t stream);
+void lowrank_gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& u,
+                               const LowRankControl& a_update, const LowRankControl& b_update,
+                               const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
+                               Tensor& beta, cudaStream_t stream);
 void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tensor& state_norm,
                        const Tensor& anchor_norm, const Tensor& down, const Tensor& up,
                        const LoopGateRow& state_gate, const LoopGateRow& mix_gate, Tensor& out,
@@ -22,6 +26,11 @@ void loop_entry_launch(const Tensor& anchor, const Tensor& previous, const Tenso
 void loop_mix_launch(Tensor& x, const Tensor& previous, const Tensor& norm, const Tensor& down,
                      const Tensor& up, const LoopGateRow& kappa, const LoopGateRow& gamma,
                      float* stats, float* u, cudaStream_t stream);
+void loop_mix_project_launch(const Tensor& previous, std::span<const LoopMixDown> mixers,
+                             Tensor& u, Tensor& stats, cudaStream_t stream);
+void loop_mix_apply_launch(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
+                           const LoopGateRow& kappa, const LoopGateRow& gamma,
+                           cudaStream_t stream);
 void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega,
                            bool rms_match, cudaStream_t stream);
 

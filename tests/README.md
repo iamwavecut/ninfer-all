@@ -203,6 +203,19 @@ NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_5_score_real_test --output-on-failure
 ```
 
+The loop adapter test (`docs/looped-qwen.md`) takes a dense base and the overlay. It checks greedy
+tokens byte for byte: CUDA Graphs against eager execution (plain, MTP, DFlash2 where the artifact
+carries a drafter), also for four requests admitted together, pipeline stages cut at
+layers 24 and 40 against one device, one pass with the adapter against the base model, and with
+two or more `NINFER_TEST_DEVICE_IDS` tensor parallelism with graphs against eager execution; every
+row continues a prompt from the context cache:
+
+```bash
+NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer \
+NINFER_TEST_LOOP_ADAPTER=$PWD/out/looped-qwen3.8-27b-adapter.ninfer NINFER_TEST_DEVICE_IDS=0,1 \
+  ctest --test-dir build -R ninfer_qwen3_5_loop_real_test --output-on-failure
+```
+
 Run the 35B-A3B MoE route independently:
 
 ```bash

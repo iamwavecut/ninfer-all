@@ -357,6 +357,22 @@ private:
     };
     [[nodiscard]] LoopOutput loop_output_begin(const Tensor& input, const LoopLora* lora);
     void loop_output_finish(LoopOutput& update, Tensor& x);
+    // A narrow call's pass mixes from u computed at its entry: loop_mixes_begin forks the pass's
+    // products (ops::loop_mix_project) beside the entry, and loop_mix joins them before its first
+    // mixer and lands each mixer from its rows (ops::loop_mix_apply). Without u (a wide call, no
+    // mixers) loop_mix runs each mixer whole (ops::loop_mix).
+    struct LoopMixesTogether {
+        Tensor u, stats;
+        GraphBranch branch;
+        bool joined       = true;
+        std::int32_t next = 0;
+    };
+    [[nodiscard]] LoopMixesTogether loop_mixes_together(const LoopParameters& loop,
+                                                        std::int32_t columns);
+    void loop_mixes_begin(LoopMixesTogether& mixes, const LoopParameters& loop, std::size_t rank,
+                          std::size_t layer, const Tensor& previous);
+    void loop_mix(LoopMixesTogether& mixes, const LoopMixer& mixer, Tensor& x,
+                  const Tensor& previous);
     // A Dense FFN with the visit's updates of up and down, unfused (mlp_tail).
     void loop_mlp(const BlockParameters& weights, Tensor& x, Phase phase);
     // LoopCD-Hidden of the last pass's output against `reference`, by each column's lane
