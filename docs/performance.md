@@ -913,6 +913,24 @@ The [MXFP8 tune](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v
 large for 16 GB. On the TITAN RTX (engine, `rk8v4`) it prompts at 810 tok/s (512 tokens) and 832
 (2,048) and decodes at 30.9.
 
+## Looped Qwen3.8-27B
+
+Jason Titus's [loop adapter](looped-qwen.md) (three passes over layers 24-39 with LoopCD) on each base,
+one RTX 4090 (450 W), November 30, 2026. CLI, the code prompt of [the guide](looped-qwen.md#drafting),
+384 tokens, decode in tok/s:
+
+| Base with the overlay | `T = 1` | `T = 3` | MTP 3, `T = 3` | DFlash2 7, `T = 3` |
+|---|---:|---:|---:|---:|
+| Official Qwen3.8-27B | 54.2 | 35.0 | 100.2 | 167.2 |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 70.3 | 44.5 | 121.4 | 171.4 |
+| Ternary Bonsai 2.5 PTQ1_0 | 123.6 | 73.1 | 152.1 | |
+| Ternary Bonsai 2.5 PQ2_0 | 105.6 | 64.3 | 162.7 | |
+| Ternary Bonsai 2 | 105.6 | 64.3 | 169.6 | 252.7 |
+
+Prompts through `ninfer-serve` after a warm-up request: the official artifact reads 2,278 tokens at
+2,706 tok/s at `T = 1` and 1,672 at `T = 3`, Bonsai 2.5 PTQ1_0 at 4,709 and 2,840. Draft counts,
+two cards, the RTX PRO 6000 and AIME 2025 are in [the guide's measurements](looped-qwen.md#measurements).
+
 ## Qwen3.6-35B-A3B
 
 - **One RTX 3090** (capped at 315 W, the official `groupwise-int` artifact, 19.6 GiB of weights),
@@ -1640,4 +1658,7 @@ a verification evaluates K+1 columns in one pass where plain decode evaluates on
 evaluates several requests together, and the different reduction orders can flip a near-tied
 argmax. MTP and DFlash2 outputs differ from each other and from plain greedy decoding, and DFlash2's
 output varies with the draft count, without a measurable perplexity cost
-([batch composition](device-profiles.md#batch-composition)).
+([batch composition](device-profiles.md#batch-composition)). Plain decode and MTP give the same
+output with CUDA Graphs and eagerly; DFlash2's eager rounds give another output than its graphed
+ones (RTX 4090, the official and GSQ-RCO IQ3_S Qwen3.8-27B artifacts, with and without a loop
+adapter).
