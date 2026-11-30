@@ -7,7 +7,8 @@
 // The oracle is the definition in FP64 on the BF16 inputs: out = silu(w0*s0 + w1*s1 + w2*s2 + w3*p)
 // per channel and column, from the window the row's initial slot names, rounded once to BF16 and
 // split into query, key and value rows. The kernel accumulates in FP32, so an output may differ by
-// one BF16 step where the FP32 sum lands on the other side of a rounding boundary. Invalid tail
+// one BF16 step where the FP32 sum lands on the other side of a rounding boundary, and by the FP32
+// rounding of the products where they cancel to a small value. Invalid tail
 // columns must be exact zeros. The snapshot form must publish after valid column j the window
 // (s1, s2, p) to slot base+j exactly, as BF16 copies; the record form must leave the state alone.
 
@@ -173,7 +174,12 @@ int run_case(const Profile& profile, std::int32_t width, std::int32_t batch, boo
                 const double conv = w[0] * s[0] + w[1] * s[1] + w[2] * s[2] + w[3] * p;
                 const double silu = conv / (1.0 + std::exp(-conv));
                 const double step = std::ldexp(1.0, std::ilogb(std::fabs(silu) + 1e-30) - 7);
-                far += std::fabs(static_cast<double>(value(got)) - silu) > step;
+                // One BF16 step, and the FP32 rounding of four products and their sum where they
+                // cancel (|silu'| <= 1.1).
+                const double magnitude = std::fabs(w[0] * s[0]) + std::fabs(w[1] * s[1]) +
+                                         std::fabs(w[2] * s[2]) + std::fabs(w[3] * p);
+                far += std::fabs(static_cast<double>(value(got)) - silu) >
+                       step + 8.0 * std::ldexp(magnitude, -24);
                 s[0] = s[1];
                 s[1] = s[2];
                 s[2] = p;
