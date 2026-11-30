@@ -131,10 +131,10 @@ python3.11 scripts/pods/harness.py start build scripts/pods/build.sh --after boo
 `serve_ab.py PLAN.json --out DIR` runs ninfer-serve configurations interleaved: round r starts at
 configuration r mod n, each start passes over the prompts `repeat` times, and every request is
 greedy with EOS ignored. It records decode and prefill rates, time to first token, the expert
-cache's hits and bytes moved, and each answer's digest, and writes a per-configuration summary with
-ranges and the change against the first configuration. Servers run in their own process group and
-are ended on exit or SIGTERM, so `stop-job` leaves none behind. Stage the plan and any prompt files
-with `--input`.
+cache's hits and bytes moved, and each answer's digest over its reasoning and its content, and
+writes a per-configuration summary with ranges and the change against the first configuration.
+Servers run in their own process group and are ended on exit or SIGTERM, so `stop-job` leaves none
+behind. Stage the plan and any prompt files with `--input`.
 
 `residency_check.sh` (MODEL and TABLE in the environment) scores the first 40 KB of the WikiText
 stream with host and with disk experts and fails unless the two agree exactly. Run it after any
