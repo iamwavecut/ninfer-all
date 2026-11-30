@@ -550,6 +550,9 @@ struct EngineOptions {
     // entry of `devices` ({3, 2}: the first takes three fifths). Empty sizes the shares from each
     // card's measured copy bandwidth, capped by its free memory.
     std::vector<double> tensor_split;
+    // With expert parallelism over Gemma 4, Flint or Inkling 2, which routed experts each device
+    // holds (ExpertPlacement).
+    ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
     // With tensor parallelism over a Qwen3.5-core model, how the devices divide each
     // full-attention layer (TensorAttention).
     TensorAttention tensor_attention = TensorAttention::Heads;

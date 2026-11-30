@@ -167,11 +167,16 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("Gemma 4 has no mapped misses, tail skip, prefill buffers or "
                                     "adaptive expert cache (Qwen3.8-Flash-Next options)");
     }
+    const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (options.expert_residency == ExpertResidency::Device &&
-        (hybrid.dma_share || hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
-         !hybrid.record_profile.empty())) {
+        (hybrid.dma_share || hybrid.cpu_threads != 0 ||
+         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
         throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+                                    "host or disk experts (--expert-residency host|disk), except "
+                                    "a profile for --expert-placement hot");
+    }
+    if (hot && !options.tensor_parallel) {
+        throw std::invalid_argument("--expert-placement needs --tensor-parallel");
     }
     check_expert_route_bias(options);
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
@@ -206,6 +211,13 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         if (load.expert_split.empty()) {
             load.expert_split = models::gemma4::default_expert_split(
                 reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
+        }
+        if (hot) {
+            const auto config = models::gemma4::parse_text_config(
+                reader.directory().component("text").config);
+            const std::vector<std::size_t> widths(config.num_hidden_layers, std::size_t(config.num_experts));
+            load.expert_counts = models::placement_profile(hybrid.routing_profile,
+                                                           reader.artifact_id(), "gemma4", widths);
         }
     }
     auto model = models::gemma4::load_model(reader, load, device, &options.startup_observer);
@@ -319,15 +331,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
     if (model->expert_parallel()) {
-        std::string ranges;
-        for (std::size_t rank = 0; rank < device.size(); ++rank) {
-            const auto [begin, end] = model->expert_range(rank);
-            ranges +=
-                (rank == 0 ? "" : ", ") + std::to_string(begin) + "-" + std::to_string(end - 1);
-        }
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Gemma 4: expert parallelism, routed experts by device %s",
-                           ranges.c_str());
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "Gemma 4: expert parallelism, routed experts by device %s%s",
+            models::describe_expert_owners(model->expert_owners(), load.expert_counts).c_str(),
+            hot ? " a block, the most routed first" : "");
     }
     if (options.expert_residency != ExpertResidency::Device) {
         const auto memory = instance->executor->memory().experts;

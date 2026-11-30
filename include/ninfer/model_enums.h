@@ -115,6 +115,17 @@ enum class TensorAttention : std::uint8_t {
     Positions,
 };
 
+// Expert parallelism over Gemma 4, Flint or Inkling 2 device experts: which routed experts each
+// device holds. Each device holds as many of a layer's experts either way (--tensor-split).
+enum class ExpertPlacement : std::uint8_t {
+    // Each device a run of consecutive experts, in device order: the same for every layer.
+    Contiguous,
+    // Each layer's experts by how often a routing profile (--expert-profile, else the family's
+    // built-in one) saw them routed: the first device holds the most routed, the next device the
+    // next most routed, and so on.
+    Hot,
+};
+
 // Tensor parallelism over a Qwen3.5-core model or Qwen3.8-Flash-Next: how the devices exchange
 // their partial sums.
 enum class TensorParallelTransport : std::uint8_t {

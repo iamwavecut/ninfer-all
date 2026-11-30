@@ -893,6 +893,20 @@ int run_tests() {
                       }),
                       "an unknown --tensor-attention mode was accepted");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--expert-placement", "hot"})
+                              .expert_placement == ninfer::ExpertPlacement::Hot,
+                      "--expert-placement did not reach the options");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--expert-placement", "hot"});
+                      }),
+                      "--expert-placement hot without --tensor-parallel was accepted");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices",
+                                       "0,1", "--tensor-parallel", "--expert-placement", "cold"});
+                      }),
+                      "an unknown --expert-placement was accepted");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
                              "--tensor-parallel", "--tensor-parallel-transport", "peer-write"})
                               .tensor_parallel_transport ==
                           ninfer::TensorParallelTransport::PeerWrite,

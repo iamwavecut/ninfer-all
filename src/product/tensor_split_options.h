@@ -50,6 +50,22 @@ inline constexpr std::string_view kTensorAttentionHelp =
     "                                every device holds every head of its pages and\n"
     "                                the devices merge their partial outputs\n";
 
+// "contiguous" or "hot" (--expert-placement).
+inline ExpertPlacement parse_expert_placement(std::string_view text) {
+    if (text == "contiguous") { return ExpertPlacement::Contiguous; }
+    if (text == "hot") { return ExpertPlacement::Hot; }
+    throw std::invalid_argument("--expert-placement must be contiguous or hot");
+}
+
+inline constexpr std::string_view kExpertPlacementHelp =
+    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint\n"
+    "                                or Inkling 2 device experts, which experts each\n"
+    "                                device holds: a run of consecutive experts\n"
+    "                                (default), or each layer's most routed on the\n"
+    "                                first device, the next on the next, by\n"
+    "                                --expert-profile or the built-in profile; each\n"
+    "                                device holds as many either way\n";
+
 // "auto", "host", "peer-read" or "peer-write" (--tensor-parallel-transport).
 inline TensorParallelTransport parse_tensor_parallel_transport(std::string_view text) {
     if (text == "auto") { return TensorParallelTransport::Auto; }
@@ -107,6 +123,13 @@ inline void check_tensor_attention(TensorAttention mode, bool tensor_parallel) {
     if (mode == TensorAttention::Positions && !tensor_parallel) {
         throw OptionConflict({"tensor-attention", "tensor-parallel"},
                              "--tensor-attention needs --tensor-parallel");
+    }
+}
+
+inline void check_expert_placement(ExpertPlacement placement, bool tensor_parallel) {
+    if (placement != ExpertPlacement::Contiguous && !tensor_parallel) {
+        throw OptionConflict({"expert-placement", "tensor-parallel"},
+                             "--expert-placement needs --tensor-parallel");
     }
 }
 

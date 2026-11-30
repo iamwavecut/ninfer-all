@@ -120,13 +120,6 @@ ops::WeightInput Model::input(WeightId id) const {
     return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
 }
 
-std::pair<std::uint32_t, std::uint32_t> Model::expert_range(std::size_t rank) const {
-    if (expert_split_.empty()) { return {0, rank == 0 ? config_.num_experts : 0}; }
-    const auto ends =
-        split_shares(config_.num_experts, unit_positions(config_.num_experts, 1), expert_split_);
-    return {std::uint32_t(ends.at(rank)), std::uint32_t(ends.at(rank + 1))};
-}
-
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed,
@@ -170,8 +163,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     FrontendResources resources = bind_resources(binder, config);
     Bindings b(binder);
     const bool offload = options.experts != ExpertResidency::Device;
-    // Expert parallelism: rank r holds experts [ends[r], ends[r + 1]) of every MoE block.
-    std::vector<std::uint64_t> ends;
+    // Expert parallelism: rank r holds owners[block][r] of every MoE block.
+    ExpertOwners owners;
     if (!options.expert_split.empty()) {
         if (offload) {
             throw std::invalid_argument("--tensor-parallel divides Flint's experts over the "
@@ -180,8 +173,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
         }
-        ends = split_shares(config.num_experts, unit_positions(config.num_experts, 1),
-                            options.expert_split);
+        owners = place_experts(config.num_experts, config.num_hidden_layers - config.dense_layers,
+                               split_shares(config.num_experts,
+                                            unit_positions(config.num_experts, 1),
+                                            options.expert_split),
+                               options.expert_counts);
+    } else if (!options.expert_counts.empty()) {
+        throw std::invalid_argument("Flint: an expert placement needs expert parallelism");
     } else if (device.size() != 1) {
         throw std::invalid_argument("Flint runs on one device, or divides its experts over "
                                     "several with --tensor-parallel");
@@ -244,11 +242,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         ": streamed GGUF experts require an activation policy and no auxiliaries");
                 }
             }
-        } else if (!ends.empty()) {
-            using Piece = qwen3_5::loading::ParameterPiece;
-            for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
-                const Piece gate_up{Piece::Cut::Rows, {{ends[r] * 2 * w, ends[r + 1] * 2 * w}}};
-                const Piece down{Piece::Cut::Rows, {{ends[r] * h, ends[r + 1] * h}}};
+        } else if (!owners.empty()) {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                const auto held    = owners[i - config.dense_layers][r];
+                const auto gate_up = qwen3_5::loading::expert_rows(held, 2 * w);
+                const auto down    = qwen3_5::loading::expert_rows(held, h);
                 moe.gate_up_shares.push_back(
                     b.piece(m + "gate_up", {e * 2 * w, h}, {m + "input"}, {}, r, gate_up));
                 moe.down_shares.push_back(
@@ -298,7 +296,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
     model->expert_residency_ = options.experts;
-    model->expert_split_     = options.expert_split;
+    model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(expert_banks);
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {

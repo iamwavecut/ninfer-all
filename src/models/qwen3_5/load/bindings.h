@@ -25,14 +25,30 @@ struct PendingWeight {
     std::size_t rank = 0; // see BoundWeight::rank
 };
 
-// The piece of a parameter one tensor-parallel rank holds: one range of a matrix's rows, or the
-// given ranges of its columns (a vector's elements), side by side. A replica is the one range that
-// covers every column.
+// The piece of a parameter one tensor-parallel rank holds: the given ranges of a matrix's rows, or
+// of its columns (a vector's elements), side by side. A replica is the one range that covers every
+// column.
 struct ParameterPiece {
     enum class Cut : std::uint8_t { Rows, Columns };
     Cut cut = Cut::Rows;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
 };
+
+// The rows of `experts` (ascending ids) in a bank matrix of `rows` rows per expert, expert after
+// expert: one range per run of consecutive experts.
+[[nodiscard]] inline ParameterPiece expert_rows(std::span<const std::uint32_t> experts,
+                                                std::uint64_t rows) {
+    ParameterPiece piece;
+    for (const std::uint32_t e : experts) {
+        const std::uint64_t begin = std::uint64_t(e) * rows;
+        if (!piece.ranges.empty() && piece.ranges.back().second == begin) {
+            piece.ranges.back().second += rows;
+        } else {
+            piece.ranges.emplace_back(begin, begin + rows);
+        }
+    }
+    return piece;
+}
 
 class Bindings {
 public:

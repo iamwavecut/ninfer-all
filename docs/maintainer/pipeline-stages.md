@@ -890,8 +890,13 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
 ### Expert parallelism of the other MoE families
 
 Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 keep every layer on rank 0 and divide only the
-routed experts of each MoE block: rank r holds experts `[e_r, e_{r+1})`, a contiguous range
-of `--tensor-split`'s weights (`split_shares` over single experts). Rank 0 runs attention, the
+routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
+`--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
+`[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint and Inkling 2) each block's experts
+ranked by a routing profile's counts (`--expert-profile`, else the family's built-in profile; the
+lower id first on a tie) are dealt in rank order, so rank 0 holds the block's most routed
+(`models::place_experts`); the startup line then gives each rank's count and its share of the
+profile's routes. Rank 0 runs attention, the
 router, the shared expert, the head, the drafters and Vision, as one device does (Inkling 2 also
 its depth mixes and controllers; it has no shared expert, and its pairs' expert scales travel with
 the weights). Inkling 2's decode text over two RTX 3090s equals one card's byte for byte, and its
@@ -901,8 +906,8 @@ DSpark rounds draft there by default ([measurements](../inkling2.md#measurements
   sends what the experts read (the q8_1 activation of a call of up to eight tokens, or the BF16 rows
   of a wider one; DeepSeek also the guard's factors)
   with the ids and weights to every other rank over a stage link. Each rank keeps the pairs routed to
-  its own experts (`moe_keep_experts`; ids of other ranks' experts become -1, which
-  `moe_sort_routes` leaves out), runs them on its own stream and workspace, and sends back their
+  its own experts (`moe_keep_experts` over the rank's flags of the experts it holds; ids of other
+  ranks' experts become -1, which `moe_sort_routes` leaves out), runs them on its own stream and workspace, and sends back their
   weighted sum as a 2^-32 fixed-point part (I64 [T][H]). Rank 0 runs its own part meanwhile, then
   the block's work that reads only the block's input (Gemma 4's dense MLP, Flint's and DeepSeek's
   shared expert), adds the parts as integers and hands the sum to the block's combine: the
@@ -911,14 +916,15 @@ DSpark rounds draft there by default ([measurements](../inkling2.md#measurements
   per peer (peer copies or mapped pinned host memory), legal eagerly and inside the decode graphs,
   whose capture the peers' streams join.
 - **Numerics.** Each pair's contribution is computed and rounded exactly as on one device and integer
-  addition commutes, so the sum does not depend on the split. Where one device also sums in this
-  fixed point the result is one device's bit for bit: the decode and verification calls of up to
+  addition commutes, so the sum does not depend on the split or the placement. Where one device
+  also sums in this fixed point the result is one device's bit for bit: the decode and verification calls of up to
   eight tokens of Gemma 4, Flint, DeepSeek and Inkling 2. Their prompt chunks on one device weigh
   the experts' FP32 rows in FP32 in the block's combine; under expert parallelism the same rows are
   weighted into the fixed-point sum (`moe_weighted_rows`), which rounds differently.
 - **Residency.** Gemma 4, Flint and Inkling 2 divide device-resident experts: each
-  rank binds its rows of every bank as a piece of its own (with the matrix kernel's zero tail) and
-  builds expert tables whose other entries are null. DeepSeek-V4.1-Flash, whose experts live in
+  rank binds its experts' rows of every bank as a piece of its own (one row range per run of
+  consecutive experts, with the matrix kernel's zero tail) and builds expert tables whose other
+  entries are null. DeepSeek-V4.1-Flash, whose experts live in
   pinned host memory or the artifact's files, gives every rank an `ExpertDelivery` of its own over
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
   device cache, filled over its own bus. Without `--tensor-split` the device families size the
@@ -976,6 +982,30 @@ pair the exchange costs more decode time than the divided experts save:
   drafts. Fewer experts on rank 0, which also runs the attention and the dense MLP, did not pay:
   with 35% to 45% of them Gemma 4 decoded 0.1% to 1.1% slower than with half and Flint 0.3% to
   1.6% slower, so the shares stay those of the cards' bandwidth and room.
+- **Hot placement** (2x RTX 5060 Ti 16 GB, Vast, PCIe 4.0 x8, 180 W, no peer access,
+  2026-11-30, a CUDA 13.4.3 build; `serve_ab.py`, `--max-concurrency 1 --spec none`, greedy, 256
+  tokens after a short code prompt, a short prose prompt and a document of 10,855 tokens, 10,595 for
+  Gemma 4; Inkling 2 UD-IQ4_XS two runs each, within 0.2 tok/s, Gemma 4 26B-A4B QAT one run).
+  Decode tok/s after each prompt, and the document's prefill tok/s:
+
+  | Model, split | Placement | Code | Prose | Document | Prefill |
+  |---|---|---:|---:|---:|---:|
+  | Inkling 2, `1,4` | contiguous | 70.6 | 70.4 | 63.8 | 1,726 |
+  | | hot | 74.2 | 73.0 | 67.2 | 1,779 |
+  | Inkling 2, even (64 + 64) | contiguous | 73.9 | 73.6 | 68.1 | 1,962 |
+  | | hot | 71.6 | 72.1 | 66.3 | 1,956 |
+  | Gemma 4, `1,4` | contiguous | 139.6 | 140.0 | 121.4 | 3,681 |
+  | | hot | 140.4 | 142.1 | 123.3 | 3,718 |
+  | Gemma 4, even (64 + 64) | contiguous | 137.1 | 137.2 | 120.1 | 3,980 |
+  | | hot | 127.0 | 128.6 | 117.2 | 3,965 |
+
+  At `1,4` the first card holds 26 experts of each block, whose most routed take 51.3% (Inkling 2)
+  and 42.6% (Gemma 4) of the built-in profiles' routes: decode gains 3.7% to 5.3% and 0.6% to 1.6%.
+  At the even split the most routed 64 take 82.4% and 75.8%, so the first card, which also runs
+  attention, the router and the head, does most of the expert work, and decode loses 2.0% to 3.1%
+  and 2.4% to 7.3%. Every configuration of a model wrote the same text, Inkling 2's reasoning
+  included. `hot` pays where the split gives the first card fewer experts than its share of the
+  work, so `contiguous` stays the default.
 
 What the transport costs was measured before this was built:
 

@@ -649,6 +649,10 @@ public:
             finalize_phase.complete();
             return;
         }
+        if (options.expert_placement != ExpertPlacement::Contiguous) {
+            throw std::invalid_argument("--expert-placement applies to the device experts of "
+                                        "Gemma 4, Flint and Inkling 2");
+        }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
             auto constructed    = runtime::construct_deepseek_v41(options, device);

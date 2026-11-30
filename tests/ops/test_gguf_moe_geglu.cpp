@@ -5,8 +5,9 @@
 // eight tokens take the vector kernels, wider calls the matrix kernel. Each stage is held against
 // an FP64 product of the weights decoded on the host: the [gate; up] rows, the down rows of the
 // middle the products themselves rounded to BF16, and the routed weighted sum. Expert-parallel
-// parts (each over the pairs moe_keep_experts keeps and tables that hold only its experts) add up
-// to the whole call's 2^-32 fixed-point sum bit for bit; a matrix call's whole sum is
+// parts (each over the pairs moe_keep_experts keeps and tables that hold only its experts, runs of
+// consecutive experts or scattered sets) add up to the whole call's 2^-32 fixed-point sum bit for
+// bit; a matrix call's whole sum is
 // moe_weighted_rows of its rows, held against the same sum taken on the host.
 
 #include "core/device.h"
@@ -87,11 +88,16 @@ struct Bank {
         return exact.data() + (std::size_t(expert) * rows + r) * k;
     }
 
-    // Device table of expert bases, offset by `first_row` rows; entries outside experts
-    // [begin, end) are null.
-    [[nodiscard]] DeviceBuffer table(int first_row, int begin = 0, int end = kExperts) const {
+    // Device table of expert bases, offset by `first_row` rows; entries of experts outside `held`
+    // are null.
+    [[nodiscard]] DeviceBuffer table(int first_row) const {
+        std::vector<int> every(kExperts);
+        std::iota(every.begin(), every.end(), 0);
+        return table(first_row, every);
+    }
+    [[nodiscard]] DeviceBuffer table(int first_row, const std::vector<int>& held) const {
         std::vector<const void*> pointers(kExperts, nullptr);
-        for (int e = begin; e < end; ++e) {
+        for (const int e : held) {
             pointers[e] = static_cast<const std::uint8_t*>(bytes.p) + e * expert_bytes +
                           first_row * row_bytes;
         }
@@ -142,18 +148,22 @@ int run_parts(int tokens, const Bank& gate_up, const Bank& down, const DeviceBuf
     DeviceBuffer act(vector ? gguf::vector_activation_bytes(kHidden, tokens)
                             : gguf::moe_matrix_activation_bytes(kHidden, pairs));
     if (vector) { gguf::quantize_vector_activation(x, kHidden, tokens, nullptr, act.p, nullptr); }
-    // One part: experts [begin, end) into `fixed`, with `ids` kept as -1 outside them.
-    const auto part = [&](const std::int32_t* routed, int begin, int end, unsigned long long* fixed,
-                          std::vector<float>* part_rows) {
+    // One part: the experts `held` into `fixed`, with `ids` kept as -1 outside them.
+    const auto part = [&](const std::int32_t* routed, const std::vector<int>& held,
+                          unsigned long long* fixed, std::vector<float>* part_rows) {
         DeviceBuffer kept(std::size_t(pairs) * 4), space(gguf::moe_routing_bytes(kExperts, pairs));
         auto* kept_p = static_cast<std::int32_t*>(kept.p);
-        gguf::moe_keep_experts(routed, pairs, begin, end, kept_p, nullptr);
+        std::vector<std::int32_t> flags(kExperts, 0);
+        for (const int e : held) { flags[e] = 1; }
+        DeviceBuffer d_flags(flags.size() * 4);
+        d_flags.copy_from_host(flags.data(), flags.size() * 4);
+        gguf::moe_keep_experts(routed, pairs, static_cast<const std::int32_t*>(d_flags.p), kept_p,
+                               nullptr);
         const gguf::MoeRouting routing =
             gguf::moe_sort_routes(kept_p, pairs, kExperts, space.p, nullptr);
-        const int max_active      = std::max(1, std::min(pairs, end - begin));
-        const DeviceBuffer gate_t = gate_up.table(0, begin, end),
-                           up_t   = gate_up.table(kWidth, begin, end),
-                           down_t = down.table(0, begin, end);
+        const int max_active      = std::max(1, std::min(pairs, int(held.size())));
+        const DeviceBuffer gate_t = gate_up.table(0, held), up_t = gate_up.table(kWidth, held),
+                           down_t = down.table(0, held);
         const gguf::MoeTable t_gu{static_cast<const void* const*>(gate_t.p), gate_up.row_bytes,
                                   2 * kWidth, kHidden};
         const gguf::MoeTable t_gate{static_cast<const void* const*>(gate_t.p), gate_up.row_bytes,
@@ -204,7 +214,9 @@ int run_parts(int tokens, const Bank& gate_up, const Bank& down, const DeviceBuf
     DeviceBuffer d_whole(sums * 8);
     auto* whole_p = static_cast<unsigned long long*>(d_whole.p);
     std::vector<float> whole_rows;
-    part(static_cast<const std::int32_t*>(d_ids.p), 0, kExperts, whole_p,
+    std::vector<int> every(kExperts);
+    std::iota(every.begin(), every.end(), 0);
+    part(static_cast<const std::int32_t*>(d_ids.p), every, whole_p,
          vector ? nullptr : &whole_rows);
     check(cudaDeviceSynchronize(), "whole part");
     std::vector<std::uint64_t> whole(sums);
@@ -226,13 +238,23 @@ int run_parts(int tokens, const Bank& gate_up, const Bank& down, const DeviceBuf
         failures += exact ? 0 : 1;
     }
     (void)ids;
-    for (const std::vector<int>& ends :
-         {std::vector<int>{0, 5, 16}, std::vector<int>{0, 1, 9, 16}}) {
+    // Runs of consecutive experts, and scattered sets (a profile's most routed on rank 0).
+    const auto run_of = [](int begin, int end) {
+        std::vector<int> held(std::size_t(end - begin));
+        std::iota(held.begin(), held.end(), begin);
+        return held;
+    };
+    const std::vector<std::vector<std::vector<int>>> divisions{
+        {run_of(0, 5), run_of(5, 16)},
+        {run_of(0, 1), run_of(1, 9), run_of(9, 16)},
+        {{0, 3, 6, 9, 12, 15}, {1, 2, 4, 5, 7, 8, 10, 11, 13, 14}},
+        {{2, 13}, {0, 4, 5, 8, 11, 15}, {1, 3, 6, 7, 9, 10, 12, 14}}};
+    for (const auto& division : divisions) {
         std::vector<DeviceBuffer> parts;
         std::vector<const unsigned long long*> received;
-        for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
+        for (const auto& held : division) {
             parts.emplace_back(sums * 8);
-            part(static_cast<const std::int32_t*>(d_ids.p), ends[r], ends[r + 1],
+            part(static_cast<const std::int32_t*>(d_ids.p), held,
                  static_cast<unsigned long long*>(parts.back().p), nullptr);
         }
         for (std::size_t r = 1; r < parts.size(); ++r) {
@@ -245,7 +267,7 @@ int run_parts(int tokens, const Bank& gate_up, const Bank& down, const DeviceBuf
         parts[0].copy_to_host(got.data(), sums * 8);
         const bool same = got == whole;
         std::cout << (same ? "OK   " : "FAIL ") << (vector ? "vector" : "matrix") << " T=" << tokens
-                  << ": " << ends.size() - 1 << " expert-parallel parts "
+                  << ": " << division.size() << " expert-parallel parts "
                   << (same ? "equal" : "differ from") << " the whole sum\n";
         failures += same ? 0 : 1;
     }

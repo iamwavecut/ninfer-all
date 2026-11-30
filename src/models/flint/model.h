@@ -9,6 +9,7 @@
 #include "core/expert_delivery.h"
 #include "core/startup.h"
 #include "models/dspine/model.h"
+#include "models/expert_parallel.h"
 #include "models/flint/config.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
@@ -75,6 +76,10 @@ struct LoadOptions {
     // block's routed experts; empty for one device. Everything else stays on rank 0, and the
     // experts must be device resident.
     std::vector<double> expert_split;
+    // With expert_split, a routing profile's counts of each MoE block's experts (one row per
+    // block, in block order): each block's most routed go to rank 0, the next to rank 1, and so on
+    // (models::place_experts). Empty: each rank a run of consecutive experts.
+    std::vector<std::vector<std::uint64_t>> expert_counts;
     // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
     // rank 0, the head's device; empty for none.
     std::filesystem::path dspine;
@@ -91,10 +96,13 @@ public:
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
 
     // Expert parallelism: whether the routed experts are divided over the ranks, and the experts
-    // [first, second) rank `rank` holds.
-    [[nodiscard]] bool expert_parallel() const noexcept { return !expert_split_.empty(); }
-
-    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> expert_range(std::size_t rank) const;
+    // (ascending ids) rank `rank` holds of MoE block `block` (blocks in order, from 0).
+    [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
+    [[nodiscard]] std::span<const std::uint32_t> experts_held(std::size_t block,
+                                                              std::size_t rank) const {
+        return expert_owners_.at(block).at(rank);
+    }
+    [[nodiscard]] const ExpertOwners& expert_owners() const noexcept { return expert_owners_; }
     // Host or disk experts: one bank per MoE block, in block order (block dense_layers + i).
     [[nodiscard]] std::span<const ExpertBanks> expert_banks() const noexcept { return expert_banks_; }
     [[nodiscard]] std::uint64_t expert_pinned_bytes() const noexcept {
@@ -144,7 +152,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
-    std::vector<double> expert_split_;
+    ExpertOwners expert_owners_;
     std::vector<ExpertBanks> expert_banks_;
     std::vector<std::filesystem::path> expert_files_;
     std::unique_ptr<dspine::Model> dspine_;

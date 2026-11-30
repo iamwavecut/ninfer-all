@@ -94,4 +94,16 @@ std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
     return out;
 }
 
+ExpertRouteCounts placement_profile(const std::filesystem::path& path,
+                                    const artifact::ArtifactId& artifact, std::string_view family,
+                                    std::span<const std::size_t> experts) {
+    if (!path.empty()) { return read_expert_profile(path, artifact, experts); }
+    auto builtin = builtin_expert_profile(family, experts);
+    if (!builtin) {
+        throw std::invalid_argument("--expert-placement hot: no built-in routing profile of these "
+                                    "experts; give one with --expert-profile");
+    }
+    return std::move(*builtin);
+}
+
 } // namespace ninfer::models

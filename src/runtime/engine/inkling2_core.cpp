@@ -170,11 +170,16 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Inkling 2 has no mapped misses, tail skip, prefill buffers or "
                                     "adaptive expert cache (Qwen3.8-Flash-Next options)");
     }
+    const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (options.expert_residency == ExpertResidency::Device &&
-        (hybrid.dma_share || hybrid.cpu_threads != 0 || !hybrid.routing_profile.empty() ||
-         !hybrid.record_profile.empty())) {
+        (hybrid.dma_share || hybrid.cpu_threads != 0 ||
+         (!hybrid.routing_profile.empty() && !hot) || !hybrid.record_profile.empty())) {
         throw std::invalid_argument("expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+                                    "host or disk experts (--expert-residency host|disk), except "
+                                    "a profile for --expert-placement hot");
+    }
+    if (hot && !options.tensor_parallel) {
+        throw std::invalid_argument("--expert-placement needs --tensor-parallel");
     }
     check_expert_route_bias(options);
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
@@ -213,6 +218,14 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         if (load.expert_split.empty()) {
             load.expert_split = models::inkling2::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device), load.dspine);
+        }
+        if (hot) {
+            const auto config = models::inkling2::parse_text_config(
+                reader.directory().component("text").config);
+            const std::vector<std::size_t> widths(config.num_hidden_layers,
+                                                  std::size_t(config.num_experts));
+            load.expert_counts = models::placement_profile(hybrid.routing_profile,
+                                                           reader.artifact_id(), "inkling2", widths);
         }
     }
     auto model = models::inkling2::load_model(reader, load, device, &options.startup_observer);
@@ -377,15 +390,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                 : "its full-attention layers and the rings of its windowed layers");
     }
     if (model->expert_parallel()) {
-        std::string ranges;
-        for (std::size_t rank = 0; rank < device.size(); ++rank) {
-            const auto [begin, end] = model->expert_range(rank);
-            ranges +=
-                (rank == 0 ? "" : ", ") + std::to_string(begin) + "-" + std::to_string(end - 1);
-        }
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Inkling 2: expert parallelism, routed experts by device %s",
-                           ranges.c_str());
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "Inkling 2: expert parallelism, routed experts by device %s%s",
+            models::describe_expert_owners(model->expert_owners(), load.expert_counts).c_str(),
+            hot ? " a layer, the most routed first" : "");
     }
     if (options.expert_residency != ExpertResidency::Device) {
         const auto memory = instance->executor->memory().experts;

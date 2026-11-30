@@ -99,6 +99,7 @@ struct ServeOptions {
     // The relative size of each device's tensor-parallel share. Empty lets the engine choose.
     std::vector<double> tensor_split;
     TensorAttention tensor_attention = TensorAttention::Heads;
+    ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
     TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
     bool invariant_attention         = false;

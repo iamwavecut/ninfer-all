@@ -258,6 +258,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(product::kTensorAttentionHelp) +
+           std::string(product::kExpertPlacementHelp) +
            std::string(product::kTensorParallelTransportHelp) +
            std::string(product::kTensorParallelPartialsHelp) +
            std::string(product::kInvariantAttentionHelp) +
@@ -1402,6 +1403,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.tensor_split = product::parse_tensor_split(require_value("--tensor-split"));
             continue;
         }
+        if (arg == "--expert-placement") {
+            options.expert_placement =
+                product::parse_expert_placement(require_value("--expert-placement"));
+            continue;
+        }
         if (arg == "--tensor-attention") {
             options.tensor_attention =
                 product::parse_tensor_attention(require_value("--tensor-attention"));
@@ -2083,6 +2089,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::check_tensor_split(options.tensor_split, options.devices.size(),
                                 options.tensor_parallel);
     product::check_tensor_attention(options.tensor_attention, options.tensor_parallel);
+    product::check_expert_placement(options.expert_placement, options.tensor_parallel);
     product::check_tensor_parallel_transport(options.tensor_parallel_transport,
                                              options.tensor_parallel);
     product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
