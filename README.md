@@ -240,7 +240,7 @@ their Notes link it, and [N-gram tables](#n-gram-tables) lists them all.
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [Loop adapter v3.1.2](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3) | 0.23 | FP32, as published | — | — | An overlay: `--loop-adapter` attaches it to the official, GSQ-RCO IQ3_S, Ternary Bonsai 2 or 2.5 artifact above; with the official, 24 of 30 on AIME 2025 under the release's protocol, as many as the release's vLLM plugin on the BF16 weights (the base model: 21 and 22) |
+| [Loop adapter v3.1.2](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3) | 0.23 | FP32, as published | — | — | An overlay: `--loop-adapter` attaches it to the official, GSQ-RCO IQ3_S, Ternary Bonsai 2 or 2.5 artifact above; with the official, a mean of 24.75 of 30 on AIME 2025 over four seeds under the release's protocol and grader, against 23.75 for the release's vLLM plugin on the BF16 weights (the base model: 21.75) |
 
 The v3.1 loop adapter runs three passes over layers 24-39 with LoopCD-Hidden on the last; the base
 artifact keeps its own drafters, and without `--loop-adapter` it runs as before

@@ -212,6 +212,22 @@ PRO 6000 Blackwell, November 30, 2026, the mean tokens a round:
 
 Qwen3.8-27B's head with the engine's chain leads in each of the eight.
 
+The draft count at `T = 3`, one request: decode in tok/s and tokens a round, the mean over four
+prompts (the three above with thinking off, and the first problem of AIME 2025 I with thinking on,
+1,024 tokens), one RTX 4090 (450 W), November 30, 2026; the best count of each drafter in bold:
+
+| Base and drafter | 2 | 3 | 4 | 5 | 7 | 10 | 15 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Official, DFlash2 | | 88.8 (2.91) | | 110.0 (3.65) | **120.5 (4.07)** | 111.8 (4.46) | 111.1 (4.62) |
+| Official, MTP | 76.2 (2.41) | 84.9 (2.78) | 91.7 (3.12) | **91.9 (3.25)** | | | |
+| Bonsai 2.5 PTQ1_0, MTP | 119.3 (2.31) | 133.9 (2.70) | **140.5 (2.96)** | 139.9 (3.09) | | | |
+| Bonsai 2, DFlash2 | | | | 185.5 (3.51) | **196.8 (3.84)** | 192.6 (4.16) | |
+
+The official base's DFlash2 takes seven drafts, as `configs/looped-qwen3.8-27b-dflash2.ini` sets.
+One request with MTP gains 5 to 8% from four drafts over three. Four requests at once lose it:
+Bonsai 2.5 PTQ1_0 as `configs/looped-bonsai2.5-27b-mtp.ini` serves it, four 384-token requests with
+thinking off at a time, totals 305 tok/s with three drafts and 281 with four (four rounds each).
+
 ## Measurements
 
 ### The overlay and a baked adapter
@@ -237,17 +253,34 @@ artifacts, which gives the same values.
 
 | Official artifact with the overlay, code prompt, 384 tokens | Decode, tok/s | Tokens a round |
 |---|---:|---:|
-| `T = 1` | 88.4 | |
-| `T = 3` | 55.0 | |
-| `T = 3`, Qwen3.8-27B's MTP head, 3 drafts | 154.5 | 3.27 |
-| `T = 3`, DFlash2, 7 drafts | 241.4 | 5.47 |
+| `T = 1` | 88.5 | |
+| `T = 3` | 56.7 | |
+| `T = 3`, Qwen3.8-27B's MTP head, 3 drafts | 160.6 | 3.27 |
+| `T = 3`, DFlash2, 7 drafts | 250.1 | 5.47 |
 | `T = 1`, DFlash2, 7 drafts | 356.1 | 4.97 |
 
-RTX PRO 6000 Blackwell Workstation Edition (600 W), greedy, thinking off, a CUDA 13.4 build,
-November 30, 2026; `T = 1` and `T = 3` three runs each, within 0.1 tok/s, the drafters one run.
-`T = 3` decodes at 0.62 times `T = 1`; the visit count alone bounds it at 0.67 (64 of 96 visits), and
-the entry, mixers and low-rank updates take the rest. With the low-rank products in line instead of
-beside their projections, `T = 3` decodes at 52.5 tok/s, 148.8 with MTP and 231.2 with DFlash2.
+RTX PRO 6000 Blackwell Workstation Edition (600 W), greedy, thinking off, release 2026-11-30.3's
+Linux CUDA 13.4 archive, November 30, 2026; `T = 3` two runs, within 0.1 tok/s, the others one run.
+The `T = 1` DFlash2 row ran on release 2026-11-30.2, whose `T = 1` decodes at the same 88.5 tok/s;
+against that release `T = 3` gained 2.7% (55.2), MTP 4.1% (154.3) and DFlash2 3.7% (241.1), with
+the same tokens. `T = 3` decodes at 0.64 times `T = 1`; the visit count alone bounds it at 0.67 (64 of
+96 visits), and the entry, mixers and low-rank updates take the rest. On release 2026-11-30.2, the
+low-rank products in line instead of beside their projections gave 52.5 tok/s at `T = 3` against
+55.0, 148.8 with MTP and 231.2 with DFlash2.
+
+Every base with the overlay on one RTX 4090 (450 W), the same prompt, decode in tok/s with the
+tokens a verify round in brackets, one run each, November 30, 2026:
+
+| Base | `T = 1` | `T = 3` | MTP 3, `T = 1` | MTP 3, `T = 3` | DFlash2 7, `T = 1` | DFlash2 7, `T = 3` |
+|---|---:|---:|---:|---:|---:|---:|
+| Official | 54.2 | 35.0 | 146.7 (3.19) | 100.2 (3.27) | 222.8 (4.97) | 167.2 (5.63) |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 70.3 | 44.5 | 172.1 (3.11) | 121.4 (3.30) | 235.5 (5.04) | 171.4 (5.47) |
+| Ternary Bonsai 2.5 PTQ1_0 | 123.6 | 73.1 | 241.4 (3.06) | 152.1 (3.06) | | |
+| Ternary Bonsai 2.5 PQ2_0 | 105.6 | 64.3 | 266.2 (3.06) | 162.7 (2.92) | | |
+| Ternary Bonsai 2 | 105.6 | 64.3 | 231.0 (2.80) | 169.6 (3.18) | 373.0 (4.56) | 252.7 (4.91) |
+
+Bonsai 2.5 has no DFlash2 adapter. The MTP heads are each base's own; Bonsai 2's DFlash2 adapter is
+ProCreations'.
 
 Prompts through `ninfer-serve` after a warm-up request, thinking off, one RTX 4090 (450 W), a CUDA
 13.4 build, November 30, 2026, prompt tokens a second, two runs each at `T = 3` within 1%:
@@ -326,37 +359,87 @@ points.
 
 ### AIME 2025 under the release's protocol
 
-The release's own AIME 2025 harness (`scripts/vllm_eval_grid.py` and `scripts/eval_public_coding.py`
-at `7c8cecca`: its prompt, reasoning effort `xhigh`, temperature 1.0, top-p 0.95, top-k 20, at most
-24,576 output tokens, seed 42 + i, its grader), all 30 problems once on one RTX PRO 6000 Blackwell
-Workstation Edition (600 W), November 30, 2026: the release's vLLM plugin over the BF16 checkpoint,
-all 30 at once, and NInfer with the official Q4/Q5 artifact and the overlay through `ninfer-serve`,
-eight requests at once with DFlash2's seven drafts:
+The release's own AIME 2025 protocol (`scripts/vllm_eval_grid.py` and
+`scripts/eval_public_coding.py` at `7c8cecca`: its prompt, reasoning effort `xhigh`, temperature
+1.0, top-p 0.95, top-k 20, at most 24,576 output tokens, seed base + i for problem i, its grader),
+November 30, 2026: the release's vLLM plugin (vLLM 0.34.0) over the BF16 checkpoint, a run's
+problems all at once, on an RTX PRO 6000 Blackwell Server Edition (600 W), and NInfer with the
+official Q4/Q5 artifact and the overlay through `ninfer-serve`, eight requests at once with DFlash2's
+seven drafts, on a Workstation Edition (600 W); the seed-42 runs of both shared one Workstation
+Edition. Each arm ran the
+30 problems at the seed bases 42 (the release's), 1042, 2042 and 3042; vLLM's `T = 1` ran at 42 only.
+Both engines give each prompt the same token count (115 to 916).
 
-| Engine, weights and arm | Score | Output tokens, mean (median) | At the cap | Wall time |
-|---|---:|---:|---:|---:|
-| vLLM plugin, BF16, `T = 3` with LoopCD | 24/30 (80.0%) | 9,254 (5,670) | 6 | 1,518 s |
-| NInfer, Q4/Q5 with the overlay, `T = 3` with LoopCD | 24/30 (80.0%) | 9,471 (7,745) | 4 | 752 s |
-| vLLM plugin, BF16, `T = 1` | 22/30 (73.3%) | 14,138 (16,774) | 11 | 1,081 s |
-| NInfer, Q4/Q5, `T = 1` | 21/30 (70.0%) | 13,520 (14,940) | 9 | 596 s |
+The release's grader also scores an answer cut off at the cap when the last number of its reasoning
+is right; "finished and correct" counts only answers that stopped before the cap. "With 49K reruns"
+reruns each capped answer with at most 49,152 tokens and counts it when the rerun finishes correct.
 
-At `T = 3` the two engines solve 21 problems in common and three others each; at `T = 1`, 19 in
-common, three others in vLLM and two in NInfer. The release reports 22 and 27 with this harness;
-its own plugin gives 22 and 24 here, so the loop gains two to three problems in both engines and
-neither run reproduces the release's 27.
+| Engine, weights and arm | Runs | Release's grader, mean (range) | Finished and correct | With 49K reruns | At the cap, mean | Output tokens, mean |
+|---|---:|---:|---:|---:|---:|---:|
+| vLLM plugin, BF16, `T = 3` with LoopCD | 4 | 23.75 (21-25) | 23.25 (21-24) | 26.75 (25-28) | 6.0 | 9,967 |
+| NInfer, Q4/Q5 with the overlay, `T = 3` with LoopCD | 4 | 24.75 (22-27) | 24.50 (22-27) | 25.25 (23-27) | 4.0 | 9,001 |
+| vLLM plugin, BF16, `T = 1` | 1 | 22 | 18 | 25 | 11 | 14,138 |
+| NInfer, Q4/Q5, `T = 1` | 4 | 21.75 (21-24) | 19.50 (16-21) | 26.25 (25-27) | 10.25 | 13,896 |
+
+- **Spread**: runs of one engine differ by up to five problems (NInfer at `T = 3`: 22 to 27). At
+  the cap the two engines' `T = 3` means are about one problem apart, NInfer ahead; with the 49K
+  reruns vLLM leads by 1.5. Four runs cannot separate either difference from the spread.
+- **The loop**: in NInfer, `T = 3` solves 3.0 problems more than `T = 1` by the release's grader and
+  5.0 more finished and correct, with 35% fewer output tokens.
+- **With 49K tokens**: the reruns finish correct 14 of vLLM's 24 capped `T = 3` answers, 3 of
+  NInfer's 16, 7 of vLLM's 11 capped `T = 1` answers and 27 of NInfer's 41; with them vLLM's `T = 3`
+  solves 26.75, NInfer's 25.25, vLLM's `T = 1` 25 and NInfer's `T = 1` 26.25. Twelve capped `T = 3` answers of each engine fall on
+  problems 13, 14 and 29 (from 0): vLLM finished problem 29 correct twice (42,064 and 47,347 tokens),
+  NInfer none of these. The other capped answers reran correct in all 12 of vLLM's and 3 of
+  NInfer's 4. The loop gains at the release's 24,576-token cap by finishing within it.
+- **Unsolved**: problems 13 and 14 finish correct in no run or rerun, problem 29 only in those two
+  vLLM reruns.
+- **The release's rows** (its `aime_2025_official_*.jsonl`): `T = 3` with LoopCD 27 by its grader,
+  24 finished and correct (three of its five capped answers end in the right number); `T = 3`
+  without LoopCD 26 and 25; `T = 1` 22 and 19. Its 27 lies within NInfer's runs and above vLLM's;
+  its 24 finished and correct is close to both engines' means.
+- **The release's script as it is**: `scripts/vllm_eval_grid.py` itself at `T = 3`, seed base 42,
+  gave 24 by its grader, 24 finished and correct, 5 at the cap. The data files it reads are not in
+  the repository; its `aime_2025.jsonl` held the same 30 problems.
+- **A thinking budget**: NInfer at `T = 3`, seed base 42, with `--default-thinking-budget 22528`:
+  no answer at the cap (4 without), 25 finished and correct (23 without). The four answers that
+  reached the budget closed their reasoning and answered, one correctly; the other differences fall
+  on problems that finished in both runs, since eight requests at once do not repeat their tokens
+  ([determinism](performance.md#determinism)).
+- **Wall time**: the three new seed bases (90 answers) took 1,991 s in NInfer at `T = 3`, 1,802 s at
+  `T = 1`, and 3,770 s in vLLM at `T = 3`.
 
 ### Several GPUs
 
-Two RTX 3090s without peer access, the official artifact with the adapter and the calibrated MTP head:
-two pipeline stages give one device's answers byte for byte (thinking off and on, with MTP drafts)
-and its perplexity (1.894217 over 446 tokens of the reference text, cuts at 24 or 40 alike); tensor
-parallelism scores 1.895213 (+0.053%, the base model's tensor-parallel distance at `T = 1` is
-+0.048%), accepts the same 2.40 MTP tokens a round and decodes at 38.0 tok/s against one card's
-29.4. Bonsai 2.5 PTQ1_0 with the adapter gives the same answer on one card, over two stages and
-under tensor parallelism.
+Two RTX 4090s (450 W) without peer access, the official, GSQ-RCO IQ3_S and Bonsai 2.5 PTQ1_0
+artifacts with the overlay at `T = 3`, a CUDA 13.4 build, November 30, 2026. Two pipeline stages cut
+at layer 24 or 40 give one device's answers byte for byte, with thinking off and on and with three
+MTP drafts, and one device's mean NLL (1.615897 for the official artifact over the 2,047 WikiText
+tokens above, with the automatic stage plan). Tensor parallelism sums in another order, so its
+answers differ from one device's, and its mean NLL moves about as far as the base model's does:
+
+| Base | Mean NLL, one device, `T = 3` | Tensor parallel | One device, `T = 1` | Tensor parallel |
+|---|---:|---:|---:|---:|
+| Official | 1.615897 | 1.616872 (+0.060%) | 1.621334 | 1.622417 (+0.067%) |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 1.617447 | 1.618737 (+0.080%) | 1.614959 | 1.615708 (+0.046%) |
+| Ternary Bonsai 2.5 PTQ1_0 | 2.062841 | 2.058161 (-0.227%) | 2.110901 | 2.109581 (-0.063%) |
+
+Decode in tok/s with the code prompt at `T = 3`, one run each:
+
+| Base | One device | Two stages | Tensor parallel | One device, MTP 3 | Tensor parallel, MTP 3 |
+|---|---:|---:|---:|---:|---:|
+| Official | 35.0 | 35.0 | 49.4 | 100.2 | 126.6 |
+| Qwen3.8-27B GSQ-RCO IQ3_S | 44.5 | 44.5 | 57.9 | 121.4 | 151.3 |
+| Ternary Bonsai 2.5 PTQ1_0 | 73.1 | 73.1 | 77.6 | 152.1 | 160.0 |
+
+Two stages run one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
 
 ### Context cache and serving
 
 A 2,779-token prompt sent twice to `ninfer-serve` reads 2,770 tokens from the context cache the
-second time with the same answer. Four concurrent requests with thinking off give the sequential
-answer, and requests with thinking on run beside them with LoopCD.
+second time with the same answer. Requests with thinking on run beside requests with thinking off,
+each with its own LoopCD weight. Greedy requests sent at once do not give the answers they give one
+at a time, as for the base model: a batch sums in another order, and the arrival order sets the
+batches ([determinism](performance.md#determinism)). Of four requests sent at once (three with
+thinking off, one with it on), two to four answered otherwise than one at a time on each base with
+the overlay at `T = 3`, and three of four on the official and IQ3_S artifacts without it (RTX 4090).

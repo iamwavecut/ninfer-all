@@ -142,15 +142,16 @@ The [loop adapter](looped-qwen.md#the-published-adapter) on the official artifac
 Bonsai 2.5 PTQ1_0 serving four requests.
 
 ```bash
-# Three passes with LoopCD and DFlash2's seven drafts: 129.1 tok/s on an RTX 4090.
+# Three passes with LoopCD and DFlash2's seven drafts: 167.2 tok/s on an RTX 4090.
 ninfer-serve --config configs/looped-qwen3.8-27b-dflash2.ini
 
-# Looped Bonsai 2.5 PTQ1_0 with MTP: four requests over 32,768 tokens each on a 24 GB card.
+# Looped Bonsai 2.5 PTQ1_0 with MTP: four requests over 32,768 tokens each on a 24 GB card,
+# 305 tok/s together on an RTX 4090.
 ninfer-serve --config configs/looped-bonsai2.5-27b-mtp.ini
 ```
 
 - **The base model.** Without `--loop-adapter`, or with `--loop-passes 1`, the same artifact runs
-  without the loop: 185.8 tok/s with DFlash2 on the RTX 4090 ([looped Qwen3.8-27B](looped-qwen.md#speed)).
+  without the loop: 222.8 tok/s with DFlash2 on the RTX 4090 ([looped Qwen3.8-27B](looped-qwen.md#speed)).
 - **Memory.** Three passes keep 1.5 times the keys and values a token of one, so the same KV memory
   holds two thirds of the base model's tokens.
 
