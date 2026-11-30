@@ -33,6 +33,7 @@
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
+#include "ops/moe_experts/dense_rows.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 
 #include <cuda_runtime.h>
@@ -743,6 +744,115 @@ void calibrate_gguf_moe_matrix(ops::DeviceRouteProfile& profile, Timer& timer,
         [&](std::int32_t columns) {
             return std::pair<const void*, std::size_t>{
                 output.p, static_cast<std::size_t>(rows) * columns * experts};
+        },
+        {}};
+    auto bands = sweep(family, timer, options);
+    if (!bands.empty()) {
+        profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
+// E4M3 codes without the NaN pattern (S.1111.111): random bytes otherwise.
+__global__ void finite_e4m3_kernel(std::uint8_t* codes, std::uint64_t count) {
+    const std::uint64_t stride = static_cast<std::uint64_t>(gridDim.x) * blockDim.x;
+    for (std::uint64_t index = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < count; index += stride) {
+        if ((codes[index] & 0x7F) == 0x7F) { codes[index] ^= 1; }
+    }
+}
+
+// The routed-expert products over BF16 or MXFP8 rows (ops/moe_experts/dense_rows.h) of an Inkling 2
+// layer: 128 experts, each token routing eight, the [gate; up] product (2304 rows over 2304
+// columns, a token's input) and the down product (2304 rows over 1152, a pair's own), per call
+// width in pairs. Token t routes experts 17 j + 5 t (mod 128), j < 8.
+void calibrate_dense_rows(ops::DeviceRouteProfile& profile, Timer& timer,
+                          const CalibrationOptions& options, bool mxfp8) {
+    constexpr int experts = 128, per_token = 8, hidden = 2304, width = 1152;
+    const std::vector<std::int32_t> widths = {64, 128, 256, 512, 1024, 2048, 4096, 16384};
+    const std::string key = std::string("moe_dense_rows/") + (mxfp8 ? "mxfp8" : "bf16");
+    if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
+    // Each bank: the [gate; up] rows of every expert, then the down rows (values, or codes and a
+    // scale byte per 32 of them).
+    const std::size_t up_values   = static_cast<std::size_t>(2 * width) * hidden;
+    const std::size_t down_values = static_cast<std::size_t>(hidden) * width;
+    const std::size_t values      = experts * (up_values + down_values);
+    DeviceBuffer bank = mxfp8 ? DeviceBuffer(values) : bf16_buffer(values);
+    DeviceBuffer scales(mxfp8 ? values / 32 : 256);
+    if (mxfp8) {
+        fill_random(bank.p, values, 0x510e527fU);
+        finite_e4m3_kernel<<<fill_grid(values), 256>>>(static_cast<std::uint8_t*>(bank.p), values);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemset(scales.p, 120, scales.bytes)); // 2^-7
+    }
+    const std::size_t value_bytes = mxfp8 ? 1 : 2;
+    std::vector<const void*> pointers(4 * static_cast<std::size_t>(experts));
+    for (int expert = 0; expert < experts; ++expert) {
+        const std::size_t up   = expert * up_values;
+        const std::size_t down = experts * up_values + expert * down_values;
+        pointers[expert]               = static_cast<const std::uint8_t*>(bank.p) + up * value_bytes;
+        pointers[experts + expert]     = static_cast<const std::uint8_t*>(bank.p) + down * value_bytes;
+        pointers[2 * experts + expert] = static_cast<const std::uint8_t*>(scales.p) + up / 32;
+        pointers[3 * experts + expert] = static_cast<const std::uint8_t*>(scales.p) + down / 32;
+    }
+    DeviceBuffer table(pointers.size() * sizeof(const void*));
+    table.copy_from_host(pointers.data(), table.bytes);
+    const auto* tables = reinterpret_cast<const void* const*>(table.p);
+    const std::int32_t max_pairs = widths.back();
+    std::vector<std::int32_t> ids(max_pairs);
+    for (int p = 0; p < max_pairs; ++p) {
+        ids[p] = (17 * (p % per_token) + 5 * (p / per_token)) % experts;
+    }
+    DeviceBuffer ids_device(ids.size() * sizeof(std::int32_t));
+    ids_device.copy_from_host(ids.data(), ids_device.bytes);
+    DeviceBuffer input  = bf16_buffer(static_cast<std::size_t>(hidden) * (max_pairs / per_token));
+    DeviceBuffer middle = bf16_buffer(static_cast<std::size_t>(width) * max_pairs);
+    DeviceBuffer gate_up(static_cast<std::size_t>(2 * width) * max_pairs * sizeof(float));
+    DeviceBuffer rows(static_cast<std::size_t>(hidden) * max_pairs * sizeof(float));
+    DeviceBuffer output = bf16_buffer(static_cast<std::size_t>(hidden) * max_pairs);
+    struct Prepared {
+        DeviceBuffer workspace;
+        ops::gguf::MoeRouting routing;
+    };
+    std::map<std::int32_t, Prepared> prepared;
+    for (const std::int32_t pairs : widths) {
+        Prepared entry{DeviceBuffer(ops::gguf::moe_routing_bytes(experts, pairs)), {}};
+        entry.routing = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(ids_device.p),
+                                                   pairs, experts, entry.workspace.p, nullptr);
+        prepared.emplace(pairs, std::move(entry));
+    }
+    CUDA_CHECK(ninfer::wait_for_device());
+    const Family family{
+        key,
+        widths,
+        [&](std::int32_t pairs, cudaStream_t stream) {
+            const ops::gguf::MoeRouting& r = prepared.at(pairs).routing;
+            const int active = std::min(pairs, experts);
+            const auto* x = static_cast<const __nv_bfloat16*>(input.p);
+            const auto* m = static_cast<const __nv_bfloat16*>(middle.p);
+            if (mxfp8) {
+                ops::mxfp8_expert_rows(tables, tables + 2 * experts, 2 * width, hidden, r.bounds,
+                                       r.sorted, r.active, r.active_count, active, pairs, x,
+                                       per_token, static_cast<float*>(gate_up.p), stream);
+                ops::mxfp8_expert_rows(tables + experts, tables + 3 * experts, hidden, width,
+                                       r.bounds, r.sorted, r.active, r.active_count, active, pairs,
+                                       m, 1, static_cast<float*>(rows.p), stream);
+            } else {
+                ops::bf16_expert_rows(tables, 2 * width, hidden, r.bounds, r.sorted, r.active,
+                                      r.active_count, active, pairs, x, per_token,
+                                      static_cast<float*>(gate_up.p), stream);
+                ops::bf16_expert_rows(tables + experts, hidden, width, r.bounds, r.sorted,
+                                      r.active, r.active_count, active, pairs, m, 1,
+                                      static_cast<float*>(rows.p), stream);
+            }
+            const std::size_t count = static_cast<std::size_t>(hidden) * pairs;
+            cast_f32_to_bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,
+                                      stream>>>(static_cast<const float*>(rows.p),
+                                                static_cast<__nv_bfloat16*>(output.p), count);
+        },
+        [&](std::int32_t pairs) {
+            return std::pair<const void*, std::size_t>{
+                output.p, static_cast<std::size_t>(hidden) * pairs};
         },
         {}};
     auto bands = sweep(family, timer, options);
@@ -2131,6 +2241,10 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             for (const AsyncMatrixFormat& format : kAsyncMatrixFormats) {
                 calibrate_gguf_matrix(profile, timer, options, format);
                 calibrate_gguf_moe_matrix(profile, timer, options, format);
+            }
+            if (!gguf_only) {
+                calibrate_dense_rows(profile, timer, options, false);
+                calibrate_dense_rows(profile, timer, options, true);
             }
         }
     }

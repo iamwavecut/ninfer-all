@@ -31,10 +31,12 @@
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
 //    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
 //    softcap, f32_to_bf16, place_rows, ring_copy, add_fixed.
-//  - bf16_expert_rows (UD-Q8_K_XL's BF16 expert banks): [gate; up] rows from each token's input
+//  - ops::bf16_expert_rows and ops::mxfp8_expert_rows (UD-Q8_K_XL's BF16 expert banks, the MXFP8
+//    banks) on CUDA cores and, from sm_80, on tensor cores: [gate; up] rows from each token's input
 //    and down rows from each pair's own, decode and prompt pair counts, against FP64 sums of the
-//    BF16 values; another device's pairs (-1) keep their rows, and a second call gives the same
-//    bits. bf16_rows_f32: the table's rows exactly.
+//    stored values; another device's pairs (-1) keep their rows, a second call and a call of the
+//    first half of the tokens give the same bits, and MXFP8 codes give the bits of BF16 rows of
+//    the same values. bf16_rows_f32: the table's rows exactly.
 //  - the routed experts of a call on the CPU (CpuExperts) against the GPU's vector kernels over
 //    the releases' formats (NVFP4 with per-expert scales, Q5_K/Q5_0, Q4_K/Q5_0, IQ4_XS/IQ4_NL, and
 //    GSQ-RCO's IQ1_S to IQ3_S [gate; up] banks over Q2_0 or IQ4_NL down banks): the same 2^-32
@@ -49,8 +51,10 @@
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/situ.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/dense_rows.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1434,8 +1438,26 @@ void situ_case(std::mt19937& rng) {
                         " quantize_vector_activation over situ_rows");
 }
 
+// The routes of the BF16 and MXFP8 expert products this device runs (the device profile's
+// schedule names), each with its bound on the RMS error relative to the FP64 sums.
+struct Route {
+    std::string schedule;
+    double bound;
+};
+
+std::vector<Route> expert_routes(int k_) {
+    std::vector<Route> routes{{"simt", 2e-6}};
+    const ops::DeviceRouteForce force("moe_dense_rows/bf16", "mma");
+    if (ops::dense_rows_route(false, 1, k_) == ops::DenseRowsRoute::Mma) {
+        routes.push_back({"mma", 2e-6});
+    }
+    return routes;
+}
+
 // BF16 experts: `experts` banks of `rows` x `k` BF16 rows, the pairs of `tokens` tokens (top 8 of
-// the banks, some marked -1 as another device's), inputs per token (x_div 8) or per pair (1).
+// the banks, some marked -1 as another device's), inputs per token (x_div 8) or per pair (1), on
+// each route: against FP64 sums, the same bits on a second call and for the first half of the
+// tokens called alone.
 void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std::mt19937& rng) {
     const int pairs = tokens * kTopK, inputs = x_div == 1 ? pairs : tokens;
     std::vector<std::int32_t> ids(pairs);
@@ -1461,40 +1483,55 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, experts, space.p, nullptr);
     const float sentinel = 12345.0f;
     const std::vector<float> fill(std::size_t(pairs) * rows, sentinel);
-    DeviceBuffer out = upload(fill);
-    const auto run = [&] {
-        k::bf16_expert_rows(static_cast<const void* const*>(d_table.p), rows, k_, routing.bounds,
-                            routing.sorted, routing.active, routing.active_count,
-                            std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out), nullptr);
-        sync("bf16_expert_rows");
-        return download<float>(out, std::size_t(pairs) * rows);
-    };
-    const auto got = run(), again = run();
-    // A prompt call checks every 13th row; decode calls check them all.
-    const int step = pairs > 64 ? 13 : 1;
-    Error e;
-    std::size_t kept_wrong = 0;
-    for (int p = 0; p < pairs; ++p) {
-        if (ids[p] < 0) {
-            for (int r = 0; r < rows; ++r) { kept_wrong += got[std::size_t(p) * rows + r] != sentinel; }
-            continue;
-        }
-        const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
-        const bf16* we = w.data() + std::size_t(ids[p]) * rows * k_;
-        for (int r = 0; r < rows; r += step) {
-            double sum = 0;
-            for (int j = 0; j < k_; ++j) {
-                sum += double(__bfloat162float(we[std::size_t(r) * k_ + j])) *
-                       double(__bfloat162float(xp[j]));
+    // The first half of the tokens alone, routed as a call of their own.
+    const int part_pairs = std::max(1, tokens / 2) * kTopK;
+    DeviceBuffer part_space(gguf::moe_routing_bytes(experts, part_pairs));
+    const gguf::MoeRouting part = gguf::moe_sort_routes(as<std::int32_t>(d_ids), part_pairs,
+                                                        experts, part_space.p, nullptr);
+    for (const Route& route : expert_routes(k_)) {
+        DeviceBuffer out = upload(fill), part_out = upload(fill);
+        const auto run = [&](const gguf::MoeRouting& r, int n, DeviceBuffer& o) {
+            const ops::DeviceRouteForce force("moe_dense_rows/bf16", route.schedule);
+            ops::bf16_expert_rows(static_cast<const void* const*>(d_table.p), rows, k_, r.bounds,
+                                  r.sorted, r.active, r.active_count, std::min(n, experts), n,
+                                  as<bf16>(d_x), x_div, as<float>(o), nullptr);
+            sync("bf16_expert_rows");
+            return download<float>(o, std::size_t(n) * rows);
+        };
+        const auto got = run(routing, pairs, out), again = run(routing, pairs, out);
+        const auto alone = run(part, part_pairs, part_out);
+        // A prompt call checks every 13th row; decode calls check them all.
+        const int step = pairs > 64 ? 13 : 1;
+        Error e;
+        std::size_t kept_wrong = 0;
+        for (int p = 0; p < pairs; ++p) {
+            if (ids[p] < 0) {
+                for (int r = 0; r < rows; ++r) {
+                    kept_wrong += got[std::size_t(p) * rows + r] != sentinel;
+                }
+                continue;
             }
-            e.add(got[std::size_t(p) * rows + r], sum);
+            const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
+            const bf16* we = w.data() + std::size_t(ids[p]) * rows * k_;
+            for (int r = 0; r < rows; r += step) {
+                double sum = 0;
+                for (int j = 0; j < k_; ++j) {
+                    sum += double(__bfloat162float(we[std::size_t(r) * k_ + j])) *
+                           double(__bfloat162float(xp[j]));
+                }
+                e.add(got[std::size_t(p) * rows + r], sum);
+            }
         }
+        const bool apart = std::equal(alone.begin(), alone.end(), got.begin(),
+                                      [](float a, float b) { return std::memcmp(&a, &b, 4) == 0; });
+        report(e.rel() < route.bound && kept_wrong == 0 && same_bits(got, again) && apart,
+               "bf16_expert_rows (" + route.schedule + ") " + std::to_string(rows) + "x" +
+                   std::to_string(k_) + ", " + std::to_string(pairs) + " pairs over " +
+                   std::to_string(experts) + " experts (x per " + (x_div == 1 ? "pair" : "token") +
+                   "): rel " + num(e.rel()) + ", " + std::to_string(kept_wrong) +
+                   " foreign rows changed, the first " + std::to_string(part_pairs) +
+                   " pairs alone " + (apart ? "the same bits" : "DIFFER"));
     }
-    report(e.rel() < 2e-6 && kept_wrong == 0 && same_bits(got, again),
-           "bf16_expert_rows " + std::to_string(rows) + "x" + std::to_string(k_) + ", " +
-               std::to_string(pairs) + " pairs over " + std::to_string(experts) + " experts (x per " +
-               (x_div == 1 ? "pair" : "token") + "): rel " + num(e.rel()) + ", " +
-               std::to_string(kept_wrong) + " foreign rows changed");
 
     // bf16_rows_f32 of some table rows (the expert bank as a [experts rows][k] table).
     const std::vector<std::int32_t> pick{0, 7, rows * experts - 1, 3};
@@ -1520,8 +1557,9 @@ double mxfp8_value(std::uint8_t code, std::uint8_t scale) {
 }
 
 // MXFP8 banks as the converter stores them: random finite codes over every exponent and the
-// subnormals, a scale per 32 columns. The products equal an FP64 sum over the codes' values and
-// bf16_expert_rows's bits over the same values stored as BF16 (which holds every one exactly).
+// subnormals, a scale per 32 columns. On each route the products equal an FP64 sum over the codes'
+// values and bf16_expert_rows's bits over the same values stored as BF16 (which holds every one
+// exactly).
 void mxfp8_experts_case(int tokens, int rows, int k_, int x_div, int experts, std::mt19937& rng) {
     const int pairs = tokens * kTopK, inputs = x_div == 1 ? pairs : tokens;
     std::vector<std::int32_t> ids(pairs);
@@ -1566,46 +1604,55 @@ void mxfp8_experts_case(int tokens, int rows, int k_, int x_div, int experts, st
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, experts, space.p, nullptr);
     const float sentinel = 12345.0f;
     const std::vector<float> fill(std::size_t(pairs) * rows, sentinel);
-    DeviceBuffer out_bf16 = upload(fill), out_mxfp8 = upload(fill);
-    k::bf16_expert_rows(static_cast<const void* const*>(d_bf16_table.p), rows, k_, routing.bounds,
-                        routing.sorted, routing.active, routing.active_count,
-                        std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out_bf16),
-                        nullptr);
-    k::mxfp8_expert_rows(static_cast<const void* const*>(d_codes_table.p),
-                         static_cast<const void* const*>(d_scales_table.p), rows, k_,
-                         routing.bounds, routing.sorted, routing.active, routing.active_count,
-                         std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out_mxfp8),
-                         nullptr);
-    sync("mxfp8_expert_rows");
-    const auto got_bf16  = download<float>(out_bf16, std::size_t(pairs) * rows);
-    const auto got       = download<float>(out_mxfp8, std::size_t(pairs) * rows);
-    const int step       = pairs > 64 ? 13 : 1;
-    Error e;
-    std::size_t kept_wrong = 0;
-    for (int p = 0; p < pairs; ++p) {
-        if (ids[p] < 0) {
-            for (int r = 0; r < rows; ++r) {
-                kept_wrong += got[std::size_t(p) * rows + r] != sentinel;
-            }
-            continue;
+    for (const Route& route : expert_routes(k_)) {
+        DeviceBuffer out_bf16 = upload(fill), out_mxfp8 = upload(fill);
+        {
+            const ops::DeviceRouteForce force("moe_dense_rows/bf16", route.schedule);
+            ops::bf16_expert_rows(static_cast<const void* const*>(d_bf16_table.p), rows, k_,
+                                  routing.bounds, routing.sorted, routing.active,
+                                  routing.active_count, std::min(pairs, experts), pairs,
+                                  as<bf16>(d_x), x_div, as<float>(out_bf16), nullptr);
         }
-        const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
-        const std::size_t base = std::size_t(ids[p]) * rows * k_;
-        for (int r = 0; r < rows; r += step) {
-            double sum = 0;
-            for (int j = 0; j < k_; ++j) {
-                const std::size_t i = base + std::size_t(r) * k_ + j;
-                sum += mxfp8_value(codes[i], scales[i / 32]) * double(__bfloat162float(xp[j]));
-            }
-            e.add(got[std::size_t(p) * rows + r], sum);
+        {
+            const ops::DeviceRouteForce force("moe_dense_rows/mxfp8", route.schedule);
+            ops::mxfp8_expert_rows(static_cast<const void* const*>(d_codes_table.p),
+                                   static_cast<const void* const*>(d_scales_table.p), rows, k_,
+                                   routing.bounds, routing.sorted, routing.active,
+                                   routing.active_count, std::min(pairs, experts), pairs,
+                                   as<bf16>(d_x), x_div, as<float>(out_mxfp8), nullptr);
         }
+        sync("mxfp8_expert_rows");
+        const auto got_bf16 = download<float>(out_bf16, std::size_t(pairs) * rows);
+        const auto got      = download<float>(out_mxfp8, std::size_t(pairs) * rows);
+        const int step      = pairs > 64 ? 13 : 1;
+        Error e;
+        std::size_t kept_wrong = 0;
+        for (int p = 0; p < pairs; ++p) {
+            if (ids[p] < 0) {
+                for (int r = 0; r < rows; ++r) {
+                    kept_wrong += got[std::size_t(p) * rows + r] != sentinel;
+                }
+                continue;
+            }
+            const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
+            const std::size_t base = std::size_t(ids[p]) * rows * k_;
+            for (int r = 0; r < rows; r += step) {
+                double sum = 0;
+                for (int j = 0; j < k_; ++j) {
+                    const std::size_t i = base + std::size_t(r) * k_ + j;
+                    sum += mxfp8_value(codes[i], scales[i / 32]) * double(__bfloat162float(xp[j]));
+                }
+                e.add(got[std::size_t(p) * rows + r], sum);
+            }
+        }
+        report(e.rel() < route.bound && kept_wrong == 0 && same_bits(got, got_bf16),
+               "mxfp8_expert_rows (" + route.schedule + ") " + std::to_string(rows) + "x" +
+                   std::to_string(k_) + ", " + std::to_string(pairs) + " pairs over " +
+                   std::to_string(experts) + " experts (x per " + (x_div == 1 ? "pair" : "token") +
+                   "): rel " + num(e.rel()) + ", " + std::to_string(kept_wrong) +
+                   " foreign rows changed, BF16 bits " +
+                   (same_bits(got, got_bf16) ? "equal" : "differ"));
     }
-    report(e.rel() < 2e-6 && kept_wrong == 0 && same_bits(got, got_bf16),
-           "mxfp8_expert_rows " + std::to_string(rows) + "x" + std::to_string(k_) + ", " +
-               std::to_string(pairs) + " pairs over " + std::to_string(experts) +
-               " experts (x per " + (x_div == 1 ? "pair" : "token") + "): rel " + num(e.rel()) +
-               ", " + std::to_string(kept_wrong) + " foreign rows changed, BF16 bits " +
-               (same_bits(got, got_bf16) ? "equal" : "differ"));
 }
 
 void elementwise_case(std::mt19937& rng) {

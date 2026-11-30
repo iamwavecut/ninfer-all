@@ -26,6 +26,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/dense_rows.h"
 
 #include <cuda_fp16.h>
 
@@ -145,8 +146,8 @@ struct LayerPlan {
                 *gate_up_scale = nullptr, *down_scale = nullptr;
     int delivery_layer = -1;
     gguf::GgmlType gate_up_type{}, down_type{};
-    bool bf16  = false; // BF16 experts (both banks), multiplied by kernels::bf16_expert_rows
-    bool mxfp8 = false; // MXFP8 experts (both banks), multiplied by kernels::mxfp8_expert_rows
+    bool bf16  = false; // BF16 experts (both banks), multiplied by ops::bf16_expert_rows
+    bool mxfp8 = false; // MXFP8 experts (both banks), multiplied by ops::mxfp8_expert_rows
     std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
     DeviceBuffer tables; // pointers: [E] gate, [E] up, [E] gate_up, [E] down
     bool gate_up_aligned16 = true, down_aligned16 = true;
@@ -2016,21 +2017,21 @@ struct Executor::Impl {
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
         if (mxfp8) {
-            kernels::mxfp8_expert_rows(tables + 2 * e, tables, 2 * width, hidden, routing.bounds,
+            ops::mxfp8_expert_rows(tables + 2 * e, tables, 2 * width, hidden, routing.bounds,
                                        routing.sorted, routing.active, routing.active_count,
-                                       max_active, x, k, gu, on);
+                                       max_active, pairs, x, k, gu, on);
             situ(gu, pairs, pair_scale, middle, on);
-            kernels::mxfp8_expert_rows(tables + 3 * e, tables + e, hidden, width, routing.bounds,
+            ops::mxfp8_expert_rows(tables + 3 * e, tables + e, hidden, width, routing.bounds,
                                        routing.sorted, routing.active, routing.active_count,
-                                       max_active, middle, 1, rows, on);
+                                       max_active, pairs, middle, 1, rows, on);
         } else {
-            kernels::bf16_expert_rows(tables + 2 * e, 2 * width, hidden, routing.bounds,
+            ops::bf16_expert_rows(tables + 2 * e, 2 * width, hidden, routing.bounds,
                                       routing.sorted, routing.active, routing.active_count,
-                                      max_active, x, k, gu, on);
+                                      max_active, pairs, x, k, gu, on);
             situ(gu, pairs, pair_scale, middle, on);
-            kernels::bf16_expert_rows(tables + 3 * e, hidden, width, routing.bounds, routing.sorted,
-                                      routing.active, routing.active_count, max_active, middle, 1,
-                                      rows, on);
+            ops::bf16_expert_rows(tables + 3 * e, hidden, width, routing.bounds, routing.sorted,
+                                      routing.active, routing.active_count, max_active, pairs,
+                                      middle, 1, rows, on);
         }
     }
 
