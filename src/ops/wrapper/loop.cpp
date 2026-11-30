@@ -78,13 +78,14 @@ void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor&
     const char* op = "lowrank_expand_add";
     require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] > 0, op,
             "up must be a contiguous FP32 [R, N] tensor, R a multiple of four up to 128");
-    const std::int64_t element = 2;
-    require(destination.data != nullptr && destination.dtype == DType::BF16 &&
+    const std::int64_t element = destination.dtype == DType::FP32 ? 4 : 2;
+    require(destination.data != nullptr &&
+                (destination.dtype == DType::BF16 || destination.dtype == DType::FP32) &&
                 destination.ne[0] == up.ne[1] && destination.ne[1] > 0 && destination.ne[2] == 1 &&
                 destination.ne[3] == 1 && destination.nb[0] == element &&
                 destination.nb[1] >= destination.ne[0] * element &&
                 destination.nb[1] % element == 0,
-            op, "destination must be a BF16 [N, T] tensor with contiguous columns");
+            op, "destination must be a BF16 or FP32 [N, T] tensor with contiguous columns");
     require(matrix(u, DType::FP32) && rank_offset >= 0 && rank_offset + up.ne[0] <= u.ne[0] &&
                 u.ne[1] == destination.ne[1],
             op, "u must be a contiguous FP32 [>= offset + R, T] tensor");

@@ -239,11 +239,12 @@ struct SequencePlanImpl {
 // head, in its logits' type, at every lane's verification columns. 0 when no head is divided.
 [[nodiscard]] std::size_t divided_head_link_bytes(const SequencePlanImpl& plan);
 
-// The int32 control block a stage boundary carries for `columns` columns: cache positions,
+// The 32-bit control block a stage boundary carries for `columns` columns: cache positions,
 // RoPE positions (three rows with multimodal RoPE), KV table rows, valid columns and the source and
-// destination state slots, each at most `columns` entries, plus alignment.
+// destination state slots, each at most `columns` entries, a loop adapter's LoopCD lane weights,
+// plus alignment.
 [[nodiscard]] inline std::uint64_t stage_control_bytes(std::uint64_t columns) noexcept {
-    return (8U * columns + 16U) * sizeof(std::int32_t);
+    return (8U * columns + 16U + kMaximumConcurrency) * sizeof(std::int32_t);
 }
 
 struct SequencePlannerImpl {

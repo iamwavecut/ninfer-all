@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
@@ -221,14 +222,14 @@ __device__ __forceinline__ void loop_lane_delta(const float* __restrict__ up, st
     for (int c = 0; c < kLoopExpandColumns; ++c) { delta[c] = warp_sum<Lanes>(delta[c]); }
 }
 
-// destination[n, t] += sum_r B[r, n] g[r] u[offset + r, t]; column t of the destination starts
-// t * stride elements in. A group of Lanes lanes per output row.
-template <int Lanes>
+// destination[n, t] += sum_r B[r, n] g[r] u[offset + r, t] (BF16, rounded once, or FP32); column t
+// of the destination starts t * stride elements in. A group of Lanes lanes per output row.
+template <int Lanes, class Out>
 __launch_bounds__(kLowRankThreads) __global__ void lowrank_expand_add_kernel(
     const float* __restrict__ u, std::int32_t u_rows, std::int32_t offset,
     const float* __restrict__ up, const float* __restrict__ pass,
     const float* __restrict__ remaining, float scale, std::int32_t rank, std::int32_t outputs,
-    std::int32_t columns, std::int64_t stride, __nv_bfloat16* __restrict__ destination) {
+    std::int32_t columns, std::int64_t stride, Out* __restrict__ destination) {
     __shared__ float u_tile[kLoopMaximumRank][kLoopExpandColumns];
     const int t0 = static_cast<int>(blockIdx.y) * kLoopExpandColumns;
     for (int i = threadIdx.x; i < rank * kLoopExpandColumns; i += blockDim.x) {
@@ -250,8 +251,12 @@ __launch_bounds__(kLowRankThreads) __global__ void lowrank_expand_add_kernel(
     for (int c = 0; c < kLoopExpandColumns; ++c) {
         const int t = t0 + c;
         if (t < columns) {
-            __nv_bfloat16& value = destination[t * stride + n];
-            value = __float2bfloat16_rn(__bfloat162float(value) + acc[c]);
+            Out& value = destination[t * stride + n];
+            if constexpr (std::is_same_v<Out, float>) {
+                value += acc[c];
+            } else {
+                value = __float2bfloat16_rn(__bfloat162float(value) + acc[c]);
+            }
         }
     }
 }

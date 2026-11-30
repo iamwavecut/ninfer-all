@@ -781,7 +781,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             // Every rank's scratch has rank 0's size, so it holds the largest share's needs.
             for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
                 plan_block(parameters.text.rank_layers[rank - 1][layer], holds_attention(rank),
-                           shares[rank], nullptr);
+                           shares[rank],
+                           loop != nullptr ? &loop->visit(rank, layer) : nullptr);
             }
         }
         // A prompt chunk projects only its last column through the head; a verify round projects

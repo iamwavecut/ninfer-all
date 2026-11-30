@@ -98,13 +98,21 @@ void lowrank_expand_add_launch(const Tensor& u, std::int32_t rank_offset, const 
     const std::int32_t rank    = up.ne[0];
     const std::int32_t outputs = up.ne[1];
     const std::int32_t columns = destination.ne[1];
-    with_lanes(rank, [&]<int Lanes>() {
-        lowrank_expand_add_kernel<Lanes><<<lane_grid(outputs, rank, columns), kLowRankThreads, 0, stream>>>(
-            f32(u), u.ne[0], rank_offset, f32(up), f32(gate.pass), f32(gate.remaining), gate.scale,
-            rank, outputs, columns,
-            destination.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
-            static_cast<__nv_bfloat16*>(destination.data));
-    });
+    const auto launch = [&]<class Out>() {
+        with_lanes(rank, [&]<int Lanes>() {
+            lowrank_expand_add_kernel<Lanes, Out>
+                <<<lane_grid(outputs, rank, columns), kLowRankThreads, 0, stream>>>(
+                    f32(u), u.ne[0], rank_offset, f32(up), f32(gate.pass), f32(gate.remaining),
+                    gate.scale, rank, outputs, columns,
+                    destination.nb[1] / static_cast<std::int64_t>(sizeof(Out)),
+                    static_cast<Out*>(destination.data));
+        });
+    };
+    if (destination.dtype == DType::FP32) {
+        launch.template operator()<float>();
+    } else {
+        launch.template operator()<__nv_bfloat16>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -509,6 +509,8 @@ private:
     // During prefill_final_batch: each column's KV table row, the lane its steering scales are read
     // from.
     const Tensor* active_column_rows_                                              = nullptr;
+    // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
+    const Tensor* active_loop_lane_omega_                                          = nullptr;
     std::int32_t rope_delta_                                                       = 0;
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;

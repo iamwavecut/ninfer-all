@@ -45,10 +45,12 @@ void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
                      cudaStream_t stream);
 
 // destination[n, t] = bf16(destination[n, t] + sum_r B[r, n] * g[r] * u[rank_offset + r, t]) for
-// B FP32 [R, N] contiguous (R a multiple of four up to 128), u FP32 [>= rank_offset + R, T] contiguous, destination BF16 [N, T]
-// with contiguous rows in each column and any column stride (rows of a wider plane); g from
-// `gate` (pass and remaining FP32 [R] or empty). Several expansions may read one u, each its own
-// rank rows. The destination is updated in place; no workspace.
+// B FP32 [R, N] contiguous (R a multiple of four up to 128), u FP32 [>= rank_offset + R, T]
+// contiguous, destination BF16 [N, T] with contiguous rows in each column and any column stride
+// (rows of a wider plane); g from `gate` (pass and remaining FP32 [R] or empty). An FP32
+// destination (a tensor-parallel rank's residual partial) takes the sum unrounded. Several
+// expansions may read one u, each its own rank rows. The destination is updated in place; no
+// workspace.
 void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                         const LowRankGate& gate, Tensor& destination, cudaStream_t stream);
 

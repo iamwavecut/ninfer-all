@@ -123,13 +123,14 @@ int run_project(std::int32_t inputs, const std::vector<std::int32_t>& ranks, std
 
 // --- lowrank_expand_add ---------------------------------------------------------------------
 
-// The destination is rows [row, row + N) of a plane of `plane_rows` rows (N when 0).
+// The destination is rows [row, row + N) of a plane of `plane_rows` rows (N when 0), BF16 or, with
+// `fp32`, an FP32 partial that takes the sum unrounded.
 int run_expand(std::int32_t outputs, std::int32_t rank, std::int32_t u_rows, std::int32_t offset,
                std::int32_t columns, bool gated, std::uint32_t seed, std::int32_t plane_rows = 0,
-               std::int32_t row = 0) {
+               std::int32_t row = 0, bool fp32 = false) {
     const std::string label = "lowrank_expand_add N=" + std::to_string(outputs) +
                               " R=" + std::to_string(rank) + " T=" + std::to_string(columns) +
-                              (gated ? " gated" : "") +
+                              (gated ? " gated" : "") + (fp32 ? " FP32" : "") +
                               (plane_rows != 0 ? " of " + std::to_string(plane_rows) : "");
     if (plane_rows == 0) { plane_rows = outputs; }
     const auto u    = uniform(std::size_t(u_rows) * columns, seed, -3.0F, 3.0F);
@@ -139,24 +140,30 @@ int run_expand(std::int32_t outputs, std::int32_t rank, std::int32_t u_rows, std
     const float scale = gated ? 2.0F : 1.5F;
     const auto dst  = uniform(std::size_t(plane_rows) * columns, seed + 4, -4.0F, 4.0F, true);
     std::vector<double> expected(dst.begin(), dst.end());
+    std::vector<double> magnitude(dst.size(), 0.0);
     for (std::int32_t t = 0; t < columns; ++t) {
         for (std::int32_t n = 0; n < outputs; ++n) {
-            double sum = 0.0;
+            double sum = 0.0, size = 0.0;
             for (std::int32_t r = 0; r < rank; ++r) {
                 const double g =
                     double(scale) * (1.0 + (gated ? double(pass[r]) + double(rem[r]) : 0.0));
-                sum += double(up[std::size_t(n) * rank + r]) * g *
-                       double(u[std::size_t(t) * u_rows + offset + r]);
+                const double term = double(up[std::size_t(n) * rank + r]) * g *
+                                    double(u[std::size_t(t) * u_rows + offset + r]);
+                sum += term;
+                size += std::abs(term);
             }
-            expected[std::size_t(t) * plane_rows + row + n] += sum;
+            const std::size_t i = std::size_t(t) * plane_rows + row + n;
+            expected[i] += sum;
+            magnitude[i] = size + std::abs(double(dst[i]));
         }
     }
     DeviceBuffer device_u = to_device_f32(u), device_up = to_device_f32(up);
     DeviceBuffer device_pass = to_device_f32(pass), device_rem = to_device_f32(rem);
-    DeviceBuffer device_dst  = to_device_bf16(dst);
+    DeviceBuffer device_dst  = fp32 ? to_device_f32(dst) : to_device_bf16(dst);
     const Tensor ut(device_u.p, DType::FP32, {u_rows, columns});
     const Tensor upt(device_up.p, DType::FP32, {rank, outputs});
-    Tensor dt = Tensor(device_dst.p, DType::BF16, {plane_rows, columns}).slice(0, row, outputs);
+    Tensor dt = Tensor(device_dst.p, fp32 ? DType::FP32 : DType::BF16, {plane_rows, columns})
+                    .slice(0, row, outputs);
     ops::LowRankGate gate{.scale = scale};
     if (gated) {
         gate.pass      = Tensor(device_pass.p, DType::FP32, {rank});
@@ -164,6 +171,9 @@ int run_expand(std::int32_t outputs, std::int32_t rank, std::int32_t u_rows, std
     }
     ops::lowrank_expand_add(ut, offset, upt, gate, dt, nullptr);
     cuda_synchronize();
+    if (fp32) {
+        return verify_sums(label, from_device_f32(device_dst, dst.size()), expected, magnitude);
+    }
     return verify_pointwise(label, from_device_bf16(device_dst, dst.size()), expected, bf16_store());
 }
 
@@ -464,6 +474,9 @@ int main() {
     failures += run_expand(5120, 4, 4, 0, 3, true, 27);
     failures += run_expand(6144, 48, 48, 0, 2, false, 28);
     failures += run_expand(5120, 128, 128, 0, 11, true, 29);
+    // A tensor-parallel rank's FP32 residual partial.
+    failures += run_expand(5120, 16, 16, 0, 9, true, 30, 0, 0, true);
+    failures += run_expand(5120, 16, 48, 32, 1, false, 31, 0, 0, true);
     for (const std::int32_t columns : {1, 9, 70}) {
         failures += run_entry(5120, 128, columns, columns != 9, 30 + columns);
         failures += run_mix(5120, 128, columns, columns != 9, 40 + columns);

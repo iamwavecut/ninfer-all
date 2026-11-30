@@ -141,9 +141,13 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
     }
     const std::uint64_t columns = shape.back();
     const bool matrix           = shape.size() == 2;
-    if (piece.ranges.empty() || (piece.cut == ParameterPiece::Cut::Rows &&
-                                 (!matrix || piece.ranges.size() != 1))) {
-        throw std::invalid_argument(name + ": a row piece takes one range of a matrix's rows");
+    if (piece.ranges.empty() || (piece.cut == ParameterPiece::Cut::Rows && !matrix)) {
+        throw std::invalid_argument(name + ": a row piece takes ranges of a matrix's rows");
+    }
+    for (std::size_t i = 1; i < piece.ranges.size(); ++i) {
+        if (piece.ranges[i].first < piece.ranges[i - 1].second) {
+            throw std::invalid_argument(name + ": a piece's ranges ascend apart");
+        }
     }
     // A matrix whose input is gathered (`input_columns`) stores its columns in gathered order: a
     // piece of logical columns [lo, hi) is the stored columns that read an element of it, and its
@@ -198,13 +202,12 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
         const std::uint64_t count = matrix ? (part.end - part.begin) / columns : part.end - part.begin;
         artifact::ObjectSelection selection;
         if (piece.cut == ParameterPiece::Cut::Rows) {
-            const auto [begin, end] = piece.ranges.front();
-            const std::uint64_t lo  = std::max(begin, logical);
-            const std::uint64_t hi  = std::min(end, logical + count);
-            if (lo < hi) {
-                selection.rows    = {{first + lo - logical, first + hi - logical}};
-                selection.columns = {{0, columns}};
+            for (const auto& [begin, end] : piece.ranges) {
+                const std::uint64_t lo = std::max(begin, logical);
+                const std::uint64_t hi = std::min(end, logical + count);
+                if (lo < hi) { selection.rows.emplace_back(first + lo - logical, first + hi - logical); }
             }
+            if (!selection.rows.empty()) { selection.columns = {{0, columns}}; }
         } else if (matrix) {
             selection.rows    = {{first, first + count}};
             selection.columns = stored_piece.ranges;
@@ -226,7 +229,7 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
     }
     artifact::Shape piece_shape;
     if (piece.cut == ParameterPiece::Cut::Rows) {
-        picked      = piece.ranges.front().second - piece.ranges.front().first;
+        for (const auto& [begin, end] : piece.ranges) { picked += end - begin; }
         piece_shape = {picked, columns};
     } else {
         for (const auto& [begin, end] : piece.ranges) { picked += end - begin; }

@@ -838,8 +838,12 @@ Parameters::Parameters(const Model& source) : model(source) {
     text.final_norm      = prepare.tensor(w.text.final_norm);
     text.rank_count = w.text.stages.stages();
     text.stage_begin.clear();
+    // With a loop adapter the layers below are its visits: a stage begins at its first layer's
+    // first visit.
+    const auto& loop_config = model.config().text.loop;
     for (std::size_t stage = 0; stage < w.text.stages.stages(); ++stage) {
-        text.stage_begin.push_back(w.text.stages.stage_begin(stage));
+        const std::uint32_t begin = w.text.stages.stage_begin(stage);
+        text.stage_begin.push_back(loop_config ? loop_config->first_visit_of(begin) : begin);
     }
     text.layers.reserve(w.text.layers.size());
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
@@ -849,6 +853,12 @@ Parameters::Parameters(const Model& source) : model(source) {
     }
     if (const auto& loop = model.config().text.loop) {
         text.loop = with_context("loop", [&] { return loop_parameters(prepare, *loop, *w.text.loop); });
+        for (std::size_t r = 0; r < w.text.rank_loop.size(); ++r) {
+            text.loop->rank_visits.push_back(
+                with_context("loop@" + std::to_string(r + 1), [&] {
+                    return loop_parameters(prepare, *loop, w.text.rank_loop[r]).visits;
+                }));
+        }
         // Every visit runs its stored layer's operands.
         std::vector<BlockParameters> stored = std::move(text.layers);
         text.layers.clear();
@@ -866,6 +876,14 @@ Parameters::Parameters(const Model& source) : model(source) {
                     with_context("text/layers/" + std::to_string(i) + "@" + std::to_string(r + 1),
                                  [&] { return prepare.rank_block(w.text.rank_layers[r][i]); }));
                 text.rank_layers[r].back().rank = r + 1;
+            }
+            if (const auto& loop = model.config().text.loop) {
+                std::vector<BlockParameters> stored = std::move(text.rank_layers[r]);
+                text.rank_layers[r].clear();
+                text.rank_layers[r].reserve(loop->visits.size());
+                for (const LoopVisit& visit : loop->visits) {
+                    text.rank_layers[r].push_back(stored.at(visit.layer));
+                }
             }
         }
     }

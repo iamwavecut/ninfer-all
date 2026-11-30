@@ -60,6 +60,25 @@ std::span<const WeightUse> LoadPlan::uses(WeightId id) const {
     return impl_->pending.at(id.index).uses;
 }
 
+namespace {
+
+// Every pass of a looping core runs on one device: a pipeline stage may begin at the core's first
+// layer or after its last, never inside it.
+void check_loop_stages(const LoopConfig& loop, const StagePlan& stages) {
+    for (std::size_t stage = 1; stage < stages.stages(); ++stage) {
+        const std::uint32_t begin = stages.stage_begin(stage);
+        if (loop.splits_core(begin)) {
+            throw std::invalid_argument(
+                "--stage-layers: stage " + std::to_string(stage) + " begins at layer " +
+                std::to_string(begin) + ", inside the loop core (layers " +
+                std::to_string(loop.core_begin) + "-" + std::to_string(loop.core_end - 1) +
+                "), whose passes run on one device");
+        }
+    }
+}
+
+} // namespace
+
 std::vector<ops::DeviceTier> rank_tiers(const DeviceContext& device) {
     std::vector<ops::DeviceTier> tiers;
     tiers.reserve(device.size());
@@ -86,8 +105,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         !std::holds_alternative<MoeConfig>(text.ffn)) {
         throw std::invalid_argument("--expert-residency host/disk requires a MoE model");
     }
-    if (options.ranks > 1 && text.loop) {
-        throw std::invalid_argument("a loop adapter runs on one device");
+    if (options.tensor_parallel && text.loop &&
+        options.tensor_attention == TensorAttention::Positions) {
+        throw std::invalid_argument(
+            "a loop adapter divides attention by KV heads: --tensor-attention heads");
     }
     if (options.ranks > 1 && options.overlay_vision()) {
         // Overlay borrows weight memory from the primary device's evictable tail; a later stage
@@ -97,9 +118,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         throw std::invalid_argument(
             "--vision-residency overlay and a multi-device --devices split cannot be combined");
     }
-    out->weights.text =
-        loading::bind_text(bindings, text, options,
-                           loading::plan_stage_plan(text.stored_layers(), options));
+    StagePlan stages = loading::plan_stage_plan(text.stored_layers(), options);
+    if (text.loop) { check_loop_stages(*text.loop, stages); }
+    out->weights.text = loading::bind_text(bindings, text, options, std::move(stages));
     if (options.overlay_vision() && !out->config.vision) {
         throw std::invalid_argument("--vision-residency overlay requires a Vision artifact");
     }
@@ -313,12 +334,21 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
     const TextWeights weights =
         loading::bind_text(bindings, text, options, StagePlan(text.stored_layers()));
 
+    // A looping core is one unit of the split: its layers' visits each hold KV or state, and
+    // every pass runs on the stage that holds it (check_loop_stages).
+    const LoopConfig* const loop = text.loop && text.loop->looping() ? &*text.loop : nullptr;
     std::vector<LayerCost> layers;
     layers.reserve(weights.layers.size());
     for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
         LayerCost cost;
         for (const WeightId id : loading::layer_weights(weights.layers[layer])) {
             cost.weight_bytes += parameter_bytes(reader, bindings, id);
+        }
+        if (weights.loop) {
+            for (const WeightId id : loading::loop_layer_weights(
+                     *weights.loop, *text.loop, static_cast<std::uint32_t>(layer))) {
+                cost.weight_bytes += parameter_bytes(reader, bindings, id);
+            }
         }
         if (text.stored_layer_type(static_cast<std::uint32_t>(layer)) == MixerKind::FullAttention &&
             text.attention) {
@@ -339,7 +369,22 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
                 dtype_size(options.gdn_state_fp16 ? DType::FP16 : DType::FP32);
             cost.state_bytes = sizing.state_slots * (conv_bytes + recurrent_bytes);
         }
+        if (loop != nullptr && layer >= loop->core_begin && layer < loop->core_end) {
+            cost.kv_bytes_per_page_group *= loop->passes;
+            cost.state_bytes *= loop->passes;
+        }
         layers.push_back(cost);
+    }
+    // The solver's units: the core's layers merged into one.
+    const std::uint32_t merged = loop != nullptr ? loop->core_layers() - 1 : 0;
+    if (loop != nullptr) {
+        LayerCost& core = layers[loop->core_begin];
+        for (std::uint32_t layer = loop->core_begin + 1; layer < loop->core_end; ++layer) {
+            core.weight_bytes += layers[layer].weight_bytes;
+            core.kv_bytes_per_page_group += layers[layer].kv_bytes_per_page_group;
+            core.state_bytes += layers[layer].state_bytes;
+        }
+        layers.erase(layers.begin() + loop->core_begin + 1, layers.begin() + loop->core_end);
     }
 
     // The head stage keeps the embedding, the head, the final norm and what drafts and Vision add,
@@ -363,13 +408,16 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
         try {
             return solve_stage_plan(layers, budgets).plan;
         } catch (const std::runtime_error&) {
-            return StagePlan::even(text.stored_layers(), free_bytes.size());
+            return StagePlan::even(static_cast<std::uint32_t>(layers.size()), free_bytes.size());
         }
     }();
     std::vector<std::uint32_t> counts;
     counts.reserve(plan.stages());
     for (std::size_t stage = 0; stage < plan.stages(); ++stage) {
-        counts.push_back(plan.stage_layers(stage));
+        // The stage holding the merged core holds its every layer.
+        const bool core = loop != nullptr && plan.stage_begin(stage) <= loop->core_begin &&
+                          loop->core_begin < plan.stage_end(stage);
+        counts.push_back(plan.stage_layers(stage) + (core ? merged : 0));
     }
     return counts;
 }

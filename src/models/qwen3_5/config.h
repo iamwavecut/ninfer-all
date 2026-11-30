@@ -121,6 +121,15 @@ struct LoopConfig {
         if (layer < core_end) { return layer + (passes - 1) * core_layers(); }
         return layer + (passes - 1) * core_layers();
     }
+    // The visit that runs stored layer `layer` first: its pass-0 visit for a core layer.
+    [[nodiscard]] std::uint32_t first_visit_of(std::uint32_t layer) const noexcept {
+        return layer < core_end ? layer : layer + (passes - 1) * core_layers();
+    }
+    // A pipeline stage that begins at stored layer `layer` would leave the looping core's passes on
+    // two devices.
+    [[nodiscard]] bool splits_core(std::uint32_t layer) const noexcept {
+        return looping() && layer > core_begin && layer < core_end;
+    }
 
 private:
     [[nodiscard]] std::uint32_t slot(std::uint32_t index) const noexcept {

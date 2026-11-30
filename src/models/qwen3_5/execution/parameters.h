@@ -127,8 +127,10 @@ struct LoopVisitParameters {
 };
 
 struct LoopParameters {
-    // One per text layer (visit).
+    // One per text layer (visit); with tensor parallelism rank 0's, and rank_visits[r - 1] rank
+    // r's, each reading its own copy of the adapter's shares.
     std::vector<LoopVisitParameters> visits;
+    std::vector<std::vector<LoopVisitParameters>> rank_visits;
     std::uint32_t passes    = 1;
     float cd_omega          = 0;
     bool cd_reference_first = false;
@@ -136,6 +138,9 @@ struct LoopParameters {
 
     // The last pass is contrasted (LoopCD-Hidden), by each lane's weight.
     [[nodiscard]] bool contrasts() const noexcept { return passes > 1 && cd_omega != 0; }
+    [[nodiscard]] const LoopVisitParameters& visit(std::size_t rank, std::size_t layer) const {
+        return rank == 0 ? visits.at(layer) : rank_visits.at(rank - 1).at(layer);
+    }
 };
 
 // A vocabulary head divided over the tensor-parallel ranks: rank r projects rows

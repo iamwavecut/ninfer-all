@@ -2416,14 +2416,19 @@ void TextContext::loop_output_update(const Tensor& input, const LoopLora& lora, 
     std::int32_t offset        = 0;
     const Tensor u = loop_project(input, std::span<const LoopLora* const>(&role, 1),
                                   std::span<std::int32_t>(&offset, 1));
-    loop_expand(u, offset, lora, lora.up, x);
+    // A tensor-parallel rank's update of its input share joins its residual partial: the sum of
+    // the ranks' parts is the whole update.
+    loop_expand(u, offset, lora, lora.up, residual_partial_ != nullptr ? *residual_partial_ : x);
 }
 
 void TextContext::loop_contrast(Tensor& x, const Tensor& reference) {
     if (io_.loop_lane_omega.data == nullptr) {
         throw std::logic_error("LoopCD-Hidden runs without its lane weights");
     }
-    ops::LoopLaneOmega omega{.lane_omega = io_.loop_lane_omega};
+    // A later pipeline stage reads its own copy of the lanes' weights.
+    ops::LoopLaneOmega omega{.lane_omega = active_loop_lane_omega_ != nullptr
+                                               ? *active_loop_lane_omega_
+                                               : io_.loop_lane_omega};
     if (active_column_rows_ != nullptr) {
         omega.rows = *active_column_rows_;
     } else {
@@ -2476,13 +2481,15 @@ void TextContext::loop_mlp(const BlockParameters& weights, Tensor& x, Phase phas
     Tensor activation = work_.alloc(DType::BF16, {inter, columns});
     ops::silu_mul(gate, up, activation, s);
     {
-        auto call      = work_.scope();
-        const Tensor v = rotated_input(activation, p.down.hadamard_signs, work_, s);
-        ops::linear_add(v, p.down.weight, x,
-                        residual_projection_policy(
-                            p.down, wide_residual_verification(phase, row_width(columns),
-                                                               row_width(columns))),
-                        work_, s);
+        auto call         = work_.scope();
+        const Tensor v    = rotated_input(activation, p.down.hadamard_signs, work_, s);
+        const auto policy = residual_projection_policy(
+            p.down, wide_residual_verification(phase, row_width(columns), row_width(columns)));
+        if (residual_partial_ != nullptr) {
+            ops::linear(v, p.down.weight, *residual_partial_, policy, work_, s);
+        } else {
+            ops::linear_add(v, p.down.weight, x, policy, work_, s);
+        }
     }
     if (const LoopLora* lora = loop_update(LoopLoraRole::MlpDown)) {
         loop_output_update(activation, *lora, x);
@@ -2639,7 +2646,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
 namespace {
 
 // The device tensors layer kernels read that live in rank 0's memory.
-constexpr std::size_t kControlTensors = 6;
+constexpr std::size_t kControlTensors = 7;
 
 // The narrowest piece a tensor-parallel prompt chunk is cut into (whole 64-column blocks): narrower
 // pieces lose more to their projections' narrower GEMMs than their exchanges' overlap gains.
@@ -2727,9 +2734,11 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
     const std::array<const Tensor**, kControlTensors> slots = {
         &active_cache_positions_,        &active_rope_positions_,
         &active_kv_table_rows_,          &active_valid_columns_,
-        &active_linear_state_source_slots_, &active_linear_state_destination_slots_};
+        &active_linear_state_source_slots_, &active_linear_state_destination_slots_,
+        &active_loop_lane_omega_};
     const std::array<const Tensor*, kControlTensors> fallback = {
-        &io_.pos, &io_.rope_pos, &io_.text_kv_table_row, nullptr, nullptr, nullptr};
+        &io_.pos, &io_.rope_pos, &io_.text_kv_table_row, nullptr, nullptr, nullptr,
+        &io_.loop_lane_omega};
     std::array<const Tensor*, kControlTensors> current{};
     std::array<std::int64_t, kControlTensors> offset{};
     std::int64_t total = 0;
@@ -2740,8 +2749,9 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
             offset[i] = -1;
             continue;
         }
-        if (source->dtype != DType::I32 || !source->is_contiguous()) {
-            throw std::logic_error("a pipeline stage control tensor is not contiguous int32");
+        if ((source->dtype != DType::I32 && source->dtype != DType::FP32) ||
+            !source->is_contiguous()) {
+            throw std::logic_error("a pipeline stage control tensor is not contiguous 32-bit");
         }
         offset[i] = total;
         total += source->numel();
@@ -2861,10 +2871,12 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     // The control tensors, packed as for pipeline stages.
     const std::array<const Tensor**, kControlTensors> slots = {
         &active_cache_positions_,           &active_rope_positions_,
-        &active_kv_table_rows_,             &active_valid_columns_,
-        &active_linear_state_source_slots_, &active_linear_state_destination_slots_};
+        &active_kv_table_rows_,          &active_valid_columns_,
+        &active_linear_state_source_slots_, &active_linear_state_destination_slots_,
+        &active_loop_lane_omega_};
     const std::array<const Tensor*, kControlTensors> fallback = {
-        &io_.pos, &io_.rope_pos, &io_.text_kv_table_row, nullptr, nullptr, nullptr};
+        &io_.pos, &io_.rope_pos, &io_.text_kv_table_row, nullptr, nullptr, nullptr,
+        &io_.loop_lane_omega};
     std::array<const Tensor*, kControlTensors> current{};
     std::array<const Tensor*, kControlTensors> sources{};
     std::array<std::int64_t, kControlTensors> offset{};
@@ -2876,8 +2888,9 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             offset[i] = -1;
             continue;
         }
-        if (sources[i]->dtype != DType::I32 || !sources[i]->is_contiguous()) {
-            throw std::logic_error("a tensor-parallel control tensor is not contiguous int32");
+        if ((sources[i]->dtype != DType::I32 && sources[i]->dtype != DType::FP32) ||
+            !sources[i]->is_contiguous()) {
+            throw std::logic_error("a tensor-parallel control tensor is not contiguous 32-bit");
         }
         offset[i] = total;
         total += sources[i]->numel();
@@ -2947,6 +2960,12 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         }
     }
 
+    // A loop adapter's visit of the running layer: each rank updates its share with its own copy.
+    const LoopParameters* const loop =
+        parameters_.text.loop && parameters_.text.loop->passes > 1 ? &*parameters_.text.loop
+                                                                   : nullptr;
+    std::uint32_t loop_layer = 0;
+
     // Issues `share` for rank `rank` on its device, against its scratch, control and replica.
     const auto on_rank = [&](std::size_t rank, const auto& share) {
         std::optional<ScopedDeviceRank> device_guard;
@@ -2957,6 +2976,10 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             arena_guard.emplace(work_, rank);
             control_guard.emplace(current, replicas[rank].control, slots);
         }
+        const LoopVisitParameters* const visit =
+            loop != nullptr ? &loop->visit(rank, loop_layer) : nullptr;
+        ScopedValue<const LoopVisitParameters*> loop_binding(
+            loop_visit_, visit != nullptr && visit->updates ? visit : nullptr);
         tensor_rank_ = rank;
         try {
             auto scope = work_.scope();
@@ -3027,7 +3050,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         parameters_.text.layers.begin(), parameters_.text.layers.end(),
         [](const BlockParameters& block) { return std::holds_alternative<DenseParameters>(block.ffn); });
     if (ph == Phase::Prefill && !Tap::enabled && dense && !positions && steering_ == nullptr &&
-        active_segments_.empty() && active_sequence_batch_ == 0 &&
+        loop == nullptr && active_segments_.empty() && active_sequence_batch_ == 0 &&
         active_causal_attention_envelope_ != nullptr && current[0] != nullptr &&
         current[0]->numel() == T && current[1] != nullptr && current[1]->numel() == T &&
         current[3] == nullptr && T >= 2 * kTensorParallelPieceColumns) {
@@ -3157,6 +3180,26 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     };
     steer_replicas(ops::SteerResidualStep::Measure, 0, -1);
 
+    // Each replica's loop pass states (run_stage_layers), in its rank's scratch for the pass.
+    struct LoopStates {
+        Tensor anchor, previous, first;
+    };
+    std::vector<LoopStates> loop_states(loop != nullptr ? ranks : 0);
+    for (std::size_t rank = 0; rank < loop_states.size(); ++rank) {
+        std::optional<ScopedArenaRank> arena_guard;
+        if (rank != 0) { arena_guard.emplace(work_, rank); }
+        const auto hidden        = dimension(config_.hidden_size);
+        loop_states[rank].anchor   = workspace::matrix(work_, DType::BF16, hidden, x.ne[1]);
+        loop_states[rank].previous = workspace::matrix(work_, DType::BF16, hidden, x.ne[1]);
+        if (loop->cd_reference_first && loop->passes >= 3) {
+            loop_states[rank].first = workspace::matrix(work_, DType::BF16, hidden, x.ne[1]);
+        }
+    }
+    const auto copy_replica = [&](const Tensor& replica, Tensor& destination) {
+        CUDA_CHECK(cudaMemcpyAsync(destination.data, replica.data, replica.bytes(),
+                                   cudaMemcpyDeviceToDevice, ctx_.stream));
+    };
+
     // The ranks holding KV heads, a prefix of the ranks, run attention; the rest wait for its sum.
     std::size_t attention_ranks = 0;
     while (attention_ranks < tp.shares.size() &&
@@ -3226,9 +3269,33 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         };
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
+        loop_layer         = layer;
         try {
             if (layer < layer_ready_.size()) {
                 CUDA_CHECK(cudaStreamWaitEvent(entry_stream, layer_ready_[layer], 0));
+            }
+            if (loop != nullptr) {
+                // Every replica enters a later pass and mixes the previous one alike.
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    on_rank(rank, [&](Tensor& replica) {
+                        const LoopVisitParameters& visit = loop->visit(rank, layer);
+                        LoopStates& states               = loop_states[rank];
+                        if (visit.anchor) { copy_replica(replica, states.anchor); }
+                        if (visit.entry) {
+                            copy_replica(replica, states.previous);
+                            const LoopEntry& entry = *visit.entry;
+                            ops::loop_entry(states.anchor, states.previous, entry.state_norm,
+                                            entry.anchor_norm, entry.down, entry.up,
+                                            entry.state_gate, entry.mix_gate, replica, work_,
+                                            ctx_.stream);
+                        }
+                        if (visit.mixer) {
+                            const LoopMixer& mixer = *visit.mixer;
+                            ops::loop_mix(replica, states.previous, mixer.norm, mixer.down,
+                                          mixer.up, mixer.kappa, mixer.gamma, work_, ctx_.stream);
+                        }
+                    });
+                }
             }
             if (kv_only_last && layer + 1 == layers) {
                 kv_only_layer([&](std::size_t rank, Tensor& replica) {
@@ -3286,6 +3353,19 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             });
             steer_replicas(ops::SteerResidualStep::Write, ffn_steering_site(layer),
                            static_cast<std::int32_t>(layer));
+            if (loop != nullptr) {
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    on_rank(rank, [&](Tensor& replica) {
+                        const LoopVisitParameters& visit = loop->visit(rank, layer);
+                        LoopStates& states               = loop_states[rank];
+                        if (visit.keep_first) { copy_replica(replica, states.first); }
+                        if (visit.contrast) {
+                            loop_contrast(replica, states.first.data != nullptr ? states.first
+                                                                                : states.previous);
+                        }
+                    });
+                }
+            }
             // Rank 0's replica is one device's residual after the layer: a masked drafter's
             // target features are tapped from it.
             if constexpr (Tap::enabled) {

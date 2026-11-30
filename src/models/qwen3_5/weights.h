@@ -190,8 +190,10 @@ struct TextWeights {
     // Which stage's device holds each whole layer. The identity mapping for one device, which is
     // what keeps every consumer a no-op there; `--devices` adds stages.
     StagePlan stages{1};
-    // The loop adapter, with TextConfig::loop. `layers` above are the stored layers then.
+    // The loop adapter, with TextConfig::loop. `layers` above are the stored layers then. With
+    // tensor parallelism rank 0's copy, and rank_loop[r - 1] rank r's (bind_loop).
     std::optional<LoopWeights> loop;
+    std::vector<LoopWeights> rank_loop;
 };
 
 struct MtpWeights {
