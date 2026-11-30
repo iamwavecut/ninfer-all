@@ -36,8 +36,8 @@ NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU perfor
 optional layer pipeline across several GPUs on Linux. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
 use the same architecture, binding and execution path.
-A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`): its core
-layers run one to eight passes a token, each pass's visits with keys, values and states of their own,
+A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`), or take one
+from an overlay file at startup (`--loop-adapter`): its core layers run one to eight passes a token, each pass's visits with keys, values and states of their own,
 with the adapter's low-rank updates and LoopCD-Hidden on the last pass. Native MoE routed experts may reside
 on the GPU, in pinned host memory, or in the artifact's files, brought into whole-layer device
 banks beside an optional persistent device cache (`--expert-residency host|disk`). Router and

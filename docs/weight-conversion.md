@@ -243,13 +243,19 @@ looped Qwen3.8-27B adapter ([a loop adapter](#a-loop-adapter)).
 
 ### A loop adapter
 
-A Qwen3.5-core dense model takes a recurrent-depth loop adapter as its `loop` component:
-`--components ...,loop --source loop=ADAPTER.safetensors` stores the adapter's tensors as
-published (FP32), with its metadata from the `.json` of the same name beside it, and the
-loader checks them against the model's geometry. `--mtp-hidden pre_norm` marks an MTP head that
-reads the last layer's residual before the final norm, as the Looped-Qwen3.8-27B release's
-calibrated head does (`--source mtp=model-mtp.safetensors`); the default, `final_norm`, is the base
-releases'. Commands and the published artifacts: [Looped Qwen3.8-27B](looped-qwen.md#converting).
+A Qwen3.5-core dense model takes a recurrent-depth loop adapter as an overlay, an artifact of its
+own that the engine attaches to the model's artifact (`--loop-adapter`): `--recipe loop_adapter
+--components loop --source loop=ADAPTER.safetensors` stores the adapter's tensors as published
+(FP32), with its metadata from the `.json` of the same name beside it; `--model` names the base
+checkpoint, whose config gives the widths, and none of its weights is written. `--components
+loop,mtp` adds an MTP head (`--source mtp=HEAD.safetensors`, its projections Q8), which then
+replaces the model's own. An overlay's metadata says `overlay: true`; its components target the
+base artifact's `text`, and the loader checks the adapter against that artifact's geometry.
+`--components ...,loop` beside `text` bakes the adapter into the model's artifact instead.
+`--mtp-hidden pre_norm` marks an MTP head that reads the last layer's residual before the final
+norm, as the Looped-Qwen3.8-27B release's calibrated head does (`--source
+mtp=model-mtp.safetensors`); the default, `final_norm`, is the base releases'. Commands and the
+published adapter: [Looped Qwen3.8-27B](looped-qwen.md#converting).
 
 ### A mixed-precision Qwen3.8-27B GGUF
 
