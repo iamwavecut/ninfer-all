@@ -34,7 +34,9 @@ states of their own: 64 + 16 (T - 1) visits, 96 at `T = 3`, so a token keeps 24 
 keys and values instead of 16 and a sequence 36 Gated DeltaNet states instead of 12. The visits
 alias the stored layers' weights; the context cache, checkpoints, CUDA Graphs, pipeline stages and
 tensor parallelism all work per visit. The adapter's matrices stay FP32; the low-rank products
-accumulate in FP32 and add into the BF16 planes they update with one rounding.
+accumulate in FP32 and add into the BF16 planes they update with one rounding. In a CUDA Graph each
+product `A x` runs beside the base projection that reads the same input, and the update lands once
+both are done.
 
 ## The published adapter
 
@@ -227,23 +229,25 @@ Blackwell, November 30, 2026:
 | Ternary Bonsai 2.5 PQ2_0 | 2.060262 | identical | identical: 404, 203.2 tok/s |
 | Ternary Bonsai 2 | 1.876473 | identical | identical: 363, 218.7 tok/s |
 
-The measurements that follow ran with the adapter baked into the base artifacts.
+The speed table, the comparison with the release's vLLM plugin and the AIME runs under the release's
+protocol ran with the overlay; the other measurements ran with the adapter baked into the base
+artifacts, which gives the same values.
 
 ### Speed
 
-| Official artifact with the adapter, code prompt, 384 tokens | Decode, tok/s | Tokens a round |
+| Official artifact with the overlay, code prompt, 384 tokens | Decode, tok/s | Tokens a round |
 |---|---:|---:|
-| `T = 1` | 54.2 | |
-| `T = 3` | 34.1 | |
-| `T = 3`, Qwen3.8-27B's MTP head, 3 drafts | 93.7 | 3.17 |
-| `T = 3`, the calibrated MTP head, 3 drafts | 89.3 | 3.02 |
-| `T = 3`, DFlash2, 7 drafts | 129.1 | 4.56 |
-| `T = 1`, DFlash2, 7 drafts | 185.8 | 4.16 |
+| `T = 1` | 88.4 | |
+| `T = 3` | 55.0 | |
+| `T = 3`, Qwen3.8-27B's MTP head, 3 drafts | 154.5 | 3.27 |
+| `T = 3`, DFlash2, 7 drafts | 241.4 | 5.47 |
+| `T = 1`, DFlash2, 7 drafts | 356.1 | 4.97 |
 
-One run each on an RTX 4090 (450 W, PCIe 4.0 x16), greedy, thinking off, a CUDA 13.4.3 build for
-`75;80;86;89;120a`, November 30, 2026. `T = 3` decodes at 0.63 times `T = 1`; the visit count alone
-bounds it at 0.67 (64 of 96 visits), and the entry, mixers and low-rank updates take the rest.
-Bonsai 2 with the adapter decodes at 59.1 tok/s at `T = 3` and 158.1 to 196.8 with ProCreations' DFlash2.
+RTX PRO 6000 Blackwell Workstation Edition (600 W), greedy, thinking off, a CUDA 13.4 build,
+November 30, 2026; `T = 1` and `T = 3` three runs each, within 0.1 tok/s, the drafters one run.
+`T = 3` decodes at 0.62 times `T = 1`; the visit count alone bounds it at 0.67 (64 of 96 visits), and
+the entry, mixers and low-rank updates take the rest. With the low-rank products in line instead of
+beside their projections, `T = 3` decodes at 52.5 tok/s, 148.8 with MTP and 231.2 with DFlash2.
 
 ### Against the release's vLLM plugin
 
@@ -305,6 +309,27 @@ tokens; the adapter's release reports 73.3% for the base model and 90.0% for `T 
 the same cap, one run of its own harness. On Bonsai
 2.5 it solves the same 20 with 6% fewer tokens. With one sample a problem, each problem is 3.3
 points.
+
+### AIME 2025 under the release's protocol
+
+The release's own AIME 2025 harness (`scripts/vllm_eval_grid.py` and `scripts/eval_public_coding.py`
+at `7c8cecca`: its prompt, reasoning effort `xhigh`, temperature 1.0, top-p 0.95, top-k 20, at most
+24,576 output tokens, seed 42 + i, its grader), all 30 problems once on one RTX PRO 6000 Blackwell
+Workstation Edition (600 W), November 30, 2026: the release's vLLM plugin over the BF16 checkpoint,
+all 30 at once, and NInfer with the official Q4/Q5 artifact and the overlay through `ninfer-serve`,
+eight requests at once with DFlash2's seven drafts:
+
+| Engine, weights and arm | Score | Output tokens, mean (median) | At the cap | Wall time |
+|---|---:|---:|---:|---:|
+| vLLM plugin, BF16, `T = 3` with LoopCD | 24/30 (80.0%) | 9,254 (5,670) | 6 | 1,518 s |
+| NInfer, Q4/Q5 with the overlay, `T = 3` with LoopCD | 24/30 (80.0%) | 9,471 (7,745) | 4 | 752 s |
+| vLLM plugin, BF16, `T = 1` | 22/30 (73.3%) | 14,138 (16,774) | 11 | 1,081 s |
+| NInfer, Q4/Q5, `T = 1` | 21/30 (70.0%) | 13,520 (14,940) | 9 | 596 s |
+
+At `T = 3` the two engines solve 21 problems in common and three others each; at `T = 1`, 19 in
+common, three others in vLLM and two in NInfer. The release reports 22 and 27 with this harness;
+its own plugin gives 22 and 24 here, so the loop gains two to three problems in both engines and
+neither run reproduces the release's 27.
 
 ### Several GPUs
 
