@@ -573,7 +573,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             dspine::Target target{
                 .hidden = config.hidden_size,
                 .vocab  = config.vocab_size,
-                .layers = config.num_hidden_layers,
+                .layers = config.stored_layers(),
                 .domain = static_cast<std::int32_t>(
                     parameters.model.resources().public_token_count),
                 .logits = execution::target_logits_dtype(text.output_head),
