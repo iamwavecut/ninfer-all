@@ -28,7 +28,6 @@ inline constexpr std::string_view kInklingText      = "<|content_text|>";
 inline constexpr std::string_view kInklingToolError = "<|content_tool_error|>";
 inline constexpr std::string_view kInklingToolText  = "<|content_invoke_tool_text|>";
 inline constexpr std::string_view kInklingCallOpen  = "<|content_invoke_tool_json|>";
-inline constexpr std::string_view kInklingToolJsonEnd = "<|end_tool_json|>";
 inline constexpr std::string_view kInklingEnd       = "<|end_message|>";
 
 // The block markers, single tokens of Inkling's vocabulary; -1 where the vocabulary lacks one.
@@ -89,6 +88,12 @@ private:
 // names the function the prompt opened, which the JSON has to name too.
 [[nodiscard]] bool parse_inkling_call(std::string_view region, std::string_view forced,
                                       GeneratedToolCall& out);
+
+// parse_inkling_call for a call the model closed with `<|end_message|>`: a JSON whose last value is
+// whole but which lacks the closers of the objects and arrays around it is read with them appended
+// (`repaired`). Anything else, a call ending inside a value included, reads only as it was written.
+[[nodiscard]] bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
+                                             GeneratedToolCall& out, bool& repaired);
 
 // Grammars of Inkling's calls, XGrammar structural-tag formats. Every JSON call block
 // (`<|content_invoke_tool_json|>` to `<|end_message|>`) holds `{"name":NAME,"args":{...}}` for a
