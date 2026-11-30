@@ -75,7 +75,8 @@ ninfer::EngineOptions engine_options(const Configuration& configuration) {
     // The shared KV pool: one request's context, four with the group rows.
     options.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(configuration.group ? 8192 : 2048);
     options.prefill_chunk   = 512;
-    options.use_cuda_graph  = configuration.cuda_graph;
+    options.cuda_graph_mode =
+        configuration.cuda_graph ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
     options.max_concurrency = configuration.group ? 4 : 1;
     if (configuration.overlay) {
         options.loop_depth.adapter = std::getenv("NINFER_TEST_LOOP_ADAPTER");
