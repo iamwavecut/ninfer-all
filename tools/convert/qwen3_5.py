@@ -770,6 +770,22 @@ class _Builder:
         else:
             self.dense(prefix, source_prefix, store, h, config["intermediate_size"])
 
+    def mtp(self, head, config, *, companion):
+        """The MTP head from `head`: the base checkpoint's, or a separately published one
+        (`companion`), whose norms may be stored as gains."""
+        h = config["hidden_size"]
+        self.add("mtp/input_projection", head, "mtp.fc.weight", (h, 2 * h),
+                 inputs=("mtp/stem_input",))
+        for role, field in (
+            ("embedding_norm", "pre_fc_norm_embedding"),
+            ("hidden_norm", "pre_fc_norm_hidden"),
+            ("final_norm", "norm"),
+        ):
+            self.add("mtp/" + role, head, "mtp." + field + ".weight", (h,))
+        self.block("mtp/layers/0/", "mtp.layers.0.", head, config, "full_attention")
+        if companion:
+            _offset_gain_norms(self.model, head, "mtp/")
+
     def loop(self, store, config, target):
         """A loop adapter's parameters, FP32 as stored: the workspace entry, each core layer's
         cross-pass mixer and per-pass LoRA, and the coda layers' LoRA. Every adapter tensor maps to
@@ -1090,16 +1106,17 @@ def build_model(
 ) -> Model:
     """`loop_metadata` is the loop adapter's metadata (component `loop`, from companions["loop"]);
     `mtp_hidden` is the hidden state the MTP head reads: the final-normed state the base release's
-    head reads, or `pre_norm`, the last layer's residual (a head calibrated on it)."""
+    head reads, or `pre_norm`, the last layer's residual (a head calibrated on it).
+
+    Components without `text` (`loop`, optionally with `mtp`) form a loop adapter overlay: the
+    engine attaches it to an artifact of the base model (--loop-adapter), whose `text` the
+    components target and whose components of the same names they replace."""
     selected = set(components)
-    if "text" not in selected or selected - {
-        "text",
-        "vision",
-        "mtp",
-        "dflash",
-        "dflash2",
-        "loop",
-    }:
+    overlay = "text" not in selected
+    if overlay:
+        if "loop" not in selected or selected - {"loop", "mtp"}:
+            raise ValueError("a loop adapter overlay selects loop, optionally with mtp")
+    elif selected - {"text", "vision", "mtp", "dflash", "dflash2", "loop"}:
         raise ValueError("select text and supported optional components")
     if mtp_hidden not in ("final_norm", "pre_norm") or (
         mtp_hidden != "final_norm" and "mtp" not in selected
@@ -1107,7 +1124,7 @@ def build_model(
         raise ValueError("mtp_hidden is final_norm or pre_norm, and pre_norm requires mtp")
     companions = {} if companions is None else companions
     config = text_config(base.config, mtp="mtp" in selected)
-    records = {"text": {"config": config}}
+    records = {} if overlay else {"text": {"config": config}}
     if "loop" in selected:
         if "loop" not in companions or loop_metadata is None:
             raise ValueError("selected loop requires its adapter source and metadata")
@@ -1130,6 +1147,16 @@ def build_model(
                 "config": draft_config(companions[backend].config, config, backend),
                 "target": "text",
             }
+    h, r = config["hidden_size"], config["vocab_size"]
+    if overlay:
+        if resource_overrides:
+            raise ValueError("a loop adapter overlay has no frontend resources")
+        model = Model(records, overlay_target=config)
+        builder = _Builder(model)
+        if "mtp" in selected:
+            builder.mtp(companions.get("mtp", base), config, companion="mtp" in companions)
+        builder.loop(companions["loop"], records["loop"]["config"], config)
+        return model
     refs, resources, count, special = load_resources(
         base.root,
         vocab_size=config["vocab_size"],
@@ -1142,7 +1169,6 @@ def build_model(
         records, resources=resources, token_count=count, special_token_ids=special
     )
     builder = _Builder(model)
-    h, r = config["hidden_size"], config["vocab_size"]
     text_prefix = "model.language_model." if "text_config" in base.config else "model."
     builder.add(
         "text/token_embedding", base, text_prefix + "embed_tokens.weight", (r, h)
@@ -1162,23 +1188,7 @@ def build_model(
             f"text/layers/{i}/", text_prefix + f"layers.{i}.", base, config, kind
         )
     if "mtp" in selected:
-        head = companions.get("mtp", base)
-        builder.add(
-            "mtp/input_projection",
-            head,
-            "mtp.fc.weight",
-            (h, 2 * h),
-            inputs=("mtp/stem_input",),
-        )
-        for role, field in (
-            ("embedding_norm", "pre_fc_norm_embedding"),
-            ("hidden_norm", "pre_fc_norm_hidden"),
-            ("final_norm", "norm"),
-        ):
-            builder.add("mtp/" + role, head, "mtp." + field + ".weight", (h,))
-        builder.block("mtp/layers/0/", "mtp.layers.0.", head, config, "full_attention")
-        if "mtp" in companions:
-            _offset_gain_norms(model, companions["mtp"], "mtp/")
+        builder.mtp(companions.get("mtp", base), config, companion="mtp" in companions)
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
     if "loop" in selected:

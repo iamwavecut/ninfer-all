@@ -80,7 +80,7 @@ struct Options {
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
-    ninfer::LoopDepthOptions loop_depth; // a loop adapter: --loop-passes, --loop-cd-*
+    ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
     // FP8 E4M3 KV attention has no SM86 implementation, so the upstream default would fail at
     // engine construction on this fork. INT8 group-64 is the qualified quantized profile here.
@@ -138,8 +138,8 @@ std::string usage_text() {
            "       [--iq1m-experts matrix|vector]\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
-           "       [--loop-passes N] [--loop-cd-omega X|auto] [--loop-cd-ref prev|first]\n"
-           "                                (a loop adapter; LoopCD-Hidden scores every token)\n"
+           "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
+           "       [--loop-cd-ref prev|first]   (LoopCD-Hidden scores every token)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
            "[--output "
            "<directory>]\n"
@@ -731,6 +731,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(kv)},
           {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
+          {"loop_adapter", options.loop_depth.adapter.empty()
+                               ? nlohmann::json(nullptr)
+                               : nlohmann::json(options.loop_depth.adapter.string())},
           {"loop_passes", options.loop_depth.passes},
           {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
                                                          : nlohmann::json("auto")},
@@ -807,6 +810,11 @@ int main(int argc, char** argv) {
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
         options.artifact = ninfer::product::hub::resolve_artifact(
             options.artifact.string(), [&](const std::string& line) { logger->info("{}", line); });
+        if (!options.loop_depth.adapter.empty()) {
+            options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                options.loop_depth.adapter.string(),
+                [&](const std::string& line) { logger->info("{}", line); });
+        }
         return run(options, logger, startup_log, logging.terminal_progress());
     } catch (const std::exception& error) {
         logging.terminal_progress()->clear();

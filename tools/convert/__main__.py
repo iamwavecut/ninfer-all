@@ -200,7 +200,8 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         help="comma-separated text,vision,mtp,dflash,dflash2,loop (default text; loop from "
-        "--source loop=ADAPTER.safetensors); for "
+        "--source loop=ADAPTER.safetensors), or loop[,mtp] alone for a loop adapter overlay "
+        "(recipe loop_adapter; the engine attaches it with --loop-adapter); for "
         "Qwen3.8-Flash-Next text,ngram (the default: the model with its n-gram table), text (the "
         "model alone, its table read from a table artifact at run time) or ngram (that table "
         "artifact), and vision or mtp (from --source mtp=MTP.gguf or an HF safetensors subset) beside text; "
@@ -527,6 +528,8 @@ def main(argv=None):
             **({"layers": args.layers} if flash_next else {}),
             **loop_options,
         )
+        if model.overlay and args.proposal:
+            raise ValueError("--proposal belongs to the text component, which an overlay lacks")
         recipe = Recipe(model)
         if args.recipe == "qwen3_8_flash_next_gguf_preserve":
             _function(args.recipe)(model, recipe, sources, compat_bf16=args.compat_bf16)

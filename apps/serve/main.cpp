@@ -264,6 +264,11 @@ int main(int argc, char** argv) {
         try {
             options.artifact_path = ninfer::product::hub::resolve_artifact(
                 options.artifact_path, [&](const std::string& line) { logger->info("{}", line); });
+            if (!options.loop_depth.adapter.empty()) {
+                options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                    options.loop_depth.adapter.string(),
+                    [&](const std::string& line) { logger->info("{}", line); });
+            }
         } catch (const std::exception& exception) {
             logger->error("{}", exception.what());
             return 1;

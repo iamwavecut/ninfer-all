@@ -235,6 +235,15 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    if (!options.loop_depth.adapter.empty()) {
+        const auto& adapter     = options.loop_depth.adapter;
+        const auto adapter_size = std::filesystem::file_size(adapter, error);
+        const auto adapter_time = std::filesystem::last_write_time(adapter, error);
+        out += ";loop_adapter=" + std::filesystem::absolute(adapter).string() + "," +
+               std::to_string(error ? 0U : adapter_size) + "," +
+               std::to_string(
+                   error ? 0LL : static_cast<long long>(adapter_time.time_since_epoch().count()));
+    }
     if (!options.loop_depth.defaulted()) {
         out += ";loop=" + std::to_string(options.loop_depth.passes) + "," +
                (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
@@ -816,7 +825,12 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     // Shared so a suspendable model can keep its files open and upload the weights again on resume.
-    const auto retained_reader = std::make_shared<artifact::Reader>(options.artifact_path);
+    // A loop adapter overlay joins the artifact's directory: its components replace the
+    // artifact's of the same names (artifact::Reader).
+    std::vector<std::filesystem::path> overlays;
+    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    const auto retained_reader =
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it

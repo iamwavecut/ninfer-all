@@ -593,3 +593,86 @@ def test_loop_adapter_refuses_foreign_tensors_and_metadata(tmp_path):
                                 loop_metadata=_loop_metadata(**change))
         with pytest.raises(ValueError, match="pre_norm requires mtp"):
             build_model(source, mtp_hidden="pre_norm")
+
+
+def _mtp_head():
+    """A full-attention MTP head over _loop_config()'s text widths."""
+    h, q, kv, inter = 16, 2 * 2 * 8, 8, 24
+    shapes = {"mtp.fc.weight": (h, 2 * h), "mtp.pre_fc_norm_embedding.weight": (h,),
+              "mtp.pre_fc_norm_hidden.weight": (h,), "mtp.norm.weight": (h,),
+              "mtp.layers.0.input_layernorm.weight": (h,),
+              "mtp.layers.0.post_attention_layernorm.weight": (h,),
+              "mtp.layers.0.self_attn.q_proj.weight": (q, h),
+              "mtp.layers.0.self_attn.k_proj.weight": (kv, h),
+              "mtp.layers.0.self_attn.v_proj.weight": (kv, h),
+              "mtp.layers.0.self_attn.o_proj.weight": (h, 16),
+              "mtp.layers.0.self_attn.q_norm.weight": (8,),
+              "mtp.layers.0.self_attn.k_norm.weight": (8,),
+              "mtp.layers.0.mlp.gate_proj.weight": (inter, h),
+              "mtp.layers.0.mlp.up_proj.weight": (inter, h),
+              "mtp.layers.0.mlp.down_proj.weight": (h, inter)}
+    return {name: (torch.arange(torch.Size(shape).numel()).float() * 0.37 + index).sin()
+            .reshape(shape) for index, (name, shape) in enumerate(sorted(shapes.items()))}
+
+
+def test_loop_adapter_overlay_holds_only_its_components(tmp_path):
+    from tools.artifact.codecs.direct import decode_direct
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import ArtifactError, binding_parts, parse_directory
+    from tools.convert.official_recipes import RECIPES
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+
+    tensors = _loop_tensors()
+    save_file(tensors, tmp_path / "adapter.safetensors")
+    save_file(_mtp_head(), tmp_path / "head.safetensors")
+    output = tmp_path / "adapter.ninfer"
+    with (_checkpoint(tmp_path / "source", _loop_config(), {}) as source,
+          SafetensorsSource(tmp_path / "adapter.safetensors") as loop,
+          SafetensorsSource(tmp_path / "head.safetensors") as head):
+        model = build_model(source, components=("loop", "mtp"),
+                            companions={"loop": loop, "mtp": head},
+                            loop_metadata=_loop_metadata(), mtp_hidden="pre_norm")
+        assert model.overlay and set(model.components) == {"loop", "mtp"}
+        assert all(c["target"] == "text" for c in model.components.values())
+        assert all(name.startswith(("loop/", "mtp/")) for name in model.parameters)
+        assert not model.resources
+        recipe = Recipe(model)
+        RECIPES["loop_adapter"](model, recipe, {})
+        convert(model, recipe, output, device="cpu", rows_per_chunk=4)
+        with pytest.raises(ValueError, match="selects loop"):
+            build_model(source, components=("mtp",))
+        with pytest.raises(ValueError, match="no frontend resources"):
+            build_model(source, components=("loop",), companions={"loop": loop},
+                        loop_metadata=_loop_metadata(), resource_overrides={"tokenizer.json": "x"})
+        text = build_model(source)
+        with pytest.raises(ValueError, match="loop_adapter converts"):
+            RECIPES["loop_adapter"](text, Recipe(text), {})
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        assert directory.metadata["overlay"] is True and len(directory.files) == 1
+        assert set(directory.components) == {"loop", "mtp"}
+        assert directory.components["mtp"]["config"]["hidden_input"] == "pre_norm"
+        assert all(name.startswith(("loop/", "mtp/")) for name in directory.bindings)
+
+        def stored(name):
+            (parent, begin, end), = binding_parts(directory.bindings[name], artifact.by_id)
+            return artifact.object(parent), begin, end
+
+        assert stored("mtp/input_projection")[0].format == "q8_g32_fp16"
+        obj, begin, end = stored("loop/entry/down")
+        assert obj.format == "fp32"
+        value = decode_direct(artifact.read_object(obj.id), "fp32", obj.shape).flatten()
+        assert torch.equal(value[begin:end].reshape(8, 32), tensors["workspace_entry.entry_a"])
+        raw = directory.to_json()
+    for change, message in (
+        (lambda d: d["components"]["loop"].update(target="mtp"), "targets a base component"),
+        (lambda d: d["components"]["loop"].pop("target"), "needs a target"),
+        (lambda d: d["bindings"].update({"text/extra": d["bindings"]["loop/entry/down"]}),
+         "outside the overlay"),
+        (lambda d: d["metadata"].update(overlay="yes"), "must be a boolean"),
+    ):
+        bad = deepcopy(raw)
+        change(bad)
+        with pytest.raises(ArtifactError, match=message):
+            parse_directory(bad, entry_name=output.name)
