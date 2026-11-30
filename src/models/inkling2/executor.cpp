@@ -1631,7 +1631,8 @@ struct Executor::Impl {
     // Without graphs the device still keeps room for the kernels CUDA loads at their first
     // launch (lazy module loading): a prompt or reply reaches kernels that startup never
     // launched, and with every byte given to the expert cache that load fails ("out of memory").
-    static constexpr std::size_t kKernelReserve = std::size_t(64) << 20;
+    // Inkling 2's first 2048-token prompt loaded 72 MiB of them on an RTX 5070 (sm_120a).
+    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
 
     // What the device keeps free beside the planned memory: the CUDA graphs' reserve where this run
     // captures them (graphs are off for --no-cuda-graph), else the kernels' reserve.
