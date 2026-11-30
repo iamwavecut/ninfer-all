@@ -124,8 +124,44 @@ bool InklingMarkers::content(std::int32_t token) const noexcept {
            token == call;
 }
 
-bool parse_inkling_call(std::string_view region, std::string_view forced, GeneratedToolCall& out) {
-    const nlohmann::ordered_json call = nlohmann::ordered_json::parse(region, nullptr, false);
+
+// Scans `region` outside JSON string literals (respecting \" and \\ escapes) and returns the
+// unclosed closing tokens on a LIFO stack: '}' or ']'. Returns false if the payload is genuinely
+// malformed (a closing token with no matching opener, or an unterminated string).
+bool unclosed_stack(std::string_view region, std::vector<char>& stack) {
+    stack.clear();
+    bool in_string = false;
+    bool escape    = false;
+    for (const char c : region) {
+        if (escape) { escape = false; continue; }
+        if (in_string) {
+            if (c == '\\') { escape = true; }
+            else if (c == '"') { in_string = false; }
+            continue;
+        }
+        if (c == '"') { in_string = true; }
+        else if (c == '{') { stack.push_back('}'); }
+        else if (c == '[') { stack.push_back(']'); }
+        else if (c == '}' || c == ']') {
+            if (stack.empty() || stack.back() != c) { return false; }
+            stack.pop_back();
+        }
+    }
+    if (in_string) { return false; }
+    return true;
+}
+
+// Appends the missing closing tokens for an unclosed payload and returns the repaired JSON.
+std::string repair_json(std::string_view region) {
+    std::vector<char> stack;
+    if (!unclosed_stack(region, stack)) { return std::string(region); }
+    std::string out(region);
+    while (!stack.empty()) { out.push_back(stack.back()); stack.pop_back(); }
+    return out;
+}
+
+bool parse_call_object(const nlohmann::ordered_json& call, std::string_view forced,
+                       GeneratedToolCall& out) {
     if (call.is_discarded() || !call.is_object()) { return false; }
     const auto name = call.find("name");
     if (name == call.end() || !name->is_string() || name->get_ref<const std::string&>().empty()) {
@@ -141,6 +177,17 @@ bool parse_inkling_call(std::string_view region, std::string_view forced, Genera
                             .arguments_json = arguments == call.end() ? std::string("{}")
                                                                       : arguments->dump()};
     return true;
+}
+
+bool parse_inkling_call(std::string_view region, std::string_view forced, GeneratedToolCall& out) {
+    nlohmann::ordered_json call = nlohmann::ordered_json::parse(region, nullptr, false);
+    if (parse_call_object(call, forced, out)) { return true; }
+    // The model occasionally drops trailing closing braces before the message ends: replay the
+    // missing closing tokens and retry once.
+    const std::string repaired = repair_json(region);
+    if (repaired == region) { return false; }
+    call = nlohmann::ordered_json::parse(repaired, nullptr, false);
+    return parse_call_object(call, forced, out);
 }
 
 InklingToolCallDecoder::InklingToolCallDecoder(
@@ -171,15 +218,26 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
             diagnostics_.marker_seen = true;
             region_.clear();
         }
-        const std::size_t close = pending_.find(kInklingEnd);
-        if (close == std::string::npos) {
-            const std::size_t hold = partial_suffix(pending_, kInklingEnd);
+        const std::size_t end_at = pending_.find(kInklingEnd);
+        const std::size_t json_end_at = pending_.find(kInklingToolJsonEnd);
+        if (end_at == std::string::npos && json_end_at == std::string::npos) {
+            const std::size_t hold = std::max(partial_suffix(pending_, kInklingEnd),
+                                              partial_suffix(pending_, kInklingToolJsonEnd));
             region_.append(pending_, 0, pending_.size() - hold);
             pending_.erase(0, pending_.size() - hold);
             return published;
         }
+        std::string_view close_marker;
+        std::size_t close;
+        if (json_end_at == std::string::npos || (end_at != std::string::npos && end_at < json_end_at)) {
+            close = end_at;
+            close_marker = kInklingEnd;
+        } else {
+            close = json_end_at;
+            close_marker = kInklingToolJsonEnd;
+        }
         region_.append(pending_, 0, close);
-        pending_.erase(0, close + kInklingEnd.size());
+        pending_.erase(0, close + close_marker.size());
         in_call_ = false;
         GeneratedToolCall call;
         if (parse_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call)) {
@@ -190,7 +248,7 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
             // Only what the model produced: a forced call's opener came from the prompt.
             if (!forced_) { published.append(kInklingCallOpen); }
             published.append(region_);
-            published.append(kInklingEnd);
+            published.append(close_marker);
         }
         region_.clear();
         forced_ = false;
