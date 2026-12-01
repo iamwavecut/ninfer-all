@@ -30,6 +30,13 @@ The combine-loop barrier in `fattn-mma-f16.cuh` includes the exact condition fro
 [`1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3`](https://github.com/ggml-org/llama.cpp/commit/1bb2b9fcbe85c35c4e3b787e1c868ef05ca702f3)
 (PR #30103). It synchronizes before reusing the shared combine tile when
 `nbatch_combine != DKQ/2`, including the Turing 512-wide 16/32-column configurations.
+Outside the sparse form, the kernel's `KV_max` argument holds a window per query tile,
+`{first key block, block count}` (`FlashAttentionArgs::windows`, derived from the mask by
+`flash_attention_windows`): the tile runs that many key blocks from the first one, past the last
+block from block 0 again, so a sliding window's staging ring skips the blocks no row of the tile
+sees even where the window wraps around the ring. `flash_attn_ext_f16_process_tile` maps its block
+counter through the shift and `flash_attn_ext_f16_iter` takes the next block's index for the
+multi-stage preload.
 
 The local MMQ writeback supports BF16 Store and Accumulate. Split stream-K tiles retain FP32
 partials and the existing summation order, adding the residual before one final BF16 rounding.

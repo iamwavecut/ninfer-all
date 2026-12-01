@@ -1111,6 +1111,8 @@ struct Executor::Impl {
         add(t * h * 4);              // router input
         add(t * width * 2);          // middle
         add(t * std::size_t(prefill_ring) * 2); // sliding-window mask
+        add(t * 2 * 4);                          // its attention windows
+        add(t * 2 * 4);                          // the full-attention mask's windows
         add(gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, int(t)));
         add(std::size_t(kHeadRows) * vocab * 4); // head FP32 plane
         add(kHeadRows * h * 2);
@@ -1997,11 +1999,14 @@ struct Executor::Impl {
                                     window, stream, nullptr, 0);
                 kernels::build_mask(mask_full, t, piece.full_slots, int(piece.first), 0, 0, stream,
                                     nullptr, 0);
+                const Windows windows = attention_windows(std::span<const PassPiece>(&piece, 1),
+                                                          t, mask_ring, mask_full);
                 Tensor x(rows + std::size_t(row) * hidden, DType::BF16, {hidden, t});
                 Q8Act none;
                 (void)run_block(li, std::span<const PassPiece>(&piece, 1), t,
                                 h + std::size_t(row) * hidden, x, q8 ? tail_q : none, q8,
-                                mask_ring, mask_full, t, d_pos + row, piece.logit_rows == 0,
+                                mask_ring, mask_full, windows, t, d_pos + row,
+                                piece.logit_rows == 0,
                                 false, false, false, 0, 0, 0);
             }
         }
@@ -2022,8 +2027,31 @@ struct Executor::Impl {
     // piece, then the rest over every row (block_tail), and the drafter's taps of rows
     // [tap_first, tap_first + tap_rows). False when it was a last full block that only wrote its
     // keys and values (`kv_only`, no logits, and no drafter tap of its output).
+    // The attention windows of a pass's masks (gguf::flash_attention_windows), each piece's at
+    // twice its first row: the sliding ring's and the full-attention prefix's.
+    struct Windows {
+        int* ring = nullptr;
+        int* full = nullptr;
+    };
+
+    Windows attention_windows(std::span<const PassPiece> pieces, int t, const __half* mask_ring,
+                              const __half* mask_full) {
+        Windows w;
+        w.ring = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
+        w.full = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
+        for (const PassPiece& pc : pieces) {
+            gguf::flash_attention_windows(head_dim, mask_ring + std::size_t(pc.row) * prefill_ring,
+                                          prefill_ring, pc.t, prefill_ring,
+                                          w.ring + 2 * std::size_t(pc.row), stream);
+            gguf::flash_attention_windows(head_dim, mask_full + pc.mask_at, pc.full_slots, pc.t,
+                                          pc.full_slots, w.full + 2 * std::size_t(pc.row), stream);
+        }
+        return w;
+    }
+
     bool run_block(std::size_t li, std::span<const PassPiece> pieces, int t, float* h, Tensor& x,
-                   Q8Act& xq, bool q8, __half* mask_ring, __half* mask_full, int widest,
+                   Q8Act& xq, bool q8, __half* mask_ring, __half* mask_full,
+                   const Windows& windows, int widest,
                    const std::int32_t* d_pos, bool kv_only, bool last_tap, bool branching,
                    bool several, std::uint32_t shared, int tap_first, int tap_rows) {
         const int q_floats              = query_heads * head_dim;
@@ -2140,6 +2168,7 @@ struct Executor::Impl {
             fa.mask       = p.full ? mask_full + pc.mask_at
                                    : mask_ring + std::size_t(pc.row) * prefill_ring;
             fa.mask_row_halves = fa.slots;
+            fa.windows = (p.full ? windows.full : windows.ring) + 2 * std::size_t(pc.row);
             fa.out             = attn + std::int64_t(pc.row) * q_floats;
             fa.scale           = 1.0f / std::sqrt(float(head_dim));
             fa.sinks           = p.sinks;
@@ -2243,6 +2272,7 @@ struct Executor::Impl {
             kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
                                 stream, d_branch_starts, int(shared));
         }
+        const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
         // Each block's normalized input rows; after the last block, the final-normed rows (q8_1
         // for a vector-width chunk).
         const bool q8 = t <= gguf::kMaxVectorColumns;
@@ -2257,8 +2287,8 @@ struct Executor::Impl {
         const int tap_rows  = spine ? std::min(kept_rows, int(spine->window())) : 0;
         const int tap_first = kept_rows - tap_rows;
         for (std::size_t li = 0; li < layers.size(); ++li) {
-            if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, widest, d_pos, kv_only,
-                           last_tap, branching, several, shared, tap_first, tap_rows)) {
+            if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest, d_pos,
+                           kv_only, last_tap, branching, several, shared, tap_first, tap_rows)) {
                 break;
             }
         }
