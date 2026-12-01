@@ -4,7 +4,8 @@
 // tokens x blocks (grids sized by the capacity, so a graph replays them at any position), then one
 // CTA per query runs a four-pass radix select of the 512th key and two ordered passes that keep
 // ties at the lower block index and write the blocks in increasing order
-// (ops/common/radix_select.cuh).
+// (ops/common/radix_select.cuh). Past 4,096 blocks, a few queries' selections run split: a CTA per
+// 4,096 blocks keeps its part's best 512, and the last CTA of the query selects among those.
 #include "ninfer/ops/qsa_indexer.h"
 #include "ops/common/direct_weight.cuh"
 #include "ninfer/ops/rope.h"
@@ -18,9 +19,11 @@
 #include "ops/common/pre_sm80.cuh"
 #include "ops/common/radix_select.cuh"
 
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <mma.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -48,6 +51,9 @@ constexpr int kTensorBlocks = 128;
 // kernel and eight dependent stages cost 9-25 us, which a context of 525-700 blocks does not repay.
 constexpr int kTileMinTokens   = 64;
 constexpr int kTensorMinTokens = 80;
+// A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
+// query's last CTA selects 512 of those, where one CTA read every block four to six times.
+constexpr int kPartBlocks = 4096;
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -479,10 +485,12 @@ __global__ void __launch_bounds__(kThreads)
     qsa_score_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
                      DirectWeight query_norm, float eps, bool unit_offset,
                      const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                     int capacity, const QsaRope rope) {
+                     int capacity, const QsaRope rope, unsigned* __restrict__ done) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
     const int t        = blockIdx.y;
+    // A split selection's count of finished parts, from zero (qsa_split_select_kernel).
+    if (done != nullptr && blockIdx.x == 0 && threadIdx.x == 0) done[t] = 0;
     const int position = *first + t;
     const int blocks   = min((position + 1) / kBlock, capacity);
     const int b0       = blockIdx.x * kScoreBlocks;
@@ -546,22 +554,17 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-__global__ void __launch_bounds__(kThreads)
-    qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
-                      int capacity, int* __restrict__ selected, int* __restrict__ counts) {
-    __shared__ RadixSelectStorage storage;
-    const int t        = blockIdx.x;
-    const int position = *first + t;
-    const int blocks   = min((position + 1) / kBlock, capacity);
-    int* out           = selected + static_cast<std::int64_t>(t) * kTopBlocks;
-    const int tid      = threadIdx.x;
+// The query's selection by one CTA: every block when at most 512 are visible.
+__device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, int blocks,
+                                           int* __restrict__ out, int* __restrict__ count,
+                                           RadixSelectStorage& storage) {
+    const int tid = threadIdx.x;
     if (blocks <= kTopBlocks) {
         for (int b = tid; b < blocks; b += kThreads) out[b] = b;
-        if (tid == 0) counts[t] = blocks;
+        if (tid == 0) *count = blocks;
         return;
     }
-    const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
-    const auto key_at    = [keys](int b, bool& valid) {
+    const auto key_at = [keys](int b, bool& valid) {
         valid = true;
         return keys[b];
     };
@@ -570,6 +573,81 @@ __global__ void __launch_bounds__(kThreads)
     radix_select_threshold<kThreads>(key_at, blocks, kTopBlocks, storage, threshold, keep_equal);
     const int taken = radix_select_compact<kThreads>(key_at, blocks, threshold, keep_equal, storage,
                                                      [out](int b, int slot) { out[slot] = b; });
+    if (tid == 0) *count = taken;
+}
+
+__global__ void __launch_bounds__(kThreads)
+    qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
+                      int capacity, int* __restrict__ selected, int* __restrict__ counts) {
+    __shared__ RadixSelectStorage storage;
+    const int t      = blockIdx.x;
+    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    select_row(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks,
+               selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t, storage);
+}
+
+// CTA (x, y): part x of query y's visible blocks, [4096 x, 4096 x + 4096). Its best 512 (all of
+// a shorter last part) go to the query's candidates at 512 x in increasing block order; the last
+// part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512 among them, ranked
+// as one CTA ranks the whole row: a block of the 512 best is among its part's 512 best, and the
+// candidates run in block order, so ties keep the lower block. A query of at most 4,096 blocks is
+// selected whole by its first CTA.
+__global__ void __launch_bounds__(kThreads)
+    qsa_split_select_kernel(const int* __restrict__ first,
+                            const unsigned* __restrict__ keys_workspace, int capacity,
+                            int* candidates, unsigned* __restrict__ done,
+                            int* __restrict__ selected, int* __restrict__ counts) {
+    __shared__ RadixSelectStorage storage;
+    __shared__ bool last;
+    const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
+    const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
+    int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    if (parts <= 1) {
+        if (part == 0) select_row(keys, blocks, out, counts + t, storage);
+        return;
+    }
+    if (part >= parts) return;
+    int* row         = candidates + static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
+    int* mine        = row + part * kTopBlocks;
+    const int lo     = part * kPartBlocks;
+    const int length = min(blocks - lo, kPartBlocks);
+    if (length <= kTopBlocks) {
+        for (int i = tid; i < length; i += kThreads) mine[i] = lo + i;
+    } else {
+        const auto key_at = [keys, lo](int i, bool& valid) {
+            valid = true;
+            return keys[lo + i];
+        };
+        unsigned threshold = 0;
+        int keep_equal     = 0;
+        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
+                                             [mine, lo](int i, int slot) { mine[slot] = lo + i; });
+    }
+    // Every thread's candidates before thread 0's release; its acquire before every thread's reads.
+    __syncthreads();
+    if (tid == 0) {
+        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> finished(done[t]);
+        last = finished.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == unsigned(parts);
+    }
+    __syncthreads();
+    if (!last) return;
+    // Every part but the last holds 512 candidates (4,096 > 512 blocks each).
+    const int total =
+        (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
+    const auto key_at = [keys, row](int i, bool& valid) {
+        valid = true;
+        return keys[__ldcg(row + i)];
+    };
+    unsigned threshold = 0;
+    int keep_equal     = 0;
+    radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold, keep_equal);
+    const int taken = radix_select_compact<kThreads>(
+        key_at, total, threshold, keep_equal, storage,
+        [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
     if (tid == 0) counts[t] = taken;
 }
 
@@ -636,6 +714,15 @@ ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity) {
                                                               : ScoreRoute::Narrow;
 }
 
+// Whether `tokens` queries over `capacity` blocks select split: a few queries (the scalar route's,
+// on any device) whose rows may pass 4,096 blocks. The grid is sized by the capacity; a query that
+// sees fewer blocks runs in its first CTA.
+bool split_selection(std::int32_t tokens, std::int32_t capacity) {
+    return tokens < kTileMinTokens && capacity > kPartBlocks;
+}
+
+int select_parts(std::int32_t capacity) { return (capacity + kPartBlocks - 1) / kPartBlocks; }
+
 QsaRope make_rope(const RopeYarn& yarn) {
     require(!(yarn.interpolation_factor > 1.0F), "linear position interpolation is not supported");
     QsaRope rope{};
@@ -678,13 +765,22 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
 
 std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity) {
     require(tokens > 0 && capacity > 0, "tokens and capacity must be positive");
-    WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::I32, {capacity, tokens});
-    // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
-    if (tokens >= kTileMinTokens && capacity > kTopBlocks) {
-        (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
-    }
-    return layout.peak_bytes(1);
+    const auto layout_bytes = [capacity](std::int32_t n) {
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::I32, {capacity, n});
+        // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
+        if (n >= kTileMinTokens && capacity > kTopBlocks) {
+            (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
+        }
+        // A split selection's candidates and finished parts.
+        if (split_selection(n, capacity)) {
+            (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
+            (void)layout.alloc(DType::I32, {n});
+        }
+        return layout.peak_bytes(1);
+    };
+    // Any call of at most `tokens` queries: a split call of fewer may need more than `tokens`.
+    return std::max(layout_bytes(tokens), layout_bytes(std::min(tokens, kTileMinTokens - 1)));
 }
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
@@ -709,6 +805,12 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
     auto scope                  = workspace.scope();
     Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
+    const bool split            = split_selection(tokens, capacity);
+    Tensor candidates, done;
+    if (split) {
+        candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
+        done       = workspace.alloc(DType::I32, {tokens});
+    }
     if (capacity > kTopBlocks) {
         const ScoreRoute route = score_route(tokens, capacity);
         if (route == ScoreRoute::Scalar) {
@@ -720,7 +822,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope);
+                rope, split ? static_cast<unsigned*>(done.data) : nullptr);
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -745,9 +847,18 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
-        first, static_cast<const unsigned*>(keys.data), capacity, static_cast<int*>(selected.data),
-        static_cast<int*>(counts.data));
+    if (split) {
+        const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
+                        static_cast<unsigned>(tokens));
+        qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
+            first, static_cast<const unsigned*>(keys.data), capacity,
+            static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
+            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+    } else {
+        qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
+            first, static_cast<const unsigned*>(keys.data), capacity,
+            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -255,7 +255,8 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     return failures;
 }
 
-int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {}) {
+int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
+                   int workspace_tokens = 0) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
                  std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, 9100 + tokens, -2.0f, 2.0f);
@@ -284,7 +285,8 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     Tensor selected(d_selected.data(), DType::I32, {kTop, tokens});
     Tensor counts(d_counts.data(), DType::I32, {tokens});
     const ops::QsaIndexerWeights weights{&norm, nullptr};
-    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(tokens, capacity));
+    WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(
+        workspace_tokens > 0 ? workspace_tokens : tokens, capacity));
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     int failures = 0;
@@ -378,6 +380,13 @@ int main() {
     // Ties kept across the selection's per-warp segments, and a row that ends mid-warp.
     failures += selection_case(5, 2048, 9000, true);
     failures += selection_case(1, 8191, 40000);
+    // Split selections of a few queries past 4,096 blocks: a second part of one block, then of 100
+    // (all its blocks candidates), and ties across three parts.
+    failures += selection_case(1, 4200, 16387);
+    failures += selection_case(2, 4300, 16784);
+    failures += selection_case(3, 12000, 47990, true);
+    // A split call of 63 queries in the workspace of 64 (which select unsplit).
+    failures += selection_case(63, 8300, 32700, false, {}, 64);
     failures += selection_case(128, 8192, 32700);
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
