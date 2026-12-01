@@ -487,8 +487,11 @@ __device__ __forceinline__ void tc_mma(float (&c)[4], unsigned a0, unsigned a1, 
     }
 }
 
+// BF16 tiles name the two blocks a multiprocessor that their shared memory allows: without that
+// bound ptxas held the sm_86 kernel to 96 registers and spilled in the tile loop. 0 leaves the
+// other storages' kernels as without a bound.
 template <KvCacheStorage Storage, int Shift>
-__global__ void __launch_bounds__(kTcThreads)
+__global__ void __launch_bounds__(kTcThreads, Storage == KvCacheStorage::BFloat16 ? 2 : 0)
     sparse_attention_tc_kernel(const __nv_bfloat16* __restrict__ q, const int* __restrict__ first,
                                const int* __restrict__ selected, const int* __restrict__ counts,
                                KvPlanes planes, const std::int32_t* __restrict__ block_table,

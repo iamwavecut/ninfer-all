@@ -267,17 +267,26 @@ __device__ __forceinline__ int decode_active_splits(int keys, int splits) {
 // The sums of 16 per-lane values v[k] over the warp, by halving exchanges: afterwards lanes 2j and
 // 2j + 1 both hold the total of key (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) +
 // (lane & 2 ? 1 : 0).
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 

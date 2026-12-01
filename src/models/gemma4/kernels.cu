@@ -328,17 +328,26 @@ constexpr int kDecodeThreads = 128;
 // The sums of 16 per-lane values v[k] over the warp, by halving exchanges: afterwards lanes 2j and
 // 2j + 1 both hold the total of key (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) +
 // (lane & 2 ? 1 : 0).
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 
@@ -862,16 +871,17 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
     }
 }
 
-// h += rms_norm(o) * w_post; then the FFN inputs of the new h (see AttnResidualArgs). Every
-// operand is loaded before the first reduction: the reductions' barriers would otherwise hold each
-// load behind the reduction before it.
+// h += rms_norm(o) * w_post; then the FFN inputs of the new h (see AttnResidualArgs). Each step's
+// operands load before the reduction ahead of it: the reductions' barriers would otherwise hold
+// each load behind the reduction before it, and loading them all at once spilled the 31B's two
+// quads a thread on sm_120a.
 template <int N>
 __launch_bounds__(kRowThreads) __global__ void attn_residual_kernel(AttnResidualArgs a) {
     ninfer::pdl::arch_enter_glue();
     const int q = a.hidden >> 2;
     const std::int64_t row = std::int64_t(blockIdx.x) * a.hidden;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 o[N], h[N], w_post[N], ffn_norm[N], pre_norm[N], router_scale[N];
+    float4 o[N], h[N], w_post[N];
 #pragma unroll
     for (int j = 0; j < N; ++j) {
         const int i     = threadIdx.x + j * blockDim.x;
@@ -879,9 +889,6 @@ __launch_bounds__(kRowThreads) __global__ void attn_residual_kernel(AttnResidual
         o[j]            = valid ? load_bf16x4(a.o + row + 4 * i) : zero;
         h[j]            = valid ? ld4(a.h + row, i) : zero;
         w_post[j]       = valid ? ld4(a.w_post, i) : zero;
-        ffn_norm[j]     = valid ? ld4(a.ffn_norm, i) : zero;
-        pre_norm[j]     = valid && a.pre_norm != nullptr ? ld4(a.pre_norm, i) : zero;
-        router_scale[j] = valid && a.router_x != nullptr ? ld4(a.router_scale, i) : zero;
     }
     float ss = dot4(o[0], o[0]);
 #pragma unroll
@@ -896,6 +903,15 @@ __launch_bounds__(kRowThreads) __global__ void attn_residual_kernel(AttnResidual
         } else {
             h[j] = zero;
         }
+    }
+    float4 ffn_norm[N], pre_norm[N], router_scale[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i      = threadIdx.x + j * blockDim.x;
+        const bool valid = i < q;
+        ffn_norm[j]      = valid ? ld4(a.ffn_norm, i) : zero;
+        pre_norm[j]      = valid && a.pre_norm != nullptr ? ld4(a.pre_norm, i) : zero;
+        router_scale[j]  = valid && a.router_x != nullptr ? ld4(a.router_scale, i) : zero;
     }
     ss = dot4(h[0], h[0]);
 #pragma unroll
@@ -1318,7 +1334,6 @@ struct GegluMiddle {
     }
 };
 
-// Every operand is loaded before the first reduction, as in attn_residual_kernel.
 template <int N>
 __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs a) {
     ninfer::pdl::arch_enter_glue();
@@ -1328,7 +1343,10 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
     const float4 zero  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const bool moe     = a.moe_rows != nullptr || a.moe_fixed != nullptr;
     const float scalar = a.scalar[0];
-    float4 y[N], m[N], w_dense[N], w_moe[N], h[N], w_post[N], w_next[N], w_guess[N];
+    // Each step's operands load before the reduction ahead of it, so its barrier waits on no load,
+    // and only those are live there: the 31B's two quads a thread fit the 64 registers of a
+    // 1,024-thread block without spilling.
+    float4 y[N], m[N], w_dense[N], w_moe[N];
 #pragma unroll
     for (int j = 0; j < N; ++j) {
         const int i      = threadIdx.x + j * blockDim.x;
@@ -1336,10 +1354,6 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
         y[j]       = valid ? load_bf16x4(a.dense + row + 4 * i) : zero;
         w_dense[j] = valid && a.w_dense != nullptr ? ld4(a.w_dense, i) : zero;
         w_moe[j]   = valid && moe ? ld4(a.w_moe, i) : zero;
-        h[j]       = valid ? ld4(a.h + row, i) : zero;
-        w_post[j]  = valid ? ld4(a.w_post, i) : zero;
-        w_next[j]  = valid && a.next_norm != nullptr ? ld4(a.next_norm, i) : zero;
-        w_guess[j] = valid && a.guess_x != nullptr ? ld4(a.guess_scale, i) : zero;
         m[j]       = zero;
         if (moe && valid) {
             if (a.moe_rows != nullptr) {
@@ -1369,6 +1383,14 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
             }
         }
     }
+    float4 h[N], w_post[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i      = threadIdx.x + j * blockDim.x;
+        const bool valid = i < q;
+        h[j]             = valid ? ld4(a.h + row, i) : zero;
+        w_post[j]        = valid ? ld4(a.w_post, i) : zero;
+    }
     float ss = dot4(y[0], y[0]);
 #pragma unroll
     for (int j = 1; j < N; ++j) { ss += dot4(y[j], y[j]); }
@@ -1384,6 +1406,14 @@ __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs
         }
     }
     if (a.next_norm == nullptr) { return; }
+    float4 w_next[N], w_guess[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i      = threadIdx.x + j * blockDim.x;
+        const bool valid = i < q;
+        w_next[j]        = valid ? ld4(a.next_norm, i) : zero;
+        w_guess[j]       = valid && a.guess_x != nullptr ? ld4(a.guess_scale, i) : zero;
+    }
     ss = dot4(h[0], h[0]);
 #pragma unroll
     for (int j = 1; j < N; ++j) { ss += dot4(h[j], h[j]); }

@@ -498,13 +498,19 @@ __global__ void hc_post_kernel(float* __restrict__ h, const float* __restrict__ 
     if (i >= hidden / 4) { return; }
     float* ht    = h + std::int64_t(t) * streams * hidden;
     const float4 yv = ld4(y + std::int64_t(t) * hidden + 4 * i);
+    // Unrolled to kMaxStreams so the old streams stay in registers, not an indexed local array.
     float4 old[kMaxStreams];
-    for (int s = 0; s < streams; ++s) { old[s] = ld4(ht + std::int64_t(s) * hidden + 4 * i); }
+#pragma unroll
+    for (int s = 0; s < kMaxStreams; ++s) {
+        if (s < streams) { old[s] = ld4(ht + std::int64_t(s) * hidden + 4 * i); }
+    }
     const float* ct = comb + std::int64_t(t) * streams * streams;
     for (int k = 0; k < streams; ++k) {
         const float p = post[t * streams + k];
         float4 o      = make_float4(p * yv.x, p * yv.y, p * yv.z, p * yv.w);
-        for (int j = 0; j < streams; ++j) {
+#pragma unroll
+        for (int j = 0; j < kMaxStreams; ++j) {
+            if (j >= streams) { break; }
             const float c = ct[j * streams + k];
             o.x += c * old[j].x;
             o.y += c * old[j].y;
@@ -939,17 +945,26 @@ constexpr int kAttnHeads   = 16;
 constexpr int kTile        = 16;
 constexpr int kMaxKeys     = 128 + 1024; // window and selected latents a row may have
 
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 
@@ -1085,22 +1100,28 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_attention_kernel(Attentio
         static_assert(kTile * kWords == 4 * kAttnThreads, "four words per thread and tile");
         __syncthreads();
         if (tile + kTile < hi) { fetch(tile + kTile, min(kTile, hi - tile - kTile)); }
+        // Both heads' dot products from each key's values as they are read. With this and the
+        // value loop below unrolled by two, no sm_120a schedule holds a tile's values ahead and
+        // spills them.
+        float part[2][kTile];
+#pragma unroll
+        for (int kk = 0; kk < kTile; ++kk) {
+            float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const float4 v = ld_bf16x4(&kv_s[kk][128 * m + 4 * lane]);
+                s0 += q[0][4 * m] * v.x + q[0][4 * m + 1] * v.y + q[0][4 * m + 2] * v.z +
+                      q[0][4 * m + 3] * v.w;
+                s1 += q[1][4 * m] * v.x + q[1][4 * m + 1] * v.y + q[1][4 * m + 2] * v.z +
+                      q[1][4 * m + 3] * v.w;
+            }
+            part[0][kk] = s0;
+            part[1][kk] = s1;
+        }
         float p[2];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            float part[kTile];
-#pragma unroll
-            for (int kk = 0; kk < kTile; ++kk) {
-                float s = 0.0f;
-#pragma unroll
-                for (int m = 0; m < 4; ++m) {
-                    const float4 v = ld_bf16x4(&kv_s[kk][128 * m + 4 * lane]);
-                    s += q[h][4 * m] * v.x + q[h][4 * m + 1] * v.y + q[h][4 * m + 2] * v.z +
-                         q[h][4 * m + 3] * v.w;
-                }
-                part[kk] = s;
-            }
-            const float score = key_reduce16(part, lane);
+            const float score = key_reduce16(part[h], lane);
             const float sc    = lane_key < count ? score : -INFINITY;
             const float m_new = fmaxf(mx[h], warp_max(sc));
             const float scale = expf(mx[h] - m_new);
@@ -1110,7 +1131,7 @@ __global__ void __launch_bounds__(kAttnThreads) sparse_attention_kernel(Attentio
 #pragma unroll
             for (int i = 0; i < 16; ++i) { acc[h][i] *= scale; }
         }
-#pragma unroll
+#pragma unroll 2
         for (int kk = 0; kk < kTile; ++kk) {
             const int src = ((kk & 8) ? 16 : 0) | ((kk & 4) ? 8 : 0) | ((kk & 2) ? 4 : 0) |
                             ((kk & 1) ? 2 : 0);
