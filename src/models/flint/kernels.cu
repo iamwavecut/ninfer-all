@@ -6,6 +6,7 @@
 #include "ops/common/route_rank.cuh"
 #include "ops/kv_cache/row128_codec.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -880,6 +881,23 @@ __global__ void swiglu_rows_kernel(const float* __restrict__ x, int width,
     if (threadIdx.x == 0) { weights[p] *= ldexpf(1.0f, k); }
 }
 
+// swiglu_rows_kernel's middles of pair p without weights, values i0 .. i0 + 3, for
+// quantize_moe_glu_activation.
+struct SwigluMiddle {
+    const float* __restrict__ x;
+    int width;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float* row = x + std::int64_t(p) * 2 * width;
+        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        const auto one   = [](float a, float b) {
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(a) * b));
+        };
+        return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+    }
+};
+
 // One block per column.
 __global__ void scale_columns_kernel(__nv_bfloat16* __restrict__ x, int rows,
                                      float* __restrict__ h, int h_rows, float* __restrict__ scale) {
@@ -1154,6 +1172,16 @@ void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float
     ninfer::pdl::launch_arch(pairs, kGuardThreads, 0, stream, swiglu_rows_kernel, x, width, out,
                              weights);
     check_launch("swiglu_rows");
+}
+
+void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || plan.k != width) {
+        throw std::invalid_argument("flint swiglu_matrix: whole 32-value groups of the plan's K");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(plan, routing, pairs, SwigluMiddle{x, width}, out,
+                                           stream);
 }
 
 void scale_columns(__nv_bfloat16* x, int rows, int columns, float* h, int h_rows, float* scale,

@@ -10,6 +10,7 @@
 #include "ops/common/f32_tile_gemm.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/route_rank.cuh"
+#include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cuda_bf16.h>
@@ -2689,6 +2690,29 @@ __global__ void situ_q8_kernel(const float* __restrict__ gu, std::int64_t stride
     ops::gguf::quantize_q8_1_value(m, r, p, qs, ds, width);
 }
 
+// situ_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
+struct SituMiddle {
+    const float* __restrict__ gu;
+    std::int64_t stride;
+    int width;
+    const float* __restrict__ pair_scale;
+    float gate_cap, up_cap;
+
+    __device__ __forceinline__ float one(float g, float u, float s) const {
+        return __bfloat162float(__float2bfloat16(situ(ops::silu_detail::mul(g, s),
+                                                      ops::silu_detail::mul(u, s), gate_cap,
+                                                      up_cap)));
+    }
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float s    = pair_scale[p];
+        const float* row = gu + std::int64_t(p) * stride;
+        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        return make_float4(one(g.x, u.x, s), one(g.y, u.y, s), one(g.z, u.z, s),
+                           one(g.w, u.w, s));
+    }
+};
+
 // Block (row, part): FP32 values [256 part, 256 part + 256) of table row ids[row].
 __global__ void bf16_rows_f32_kernel(const __nv_bfloat16* __restrict__ table, int k,
                                      const std::int32_t* __restrict__ ids, float* __restrict__ out,
@@ -3612,6 +3636,19 @@ void situ_q8(const float* gu, std::int64_t stride, int pairs, int width, const f
                              situ_q8_kernel, gu, stride, width, pair_scale, gate_cap, up_cap, qs,
                              ds);
     check_launch("situ_q8");
+}
+
+void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
+                 const float* pair_scale, float gate_cap, float up_cap,
+                 const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
+                 void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || stride % 4 != 0 || plan.k != width) {
+        throw std::invalid_argument("inkling2 situ_matrix: whole 32-value groups of the plan's K");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(
+        plan, routing, pairs, SituMiddle{gu, stride, width, pair_scale, gate_cap, up_cap}, out,
+        stream);
 }
 
 void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,

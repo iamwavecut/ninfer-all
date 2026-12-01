@@ -32,6 +32,7 @@
 //    launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
 //    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
+//    situ_matrix: the bytes of gguf::quantize_moe_matrix_activation over them, every schedule;
 //    softcap, f32_to_bf16, place_rows, ring_copy, add_fixed.
 //  - ops::bf16_expert_rows and ops::mxfp8_expert_rows (UD-Q8_K_XL's BF16 expert banks, the MXFP8
 //    banks) on CUDA cores and, from sm_80, on tensor cores: [gate; up] rows from each token's input
@@ -1495,6 +1496,32 @@ void situ_case(std::mt19937& rng) {
                          download<std::uint8_t>(got_q, act_bytes);
     report(q8_same, std::string("situ_q8: ") + (q8_same ? "the same bytes as" : "DIFFERS from") +
                         " quantize_vector_activation over situ_rows");
+
+    // situ_matrix: the bytes gguf::quantize_moe_matrix_activation writes from those middles in a
+    // routing's order, for a down type of each matrix schedule.
+    std::uniform_int_distribution<int> expert(0, kExperts - 1);
+    std::vector<std::int32_t> ids(pairs);
+    for (auto& id : ids) { id = expert(rng); }
+    DeviceBuffer d_ids = upload(ids), routes(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing =
+        gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, routes.p, nullptr);
+    for (const gguf::GgmlType down :
+         {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K, gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS}) {
+        const std::size_t bytes = gguf::moe_matrix_activation_bytes(kWidth, pairs);
+        DeviceBuffer want_m(bytes), got_m(bytes);
+        check(cudaMemset(want_m.p, 0x5A, bytes), "fill the activation");
+        check(cudaMemset(got_m.p, 0x5A, bytes), "fill the activation");
+        gguf::quantize_moe_matrix_activation(down, as<bf16>(out), kWidth, routing, pairs, 1,
+                                             want_m.p, nullptr);
+        k::situ_matrix(as<float>(d_gu), stride, pairs, kWidth, as<float>(d_s), gate_cap, up_cap,
+                       gguf::moe_matrix_activation(down, kWidth), routing, got_m.p, nullptr);
+        sync("situ_matrix");
+        const bool same = download<std::uint8_t>(want_m, bytes) == download<std::uint8_t>(got_m, bytes);
+        report(same, std::string("situ_matrix (schedule ") +
+                         std::to_string(gguf::matrix_activation_layout(down)) + "): " +
+                         (same ? "the same bytes as" : "DIFFERS from") +
+                         " quantize_moe_matrix_activation over situ_rows");
+    }
 }
 
 // The routes of the BF16 and MXFP8 expert products this device runs (the device profile's

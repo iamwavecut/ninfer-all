@@ -17,9 +17,12 @@
 //  - the row kernels (rms_norm, attn_residual, ffn_combine) at the 26B's width 2816 (one float4 a
 //    thread) and the 31B's 5376 (two): the FP32 residual, the BF16 rows and the q8_1 rows, dense
 //    and MoE blocks.
+//  - geglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes over geglu_rows's
+//    middles, for a down type of each schedule.
 
 #include "core/device_buffer.h"
 #include "models/gemma4/kernels.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ninfer/ops/rope.h"
 
 #include <cuda_bf16.h>
@@ -884,6 +887,50 @@ void branch_keys(std::mt19937& rng) {
 // row t, of the branch starting at row b, is at position first + t - b. It sees the state's
 // positions up to its own, within the window on a ring, and its branch's rows up to itself, within
 // the window; no other branch's rows. A ring slot holds the latest position written to it.
+// geglu_matrix against gguf::quantize_moe_matrix_activation over geglu_rows's middles in a
+// routing's order (517 pairs of the 26B's 128 experts), at the 26B's expert width 704 and a width
+// of whole 256-value steps, for down types of the D4 (Q8_0), DS4 (Q4_0, the QAT release's) and
+// D2S6 (Q2_K) schedules.
+void geglu_matrix(std::mt19937& rng) {
+    namespace gguf = ninfer::ops::gguf;
+    constexpr int pairs = 517, experts = 128;
+    std::normal_distribution<float> normal(0.0f, 2.0f);
+    std::uniform_int_distribution<int> expert(0, experts - 1);
+    for (const int width : {704, 1024}) {
+        std::vector<float> x(std::size_t(pairs) * 2 * width);
+        for (auto& v : x) { v = normal(rng); }
+        std::vector<std::int32_t> ids(pairs);
+        for (auto& id : ids) { id = expert(rng); }
+        DeviceBuffer dx(x.size() * 4), d_ids(ids.size() * 4),
+            middle(std::size_t(pairs) * width * 2), routes(gguf::moe_routing_bytes(experts, pairs));
+        dx.copy_from_host(x.data(), x.size() * 4);
+        d_ids.copy_from_host(ids.data(), ids.size() * 4);
+        const gguf::MoeRouting routing = gguf::moe_sort_routes(
+            static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
+        k::geglu_rows(static_cast<const float*>(dx.p), pairs, width,
+                      static_cast<__nv_bfloat16*>(middle.p), nullptr);
+        for (const gguf::GgmlType down :
+             {gguf::GgmlType::Q4_0, gguf::GgmlType::Q8_0, gguf::GgmlType::Q2_K}) {
+            const std::size_t bytes = gguf::moe_matrix_activation_bytes(width, pairs);
+            DeviceBuffer want(bytes), got(bytes);
+            want.fill(0x5A);
+            got.fill(0x5A);
+            gguf::quantize_moe_matrix_activation(down, static_cast<const __nv_bfloat16*>(middle.p),
+                                                 width, routing, pairs, 1, want.p, nullptr);
+            k::geglu_matrix(static_cast<const float*>(dx.p), pairs, width,
+                            gguf::moe_matrix_activation(down, width), routing, got.p, nullptr);
+            check(cudaDeviceSynchronize(), "geglu_matrix");
+            std::vector<std::uint8_t> a(bytes), b(bytes);
+            want.copy_to_host(a.data(), bytes);
+            got.copy_to_host(b.data(), bytes);
+            const std::string name = "geglu_matrix width " + std::to_string(width) + ", schedule " +
+                                     std::to_string(gguf::matrix_activation_layout(down));
+            expect(a == b, name + ": DIFFERS from quantize_moe_matrix_activation over geglu_rows");
+            std::cout << (a == b ? "OK   " : "FAIL ") << name << '\n';
+        }
+    }
+}
+
 void branch_mask(int ring, int window) {
     constexpr int first                    = 300;
     const std::vector<std::int32_t> starts = branch_starts();
@@ -974,6 +1021,7 @@ int main() {
         branch_mask(256, 128);
         branch_mask(256, 4);
         branch_mask(0, 0);
+        geglu_matrix(rng);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Gemma 4 kernels\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

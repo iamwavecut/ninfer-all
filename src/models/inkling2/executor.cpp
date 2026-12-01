@@ -2037,6 +2037,16 @@ struct Executor::Impl {
                          reinterpret_cast<half2*>(base + scales), on);
     }
 
+    // The same middles as the down product's matrix activation `act` (moe_matrix_activation_bytes
+    // of width x pairs, routing order) for weights of type `down`, without the BF16 plane.
+    void situ_matrix(const float* gu, int pairs, const float* pair_scale, gguf::GgmlType down,
+                     const gguf::MoeRouting& routing, void* act, cudaStream_t on) const {
+        const int width = int(config.moe_intermediate_size);
+        kernels::situ_matrix(gu, 2 * std::int64_t(width), pairs, width, pair_scale,
+                             config.gate_cap, config.up_cap, gguf::moe_matrix_activation(down, width),
+                             routing, act, on);
+    }
+
     // A BF16 or MXFP8 layer's routed experts over the pairs of `routing`: FP32 [gate; up] rows
     // `gu`, their SiTU middles, then each pair's FP32 product row in `rows` ([pairs][hidden]).
     void dense_experts(bool mxfp8, const void* const* tables, const gguf::MoeRouting& routing,
@@ -2119,10 +2129,8 @@ struct Executor::Impl {
                                              on);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
                                  rows_act, gu, on);
-        situ(gu, pairs, pair_scale, middle, on);
         void* act2 = space.alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
-                                             on);
+        situ_matrix(gu, pairs, pair_scale, p.down_type, routing, act2, on);
         auto* rows = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * hidden * 4).data);
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
                                  on);
@@ -3303,10 +3311,8 @@ struct Executor::Impl {
                                              rows_act, stream);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
                                  rows_act, gu, stream);
-        situ(gu, pairs, pair_scale, middle, stream);
         void* act2 = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
-                                             stream);
+        situ_matrix(gu, pairs, pair_scale, p.down_type, routing, act2, stream);
         auto* rows = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
                                  stream);

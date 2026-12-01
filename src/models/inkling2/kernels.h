@@ -26,6 +26,7 @@
 
 #include "core/expert_route_bias.h"
 #include "models/inkling2/kv_format.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 namespace ninfer::models::inkling2::kernels {
 
@@ -397,6 +398,13 @@ void situ_rows(const float* gu, std::int64_t stride, int pairs, int width, const
 // and half2 scales ds [pairs][width / 32] (the activation's two planes).
 void situ_q8(const float* gu, std::int64_t stride, int pairs, int width, const float* pair_scale,
              float gate_cap, float up_cap, std::int8_t* qs, half2* ds, cudaStream_t stream);
+// The same middles as the down product's matrix activation `out` of plan `plan`
+// (gguf::moe_matrix_activation of the down type over width): the bytes
+// gguf::quantize_moe_matrix_activation writes from situ_rows's output in `routing`'s order.
+void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
+                 const float* pair_scale, float gate_cap, float up_cap,
+                 const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
+                 void* out, cudaStream_t stream);
 
 // Rows ids[0, rows) of a BF16 table [*][k] as FP32 rows `out_stride` apart, exactly.
 void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,

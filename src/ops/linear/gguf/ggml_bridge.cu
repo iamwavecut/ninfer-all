@@ -4,6 +4,7 @@
 #include "ggml_bridge.h"
 #include "ggml_bridge_mmq_launch.cuh"
 #include "ggml_bridge_vec_launch.cuh"
+#include "matrix_activation.cuh"
 #include "q8_1_value.cuh"
 
 #include "../../common/device_tier.h"
@@ -353,56 +354,19 @@ VecArgs vector_args(const void* weight, std::int64_t row_bytes, int rows, int k,
 
 constexpr int kMatrixQuantizeThreads = 128;
 
+static_assert(sizeof(block_q8_1_mmq) == sizeof(matrix_detail::Block));
+static_assert(int(MMQ_Q8_1_DS_LAYOUT_D4) == matrix_detail::kD4 &&
+              int(MMQ_Q8_1_DS_LAYOUT_DS4) == matrix_detail::kDS4 &&
+              int(MMQ_Q8_1_DS_LAYOUT_D2S6) == matrix_detail::kD2S6);
+
 // Values i0 .. i0 + 3 of column `column` into the matrix kernel's activation; every lane of the
 // warp takes part.
 template <mmq_q8_1_ds_layout ds_layout>
 __device__ __forceinline__ void quantize_matrix_values(float4 xi, std::int64_t i0, int column,
                                                        block_q8_1_mmq* __restrict__ y,
                                                        int columns) {
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
-
-    const std::int64_t k_block = i0 / QK8_1_MMQ;
-    const std::int64_t iqs     = i0 % QK8_1_MMQ;
-
-    float amax = fabsf(xi.x);
-    amax       = fmaxf(amax, fabsf(xi.y));
-    amax       = fmaxf(amax, fabsf(xi.z));
-    amax       = fmaxf(amax, fabsf(xi.w));
-#pragma unroll
-    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    }
-    float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-        }
-    }
-    const float d_inv = 127.0f / amax;
-    char4 q;
-    q.x           = roundf(xi.x * d_inv);
-    q.y           = roundf(xi.y * d_inv);
-    q.z           = roundf(xi.z * d_inv);
-    q.w           = roundf(xi.w * d_inv);
-    const float d = 1.0f / d_inv;
-
-    const std::int64_t ib = k_block * columns + column;
-    reinterpret_cast<char4*>(y[ib].qs)[iqs / 4] = q;
-    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = sum;
-            if (iqs % 64 == 0) { y[ib].d2s6[iqs / 64] = d; }
-        }
-    } else if (iqs % 32 == 0) {
-        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = make_half2(d, sum);
-        } else {
-            y[ib].d4[iqs / 32] = d;
-        }
-    }
+    matrix_detail::quantize_values<int(ds_layout)>(
+        xi, i0, column, reinterpret_cast<matrix_detail::Block*>(y), columns);
 }
 
 // Output column c reads x column column_map[c] / column_group (c without a map), its values
@@ -1249,6 +1213,16 @@ __global__ void __launch_bounds__(kSm70ActivationThreads)
 }
 
 } // namespace
+
+MoeMatrixActivation moe_matrix_activation(GgmlType type, int k) {
+    if (k <= 0 || k % 32 != 0) {
+        throw std::invalid_argument("gguf moe matrix activation: K must be whole 32-value blocks");
+    }
+    return MoeMatrixActivation{.layout   = matrix_activation_layout(type),
+                               .k        = k,
+                               .k_padded = moe_padded_k(k),
+                               .sm70     = moe_matrix_sm70()};
+}
 
 std::size_t moe_matrix_activation_bytes(int k, int pairs) {
     if (moe_matrix_sm70()) { return moe_sm70_activation_bytes(moe_padded_k(k), pairs); }

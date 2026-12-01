@@ -5,6 +5,7 @@
 
 #include "core/expert_route_bias.h"
 #include "models/flint/kv_format.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -184,6 +185,11 @@ __host__ __device__ inline int f16_sum_exponent(float largest) {
 // product is unchanged and its activation's F16 sums stay finite.
 void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float* weights,
                  cudaStream_t stream);
+// swiglu_rows's middles without `weights` as the down product's matrix activation `out` of plan
+// `plan` (gguf::moe_matrix_activation of the down type over width, one without F16 sums): the
+// bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s order.
+void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // The vector activation (Q8Rows of [pairs][width]) of a decode or verification call's BF16 middle
 // rows [pairs][width] for a down product whose vector dot reads the F16 sums

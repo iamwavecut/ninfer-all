@@ -1234,6 +1234,23 @@ struct Executor::Impl {
     }
     static constexpr std::size_t kHeadRoom = std::size_t(512) << 20;
 
+    // The down product's matrix activation `act` (routing order) of a call's FP32 [gate; up] rows
+    // `gu`: SwiGLU into it directly, or for a down type whose activation keeps F16 sums through the
+    // BF16 plane `middle`, its rows scaled under the sums' limit and `weights` taking the
+    // power-of-two factors.
+    void down_activation(const float* gu, int pairs, gguf::GgmlType down,
+                         const gguf::MoeRouting& routing, __nv_bfloat16* middle, float* weights,
+                         void* act, cudaStream_t on) const {
+        const int width = int(config.moe_intermediate_size);
+        if (!gguf::matrix_activation_f16_sums(down)) {
+            kernels::swiglu_matrix(gu, pairs, width, gguf::moe_matrix_activation(down, width),
+                                   routing, act, on);
+            return;
+        }
+        kernels::swiglu_rows(gu, pairs, width, middle, weights, on);
+        gguf::quantize_moe_matrix_activation(down, middle, width, routing, pairs, 1, act, on);
+    }
+
     // One rank's part of a MoE call of block `p`: the call's pairs routed to the experts the rank
     // holds (rank `rank` of LayerPlan::expert_held), through its `tables`, weighted into the
     // 2^-32 fixed-point sum `fixed` ([T][H]). Up to 8 tokens read the call's q8_1 activation
@@ -1297,11 +1314,8 @@ struct Executor::Impl {
         auto* gu = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
                                  rows_act, gu, on);
-        kernels::swiglu_rows(gu, pairs, width, middle,
-                             gguf::matrix_activation_f16_sums(p.down_type) ? weights : nullptr, on);
         void* act2 = space.alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
-                                             on);
+        down_activation(gu, pairs, p.down_type, routing, middle, weights, act2, on);
         auto* rows = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * hidden * 4).data);
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
                                  on);
@@ -1781,13 +1795,8 @@ struct Executor::Impl {
             workspace->alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, rows_act,
                                  gu, stream);
-        // The route weights take the power-of-two factors of rows scaled for the down product.
-        kernels::swiglu_rows(gu, pairs, width, middle,
-                             gguf::matrix_activation_f16_sums(p.down_type) ? weights : nullptr,
-                             stream);
         act2 = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
-                                             stream);
+        down_activation(gu, pairs, p.down_type, routing, middle, weights, act2, stream);
         auto* rows = static_cast<float*>(
             workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
