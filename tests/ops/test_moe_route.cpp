@@ -181,6 +181,7 @@ int main() {
     failures += run(2, false, true, 9205u, 256);
     failures += run(3, true, false, 9209u, 512, 1);
     failures += run(2, true, false, 9210u, 256, 0);
+    failures += run(4, false, false, 9211u); // the most tokens of the staged kernel
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_route\n";
     return failures == 0 ? 0 : 1;
 }

@@ -909,7 +909,7 @@ int main() {
             row_kernels(2816, tokens, false, rng);
             row_kernels(5376, tokens, false, rng);
         }
-        for (const int tokens : {1, 3, 8}) { route(tokens, rng); }
+        for (const int tokens : {1, 3, 4, 8}) { route(tokens, rng); }
         for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
         route_nan(false, rng);
         route_nan(true, rng);

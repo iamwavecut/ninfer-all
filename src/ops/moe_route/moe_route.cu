@@ -4,14 +4,17 @@
 // more than eight tokens, as cuBLAS tensor-core GEMMs with FP32 accumulation), then one warp per
 // token taking ten rounds of an arg-max over its logits that prefers the lower index on ties
 // (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
-// second step in the GEMV's last CTA instead of a launch of its own, with the same code.
+// second step in the GEMV's last CTA instead of a launch of its own, with the same code. On
+// Blackwell code a call of up to four tokens stages its inputs in shared memory.
 #include "ninfer/ops/moe_route.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
 
 #include <cublas_v2.h>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 
 #include <cmath>
@@ -33,6 +36,12 @@ constexpr int kColumnChunk = 8;
 constexpr int kVectors     = kHidden / 8; // 16-byte vectors per router row
 constexpr int kVectorsPerLane = kVectors / 32;
 static_assert(kVectors % 32 == 0);
+// A call of at most this many tokens reads its inputs into shared memory once per CTA, before the
+// products: every row's warp then reads them there instead of from L2 in its product loop, where
+// each of the lane's ten steps waited on its own input loads. More tokens read them from L2: on an
+// RTX 5090 staging took 1.2 us off the GEMV's 5.5 at one token and added 0.5 us at eight. Ampere
+// code reads them from L2 at every width: on an RTX 3090 staging added 0.45-1.1 us at one to four.
+constexpr int kStagedTokens = 4;
 // The selection: one warp per token, sixteen logits per lane.
 constexpr int kSelectWarps   = 4;
 constexpr int kLogitsPerLane = kMaxExperts / 32;
@@ -181,7 +190,7 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
 // column chunk, a grid of one row of CTAs), each CTA counts itself in `done` once its logits have
 // reached the device, and the last one counted selects every token, a warp a token, and leaves
 // `done` at zero.
-template <typename Input, bool Select>
+template <typename Input, bool Select, bool Staged>
 __global__ void __launch_bounds__(kRowWarps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
@@ -193,14 +202,26 @@ __global__ void __launch_bounds__(kRowWarps * 32)
     const int t0     = blockIdx.y * kColumnChunk;
     const int count  = min(kColumnChunk, tokens - t0);
     const bool owned = row <= experts;
-    if (!Select && !owned) { return; }
+    if (!Select && !Staged && !owned) { return; }
+    // The staged inputs: count rows of kHidden values, 16-byte vectors.
+    constexpr int kRowVectors = kHidden * static_cast<int>(sizeof(Input)) / 16;
+    __shared__ uint4 staged[Staged ? kStagedTokens * kRowVectors : 1];
+    // Every weight load of the lane is in flight before the first product (and the staging).
+    uint4 wv[kVectorsPerLane];
     if (owned) {
         const auto* w = reinterpret_cast<const uint4*>(
             row < experts ? router + static_cast<std::int64_t>(row) * kHidden : shared_gate);
-        // Every weight load of the lane is in flight before the first product.
-        uint4 wv[kVectorsPerLane];
 #pragma unroll
         for (int i = 0; i < kVectorsPerLane; ++i) { wv[i] = __ldg(w + lane + 32 * i); }
+    }
+    if constexpr (Staged) {
+        const auto* x = reinterpret_cast<const uint4*>(m + static_cast<std::int64_t>(t0) * kHidden);
+        for (int v = threadIdx.x; v < count * kRowVectors; v += kRowWarps * 32) {
+            staged[v] = x[v];
+        }
+        __syncthreads();
+    }
+    if (owned) {
         float acc[kColumnChunk] = {};
 #pragma unroll
         for (int i = 0; i < kVectorsPerLane; ++i) {
@@ -211,7 +232,13 @@ __global__ void __launch_bounds__(kRowWarps * 32)
             for (int j = 0; j < kColumnChunk; ++j) {
                 if (j < count) {
                     float x[8];
-                    load_input(m + static_cast<std::int64_t>(t0 + j) * kHidden + 8 * v, x);
+                    if constexpr (Staged) {
+                        load_input(reinterpret_cast<const Input*>(staged) +
+                                       static_cast<std::int64_t>(j) * kHidden + 8 * v,
+                                   x);
+                    } else {
+                        load_input(m + static_cast<std::int64_t>(t0 + j) * kHidden + 8 * v, x);
+                    }
 #pragma unroll
                     for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
                 }
@@ -230,13 +257,16 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         }
     }
     if constexpr (Select) {
+        // The barrier orders the CTA's logits before thread 0's release; its acquire, before the
+        // barrier, orders every CTA's logits before the last CTA's reads.
         __shared__ bool last;
-        __threadfence();
         __syncthreads();
-        if (threadIdx.x == 0) { last = atomicAdd(done, 1u) + 1u == gridDim.x; }
+        if (threadIdx.x == 0) {
+            cuda::atomic_ref<unsigned int, cuda::thread_scope_device> counter(*done);
+            last = counter.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == gridDim.x;
+        }
         __syncthreads();
         if (!last) { return; }
-        __threadfence();
         for (int t = threadIdx.x >> 5; t < count; t += kRowWarps) {
             select_token(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane,
                          ids, weights, shared, held);
@@ -330,9 +360,13 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                     static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
     // One column chunk with a counter: the GEMV's last CTA selects.
     const bool fused = done != nullptr && tokens <= kColumnChunk;
-    const auto gemv  = [&]<typename Input, bool Select>(const Input* x) {
-        moe_route_logits_kernel<Input, Select><<<grid, kRowWarps * 32, 0, stream>>>(
-            x, r, g, experts, tokens, logits_p, done, ids_p, weights_p, shared_p, held);
+    const bool staged =
+        tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
+    const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
+        auto* const kernel = staged ? moe_route_logits_kernel<Input, Select, true>
+                                    : moe_route_logits_kernel<Input, Select, false>;
+        kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done, ids_p,
+                                                    weights_p, shared_p, held);
     };
     if (m.dtype == DType::FP32) {
         const auto* x = static_cast<const float*>(m.data);
