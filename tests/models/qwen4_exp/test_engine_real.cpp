@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -889,6 +890,43 @@ void draft_confidence_test(const char* artifact) {
     std::cout << "DRAFT_CONFIDENCE_DONE failures=" << failures << '\n';
 }
 
+// A prompt of three chunks with tensor parallelism over the listed devices (device experts): it
+// prefills a chunk at a time on every device, and its first greedy token is that of the same
+// devices as pipeline stages (one device's arithmetic) wherever theirs leads by more than 0.1.
+// Native experts refuse tensor parallelism; the refusal is reported, not failed.
+void tensor_parallel_test(const char* artifact) {
+    auto staged = options(artifact);
+    if (staged.devices.size() < 2) { return; }
+    staged.max_concurrency = 1;
+    auto divided            = staged;
+    divided.tensor_parallel = true;
+    const auto long_prompt  = tokens(1100, 4);
+    auto r                  = request(8);
+    r.execution.logprobs    = true;
+    ninfer::GenerationResult parallel;
+    try {
+        ninfer::Engine engine(divided);
+        parallel = engine.generate(engine.prepare_tokens(long_prompt), r);
+    } catch (const std::invalid_argument& error) {
+        std::cout << "TENSOR_PARALLEL_REFUSED " << error.what() << '\n';
+        return;
+    }
+    check(parallel.generated_token_ids.size() == 8 &&
+              parallel.finish_reason == ninfer::FinishReason::OutputLimit,
+          "tensor parallelism prefills a prompt of three chunks");
+    ninfer::Engine engine(staged);
+    const auto stages = engine.generate(engine.prepare_tokens(long_prompt), r);
+    if (stages.content_logprobs.empty() || parallel.generated_token_ids.empty()) { return; }
+    const auto& top  = stages.content_logprobs.front();
+    const float lead = top.top_values[0] - top.top_values[1];
+    std::cout << "TENSOR_PARALLEL first=" << parallel.generated_token_ids.front()
+              << " stages=" << stages.generated_token_ids.front() << " lead=" << lead << '\n';
+    if (lead > 0.1F) {
+        check(parallel.generated_token_ids.front() == stages.generated_token_ids.front(),
+              "tensor parallelism's first token is the stages'");
+    }
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
@@ -931,6 +969,11 @@ int run_test() {
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");
         shared_only && std::string_view(shared_only) == "1") {
         shared_prefix_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* parallel_only = std::getenv("NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY");
+        parallel_only && std::string_view(parallel_only) == "1") {
+        tensor_parallel_test(artifact);
         return failures ? 1 : 0;
     }
     auto requests = cases();
@@ -1070,6 +1113,7 @@ int run_test() {
     }
     cache_test(artifact);
     shared_prefix_test(artifact);
+    tensor_parallel_test(artifact);
     std::cout << "ENGINE_QUALIFICATION target_differences=" << target_differences
               << " batch_differences=" << batch_differences << " failures=" << failures << '\n';
     return failures ? 1 : 0;
