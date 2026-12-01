@@ -5402,10 +5402,12 @@ struct Executor::Impl {
     [[nodiscard]] std::uint32_t planned_span_tokens() const {
         const bool native = std::any_of(layers.begin(), layers.end(),
                                         [](const LayerPlan& plan) { return plan.moe.native.has_value(); });
-        // One device: its segments split only where the PLE layer's rows arrive.
+        // One device: its segments split only where the PLE layer's rows arrive. A span runs on
+        // rank 0 alone, so tensor parallelism, whose layers keep every rank on rank 0's segments,
+        // feeds a prompt a chunk at a time, as pipeline stages do.
         const bool one_rank = std::all_of(segments.begin(), segments.end(),
                                           [](const Segment& segment) { return segment.rank == 0; });
-        if (native || !one_rank) { return 0; }
+        if (native || !one_rank || model.tensor_parallel()) { return 0; }
         const std::uint32_t tokens =
             std::min<std::uint32_t>(options.max_context, span_chunks * options.prefill_chunk);
         return tokens > options.prefill_chunk ? tokens : 0;
