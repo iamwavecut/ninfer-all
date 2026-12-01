@@ -3,6 +3,7 @@
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "models/gemma4/kv_codec.cuh"
+#include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
 
 #include <cuda_bf16.h>
@@ -986,7 +987,8 @@ constexpr int kRouteSmallThreads = 256;
 // A row's products for up to kAheadTokens tokens with every load of a thread (its quads i, i + 256,
 // ... of the row and of each token) issued before the first product, in the loop's order: the
 // same sums as the plain loop below, which waited on each quad's loads in turn (on an RTX 5090 a
-// 2816-wide row of one token took 2.3 us where the plain loop took 3.4).
+// 2816-wide row of one token took 2.3 us where the plain loop took 3.4). Blackwell code only: on an
+// RTX 3090 the kernel ran 4.6 us instead of 12.0 in a decode trace, yet 26B decode lost 0.3-0.7%.
 constexpr int kAheadTokens = 4;
 constexpr int kAheadQuads  = 4;
 __device__ __forceinline__ void router_products_ahead(const float4* __restrict__ w,
@@ -1014,6 +1016,7 @@ __device__ __forceinline__ void router_products_ahead(const float4* __restrict__
     }
 }
 
+template <bool Ahead>
 __global__ void route_logits_small_kernel(const float* __restrict__ x, int hidden, int tokens,
                                           const float* __restrict__ router, int experts,
                                           float* __restrict__ logits) {
@@ -1027,7 +1030,7 @@ __global__ void route_logits_small_kernel(const float* __restrict__ x, int hidde
     const float4* w = reinterpret_cast<const float4*>(router + std::int64_t(e) * hidden);
     const int quads = hidden / 4;
     float dot[kRouteTokens] = {};
-    if (tokens <= kAheadTokens) {
+    if constexpr (Ahead) {
         router_products_ahead(w, reinterpret_cast<const float4*>(x), quads, tokens, dot);
     } else {
         for (int i = threadIdx.x; i < quads; i += kRouteSmallThreads) {
@@ -1571,13 +1574,24 @@ void attn_residual(const AttnResidualArgs& args, cudaStream_t stream) {
     check_launch("attn_residual");
 }
 
+namespace {
+
+// The small router kernel of a call of `tokens` (one chunk when at most kAheadTokens).
+auto small_route_kernel(int tokens) {
+    const bool ahead = tokens <= kAheadTokens &&
+                       ninfer::ops::current_device_tier() == ninfer::ops::DeviceTier::Blackwell;
+    return ahead ? route_logits_small_kernel<true> : route_logits_small_kernel<false>;
+}
+
+} // namespace
+
 void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
                   float* logits, cudaStream_t stream) {
     if (tokens > kRouteDecodeTokens || hidden % 4 != 0) {
         throw std::invalid_argument("gemma4 route_logits: at most 64 tokens over whole float4s");
     }
     const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
-    ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+    ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, small_route_kernel(tokens), x,
                              hidden, tokens, router, experts, logits);
     check_launch("route logits");
 }
@@ -1590,8 +1604,8 @@ void route(const float* x, int hidden, int tokens, const float* router, const fl
     }
     if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
         const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
-        ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
-                                 hidden, tokens, router, experts, logits);
+        ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, small_route_kernel(tokens),
+                                 x, hidden, tokens, router, experts, logits);
     } else {
         const dim3 grid(blocks_for(experts, kRouteTileE), blocks_for(tokens, kRouteTileT), 1);
         ninfer::pdl::launch_arch(grid, 256, 0, stream, route_logits_kernel, x, hidden, tokens,
@@ -1612,7 +1626,7 @@ void route_select(const float* x, int hidden, int tokens, const float* router,
         hidden % 4 != 0) {
         throw std::invalid_argument("gemma4 route_select: at most 8 tokens, 8 of 256 experts");
     }
-    ninfer::pdl::launch_arch(experts, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+    ninfer::pdl::launch_arch(experts, kRouteSmallThreads, 0, stream, small_route_kernel(tokens), x,
                              hidden, tokens, router, experts, logits);
     check_launch("route logits");
     const int threads = (std::max(experts, tokens * top_k) + 31) / 32 * 32;
