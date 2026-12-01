@@ -530,61 +530,111 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
 
 // ---- Routing ------------------------------------------------------------------------------------
 
-// Router logits of a prompt chunk, a tiled FP32 product: block (expert tile, token tile) computes
-// kRouteTileT tokens x kRouteTileE experts over K steps of kRouteTileK staged in shared memory;
-// thread (row group ty, expert tx) keeps kRouteTileT / 8 token sums of one expert.
-constexpr int kRouteTileT = 64, kRouteTileE = 32, kRouteTileK = 32;
+// Router logits of a prompt chunk, a tiled FP32 product. Block (expert tile, token tile) computes
+// kRouteTileT tokens x kRouteTileE experts in rounds of kRouteSplit K tiles of kRouteTileK: each
+// group of 64 threads takes one tile of the round, 4 tokens x 4 experts a thread (tokens tq + 8i,
+// experts eq + 8j), and leaves its tile's sums in shared memory, where every logit takes the
+// round's tiles in K order. The next round's inputs load while a round computes.
+constexpr int kRouteTileT = 32, kRouteTileE = 32, kRouteTileK = 32, kRouteSplit = 4;
+constexpr int kRouteThreads = kRouteSplit * 64;
+constexpr int kRouteLd      = kRouteTileK + 4; // 16-byte rows; eight rows' float4s use all banks
 constexpr int kRouteTokens = 8; // decode: the small kernel below covers up to this many tokens
 // A decode or verification call of up to this many tokens runs the small kernel in groups of
 // kRouteTokens: the tiled kernel's few blocks take a router read each and leave most SMs idle.
 constexpr int kRouteDecodeTokens = 64;
 
-__global__ void route_logits_kernel(const float* __restrict__ x, int hidden, int tokens,
-                                    const float* __restrict__ router, int experts,
-                                    float* __restrict__ logits) {
+__global__ void __launch_bounds__(kRouteThreads)
+    route_logits_kernel(const float* __restrict__ x, int hidden, int tokens,
+                        const float* __restrict__ router, int experts, float* __restrict__ logits) {
     ninfer::pdl::arch_enter_glue();
-    __shared__ float xs[kRouteTileT][kRouteTileK + 1];
-    __shared__ float rs[kRouteTileE][kRouteTileK + 1];
-    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5; // 8 warps
-    const int e0 = blockIdx.x * kRouteTileE, t0 = blockIdx.y * kRouteTileT;
-    constexpr int kPer = kRouteTileT / 8;
-    // Routing turns on near ties, so each K tile's partial sum enters a compensated total: the
-    // logits keep the accuracy of the decode kernel's lane-split sums.
-    float acc[kPer] = {}, err[kPer] = {};
-    for (int k0 = 0; k0 < hidden; k0 += kRouteTileK) {
-        for (int i = threadIdx.x; i < kRouteTileT * kRouteTileK; i += 256) {
-            const int r = i / kRouteTileK, c = i % kRouteTileK;
-            const int t = t0 + r, kk = k0 + c;
-            xs[r][c] = t < tokens && kk < hidden ? x[std::int64_t(t) * hidden + kk] : 0.0f;
+    static_assert(kRouteTileT == 32 && kRouteTileE == 32 && kRouteTileK == 32,
+                  "8 x 8 threads of 4 x 4 logits a group");
+    constexpr int kRound = kRouteSplit * kRouteTileK;                 // K values a round
+    constexpr int kLoads = kRouteTileT * kRound / 4 / kRouteThreads;  // float4s a thread stages
+    constexpr int kOwn   = kRouteTileT * kRouteTileE / kRouteThreads; // logits a thread totals
+    __shared__ __align__(16) float xs[kRouteSplit][kRouteTileT][kRouteLd];
+    __shared__ __align__(16) float rs[kRouteSplit][kRouteTileE][kRouteLd];
+    float* const sums = &xs[0][0][0]; // [kRouteSplit][kRouteTileT][kRouteLd], once xs is read
+    const int group = int(threadIdx.x) / 64, tq = int(threadIdx.x) % 8, eq = int(threadIdx.x) / 8 % 8;
+    const int t0 = int(blockIdx.y) * kRouteTileT, e0 = int(blockIdx.x) * kRouteTileE;
+    const int tiles = (hidden + kRouteTileK - 1) / kRouteTileK;
+    float4 xr[kLoads], rr[kLoads];
+    const auto fetch = [&](int round) {
+#pragma unroll
+        for (int f = 0; f < kLoads; ++f) {
+            const int i = f * kRouteThreads + int(threadIdx.x), row = i / (kRound / 4);
+            const int k = round * kRound + 4 * (i % (kRound / 4));
+            const int t = t0 + row, e = e0 + row;
+            xr[f] = t < tokens && k < hidden
+                        ? *reinterpret_cast<const float4*>(x + std::int64_t(t) * hidden + k)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            rr[f] = e < experts && k < hidden
+                        ? *reinterpret_cast<const float4*>(router + std::int64_t(e) * hidden + k)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        for (int i = threadIdx.x; i < kRouteTileE * kRouteTileK; i += 256) {
-            const int r = i / kRouteTileK, c = i % kRouteTileK;
-            const int e = e0 + r, kk = k0 + c;
-            rs[r][c] = e < experts && kk < hidden ? router[std::int64_t(e) * hidden + kk] : 0.0f;
+    };
+    // Routing turns on near ties, so each K tile's 32-term sum enters a compensated total: the
+    // logits keep the accuracy of the decode kernel's lane-split sums.
+    float acc[kOwn] = {}, err[kOwn] = {};
+    fetch(0);
+    for (int round = 0; round * kRouteSplit < tiles; ++round) {
+#pragma unroll
+        for (int f = 0; f < kLoads; ++f) {
+            const int i = f * kRouteThreads + int(threadIdx.x), row = i / (kRound / 4);
+            const int q = i % (kRound / 4); // float4 of the round: tile q / 8, column 4 (q % 8)
+            *reinterpret_cast<float4*>(&xs[q / 8][row][4 * (q % 8)]) = xr[f];
+            *reinterpret_cast<float4*>(&rs[q / 8][row][4 * (q % 8)]) = rr[f];
         }
         __syncthreads();
-        float part[kPer] = {};
-#pragma unroll 8
-        for (int c = 0; c < kRouteTileK; ++c) {
-            const float w = rs[tx][c];
+        if ((round + 1) * kRouteSplit < tiles) { fetch(round + 1); }
+        float part[4][4] = {};
 #pragma unroll
-            for (int i = 0; i < kPer; ++i) { part[i] = fmaf(xs[ty * kPer + i][c], w, part[i]); }
+        for (int c = 0; c < kRouteTileK; c += 4) {
+            float4 xv[4], wv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = *reinterpret_cast<const float4*>(&xs[group][tq + 8 * i][c]);
+                wv[i] = *reinterpret_cast<const float4*>(&rs[group][eq + 8 * i][c]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    part[i][j] = fmaf(xv[i].x, wv[j].x, part[i][j]);
+                    part[i][j] = fmaf(xv[i].y, wv[j].y, part[i][j]);
+                    part[i][j] = fmaf(xv[i].z, wv[j].z, part[i][j]);
+                    part[i][j] = fmaf(xv[i].w, wv[j].w, part[i][j]);
+                }
+            }
         }
+        __syncthreads();
 #pragma unroll
-        for (int i = 0; i < kPer; ++i) {
-            const float y = part[i] - err[i];
-            const float t = acc[i] + y;
-            err[i]        = (t - acc[i]) - y;
-            acc[i]        = t;
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sums[(group * kRouteTileT + tq + 8 * i) * kRouteLd + eq + 8 * j] = part[i][j];
+            }
+        }
+        __syncthreads();
+        const int live = min(kRouteSplit, tiles - round * kRouteSplit);
+#pragma unroll
+        for (int m = 0; m < kOwn; ++m) {
+            const int o = m * kRouteThreads + int(threadIdx.x);
+            for (int s = 0; s < live; ++s) {
+                const float p = sums[(s * kRouteTileT + o / kRouteTileE) * kRouteLd + o % kRouteTileE];
+                const float y = p - err[m];
+                const float t = acc[m] + y;
+                err[m]        = (t - acc[m]) - y;
+                acc[m]        = t;
+            }
         }
         __syncthreads();
     }
-    const int e = e0 + tx;
-    if (e >= experts) { return; }
 #pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-        const int t = t0 + ty * kPer + i;
-        if (t < tokens) { logits[std::int64_t(t) * experts + e] = acc[i]; }
+    for (int m = 0; m < kOwn; ++m) {
+        const int o = m * kRouteThreads + int(threadIdx.x);
+        const int t = t0 + o / kRouteTileE, e = e0 + o % kRouteTileE;
+        if (t < tokens && e < experts) { logits[std::int64_t(t) * experts + e] = acc[m]; }
     }
 }
 
@@ -1072,8 +1122,8 @@ void route(const float* x, int hidden, int tokens, const float* router, int expe
                                  hidden, tokens, router, experts, logits);
     } else {
         const dim3 grid(blocks_for(experts, kRouteTileE), blocks_for(tokens, kRouteTileT), 1);
-        ninfer::pdl::launch_arch(grid, 256, 0, stream, route_logits_kernel, x, hidden, tokens,
-                                 router, experts, logits);
+        ninfer::pdl::launch_arch(grid, kRouteThreads, 0, stream, route_logits_kernel, x, hidden,
+                                 tokens, router, experts, logits);
     }
     check_launch("route logits");
     ninfer::pdl::launch_arch(tokens, (experts + 31) / 32 * 32, 0, stream, route_topk_kernel, logits,
