@@ -309,7 +309,11 @@ __device__ __forceinline__ void mix_raw(const MixArgs& a, int t, int i, bool val
                                         const float4 (&mixed)[kMaxQueries]) {
     if (a.raw == nullptr || !valid) { return; }
     const std::int64_t row = std::int64_t(t) * a.hidden;
-    for (int q = 0; q < a.query_count; ++q) {
+    // Unrolled to kMaxQueries: a loop to query_count indexed `mixed` at run time, which put the
+    // array in local memory.
+#pragma unroll
+    for (int q = 0; q < kMaxQueries; ++q) {
+        if (q >= a.query_count) { break; }
         reinterpret_cast<float4*>(a.raw + q * a.query_stride + row)[i] = mixed[q];
     }
 }
@@ -454,7 +458,9 @@ __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool norm
     mix_raw(a, t, i, valid, mixed);
     if (!mix_normed(a)) { return; }
     if (valid) {
-        for (int q = 0; q < a.query_count; ++q) {
+#pragma unroll
+        for (int q = 0; q < kMaxQueries; ++q) {
+            if (q >= a.query_count) { break; }
             reinterpret_cast<float4*>(split_mixed(a, q, t))[i] = mixed[q];
         }
     }
@@ -867,17 +873,26 @@ __device__ __forceinline__ bool row_group_bounds(const Rows& r, int group_rows, 
 // The sums of 16 per-lane values v[k] over the warp, by halving exchanges: afterwards lanes 2j and
 // 2j + 1 both hold the total of key (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) +
 // (lane & 2 ? 1 : 0).
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 

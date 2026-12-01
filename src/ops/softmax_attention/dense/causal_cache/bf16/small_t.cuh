@@ -581,18 +581,19 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
                 }
                 __syncwarp();
 
+#    if __CUDA_ARCH__ >= 1200
                 // P's fragments do not depend on n: load them once per tile, not once per n.
                 unsigned pfk[PVKs][4];
-#    pragma unroll
+#        pragma unroll
                 for (int k = 0; k < PVKs; ++k) {
                     const int pcol = k * 16 + a_coloff;
                     ldmatrix_x4(pfk[k][0], pfk[k][1], pfk[k][2], pfk[k][3],
                                 smem_addr(&p_sw[a_rowoff * Bc +
                                                 causal_small_t_tc_swz32(a_rowoff, pcol)]));
                 }
-#    pragma unroll
+#        pragma unroll
                 for (int n = 0; n < PVNt; ++n) {
-#    pragma unroll
+#        pragma unroll
                     for (int k = 0; k < PVKs; ++k) {
                         const unsigned* pf = pfk[k];
                         unsigned vf[2];
@@ -605,6 +606,30 @@ __launch_bounds__(128, 2) __global__ void causal_attention_small_t_tc_partial_bf
                                  pf[3], vf[0], vf[1]);
                     }
                 }
+#    else
+                // P's fragments of key step k serve every n: one step's at a time, each n's
+                // products still in key order. Holding every step's fragments, as sm_120 does
+                // above, spills the Ampere and Ada kernels inside this loop.
+#        pragma unroll
+                for (int k = 0; k < PVKs; ++k) {
+                    unsigned pf[4];
+                    const int pcol = k * 16 + a_coloff;
+                    ldmatrix_x4(
+                        pf[0], pf[1], pf[2], pf[3],
+                        smem_addr(&p_sw[a_rowoff * Bc + causal_small_t_tc_swz32(a_rowoff, pcol)]));
+#        pragma unroll
+                    for (int n = 0; n < PVNt; ++n) {
+                        unsigned vf[2];
+                        const int vrow = k * 16 + b_koff + b_rin;
+                        const int vcol = n * 8;
+                        ldmatrix_x2_t(
+                            vf[0], vf[1],
+                            smem_addr(&v_s[vrow * D + causal_small_t_tc_swz(vrow, vcol)]));
+                        mma_bf16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], pf[0], pf[1], pf[2],
+                                 pf[3], vf[0], vf[1]);
+                    }
+                }
+#    endif
                 __syncthreads();
             }
 
