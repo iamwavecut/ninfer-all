@@ -182,18 +182,27 @@ template <int T, class Out>
 __global__ void __launch_bounds__(kGemvWarps * 32)
     bf16_general_gemv_together_kernel(const __nv_bfloat16* __restrict__ x,
                                       const GemvProducts<Out> products, std::int32_t K) {
-    const auto block = static_cast<std::int32_t>(blockIdx.x);
-    std::int32_t p   = 0;
+    // The block's product, its fields read at compile-time indices: an index known only at run
+    // time made the kernel copy `products` to a 104-byte stack frame on every architecture.
+    const auto block            = static_cast<std::int32_t>(blockIdx.x);
+    const __nv_bfloat16* weight = products.weight[0];
+    Out* out                    = products.out[0];
+    std::int32_t n              = products.n[0];
+    std::int32_t first_block    = products.first_block[0];
 #pragma unroll
     for (int i = 1; i < kGemvTogether; ++i) {
-        if (i < products.count && block >= products.first_block[i]) { p = i; }
+        if (i < products.count && block >= products.first_block[i]) {
+            weight      = products.weight[i];
+            out         = products.out[i];
+            n           = products.n[i];
+            first_block = products.first_block[i];
+        }
     }
-    const std::int32_t row = (block - products.first_block[p]) * kGemvWarps +
+    const std::int32_t row = (block - first_block) * kGemvWarps +
                              static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
-    if (row >= products.n[p]) { return; }
-    bf16_general_gemv_row<T, Out>(x, products.weight[p], products.out[p], products.n[p], K, row,
-                                  lane);
+    if (row >= n) { return; }
+    bf16_general_gemv_row<T, Out>(x, weight, out, n, K, row, lane);
 }
 
 } // namespace ninfer::ops::detail
