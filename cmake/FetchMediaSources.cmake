@@ -28,15 +28,27 @@ foreach(source IN LISTS sources)
     endif()
     file(REMOVE "${archive}")
   endif()
-  # The release servers reset connections, stop answering or send a few KB/s now and then. An
-  # attempt gives up after 300 s, or after 60 s without data, and the next one tries the mirror;
-  # each URL gets two attempts.
+  # The release servers reset connections, stop answering, send a few KB/s or answer with an HTTP
+  # error for a while now and then. An attempt gives up after 300 s, or after 60 s without data,
+  # and the next one tries the mirror; each URL gets three attempts, the second round 15 s after
+  # the first and the third 60 s after the second.
   set(downloaded FALSE)
-  foreach(round RANGE 1 2)
+  foreach(round RANGE 1 3)
+    if(round EQUAL 2)
+      execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 15)
+    elseif(round EQUAL 3)
+      execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 60)
+    endif()
     foreach(url IN LISTS NINFER_${source}_URLS)
       file(DOWNLOAD "${url}" "${archive}.part" TLS_VERIFY ON TIMEOUT 300 INACTIVITY_TIMEOUT 60
-           STATUS status)
+           STATUS status LOG log)
       list(GET status 0 code)
+      # curl's status 22 names no HTTP code; the last response line of the log does.
+      string(REGEX MATCHALL "HTTP/[0-9.]+ [0-9]+" responses "${log}")
+      if(responses)
+        list(GET responses -1 response)
+        list(APPEND status "${response}")
+      endif()
       if(code EQUAL 0)
         file(SHA256 "${archive}.part" digest)
         if(digest STREQUAL expected)

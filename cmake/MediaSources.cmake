@@ -6,10 +6,10 @@
 # VideoLAN release signing key 65F7C6B4206BD057A7EB73787180713BE58D1ADC before a digest is pinned
 # here; Mbed TLS's against the SHA-256 file published with its GitHub release.
 #
-# FFmpeg's and dav1d's URL lists name the release server first, then Gentoo's distfiles mirror of
-# the same file, which the pinned digest checks the same way; Gentoo has no copy of the Mbed TLS
-# release archive. A mirror directory is the first two hex digits of the archive name's BLAKE2b
-# digest:
+# Each URL list names the release server first, then a distribution's mirror of the same file,
+# which the pinned digest checks the same way: Gentoo's distfiles for FFmpeg and dav1d, MacPorts'
+# for Mbed TLS (Gentoo has no copy of its release archive). A Gentoo mirror directory is the first
+# two hex digits of the archive name's BLAKE2b digest:
 #   python3 -c 'import hashlib, sys; print(hashlib.blake2b(sys.argv[1].encode()).hexdigest()[:2])' NAME
 set(NINFER_FFMPEG_VERSION 9.0.2)
 set(NINFER_FFMPEG_ARCHIVE ffmpeg-${NINFER_FFMPEG_VERSION}.tar.xz)
@@ -30,7 +30,8 @@ set(NINFER_DAV1D_LICENSE dav1d-${NINFER_DAV1D_VERSION}/COPYING)
 set(NINFER_MBEDTLS_VERSION 4.3.0)
 set(NINFER_MBEDTLS_ARCHIVE mbedtls-${NINFER_MBEDTLS_VERSION}.tar.bz2)
 set(NINFER_MBEDTLS_URLS
-    "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${NINFER_MBEDTLS_VERSION}/${NINFER_MBEDTLS_ARCHIVE}")
+    "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${NINFER_MBEDTLS_VERSION}/${NINFER_MBEDTLS_ARCHIVE}"
+    "https://distfiles.macports.org/mbedtls4/${NINFER_MBEDTLS_ARCHIVE}")
 set(NINFER_MBEDTLS_SHA256 1c87cba094cb40f097ebe0eba440a74939b71dab4e1d0d566bc90749ff381d18)
 set(NINFER_MBEDTLS_LICENSE mbedtls-${NINFER_MBEDTLS_VERSION}/LICENSE)
 # The options of its CMake build (cmake/NinferMbedTLS.cmake), which packages record.
