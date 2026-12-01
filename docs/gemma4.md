@@ -256,8 +256,9 @@ so it takes an unrotated coding at least as fine as the format's keys, or the pa
 for the 4-bit and 2-bit key formats.
 
 A decode step stores its rows into the planes and its attention decodes them as it loads each tile
-into shared memory. A prompt chunk still runs the F16 tensor-core attention: the window before it
-comes back from the sequence's ring, its own rows are stored and replaced by the values they
+into shared memory. A prompt chunk still runs the F16 tensor-core attention, each tile of query
+rows over only the key blocks its rows see (a sliding block's window in the staging ring, a full
+block's causal prefix): the window before it comes back from the sequence's ring, its own rows are stored and replaced by the values they
 represent, and a full-attention block's values come back from the plane up to the chunk's end, so a
 chunk attends to what its decode steps will read. Speculative verification, the assistant's drafts
 and prefix checkpoints read and copy the same planes.

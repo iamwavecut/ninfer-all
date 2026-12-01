@@ -25,7 +25,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   wider calls, the expert products over the routed experts only. The router, norms and sinks are
   FP32 vectors.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention with the sinks added to
-  its softmax; decode runs a kernel of its own: one block per sequence, KV head and key split, whose
+  its softmax, each tile of query rows over only the key blocks its rows see (a sliding block's
+  window in the staging ring, a full block's causal prefix); decode runs a kernel of its own: one block per sequence, KV head and key split, whose
   eight warps are the eight query heads of a KV head reading each key tile once, merged with the
   sinks in a second pass. The sliding blocks keep a ring of 768 positions per sequence in F16, the
   full-attention blocks every position, in F16 or in a quantized `--kv-dtype` format
