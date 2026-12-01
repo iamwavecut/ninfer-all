@@ -1082,7 +1082,7 @@ std::size_t matrix_activation_bytes(int k, int columns) {
 namespace {
 
 // k_padded is a whole number of 128-value blocks, so every warp of the grid is wholly in or out.
-void quantize_matrix(GgmlType type, const __nv_bfloat16* x, int k, int k_padded, int columns,
+void quantize_matrix(int layout, const __nv_bfloat16* x, int k, int k_padded, int columns,
                      const std::int32_t* input_columns, const std::int32_t* column_map,
                      int column_group, void* out, cudaStream_t stream) {
     const dim3 blocks(columns,
@@ -1090,7 +1090,7 @@ void quantize_matrix(GgmlType type, const __nv_bfloat16* x, int k, int k_padded,
                           (4 * detail::kMatrixQuantizeThreads),
                       1);
     auto* y = static_cast<block_q8_1_mmq*>(out);
-    switch (mmq_get_q8_1_ds_layout(detail::to_ggml(type))) {
+    switch (static_cast<mmq_q8_1_ds_layout>(layout)) {
     case MMQ_Q8_1_DS_LAYOUT_D4:
         detail::quantize_matrix_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
@@ -1117,7 +1117,8 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
     if (k <= 0 || k % (4 * detail::kMatrixQuantizeThreads) != 0 || columns <= 0) {
         throw std::invalid_argument("gguf matrix activation: K must be whole 512-value groups");
     }
-    quantize_matrix(type, x, k, k, columns, input_columns, nullptr, 1, out, stream);
+    quantize_matrix(matrix_activation_layout(type), x, k, k, columns, input_columns, nullptr, 1,
+                    out, stream);
 }
 
 namespace {
@@ -1214,19 +1215,39 @@ __global__ void __launch_bounds__(kSm70ActivationThreads)
 
 } // namespace
 
-MoeMatrixActivation moe_matrix_activation(GgmlType type, int k) {
+namespace {
+
+// The FP4 form's K: whole steps of the FP4 tile loop.
+int fp4_padded_k(int k) {
+    constexpr int step = matrix_detail::kFp4Step;
+    return (k + step - 1) / step * step;
+}
+
+} // namespace
+
+bool moe_matrix_fp4(GgmlType type, bool a4) {
+    return a4 && type == GgmlType::NVFP4 && current_device_blackwell();
+}
+
+MoeMatrixActivation moe_matrix_activation(GgmlType type, int k, bool a4) {
     if (k <= 0 || k % 32 != 0) {
         throw std::invalid_argument("gguf moe matrix activation: K must be whole 32-value blocks");
     }
+    const bool sm70 = moe_matrix_sm70();
+    const bool fp4  = !sm70 && moe_matrix_fp4(type, a4);
     return MoeMatrixActivation{.layout   = matrix_activation_layout(type),
                                .k        = k,
-                               .k_padded = moe_padded_k(k),
-                               .sm70     = moe_matrix_sm70()};
+                               .k_padded = fp4 ? fp4_padded_k(k) : moe_padded_k(k),
+                               .sm70     = sm70,
+                               .fp4      = fp4};
 }
 
 std::size_t moe_matrix_activation_bytes(int k, int pairs) {
     if (moe_matrix_sm70()) { return moe_sm70_activation_bytes(moe_padded_k(k), pairs); }
-    return matrix_activation_bytes(moe_padded_k(k), pairs);
+    // Whichever form the call takes: q8_1, or NVFP4 with a factor per column.
+    return std::max(matrix_activation_bytes(moe_padded_k(k), pairs),
+                    matrix_detail::fp4_blocks_bytes(fp4_padded_k(k), pairs) +
+                        std::size_t(pairs) * sizeof(float) + detail::kMatrixActivationSlack);
 }
 
 int matrix_padded_k(int k) { return moe_padded_k(k); }
@@ -1237,37 +1258,94 @@ void quantize_matrix_activation_padded(GgmlType type, const __nv_bfloat16* x, in
     if (k <= 0 || k % 32 != 0 || columns <= 0) {
         throw std::invalid_argument("gguf padded matrix activation: K must be whole 32-value blocks");
     }
-    quantize_matrix(type, x, k, moe_padded_k(k), columns, input_columns, nullptr, 1, out, stream);
+    quantize_matrix(matrix_activation_layout(type), x, k, moe_padded_k(k), columns, input_columns,
+                    nullptr, 1, out, stream);
 }
 
-void quantize_moe_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k,
+namespace {
+
+// The FP4 form's columns (matrix_activation.cuh): column c of a BF16 x, x column
+// sorted[c] / column_group.
+struct Bf16ColumnLoad {
+    const __nv_bfloat16* x;
+    const std::int32_t* sorted;
+    int column_group, k;
+
+    __device__ __forceinline__ float4 operator()(int c, int i0) const {
+        const uint2 words =
+            *reinterpret_cast<const uint2*>(x + std::int64_t(sorted[c] / column_group) * k + i0);
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words.x));
+        const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words.y));
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+};
+
+// Column c of FP32 columns: x column source[sorted[c]] (zeros for a negative entry), each value
+// multiplied by scale[i] first when given.
+struct F32ColumnLoad {
+    const float* x;
+    const std::int32_t* sorted;
+    const std::int32_t* source;
+    const float* scale;
+    int k;
+
+    __device__ __forceinline__ float4 operator()(int c, int i0) const {
+        const int pair = sorted[c];
+        const int from = source != nullptr ? source[pair] : pair;
+        if (from < 0) { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+        float4 v = *reinterpret_cast<const float4*>(x + std::int64_t(from) * k + i0);
+        if (scale != nullptr) {
+            v = make_float4(__fmul_rn(v.x, scale[i0 + 0]), __fmul_rn(v.y, scale[i0 + 1]),
+                            __fmul_rn(v.z, scale[i0 + 2]), __fmul_rn(v.w, scale[i0 + 3]));
+        }
+        return v;
+    }
+};
+
+void require_plan(const MoeMatrixActivation& plan, const MoeRouting& routing, int pairs) {
+    const bool sm70 = moe_matrix_sm70();
+    if (routing.sorted == nullptr || pairs <= 0 || plan.k <= 0 || plan.k % 32 != 0 ||
+        plan.sm70 != sm70 || (plan.fp4 && sm70) ||
+        plan.k_padded != (plan.fp4 ? fp4_padded_k(plan.k) : moe_padded_k(plan.k))) {
+        throw std::invalid_argument("gguf moe matrix activation: invalid routing or plan");
+    }
+}
+
+} // namespace
+
+void quantize_moe_matrix_activation(const MoeMatrixActivation& plan, const __nv_bfloat16* x,
                                     const MoeRouting& routing, int pairs, int column_group,
                                     void* out, cudaStream_t stream) {
-    if (routing.sorted == nullptr || column_group <= 0 || k <= 0 || k % 32 != 0 || pairs <= 0) {
-        throw std::invalid_argument("gguf moe matrix activation: invalid routing or K");
+    require_plan(plan, routing, pairs);
+    if (column_group <= 0) {
+        throw std::invalid_argument("gguf moe matrix activation: invalid column group");
     }
-    if (moe_matrix_sm70()) {
-        const int k_padded = moe_padded_k(k);
-        auto* plane        = static_cast<__half*>(out);
+    const int k = plan.k, k_padded = plan.k_padded;
+    if (plan.sm70) {
+        auto* plane = static_cast<__half*>(out);
         moe_sm70_activation_kernel<<<pairs, kSm70ActivationThreads, 0, stream>>>(
             x, k, k_padded, routing.sorted, column_group, plane,
             reinterpret_cast<float*>(plane + std::size_t(pairs) * k_padded));
         detail::check(cudaGetLastError(), "moe matrix activation (sm_70) launch");
         return;
     }
-    quantize_matrix(type, x, k, moe_padded_k(k), pairs, nullptr, routing.sorted, column_group, out,
+    if (plan.fp4) {
+        matrix_detail::launch_fp4(Bf16ColumnLoad{x, routing.sorted, column_group, k}, k, k_padded,
+                                  pairs, out, stream);
+        detail::check(cudaGetLastError(), "moe matrix activation (fp4) launch");
+        return;
+    }
+    quantize_matrix(plan.layout, x, k, k_padded, pairs, nullptr, routing.sorted, column_group, out,
                     stream);
 }
 
-void quantize_moe_matrix_activation_f32(GgmlType type, const float* x, int k,
+void quantize_moe_matrix_activation_f32(const MoeMatrixActivation& plan, const float* x,
                                         const MoeRouting& routing, int pairs,
                                         const std::int32_t* source, const float* scale, void* out,
                                         cudaStream_t stream) {
-    if (routing.sorted == nullptr || k <= 0 || k % 32 != 0 || pairs <= 0) {
-        throw std::invalid_argument("gguf moe matrix activation: invalid routing or K");
-    }
-    const int k_padded = moe_padded_k(k);
-    if (moe_matrix_sm70()) {
+    require_plan(plan, routing, pairs);
+    const int k = plan.k, k_padded = plan.k_padded;
+    if (plan.sm70) {
         auto* plane = static_cast<__half*>(out);
         moe_sm70_activation_f32_kernel<<<pairs, kSm70ActivationThreads, 0, stream>>>(
             x, k, k_padded, routing.sorted, source, scale, plane,
@@ -1275,12 +1353,18 @@ void quantize_moe_matrix_activation_f32(GgmlType type, const float* x, int k,
         detail::check(cudaGetLastError(), "moe matrix activation (sm_70) launch");
         return;
     }
+    if (plan.fp4) {
+        matrix_detail::launch_fp4(F32ColumnLoad{x, routing.sorted, source, scale, k}, k, k_padded,
+                                  pairs, out, stream);
+        detail::check(cudaGetLastError(), "moe matrix activation (fp4) launch");
+        return;
+    }
     const dim3 blocks(pairs,
                       (k_padded + 4 * detail::kMatrixQuantizeThreads - 1) /
                           (4 * detail::kMatrixQuantizeThreads),
                       1);
     auto* y = static_cast<block_q8_1_mmq*>(out);
-    switch (mmq_get_q8_1_ds_layout(detail::to_ggml(type))) {
+    switch (static_cast<mmq_q8_1_ds_layout>(plan.layout)) {
     case MMQ_Q8_1_DS_LAYOUT_D4:
         detail::quantize_matrix_f32_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
             <<<blocks, detail::kMatrixQuantizeThreads, 0, stream>>>(
@@ -1411,8 +1495,11 @@ void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_byt
     throw std::invalid_argument("gguf matrix product: no integer kernel for this block type");
 }
 
-bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail) {
+bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
     if (type == GgmlType::PTQ1_0) { return false; } // dense products only
+    if (!moe_matrix_sm70() && moe_matrix_fp4(type, a4)) {
+        return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
+    }
     if (moe_matrix_sm70()) {
         return has_matrix_kernel(type) && rows > 0 && rows % 32 == 0 && k > 0 &&
                k % block_shape(type).elements == 0;
@@ -1671,6 +1758,12 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
         }
 #undef NINFER_GGUF_MOE_SM70_CASE
         throw std::invalid_argument("gguf moe matrix product: no matrix kernel for this block type");
+    }
+    if (moe_matrix_fp4(type, table.a4)) {
+        detail::moe_matrix_product_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(
+            table.experts, table.row_bytes, table.rows, table.k, routing, max_active, pairs, tail,
+            table.aligned16, activation, out, stream);
+        return;
     }
 #define NINFER_GGUF_MOE_MATRIX_CASE(NAME)                                                          \
     case GgmlType::NAME:                                                                           \

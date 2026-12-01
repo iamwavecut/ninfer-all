@@ -718,9 +718,11 @@ void calibrate_gguf_moe_matrix(ops::DeviceRouteProfile& profile, Timer& timer,
         entry.routing = ops::gguf::moe_sort_routes(
             static_cast<const std::int32_t*>(ids_device.p), pairs, experts,
             entry.routing_workspace.p, nullptr);
+        // The integer kernel's q8_1 activations: the profile's matrix routes are its own.
         ops::gguf::quantize_moe_matrix_activation(
-            format.ggml, static_cast<const __nv_bfloat16*>(input.p), k,
-            entry.routing, pairs, per_token, entry.activation.p, nullptr);
+            ops::gguf::moe_matrix_activation(format.ggml, k, false),
+            static_cast<const __nv_bfloat16*>(input.p), entry.routing, pairs, per_token,
+            entry.activation.p, nullptr);
         prepared.emplace(columns, std::move(entry));
     }
     CUDA_CHECK(ninfer::wait_for_device());

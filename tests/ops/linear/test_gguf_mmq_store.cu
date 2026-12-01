@@ -482,8 +482,9 @@ void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int ex
     DeviceBuffer input(input_host.size() * sizeof(__nv_bfloat16));
     input.copy_from_host(input_host.data(), input.bytes);
     DeviceBuffer activation(gguf::moe_matrix_activation_bytes(k, pairs));
-    gguf::quantize_moe_matrix_activation(c.type, static_cast<const __nv_bfloat16*>(input.p), k,
-                                         routing, pairs, per_token, activation.p, nullptr);
+    gguf::quantize_moe_matrix_activation(gguf::moe_matrix_activation(c.type, k, false),
+                                         static_cast<const __nv_bfloat16*>(input.p), routing, pairs,
+                                         per_token, activation.p, nullptr);
     check(cudaDeviceSynchronize(), "moe route activation");
     const std::size_t plane_bytes = std::size_t(rows) * pairs * sizeof(float);
     std::vector<std::uint8_t> results[2];
@@ -545,7 +546,7 @@ std::map<int, int> offered_tiles(const TypeCase& c, const char* key, Offer offer
 void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
     if (a.moe_key == nullptr) { return; }
     // sm_70's routed matrix kernel covers only the formats with a dense one (not IQ1_M).
-    if (!gguf::moe_matrix_supported(c.type, 640, 2560, false)) {
+    if (!gguf::moe_matrix_supported(c.type, 640, 2560, false, false)) {
         std::cout << "NOTE: " << c.name << " has no routed matrix kernel on this device\n";
         return;
     }

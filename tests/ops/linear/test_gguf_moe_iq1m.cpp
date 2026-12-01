@@ -181,8 +181,9 @@ int run(const char* name, int rows, int k, int tokens, int column_group, std::mt
     const auto routing   = gguf::moe_sort_routes(static_cast<const std::int32_t*>(d_ids.p), pairs,
                                                  kExperts, routing_space.p, nullptr);
     const int max_active = std::min(pairs, kExperts);
-    gguf::quantize_moe_matrix_activation(gguf::GgmlType::IQ1_M, xb, k, routing, pairs, column_group,
-                                         matrix_act.p, nullptr);
+    gguf::quantize_moe_matrix_activation(
+        gguf::moe_matrix_activation(gguf::GgmlType::IQ1_M, k, false), xb, routing, pairs,
+        column_group, matrix_act.p, nullptr);
     gguf::moe_matrix_product(gguf::GgmlType::IQ1_M, moe, routing, max_active, pairs, true,
                              matrix_act.p, static_cast<float*>(d_matrix.p), nullptr);
     gguf::quantize_vector_activation(xb, k, columns, nullptr, vector_act.p, nullptr);
@@ -247,8 +248,8 @@ int main() {
             std::cout << "SKIP: sm_70 runs the routed experts' FP16 route, which has no IQ1_M\n";
             return 77;
         }
-        if (!gguf::moe_matrix_supported(gguf::GgmlType::IQ1_M, 2 * kWidth, kHidden, true) ||
-            !gguf::moe_matrix_supported(gguf::GgmlType::IQ1_M, kHidden, kWidth, true)) {
+        if (!gguf::moe_matrix_supported(gguf::GgmlType::IQ1_M, 2 * kWidth, kHidden, true, false) ||
+            !gguf::moe_matrix_supported(gguf::GgmlType::IQ1_M, kHidden, kWidth, true, false)) {
             std::cout << "FAIL: no IQ1_M matrix route at DeepSeek-V4.1's expert shapes\n";
             return 1;
         }

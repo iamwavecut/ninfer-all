@@ -9,8 +9,12 @@
 // The bytes are the active experts' weights, each read once. The products themselves are checked by
 // test_gguf_moe_iq1m (IQ1_M) and the models' tests.
 //
+// NVFP4's matrix route takes NVFP4 activations on a device that runs the 120a code, as the engine
+// does by default (gguf::moe_matrix_fp4); --a4 0 keeps its q8_1 activations.
+//
 // usage: ninfer_benches ninfer_gguf_moe_matrix_bench [--formats IQ1_M,IQ1_S,IQ2_XXS,IQ2_S|all]
 //        [--tokens 64,512,2048] [--experts 384] [--hidden 5120] [--width 2304] [--top-k 6]
+//        [--a4 1|0]
 
 #include "core/device_buffer.h"
 #include "ninfer_bench_common.h"
@@ -44,7 +48,8 @@ struct Format {
     const char* name;
     gguf::GgmlType type;
 };
-// Every block type with a vector expert route; MXFP4 and NVFP4 have no matrix kernel.
+
+// Every block type with a vector expert route; MXFP4 has no matrix kernel.
 constexpr Format kFormats[] = {
     {"Q4_0", gguf::GgmlType::Q4_0},       {"Q5_0", gguf::GgmlType::Q5_0},
     {"Q8_0", gguf::GgmlType::Q8_0},       {"Q2_0", gguf::GgmlType::Q2_0},
@@ -128,7 +133,8 @@ struct Projection {
     int rows, k, column_group;
 };
 
-void run(const Format& format, const Shape& shape_of, int experts, int tokens, std::mt19937& rng) {
+void run(const Format& format, const Shape& shape_of, int experts, int tokens, bool a4,
+         std::mt19937& rng) {
     const int top_k      = shape_of.top_k;
     const int pairs      = tokens * top_k;
     const int max_active = std::min(pairs, experts);
@@ -151,7 +157,8 @@ void run(const Format& format, const Shape& shape_of, int experts, int tokens, s
     for (const Projection& proj :
          {Projection{"gate_up", 2 * shape_of.width, shape_of.hidden, top_k},
           Projection{"down", shape_of.hidden, shape_of.width, 1}}) {
-        const bool matrix_route = gguf::moe_matrix_supported(format.type, proj.rows, proj.k, true);
+        const bool matrix_route =
+            gguf::moe_matrix_supported(format.type, proj.rows, proj.k, true, a4);
         const auto shape = gguf::block_shape(format.type);
         const std::int64_t row_bytes = std::int64_t(proj.k / shape.elements) * shape.bytes;
         DeviceBuffer bank = random_bank(format.type, experts, proj.rows, proj.k, rng);
@@ -163,7 +170,8 @@ void run(const Format& format, const Shape& shape_of, int experts, int tokens, s
         DeviceBuffer d_table(table.size() * sizeof(void*));
         d_table.copy_from_host(table.data(), table.size() * sizeof(void*));
         const gguf::MoeTable moe{static_cast<const void* const*>(d_table.p), row_bytes, proj.rows,
-                                 proj.k};
+                                 proj.k, false, a4};
+        const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(format.type, proj.k, a4);
         const int columns = pairs / proj.column_group;
         DeviceBuffer x     = bench::make_bf16(std::size_t(columns) * proj.k, 0x1234567u);
         DeviceBuffer matrix_act(gguf::moe_matrix_activation_bytes(proj.k, pairs)),
@@ -175,7 +183,7 @@ void run(const Format& format, const Shape& shape_of, int experts, int tokens, s
         if (matrix_route) {
             matrix = bench::bench_loop(
                 [&](cudaStream_t stream) {
-                    gguf::quantize_moe_matrix_activation(format.type, xb, proj.k, routing, pairs,
+                    gguf::quantize_moe_matrix_activation(plan, xb, routing, pairs,
                                                          proj.column_group, matrix_act.p, stream);
                     gguf::moe_matrix_product(format.type, moe, routing, max_active, pairs, true,
                                              matrix_act.p, static_cast<float*>(out.p), stream);
@@ -201,10 +209,11 @@ void run(const Format& format, const Shape& shape_of, int experts, int tokens, s
                         vector.gbs);
             continue;
         }
-        std::printf("%-8s %-7s T=%-5d experts %3d: matrix %9.1f us (%6.1f GB/s), vector %9.1f us "
+        std::printf("%-8s %-7s T=%-5d experts %3d: matrix%s %9.1f us (%6.1f GB/s), vector %9.1f us "
                     "(%6.1f GB/s), vector/matrix %.2fx\n",
-                    format.name, proj.name, tokens, active_experts, matrix.median_us, matrix.gbs,
-                    vector.median_us, vector.gbs, vector.median_us / matrix.median_us);
+                    format.name, proj.name, tokens, active_experts, plan.fp4 ? " (a4)" : "",
+                    matrix.median_us, matrix.gbs, vector.median_us, vector.gbs,
+                    vector.median_us / matrix.median_us);
     }
 }
 
@@ -215,6 +224,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> formats{"IQ1_M", "IQ1_S", "IQ2_XXS", "IQ2_S"};
         std::vector<int> tokens{64, 512, 2048};
         int experts = 384;
+        bool a4     = true;
         Shape shape;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -239,6 +249,8 @@ int main(int argc, char** argv) {
                 shape.width = std::stoi(value());
             } else if (arg == "--top-k") {
                 shape.top_k = std::stoi(value());
+            } else if (arg == "--a4") {
+                a4 = std::stoi(value()) != 0;
             } else {
                 throw std::invalid_argument("unknown argument " + arg);
             }
@@ -254,7 +266,7 @@ int main(int argc, char** argv) {
                 if (name == f.name) { format = &f; }
             }
             if (format == nullptr) { throw std::invalid_argument("unknown format " + name); }
-            for (const int t : tokens) { run(*format, shape, experts, t, rng); }
+            for (const int t : tokens) { run(*format, shape, experts, t, a4, rng); }
         }
         return 0;
     } catch (const std::exception& e) {

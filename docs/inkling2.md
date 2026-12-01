@@ -54,8 +54,12 @@ tokenization, the chat template, output parsing and the serving protocols.
   kernel stages its tiles through `cp.async` where the card's
   [device profile](device-profiles.md#what-is-calibrated) takes it: a 20,430-token prompt
   prefilled at 3.07-3.08k instead of 2.96-2.97k tokens/s on an RTX 3090, 4.61-4.62k instead of
-  4.31-4.33k on an RTX PRO 4500 Blackwell and 6.81-6.82k instead of 6.43k on an RTX 4090. A GGUF's
-  BF16 matrices keep their words: UD-Q8_K_XL stores
+  4.31-4.33k on an RTX PRO 4500 Blackwell and 6.81-6.82k instead of 6.43k on an RTX 4090. On a
+  card that runs the 120a code, that kernel takes NVFP4 activations on the FP4 tensor cores
+  ([NVFP4 activations](gguf.md#products)): on an RTX 5090, UD-IQ4_XS prefilled a 12K-token prompt
+  at 11.3k instead of 9.96-9.97k tokens/s with the same 32 greedy tokens, and scores a mean NLL of
+  1.860303 instead of `q8_1`'s 1.858679 over the first 40,000 bytes of WikiText (`--kv-dtype
+  bf16`, 9,718 tokens); `--nvfp4-w4a8-int` keeps `q8_1`. A GGUF's BF16 matrices keep their words: UD-Q8_K_XL stores
   attention, the token table, the head and layers 20-23's expert banks in BF16. Every value of
   those banks is an MXFP8 value, so the converter stores them as `mxfp8` rows (E4M3 codes, one
   E8M0 scale per 32 values), the same values in 33/64 of the bytes. A model whose attention

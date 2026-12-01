@@ -19,8 +19,9 @@
 //    prompt's last rows, ring_copy.
 //  - swiglu_rows, alone and with the route weights taking the power of two of a row whose 32-value
 //    sums pass the F16 limit; swiglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes
-//    over swiglu_rows's middles, for a down type of each schedule without F16 sums; scale_columns and unscale_columns: the scaled values are the exact
-//    multiples, the limit holds after them, and h returns bit for bit.
+//    over swiglu_rows's middles, for a down type of each schedule without F16 sums and NVFP4;
+//    scale_columns and unscale_columns: the scaled values are the exact multiples, the limit holds
+//    after them, and h returns bit for bit.
 //  - quantize_pairs: the decode middles' guard (the same powers of two, the rows within the limit
 //    and their weights untouched, a second stage's pass changing nothing) and q8_1 rows equal to
 //    ggml's quantization of the rows it leaves, F16 sums finite.
@@ -748,7 +749,8 @@ void swiglu(std::mt19937& rng) {
 
 // swiglu_matrix against gguf::quantize_moe_matrix_activation over swiglu_rows's middles in a
 // routing's order (517 pairs of 256 experts), at a width of whole 256-value steps and one padded
-// past its last 32-value block, for down types of the D4 and D2S6 schedules.
+// past its last 32-value block, for down types of the D4 and D2S6 schedules and NVFP4, whose
+// activations are 4-bit on a Blackwell device.
 void swiglu_matrix(std::mt19937& rng) {
     namespace gguf = ninfer::ops::gguf;
     constexpr int pairs = 517, experts = 256;
@@ -767,22 +769,25 @@ void swiglu_matrix(std::mt19937& rng) {
             static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
         k::swiglu_rows(static_cast<const float*>(dx.p), pairs, width,
                        static_cast<__nv_bfloat16*>(middle.p), nullptr, nullptr);
-        for (const gguf::GgmlType down : {gguf::GgmlType::Q8_0, gguf::GgmlType::Q6_K,
-                                          gguf::GgmlType::IQ4_XS, gguf::GgmlType::Q2_K}) {
+        for (const gguf::GgmlType down :
+             {gguf::GgmlType::Q8_0, gguf::GgmlType::Q6_K, gguf::GgmlType::IQ4_XS,
+              gguf::GgmlType::Q2_K, gguf::GgmlType::NVFP4}) {
+            const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, width, true);
             const std::size_t bytes = gguf::moe_matrix_activation_bytes(width, pairs);
             DeviceBuffer want(bytes), got(bytes);
             want.fill(0x5A);
             got.fill(0x5A);
-            gguf::quantize_moe_matrix_activation(down, static_cast<const __nv_bfloat16*>(middle.p),
-                                                 width, routing, pairs, 1, want.p, nullptr);
-            k::swiglu_matrix(static_cast<const float*>(dx.p), pairs, width,
-                             gguf::moe_matrix_activation(down, width), routing, got.p, nullptr);
+            gguf::quantize_moe_matrix_activation(plan, static_cast<const __nv_bfloat16*>(middle.p),
+                                                 routing, pairs, 1, want.p, nullptr);
+            k::swiglu_matrix(static_cast<const float*>(dx.p), pairs, width, plan, routing, got.p,
+                             nullptr);
             check(cudaDeviceSynchronize(), "swiglu_matrix");
             std::vector<std::uint8_t> a(bytes), b(bytes);
             want.copy_to_host(a.data(), bytes);
             got.copy_to_host(b.data(), bytes);
             report(a == b, "swiglu_matrix width " + std::to_string(width) + ", schedule " +
-                               std::to_string(gguf::matrix_activation_layout(down)) +
+                               (plan.fp4 ? std::string("nvfp4")
+                                         : std::to_string(gguf::matrix_activation_layout(down))) +
                                (a == b ? ": the same bytes as" : ": DIFFERS from") +
                                " quantize_moe_matrix_activation over swiglu_rows");
         }

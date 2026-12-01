@@ -3,7 +3,8 @@
 // choosing 8 of width 1152):
 //  - rms_norm's BF16, FP32 and q8_1 rows; mix (the depth attention over 1..8 states for 1..4
 //    queries: raw and normalized rows); the loop controllers' inputs and their update;
-//    loop_contrast (LoopCD-Hidden: the current state raw, the core blocks normed, omega 0.3 and -1).
+//    loop_contrast (LoopCD-Hidden: the current state raw, the core blocks normed, omega 0.3 and
+//    -1).
 //  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by the tiled product past eight rows (the
 //    sinks', taps', router's and controllers' shapes, partial tiles of outputs and rows, one and
 //    several k slices, strided); gemm_f32_batch's products equal to gemm_f32's bit for bit, and
@@ -32,7 +33,8 @@
 //    launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
 //    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
-//    situ_matrix: the bytes of gguf::quantize_moe_matrix_activation over them, every schedule;
+//    situ_matrix: the bytes of gguf::quantize_moe_matrix_activation over them, every schedule and
+//    NVFP4's 4-bit activations on Blackwell;
 //    softcap, f32_to_bf16, place_rows, ring_copy, add_fixed.
 //  - ops::bf16_expert_rows and ops::mxfp8_expert_rows (UD-Q8_K_XL's BF16 expert banks, the MXFP8
 //    banks) on CUDA cores and, from sm_80, on tensor cores: [gate; up] rows from each token's input
@@ -1506,20 +1508,23 @@ void situ_case(std::mt19937& rng) {
     const gguf::MoeRouting routing =
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, routes.p, nullptr);
     for (const gguf::GgmlType down :
-         {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K, gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS}) {
+         {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K, gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS,
+          gguf::GgmlType::NVFP4}) {
+        const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, kWidth, true);
         const std::size_t bytes = gguf::moe_matrix_activation_bytes(kWidth, pairs);
         DeviceBuffer want_m(bytes), got_m(bytes);
         check(cudaMemset(want_m.p, 0x5A, bytes), "fill the activation");
         check(cudaMemset(got_m.p, 0x5A, bytes), "fill the activation");
-        gguf::quantize_moe_matrix_activation(down, as<bf16>(out), kWidth, routing, pairs, 1,
-                                             want_m.p, nullptr);
+        gguf::quantize_moe_matrix_activation(plan, as<bf16>(out), routing, pairs, 1, want_m.p,
+                                             nullptr);
         k::situ_matrix(as<float>(d_gu), stride, pairs, kWidth, as<float>(d_s), gate_cap, up_cap,
-                       gguf::moe_matrix_activation(down, kWidth), routing, got_m.p, nullptr);
+                       plan, routing, got_m.p, nullptr);
         sync("situ_matrix");
         const bool same = download<std::uint8_t>(want_m, bytes) == download<std::uint8_t>(got_m, bytes);
         report(same, std::string("situ_matrix (schedule ") +
-                         std::to_string(gguf::matrix_activation_layout(down)) + "): " +
-                         (same ? "the same bytes as" : "DIFFERS from") +
+                         (plan.fp4 ? std::string("nvfp4")
+                                   : std::to_string(gguf::matrix_activation_layout(down))) +
+                         "): " + (same ? "the same bytes as" : "DIFFERS from") +
                          " quantize_moe_matrix_activation over situ_rows");
     }
 }
