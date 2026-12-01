@@ -1828,6 +1828,16 @@ struct Executor::Impl {
         return round_up(gguf::vector_activation_bytes(k, t), kAlign);
     }
 
+    // The k-slice sums of a visit's largest FP32 product call past kernels::kGemvRows rows: the
+    // controllers' down (three inputs over [x; m]) and up products (six over the rank), the two
+    // taps, the sinks and the router.
+    [[nodiscard]] std::size_t product_split_floats() const {
+        const int rank = int(config.gate_rank);
+        return std::max({kernels::gemm_split_floats(3, 2 * hidden),
+                         kernels::gemm_split_floats(6, rank), kernels::gemm_split_floats(2, hidden),
+                         kernels::gemm_split_floats(1, hidden)});
+    }
+
     std::size_t plan_workspace() const {
         const std::size_t t = options.prefill_chunk;
         const std::size_t h = hidden;
@@ -1885,6 +1895,7 @@ struct Executor::Impl {
         add(t * 2 * kvd * 4);             // raw K, V
         add(t * 2 * kvd * 4 / kD * kTaps); // dynamic taps
         add(t * query_heads * 4);         // sinks
+        add(product_split_floats() * 4);  // the FP32 products' k-slice sums
         add(t * q_floats * 4);            // q
         add(t * query_heads * 16 * 4);    // r
         add(kernels::attention_workspace_floats(int(t), query_heads, 1) * 4); // far field states
@@ -2355,6 +2366,8 @@ struct Executor::Impl {
         int spark_rows    = 0;
         // A call of at most kernels::kSplitRows rows: the split depth mixes' scratch.
         float* split = nullptr;
+        // A visit of more than kernels::kGemvRows rows: its FP32 products' k-slice sums.
+        float* product_split = nullptr;
         bool guess   = false; // a decode call that reads its visits' guessed experts ahead
         bool guessed = false; // the guess stream has work of this call to join
         // A shared prompt pass: its pieces, in row order (empty: a call of one sequence).
@@ -2499,8 +2512,8 @@ struct Executor::Impl {
         }
         down.count = count;
         up.count   = 2 * count;
-        kernels::gemm_f32_batch(r, t, 2 * hidden, down, stream);
-        kernels::gemm_f32_batch(hidden, t, r, up, stream);
+        kernels::gemm_f32_batch(r, t, 2 * hidden, down, c.product_split, stream);
+        kernels::gemm_f32_batch(hidden, t, r, up, c.product_split, stream);
         ca.eps          = eps;
         ca.query_stride = c.plane;
         set_outputs(c, ca.out, ca.out_q, ca.f32, ca.q8_stride, out_bf16, out_q, q_stride, out_f32);
@@ -2638,6 +2651,10 @@ struct Executor::Impl {
         States& s           = c.states;
         const int t         = c.t;
         auto scope          = workspace->scope();
+        c.product_split     = t > kernels::kGemvRows
+                                  ? static_cast<float*>(
+                                        workspace->alloc_bytes(product_split_floats() * 4).data)
+                                  : nullptr;
         if (vp.save_prelude) {
             s.prelude_blocks = s.blocks;
             s.prelude_cur    = s.cur;
@@ -2722,7 +2739,8 @@ struct Executor::Impl {
         qkv.push_back({&lp.value, input_q(c, vi), bf16_in(vi), kv, 2 * kvd, kvd});
         products(qkv, t);
         if (guesses(c, v)) { read_ahead(c, v); }
-        kernels::gemm_f32(query_heads, t, hidden, lp.sinks, f32_in(0), sinks, stream);
+        kernels::gemm_f32(query_heads, t, hidden, lp.sinks, f32_in(0), sinks, c.product_split,
+                          stream);
         float* taps = nullptr;
         const int tap_columns = 2 * kv_heads * kTaps;
         if (lp.full) {
@@ -2737,7 +2755,8 @@ struct Executor::Impl {
             tap_batch.x[1]     = f32_in(vi);
             tap_batch.out[1]   = taps + kv_heads * kTaps;
             tap_batch.count    = 2;
-            kernels::gemm_f32_batch(kv_heads * kTaps, t, hidden, tap_batch, stream, 0, tap_columns);
+            kernels::gemm_f32_batch(kv_heads * kTaps, t, hidden, tap_batch, c.product_split, stream,
+                                    0, tap_columns);
         }
         auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
         auto* r = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * query_heads * rel * 4).data);
@@ -3067,7 +3086,7 @@ struct Executor::Impl {
         CUDA_CHECK(cudaEventRecord(guess_fork, stream));
         CUDA_CHECK(cudaStreamWaitEvent(guess_stream, guess_fork, 0));
         auto* logits = static_cast<float*>(guess_logits.p);
-        kernels::gemm_f32(e, 1, hidden, lp.router, c.ffn_f32, logits, guess_stream);
+        kernels::gemm_f32(e, 1, hidden, lp.router, c.ffn_f32, logits, nullptr, guess_stream);
         ops::moe_guess_experts(logits, lp.router_bias, 1, e, guess_budget,
                                static_cast<std::int32_t*>(guess_ids.p) + v * guess_budget,
                                guess_stream);
@@ -3139,7 +3158,7 @@ struct Executor::Impl {
         auto* weights    = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * 4).data);
         auto* pair_scale = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * 4).data);
         auto* logits     = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * e * 4).data);
-        kernels::gemm_f32(e, t, hidden, p.router, c.ffn_f32, logits, stream);
+        kernels::gemm_f32(e, t, hidden, p.router, c.ffn_f32, logits, c.product_split, stream);
         kernels::RouteArgs route;
         route.hidden        = hidden;
         route.tokens        = t;

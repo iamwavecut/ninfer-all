@@ -95,13 +95,21 @@ inline constexpr int kSplitRows = 16;
 void mix(const MixArgs& args, cudaStream_t stream);
 
 // out[t][m] = sum_k w[m][k] x[t][k] in FP32 for w row-major [m][k] and x [n][k] (rows `x_stride`
-// apart, k when 0), out rows `out_stride` apart (m when 0): up to eight rows by the GEMV kernel (a
-// fixed grid, so CUDA graphs replay it), more by cuBLAS SGEMM.
-void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, cudaStream_t stream,
-              std::int64_t x_stride = 0, std::int64_t out_stride = 0);
+// apart, k when 0), out rows `out_stride` apart (m when 0): up to kGemvRows rows by the GEMV kernel
+// (a fixed grid, so CUDA graphs replay it), more by the tiled FP32 product (ops::f32_tile_gemm;
+// k and x_stride multiples of 4), whose k slices keep their partial sums in `split`, of
+// gemm_split_floats(1, k) floats.
+inline constexpr int kGemvRows = 8;
+void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, float* split,
+              cudaStream_t stream, std::int64_t x_stride = 0, std::int64_t out_stride = 0);
+
+// The floats of `split` a call of `count` products over k values needs past kGemvRows rows (zero
+// for k below 128).
+[[nodiscard]] std::size_t gemm_split_floats(int count, int k);
 
 // Up to kMaxGemvBatch products of one shape, out[b] = w[b] x[b] as gemm_f32 computes each of them
-// (the same values), in one launch for up to eight rows: k <= 128 a warp per output row.
+// (the same values), in one launch: up to eight rows k <= 128 a warp per output row, past eight
+// rows the tiled product with gemm_split_floats(count, k) floats of `split`.
 inline constexpr int kMaxGemvBatch = 8;
 struct GemvBatch {
     const float* w[kMaxGemvBatch] = {};
@@ -109,7 +117,7 @@ struct GemvBatch {
     float* out[kMaxGemvBatch]     = {};
     int count = 0;
 };
-void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, cudaStream_t stream,
+void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split, cudaStream_t stream,
                     std::int64_t x_stride = 0, std::int64_t out_stride = 0);
 
 // The loop controllers of up to four inputs: concat[i][t] = [rms(x_i[t]); rms(message_i[t])]
