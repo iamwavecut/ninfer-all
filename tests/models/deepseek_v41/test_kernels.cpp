@@ -28,8 +28,9 @@
 //    every value the bits of its group's own vector product (Q5_K).
 //  - route (ties to the lower id, the softplus branch past 20, image rows by the image routing
 //    bias; a NaN row takes experts 0..top_k-1, the other rows select as without it),
-//    clamped_swiglu (the clamps, rows scaled per token), moe_combine (weighted rows and 2^-32
-//    fixed-point sums).
+//    clamped_swiglu (the clamps, rows scaled per token), clamped_swiglu_matrix (the bytes
+//    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule),
+//    moe_combine (weighted rows and 2^-32 fixed-point sums).
 //  - engram_rows (IQ4_NL), engram_gate (image rows passed through); the Engram hash ids of dead
 //    (image) positions and of the positions after them, in one call and across calls.
 //  - place_rows: an image's BF16 rows into stream 0 of their positions, nothing else written.
@@ -1740,6 +1741,46 @@ void swiglu(int tokens, bool scaled, std::mt19937& rng) {
                std::to_string(clamped) + " clamped, " + std::to_string(stray) + " stray");
 }
 
+// clamped_swiglu_matrix against gguf::quantize_moe_matrix_activation over clamped_swiglu's
+// middles (rows scaled per token) in a routing's order, for down types of the D4 (Q8_0), DS4
+// (Q4_K) and D2S6 (Q2_K) schedules and IQ4_XS.
+void swiglu_matrix(int tokens, std::mt19937& rng) {
+    const int pairs   = tokens * kTopK;
+    const float limit = 10.0f;
+    std::normal_distribution<float> normal(0.0f, 6.0f);
+    std::uniform_int_distribution<int> expert(0, kExperts - 1);
+    std::vector<float> x(std::size_t(pairs) * 2 * kWidth), scale(static_cast<std::size_t>(tokens));
+    for (auto& v : x) { v = normal(rng); }
+    for (int t = 0; t < tokens; ++t) { scale[std::size_t(t)] = std::ldexp(1.0f, t % 4); }
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(pairs));
+    for (auto& id : ids) { id = expert(rng); }
+    DeviceBuffer dx = upload(x), ds = upload(scale), d_ids = upload(ids),
+                 middle(std::size_t(pairs) * kWidth * 2),
+                 routes(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing =
+        gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, routes.p, nullptr);
+    k::clamped_swiglu(as<float>(dx), 2 * kWidth, pairs, kWidth, limit, as<float>(ds), kTopK,
+                      as<bf16>(middle), kWidth, nullptr);
+    for (const gguf::GgmlType down : {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K,
+                                      gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS}) {
+        const std::size_t bytes = gguf::moe_matrix_activation_bytes(kWidth, pairs);
+        DeviceBuffer want(bytes), got(bytes);
+        want.fill(0x5A);
+        got.fill(0x5A);
+        gguf::quantize_moe_matrix_activation(down, as<bf16>(middle), kWidth, routing, pairs, 1,
+                                             want.p, nullptr);
+        k::clamped_swiglu_matrix(as<float>(dx), pairs, kWidth, limit, as<float>(ds), kTopK,
+                                 gguf::moe_matrix_activation(down, kWidth), routing, got.p,
+                                 nullptr);
+        sync("clamped_swiglu_matrix");
+        const bool same = download<std::uint8_t>(want, bytes) == download<std::uint8_t>(got, bytes);
+        report(same, "clamped_swiglu_matrix " + std::to_string(pairs) + " pairs, schedule " +
+                         std::to_string(gguf::matrix_activation_layout(down)) +
+                         (same ? ": the same bytes as" : ": DIFFERS from") +
+                         " quantize_moe_matrix_activation over clamped_swiglu");
+    }
+}
+
 void moe_combine(int tokens, std::mt19937& rng) {
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::uniform_real_distribution<float> uniform(0.0f, 0.5f);
@@ -2513,6 +2554,8 @@ int main() {
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);
+        swiglu_matrix(3, rng);
+        swiglu_matrix(90, rng);
         moe_combine(1, rng);
         moe_combine(9, rng);
 

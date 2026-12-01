@@ -18,7 +18,8 @@
 //  - build_mask of a prompt chunk (linear and ring) and of a branch pass, alone or after a
 //    prompt's last rows, ring_copy.
 //  - swiglu_rows, alone and with the route weights taking the power of two of a row whose 32-value
-//    sums pass the F16 limit; scale_columns and unscale_columns: the scaled values are the exact
+//    sums pass the F16 limit; swiglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes
+//    over swiglu_rows's middles, for a down type of each schedule without F16 sums; scale_columns and unscale_columns: the scaled values are the exact
 //    multiples, the limit holds after them, and h returns bit for bit.
 //  - quantize_pairs: the decode middles' guard (the same powers of two, the rows within the limit
 //    and their weights untouched, a second stage's pass changing nothing) and q8_1 rows equal to
@@ -745,6 +746,49 @@ void swiglu(std::mt19937& rng) {
     report(worst < 8e-3, "swiglu_rows worst " + std::to_string(worst));
 }
 
+// swiglu_matrix against gguf::quantize_moe_matrix_activation over swiglu_rows's middles in a
+// routing's order (517 pairs of 256 experts), at a width of whole 256-value steps and one padded
+// past its last 32-value block, for down types of the D4 and D2S6 schedules.
+void swiglu_matrix(std::mt19937& rng) {
+    namespace gguf = ninfer::ops::gguf;
+    constexpr int pairs = 517, experts = 256;
+    std::normal_distribution<float> normal(0.0f, 3.0f);
+    std::uniform_int_distribution<int> expert(0, experts - 1);
+    for (const int width : {1024, 288}) {
+        std::vector<float> x(std::size_t(pairs) * 2 * width);
+        for (auto& v : x) { v = normal(rng); }
+        std::vector<std::int32_t> ids(pairs);
+        for (auto& id : ids) { id = expert(rng); }
+        DeviceBuffer dx(x.size() * 4), d_ids(ids.size() * 4),
+            middle(std::size_t(pairs) * width * 2), routes(gguf::moe_routing_bytes(experts, pairs));
+        dx.copy_from_host(x.data(), x.size() * 4);
+        d_ids.copy_from_host(ids.data(), ids.size() * 4);
+        const gguf::MoeRouting routing = gguf::moe_sort_routes(
+            static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
+        k::swiglu_rows(static_cast<const float*>(dx.p), pairs, width,
+                       static_cast<__nv_bfloat16*>(middle.p), nullptr, nullptr);
+        for (const gguf::GgmlType down : {gguf::GgmlType::Q8_0, gguf::GgmlType::Q6_K,
+                                          gguf::GgmlType::IQ4_XS, gguf::GgmlType::Q2_K}) {
+            const std::size_t bytes = gguf::moe_matrix_activation_bytes(width, pairs);
+            DeviceBuffer want(bytes), got(bytes);
+            want.fill(0x5A);
+            got.fill(0x5A);
+            gguf::quantize_moe_matrix_activation(down, static_cast<const __nv_bfloat16*>(middle.p),
+                                                 width, routing, pairs, 1, want.p, nullptr);
+            k::swiglu_matrix(static_cast<const float*>(dx.p), pairs, width,
+                             gguf::moe_matrix_activation(down, width), routing, got.p, nullptr);
+            check(cudaDeviceSynchronize(), "swiglu_matrix");
+            std::vector<std::uint8_t> a(bytes), b(bytes);
+            want.copy_to_host(a.data(), bytes);
+            got.copy_to_host(b.data(), bytes);
+            report(a == b, "swiglu_matrix width " + std::to_string(width) + ", schedule " +
+                               std::to_string(gguf::matrix_activation_layout(down)) +
+                               (a == b ? ": the same bytes as" : ": DIFFERS from") +
+                               " quantize_moe_matrix_activation over swiglu_rows");
+        }
+    }
+}
+
 double largest_sum(const __nv_bfloat16* row, int n) {
     double largest = 0;
     for (int b = 0; b < n; b += 32) {
@@ -1014,6 +1058,7 @@ int main() {
         mask(0, 0, 1024, 513, true, 1);
         ring_copy(rng);
         swiglu(rng);
+        swiglu_matrix(rng);
         swiglu_guard(rng);
         pair_guard(rng);
         column_guard(rng);
