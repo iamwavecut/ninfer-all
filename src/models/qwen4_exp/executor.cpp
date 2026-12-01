@@ -910,6 +910,9 @@ struct Executor::Impl {
     NgramHashConstants ngram;
     std::unique_ptr<NgramTableReader> table;
     std::unique_ptr<NgramDraftPrefetch> draft_prefetch;
+    // A verification's prefetch callback may still read the prefetch's host state until the head
+    // stream passes it: commit() waits for it, settle_verification_prefetch() otherwise.
+    bool verification_prefetch_pending = false;
     // Native host banks use the CPU/GPU scheduler; GGUF banks retain their mapped-host route.
     std::vector<std::size_t> hybrid_layers;
     // The rank of the first PLE layer, whose staging buffer the rows are read into; whether this
@@ -6741,6 +6744,7 @@ struct Executor::Impl {
             for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
             const std::size_t hinted =
                 extents.empty() ? k : *std::max_element(extents.begin(), extents.end());
+            settle_verification_prefetch();
             draft_prefetch->begin(std::move(contexts), anchors);
             draft_prefetch->hint(std::span<const std::int32_t>(out.data(), out.size()), stride,
                                  hinted);
@@ -7237,6 +7241,7 @@ struct Executor::Impl {
         if (draft_prefetch) {
             std::vector<NgramContext> contexts;
             for (const auto* sequence : drafting) { contexts.push_back(sequence->context); }
+            settle_verification_prefetch();
             draft_prefetch->begin(std::move(contexts), anchors);
         }
         auto* ids        = static_cast<std::int32_t*>(mtp_ids.p);
@@ -7364,6 +7369,17 @@ struct Executor::Impl {
         return static_cast<std::uint32_t>(ran);
     }
 
+    // Waits for a verification's n-gram prefetch callback that no commit() has waited for (a
+    // further verification or a draft before the commit, as the warm-up runs them), so that
+    // begin() and begin_verification() replace no host state the callback still reads.
+    void settle_verification_prefetch() {
+        if (!draft_prefetch || !verification_prefetch_pending) { return; }
+        RankBinding bind(device, model.head_rank());
+        CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
+        verification_prefetch_pending = false;
+        draft_prefetch->check();
+    }
+
     void verify(std::span<const std::uint32_t> batch, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         require_drafts("verify");
@@ -7384,6 +7400,7 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp verify: an anchor and its drafts per sequence");
         }
         check_tokens(tokens, static_cast<std::uint32_t>(tokens.size()));
+        settle_verification_prefetch();
         active_verify_width = w;
         std::vector<Part> parts;
         verified.clear();
@@ -7427,6 +7444,7 @@ struct Executor::Impl {
                 ops::argmax_top2(logits, winners, alternatives, domain, rank.stream);
                 draft_prefetch->enqueue_verification(first, second, rank.stream);
                 draft_prefetch->join(rank.stream);
+                verification_prefetch_pending = true;
             }
         } catch (...) {
             capture   = {};
@@ -7456,6 +7474,7 @@ struct Executor::Impl {
             // Captured events encode graph dependencies; wait on the joined stream before
             // reading host callback state. Host synchronization of a captured event is invalid.
             CUDA_CHECK(ninfer::wait_for_stream(ranks[model.head_rank()].stream));
+            verification_prefetch_pending = false;
             draft_prefetch->check();
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
