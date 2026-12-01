@@ -577,7 +577,7 @@ __global__ void __launch_bounds__(kGemvThreads)
 
 // ---- Loop controllers ---------------------------------------------------------------------------
 
-// Block (t, input): [rms(x); rms(message)] into concat.
+// Block (t, input): [rms(x); rms(message)] into concat, their scales into scales.
 __global__ void __launch_bounds__(kRowBlock) control_inputs_kernel(ControlInputs a) {
     ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x, c = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
@@ -588,9 +588,17 @@ __global__ void __launch_bounds__(kRowBlock) control_inputs_kernel(ControlInputs
     float v[2]        = {dot4(x, x), dot4(m, m)};
     block_sums(v);
     if (i >= quads) { return; }
-    float* out = a.concat + (std::int64_t(c) * a.tokens + t) * 2 * a.hidden;
-    reinterpret_cast<float4*>(out)[i] = scale4(x, rsqrtf(v[0] / float(a.hidden) + kMixEps));
-    reinterpret_cast<float4*>(out + a.hidden)[i] = scale4(m, rsqrtf(v[1] / float(a.hidden) + kMixEps));
+    const float sx = rsqrtf(v[0] / float(a.hidden) + kMixEps);
+    const float sm = rsqrtf(v[1] / float(a.hidden) + kMixEps);
+    const std::int64_t at = std::int64_t(c) * a.tokens + t;
+    if (a.scales != nullptr && i == 0) {
+        a.scales[2 * at]     = sx;
+        a.scales[2 * at + 1] = sm;
+    }
+    if (a.concat == nullptr) { return; }
+    float* out = a.concat + at * 2 * a.hidden;
+    reinterpret_cast<float4*>(out)[i]            = scale4(x, sx);
+    reinterpret_cast<float4*>(out + a.hidden)[i] = scale4(m, sm);
 }
 
 // Block (t, input).
@@ -3258,6 +3266,28 @@ void control_inputs(const ControlInputs& args, cudaStream_t stream) {
     ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
                              control_inputs_kernel, args);
     check_launch("control_inputs");
+}
+
+void control_down(int rank, const GemvBatch& down, const ControlInputs& in, float* split,
+                  cudaStream_t stream) {
+    if (in.count <= 0 || in.tokens <= 0) { return; }
+    if (in.tokens <= kGemvRows || in.scales == nullptr || down.count != in.count) {
+        throw std::invalid_argument("inkling2 control_down: " + std::to_string(in.count) +
+                                    " input(s) of " + std::to_string(in.tokens) + " rows");
+    }
+    ops::F32TileBatch b;
+    ops::F32TileHalves h;
+    for (int i = 0; i < in.count; ++i) {
+        b.w[i]      = down.w[i];
+        b.x[i]      = in.x[i];
+        b.out[i]    = down.out[i];
+        h.second[i] = in.message[i];
+        h.scale[i]  = in.scales + std::int64_t(i) * in.tokens * 2;
+    }
+    b.count = in.count;
+    h.half  = in.hidden;
+    ops::f32_tile_gemm(rank, in.tokens, 2 * in.hidden, b, in.hidden, rank, split, stream, &h);
+    check_launch("control_down");
 }
 
 void control_apply(const ControlApply& args, cudaStream_t stream) {

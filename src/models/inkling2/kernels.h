@@ -121,14 +121,23 @@ void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split, c
                     std::int64_t x_stride = 0, std::int64_t out_stride = 0);
 
 // The loop controllers of up to four inputs: concat[i][t] = [rms(x_i[t]); rms(message_i[t])]
-// (kMixEps, no weight), [count][T][2 hidden] FP32.
+// (kMixEps, no weight), [count][T][2 hidden] FP32, and the two RMS scales of each row,
+// scales[i][t] = {s_x, s_m} [count][T][2] FP32; either may be null.
 struct ControlInputs {
     const float* x[kMaxQueries]       = {}; // [T][hidden] each
     const float* message[kMaxQueries] = {};
     int count = 0, tokens = 0, hidden = 0;
     float* concat = nullptr;
+    float* scales = nullptr;
 };
 void control_inputs(const ControlInputs& args, cudaStream_t stream);
+
+// The controllers' down products past kGemvRows rows without the concat rows:
+// out[i] = w[i] [s_x x_i; s_m m_i] over control_inputs' scales (`in`), each row value scaled as
+// its tile loads it: the bits of gemm_f32_batch over the concat rows. `down` names each input's
+// weights [rank][2 hidden] and output [T][rank]; `split` holds gemm_split_floats(count, 2 hidden).
+void control_down(int rank, const GemvBatch& down, const ControlInputs& in, float* split,
+                  cudaStream_t stream);
 
 // y = x - tanh(forget) x + tanh(gain) message for each of `count` inputs (forget and gain FP32
 // [T][hidden] products of the controller's hidden state), then RMS-normed with norm[i] (eps) into

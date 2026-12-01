@@ -6,7 +6,8 @@
 //    loop_contrast (LoopCD-Hidden: the current state raw, the core blocks normed, omega 0.3 and -1).
 //  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by the tiled product past eight rows (the
 //    sinks', taps', router's and controllers' shapes, partial tiles of outputs and rows, one and
-//    several k slices, strided); gemm_f32_batch's products equal to gemm_f32's bit for bit.
+//    several k slices, strided); gemm_f32_batch's products equal to gemm_f32's bit for bit, and
+//    control_down's (the inputs' rows scaled as the tiles load them) to those over the concat rows.
 //  - The split rows of a short call (mix and residual over one-warp blocks): the row kernel's bits.
 //  - attention_inputs: Q and the relative feature (in the product's rows or, from a BF16 relative
 //    projection, rows of its own) clipped per head and scaled by the full layers' log factor below
@@ -341,6 +342,52 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
                                num(e.rel()));
 }
 
+// control_down: the down products of 64 rows from the inputs' rows and control_inputs' scales,
+// the bits of gemm_f32_batch over the concat rows control_inputs writes in the same launch.
+void control_down_case(int count, int tokens, std::mt19937& rng) {
+    const std::size_t per = std::size_t(tokens) * kHidden;
+    constexpr int kRank   = 64;
+    std::vector<DeviceBuffer> dx, dm, dw, got, want;
+    k::ControlInputs in;
+    k::GemvBatch over_concat, down;
+    DeviceBuffer concat(std::size_t(count) * per * 2 * 4), scales(std::size_t(count) * tokens * 2 * 4);
+    DeviceBuffer split(std::max<std::size_t>(k::gemm_split_floats(count, 2 * kHidden), 1) * 4);
+    for (int c = 0; c < count; ++c) {
+        dx.push_back(upload(normal(per, 2.0f, rng)));
+        dm.push_back(upload(normal(per, 0.7f, rng)));
+        dw.push_back(upload(normal(std::size_t(kRank) * 2 * kHidden, 0.05f, rng)));
+        got.emplace_back(std::size_t(tokens) * kRank * 4);
+        want.emplace_back(std::size_t(tokens) * kRank * 4);
+    }
+    for (int c = 0; c < count; ++c) {
+        in.x[c]       = as<float>(dx[c]);
+        in.message[c] = as<float>(dm[c]);
+        over_concat.w[c] = down.w[c] = as<float>(dw[c]);
+        over_concat.x[c]   = as<float>(concat) + std::size_t(c) * per * 2;
+        over_concat.out[c] = as<float>(want[c]);
+        down.out[c]        = as<float>(got[c]);
+    }
+    in.count = over_concat.count = down.count = count;
+    in.tokens = tokens;
+    in.hidden = kHidden;
+    in.concat = as<float>(concat);
+    in.scales = as<float>(scales);
+    k::control_inputs(in, nullptr);
+    k::gemm_f32_batch(kRank, tokens, 2 * kHidden, over_concat, as<float>(split), nullptr);
+    k::control_down(kRank, down, in, as<float>(split), nullptr);
+    sync("control_down");
+    int differ = 0;
+    for (int c = 0; c < count; ++c) {
+        differ += same_bits(download<float>(got[c], std::size_t(tokens) * kRank),
+                            download<float>(want[c], std::size_t(tokens) * kRank))
+                      ? 0
+                      : 1;
+    }
+    report(differ == 0, "control_down of " + std::to_string(count) + " input(s) over " +
+                            std::to_string(tokens) + " rows: " + std::to_string(differ) +
+                            " product(s) differ from the concat rows' products");
+}
+
 // gemm_f32_batch: each product's bits those of gemm_f32 (the GEMV kernel, the short-k kernel by
 // warps, the tiled product past eight rows).
 void gemm_batch_case(int m, int n, int k_, int count, std::mt19937& rng) {
@@ -391,7 +438,7 @@ void control_case(int count, int tokens, std::mt19937& rng) {
         dn.push_back(upload(norm.back()));
     }
     DeviceBuffer concat(std::size_t(count) * per * 2 * 4), out(std::size_t(count) * per * 2),
-        f32(std::size_t(count) * per * 4);
+        f32(std::size_t(count) * per * 4), scales(std::size_t(count) * tokens * 2 * 4);
     k::ControlInputs in;
     k::ControlApply ap;
     for (int c = 0; c < count; ++c) {
@@ -405,6 +452,7 @@ void control_case(int count, int tokens, std::mt19937& rng) {
     in.tokens = ap.tokens = tokens;
     in.hidden = ap.hidden = kHidden;
     in.concat       = as<float>(concat);
+    in.scales       = as<float>(scales);
     ap.eps          = kEps;
     ap.query_stride = std::int64_t(per);
     ap.out          = as<bf16>(out);
@@ -413,7 +461,10 @@ void control_case(int count, int tokens, std::mt19937& rng) {
     k::control_apply(ap, nullptr);
     sync("controllers");
     const auto got_c = download<float>(concat, std::size_t(count) * per * 2);
+    const auto got_s = download<float>(scales, std::size_t(count) * tokens * 2);
     const auto got_f = download<float>(f32, std::size_t(count) * per);
+    int scaled = 0; // concat values other than their row's value times its scale
+
     const auto got_b = download<bf16>(out, std::size_t(count) * per);
     Error ec, ef, eb;
     for (int c = 0; c < count; ++c) {
@@ -424,9 +475,12 @@ void control_case(int count, int tokens, std::mt19937& rng) {
             const double sx = rms_scale(xr.data(), kHidden, mi::kMixEps);
             const double sm = rms_scale(mr.data(), kHidden, mi::kMixEps);
             const std::size_t cat = (std::size_t(c) * tokens + t) * 2 * kHidden;
+            const float* rs = got_s.data() + (std::size_t(c) * tokens + t) * 2;
             for (int i = 0; i < kHidden; ++i) {
                 ec.add(got_c[cat + i], xr[i] * sx);
                 ec.add(got_c[cat + kHidden + i], mr[i] * sm);
+                scaled += got_c[cat + i] != x[c][row + i] * rs[0];
+                scaled += got_c[cat + kHidden + i] != m[c][row + i] * rs[1];
                 y[i] = xr[i] - std::tanh(double(f[c][row + i])) * xr[i] +
                        std::tanh(double(g[c][row + i])) * mr[i];
             }
@@ -439,9 +493,10 @@ void control_case(int count, int tokens, std::mt19937& rng) {
             }
         }
     }
-    report(ec.rel() < 1e-6 && ef.rel() < 2e-6 && eb.rel() < 3e-3,
+    report(ec.rel() < 1e-6 && ef.rel() < 2e-6 && eb.rel() < 3e-3 && scaled == 0,
            "controllers of " + std::to_string(count) + " input(s): inputs " + num(ec.rel()) +
-               ", update fp32 " + num(ef.rel()) + ", bf16 " + num(eb.rel()));
+               ", update fp32 " + num(ef.rel()) + ", bf16 " + num(eb.rel()) + ", " +
+               std::to_string(scaled) + " input value(s) other than row times scale");
 }
 
 // loop_contrast: cur + omega (cur - ref) for the current state, (1 + omega) s(b) - omega s(r) for
@@ -1959,6 +2014,8 @@ int main() {
         gemm_batch_case(32, 77, kHidden, 2, rng);
         control_case(1, 3, rng);
         control_case(3, 7, rng);
+        control_down_case(1, 37, rng);
+        control_down_case(3, 300, rng);
         loop_contrast_case(1, 1, 0.3f, rng);
         loop_contrast_case(1, 37, 0.3f, rng);
         loop_contrast_case(0, 5, -1.0f, rng);

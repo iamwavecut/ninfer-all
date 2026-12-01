@@ -47,7 +47,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   computes a share of the misses, the default, otherwise where they are no slower), integer
   matrix kernels the prompt chunks and other wider calls, the FP32 products of the sinks, taps,
   router and controllers past eight tokens in tiles whose k splits over enough slices to fill the
-  card (FP32 sums of each slice, then of the slices in order), the expert
+  card (FP32 sums of each slice, then of the slices in order; the controllers' down products scale
+  their inputs' rows as they load them instead of writing the normed rows first), the expert
   products the routed experts only; a layer's query, gate, relative, key and value products of one
   format share vector launches ([GGUF products](gguf.md#products)). The NVFP4 experts' matrix
   kernel stages its tiles through `cp.async` where the card's
@@ -330,7 +331,7 @@ ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling
 With its experts on the GPU the model keeps 14.6 GiB of weights (15.1 GiB with the DSpark drafter)
 and 1.2 GiB of workspace, and a sequence of 12,288 tokens takes 418 MiB of MXFP8 keys and values
 (16.5 KiB a token in its 8 full-attention visits), sliding-window rings and convolution histories.
-One such sequence plans 16.3 GiB of the GPU, 16.9 GiB with the drafter. With
+One such sequence plans 16.2 GiB of the GPU, 16.8 GiB with the drafter. With
 `--expert-residency host` the GPU keeps 1.57 GiB of weights (2.04 GiB with the drafter), two
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.

@@ -1902,8 +1902,10 @@ struct Executor::Impl {
         add(t * q_floats * 2);            // attention out BF16
         add(t * h * 4);                   // output product
         if (kvfmt.staged()) { add(t * 2 * kvd * 2); } // a quantized visit's F16 staging (kv_store reads it)
-        // Controllers of three inputs: [rms x; rms m], the rank's hidden state, forget and gain.
-        add(3 * t * 2 * h * 4);
+        // Controllers of three inputs: [rms x; rms m] (up to kGemvRows rows; their two scales past
+        // that), the rank's hidden state, forget and gain.
+        add(3 * std::min<std::size_t>(t, kernels::kGemvRows) * 2 * h * 4);
+        add(3 * t * 2 * 4);
         add(3 * t * rank * 4);
         add(2 * 3 * t * h * 4);
         add(std::size_t(kHeadRows) * head_tiles.n * 4); // head FP32 plane
@@ -2474,8 +2476,15 @@ struct Executor::Impl {
                  const Q8Act& out_q, std::size_t q_stride, float* out_f32) {
         auto scope    = workspace->scope();
         const int t   = c.t, r = int(config.gate_rank);
-        auto* concat  = static_cast<float*>(
-            workspace->alloc_bytes(std::size_t(count) * t * 2 * hidden * 4).data);
+        // Past kGemvRows rows the down products scale the inputs' rows as they load them; up to
+        // kGemvRows the vector kernels read the concat rows.
+        const bool tiled = t > kernels::kGemvRows;
+        auto* concat     = tiled ? nullptr
+                                 : static_cast<float*>(workspace->alloc_bytes(
+                                       std::size_t(count) * t * 2 * hidden * 4).data);
+        auto* scales     = tiled ? static_cast<float*>(
+                                       workspace->alloc_bytes(std::size_t(count) * t * 2 * 4).data)
+                                 : nullptr;
         auto* state   = static_cast<float*>(workspace->alloc_bytes(std::size_t(count) * t * r * 4).data);
         auto* forget  = static_cast<float*>(
             workspace->alloc_bytes(std::size_t(count) * c.plane * 4).data);
@@ -2494,6 +2503,7 @@ struct Executor::Impl {
         ci.tokens = ca.tokens = t;
         ci.hidden = ca.hidden = hidden;
         ci.concat = concat;
+        ci.scales = scales;
         kernels::control_inputs(ci, stream);
         // Every input's down product in one launch, then their forget and gain products in one.
         kernels::GemvBatch down, up;
@@ -2501,7 +2511,7 @@ struct Executor::Impl {
             const int w = which[i];
             float* h    = state + std::int64_t(i) * t * r;
             down.w[i]   = lp.control_down[w];
-            down.x[i]   = concat + std::int64_t(i) * t * 2 * hidden;
+            down.x[i]   = tiled ? nullptr : concat + std::int64_t(i) * t * 2 * hidden;
             down.out[i] = h;
             up.w[2 * i]       = lp.control_forget[w];
             up.x[2 * i]       = h;
@@ -2512,7 +2522,11 @@ struct Executor::Impl {
         }
         down.count = count;
         up.count   = 2 * count;
-        kernels::gemm_f32_batch(r, t, 2 * hidden, down, c.product_split, stream);
+        if (tiled) {
+            kernels::control_down(r, down, ci, c.product_split, stream);
+        } else {
+            kernels::gemm_f32_batch(r, t, 2 * hidden, down, c.product_split, stream);
+        }
         kernels::gemm_f32_batch(hidden, t, r, up, c.product_split, stream);
         ca.eps          = eps;
         ca.query_stride = c.plane;

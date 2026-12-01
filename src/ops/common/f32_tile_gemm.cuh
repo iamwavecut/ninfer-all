@@ -33,6 +33,16 @@ struct F32TileBatch {
     int count = 0;
 };
 
+// Optional rows of two scaled halves: product e's row j is first[j][0, half) * scale[j][0], then
+// second[j][0, k - half) * scale[j][1] (first: the batch's x[e]; both `x_stride` apart; scale
+// [n][2]), each value one FP32 multiply as its tile loads it, so the products are those of the
+// materialized rows bit for bit.
+struct F32TileHalves {
+    const float* second[kF32TileProducts] = {};
+    const float* scale[kF32TileProducts]  = {};
+    int half = 0;
+};
+
 // The partial sums one product may keep in `split` (f32_tile_gemm): a call of `count` products
 // needs count times as many when k >= 128 (no split below that).
 inline constexpr std::size_t kF32TileSplitFloats = std::size_t(1) << 20;
@@ -44,9 +54,9 @@ namespace detail {
 
 inline constexpr int kF32TileN = 64, kF32TileK = 32, kF32TileLd = kF32TileK + 4;
 
-template <int BM, int TM>
+template <int BM, int TM, bool Halves>
 __global__ void __launch_bounds__((BM / TM) * (kF32TileN / 4))
-    f32_tile_kernel(F32TileBatch b, int m, int n, int k, std::int64_t x_stride,
+    f32_tile_kernel(F32TileBatch b, F32TileHalves h, int m, int n, int k, std::int64_t x_stride,
                     std::int64_t out_stride, int slice, int slices, float* split) {
     constexpr int TN = 4, TY = BM / TM, TX = kF32TileN / TN, Threads = TY * TX;
     constexpr int Quads = kF32TileK / 4;
@@ -81,9 +91,17 @@ __global__ void __launch_bounds__((BM / TM) * (kF32TileN / 4))
 #pragma unroll
         for (int q = 0; q < XQ; ++q) {
             const int f = tid + q * Threads, j = j0 + f / Quads, kk = k0 + 4 * (f % Quads);
-            xr[q] = j < n && kk < k_end
-                        ? *reinterpret_cast<const float4*>(x + std::int64_t(j) * x_stride + kk)
-                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (j >= n || kk >= k_end) {
+                xr[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            } else if constexpr (Halves) {
+                const bool first = kk < h.half;
+                const float4 v   = *reinterpret_cast<const float4*>(
+                    (first ? x + kk : h.second[e] + (kk - h.half)) + std::int64_t(j) * x_stride);
+                const float sc = h.scale[e][2 * j + (first ? 0 : 1)];
+                xr[q]          = make_float4(v.x * sc, v.y * sc, v.z * sc, v.w * sc);
+            } else {
+                xr[q] = *reinterpret_cast<const float4*>(x + std::int64_t(j) * x_stride + kk);
+            }
         }
     };
     fetch(k_begin);
@@ -156,8 +174,9 @@ __global__ void __launch_bounds__(Threads)
 }
 
 template <int BM, int TM>
-inline void f32_tile_launch(int m, int n, int k, const F32TileBatch& b, std::int64_t x_stride,
-                            std::int64_t out_stride, float* split, cudaStream_t stream) {
+inline void f32_tile_launch(int m, int n, int k, const F32TileBatch& b, const F32TileHalves* halves,
+                            std::int64_t x_stride, std::int64_t out_stride, float* split,
+                            cudaStream_t stream) {
     const int tiles_m = (m + BM - 1) / BM, tiles_n = (n + kF32TileN - 1) / kF32TileN;
     // Slices for about 1.5 waves of one product's tiles, at least 64 k each, partial sums within
     // the product's share of `split`.
@@ -172,8 +191,15 @@ inline void f32_tile_launch(int m, int n, int k, const F32TileBatch& b, std::int
         throw std::invalid_argument("f32_tile_gemm: a split product needs its scratch");
     }
     const dim3 grid(unsigned(tiles_n), unsigned(tiles_m), unsigned(slices * b.count));
-    ninfer::pdl::launch_arch(grid, (BM / TM) * (kF32TileN / 4), 0, stream, f32_tile_kernel<BM, TM>,
-                             b, m, n, k, x_stride, out_stride, slice, slices, split);
+    const int threads = (BM / TM) * (kF32TileN / 4);
+    if (halves != nullptr) {
+        ninfer::pdl::launch_arch(grid, threads, 0, stream, f32_tile_kernel<BM, TM, true>, b, *halves,
+                                 m, n, k, x_stride, out_stride, slice, slices, split);
+    } else {
+        ninfer::pdl::launch_arch(grid, threads, 0, stream, f32_tile_kernel<BM, TM, false>, b,
+                                 F32TileHalves{}, m, n, k, x_stride, out_stride, slice, slices,
+                                 split);
+    }
     if (slices > 1) {
         constexpr int kThreads  = 256;
         const std::size_t plane = std::size_t(n) * m;
@@ -189,21 +215,24 @@ inline void f32_tile_launch(int m, int n, int k, const F32TileBatch& b, std::int
 
 // out_e[j * out_stride + i] = sum_k w_e[i * k + kk] x_e[j * x_stride + kk] for each product e of
 // the batch, i < m, j < n. Requires k % 4 == 0, x_stride % 4 == 0 and 16-byte aligned w and x;
-// `split` holds f32_tile_split_floats(count, k) floats (null when that is zero).
+// `split` holds f32_tile_split_floats(count, k) floats (null when that is zero). With `halves`, the
+// rows are its two scaled halves (half % 4 == 0).
 inline void f32_tile_gemm(int m, int n, int k, const F32TileBatch& b, std::int64_t x_stride,
-                          std::int64_t out_stride, float* split, cudaStream_t stream) {
+                          std::int64_t out_stride, float* split, cudaStream_t stream,
+                          const F32TileHalves* halves = nullptr) {
     if (m <= 0 || n <= 0 || b.count == 0) { return; }
-    if (b.count < 0 || b.count > kF32TileProducts || k % 4 != 0 || x_stride % 4 != 0) {
+    if (b.count < 0 || b.count > kF32TileProducts || k % 4 != 0 || x_stride % 4 != 0 ||
+        (halves != nullptr && (halves->half % 4 != 0 || halves->half <= 0 || halves->half >= k))) {
         throw std::invalid_argument("f32_tile_gemm: " + std::to_string(b.count) +
                                     " products of k " + std::to_string(k) + ", row stride " +
                                     std::to_string(x_stride));
     }
     if (m <= 32) {
-        detail::f32_tile_launch<32, 4>(m, n, k, b, x_stride, out_stride, split, stream);
+        detail::f32_tile_launch<32, 4>(m, n, k, b, halves, x_stride, out_stride, split, stream);
     } else if (m <= 64) {
-        detail::f32_tile_launch<64, 4>(m, n, k, b, x_stride, out_stride, split, stream);
+        detail::f32_tile_launch<64, 4>(m, n, k, b, halves, x_stride, out_stride, split, stream);
     } else {
-        detail::f32_tile_launch<128, 8>(m, n, k, b, x_stride, out_stride, split, stream);
+        detail::f32_tile_launch<128, 8>(m, n, k, b, halves, x_stride, out_stride, split, stream);
     }
 }
 
