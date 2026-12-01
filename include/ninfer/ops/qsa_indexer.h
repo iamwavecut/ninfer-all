@@ -58,6 +58,7 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         Tensor& pooled, Tensor& tail, cudaStream_t stream);
 
+// The workspace of any qsa_indexer_select call of at most `tokens` queries over `capacity` blocks.
 [[nodiscard]] std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens,
                                                              std::int32_t capacity);
 
