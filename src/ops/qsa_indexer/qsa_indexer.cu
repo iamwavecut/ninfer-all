@@ -3,7 +3,8 @@
 // blocks into workspace, a few tokens with one CTA per token and 64 blocks, prompts in tiles of
 // tokens x blocks (grids sized by the capacity, so a graph replays them at any position), then one
 // CTA per query runs a four-pass radix select of the 512th key and two ordered passes that keep
-// ties at the lower block index and write the blocks in increasing order.
+// ties at the lower block index and write the blocks in increasing order
+// (ops/common/radix_select.cuh).
 #include "ninfer/ops/qsa_indexer.h"
 #include "ops/common/direct_weight.cuh"
 #include "ninfer/ops/rope.h"
@@ -15,8 +16,8 @@
 #include "ops/common/math.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/pre_sm80.cuh"
+#include "ops/common/radix_select.cuh"
 
-#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
 #include <mma.h>
 
@@ -548,13 +549,7 @@ __global__ void __launch_bounds__(kThreads)
 __global__ void __launch_bounds__(kThreads)
     qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
                       int capacity, int* __restrict__ selected, int* __restrict__ counts) {
-    using Scan = cub::BlockScan<int, kThreads>;
-    __shared__ typename Scan::TempStorage scan_storage;
-    __shared__ int histogram[256];
-    __shared__ unsigned prefix_shared;
-    __shared__ int remaining_shared;
-    __shared__ int carry;
-
+    __shared__ RadixSelectStorage storage;
     const int t        = blockIdx.x;
     const int position = *first + t;
     const int blocks   = min((position + 1) / kBlock, capacity);
@@ -566,59 +561,16 @@ __global__ void __launch_bounds__(kThreads)
         return;
     }
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
-
-    // Radix select of the kTopBlocks-th largest key, eight bits at a time from the top.
-    if (tid == 0) {
-        prefix_shared    = 0;
-        remaining_shared = kTopBlocks;
-    }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += kThreads) histogram[i] = 0;
-        __syncthreads();
-        const unsigned prefix   = prefix_shared;
-        const unsigned high_mask = shift == 24 ? 0u : ~0u << (shift + 8);
-        for (int b = tid; b < blocks; b += kThreads) {
-            const unsigned key = keys[b];
-            if ((key & high_mask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xff], 1);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            int remaining = remaining_shared;
-            int digit     = 255;
-            for (; digit > 0; --digit) {
-                if (histogram[digit] >= remaining) break;
-                remaining -= histogram[digit];
-            }
-            prefix_shared    = prefix | (static_cast<unsigned>(digit) << shift);
-            remaining_shared = remaining; // how many keys equal to the threshold to keep
-        }
-        __syncthreads();
-    }
-    const unsigned threshold = prefix_shared;
-    const int keep_equal     = remaining_shared;
-
-    // Ordered compaction: every key above the threshold, and the first keep_equal keys equal to
-    // it by block index, written in increasing block order.
-    if (tid == 0) carry = 0;
-    int equal_seen = 0; // equal keys before this chunk (uniform across the CTA)
-    __syncthreads();
-    for (int base = 0; base < blocks; base += kThreads) {
-        const int b         = base + tid;
-        const unsigned key  = b < blocks ? keys[b] : 0u;
-        const int is_equal  = b < blocks && key == threshold;
-        int equal_rank      = 0, equal_total = 0;
-        Scan(scan_storage).ExclusiveSum(is_equal, equal_rank, equal_total);
-        __syncthreads();
-        const int take = b < blocks && (key > threshold || (is_equal && equal_seen + equal_rank < keep_equal));
-        int slot = 0, taken = 0;
-        Scan(scan_storage).ExclusiveSum(take, slot, taken);
-        if (take) out[carry + slot] = b;
-        __syncthreads();
-        if (tid == 0) carry += taken;
-        equal_seen += equal_total;
-        __syncthreads();
-    }
-    if (tid == 0) counts[t] = carry;
+    const auto key_at    = [keys](int b, bool& valid) {
+        valid = true;
+        return keys[b];
+    };
+    unsigned threshold = 0;
+    int keep_equal     = 0;
+    radix_select_threshold<kThreads>(key_at, blocks, kTopBlocks, storage, threshold, keep_equal);
+    const int taken = radix_select_compact<kThreads>(key_at, blocks, threshold, keep_equal, storage,
+                                                     [out](int b, int slot) { out[slot] = b; });
+    if (tid == 0) counts[t] = taken;
 }
 
 void require(bool condition, const char* message) {
