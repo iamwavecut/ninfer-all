@@ -11,8 +11,9 @@ Qwen3.8-27B and its tunes and PrismML's Ternary Bonsai 2 and 2.5 among them. The
 follows the author's code ([jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) at
 `7c8cecca`: `looped_qwen38.py` and its vLLM and mlx-serve plugins).
 
-Inkling 2 Mini, a looped model of its own family, takes LoopCD-Hidden as an option
-([Inkling 2](inkling2.md#loopcd-hidden)).
+Inkling 2 Mini, a looped model of its own family, takes LoopCD-Hidden and LoopCD-Logits as options
+([Inkling 2](inkling2.md#loopcd-hidden)); an adapter takes LoopCD-Hidden only
+([LoopCD-Logits](#loopcd-logits)).
 
 ## The mathematics
 
@@ -31,7 +32,7 @@ With `T` passes over the core layers 24-39 of the 64:
 
 `T = 1` is the base model. Each pass is a sequence of visits with keys, values and Gated DeltaNet
 states of their own: 64 + 16 (T - 1) visits, 96 at `T = 3`, so a token keeps 24 attention layers'
-keys and values instead of 16 and a sequence 36 Gated DeltaNet states instead of 12. The visits
+keys and values instead of 16 and a sequence 72 Gated DeltaNet states instead of 48. The visits
 alias the stored layers' weights; the context cache, checkpoints, CUDA Graphs, pipeline stages and
 tensor parallelism all work per visit. The adapter's matrices stay FP32; the low-rank products
 accumulate in FP32 and add into the BF16 planes they update with one rounding. In a CUDA Graph each
@@ -122,6 +123,7 @@ LoopCD unless options say otherwise:
 | `--loop-passes N` | passes over the core, 1 to the adapter's 8; 1 runs the base model | the adapter's, 3 |
 | `--loop-cd-omega X\|auto` | LoopCD-Hidden weight on the last pass; 0 turns it off | `auto`: the adapter's 0.15 with three or more passes, 0 below |
 | `--loop-cd-ref prev\|first` | LoopCD's reference: the pass before the last or the first | the adapter's, `prev` |
+| `--loop-cd-mode hidden` | LoopCD's form; an adapter refuses `logits` and `adaptive` ([LoopCD-Logits](#loopcd-logits)) | `hidden` |
 
 ```bash
 ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3 \
@@ -141,6 +143,23 @@ control vectors and grafts; `--tensor-attention positions`; a pipeline cut insid
 
 At `T = 3` the official artifact plans 17.4 GiB on a 24 GB card with an 8,192-token context against
 17.0 GiB at `T = 1`; a token's keys and values take 1.5 times the bytes.
+
+### LoopCD-Logits
+
+An adapter refuses `--loop-cd-mode logits` and `adaptive`, which Inkling 2 runs
+([LoopCD-Logits](inkling2.md#loopcd-logits)). LoopCD-Logits would run the coda, layers 40-63, a
+second time from the reference pass's output, with keys, values and Gated DeltaNet states of its
+own, and the head twice: at `T = 3` 120 visits a token instead of 96, the keys and values of 30
+attention visits instead of 24 and 90 Gated DeltaNet states instead of 72 (+25% each). The nearest
+measured cost is `T = 5`, 128 visits: Ternary Bonsai 2.5 PTQ1_0 with the overlay on an RTX 4090
+(450 W, PCIe 4.0 x16), greedy, thinking off, 256 tokens after an 11,146-token prompt, reads the
+prompt at 4.45k, 2.63k and 1.94k tokens a second at `T = 1`, 3 and 5 and decodes at 112.9, 67.2 and
+48.8 tok/s (December 1, 2026). LoopCD-Logits at `T = 3` would cost about a quarter of the prompt and
+decode rates (`T = 5` costs 26% and 27%), against 10% and 14% on Inkling 2, whose second coda is 6
+visits beside 48. The release's evaluations and the author's code
+([jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) at `0cdb44dd`, December 1, 2026)
+use LoopCD-Hidden only, and its default weight of 0.15 against the previous pass is calibrated for
+it; no evaluation of LoopCD-Logits with an adapter exists to choose a weight from.
 
 ### Several GPUs
 
