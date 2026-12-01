@@ -45,7 +45,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   Vector kernels multiply up to eight tokens (and the routed experts of decode and verification
   calls of 9 to 64 of host or disk experts the device cache does not hold entirely, while the CPU
   computes a share of the misses, the default, otherwise where they are no slower), integer
-  matrix kernels the prompt chunks and other wider calls, the expert
+  matrix kernels the prompt chunks and other wider calls, the FP32 products of the sinks, taps,
+  router and controllers past eight tokens in tiles whose k splits over enough slices to fill the
+  card (FP32 sums of each slice, then of the slices in order), the expert
   products the routed experts only; a layer's query, gate, relative, key and value products of one
   format share vector launches ([GGUF products](gguf.md#products)). The NVFP4 experts' matrix
   kernel stages its tiles through `cp.async` where the card's

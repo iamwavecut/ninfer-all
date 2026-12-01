@@ -7,11 +7,11 @@
 #include "models/inkling2/situ.h"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/f32_tile_gemm.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -32,29 +32,6 @@ void check_launch(const char* what) {
         throw std::runtime_error(std::string("inkling2 ") + what + ": " +
                                  cudaGetErrorString(status));
     }
-}
-
-void check_blas(cublasStatus_t status, const char* what) {
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error(std::string("inkling2 cuBLAS ") + what + " failed (" +
-                                 std::to_string(int(status)) + ")");
-    }
-}
-
-cublasHandle_t blas_handle() {
-    static constexpr int kMaxDevices = 16;
-    static cublasHandle_t handles[kMaxDevices]{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    if (device < 0 || device >= kMaxDevices) {
-        throw std::runtime_error("inkling2: device index out of range");
-    }
-    if (handles[device] == nullptr) {
-        check_blas(cublasCreate(&handles[device]), "create");
-        // FP32 products: no TF32.
-        check_blas(cublasSetMathMode(handles[device], CUBLAS_PEDANTIC_MATH), "math mode");
-    }
-    return handles[device];
 }
 
 unsigned blocks_for(std::int64_t n, int threads) {
@@ -486,7 +463,6 @@ __global__ void __launch_bounds__(32) mix_split_rows_kernel(MixArgs a, bool norm
 // ---- FP32 products ------------------------------------------------------------------------------
 
 constexpr int kGemvThreads = 256;
-constexpr int kGemvRows    = 8;
 constexpr int kGemvAhead   = 4; // float4 steps whose loads a thread issues before their products
 
 // Output row `row` of N tokens (at most kGemvRows), its k values split over the block.
@@ -3195,8 +3171,8 @@ void mix(const MixArgs& args, cudaStream_t stream) {
     check_launch("mix");
 }
 
-void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, cudaStream_t stream,
-              std::int64_t x_stride, std::int64_t out_stride) {
+void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, float* split,
+              cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride) {
     if (m <= 0 || n <= 0) { return; }
     if (x_stride == 0) { x_stride = k; }
     if (out_stride == 0) { out_stride = m; }
@@ -3219,28 +3195,39 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out, c
         check_launch("gemv");
         return;
     }
-    const cublasHandle_t handle = blas_handle();
-    check_blas(cublasSetStream(handle, stream), "set stream");
-    const float one = 1.0f, zero = 0.0f;
-    check_blas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, k, x, int(x_stride),
-                           &zero, out, int(out_stride)),
-               "SGEMM");
+    ops::F32TileBatch b;
+    b.w[0]   = w;
+    b.x[0]   = x;
+    b.out[0] = out;
+    b.count  = 1;
+    ops::f32_tile_gemm(m, n, k, b, x_stride, out_stride, split, stream);
+    check_launch("f32 tile product");
 }
 
-void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, cudaStream_t stream,
-                    std::int64_t x_stride, std::int64_t out_stride) {
+static_assert(kMaxGemvBatch == ops::kF32TileProducts, "one launch for a batch of products");
+
+std::size_t gemm_split_floats(int count, int k) { return ops::f32_tile_split_floats(count, k); }
+
+void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split,
+                    cudaStream_t stream, std::int64_t x_stride, std::int64_t out_stride) {
     if (batch.count < 0 || batch.count > kMaxGemvBatch) {
         throw std::invalid_argument("inkling2 gemm_f32_batch: at most 8 products");
     }
     if (m <= 0 || n <= 0 || batch.count == 0) { return; }
-    if (n > kGemvRows) {
-        for (int e = 0; e < batch.count; ++e) {
-            gemm_f32(m, n, k, batch.w[e], batch.x[e], batch.out[e], stream, x_stride, out_stride);
-        }
-        return;
-    }
     if (x_stride == 0) { x_stride = k; }
     if (out_stride == 0) { out_stride = m; }
+    if (n > kGemvRows) {
+        ops::F32TileBatch b;
+        for (int e = 0; e < batch.count; ++e) {
+            b.w[e]   = batch.w[e];
+            b.x[e]   = batch.x[e];
+            b.out[e] = batch.out[e];
+        }
+        b.count = batch.count;
+        ops::f32_tile_gemm(m, n, k, b, x_stride, out_stride, split, stream);
+        check_launch("f32 tile products");
+        return;
+    }
     const bool short_k = k <= 128 && k % 4 == 0 && x_stride % 4 == 0;
     const auto launch = [&](auto tokens) {
         constexpr int N = decltype(tokens)::value;

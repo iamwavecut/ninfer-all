@@ -4,8 +4,9 @@
 //  - rms_norm's BF16, FP32 and q8_1 rows; mix (the depth attention over 1..8 states for 1..4
 //    queries: raw and normalized rows); the loop controllers' inputs and their update;
 //    loop_contrast (LoopCD-Hidden: the current state raw, the core blocks normed, omega 0.3 and -1).
-//  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by cuBLAS; gemm_f32_batch's products
-//    equal to gemm_f32's bit for bit.
+//  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by the tiled product past eight rows (the
+//    sinks', taps', router's and controllers' shapes, partial tiles of outputs and rows, one and
+//    several k slices, strided); gemm_f32_batch's products equal to gemm_f32's bit for bit.
 //  - The split rows of a short call (mix and residual over one-warp blocks): the row kernel's bits.
 //  - attention_inputs: Q and the relative feature (in the product's rows or, from a BF16 relative
 //    projection, rows of its own) clipped per head and scaled by the full layers' log factor below
@@ -322,7 +323,9 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
     const auto w = normal(std::size_t(m) * k_, 0.05f, rng);
     const auto x = normal(std::size_t(n) * xs, 1.0f, rng);
     DeviceBuffer dw = upload(w), dx = upload(x), out(std::size_t(n) * os * 4);
-    k::gemm_f32(m, n, k_, as<float>(dw), as<float>(dx), as<float>(out), nullptr, x_stride, out_stride);
+    DeviceBuffer split(std::max<std::size_t>(k::gemm_split_floats(1, k_), 1) * 4);
+    k::gemm_f32(m, n, k_, as<float>(dw), as<float>(dx), as<float>(out), as<float>(split), nullptr,
+                x_stride, out_stride);
     sync("gemm_f32");
     const auto got = download<float>(out, std::size_t(n) * os);
     Error e;
@@ -339,9 +342,10 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
 }
 
 // gemm_f32_batch: each product's bits those of gemm_f32 (the GEMV kernel, the short-k kernel by
-// warps, cuBLAS past eight rows).
+// warps, the tiled product past eight rows).
 void gemm_batch_case(int m, int n, int k_, int count, std::mt19937& rng) {
     std::vector<DeviceBuffer> w, x, out, want;
+    DeviceBuffer split(std::max<std::size_t>(k::gemm_split_floats(count, k_), 1) * 4);
     k::GemvBatch b;
     for (int e = 0; e < count; ++e) {
         w.push_back(upload(normal(std::size_t(m) * k_, 0.05f, rng)));
@@ -353,10 +357,10 @@ void gemm_batch_case(int m, int n, int k_, int count, std::mt19937& rng) {
         b.w[e]   = as<float>(w[e]);
         b.x[e]   = as<float>(x[e]);
         b.out[e] = as<float>(out[e]);
-        k::gemm_f32(m, n, k_, b.w[e], b.x[e], as<float>(want[e]), nullptr);
+        k::gemm_f32(m, n, k_, b.w[e], b.x[e], as<float>(want[e]), as<float>(split), nullptr);
     }
     b.count = count;
-    k::gemm_f32_batch(m, n, k_, b, nullptr);
+    k::gemm_f32_batch(m, n, k_, b, as<float>(split), nullptr);
     sync("gemm_f32_batch");
     int differ = 0;
     for (int e = 0; e < count; ++e) {
@@ -1938,12 +1942,21 @@ int main() {
         for (const int n : {1, 3, 8}) { gemm_case(320, n, kHidden, 0, 0, rng); }
         gemm_case(192, 5, 2 * kHidden, 2 * kHidden + 8, 200, rng);
         gemm_case(256, 24, kHidden, 0, 0, rng);
+        // Past eight rows: the sinks (24 of 32 outputs), the router, a whole chunk of the taps'
+        // 32, the controllers' down and up, and strided rows.
+        gemm_case(kHeads, 100, kHidden, 0, 0, rng);
+        gemm_case(kExperts, 300, kHidden, 0, 0, rng);
+        gemm_case(kTaps * kKv, 2048, kHidden, 0, 0, rng);
+        gemm_case(64, 37, 2 * kHidden, 0, 0, rng);
+        gemm_case(kHidden, 70, 64, 0, 0, rng);
+        gemm_case(192, 37, 2 * kHidden, 2 * kHidden + 8, 200, rng);
         // The controllers' shapes: down 64 x 2 hidden, forget and gain hidden x 64.
-        for (const int n : {1, 4, 8}) {
+        for (const int n : {1, 4, 8, 300}) {
             gemm_batch_case(64, n, 2 * kHidden, 3, rng);
             gemm_batch_case(kHidden, n, 64, 6, rng);
         }
         gemm_batch_case(kHidden, 11, 64, 2, rng);
+        gemm_batch_case(32, 77, kHidden, 2, rng);
         control_case(1, 3, rng);
         control_case(3, 7, rng);
         loop_contrast_case(1, 1, 0.3f, rng);
