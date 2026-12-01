@@ -841,6 +841,144 @@ __launch_bounds__(kLoopColumnThreads) __global__ void loop_cd_hidden_kernel(
     }
 }
 
+// ---- LoopCD-Logits --------------------------------------------------------------------------
+//
+// A column's V logits split into kLoopCdSplits pieces of a block each. The adaptive form first
+// reduces each piece of the domain to its two largest logits and the sum of exp(z - largest)
+// (loop_cd_stats_kernel); every block of a column then merges the pieces' statistics in split
+// order, so all of them hold the same weight, and updates its piece (loop_cd_apply_kernel).
+
+inline constexpr int kLoopCdSplits  = 32;
+inline constexpr int kLoopCdThreads = 256;
+
+// The two largest values seen (a tie counted twice) and the sum of exp(value - first).
+struct LoopCdTop2 {
+    float first;
+    float second;
+    float sum;
+};
+
+__device__ __forceinline__ LoopCdTop2 loop_cd_empty() {
+    const float lowest = __int_as_float(0xff800000); // -infinity
+    return {lowest, lowest, 0.0F};
+}
+
+// A value of -infinity carries no probability and is skipped.
+__device__ __forceinline__ void loop_cd_push(LoopCdTop2& s, float x) {
+    if (x == __int_as_float(0xff800000)) { return; }
+    if (x > s.first) {
+        s.sum    = s.sum * expf(s.first - x) + 1.0F;
+        s.second = s.first;
+        s.first  = x;
+    } else {
+        s.sum += expf(x - s.first);
+        s.second = fmaxf(s.second, x);
+    }
+}
+
+__device__ __forceinline__ LoopCdTop2 loop_cd_merge(const LoopCdTop2& a, const LoopCdTop2& b) {
+    if (a.sum == 0.0F) { return b; }
+    if (b.sum == 0.0F) { return a; }
+    LoopCdTop2 out;
+    if (a.first >= b.first) {
+        out.first  = a.first;
+        out.second = fmaxf(a.second, b.first);
+        out.sum    = a.sum + b.sum * expf(b.first - a.first);
+    } else {
+        out.first  = b.first;
+        out.second = fmaxf(b.second, a.first);
+        out.sum    = b.sum + a.sum * expf(a.first - b.first);
+    }
+    return out;
+}
+
+__device__ __forceinline__ LoopCdTop2 loop_cd_shuffle(const LoopCdTop2& s, int offset) {
+    return {__shfl_down_sync(kFullWarpMask, s.first, offset),
+            __shfl_down_sync(kFullWarpMask, s.second, offset),
+            __shfl_down_sync(kFullWarpMask, s.sum, offset)};
+}
+
+// Merges a warp's states into lane 0 in a fixed order.
+__device__ __forceinline__ LoopCdTop2 loop_cd_warp_merge(LoopCdTop2 s) {
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+        s = loop_cd_merge(s, loop_cd_shuffle(s, offset));
+    }
+    return s;
+}
+
+// The piece [begin, end) of `count` values split into kLoopCdSplits.
+__device__ __forceinline__ void loop_cd_piece(std::int32_t count, std::int32_t split,
+                                              std::int32_t& begin, std::int32_t& end) {
+    const std::int32_t size = (count + kLoopCdSplits - 1) / kLoopCdSplits;
+    begin                   = min(count, split * size);
+    end                     = min(count, begin + size);
+}
+
+// Statistics of piece blockIdx.x of column blockIdx.y's domain into partial[t][split].
+__launch_bounds__(kLoopCdThreads) __global__ void loop_cd_stats_kernel(
+    const __nv_bfloat16* __restrict__ z, std::int32_t vocab, std::int32_t domain,
+    LoopCdTop2* __restrict__ partial) {
+    __shared__ LoopCdTop2 warps[kLoopCdThreads / kWarpSize];
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.y);
+    std::int32_t begin = 0, end = 0;
+    loop_cd_piece(domain, static_cast<std::int32_t>(blockIdx.x), begin, end);
+    const __nv_bfloat16* column = z + static_cast<std::size_t>(t) * vocab;
+    LoopCdTop2 s                = loop_cd_empty();
+    for (std::int32_t i = begin + static_cast<std::int32_t>(threadIdx.x); i < end;
+         i += kLoopCdThreads) {
+        loop_cd_push(s, __bfloat162float(column[i]));
+    }
+    s = loop_cd_warp_merge(s);
+    if ((threadIdx.x & (kWarpSize - 1)) == 0) { warps[threadIdx.x / kWarpSize] = s; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        LoopCdTop2 total = loop_cd_empty();
+        for (int w = 0; w < kLoopCdThreads / kWarpSize; ++w) { total = loop_cd_merge(total, warps[w]); }
+        partial[static_cast<std::size_t>(t) * kLoopCdSplits + blockIdx.x] = total;
+    }
+}
+
+// Column blockIdx.y's weight (fixed, or from the merged statistics), then its piece blockIdx.x of
+// z <- bf16(z + w (z - reference)); a weight of zero leaves the column as it was.
+__launch_bounds__(kLoopCdThreads) __global__ void loop_cd_apply_kernel(
+    __nv_bfloat16* __restrict__ z, const __nv_bfloat16* __restrict__ reference, std::int32_t vocab,
+    const float* __restrict__ lane_omega, std::int32_t lanes, const std::int32_t* __restrict__ rows,
+    std::int32_t row_width, const LoopCdTop2* __restrict__ partial) {
+    __shared__ float weight;
+    const std::int32_t t = static_cast<std::int32_t>(blockIdx.y);
+    const int lane       = rows[t / row_width];
+    const float omega    = lane >= 0 && lane < lanes ? lane_omega[lane] : 0.0F;
+    if (omega == 0.0F) { return; }
+    if (partial == nullptr) {
+        if (threadIdx.x == 0) { weight = omega; }
+    } else if (threadIdx.x < kWarpSize) {
+        static_assert(kLoopCdSplits == kWarpSize);
+        LoopCdTop2 s = partial[static_cast<std::size_t>(t) * kLoopCdSplits + threadIdx.x];
+        s            = loop_cd_warp_merge(s);
+        if (threadIdx.x == 0) {
+            // p1 = 1 / sum, p2 = exp(second - first) / sum.
+            const float margin =
+                s.sum > 0.0F
+                    ? fminf(1.0F, fmaxf(0.0F, (1.0F - expf(s.second - s.first)) / s.sum))
+                    : 1.0F;
+            weight = omega * (1.0F - margin);
+        }
+    }
+    __syncthreads();
+    const float w = weight;
+    if (w == 0.0F) { return; }
+    std::int32_t begin = 0, end = 0;
+    loop_cd_piece(vocab, static_cast<std::int32_t>(blockIdx.x), begin, end);
+    const std::size_t column = static_cast<std::size_t>(t) * vocab;
+    for (std::int32_t i = begin + static_cast<std::int32_t>(threadIdx.x); i < end;
+         i += kLoopCdThreads) {
+        const float value = __bfloat162float(z[column + i]);
+        z[column + i]     = __float2bfloat16_rn(
+            value + w * (value - __bfloat162float(reference[column + i])));
+    }
+}
+
 // out = bf16(x * g_to / g_from), one thread an element; a channel whose from-gain is zero writes
 // zero.
 __device__ __forceinline__ float loop_norm_gain(const void* weight, bool bf16, std::int32_t i,

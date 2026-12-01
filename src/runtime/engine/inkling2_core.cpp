@@ -270,6 +270,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.kv_cache      = options.kv_cache;
     executor.loop_kv       = options.loop_kv;
     executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);
+    executor.loop_cd_mode  = options.loop_depth.cd_mode;
     executor.loop_cd_reference =
         options.loop_depth.cd_reference == LoopCdReference::Previous &&
                 model->config().num_passes >= 2
@@ -371,11 +372,21 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
-    if (executor.loop_cd_omega != 0.0F) {
+    if (executor.loop_cd_omega != 0.0F && executor.loop_cd_mode == LoopCdMode::Hidden) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Warning,
             "Inkling 2: LoopCD-Hidden with omega %g against pass %u of %u: the last pass's core "
             "output moves away from that pass's (the output differs from the model's)",
+            double(executor.loop_cd_omega), executor.loop_cd_reference + 1,
+            model->config().num_passes);
+    } else if (executor.loop_cd_omega != 0.0F) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Warning,
+            "Inkling 2: LoopCD-Logits (%s) with omega %g against pass %u of %u: every token runs "
+            "the coda and head again from that pass's core output, with keys, values and "
+            "histories of their own, and the logits move away from those (the output differs "
+            "from the model's)",
+            executor.loop_cd_mode == LoopCdMode::Adaptive ? "adaptive" : "fixed",
             double(executor.loop_cd_omega), executor.loop_cd_reference + 1,
             model->config().num_passes);
     }
@@ -822,7 +833,10 @@ struct Inkling2Core::Impl {
                          : std::string()) +
                     (executor->options().loop_cd_omega != 0.0F
                          ? "-cd" + std::to_string(executor->options().loop_cd_omega) + "-" +
-                               std::to_string(executor->options().loop_cd_reference)
+                               std::to_string(executor->options().loop_cd_reference) +
+                               (executor->options().loop_cd_mode != LoopCdMode::Hidden
+                                    ? "-logits"
+                                    : std::string())
                          : std::string()));
             store.configure(
                 context_image_store_options(cache, budget, budget, profile), profile,

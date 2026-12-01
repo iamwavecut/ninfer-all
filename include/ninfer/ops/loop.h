@@ -13,7 +13,7 @@ namespace ninfer::ops {
 
 /**
  * Recurrent-depth loop Ops: a loop adapter's low-rank products, its workspace entry and
- * cross-pass mixer, and LoopCD-Hidden (docs/looped-qwen.md).
+ * cross-pass mixer, LoopCD-Hidden and LoopCD-Logits (docs/looped-qwen.md, docs/inkling2.md).
  *
  * Shapes follow the Tensor convention (ne[0] fastest). Activations are contiguous BF16 [H, T]
  * (column t is token t). A low-rank down matrix is FP32 [K, R] (row r of the adapter's [R, K] matrix
@@ -186,6 +186,27 @@ struct LoopLaneOmega {
 };
 void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega, bool rms_match,
                     cudaStream_t stream);
+
+// The workspace of loop_cd_logits for a call of T columns.
+[[nodiscard]] std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns);
+
+/**
+ * LoopCD-Logits (arXiv:2610.02185, Eq. 3 and 4), in place on z (BF16 [V, T], column t one token's
+ * logits) against reference (BF16 [V, T], the same token's logits from the reference pass's state):
+ *
+ *   w(t)    = omega(t)                                   fixed
+ *   w(t)    = omega(t) * (1 - (p1(t) - p2(t)))           adaptive
+ *   z[v, t] <- bf16(z[v, t] + w(t) * (z[v, t] - reference[v, t]))
+ *
+ * p1 >= p2 are the two largest probabilities of softmax(z[0 .. domain, t]): its two largest
+ * entries, a tie counted twice. omega(t) is LoopLaneOmega's weight of column t. Every one of the V
+ * rows is updated; `domain` (1 .. V) bounds only the distribution the margin reads. A column of
+ * weight zero is left exactly as it was. The oracle computes w(t) in FP64 from the represented
+ * logits and promotes the BF16 output; that one storage rounding is the criterion. `workspace`
+ * holds loop_cd_logits_workspace_bytes(T) for the adaptive form (the fixed form takes none).
+ */
+void loop_cd_logits(Tensor& z, const Tensor& reference, const LoopLaneOmega& omega, bool adaptive,
+                    std::int32_t domain, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * The input of a head calibrated on a model's last-layer residual r, from its final-normed hidden

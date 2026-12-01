@@ -20,6 +20,7 @@
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/loop.h"
 #include "ninfer/ops/moe_expert_prefetch.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/weight_input.h"
@@ -169,6 +170,10 @@ struct VisitPlan {
     bool restart      = false; // the core's first visit of a later pass
     bool control      = false; // a later pass's core visit
     bool start        = false; // the layer starts a residual block
+    // LoopCD-Logits: a visit of the coda from the reference pass's core output (after the model's
+    // visits), and the first of them.
+    bool reference       = false;
+    bool reference_start = false;
     // The visit whose caches this one reads and writes (--loop-kv: a core layer's last pass), or
     // -1: its own. A visit that uses another's owns no caches or checkpoint.
     int store = -1;
@@ -226,7 +231,8 @@ struct Spark {
 
 // The residual states of a call: buffers of [T][H] FP32 rows, and which of them the blocks, the
 // current state, the prelude's output, the previous pass's states and LoopCD's reference pass's
-// (its current state and core blocks after the first) are.
+// are: its current state, and its core blocks after the first (LoopCD-Hidden) or all the blocks
+// the coda reads after it (LoopCD-Logits).
 struct States {
     std::array<float*, kPool> buffers{};
     std::vector<int> blocks, prelude_blocks, bank, ref_blocks;
@@ -276,6 +282,13 @@ struct Executor::Impl {
     std::uint64_t kv_fixed = 0;
     std::vector<LayerPlan> layers;
     std::vector<VisitPlan> visits;
+    // The model's visits (config.visit_count()); LoopCD-Logits's reference coda follows them.
+    std::size_t main_visits = 0;
+    // LoopCD-Logits (Logits or Adaptive with a weight): the reference head's logits of up to
+    // kHeadRows columns, and the weight as a one-lane ops::LoopLaneOmega (the lane's weight and
+    // the one row every column belongs to).
+    bool cd_logits = false;
+    DeviceBuffer cd_reference_logits, cd_lane_omega, cd_lane_rows;
     // The convolutions' histories: [sequences][visits][kHistory][slot_floats], each slot K's,
     // V's, the attention output's and the MoE output's raw inputs; and their checkpoint.
     DeviceBuffer history, history_kept;
@@ -375,6 +388,11 @@ struct Executor::Impl {
                       "once"
                     : "inkling2 executor: LoopCD's reference is a pass before the last");
         }
+        cd_logits = options.loop_cd_omega != 0.0F && options.loop_cd_mode != LoopCdMode::Hidden;
+        if (cd_logits && config.core_end >= config.num_hidden_layers) {
+            throw std::invalid_argument("Inkling 2: LoopCD-Logits runs the coda a second time; "
+                                        "this model has no layer after its core");
+        }
         stream = device.stream;
         const int device_id = device.rank(0).device;
         kvfmt = kv_format(o.kv_cache);
@@ -426,7 +444,14 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 executor: DSpine drafting needs the model's "
                                         "drafter and 1 to its block less one drafts a round");
         }
-        const auto schedule  = config.visits();
+        // The model's visits, then LoopCD-Logits's reference coda: each coda layer once more.
+        auto schedule = config.visits();
+        main_visits   = schedule.size();
+        if (cd_logits) {
+            for (std::uint32_t layer = config.core_end; layer < config.num_hidden_layers; ++layer) {
+                schedule.emplace_back(layer, 0U);
+            }
+        }
         const int sequences  = int(options.sequences);
         const std::vector<int> stores = loop_stores(schedule);
         const std::size_t row_f16 = std::size_t(kD) * sizeof(__half);
@@ -462,6 +487,7 @@ struct Executor::Impl {
                                                          DType::FP32, spine_options());
             }
             if (options.dspark) { needed += spark_planned_bytes(); }
+            if (cd_logits) { needed += std::size_t(vocab) * kHeadRows * 2; }
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
             const std::size_t reserve = start_reserve();
@@ -489,6 +515,8 @@ struct Executor::Impl {
             p.restart      = config.core(layer) && layer == config.core_start && pass > 0;
             p.control      = config.core(layer) && pass > 0;
             p.start        = layer % config.block_size == 0;
+            p.reference       = v >= main_visits;
+            p.reference_start = v == main_visits;
             p.store        = stores[v];
             p.slots        = p.full ? global_slots : ring;
             p.ring         = p.full ? 0 : ring;
@@ -586,6 +614,13 @@ struct Executor::Impl {
         h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
         staged      = std::make_unique<CudaCompletionEvent>(device);
         logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
+        if (cd_logits) {
+            cd_reference_logits = DeviceBuffer(std::size_t(vocab) * kHeadRows * 2);
+            cd_lane_omega       = DeviceBuffer(sizeof(float));
+            cd_lane_rows        = DeviceBuffer(sizeof(std::int32_t));
+            cd_lane_omega.copy_from_host(&options.loop_cd_omega, sizeof(float));
+            cd_lane_rows.fill(0);
+        }
         if (options.dspark) { plan_spark(device_id, sequences); }
         for (VisitPlan& p : visits) {
             if (!p.full || p.store >= 0) { continue; }
@@ -881,7 +916,7 @@ struct Executor::Impl {
         dspine::Target target;
         target.hidden = std::uint32_t(hidden);
         target.vocab  = std::uint32_t(config.vocab_size);
-        target.layers = std::uint32_t(visits.size());
+        target.layers = std::uint32_t(main_visits);
         target.domain = static_cast<std::int32_t>(model.resources().public_token_count);
         target.logits = DType::FP32;
         target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
@@ -929,7 +964,7 @@ struct Executor::Impl {
         if (options.dflash2) {
             spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),
                                                       std::move(target), spine_options());
-            for (std::size_t v = 1; v < visits.size(); ++v) {
+            for (std::size_t v = 1; v < main_visits; ++v) {
                 const int tap = spine->tap_of(std::uint32_t(v));
                 if (tap < 0) { continue; }
                 // A visit's input is the state the visit before it leaves, unless the visit
@@ -940,12 +975,12 @@ struct Executor::Impl {
                 }
                 spine_tap_after[v - 1] = tap;
             }
-            spine_final_tap = spine->tap_of(std::uint32_t(visits.size()));
+            spine_final_tap = spine->tap_of(std::uint32_t(main_visits));
             return;
         }
         spine = std::make_unique<dspine::Runtime>(*model.dspine(), std::move(target),
                                                   spine_options());
-        for (std::size_t v = 0; v < visits.size(); ++v) {
+        for (std::size_t v = 0; v < main_visits; ++v) {
             spine_tap_after[v] = spine->tap_of(std::uint32_t(v));
         }
     }
@@ -1030,7 +1065,7 @@ struct Executor::Impl {
             const std::uint32_t v = dc.target_visits[std::size_t(j)];
             // A visit's input is the state the visit before it leaves, unless the visit restarts the
             // core from the prelude's output.
-            if (v == 0 || v >= visits.size() || visits[v].restart) {
+            if (v == 0 || v >= main_visits || visits[v].restart) {
                 throw std::invalid_argument("inkling2 DSpark: a tap outside the implemented visits");
             }
             d->tap_after[v - 1] = j;
@@ -1911,6 +1946,7 @@ struct Executor::Impl {
         add(2 * 3 * t * h * 4);
         add(std::size_t(kHeadRows) * head_tiles.n * 4); // head FP32 plane
         add(kHeadRows * h * 2);
+        if (cd_logits) { add(ops::loop_cd_logits_workspace_bytes(kHeadRows)); }
         std::size_t moe = 0;
         {
             const std::size_t pairs = t * config.top_k_experts;
@@ -2475,7 +2511,8 @@ struct Executor::Impl {
     // Whether visit v + 1's attention mix can run inside visit v's last residual update: the
     // states it reads are the ones visit v leaves.
     [[nodiscard]] bool fuses_next(std::size_t v) const {
-        return v + 1 < visits.size() && !visits[v + 1].restart && visits[v + 1].layer > 0;
+        return v + 1 < visits.size() && !visits[v + 1].restart && !visits[v + 1].reference_start &&
+               visits[v + 1].layer > 0;
     }
 
     // The controllers of `count` inputs: x[i] + its message, through the layer's controllers
@@ -2689,6 +2726,13 @@ struct Executor::Impl {
             s.blocks        = s.prelude_blocks;
             s.cur           = s.prelude_cur;
             c.inputs_ready  = false;
+        } else if (vp.reference_start) {
+            // LoopCD-Logits's reference coda: from the states the reference pass's core left.
+            s.blocks = std::move(s.ref_blocks);
+            s.cur    = s.ref_cur;
+            s.ref_blocks.clear();
+            s.ref_cur      = -1;
+            c.inputs_ready = false;
         }
         if (vp.control) {
             // The messages of the previous pass's states, one per input.
@@ -3025,10 +3069,11 @@ struct Executor::Impl {
         ra.mix.split = c.split;
         if (v + 1 < visits.size() && guesses(c, v + 1)) { guess(c, v + 1); }
         experts(lp, c, ra);
-        const bool last     = v + 1 == visits.size();
+        // The model's last visit, or the reference coda's.
+        const bool last     = v + 1 == main_visits || v + 1 == visits.size();
         const bool cd_end   = options.loop_cd_omega != 0.0F && config.core(vp.layer) &&
                             vp.layer + 1 == config.core_end;
-        const bool contrast = cd_end && vp.pass + 1 == config.num_passes;
+        const bool contrast = cd_end && !cd_logits && vp.pass + 1 == config.num_passes;
         if (contrast) {
             // LoopCD rewrites the states the next mix reads: that mix runs after it.
         } else if (last) {
@@ -3040,8 +3085,18 @@ struct Executor::Impl {
         piece_residual(c, ra, nullptr);
         if (cd_end && vp.pass == options.loop_cd_reference) {
             s.ref_cur = s.cur;
-            s.ref_blocks.assign(s.blocks.begin() + std::ptrdiff_t(s.prelude_blocks.size() + 1),
-                                s.blocks.end());
+            if (cd_logits) {
+                s.ref_blocks = s.blocks;
+            } else {
+                s.ref_blocks.assign(s.blocks.begin() +
+                                        std::ptrdiff_t(s.prelude_blocks.size() + 1),
+                                    s.blocks.end());
+            }
+        }
+        if (cd_logits && cd_end && vp.pass + 1 == config.num_passes) {
+            // The coda reads no earlier pass: the bank's states make room for the reference's.
+            s.bank.clear();
+            s.bank_last = -1;
         }
         if (contrast) {
             kernels::LoopContrast lc;
@@ -3099,7 +3154,7 @@ struct Executor::Impl {
 
     // Whether visit v of call c reads its guessed experts ahead.
     [[nodiscard]] bool guesses(const Call& c, std::size_t v) const {
-        return c.guess && v > 0 && guess_layer[visits[v].layer] != 0;
+        return c.guess && v > 0 && !visits[v].reference_start && guess_layer[visits[v].layer] != 0;
     }
 
     // Visit v's router on the MoE input of the visit before (c.ffn_f32, which the main stream does
@@ -3334,8 +3389,8 @@ struct Executor::Impl {
         ra.moe_combined = true;
     }
 
-    // The head of `rows` final-normed BF16 rows x into logits_bf16 columns [first, first + rows).
-    void head_logits(const __nv_bfloat16* rows_x, int rows, int first) {
+    // The head of `rows` final-normed BF16 rows x into columns [0, rows) of `out` ([V] columns).
+    void head_logits(const __nv_bfloat16* rows_x, int rows, __nv_bfloat16* out) {
         for (int at = 0; at < rows; at += kHeadRows) {
             const int n = std::min(kHeadRows, rows - at);
             auto scope  = workspace->scope();
@@ -3344,16 +3399,14 @@ struct Executor::Impl {
             const int stride = head_tiles.n;
             auto* plane = static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * stride * 4).data);
             project_f32(x, head_tiles, plane, stride);
-            kernels::softcap_bf16(plane, stride,
-                                  static_cast<__nv_bfloat16*>(logits_bf16.p) +
-                                      std::int64_t(first + at) * vocab,
-                                  vocab, vocab, n, config.logit_softcap, stream);
+            kernels::softcap_bf16(plane, stride, out + std::int64_t(at) * vocab, vocab, vocab, n,
+                                  config.logit_softcap, stream);
         }
     }
 
-    // The head of the last `rows` of t <= kMaxVectorColumns final-normed q8_1 rows into
-    // logits_bf16 columns [0, rows).
-    void head_logits_q8(const Q8Act& x, int t, int rows) {
+    // The head of the last `rows` of t <= kMaxVectorColumns final-normed q8_1 rows into columns
+    // [0, rows) of `out`.
+    void head_logits_q8(const Q8Act& x, int t, int rows, __nv_bfloat16* out) {
         const float cap = config.logit_softcap;
         if (divided_head) {
             std::vector<cudaStream_t> streams{stream};
@@ -3361,8 +3414,7 @@ struct Executor::Impl {
                 streams.push_back(expert_peers[r].stream);
             }
             divided_head->project(
-                x.base, gguf::vector_activation_bytes(hidden, t), rows,
-                static_cast<__nv_bfloat16*>(logits_bf16.p), streams,
+                x.base, gguf::vector_activation_bytes(hidden, t), rows, out, streams,
                 [&](std::size_t, const void* input, const Weight& piece, int, float* plane,
                     __nv_bfloat16* out, cudaStream_t on) {
                     gguf::VectorOutput o;
@@ -3378,9 +3430,72 @@ struct Executor::Impl {
         auto scope  = workspace->scope();
         auto* plane = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * vocab * 4).data);
         vector_f32(x.base, head, t, plane, vocab);
-        kernels::softcap_bf16(plane + std::int64_t(t - rows) * vocab,
-                              static_cast<__nv_bfloat16*>(logits_bf16.p),
+        kernels::softcap_bf16(plane + std::int64_t(t - rows) * vocab, out,
                               std::int64_t(rows) * vocab, cap, stream);
+    }
+
+    // The head of call c's logit columns [at, at + n) of `rows`, its last `rows` final rows, into
+    // columns [0, n) of `out`. A q8_1 call's rows (at most kMaxVectorColumns) are one part.
+    void final_head(const Call& c, int rows, int at, int n, __nv_bfloat16* out) {
+        static_assert(gguf::kMaxVectorColumns <= kHeadRows);
+        if (c.q8) {
+            head_logits_q8(c.ffn_q, c.t, rows, out);
+        } else {
+            head_logits(c.ffn_bf16 + std::int64_t(c.t - rows + at) * hidden, n, out);
+        }
+    }
+
+    // The head of the last call's last `rows` final rows into logits_bf16 columns [0, rows); with
+    // LoopCD-Logits the reference coda of every call, and the combination.
+    void finish_logits(std::span<Call> calls, int rows) {
+        const Call& last = calls.back();
+        if (rows > 0) { final_head(last, rows, 0, rows, logits_out()); }
+        if (!cd_logits) { return; }
+        reference_coda(calls);
+        combine_reference(rows, [&](__nv_bfloat16* out, int at, int n) {
+            final_head(last, rows, at, n, out);
+        });
+    }
+
+    [[nodiscard]] __nv_bfloat16* logits_out() const {
+        return static_cast<__nv_bfloat16*>(logits_bf16.p);
+    }
+
+    // ---- LoopCD-Logits ----------------------------------------------------------------------------
+
+    // The reference coda of `calls`, after their visits and the head: each coda layer once more,
+    // from the states the reference pass's core left, over every row, whose keys, values and
+    // histories its visits keep (a call without logits too); their read-ahead then joins.
+    void reference_coda(std::span<Call> calls) {
+        for (std::size_t v = main_visits; v < visits.size(); ++v) {
+            for (Call& c : calls) { visit(c, v); }
+        }
+        for (Call& c : calls) { join_guesses(c); }
+    }
+
+    // LoopCD-Logits on logits_bf16 columns [0, columns): `head(out, at, n)` writes the reference
+    // coda's head of columns [at, at + n) into columns [0, n) of `out`, kHeadRows at a time, and
+    // each part combines with the model's.
+    template <typename Head>
+    void combine_reference(int columns, Head&& head) {
+        auto* reference = static_cast<__nv_bfloat16*>(cd_reference_logits.p);
+        const ops::LoopLaneOmega lanes{Tensor(cd_lane_omega.p, DType::FP32, {1}),
+                                       Tensor(cd_lane_rows.p, DType::I32, {1}), kHeadRows};
+        for (int at = 0; at < columns; at += kHeadRows) {
+            const int n = std::min(kHeadRows, columns - at);
+            head(reference, at, n);
+            Tensor z(logits_out() + std::int64_t(at) * vocab, DType::BF16, {vocab, n});
+            const Tensor r(reference, DType::BF16, {vocab, n});
+            ops::loop_cd_logits(z, r, lanes, options.loop_cd_mode == LoopCdMode::Adaptive,
+                                std::min(vocab, sample_domain()), *workspace, stream);
+        }
+    }
+
+    // A call's last read-ahead joins the main stream (a captured graph ends joined).
+    void join_guesses(const Call& c) {
+        if (!c.guessed) { return; }
+        CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, guess_done, 0));
     }
 
     // ---- Prompt chunks ---------------------------------------------------------------------------
@@ -3455,28 +3570,31 @@ struct Executor::Impl {
         }
         if (branching) {
             // Each branch's last row to the front, in branch order.
-            auto* rows      = c.ffn_bf16;
-            std::size_t row = shared;
-            for (std::size_t b = 0; b < branches.size(); ++b) {
-                row += branches[b];
-                if (row - 1 == b) { continue; }
-                CUDA_CHECK(cudaMemcpyAsync(
-                    rows + std::int64_t(b) * hidden, rows + std::int64_t(row - 1) * hidden,
-                    std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice, stream));
+            auto* rows        = c.ffn_bf16;
+            const auto gather = [&] {
+                std::size_t row = shared;
+                for (std::size_t b = 0; b < branches.size(); ++b) {
+                    row += branches[b];
+                    if (row - 1 == b) { continue; }
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        rows + std::int64_t(b) * hidden, rows + std::int64_t(row - 1) * hidden,
+                        std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice, stream));
+                }
+            };
+            gather();
+            head_logits(rows, int(logit_rows), logits_out());
+            if (cd_logits) {
+                reference_coda({&c, 1});
+                gather();
+                combine_reference(int(logit_rows), [&](__nv_bfloat16* out, int at, int n) {
+                    head_logits(rows + std::int64_t(at) * hidden, n, out);
+                });
             }
-            head_logits(rows, int(logit_rows), 0);
             positions[sequence]  = first + shared;
             ring_floor[sequence] = first + shared;
             return;
         }
-        if (logit_rows > 0) {
-            if (c.q8) {
-                head_logits_q8(c.ffn_q, t, int(logit_rows));
-            } else {
-                head_logits(c.ffn_bf16 + std::int64_t(t - int(logit_rows)) * hidden,
-                            int(logit_rows), 0);
-            }
-        }
+        finish_logits({&c, 1}, int(logit_rows));
         positions[sequence]  = first + std::uint32_t(t);
         ring_floor[sequence] = first + std::uint32_t(t);
     }
@@ -3550,7 +3668,7 @@ struct Executor::Impl {
             place_call(call, take);
             embed(call, {}, d_ids + row);
         }
-        for (std::size_t v = 0; v < visits.size(); ++v) {
+        for (std::size_t v = 0; v < main_visits; ++v) {
             for (Call& call : calls) {
                 visit(call, v);
                 if (spark && spark->tap_after[v] >= 0) {
@@ -3564,15 +3682,7 @@ struct Executor::Impl {
         if (spark) {
             for (Call& call : calls) { spark_inject(call); }
         }
-        if (logit_rows > 0) {
-            Call& last = calls.back();
-            if (last.q8) {
-                head_logits_q8(last.ffn_q, last.t, int(logit_rows));
-            } else {
-                head_logits(last.ffn_bf16 + std::int64_t(last.t - int(logit_rows)) * hidden,
-                            int(logit_rows), 0);
-            }
-        }
+        finish_logits(calls, int(logit_rows));
         give_back(borrowed);
         positions[sequence]  = start + std::uint32_t(n);
         ring_floor[sequence] = start + std::uint32_t(n);
@@ -3636,20 +3746,33 @@ struct Executor::Impl {
         run_with_taps(c, {}, 0, 0);
         // Each logit piece's last row to the front, in piece order; a piece's last row lies at or
         // past its index, so no copy overwrites a later one's source.
-        auto* rows = c.ffn_bf16;
-        int column = 0;
-        for (std::size_t i = 0; i < pieces.size(); ++i) {
-            if (!in[i].logits) { continue; }
-            const int row = pieces[i].row + pieces[i].t - 1;
-            if (row != column) {
-                CUDA_CHECK(cudaMemcpyAsync(rows + std::int64_t(column) * hidden,
-                                           rows + std::int64_t(row) * hidden,
-                                           std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice,
-                                           stream));
+        auto* rows        = c.ffn_bf16;
+        const auto gather = [&] {
+            int column = 0;
+            for (std::size_t i = 0; i < pieces.size(); ++i) {
+                if (!in[i].logits) { continue; }
+                const int row = pieces[i].row + pieces[i].t - 1;
+                if (row != column) {
+                    CUDA_CHECK(cudaMemcpyAsync(rows + std::int64_t(column) * hidden,
+                                               rows + std::int64_t(row) * hidden,
+                                               std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice,
+                                               stream));
+                }
+                ++column;
             }
-            ++column;
+            return column;
+        };
+        const int columns = gather();
+        if (columns > 0) { head_logits(rows, columns, logits_out()); }
+        if (cd_logits) {
+            reference_coda({&c, 1});
+            if (columns > 0) {
+                gather();
+                combine_reference(columns, [&](__nv_bfloat16* out, int at, int n) {
+                    head_logits(rows + std::int64_t(at) * hidden, n, out);
+                });
+            }
         }
-        if (column > 0) { head_logits(rows, column, 0); }
         for (const CallPiece& pc : pieces) {
             positions[pc.sequence]  = std::uint32_t(pc.first + pc.t);
             ring_floor[pc.sequence] = std::uint32_t(pc.first + pc.t);
@@ -3694,7 +3817,7 @@ struct Executor::Impl {
         place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
         embed(c, images);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
-        for (std::size_t v = 0; v < visits.size(); ++v) {
+        for (std::size_t v = 0; v < main_visits; ++v) {
             visit(c, v);
             if (spine) {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
@@ -3706,11 +3829,7 @@ struct Executor::Impl {
                                            stream));
             }
         }
-        if (c.guessed) {
-            // The last read-ahead joins the main stream (a captured graph ends joined).
-            CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
-            CUDA_CHECK(cudaStreamWaitEvent(stream, guess_done, 0));
-        }
+        join_guesses(c);
         if (spark && c.pieces.empty()) {
             spark_inject(c);
         } else if (spark) {
@@ -3741,11 +3860,7 @@ struct Executor::Impl {
         c.plane          = std::int64_t(b) * hidden;
         c.spark_rows     = b;
         run_with_taps(c, {}, 0, spine ? b : 0);
-        if (c.q8) {
-            head_logits_q8(c.ffn_q, b, b);
-        } else {
-            head_logits(c.ffn_bf16, b, 0);
-        }
+        finish_logits({&c, 1}, b);
         if (spine && keep) {
             const int step = int(std::min(options.sequences, kSpineRows));
             for (int at = 0; at < b; at += step) {

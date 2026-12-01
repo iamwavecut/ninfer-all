@@ -688,6 +688,125 @@ int run_cd(std::int32_t hidden, std::int32_t columns, std::int32_t row_width,
     return failures;
 }
 
+// --- loop_cd_logits --------------------------------------------------------------------------
+
+// The logits of a column: `kind` 0 spread (a flat top), 1 one dominant entry, 2 the two largest
+// tied, 3 the largest past the domain (which the margin does not read).
+std::vector<float> cd_column(std::int32_t vocab, std::int32_t domain, int kind, std::uint32_t seed) {
+    auto z = uniform(vocab, seed, -12.0F, 12.0F, true);
+    const auto pick = [&](std::uint32_t salt, std::int32_t range) {
+        return std::int32_t((seed * 2654435761U + salt * 40503U) % std::uint32_t(range));
+    };
+    switch (kind) {
+    case 1: z[pick(1, domain)] = 30.0F; break;
+    case 2: {
+        const std::int32_t a = pick(2, domain);
+        std::int32_t b       = pick(3, domain);
+        if (b == a) { b = (a + 1) % domain; }
+        z[a] = z[b] = 13.0F;
+        break;
+    }
+    case 3:
+        if (domain < vocab) { z[domain + pick(4, vocab - domain)] = 29.0F; }
+        z[pick(5, domain)] = 12.5F;
+        break;
+    default: break;
+    }
+    return z;
+}
+
+// The weight of a column in FP64: omega, or omega (1 - (p1 - p2)) over softmax(z[0 .. domain]).
+double cd_weight(const std::vector<float>& z, std::size_t at, std::int32_t domain, double omega,
+                 bool adaptive) {
+    if (!adaptive) { return omega; }
+    double first = -INFINITY, second = -INFINITY;
+    for (std::int32_t v = 0; v < domain; ++v) {
+        const double x = z[at + v];
+        if (x > first) {
+            second = first;
+            first  = x;
+        } else if (x > second) {
+            second = x;
+        }
+    }
+    double sum = 0.0;
+    for (std::int32_t v = 0; v < domain; ++v) { sum += std::exp(double(z[at + v]) - first); }
+    const double margin = (1.0 - std::exp(second - first)) / sum;
+    return omega * (1.0 - margin);
+}
+
+int run_cd_logits(std::int32_t vocab, std::int32_t domain, std::int32_t columns,
+                  std::int32_t row_width, const std::vector<float>& lane_omega,
+                  const std::vector<int>& rows, bool adaptive, std::uint32_t seed) {
+    const std::string label = std::string("loop_cd_logits ") + (adaptive ? "adaptive" : "fixed") +
+                              " V=" + std::to_string(vocab) + " domain=" + std::to_string(domain) +
+                              " T=" + std::to_string(columns);
+    std::vector<float> z, reference;
+    for (std::int32_t t = 0; t < columns; ++t) {
+        const auto column = cd_column(vocab, domain, t % 4, seed + 7 * std::uint32_t(t));
+        z.insert(z.end(), column.begin(), column.end());
+        const auto ref = uniform(vocab, seed + 7 * std::uint32_t(t) + 3, -14.0F, 14.0F, true);
+        reference.insert(reference.end(), ref.begin(), ref.end());
+    }
+    std::vector<double> expected(z.begin(), z.end());
+    std::vector<bool> untouched(columns, false);
+    for (std::int32_t t = 0; t < columns; ++t) {
+        const int lane     = rows[t / row_width];
+        const double omega = lane >= 0 && lane < int(lane_omega.size()) ? lane_omega[lane] : 0.0;
+        const std::size_t at = std::size_t(t) * vocab;
+        const double w       = omega == 0.0 ? 0.0 : cd_weight(z, at, domain, omega, adaptive);
+        if (w == 0.0) {
+            untouched[t] = true;
+            continue;
+        }
+        for (std::int32_t v = 0; v < vocab; ++v) {
+            expected[at + v] = double(z[at + v]) + w * (double(z[at + v]) - double(reference[at + v]));
+        }
+    }
+    DeviceBuffer dz = to_device_bf16(z), dr = to_device_bf16(reference);
+    DeviceBuffer domega = to_device_f32(lane_omega), drows = to_device_i32(rows);
+    const ops::LoopLaneOmega lanes{
+        .lane_omega = Tensor(domega.p, DType::FP32, {static_cast<std::int32_t>(lane_omega.size())}),
+        .rows       = Tensor(drows.p, DType::I32, {static_cast<std::int32_t>(rows.size())}),
+        .row_width  = row_width};
+    Workspace scratch(ops::loop_cd_logits_workspace_bytes(columns));
+    WorkspaceArena arena = scratch.arena();
+    Tensor zt(dz.p, DType::BF16, {vocab, columns});
+    const Tensor rt(dr.p, DType::BF16, {vocab, columns});
+    ops::loop_cd_logits(zt, rt, lanes, adaptive, domain, arena, nullptr);
+    cuda_synchronize();
+    const auto got = from_device_bf16(dz, z.size());
+    int failures   = verify_pointwise(label, got, expected, bf16_store());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        if (!untouched[t]) { continue; }
+        for (std::int32_t v = 0; v < vocab; ++v) {
+            if (got[std::size_t(t) * vocab + v] != double(z[std::size_t(t) * vocab + v])) {
+                std::cerr << label << ": a column of weight zero changed\n";
+                return 1;
+            }
+        }
+    }
+    // The same call again gives the same bits, and column 0 alone what it gives in the call.
+    DeviceBuffer again = to_device_bf16(z);
+    Tensor again_t(again.p, DType::BF16, {vocab, columns});
+    ops::loop_cd_logits(again_t, rt, lanes, adaptive, domain, arena, nullptr);
+    DeviceBuffer alone = to_device_bf16(std::vector<float>(z.begin(), z.begin() + vocab));
+    Tensor alone_t(alone.p, DType::BF16, {vocab, 1});
+    ops::loop_cd_logits(alone_t, Tensor(dr.p, DType::BF16, {vocab, 1}), lanes, adaptive, domain,
+                        arena, nullptr);
+    cuda_synchronize();
+    if (from_device_bf16(again, z.size()) != got) {
+        std::cerr << label << ": a second call gave other bits\n";
+        ++failures;
+    }
+    const auto single = from_device_bf16(alone, std::size_t(vocab));
+    if (!std::equal(single.begin(), single.end(), got.begin())) {
+        std::cerr << label << ": column 0 alone differs from the call's\n";
+        ++failures;
+    }
+    return failures;
+}
+
 // norm_reweight against x * g_to / g_from in FP64, BF16 or FP32 weights, a zero from-gain channel.
 int run_reweight(std::int32_t hidden, std::int32_t columns, bool unit_offset, bool bf16_weights,
                  std::uint32_t seed) {
@@ -792,6 +911,19 @@ int run_refusals() {
         ops::loop_mix_apply(x, Tensor(u.p, DType::FP32, {16, 4}), 8, Tensor(f.p, DType::FP32, {16, 64}),
                             gate, gate, nullptr);
     });
+    refuse("loop_cd_logits domain past V", [&] {
+        DeviceBuffer lane(4), row(4);
+        const ops::LoopLaneOmega omega{.lane_omega = Tensor(lane.p, DType::FP32, {1}),
+                                       .rows = Tensor(row.p, DType::I32, {1}), .row_width = 4};
+        ops::loop_cd_logits(x, Tensor(f.p, DType::BF16, {64, 4}), omega, true, 65, arena,
+                            nullptr);
+    });
+    refuse("loop_cd_logits reference aliases z", [&] {
+        DeviceBuffer lane(4), row(4);
+        const ops::LoopLaneOmega omega{.lane_omega = Tensor(lane.p, DType::FP32, {1}),
+                                       .rows = Tensor(row.p, DType::I32, {1}), .row_width = 4};
+        ops::loop_cd_logits(x, x, omega, false, 64, arena, nullptr);
+    });
     return failures;
 }
 
@@ -876,6 +1008,18 @@ int main() {
     failures += run_cd(5120, 6, 1, {0.15F, 0.0F, 0.3F}, {0, 1, 2, 0, 5, 2}, true, 50);
     failures += run_cd(5120, 8, 2, {0.15F}, {0, 0, 0, 0}, true, 51);
     failures += run_cd(5120, 3, 1, {-0.2F, 0.4F}, {0, 1, 1}, false, 52);
+    // LoopCD-Logits: Inkling 2's 200,058 logits with its 200,058-token domain or a narrower one,
+    // one weight for every column (the executor's form) or per lane with an idle lane, a decode
+    // step, a verification and a head chunk; small vocabularies leave pieces short or empty.
+    for (const bool adaptive : {true, false}) {
+        failures += run_cd_logits(200058, 200058, 1, 64, {0.5F}, {0}, adaptive, 110);
+        failures += run_cd_logits(200058, 199998, 9, 64, {1.0F}, {0}, adaptive, 111);
+        failures += run_cd_logits(200058, 200058, 64, 64, {0.3F}, {0}, adaptive, 112);
+        failures += run_cd_logits(1000, 997, 6, 2, {0.5F, 0.0F, 1.5F}, {0, 1, 2}, adaptive, 113);
+        failures += run_cd_logits(40, 40, 3, 1, {0.7F, -0.4F}, {1, 0, 5}, adaptive, 114);
+        failures += run_cd_logits(31, 20, 4, 4, {2.0F}, {0}, adaptive, 115);
+    }
+    failures += run_cd_logits(200058, 200058, 3, 64, {0.0F}, {0}, true, 116);
     failures += run_reweight(5120, 1, true, false, 60);
     failures += run_reweight(5120, 37, true, true, 61);
     failures += run_reweight(2048, 5, false, false, 62);

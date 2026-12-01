@@ -3,7 +3,8 @@
 // The forward pass of Inkling 2 over a loaded Model: 48 visits of its 24 stored layers (the
 // prelude, the looped core three times, the coda), each visit with its own keys and values (with
 // ExecutorOptions::loop_kv, the core's earlier passes share the last pass's) and its own
-// short-convolution history. The caches are F16, or — with kv_cache rk8v4 / rk4v4 — the
+// short-convolution history (LoopCD-Logits adds a visit of each coda layer from the reference
+// pass after them). The caches are F16, or — with kv_cache rk8v4 / rk4v4 — the
 // eight full-attention visits' planes are quantized (kv_format.h) while every windowed visit
 // keeps its F16 ring. A sliding-window visit keeps a ring of the last window
 // (and a round's drafts) per sequence, a full-attention visit every position. Every visit's
@@ -74,9 +75,16 @@ struct ExecutorOptions {
     // sliding-window visits share the last pass's ring and its checkpoint the same way. The
     // convolution histories stay every visit's own.
     LoopKvCache loop_kv = LoopKvCache::PerPass;
-    // LoopCD-Hidden (--loop-cd-omega, --loop-cd-ref): at the end of the last pass's core, the
-    // current state and the pass's core blocks extrapolated by loop_cd_omega from those of pass
-    // loop_cd_reference (0: the first; kernels::loop_contrast), for every row. 0: off, the model's.
+    // LoopCD (--loop-cd-mode, --loop-cd-omega, --loop-cd-ref) against pass loop_cd_reference (0:
+    // the first), for every row; loop_cd_omega 0 is off, the model's. Hidden: at the end of the
+    // last pass's core, the current state and the pass's core blocks extrapolated by loop_cd_omega
+    // from the reference pass's (kernels::loop_contrast). Logits and Adaptive: after the head, the
+    // coda runs again from the reference pass's core output, as visits of their own (their own
+    // keys, values and histories, which every call of a sequence advances), and its head's logits
+    // z_ref pull the model's logits z to z + w (z - z_ref) (ops::loop_cd_logits): w is
+    // loop_cd_omega, or with Adaptive loop_cd_omega times one less the top-2 probability margin
+    // of z over the sampled vocabulary.
+    LoopCdMode loop_cd_mode         = LoopCdMode::Hidden;
     float loop_cd_omega             = 0.0F;
     std::uint32_t loop_cd_reference = 0;
     // Proposed tokens a verification may carry per sequence after its anchor (0: no

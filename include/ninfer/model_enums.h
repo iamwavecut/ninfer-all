@@ -218,10 +218,23 @@ enum class LoopCdReference : std::uint8_t {
     First,
 };
 
+// Where LoopCD contrasts the last pass with the reference (--loop-cd-mode, arXiv:2610.02185).
+enum class LoopCdMode : std::uint8_t {
+    // LoopCD-Hidden (Eq. 2): the last pass's output extrapolated from the reference pass's before
+    // the coda, which then runs once.
+    Hidden,
+    // LoopCD-Logits (Eq. 3): the coda and head run a second time from the reference pass's output,
+    // and the logits are extrapolated from those, z + omega (z - z_ref).
+    Logits,
+    // LoopCD-Logits with the adaptive weight (Eq. 4): omega times one less the top-2 probability
+    // margin of softmax(z).
+    Adaptive,
+};
+
 // How a Qwen3.5-core model with a loop adapter runs it: the adapter, passes over its core layers
-// and LoopCD-Hidden's weight and reference. Unset values take the artifact's (--loop-adapter,
-// --loop-passes, --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD values only: unset,
-// it runs without LoopCD, and Artifact names its first pass.
+// and LoopCD's form, weight and reference. Unset values take the artifact's (--loop-adapter,
+// --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD
+// values only: unset, it runs without LoopCD, and Artifact names its first pass.
 struct LoopDepthOptions {
     // A loop adapter overlay (docs/looped-qwen.md): an artifact of a `loop` component, and
     // optionally an `mtp` head, that the engine attaches to the model's artifact; its components
@@ -232,11 +245,12 @@ struct LoopDepthOptions {
     // Unset: the artifact's weight with three or more passes, 0 below.
     std::optional<float> cd_omega;
     LoopCdReference cd_reference = LoopCdReference::Artifact;
+    LoopCdMode cd_mode           = LoopCdMode::Hidden;
 
     bool operator==(const LoopDepthOptions&) const = default;
     [[nodiscard]] bool defaulted() const noexcept {
         return adapter.empty() && passes == 0 && !cd_omega &&
-               cd_reference == LoopCdReference::Artifact;
+               cd_reference == LoopCdReference::Artifact && cd_mode == LoopCdMode::Hidden;
     }
 };
 

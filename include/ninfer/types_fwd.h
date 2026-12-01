@@ -30,6 +30,7 @@ enum class NgramIo : std::uint8_t;
 enum class PrefillTail : std::uint8_t;
 enum class LoopKvCache : std::uint8_t;
 enum class LoopCdReference : std::uint8_t;
+enum class LoopCdMode : std::uint8_t;
 struct LoopDepthOptions;
 
 // ninfer/kv_cache_storage.h
