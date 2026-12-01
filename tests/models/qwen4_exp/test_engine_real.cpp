@@ -199,11 +199,15 @@ void cache_test(const char* artifact) {
     {
         ninfer::Engine engine(cached);
         (void)engine.generate(engine.prepare_tokens(first), r);
+        // Another prompt takes the sequence, which keeps the first prompt's state in the store: a
+        // prompt that continues from the end of the sequence's last prompt resumes there in place
+        // and stores no image of it.
+        (void)engine.generate(engine.prepare_tokens(pressure), r);
         const auto live = engine.generate(engine.prepare_tokens(extended), r);
-        check(live.reused_prompt_tokens == first.size(), "live comparison uses the same 700-token prefix");
+        check(live.reused_prompt_tokens == first.size(),
+              "the first Engine resumes from the stored 700-token prefix");
         prefix_reference = live.generated_token_ids;
         std::cout << "CACHE_LIVE_EQUALS_COLD " << (prefix_reference == enabled_reference) << '\n';
-        (void)engine.generate(engine.prepare_tokens(pressure), r);
     }
     std::size_t files = 0;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
