@@ -434,50 +434,63 @@ drafter loaded, its default). The NLL columns score the first 40,000 bytes, all 
 the first 200,000 bytes of WikiText `00.txt`, the first two in 4,096-token windows at a 2,048-token
 stride; `per-pass` equals the build before the option bit for bit. With `last-full` the other
 formats rise alike on the 40,000 bytes: F16 1.860018 to 1.872789 (+0.69%), `int8` 1.859395 to
-1.872493 (+0.70%), `rk8v4` 1.859445 to 1.876169 (+0.90%), `rk4v4` 1.859137 to 1.873246 (+0.76%). For
-memory alone a smaller format costs less: `rk4v4` keeps 8.75 KiB a token, about what `last-full`
-keeps in MXFP8, for +0.04% against +0.85%; 4 sequences of 131,072 tokens start with it on the RTX
-4090. `last-full` over `rk4v4` halves that again, 4.4 KiB a token: 7 sequences start (1,511 MiB of
-KV for one), at +0.76%. Two sequences of the model's whole 262,144-token context start with either
-shared mode in MXFP8 and not with `per-pass`. Speed stays: the modes run the same kernels over fewer
-caches. One server per mode (`--max-context 131072`), greedy replies of 256 tokens after prompts of
-42, 7,703, 24,828 and 86,848 tokens, two rounds of one run each: with `--spec none` the shared modes
-prefilled within -0.2% to +2.1% of `per-pass` (7.04k, 6.55k and 5.05k tok/s at the three long
-prompts) and decoded within -3.1% to +1.0% (`per-pass` 127.6 tok/s after 24,828 tokens, `last-all`
-123.6 there, the largest change, -2.4% in the other round). The replies depart from `per-pass`'s
-after 40 to 114 characters with `last-full` and 9 to 125 with `last-all` (of 690 to 1,139 characters
-of reasoning and answer), and with DSpark from their own `--spec none` replies after 60 to 718 and
-39 to 306; they stay on topic, and `per-pass` gives the same reply with DSpark and without. Recall:
-with the four codes of `tools/longctx_recall_probe.py`'s prompt (thinking off, greedy), every mode
-names all four at 32,409, 64,523 and 126,185 tokens, and gives the same answer again from the
-context cache after another request has taken the sequence. Two other shares were measured by
-copying rows between the per-pass caches before each call (on the 40,000 bytes unless named), and
-not built. The earlier passes reading the middle pass's rows instead of the last pass's raised the
-NLL more, to 1.876032 (1.800353 and 1.757383 on the longer texts), and the first pass's to 1.897353.
-The first two passes keeping their own rows of the 1,024 positions before a call, beside the last
-pass's older ones, brought `last-full` to 1.864526 (+0.33%; 1.873125 and 1.871936 with 64 and 256
-positions), 1.864576 one token a call (+0.24%), 1.789919 on the 67,977 tokens (+0.28%) and 1.750070
-in the 16,384-token windows (+0.63%): the longer the context, the less the near rows recover, and
-each earlier visit would need a second ring in every image, checkpoint and rewind, for a cost on the
-40,000 bytes still six to eight times `rk4v4`'s. ### LoopCD-Hidden `--loop-cd-omega X` guides the
-core's last pass away from an earlier one by LoopCD-Hidden
+1.872493 (+0.70%), `rk8v4` 1.859445 to 1.876169 (+0.90%), `rk4v4` 1.859137 to 1.873246 (+0.76%).
+
+For memory alone a smaller format costs less: `rk4v4` keeps 8.75 KiB a token, about what
+`last-full` keeps in MXFP8, for +0.04% against +0.85%; 4 sequences of 131,072 tokens start with it
+on the RTX 4090. `last-full` over `rk4v4` halves that again, 4.4 KiB a token: 7 sequences start
+(1,511 MiB of KV for one), at +0.76%. Two sequences of the model's whole 262,144-token context start
+with either shared mode in MXFP8 and not with `per-pass`.
+
+Speed stays: the modes run the same kernels over fewer caches. One server per mode
+(`--max-context 131072`), greedy replies of 256 tokens after prompts of 42, 7,703, 24,828 and
+86,848 tokens, two rounds of one run each: with `--spec none` the shared modes prefilled within
+-0.2% to +2.1% of `per-pass` (7.04k, 6.55k and 5.05k tok/s at the three long prompts) and decoded
+within -3.1% to +1.0% (`per-pass` 127.6 tok/s after 24,828 tokens, `last-all` 123.6 there, the
+largest change, -2.4% in the other round). The replies depart from `per-pass`'s after 40 to 114
+characters with `last-full` and 9 to 125 with `last-all` (of 690 to 1,139 characters of reasoning
+and answer), and with DSpark from their own `--spec none` replies after 60 to 718 and 39 to 306;
+they stay on topic, and `per-pass` gives the same reply with DSpark and without. Recall: with the
+four codes of `tools/longctx_recall_probe.py`'s prompt (thinking off, greedy), every mode names all
+four at 32,409, 64,523 and 126,185 tokens, and gives the same answer again from the context cache
+after another request has taken the sequence.
+
+Two other shares were measured by copying rows between the per-pass caches before each call (on
+the 40,000 bytes unless named), and not built. The earlier passes reading the middle pass's rows instead
+of the last pass's raised the NLL more, to 1.876032 (1.800353 and 1.757383 on the longer texts),
+and the first pass's to 1.897353. The first two passes keeping their own rows of the 1,024
+positions before a call, beside the last pass's older ones, brought `last-full` to 1.864526
+(+0.33%; 1.873125 and 1.871936 with 64 and 256 positions), 1.864576 one token a call (+0.24%),
+1.789919 on the 67,977 tokens (+0.28%) and 1.750070 in the 16,384-token windows (+0.63%): the
+longer the context, the less the near rows recover, and each earlier visit would need a second
+ring in every image, checkpoint and rewind, for a cost on the 40,000 bytes still six to eight
+times `rk4v4`'s.
+
+### LoopCD-Hidden
+
+`--loop-cd-omega X` guides the core's last pass away from an earlier one by LoopCD-Hidden
 ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185), Eq. 2), as mlx-serve's Inkling 2 plugin does
 ([ddalcu/mlx-serve#1348](https://github.com/ddalcu/mlx-serve/pull/1348)). At the end of layer 17 on
 the third pass the current state `h` becomes `h + omega (h - h_ref)` in FP32, and each of the pass's
-finished core blocks after its first, which the coda's depth mixes read, becomes `(1 + omega) s(b) -
-omega s(b_ref)`, with `s` the mixes' unweighted norm; `h_ref` and `b_ref` are the states of the same
-layer on the first pass, or with `--loop-cd-ref prev` the second. The option is off unless given
-(the release did not train with it), applies to every request alike, and enters the context cache's
-identity; `--loop-passes` is refused, since the release runs its core three times. It changes the
-model's output, so the engine warns at startup. Greedy 200-token answers on an RTX 4090 (UD-IQ4_XS,
-MXFP8 KV): omega 0 gives the default's bits; omega 0.3 changes the answer, and gives the same one
-with and without CUDA Graphs and with DSpark or `--spec none`. DSpark accepts 2.23 tokens a round at
-omega 0.3 against the first pass, 2.26 against the second and 2.06 at omega 2, against 2.41 without
-LoopCD. Over the first 40,000 bytes of WikiText `00.txt` (9,718 tokens, 2,048-token windows at a
-1,024-token stride) the mean NLL rises from 1.880419 to 1.890585 (+0.54%) at omega 0.3 against the
-first pass and to 1.893730 (+0.71%) against the second; LoopCD targets reasoning, which this does
-not score. Divided over two RTX 3090s (`--tensor-parallel`) it gives the same answer with DSpark and
-without. ### LoopCD-Logits `--loop-cd-mode logits` guides the logits instead, by LoopCD-Logits
+finished core blocks after its first, which the coda's depth mixes read, becomes
+`(1 + omega) s(b) - omega s(b_ref)`, with `s` the mixes' unweighted norm; `h_ref` and `b_ref` are the
+states of the same layer on the first pass, or with `--loop-cd-ref prev` the second. The option is
+off unless given (the release did not train with it), applies to every request alike, and enters
+the context cache's identity; `--loop-passes` is refused, since the release runs its core three
+times. It changes the model's output, so the engine warns at startup.
+
+Greedy 200-token answers on an RTX 4090 (UD-IQ4_XS, MXFP8 KV): omega 0 gives the default's bits;
+omega 0.3 changes the answer, and gives the same one with and without CUDA Graphs and with DSpark or
+`--spec none`. DSpark accepts 2.23 tokens a round at omega 0.3 against the first pass, 2.26 against
+the second and 2.06 at omega 2, against 2.41 without LoopCD. Over the first 40,000 bytes of WikiText
+`00.txt` (9,718 tokens, 2,048-token windows at a 1,024-token stride) the mean NLL rises from
+1.880419 to 1.890585 (+0.54%) at omega 0.3 against the first pass and to 1.893730 (+0.71%) against
+the second; LoopCD targets reasoning, which this does not score. Divided over two RTX 3090s
+(`--tensor-parallel`) it gives the same answer with DSpark and without.
+
+### LoopCD-Logits
+
+`--loop-cd-mode logits` guides the logits instead, by LoopCD-Logits
 ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185), Eq. 3): the coda and the head run a second
 time from the reference pass's state at the end of layer 17 (the first pass, or with `--loop-cd-ref
 prev` the second), and each logit `z` a request can sample becomes `z + omega (z - z_ref)`, computed
@@ -487,25 +500,29 @@ weighs each position by `omega (1 - (p1 - p2))`, with `p1` and `p2` the two larg
 `adaptive` its largest, and both modes need it. As LoopCD-Hidden, the option is off unless given,
 applies to every request alike, enters the context cache's identity and makes the engine warn; it
 guides reasoning and control tokens too, where omlx's implementation can leave thinking blocks out
-([jundot/omlx#5640](https://github.com/jundot/omlx/pull/5640)). The second coda keeps keys, values,
-windowed rings and convolution histories of its own: six more visits, layers 18-23 again, over every
-position of every call, prompt chunks included. `z_ref` is then the logits of the model with its
-core run once (or twice), as the paper's formula over the whole prefix defines it and as the other
-implementations with logits keep it ([llama-modchip](https://github.com/synchopate/llama-modchip),
-omlx). Reading the main coda's caches instead would save memory but give a reference no model
-computes; it was not built. The own caches cost 12.3% more KV: 1,140,621,312 bytes against
-1,015,283,712 for two sequences of 4,096 tokens, and 543 MiB against 484 MiB in the startup's KV
-line at a 16,384-token context. A sequence's image holds them, so the context cache's tiers, the
-prefix cache file and slot files keep the second coda too. Each coda reads its weights in its own
-pass; one pass over both rows, which would save part of the cost, is not built. Every route runs it:
-prompt chunks and spans, decode, the verification rows of DSpark and DFlash2, branches, shared
-prompt passes, with and without CUDA Graphs, experts on the GPU, in host memory or on disk, tensor
-parallelism and `ninfer-perplexity`. | LoopCD | Prefill, tok/s | Decode, tok/s | DSpark, tok/s
-(tokens a round) | DFlash2, tok/s (tokens a round) | Mean NLL, 9,948 tokens |
-|---|---:|---:|---:|---:|---:| | off | 7.46k | 140.6 | 144.1 (2.50) | 147.8 (2.62) | 1.867165 | |
-`hidden`, omega 0.3 | 7.44k | 140.6 | 147.2 (2.55) | | 1.878865 (+0.63%) | | `logits`, omega 0.5 |
-6.71k (-10.1%) | 120.9 (-14.0%) | 107.8 (2.11) | 134.9 (2.68) | 2.030503 (+8.75%) | | `adaptive`,
-omega 1.0 | 6.69k (-10.3%) | 120.7 (-14.2%) | 101.6 (1.98) | 112.6 (2.24) | 2.238236 (+19.87%) |
+([jundot/omlx#5640](https://github.com/jundot/omlx/pull/5640)).
+
+The second coda keeps keys, values, windowed rings and convolution histories of its own: six more
+visits, layers 18-23 again, over every position of every call, prompt chunks included. `z_ref` is
+then the logits of the model with its core run once (or twice), as the paper's formula over the
+whole prefix defines it and as the other implementations with logits keep it
+([llama-modchip](https://github.com/synchopate/llama-modchip), omlx). Reading the main coda's caches
+instead would save memory but give a reference no model computes; it was not built. The own caches
+cost 12.3% more KV: 1,140,621,312 bytes against 1,015,283,712 for two sequences of 4,096 tokens, and
+543 MiB against 484 MiB in the startup's KV line at a 16,384-token context. A sequence's image holds
+them, so the context cache's tiers, the prefix cache file and slot files keep the second coda too.
+Each coda reads its weights in its own pass; one pass over both rows, which would save part of the
+cost, is not built. Every route runs it: prompt chunks and spans, decode, the verification rows of
+DSpark and DFlash2, branches, shared prompt passes, with and without CUDA Graphs, experts on the
+GPU, in host memory or on disk, tensor parallelism and `ninfer-perplexity`.
+
+| LoopCD | Prefill, tok/s | Decode, tok/s | DSpark, tok/s (tokens a round) | DFlash2, tok/s (tokens a round) | Mean NLL, 9,948 tokens |
+|---|---:|---:|---:|---:|---:|
+| off | 7.46k | 140.6 | 144.1 (2.50) | 147.8 (2.62) | 1.867165 |
+| `hidden`, omega 0.3 | 7.44k | 140.6 | 147.2 (2.55) | | 1.878865 (+0.63%) |
+| `logits`, omega 0.5 | 6.71k (-10.1%) | 120.9 (-14.0%) | 107.8 (2.11) | 134.9 (2.68) | 2.030503 (+8.75%) |
+| `adaptive`, omega 1.0 | 6.69k (-10.3%) | 120.7 (-14.2%) | 101.6 (1.98) | 112.6 (2.24) | 2.238236 (+19.87%) |
+
 UD-IQ4_XS on an RTX 4090 (450 W, PCIe 4.0 x16), MXFP8 KV, experts on the GPU, a CUDA 13.4.3 build
 for `75;80;86;89;120a`, December 1, 2026: `ninfer`, greedy, thinking off, 256 tokens after an
 instruction and the first 48,000 characters of WikiText `00.txt` (11,665 tokens), one run each; the
