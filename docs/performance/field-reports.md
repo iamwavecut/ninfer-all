@@ -20,6 +20,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 5070, 12 GB; RTX 5060 Ti, 16 GB | Windows | Inkling 2 Mini UD-IQ4_XS, UD-Q4_K_XL | experts in host memory: CUDA Graphs, eager rates over two releases, the window | [RTX 5070 and RTX 5060 Ti](#rtx-5070-and-rtx-5060-ti-windows) |
 | RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
+| RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -580,6 +581,43 @@ The experts stay on the GPU, so the host-expert copies of
 bring the faster rate back. The runs were not interleaved, and the cause is not established; the
 [RTX 5080 report](#rtx-5080-wsl2) saw decode settle in two groups on a nearly full card under WSL2
 as well.
+
+## RTX 4090 D and RTX 5090: Edge0 under Windows
+
+Reported by @hshamilt in
+[iamwavecut/ninfer-all#357](https://github.com/iamwavecut/ninfer-all/issues/357), 1 December 2026.
+
+- [Release 2026-11-30.3](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-11-30.3)
+  (`a7de00e`), the Windows x64 CUDA 13.4 package; driver 621.40, WDDM, hardware-accelerated GPU
+  scheduling unset on both hosts.
+- Box 1: RTX 4090 D with 48 GB, 384 GB of RAM, 48 pinned expert threads, AVX-512 VNNI. Box 2:
+  RTX 5090 32 GB, 96 GB of RAM, 16 pinned expert threads, AVX-VNNI.
+- `Edge0-145B-NVFP4-ninfer-v3.ninfer` (58,416,934,144 bytes) and
+  `Edge0-ngram-table-FP8-ninfer-v3.ninfer` (51,945,146,104 bytes).
+
+Common flags: `--expert-residency host --spec mtp --draft-tokens 3 --draft-min-p 0.5 --vision
+--max-context 32768 --device-profile off`, one sequence. Four requests a boot, non-streaming with
+`max_tokens` 96: a cold 94-token prompt, the same prompt again (7 tokens past the prefix cache), a
+unique 3,662-token prompt, and the short prompt once more. The first token's time is the engine's
+`prompt_ms`; decode is `predicted_n / predicted_ms`. One boot per row.
+
+| Card | Graphs | Expert cache | First request | Short after the long one | 3,662-token prefill | Decode |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 4090 D | `--cuda-graph` | 33,698 MiB | 644 ms | 330 ms | 1.77k tok/s | 102 tok/s |
+| RTX 4090 D | `--no-cuda-graph` | 33,698 MiB | 648 ms | 342 ms | 1.94k tok/s | 60 tok/s |
+| RTX 4090 D | `--cuda-graph` | 15,040 MiB | 1,474 ms | 895 ms | 960 tok/s | 72 tok/s |
+| RTX 4090 D | `--no-cuda-graph` | 15,040 MiB | 1,515 ms | 868 ms | 964 tok/s | 50 tok/s |
+| RTX 5090 | `--cuda-graph` | 16,586 MiB | 819 ms | 494 ms | 2.72k tok/s | 142 / 142 tok/s |
+| RTX 5090 | `--no-cuda-graph` | 16,674 MiB | 900 ms | 489 ms | 2.73k tok/s | 81 / 84 tok/s |
+| RTX 5090 | `--cuda-graph` | 14,877 MiB | 847 ms | 474 ms | 2.20k tok/s | 96 / 169 tok/s |
+| RTX 5090 | `--no-cuda-graph` | 14,877 MiB | 883 ms | 470 ms | 2.19k tok/s | 71 / 91 tok/s |
+
+The RTX 5090's decode is that of the first request and of the last. With `NINFER_CUDA_SYNC=blocking`
+the RTX 5090 decoded at 142 / 154 tok/s with graphs and the automatic cache, 103 / 146 with graphs
+and a 14,877 MiB cache, and 68 / 68 without graphs at that cache. No run hung or reported a device
+wait; `CUDA graphs ready` took 0.6 to 3.1 s. Edge0 keeps CUDA Graphs on Windows without
+`--cuda-graph` ([Windows build](../build-windows.md#build)), so the rows with `--cuda-graph` are the
+default.
 
 ## RTX 4080 SUPER: Inkling 2 speculation
 
