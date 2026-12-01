@@ -6,6 +6,7 @@
 //  - route_select: the logits, the top-k ids and weights and the expert grouping of the pairs, and
 //    the same ids and weights as route() bit for bit, with the expert sum it is given cleared; a
 //    decode call of 9 to 64 tokens routing each group of eight as a call of those alone does;
+//    a prompt chunk's experts and weights (the tiled kernel) against the FP64 oracle;
 //    route and route_select with a NaN row (an overflowed hidden state): that token selects
 //    experts 0..top_k-1, the other tokens as they do
 //    without it.
@@ -600,6 +601,58 @@ void route_decode_rows(int tokens, std::mt19937& rng) {
     failures += ok ? 0 : 1;
 }
 
+// A prompt chunk's routing (the tiled kernel): every token's experts and weights against the FP64
+// oracle, over several token tiles and a partial one.
+void route_prompt(int tokens, std::mt19937& rng) {
+    constexpr int kHidden = 2816, kExperts = 128, kTopK = 8;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden),
+        scale(kExperts);
+    for (auto& v : x) { v = normal(rng) * 0.02f; }
+    for (auto& v : router) { v = normal(rng); }
+    std::uniform_real_distribution<float> unit(0.5f, 1.5f);
+    for (auto& v : scale) { v = unit(rng); }
+    const int pairs = tokens * kTopK;
+    DeviceBuffer dx(x.size() * 4), dr(router.size() * 4), dsc(scale.size() * 4),
+        logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4);
+    dx.copy_from_host(x.data(), x.size() * 4);
+    dr.copy_from_host(router.data(), router.size() * 4);
+    dsc.copy_from_host(scale.data(), scale.size() * 4);
+    k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
+             static_cast<const float*>(dsc.p), kExperts, kTopK, static_cast<float*>(logits.p),
+             static_cast<std::int32_t*>(ids.p), static_cast<float*>(weights.p), nullptr);
+    check(cudaDeviceSynchronize(), "route prompt");
+    std::vector<std::int32_t> got_ids(pairs);
+    std::vector<float> got_w(pairs);
+    ids.copy_to_host(got_ids.data(), pairs * 4);
+    weights.copy_to_host(got_w.data(), pairs * 4);
+    bool ok = true;
+    for (int t = 0; t < tokens; ++t) {
+        std::vector<std::pair<double, int>> l(kExperts);
+        for (int e = 0; e < kExperts; ++e) {
+            double s = 0;
+            for (int i = 0; i < kHidden; ++i) {
+                s += double(x[std::size_t(t) * kHidden + i]) * router[std::size_t(e) * kHidden + i];
+            }
+            l[e] = {s, e};
+        }
+        std::sort(l.begin(), l.end(), [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        double sum = 0;
+        for (int j = 0; j < kTopK; ++j) { sum += std::exp(l[j].first - l[0].first); }
+        // Near ties can order differently in FP32; compare as sets with their weights.
+        std::map<int, double> want;
+        for (int j = 0; j < kTopK; ++j) {
+            want[l[j].second] = std::exp(l[j].first - l[0].first) / sum * scale[l[j].second];
+        }
+        for (int j = 0; j < kTopK; ++j) {
+            const int e = got_ids[t * kTopK + j];
+            if (!want.contains(e) || std::abs(want[e] - got_w[t * kTopK + j]) > 1e-4) { ok = false; }
+        }
+    }
+    std::cout << (ok ? "OK   " : "FAIL ") << "route prompt T=" << tokens << '\n';
+    failures += ok ? 0 : 1;
+}
+
 // A NaN input row (an overflowed hidden state) through route() and route_select(): every expert
 // of its token ties at the lowest score, so the lower id wins and it selects experts
 // 0..top_k-1 (stale shared memory would leave other ids); the other tokens select as they do
@@ -911,6 +964,7 @@ int main() {
         }
         for (const int tokens : {1, 3, 4, 8}) { route(tokens, rng); }
         for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
+        for (const int tokens : {9, 100}) { route_prompt(tokens, rng); }
         route_nan(false, rng);
         route_nan(true, rng);
         // A branch pass: rows 0..4, 5..12 and 13..19 continue a 300-position state.
