@@ -11,6 +11,7 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 
@@ -136,6 +137,31 @@ __global__ void latent_swiglu_kernel(const float* __restrict__ gate, const float
     }
     middle[i] = __float2bfloat16(portable_silu(g) * u);
 }
+
+// latent_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
+// quantize_moe_glu_activation; zeros for a pair without an expert, whose column no product reads.
+struct LatentSwigluMiddle {
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    const std::int32_t* __restrict__ ids;
+    const float* __restrict__ scales;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const int e = ids[p];
+        if (e < 0) { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+        const std::int64_t at = std::int64_t(p) * kMiddle + i0;
+        const float4 g4       = *reinterpret_cast<const float4*>(gate + at);
+        const float4 u4       = *reinterpret_cast<const float4*>(up + at);
+        const auto one        = [&](float g, float u) {
+            if (scales != nullptr) {
+                g = __fmul_rn(scales[3 * e + 0], g);
+                u = __fmul_rn(scales[3 * e + 1], u);
+            }
+            return __bfloat162float(__float2bfloat16(portable_silu(g) * u));
+        };
+        return make_float4(one(g4.x, u4.x), one(g4.y, u4.y), one(g4.z, u4.z), one(g4.w, u4.w));
+    }
+};
 
 // S[t * groups + label][r] += fixed(s_down * down[p][r], weights[p]) over token t's pairs with an
 // expert. One thread per (token, row): it owns every group sum of that row, so no atomics.
@@ -326,8 +352,20 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
     const auto up_table   = table(banks.up, kMiddle, L);
     const bool fused      = banks.expert_scales == nullptr && gate_t == up_t &&
                        banks.gate.row_bytes == banks.up.row_bytes;
-    Tensor middle  = workspace.alloc(DType::BF16, {kMiddle, pairs});
-    auto* middle_p = static_cast<__nv_bfloat16*>(middle.data);
+    // An undivided call whose three projections all take the matrix kernel computes the middles
+    // into the down product's activation as it quantizes them (gguf::quantize_moe_glu_activation),
+    // in the room of the BF16 middle plane it never writes.
+    const bool straight = gate_up_matrix && down_matrix && !divided;
+    Tensor middle, middle_x;
+    __nv_bfloat16* middle_p = nullptr;
+    if (straight) {
+        middle_x = workspace.alloc(
+            DType::U8,
+            {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kMiddle, pairs))});
+    } else {
+        middle   = workspace.alloc(DType::BF16, {kMiddle, pairs});
+        middle_p = static_cast<__nv_bfloat16*>(middle.data);
+    }
     {
         auto planes   = workspace.scope();
         Tensor gate_p = workspace.alloc(DType::FP32, {kMiddle, pairs});
@@ -362,7 +400,11 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         } else if (!fused) {
             vector_planes(split.all);
         }
-        if (gate_up_matrix || !fused) {
+        if (straight) {
+            gguf::quantize_moe_glu_activation(
+                gguf::moe_matrix_activation(down_t, kMiddle), split.all, pairs,
+                LatentSwigluMiddle{gate_f, up_f, ids_p, banks.expert_scales}, middle_x.data, stream);
+        } else if (gate_up_matrix || !fused) {
             const std::int64_t count = std::int64_t(kMiddle) * pairs;
             latent_swiglu_kernel<<<blocks_for(count), 256, 0, stream>>>(
                 gate_f, up_f, ids_p, banks.expert_scales, count, middle_p);
@@ -385,11 +427,13 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
                                  pairs, gguf::MoeOutput{.f32 = down_p}, chunk, stream);
     };
     if (down_matrix) {
-        Tensor middle_x = workspace.alloc(
-            DType::U8,
-            {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kMiddle, pairs))});
-        gguf::quantize_moe_matrix_activation(down_t, middle_p, kMiddle, split.all, pairs, 1,
-                                             middle_x.data, stream);
+        if (!straight) {
+            middle_x = workspace.alloc(
+                DType::U8,
+                {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kMiddle, pairs))});
+            gguf::quantize_moe_matrix_activation(down_t, middle_p, kMiddle, split.all, pairs, 1,
+                                                 middle_x.data, stream);
+        }
         gguf::moe_matrix_product(down_t, down_table, split.matrix, active, pairs, true,
                                  middle_x.data, down_p, stream);
         if (divided) { down_vector(split.vector); }

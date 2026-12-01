@@ -15,6 +15,7 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -84,6 +85,33 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
         out[i] = __float2bfloat16(portable_silu(gate[i]) * up[i]);
     }
 }
+
+// swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
+struct SwigluMiddle {
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    const std::int32_t* __restrict__ ids;
+    const float* __restrict__ scales;
+    int rows;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const std::int64_t at = std::int64_t(p) * rows + i0;
+        const float4 g        = *reinterpret_cast<const float4*>(gate + at);
+        const float4 u        = *reinterpret_cast<const float4*>(up + at);
+        const auto bf16       = [](float v) { return __bfloat162float(__float2bfloat16(v)); };
+        if (scales != nullptr) {
+            const int e = ids[p];
+            if (e < 0) { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+            const float sg = scales[3 * e], su = scales[3 * e + 1];
+            const auto one = [&](float a, float b) {
+                return bf16(portable_silu(a * sg) * (b * su));
+            };
+            return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+        }
+        const auto one = [&](float a, float b) { return bf16(portable_silu(a) * b); };
+        return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+    }
+};
 
 // fixed[t][r] += each of token t's pairs' contribution weights[p] * down[p][r] in 2^-32 fixed
 // point, rounded per pair as the vector products round it. One thread per (token, row).
@@ -267,8 +295,21 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     }
     const int active                = std::min(pairs, experts);
     const int chunk                 = divided ? kDividedVectorChunk : chunk_for(pairs, active);
-    Tensor middle                   = workspace.alloc(DType::BF16, {width, pairs});
-    auto* middle_p                  = static_cast<__nv_bfloat16*>(middle.data);
+    const auto down_type            = detail::gguf_type(down.format);
+    // An undivided call whose three projections all take the matrix kernel computes the middles
+    // into the down product's activation as it quantizes them (gguf::quantize_moe_glu_activation),
+    // in the room of the BF16 middle plane it never writes.
+    const bool straight = gate_up_matrix && down_matrix && !divided;
+    Tensor middle, middle_x;
+    __nv_bfloat16* middle_p = nullptr;
+    if (straight) {
+        middle_x = workspace.alloc(
+            DType::U8,
+            {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(width, pairs))});
+    } else {
+        middle   = workspace.alloc(DType::BF16, {width, pairs});
+        middle_p = static_cast<__nv_bfloat16*>(middle.data);
+    }
     const gguf::MoeTable gate_table = table(gate, width, kHidden);
     const gguf::MoeTable up_table   = table(up, width, kHidden);
     {
@@ -309,11 +350,19 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
                                          gguf::MoeOutput{.f32 = static_cast<float*>(up_plane.data)},
                                          chunk, stream);
             }
-            const std::int64_t count = std::int64_t(width) * pairs;
-            swiglu_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-                gate_p, static_cast<const float*>(up_plane.data), middle_p, count, ids_p, scales,
-                width);
-            CUDA_CHECK(cudaGetLastError());
+            if (straight) {
+                gguf::quantize_moe_glu_activation(
+                    gguf::moe_matrix_activation(down_type, width), split.all, pairs,
+                    SwigluMiddle{gate_p, static_cast<const float*>(up_plane.data), ids_p, scales,
+                                 width},
+                    middle_x.data, stream);
+            } else {
+                const std::int64_t count = std::int64_t(width) * pairs;
+                swiglu_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+                    gate_p, static_cast<const float*>(up_plane.data), middle_p, count, ids_p,
+                    scales, width);
+                CUDA_CHECK(cudaGetLastError());
+            }
             if (divided && scales == nullptr) {
                 vector_gate_up(split.vector, active, per_token, activation, tokens, gate, up,
                                gate_table, up_table, gate_p, middle_p, chunk, stream);
@@ -337,7 +386,6 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
                            up_table, gate_p, middle_p, chunk, stream);
         }
     }
-    const auto down_type = detail::gguf_type(down.format);
     const gguf::MoeTable down_table = table(down, kHidden, width);
     // The vector kernel's down products of `routing`'s experts into `out`.
     const auto down_vector = [&](const gguf::MoeRouting& routing, const gguf::MoeOutput& out) {
@@ -354,8 +402,7 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     // The middle in routing order, its values padded to whole 256-value steps. In a divided call
     // the vector products write their experts' rows beside the matrix kernel's, and one pass adds
     // every pair's weighted row into the fixed-point sum, rounded as the vector products round it.
-    Tensor middle_x;
-    if (down_matrix) {
+    if (down_matrix && !straight) {
         middle_x = workspace.alloc(
             DType::U8,
             {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(width, pairs))});
