@@ -1,8 +1,8 @@
 // quantize_moe_glu_activation (ops/linear/gguf/matrix_activation.cuh) against the two passes it
 // replaces: a kernel that writes the BF16 middle plane, then quantize_moe_matrix_activation over
-// it. The activation's bytes must be equal for every schedule (D4, DS4, D2S6, and Volta's FP16
-// plane on a device that runs sm_70 code), widths with and without a padded 256-value step, and
-// columns of extreme and non-finite values.
+// it. The activation's bytes must be equal for every schedule (D4, DS4, D2S6, Volta's FP16 plane on
+// a device that runs sm_70 code, and NVFP4's 4-bit activations on one that runs the 120a code),
+// widths with and without a padded 256-value step, and columns of extreme and non-finite values.
 
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -83,6 +83,7 @@ int run_case(gguf::GgmlType type, const char* name, int width, int pairs, int ex
     const std::size_t routing_bytes = gguf::moe_routing_bytes(experts, pairs);
     auto* d_routing                 = device<std::uint8_t>(routing_bytes);
     const std::size_t bytes         = gguf::moe_matrix_activation_bytes(width, pairs);
+    const auto plan                 = gguf::moe_matrix_activation(type, width, true);
     auto* d_two  = device<std::uint8_t>(bytes);
     auto* d_one  = device<std::uint8_t>(bytes);
     check(cudaMemcpy(d_gu, gu.data(), gu.size() * 4, cudaMemcpyHostToDevice), "copy gu");
@@ -95,9 +96,8 @@ int run_case(gguf::GgmlType type, const char* name, int width, int pairs, int ex
     const std::int64_t n = std::int64_t(pairs) * width;
     middle_kernel<<<unsigned((n + 255) / 256), 256>>>(act, pairs, d_middle);
     check(cudaGetLastError(), "middle kernel");
-    gguf::quantize_moe_matrix_activation(type, d_middle, width, routing, pairs, 1, d_two, nullptr);
-    gguf::quantize_moe_glu_activation(gguf::moe_matrix_activation(type, width), routing, pairs,
-                                      act, d_one, nullptr);
+    gguf::quantize_moe_matrix_activation(plan, d_middle, routing, pairs, 1, d_two, nullptr);
+    gguf::quantize_moe_glu_activation(plan, routing, pairs, act, d_one, nullptr);
     check(cudaDeviceSynchronize(), "sync");
 
     std::vector<std::uint8_t> two(bytes), one(bytes);
@@ -110,10 +110,9 @@ int run_case(gguf::GgmlType type, const char* name, int width, int pairs, int ex
             ++differ;
         }
     }
-    const auto plan = gguf::moe_matrix_activation(type, width);
-    std::printf("%s %-7s layout=%d sm70=%d width=%d pairs=%d%s: %zu of %zu bytes differ%s\n",
-                differ == 0 ? "ok  " : "FAIL", name, plan.layout, int(plan.sm70), width, pairs,
-                extremes ? " extremes" : "", differ, bytes,
+    std::printf("%s %-7s layout=%d sm70=%d fp4=%d width=%d pairs=%d%s: %zu of %zu bytes differ%s\n",
+                differ == 0 ? "ok  " : "FAIL", name, plan.layout, int(plan.sm70), int(plan.fp4),
+                width, pairs, extremes ? " extremes" : "", differ, bytes,
                 differ == 0 ? "" : (" (first at " + std::to_string(first) + ")").c_str());
     cudaFree(d_gu);
     cudaFree(d_ids);
@@ -132,11 +131,9 @@ int main() {
         const char* name;
     };
     // One type of each schedule: Q8_0 D4, Q4_K DS4, Q2_K D2S6.
-    const Type types[] = {{gguf::GgmlType::Q8_0, "q8_0"},
-                          {gguf::GgmlType::Q4_K, "q4_k"},
-                          {gguf::GgmlType::Q2_K, "q2_k"},
-                          {gguf::GgmlType::Q6_K, "q6_k"},
-                          {gguf::GgmlType::IQ4_XS, "iq4_xs"}};
+    const Type types[] = {{gguf::GgmlType::Q8_0, "q8_0"},     {gguf::GgmlType::Q4_K, "q4_k"},
+                          {gguf::GgmlType::Q2_K, "q2_k"},     {gguf::GgmlType::Q6_K, "q6_k"},
+                          {gguf::GgmlType::IQ4_XS, "iq4_xs"}, {gguf::GgmlType::NVFP4, "nvfp4"}};
     int failures = 0;
     try {
         for (const Type& t : types) {

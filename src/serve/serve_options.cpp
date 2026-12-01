@@ -257,8 +257,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                experts)\n"
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
-           std::string(product::kTensorAttentionHelp) +
-           std::string(product::kExpertPlacementHelp) +
+           std::string(product::kTensorAttentionHelp) + std::string(product::kExpertPlacementHelp) +
            std::string(product::kTensorParallelTransportHelp) +
            std::string(product::kTensorParallelPartialsHelp) +
            std::string(product::kInvariantAttentionHelp) +
@@ -311,7 +310,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
-           "                                routes instead of W4A4\n"
+           "                                routes instead of W4A4 (GGUF NVFP4 experts:\n"
+           "                                int8 activations)\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -706,7 +706,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                none)\n"
            "  --admin-token KEY             the admin credential; enables the admin routes, of\n"
            "                                which POST /shutdown, the HTTP form of the Ctrl+Break\n"
-           "                                graceful stop, is the first; the request must carry it\n"
+           "                                graceful stop, is the first; the request must carry "
+           "it\n"
            "                                as a bearer or x-api-key (default: off)\n"
            "  --cors                        send permissive CORS headers for browser clients\n"
            "  --no-webui                    do not serve a WebUI built in with\n"

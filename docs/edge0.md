@@ -185,6 +185,12 @@ that fits gives the same value:
 | Edge0-120B-NVFP4 | 4.795757 | 4.795757 | 4.795757 |
 | Edge0-120B-q3k | 4.964565 | 4.964565 | 4.964565 |
 
+On a card that runs the 120a code the NVFP4 releases' latent experts take NVFP4 activations in calls
+of more than eight tokens ([NVFP4 activations](gguf.md#products)). On an RTX 5090 (the `cuda13.4`
+build, December 1, 2026), Edge0-120B-NVFP4 with host experts, the FP8 table and INT8 KV scores the
+same text at 4.745058, against 4.794105 with `--nvfp4-w4a8-int`'s `q8_1` activations, and
+prefilled a 12K-token prompt at 6.95k instead of 6.85-6.86k tokens/s (one run each).
+
 Edge0-120B-q3k with device experts by `--kv-dtype`: `bf16` and `bf16p` 4.925191, `rk4v4` 4.952749,
 `fp8` 4.953239, `int8` 4.964565, `k8v4` 4.966284, `nvfp4` 4.970178, `rk8v4` 4.994503. Two
 tensor-parallel ranks on the one card (`--devices 0,0 --tensor-parallel`, each with whole groups

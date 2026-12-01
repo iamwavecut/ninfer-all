@@ -563,19 +563,25 @@ struct MoePlan {
     std::uint32_t expert_begin = 0, expert_end = 0;
     std::uint32_t group_begin = 0, group_end = 0;
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
+    bool nvfp4_a4    = false; // ExecutorOptions::nvfp4_a4
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
-        return {gate.view(),
-                up.view(),
-                down.view(),
-                shared_gate_table.view(),
-                shared_up_table.view(),
-                shared_down_table.view(),
-                static_cast<std::int32_t>(gate.pointers.size()),
-                device_resident,
-                shared_gate_table.rows > 0 ? shared_gate_table.rows : 640,
-                iq1m_matrix,
-                static_cast<const float*>(expert_scales.data)};
+        ops::GgufMoeWeights out{gate.view(),
+                                up.view(),
+                                down.view(),
+                                shared_gate_table.view(),
+                                shared_up_table.view(),
+                                shared_down_table.view(),
+                                static_cast<std::int32_t>(gate.pointers.size()),
+                                device_resident,
+                                shared_gate_table.rows > 0 ? shared_gate_table.rows : 640,
+                                iq1m_matrix,
+                                static_cast<const float*>(expert_scales.data)};
+        for (ops::GgufExpertTable* table :
+             {&out.gate, &out.up, &out.down, &out.shared_gate, &out.shared_up, &out.shared_down}) {
+            table->a4 = nvfp4_a4;
+        }
+        return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
     [[nodiscard]] ops::GgufLatentWeights latent_banks(const ops::GgufMoeWeights& routed) const {
@@ -588,6 +594,8 @@ struct MoePlan {
         out.shared_down     = routed.shared_down;
         out.encode          = latent->encode.view();
         out.decode          = latent->decode.view();
+        out.encode.a4       = nvfp4_a4;
+        out.decode.a4       = nvfp4_a4;
         out.labels          = static_cast<const std::int32_t*>(latent->labels.data);
         out.expert_scales   = static_cast<const float*>(latent->expert_scales.data);
         out.column_scale    = static_cast<const float*>(latent->column_scale.data);
@@ -1736,6 +1744,7 @@ struct Executor::Impl {
         plan.moe.router = direct(model, lw.moe.router, {h, static_cast<std::int32_t>(experts)});
         plan.moe.shared_gate = direct(model, lw.moe.shared_score, {h});
         plan.moe.iq1m_matrix = options.iq1m_matrix;
+        plan.moe.nvfp4_a4    = options.nvfp4_a4;
         if (lw.moe.expert_scales) {
             plan.moe.expert_scales = direct(model, *lw.moe.expert_scales,
                                             {3, static_cast<std::int32_t>(experts)}, DType::FP32);

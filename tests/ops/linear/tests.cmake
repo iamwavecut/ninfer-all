@@ -109,6 +109,12 @@ ninfer_add_op_test(ninfer_linear_gguf_moe_glu_activation_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_glu_activation.cu"
   LIBRARIES ninfer_ops)
 
+# GGUF NVFP4 routed experts on NVFP4 activations (the 120a default): the activation's bytes against
+# the checkpoint's rule, the products against FP64 sums.
+ninfer_add_op_test(ninfer_linear_gguf_moe_nvfp4_a4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_nvfp4_a4.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_gguf_mmq_limits_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_mmq_limits.cpp")
 

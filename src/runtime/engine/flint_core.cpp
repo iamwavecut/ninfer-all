@@ -206,6 +206,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
+    executor.nvfp4_a4                  = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.expert_cpu_threads = hybrid.cpu_threads;
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;

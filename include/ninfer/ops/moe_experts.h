@@ -63,7 +63,8 @@ void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
  * experts, or computes some on CPU threads (gguf_expert_cpu, which reproduces the vector
  * products), gives the bits of device banks. The tables of a wide call point at device memory
  * only, and at least 256 zero bytes follow the last expert of every down bank (and of a slot pool),
- * since the matrix kernel reads a 640-value row in three 256-value steps.
+ * since the matrix kernel reads a 640-value row in three 256-value steps (in two 512-value steps
+ * with NVFP4 activations, gguf::moe_matrix_fp4).
  */
 // In a call of 9 to kGgufMoeSplitTokens tokens, an expert with at most this many pairs takes the
 // vector products. Wider calls are prompt chunks, which host experts' slot pools may group into
@@ -77,6 +78,9 @@ struct GgufExpertTable {
     const void* const* experts = nullptr; // device array of expert base pointers
     std::int64_t row_bytes     = 0;
     bool aligned16             = false; // every expert's base pointer is 16-byte aligned
+    // NVFP4 experts' matrix products may take NVFP4 activations (gguf::moe_matrix_fp4): the
+    // engine's permission, withdrawn by --nvfp4-w4a16 and --nvfp4-w4a8-int.
+    bool a4                    = false;
 };
 
 struct GgufMoeWeights {
@@ -246,9 +250,12 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
  * D, U and each routed projection on the matrix kernel where the block type has one (the routed
  * experts with at most kGgufMoeVectorPairs pairs of a call of up to kGgufMoeSplitTokens tokens keep
  * the vector products), as moe_experts_gguf chooses. The choice depends on the call's width and
- * routing only. Encoder, decoder, labels and scales are device memory; routed tables may point at
- * banks, cache slots or mapped host memory as in moe_experts_gguf (device memory past eight tokens,
- * with 256 zero bytes after the last expert of the down bank).
+ * routing only. Where the routed experts are NVFP4 and their tables permit NVFP4 activations
+ * (GgufExpertTable::a4, gguf::moe_matrix_fp4), the matrix kernel quantizes a_p and h_p to NVFP4
+ * instead of q8_1. Encoder, decoder, labels and scales are device memory; routed tables may point
+ * at banks, cache slots or mapped host memory as in moe_experts_gguf (device memory past eight
+ * tokens, with 256 zero bytes after the last expert of each gate, up and down bank: an NVFP4
+ * activation's 512-value steps read past a row of L values).
  *
  * The independent oracle decodes every stored block and the scales, and evaluates the formula in
  * FP64 from the public BF16 input with the q8_1 points above; y is compared as FP32 by relative L2

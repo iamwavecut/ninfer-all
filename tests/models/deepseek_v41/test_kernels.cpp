@@ -1,8 +1,8 @@
 // DeepSeek-V4.1-Flash's own kernels against FP64 oracles, at the release's shapes (hidden 5120,
 // four streams, 64 query heads over one 512-value latent with a 64-value rotated tail, a
 // 128-position window, 32 indexer heads of 128 values, 384 experts choosing 6 of width 2304, Engram
-// rows of 256 values). The caches hold packed codes and scales (the layouts in kernels.h); the tests
-// decode them on the host and fill read-only caches with random codes:
+// rows of 256 values). The caches hold packed codes and scales (the layouts in kernels.h); the
+// tests decode them on the host and fill read-only caches with random codes:
 //  - gemm_f32 by the GEMV kernel (one to eight rows, whole and partial float4s) and by SGEMM.
 //  - expand_streams; hc_split (pre, post and the Sinkhorn comb after 1, 3 and 20 iterations);
 //    hc_pre_norm with a pre mix and with stream 0; hc_post; rms_rows of strided rows.
@@ -29,7 +29,8 @@
 //  - route (ties to the lower id, the softplus branch past 20, image rows by the image routing
 //    bias; a NaN row takes experts 0..top_k-1, the other rows select as without it),
 //    clamped_swiglu (the clamps, rows scaled per token), clamped_swiglu_matrix (the bytes
-//    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule),
+//    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule
+//    and NVFP4's 4-bit activations on Blackwell),
 //    moe_combine (weighted rows and 2^-32 fixed-point sums).
 //  - engram_rows (IQ4_NL), engram_gate (image rows passed through); the Engram hash ids of dead
 //    (image) positions and of the positions after them, in one call and across calls.
@@ -1743,7 +1744,8 @@ void swiglu(int tokens, bool scaled, std::mt19937& rng) {
 
 // clamped_swiglu_matrix against gguf::quantize_moe_matrix_activation over clamped_swiglu's
 // middles (rows scaled per token) in a routing's order, for down types of the D4 (Q8_0), DS4
-// (Q4_K) and D2S6 (Q2_K) schedules and IQ4_XS.
+// (Q4_K) and D2S6 (Q2_K) schedules, IQ4_XS, and NVFP4, whose activations are 4-bit on a
+// Blackwell device.
 void swiglu_matrix(int tokens, std::mt19937& rng) {
     const int pairs   = tokens * kTopK;
     const float limit = 10.0f;
@@ -1761,21 +1763,23 @@ void swiglu_matrix(int tokens, std::mt19937& rng) {
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, routes.p, nullptr);
     k::clamped_swiglu(as<float>(dx), 2 * kWidth, pairs, kWidth, limit, as<float>(ds), kTopK,
                       as<bf16>(middle), kWidth, nullptr);
-    for (const gguf::GgmlType down : {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K,
-                                      gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS}) {
+    for (const gguf::GgmlType down :
+         {gguf::GgmlType::Q8_0, gguf::GgmlType::Q4_K, gguf::GgmlType::Q2_K, gguf::GgmlType::IQ4_XS,
+          gguf::GgmlType::NVFP4}) {
+        const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, kWidth, true);
         const std::size_t bytes = gguf::moe_matrix_activation_bytes(kWidth, pairs);
         DeviceBuffer want(bytes), got(bytes);
         want.fill(0x5A);
         got.fill(0x5A);
-        gguf::quantize_moe_matrix_activation(down, as<bf16>(middle), kWidth, routing, pairs, 1,
-                                             want.p, nullptr);
-        k::clamped_swiglu_matrix(as<float>(dx), pairs, kWidth, limit, as<float>(ds), kTopK,
-                                 gguf::moe_matrix_activation(down, kWidth), routing, got.p,
-                                 nullptr);
+        gguf::quantize_moe_matrix_activation(plan, as<bf16>(middle), routing, pairs, 1, want.p,
+                                             nullptr);
+        k::clamped_swiglu_matrix(as<float>(dx), pairs, kWidth, limit, as<float>(ds), kTopK, plan,
+                                 routing, got.p, nullptr);
         sync("clamped_swiglu_matrix");
         const bool same = download<std::uint8_t>(want, bytes) == download<std::uint8_t>(got, bytes);
         report(same, "clamped_swiglu_matrix " + std::to_string(pairs) + " pairs, schedule " +
-                         std::to_string(gguf::matrix_activation_layout(down)) +
+                         (plan.fp4 ? std::string("nvfp4")
+                                   : std::to_string(gguf::matrix_activation_layout(down))) +
                          (same ? ": the same bytes as" : ": DIFFERS from") +
                          " quantize_moe_matrix_activation over clamped_swiglu");
     }

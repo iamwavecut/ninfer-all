@@ -427,7 +427,8 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
     return out;
 }
 
-// Zero bytes after each down bank; see bind_moe.
+// Zero bytes after each down bank, and after each latent gate and up bank; see bind_moe. A
+// 512-value NVFP4 activation step reads at most 448 values (252 bytes) past a row.
 constexpr std::uint64_t kExpertTail = 256;
 
 // Whether two parameters are stored in one object.
@@ -602,9 +603,12 @@ void bind_latent_experts(Bindings& b, const TextConfig& c, const std::string& p,
         out.up[e]   = b.piece(x + "up", {w, width}, {m + "latent/input"}, {}, rank, row_piece({0, w}));
         out.down[e] = b.piece(x + "down", {width, w}, {x + "product"}, {}, rank,
                               row_piece({0, width}));
-        for (const auto& part : b.at(out.down[e]).reference.binding.parts) {
-            if (is_gguf(b.binder.geometry(part.object).format)) {
-                b.binder.device_tail(part.object, kExpertTail);
+        // An NVFP4 activation's 512-value steps read past a gate or up row of `width` values too.
+        for (const WeightId id : {out.gate[e], out.up[e], out.down[e]}) {
+            for (const auto& part : b.at(id).reference.binding.parts) {
+                if (is_gguf(b.binder.geometry(part.object).format)) {
+                    b.binder.device_tail(part.object, kExpertTail);
+                }
             }
         }
     }
@@ -700,9 +704,14 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
         downs.push_back(out.shared_down);
     }
     // The expert matrix kernel reads a down row's 640 values in three 256-value steps, past the end
-    // of each bank's last row: zeros follow every down bank in device memory.
+    // of each bank's last row: zeros follow every down bank in device memory. With NVFP4
+    // activations it reads a latent gate or up row of 1792 or 1280 values in 512-value steps.
     if (residency == ExpertResidency::Device) {
         downs.insert(downs.end(), out.down.begin(), out.down.end());
+        if (c.latent_moe) {
+            downs.insert(downs.end(), out.gate.begin(), out.gate.end());
+            downs.insert(downs.end(), out.up.begin(), out.up.end());
+        }
     }
     for (const WeightId id : downs) {
         for (const auto& part : b.at(id).reference.binding.parts) {

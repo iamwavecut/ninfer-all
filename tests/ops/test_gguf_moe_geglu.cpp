@@ -189,15 +189,16 @@ int run_parts(int tokens, const Bank& gate_up, const Bank& down, const DeviceBuf
             return;
         }
         // The [gate; up] rows of the kept pairs, then the down rows of the whole call's middle.
-        gguf::quantize_moe_matrix_activation(gguf::GgmlType::Q4_0, x, kHidden, routing, pairs,
-                                             kTopK, act.p, nullptr);
+        gguf::quantize_moe_matrix_activation(
+            gguf::moe_matrix_activation(gguf::GgmlType::Q4_0, kHidden, false), x, routing, pairs,
+            kTopK, act.p, nullptr);
         DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4);
         gguf::moe_matrix_product(gguf::GgmlType::Q4_0, t_gu, routing, max_active, pairs, true,
                                  act.p, static_cast<float*>(d_gu.p), nullptr);
         DeviceBuffer act2(gguf::moe_matrix_activation_bytes(kWidth, pairs));
-        gguf::quantize_moe_matrix_activation(gguf::GgmlType::Q4_0,
-                                             static_cast<const __nv_bfloat16*>(d_middle.p), kWidth,
-                                             routing, pairs, 1, act2.p, nullptr);
+        gguf::quantize_moe_matrix_activation(
+            gguf::moe_matrix_activation(gguf::GgmlType::Q4_0, kWidth, false),
+            static_cast<const __nv_bfloat16*>(d_middle.p), routing, pairs, 1, act2.p, nullptr);
         DeviceBuffer d_rows(std::size_t(pairs) * kHidden * 4);
         gguf::moe_matrix_product(gguf::GgmlType::Q4_0, t_down, routing, max_active, pairs, true,
                                  act2.p, static_cast<float*>(d_rows.p), nullptr);
@@ -379,9 +380,9 @@ int run(int tokens, const Bank& gate_up, const Bank& down, std::mt19937& rng,
         failures += report("vector geglu", tokens, compare(got_middle, want_middle), 4e-2, 1.6e-1);
     } else {
         DeviceBuffer act(gguf::moe_matrix_activation_bytes(kHidden, pairs));
-        gguf::quantize_moe_matrix_activation(gguf::GgmlType::Q4_0,
-                                             static_cast<const __nv_bfloat16*>(d_x.p), kHidden,
-                                             routing, pairs, kTopK, act.p, nullptr);
+        gguf::quantize_moe_matrix_activation(
+            gguf::moe_matrix_activation(gguf::GgmlType::Q4_0, kHidden, false),
+            static_cast<const __nv_bfloat16*>(d_x.p), routing, pairs, kTopK, act.p, nullptr);
         DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4);
         gguf::moe_matrix_product(gguf::GgmlType::Q4_0, t_gu, routing, max_active, pairs, true,
                                  act.p, static_cast<float*>(d_gu.p), nullptr);
@@ -398,9 +399,9 @@ int run(int tokens, const Bank& gate_up, const Bank& down, std::mt19937& rng,
         }
         d_middle.copy_from_host(middle.data(), middle.size() * 2);
         DeviceBuffer act2(gguf::moe_matrix_activation_bytes(kWidth, pairs));
-        gguf::quantize_moe_matrix_activation(gguf::GgmlType::Q4_0,
-                                             static_cast<const __nv_bfloat16*>(d_middle.p), kWidth,
-                                             routing, pairs, 1, act2.p, nullptr);
+        gguf::quantize_moe_matrix_activation(
+            gguf::moe_matrix_activation(gguf::GgmlType::Q4_0, kWidth, false),
+            static_cast<const __nv_bfloat16*>(d_middle.p), routing, pairs, 1, act2.p, nullptr);
         DeviceBuffer d_rows(got_rows.size() * 4);
         gguf::moe_matrix_product(gguf::GgmlType::Q4_0, t_down, routing, max_active, pairs, true,
                                  act2.p, static_cast<float*>(d_rows.p), nullptr);

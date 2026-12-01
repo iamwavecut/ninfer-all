@@ -47,6 +47,10 @@ struct InsufficientMemory : std::runtime_error {
 };
 
 struct ExecutorOptions {
+    // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
+    // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
+    // --nvfp4-w4a8-int).
+    bool nvfp4_a4               = true;
     std::uint32_t max_context   = 32768;
     std::uint32_t prefill_chunk = 1024; // prompt tokens per forward()
     std::uint32_t sequences     = 1;

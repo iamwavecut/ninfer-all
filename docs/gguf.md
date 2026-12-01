@@ -108,6 +108,21 @@ sums](flint.md#f16-activation-sums)).
   each expert on average for gate and up products and 6 for down products, the vector kernel in
   groups of eight columns below that (`--iq1m-experts`,
   [DeepSeek-V4.1](deepseek-v41.md#iq1_m-experts-in-prompt-chunks)).
+- **NVFP4 activations on Blackwell.** On a card that runs the 120a code (the RTX 50 series and the
+  RTX PRO Blackwell cards), the matrix kernel of NVFP4 routed experts (Inkling 2's UD builds,
+  Edge0's NVFP4 latent experts) takes NVFP4 activations and multiplies on the FP4 tensor cores
+  (W4A4, the vendored kernel's `GGML_PREC_Q4` tiles) instead of taking `q8_1` on the integer ones;
+  calls of up to eight tokens keep the vector kernels and `q8_1`. Each activation column takes the
+  factor amax / 1536 of its largest magnitude, and each 16 values the E4M3 scale that maps their
+  largest magnitude to 6 or the one that maps it to 4, whichever reconstructs them with the smaller
+  sum of absolute errors: the rule of the NVFP4 checkpoints these experts come from (vLLM's
+  `fouroversix_mae`). llama.cpp's rule (the factor amax / 2688; of the E4M3 code of the group's
+  largest magnitude over 6 and the codes one and two steps from it, the one with the smallest
+  squared error) gave Inkling 2 UD-IQ4_XS a perplexity of 6.487822 against this rule's 6.481974
+  and `q8_1`'s 6.461859 over the first 40,960 bytes of WikiText's `00.txt` on an RTX 5090.
+  `--nvfp4-w4a16` and `--nvfp4-w4a8-int` keep `q8_1`. On an RTX 5090 it prefilled a 12K-token
+  prompt of Inkling 2 UD-IQ4_XS at 11.3k instead of 9.96-9.97k tokens/s
+  ([Inkling 2](inkling2.md#what-runs), [Edge0](edge0.md#perplexity)).
 - **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and
   Gemma 4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving
   more than eight requests or verifying more than eight draft rows) take the vector kernel in groups

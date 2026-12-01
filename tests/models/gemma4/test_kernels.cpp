@@ -18,7 +18,7 @@
 //    thread) and the 31B's 5376 (two): the FP32 residual, the BF16 rows and the q8_1 rows, dense
 //    and MoE blocks.
 //  - geglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes over geglu_rows's
-//    middles, for a down type of each schedule.
+//    middles, for a down type of each schedule and NVFP4 (its 4-bit activations on Blackwell).
 
 #include "core/device_buffer.h"
 #include "models/gemma4/kernels.h"
@@ -890,7 +890,7 @@ void branch_keys(std::mt19937& rng) {
 // geglu_matrix against gguf::quantize_moe_matrix_activation over geglu_rows's middles in a
 // routing's order (517 pairs of the 26B's 128 experts), at the 26B's expert width 704 and a width
 // of whole 256-value steps, for down types of the D4 (Q8_0), DS4 (Q4_0, the QAT release's) and
-// D2S6 (Q2_K) schedules.
+// D2S6 (Q2_K) schedules and NVFP4, whose activations are 4-bit on a Blackwell device.
 void geglu_matrix(std::mt19937& rng) {
     namespace gguf = ninfer::ops::gguf;
     constexpr int pairs = 517, experts = 128;
@@ -909,22 +909,25 @@ void geglu_matrix(std::mt19937& rng) {
             static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
         k::geglu_rows(static_cast<const float*>(dx.p), pairs, width,
                       static_cast<__nv_bfloat16*>(middle.p), nullptr);
-        for (const gguf::GgmlType down :
-             {gguf::GgmlType::Q4_0, gguf::GgmlType::Q8_0, gguf::GgmlType::Q2_K}) {
+        for (const gguf::GgmlType down : {gguf::GgmlType::Q4_0, gguf::GgmlType::Q8_0,
+                                          gguf::GgmlType::Q2_K, gguf::GgmlType::NVFP4}) {
+            const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, width, true);
             const std::size_t bytes = gguf::moe_matrix_activation_bytes(width, pairs);
             DeviceBuffer want(bytes), got(bytes);
             want.fill(0x5A);
             got.fill(0x5A);
-            gguf::quantize_moe_matrix_activation(down, static_cast<const __nv_bfloat16*>(middle.p),
-                                                 width, routing, pairs, 1, want.p, nullptr);
-            k::geglu_matrix(static_cast<const float*>(dx.p), pairs, width,
-                            gguf::moe_matrix_activation(down, width), routing, got.p, nullptr);
+            gguf::quantize_moe_matrix_activation(plan, static_cast<const __nv_bfloat16*>(middle.p),
+                                                 routing, pairs, 1, want.p, nullptr);
+            k::geglu_matrix(static_cast<const float*>(dx.p), pairs, width, plan, routing, got.p,
+                            nullptr);
             check(cudaDeviceSynchronize(), "geglu_matrix");
             std::vector<std::uint8_t> a(bytes), b(bytes);
             want.copy_to_host(a.data(), bytes);
             got.copy_to_host(b.data(), bytes);
-            const std::string name = "geglu_matrix width " + std::to_string(width) + ", schedule " +
-                                     std::to_string(gguf::matrix_activation_layout(down));
+            const std::string name =
+                "geglu_matrix width " + std::to_string(width) + ", schedule " +
+                (plan.fp4 ? std::string("nvfp4")
+                          : std::to_string(gguf::matrix_activation_layout(down)));
             expect(a == b, name + ": DIFFERS from quantize_moe_matrix_activation over geglu_rows");
             std::cout << (a == b ? "OK   " : "FAIL ") << name << '\n';
         }

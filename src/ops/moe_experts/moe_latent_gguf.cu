@@ -47,7 +47,7 @@ int chunk_for(std::int64_t pairs, std::int64_t experts) {
 
 gguf::MoeTable table(const GgufExpertTable& bank, int rows, int k) {
     require(bank.experts != nullptr && bank.row_bytes > 0, "an expert table is empty");
-    return gguf::MoeTable{bank.experts, bank.row_bytes, rows, k, bank.aligned16};
+    return gguf::MoeTable{bank.experts, bank.row_bytes, rows, k, bank.aligned16, bank.a4};
 }
 
 gguf::GgmlType type_of(const GgufExpertTable& bank) { return detail::gguf_type(bank.format); }
@@ -57,7 +57,7 @@ gguf::GgmlType type_of(const GgufExpertTable& bank) { return detail::gguf_type(b
 bool matrix_capable(std::int32_t tokens, const GgufExpertTable& bank, int rows, int k, bool tail) {
     const auto type = type_of(bank);
     return tokens > kVectorTokens && type != gguf::GgmlType::IQ1_M &&
-           gguf::moe_matrix_supported(type, rows, k, tail);
+           gguf::moe_matrix_supported(type, rows, k, tail, bank.a4);
 }
 
 void check_banks(const GgufLatentWeights& banks) {
@@ -292,8 +292,9 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
         Tensor x   = workspace.alloc(
             DType::U8,
             {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kHidden, columns))});
-        gguf::quantize_moe_matrix_activation(encode, m_p, kHidden, routing, columns, G, x.data,
-                                             stream);
+        gguf::quantize_moe_matrix_activation(
+            gguf::moe_matrix_activation(encode, kHidden, banks.encode.a4), m_p, routing, columns, G,
+            x.data, stream);
         gguf::moe_matrix_product(encode, d_table, routing, active, columns, false, x.data,
                                  stage.encoded, stream);
     } else {
@@ -325,8 +326,8 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
     const int L = banks.width, experts = banks.experts;
     auto scope            = workspace.scope();
     const auto* ids_p     = static_cast<const std::int32_t*>(ids.data);
-    const bool gate_up_matrix = matrix_capable(tokens, banks.gate, kMiddle, L, false) &&
-                                matrix_capable(tokens, banks.up, kMiddle, L, false);
+    const bool gate_up_matrix = matrix_capable(tokens, banks.gate, kMiddle, L, true) &&
+                                matrix_capable(tokens, banks.up, kMiddle, L, true);
     const bool down_matrix = matrix_capable(tokens, banks.down, L, kMiddle, true);
     const bool divided     = (gate_up_matrix || down_matrix) && tokens <= kGgufMoeSplitTokens;
     gguf::MoeSplitRouting split;
@@ -382,28 +383,31 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         if (gate_up_matrix) {
             const auto bytes = static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(L, pairs));
             Tensor gate_x    = workspace.alloc(DType::U8, {bytes});
-            gguf::quantize_moe_matrix_activation_f32(gate_t, stage.encoded, L, split.all, pairs,
-                                                     stage.sources, banks.column_scale,
-                                                     gate_x.data, stream);
+            const auto gate_plan = gguf::moe_matrix_activation(gate_t, L, banks.gate.a4),
+                       up_plan   = gguf::moe_matrix_activation(up_t, L, banks.up.a4);
+            gguf::quantize_moe_matrix_activation_f32(gate_plan, stage.encoded, split.all, pairs,
+                                                     stage.sources, banks.column_scale, gate_x.data,
+                                                     stream);
             Tensor up_x = gate_x;
-            if (gguf::matrix_activation_layout(up_t) != gguf::matrix_activation_layout(gate_t)) {
+            if (up_plan.layout != gate_plan.layout || up_plan.fp4 != gate_plan.fp4) {
                 up_x = workspace.alloc(DType::U8, {bytes});
-                gguf::quantize_moe_matrix_activation_f32(up_t, stage.encoded, L, split.all, pairs,
+                gguf::quantize_moe_matrix_activation_f32(up_plan, stage.encoded, split.all, pairs,
                                                          stage.sources, banks.column_scale,
                                                          up_x.data, stream);
             }
-            gguf::moe_matrix_product(gate_t, gate_table, split.matrix, active, pairs, false,
+            gguf::moe_matrix_product(gate_t, gate_table, split.matrix, active, pairs, true,
                                      gate_x.data, gate_f, stream);
-            gguf::moe_matrix_product(up_t, up_table, split.matrix, active, pairs, false,
-                                     up_x.data, up_f, stream);
+            gguf::moe_matrix_product(up_t, up_table, split.matrix, active, pairs, true, up_x.data,
+                                     up_f, stream);
             if (divided && !fused) { vector_planes(split.vector); }
         } else if (!fused) {
             vector_planes(split.all);
         }
         if (straight) {
             gguf::quantize_moe_glu_activation(
-                gguf::moe_matrix_activation(down_t, kMiddle), split.all, pairs,
-                LatentSwigluMiddle{gate_f, up_f, ids_p, banks.expert_scales}, middle_x.data, stream);
+                gguf::moe_matrix_activation(down_t, kMiddle, banks.down.a4), split.all, pairs,
+                LatentSwigluMiddle{gate_f, up_f, ids_p, banks.expert_scales}, middle_x.data,
+                stream);
         } else if (gate_up_matrix || !fused) {
             const std::int64_t count = std::int64_t(kMiddle) * pairs;
             latent_swiglu_kernel<<<blocks_for(count), 256, 0, stream>>>(
@@ -431,8 +435,9 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
             middle_x = workspace.alloc(
                 DType::U8,
                 {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kMiddle, pairs))});
-            gguf::quantize_moe_matrix_activation(down_t, middle_p, kMiddle, split.all, pairs, 1,
-                                                 middle_x.data, stream);
+            gguf::quantize_moe_matrix_activation(
+                gguf::moe_matrix_activation(down_t, kMiddle, banks.down.a4), middle_p, split.all,
+                pairs, 1, middle_x.data, stream);
         }
         gguf::moe_matrix_product(down_t, down_table, split.matrix, active, pairs, true,
                                  middle_x.data, down_p, stream);
@@ -464,8 +469,9 @@ void latent_decode(const GgufLatentStage& stage, const gguf::MoeRouting& routing
     if (matrix_capable(tokens, banks.decode, kHidden, L, false)) {
         Tensor x = workspace.alloc(
             DType::U8, {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(L, columns))});
-        gguf::quantize_moe_matrix_activation_f32(decode, stage.encoded, L, routing, columns,
-                                                 nullptr, nullptr, x.data, stream);
+        gguf::quantize_moe_matrix_activation_f32(
+            gguf::moe_matrix_activation(decode, L, banks.decode.a4), stage.encoded, routing,
+            columns, nullptr, nullptr, x.data, stream);
         Tensor rows = workspace.alloc(DType::FP32, {kHidden, columns});
         gguf::moe_matrix_product(decode, u_table, routing, active, columns, false, x.data,
                                  static_cast<float*>(rows.data), stream);

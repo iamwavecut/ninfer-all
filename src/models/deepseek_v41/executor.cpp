@@ -2555,7 +2555,7 @@ struct Executor::Impl {
                    gguf::moe_vector_matrix_ratio(type, k, pairs, p.experts) <= 1.0) {
             return false;
         }
-        return gguf::moe_matrix_supported(type, rows, k, true);
+        return gguf::moe_matrix_supported(type, rows, k, true, options.nvfp4_a4);
     }
 
     // Whether a call of t tokens runs block p's routed experts on the vector kernels into the exact
@@ -2646,8 +2646,9 @@ struct Executor::Impl {
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
         const auto [gate_up_aligned, down_aligned] = delivered_aligned16(p, from);
         const gguf::MoeTable gate_up{tables + 2 * n, p.gate_up_row_bytes, 2 * w, hidden,
-                                     gate_up_aligned};
-        const gguf::MoeTable down{tables + 3 * n, p.down_row_bytes, hidden, w, down_aligned};
+                                     gate_up_aligned, options.nvfp4_a4};
+        const gguf::MoeTable down{tables + 3 * n, p.down_row_bytes, hidden, w, down_aligned,
+                                  options.nvfp4_a4};
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
         auto* middle         = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
@@ -2688,8 +2689,9 @@ struct Executor::Impl {
         from.await(on);
         if (matrix_route(p, true, p.gate_up_type, 2 * w, hidden, t)) {
             void* act = take(gguf::moe_matrix_activation_bytes(hidden, pairs));
-            gguf::quantize_moe_matrix_activation(p.gate_up_type, xb, hidden, routing, pairs, k, act,
-                                                 on);
+            gguf::quantize_moe_matrix_activation(
+                gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), xb, routing,
+                pairs, k, act, on);
             gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, act,
                                      gu, on);
         } else {
@@ -2703,9 +2705,9 @@ struct Executor::Impl {
         auto* rows = static_cast<float*>(take(std::size_t(pairs) * hidden * 4));
         if (matrix_route(p, false, p.down_type, hidden, w, t)) {
             void* act = take(gguf::moe_matrix_activation_bytes(w, pairs));
-            kernels::clamped_swiglu_matrix(gu, pairs, w, config.swiglu_limit, scale, k,
-                                           gguf::moe_matrix_activation(p.down_type, w), routing,
-                                           act, on);
+            kernels::clamped_swiglu_matrix(
+                gu, pairs, w, config.swiglu_limit, scale, k,
+                gguf::moe_matrix_activation(p.down_type, w, options.nvfp4_a4), routing, act, on);
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         } else {
@@ -2868,8 +2870,9 @@ struct Executor::Impl {
         const auto [gate_up_aligned, down_aligned] =
             p.delivery_layer >= 0 ? delivered_aligned16(p, *delivery) : std::pair{false, false};
         const gguf::MoeTable gate_up{tables + 2 * e, p.gate_up_row_bytes, 2 * w, hidden,
-                                     gate_up_aligned};
-        const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, w, down_aligned};
+                                     gate_up_aligned, options.nvfp4_a4};
+        const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, w, down_aligned,
+                                  options.nvfp4_a4};
         const int max_active = std::min(pairs, e);
         auto* gu             = alloc<float>(std::size_t(pairs) * 2 * w);
         auto* middle         = alloc<__nv_bfloat16>(std::size_t(pairs) * w);
@@ -2927,8 +2930,9 @@ struct Executor::Impl {
         if (call) { delivery->await(stream); }
         if (matrix_route(p, true, p.gate_up_type, 2 * w, hidden, t)) {
             void* act = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(hidden, pairs)).data;
-            gguf::quantize_moe_matrix_activation(p.gate_up_type, xb, hidden, routing, pairs, k, act,
-                                                 stream);
+            gguf::quantize_moe_matrix_activation(
+                gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), xb, routing,
+                pairs, k, act, stream);
             gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, act,
                                      gu, stream);
         } else {
@@ -2942,9 +2946,10 @@ struct Executor::Impl {
         auto* rows = alloc<float>(std::size_t(pairs) * hidden);
         if (matrix_route(p, false, p.down_type, hidden, w, t)) {
             void* act = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(w, pairs)).data;
-            kernels::clamped_swiglu_matrix(gu, pairs, w, config.swiglu_limit, scale, k,
-                                           gguf::moe_matrix_activation(p.down_type, w), routing,
-                                           act, stream);
+            kernels::clamped_swiglu_matrix(
+                gu, pairs, w, config.swiglu_limit, scale, k,
+                gguf::moe_matrix_activation(p.down_type, w, options.nvfp4_a4), routing, act,
+                stream);
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      stream);
         } else {
