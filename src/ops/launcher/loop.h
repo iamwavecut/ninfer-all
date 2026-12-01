@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -33,6 +34,10 @@ void loop_mix_apply_launch(Tensor& x, const Tensor& u, std::int32_t rank_offset,
                            cudaStream_t stream);
 void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOmega& omega,
                            bool rms_match, cudaStream_t stream);
+// Bytes of loop_cd_logits' per-split statistics of `columns` columns (the adaptive form's).
+[[nodiscard]] std::size_t loop_cd_logits_partial_bytes(std::int32_t columns);
+void loop_cd_logits_launch(Tensor& z, const Tensor& reference, const LoopLaneOmega& omega,
+                           bool adaptive, std::int32_t domain, float* partial, cudaStream_t stream);
 
 void norm_reweight_launch(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,
                           bool unit_offset, Tensor& out, cudaStream_t stream);

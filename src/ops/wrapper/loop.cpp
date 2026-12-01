@@ -6,6 +6,7 @@
 #include "core/layout.h"
 #include "ops/launcher/loop.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -273,6 +274,39 @@ void loop_cd_hidden(Tensor& m, const Tensor& reference, const LoopLaneOmega& ome
             op, "rows must be a contiguous I32 tensor with a lane for every row of columns");
     if (m.ne[1] == 0) { return; }
     detail::loop_cd_hidden_launch(m, reference, omega, rms_match, stream);
+}
+
+std::size_t loop_cd_logits_workspace_bytes(std::int32_t columns) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(detail::loop_cd_logits_partial_bytes(std::max(columns, 1)));
+    return layout.peak_bytes(256);
+}
+
+void loop_cd_logits(Tensor& z, const Tensor& reference, const LoopLaneOmega& omega, bool adaptive,
+                    std::int32_t domain, WorkspaceArena& workspace, cudaStream_t stream) {
+    const char* op = "loop_cd_logits";
+    require(matrix(z, DType::BF16) && z.ne[0] > 0 && z.ne[1] >= 0, op,
+            "z must be a contiguous BF16 [V, T] tensor");
+    require(matrix(reference, DType::BF16) && reference.ne[0] == z.ne[0] &&
+                reference.ne[1] == z.ne[1] && reference.data != z.data,
+            op, "reference must be a contiguous BF16 [V, T] tensor apart from z");
+    require(domain > 0 && domain <= z.ne[0], op, "domain must lie in 1 .. V");
+    require(omega.lane_omega.data != nullptr && omega.lane_omega.dtype == DType::FP32 &&
+                omega.lane_omega.is_contiguous() && omega.lane_omega.numel() > 0,
+            op, "lane_omega must be a contiguous FP32 [lanes] tensor");
+    require(omega.row_width > 0, op, "row_width must be positive");
+    const std::int64_t rows = (std::int64_t(z.ne[1]) + omega.row_width - 1) / omega.row_width;
+    require(omega.rows.data != nullptr && omega.rows.dtype == DType::I32 &&
+                omega.rows.is_contiguous() && omega.rows.numel() >= rows,
+            op, "rows must be a contiguous I32 tensor with a lane for every row of columns");
+    if (z.ne[1] == 0) { return; }
+    auto scope     = workspace.scope();
+    float* partial = adaptive ? static_cast<float*>(
+                                    workspace
+                                        .alloc_bytes(detail::loop_cd_logits_partial_bytes(z.ne[1]))
+                                        .data)
+                              : nullptr;
+    detail::loop_cd_logits_launch(z, reference, omega, adaptive, domain, partial, stream);
 }
 
 void norm_reweight(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,

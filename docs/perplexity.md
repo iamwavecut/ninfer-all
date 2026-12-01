@@ -31,8 +31,10 @@ default without `--kv-dtype` (`mxfp8`) and quantizes the same eight full-attenti
 up to 256 tokens; `report.json` records the mode as `loop_kv`. A model with a
 [loop adapter](looped-qwen.md#running), its own or an overlay that `--loop-adapter` attaches, scores the
 adapter's passes and LoopCD unless `--loop-passes`, `--loop-cd-omega` or `--loop-cd-ref` say
-otherwise, as Inkling 2 scores [LoopCD-Hidden](inkling2.md#loopcd-hidden) with `--loop-cd-omega`;
-`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_omega` and `loop_cd_ref`. Flint
+otherwise, as Inkling 2 scores [LoopCD-Hidden](inkling2.md#loopcd-hidden) with `--loop-cd-omega` and
+[LoopCD-Logits](inkling2.md#loopcd-logits) with `--loop-cd-mode logits` or `adaptive` beside it;
+`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega` and
+`loop_cd_ref`. Flint
 scores its F16 cache without `--kv-dtype` (or with `bf16`) and quantizes its 14 full-attention
 blocks under `int8`, `rk8v4` or `rk4v4` ([Flint](flint.md#kv-cache)); DeepSeek-V4.1 keeps BF16 and
 scores it without `--kv-dtype` or with `--kv-dtype bf16`. DeepSeek-V4.1 reads every window from

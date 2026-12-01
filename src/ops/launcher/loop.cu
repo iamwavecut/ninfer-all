@@ -336,6 +336,26 @@ void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOme
     CUDA_CHECK(cudaGetLastError());
 }
 
+std::size_t loop_cd_logits_partial_bytes(std::int32_t columns) {
+    return static_cast<std::size_t>(columns) * kLoopCdSplits * sizeof(LoopCdTop2);
+}
+
+void loop_cd_logits_launch(Tensor& z, const Tensor& reference, const LoopLaneOmega& omega,
+                           bool adaptive, std::int32_t domain, float* partial,
+                           cudaStream_t stream) {
+    const dim3 grid(kLoopCdSplits, static_cast<unsigned>(z.ne[1]));
+    auto* stats = adaptive ? reinterpret_cast<LoopCdTop2*>(partial) : nullptr;
+    if (adaptive) {
+        loop_cd_stats_kernel<<<grid, kLoopCdThreads, 0, stream>>>(bf16(z), z.ne[0], domain, stats);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    loop_cd_apply_kernel<<<grid, kLoopCdThreads, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(z.data), bf16(reference), z.ne[0], f32(omega.lane_omega),
+        static_cast<std::int32_t>(omega.lane_omega.numel()),
+        static_cast<const std::int32_t*>(omega.rows.data), omega.row_width, stats);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void norm_reweight_launch(const Tensor& x, const Tensor& from_weight, const Tensor& to_weight,
                           bool unit_offset, Tensor& out, cudaStream_t stream) {
     const std::int64_t count = x.numel();

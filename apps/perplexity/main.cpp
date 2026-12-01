@@ -141,7 +141,8 @@ std::string usage_text() {
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
-           "       [--loop-cd-ref prev|first]   (LoopCD-Hidden scores every token)\n"
+           "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
+           "                                    (LoopCD scores every token)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
            "[--output "
            "<directory>]\n"
@@ -744,7 +745,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"loop_passes", options.loop_depth.passes},
           {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
                                                          : nlohmann::json("auto")},
-          {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)}}},
+          {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)},
+          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},
