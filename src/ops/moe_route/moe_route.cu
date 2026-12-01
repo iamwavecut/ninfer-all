@@ -4,12 +4,13 @@
 // more than eight tokens, as cuBLAS tensor-core GEMMs with FP32 accumulation), then one warp per
 // token taking ten rounds of an arg-max over its logits that prefers the lower index on ties
 // (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
-// second step in the GEMV's last CTA instead of a launch of its own, with the same code. A call of
-// up to four tokens stages its inputs in shared memory.
+// second step in the GEMV's last CTA instead of a launch of its own, with the same code. On
+// Blackwell code a call of up to four tokens stages its inputs in shared memory.
 #include "ninfer/ops/moe_route.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
 
 #include <cublas_v2.h>
@@ -38,7 +39,8 @@ static_assert(kVectors % 32 == 0);
 // A call of at most this many tokens reads its inputs into shared memory once per CTA, before the
 // products: every row's warp then reads them there instead of from L2 in its product loop, where
 // each of the lane's ten steps waited on its own input loads. More tokens read them from L2: on an
-// RTX 5090 staging took 1.2 us off the GEMV's 5.5 at one token and added 0.5 us at eight.
+// RTX 5090 staging took 1.2 us off the GEMV's 5.5 at one token and added 0.5 us at eight. Ampere
+// code reads them from L2 at every width: on an RTX 3090 staging added 0.45-1.1 us at one to four.
 constexpr int kStagedTokens = 4;
 // The selection: one warp per token, sixteen logits per lane.
 constexpr int kSelectWarps   = 4;
@@ -358,8 +360,9 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                     static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
     // One column chunk with a counter: the GEMV's last CTA selects.
     const bool fused = done != nullptr && tokens <= kColumnChunk;
-    const bool staged = tokens <= kStagedTokens;
-    const auto gemv   = [&]<typename Input, bool Select>(const Input* x) {
+    const bool staged =
+        tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
+    const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
         auto* const kernel = staged ? moe_route_logits_kernel<Input, Select, true>
                                     : moe_route_logits_kernel<Input, Select, false>;
         kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done, ids_p,
