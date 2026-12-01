@@ -181,19 +181,30 @@ jobs:
           }
           $dependencyFamily = ''
           if (${{ inputs.shard }} -eq 0) { $dependencyFamily = 'vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}-${{ inputs.cuda }}' }
-          python .github/scripts/run-cached-build.py --deadline-env BUILD_DEADLINE `
-            --checkpoint-directory ~/AppData/Local/vcpkg/archives `
-            --checkpoint-family "$dependencyFamily" `
-            --log build-release/configure.log -- cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
-            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
-            "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHS" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
-            -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PRUNE_PTX=ON -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
-            -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
-          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          # vcpkg downloads its own CMake and Ninja from GitHub's releases while it configures and does
+          # not retry an HTTP error (ninja-win.zip, 2026-12-01): a configure whose log names a failed
+          # download runs again, 30 s and then 120 s later.
+          foreach ($attempt in 0..2) {
+            python .github/scripts/run-cached-build.py --deadline-env BUILD_DEADLINE `
+              --checkpoint-directory ~/AppData/Local/vcpkg/archives `
+              --checkpoint-family "$dependencyFamily" `
+              --log build-release/configure.log -- cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release `
+              "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
+              -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
+              "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHS" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+              -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
+              -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PRUNE_PTX=ON -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
+              -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
+            if ($LASTEXITCODE -eq 0) { break }
+            $download = Select-String -Path build-release/configure.log -Quiet `
+              -Pattern 'curl operation failed|failed to download'
+            if ($attempt -eq 2 -or -not $download) { throw 'CMake configure failed' }
+            $delay = @(30, 120)[$attempt]
+            Write-Host "CMake configure failed on a download; retrying in $delay s"
+            Start-Sleep -Seconds $delay
+          }
       # Keep completed vcpkg packages even if configuration or NInfer compilation fails.
       - name: Save completed vcpkg packages to HF
         if: always() && inputs.shard == 0 && steps.configure.outcome != 'skipped' && steps.dependency-cache.outcome == 'success'
