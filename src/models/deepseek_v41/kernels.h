@@ -28,6 +28,7 @@
 #include <cstring>
 
 #include "core/expert_route_bias.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 namespace ninfer::models::deepseek_v41::kernels {
 
@@ -281,6 +282,13 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
                     cudaStream_t stream);
+// The same middles of `pairs` rows (x_stride = 2 width, per_token pairs a token) as the down
+// product's matrix activation `out` of plan `plan` (gguf::moe_matrix_activation of the down type
+// over width): the bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s
+// order.
+void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
+                           int per_token, const ops::gguf::MoeMatrixActivation& plan,
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].

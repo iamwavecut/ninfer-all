@@ -5,6 +5,7 @@
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -1277,6 +1278,30 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
         __float2bfloat16(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
 }
 
+// clamped_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
+// quantize_moe_glu_activation.
+struct ClampedSwigluMiddle {
+    const float* __restrict__ x;
+    int width;
+    float limit;
+    const float* __restrict__ scale;
+    int per_token;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float sc  = scale != nullptr ? scale[p / per_token] : 1.0f;
+        const float* row = x + std::int64_t(p) * 2 * width;
+        const float4 g4  = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(row + width + i0);
+        const auto one   = [this, sc](float a, float b) {
+            const float g = bf16r(a * sc);
+            const float u = bf16r(b * sc);
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(fminf(g, limit)) *
+                                                     fminf(fmaxf(u, -limit), limit)));
+        };
+        return make_float4(one(g4.x, u4.x), one(g4.y, u4.y), one(g4.z, u4.z), one(g4.w, u4.w));
+    }
+};
+
 __global__ void moe_combine_kernel(MoeCombineArgs a) {
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1776,6 +1801,18 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
     clamped_swiglu_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
         x, x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
     check_launch("clamped_swiglu");
+}
+
+void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
+                           int per_token, const ops::gguf::MoeMatrixActivation& plan,
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || plan.k != width) {
+        throw std::invalid_argument("deepseek_v41 clamped_swiglu_matrix: whole 32-value groups");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(
+        plan, routing, pairs,
+        ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
 }
 
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,

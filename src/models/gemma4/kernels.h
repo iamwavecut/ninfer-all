@@ -5,6 +5,7 @@
 
 #include "core/expert_route_bias.h"
 #include "models/gemma4/kv_format.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -246,6 +247,11 @@ void route_select(const float* x, int hidden, int tokens, const float* router,
 
 // out[p][r] = bf16(gelu_tanh(x[p][r]) * x[p][width + r]) for pairs p of [2 * width] FP32 rows.
 void geglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, cudaStream_t stream);
+// The same middles as the down product's matrix activation `out` of plan `plan`
+// (gguf::moe_matrix_activation of the down type over width): the bytes
+// gguf::quantize_moe_matrix_activation writes from geglu_rows's output in `routing`'s order.
+void geglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                  const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // sums[i] += products[i] for i < n when *flag is nonzero: the 2^-32 fixed-point sums of the
 // routed experts the CPU computed for a call (ExpertDelivery), added as the expert kernels add

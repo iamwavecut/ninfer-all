@@ -2700,15 +2700,17 @@ struct Executor::Impl {
             gguf::moe_vector_product(p.gate_up_type, gate_up, routing, max_active, k, k, act, t,
                                      out, 8, on);
         }
-        kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w, on);
         auto* rows = static_cast<float*>(take(std::size_t(pairs) * hidden * 4));
         if (matrix_route(p, false, p.down_type, hidden, w, t)) {
             void* act = take(gguf::moe_matrix_activation_bytes(w, pairs));
-            gguf::quantize_moe_matrix_activation(p.down_type, middle, w, routing, pairs, 1, act,
-                                                 on);
+            kernels::clamped_swiglu_matrix(gu, pairs, w, config.swiglu_limit, scale, k,
+                                           gguf::moe_matrix_activation(p.down_type, w), routing,
+                                           act, on);
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         } else {
+            kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
+                                    on);
             void* act = take(gguf::vector_activation_bytes(w, pairs));
             gguf::quantize_vector_activation(middle, w, pairs, nullptr, act, on);
             gguf::MoeOutput out;
@@ -2937,16 +2939,17 @@ struct Executor::Impl {
             gguf::moe_vector_product(p.gate_up_type, gate_up, routing, max_active, k, k, act, t, out,
                                      8, stream);
         }
-        kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
-                                stream);
         auto* rows = alloc<float>(std::size_t(pairs) * hidden);
         if (matrix_route(p, false, p.down_type, hidden, w, t)) {
             void* act = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(w, pairs)).data;
-            gguf::quantize_moe_matrix_activation(p.down_type, middle, w, routing, pairs, 1, act,
-                                                 stream);
+            kernels::clamped_swiglu_matrix(gu, pairs, w, config.swiglu_limit, scale, k,
+                                           gguf::moe_matrix_activation(p.down_type, w), routing,
+                                           act, stream);
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      stream);
         } else {
+            kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
+                                    stream);
             void* act = workspace->alloc_bytes(gguf::vector_activation_bytes(w, pairs)).data;
             gguf::quantize_vector_activation(middle, w, pairs, nullptr, act, stream);
             gguf::MoeOutput out;

@@ -1592,10 +1592,9 @@ struct Executor::Impl {
         auto* gu = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true,
                                  rows_act, gu, on);
-        kernels::geglu_rows(gu, pairs, width, middle, on);
         void* act2 = space.alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
-                                             on);
+        kernels::geglu_matrix(gu, pairs, width, gguf::moe_matrix_activation(p.down_type, width),
+                              routing, act2, on);
         auto* rows = static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * hidden * 4).data);
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,
                                  on);
@@ -2090,10 +2089,9 @@ struct Executor::Impl {
             workspace->alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
         gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, rows_act,
                                  gu, stream);
-        kernels::geglu_rows(gu, pairs, width, middle, stream);
         void* act2 = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(width, pairs)).data;
-        gguf::quantize_moe_matrix_activation(p.down_type, middle, width, routing, pairs, 1, act2,
-                                             stream);
+        kernels::geglu_matrix(gu, pairs, width, gguf::moe_matrix_activation(p.down_type, width),
+                              routing, act2, stream);
         auto* rows = static_cast<float*>(
             workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
         gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act2, rows,

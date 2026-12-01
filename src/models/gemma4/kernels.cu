@@ -5,6 +5,7 @@
 #include "models/gemma4/kv_codec.cuh"
 #include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1301,6 +1302,22 @@ __global__ void geglu_rows_kernel(const float* __restrict__ x, int pairs, int wi
     out[i]               = __float2bfloat16(gelu_tanh(row[r]) * row[width + r]);
 }
 
+// geglu_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
+struct GegluMiddle {
+    const float* __restrict__ x;
+    int width;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float* row = x + std::int64_t(p) * 2 * width;
+        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        const auto one   = [](float a, float b) {
+            return __bfloat162float(__float2bfloat16(gelu_tanh(a) * b));
+        };
+        return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+    }
+};
+
 // Every operand is loaded before the first reduction, as in attn_residual_kernel.
 template <int N>
 __launch_bounds__(kRowThreads) __global__ void ffn_combine_kernel(FfnCombineArgs a) {
@@ -1692,6 +1709,15 @@ void geglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, cudaSt
     ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, geglu_rows_kernel, x, pairs, width,
                              out);
     check_launch("geglu_rows");
+}
+
+void geglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                  const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || plan.k != width) {
+        throw std::invalid_argument("gemma4 geglu_matrix: whole 32-value groups of the plan's K");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(plan, routing, pairs, GegluMiddle{x, width}, out, stream);
 }
 
 void ffn_combine(const FfnCombineArgs& args, cudaStream_t stream) {
