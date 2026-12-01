@@ -2014,7 +2014,10 @@ int main() {
         gemm_batch_case(32, 77, kHidden, 2, rng);
         control_case(1, 3, rng);
         control_case(3, 7, rng);
+        control_case(2, 41, rng);
+        control_case(2, 97, rng);
         control_down_case(1, 37, rng);
+        control_down_case(2, 97, rng);
         control_down_case(3, 300, rng);
         loop_contrast_case(1, 1, 0.3f, rng);
         loop_contrast_case(1, 37, 0.3f, rng);

@@ -577,8 +577,15 @@ __global__ void __launch_bounds__(kGemvThreads)
 
 // ---- Loop controllers ---------------------------------------------------------------------------
 
-// Block (t, input): [rms(x); rms(message)] into concat, their scales into scales.
-__global__ void __launch_bounds__(kRowBlock) control_inputs_kernel(ControlInputs a) {
+// Rows a controller-input block normalizes, a warp each, in calls past kControlWarpRows rows.
+constexpr int kControlRowWarps = 4;
+constexpr int kControlWarpRows = 64;
+// Loads of x and of the message a lane issues before their squares.
+constexpr int kControlAhead = 6;
+
+// Block (t, input): [rms(x); rms(message)] into concat, their scales into scales; the rows of a
+// decode or verification call (up to kControlWarpRows), each over the whole block.
+__global__ void __launch_bounds__(kRowBlock) control_inputs_row_kernel(ControlInputs a) {
     ninfer::pdl::arch_enter_glue();
     const int t = blockIdx.x, c = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
     const std::int64_t row = std::int64_t(t) * a.hidden;
@@ -599,6 +606,52 @@ __global__ void __launch_bounds__(kRowBlock) control_inputs_kernel(ControlInputs
     float* out = a.concat + at * 2 * a.hidden;
     reinterpret_cast<float4*>(out)[i]            = scale4(x, sx);
     reinterpret_cast<float4*>(out + a.hidden)[i] = scale4(m, sm);
+}
+
+// Warp w of block (b, input): row kControlRowWarps b + w, lane l its quads l, l + 32, ...; the
+// rows of a call past kControlWarpRows. A warp a row keeps many rows' loads in flight where a
+// block a row waited on its barriers (prompts 1-2% faster on an RTX 5090 and an RTX 3090), and a
+// decode call's single row is slower that way (2.5-3.1% on the RTX 5090).
+__global__ void __launch_bounds__(32 * kControlRowWarps) control_inputs_kernel(ControlInputs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int lane = int(threadIdx.x) & 31, c = int(blockIdx.y);
+    const int t    = int(blockIdx.x) * kControlRowWarps + (int(threadIdx.x) >> 5);
+    if (t >= a.tokens) { return; }
+    const int quads        = a.hidden >> 2;
+    const std::int64_t row = std::int64_t(t) * a.hidden;
+    const float* x         = a.x[c] + row;
+    const float* m         = a.message[c] + row;
+    float sx = 0.0f, sm = 0.0f;
+    for (int q0 = lane; q0 < quads; q0 += 32 * kControlAhead) {
+        float4 xv[kControlAhead], mv[kControlAhead];
+#pragma unroll
+        for (int u = 0; u < kControlAhead; ++u) {
+            if (q0 + 32 * u < quads) {
+                xv[u] = ld4(x, q0 + 32 * u);
+                mv[u] = ld4(m, q0 + 32 * u);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < kControlAhead; ++u) {
+            if (q0 + 32 * u < quads) {
+                sx += dot4(xv[u], xv[u]);
+                sm += dot4(mv[u], mv[u]);
+            }
+        }
+    }
+    sx = rsqrtf(warp_sum(sx) / float(a.hidden) + kMixEps);
+    sm = rsqrtf(warp_sum(sm) / float(a.hidden) + kMixEps);
+    const std::int64_t at = std::int64_t(c) * a.tokens + t;
+    if (a.scales != nullptr && lane == 0) {
+        a.scales[2 * at]     = sx;
+        a.scales[2 * at + 1] = sm;
+    }
+    if (a.concat == nullptr) { return; }
+    float* out = a.concat + at * 2 * a.hidden;
+    for (int q = lane; q < quads; q += 32) {
+        reinterpret_cast<float4*>(out)[q]            = scale4(ld4(x, q), sx);
+        reinterpret_cast<float4*>(out + a.hidden)[q] = scale4(ld4(m, q), sm);
+    }
 }
 
 // Block (t, input).
@@ -3263,8 +3316,14 @@ void gemm_f32_batch(int m, int n, int k, const GemvBatch& batch, float* split,
 
 void control_inputs(const ControlInputs& args, cudaStream_t stream) {
     if (args.count <= 0 || args.tokens <= 0) { return; }
-    ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
-                             control_inputs_kernel, args);
+    if (args.tokens <= kControlWarpRows) {
+        ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
+                                 control_inputs_row_kernel, args);
+    } else {
+        row_threads(args.hidden);
+        ninfer::pdl::launch_arch(dim3(blocks_for(args.tokens, kControlRowWarps), unsigned(args.count)),
+                                 32 * kControlRowWarps, 0, stream, control_inputs_kernel, args);
+    }
     check_launch("control_inputs");
 }
 
