@@ -371,6 +371,10 @@ void media_cache_test(const char* artifact) {
         report("again", again);
         check(again.reused_prompt_tokens > 0 && again.timings.vision_seconds == 0.0,
               "the same turn resumes from its own closure");
+        // Another prompt takes the sequence, which keeps the turn's closure in the store for the
+        // restarted Engine below: a prompt that continues the sequence's last one resumes there in
+        // place and stores no image of the closure it passes.
+        (void)engine.generate(engine.prepare_tokens(tokens(64, 5)), r);
         const auto third =
             engine.generate(engine.prepare(media_conversation({a, {}, b}, {first, second})), r);
         report("third", third);
