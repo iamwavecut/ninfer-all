@@ -39,7 +39,9 @@ The model runs with up to 64 concurrent requests, a context cache of prompt pref
 output, images and video through its Vision tower (`--vision`, from an artifact converted with the
 tower), and MTP speculative decoding (`--spec mtp`). The three published NInfer models above now
 include Unsloth's shared-Q8_0 MTP block. The upstream GSQ-RCO GGUF sources omit it, so new
-conversions must supply it separately; see [MTP](#mtp-speculative-decoding).
+conversions must supply it separately; see [MTP](#mtp-speculative-decoding). `--loop-adapter`
+attaches Jason Titus's loop adapter, which runs layers 16-31 a second time a token
+([Looped Qwen3.8-Flash-Next](looped-qwen.md#looped-qwen38-flash-next)).
 
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
 `gguf_moe_matrix/<format>`, [device profiles](device-profiles.md#what-is-calibrated)) at every

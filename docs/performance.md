@@ -33,7 +33,7 @@ drafts with the tokens committed per verify round in brackets.
 | L40S | 48 GB | `89` | 350 W | [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF across cards](performance/gguf-cards-2026-11.md) |
 | A100-SXM4-80GB, A100-SXM4-40GB | 80 GB, 40 GB | `80` | 400 W | [GGUF across cards](performance/gguf-cards-2026-11.md), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
 | RTX 3090 Ti, two | 24 GB each | `86` | | [Flash-Next](qwen3-8-flash-next.md#measurements) |
-| A40 | 48 GB | `86` | 300 W | [Flint](flint.md#measurements), [Edge0](edge0.md#measurements) |
+| A40 | 48 GB | `86` | 300 W | [Flint](flint.md#measurements), [Edge0](edge0.md#measurements), [Looped Flash-Next](looped-qwen.md#flash-next-measurements) |
 | RTX 3090 | 24 GB | `86` | 300 to 420 W by campaign | every page |
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](performance/small-cards-2026-10.md) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](performance/small-cards-2026-10.md) |
@@ -1179,6 +1179,23 @@ on an L40S and 2.6509 on the Tesla V100 (llama.cpp 2.6502); IQ3_S 2.1317 (llama.
 five 65,536-token windows of PG-19 on two RTX 5090s: 8.0834 against llama.cpp's 8.0802. Host and
 disk experts give the same perplexity on every card checked (2.6057 on the V100 over the first
 40 KB, 2.53655 on the TITAN RTX over the first 40,000 bytes of `wikitext/00.txt`, INT8 KV).
+
+## Looped Qwen3.8-Flash-Next
+
+Jason Titus's [loop adapter](looped-qwen.md#looped-qwen38-flash-next) (two passes over layers
+16-31) on the UD-IQ2_XS artifact, two A40 (300 W), December 2, 2026. CLI, 256 greedy tokens after a
+code prompt, decode in tok/s:
+
+| Configuration | `T = 1` | `T = 2` |
+|---|---:|---:|
+| Tensor parallelism over two, device experts | 85.0 | 58.6 |
+| Tensor parallelism, MTP 3 | 132.5 | 96.7 |
+| Tensor parallelism, DFlash2 4 | 131.8 | 98.7 |
+| Two pipeline stages, device experts | 67.9 | 48.0 |
+| One A40, host experts, DFlash2 4 | 115.3 | 90.8 |
+
+Perplexity, the reference slice, KV formats and memory are in
+[the guide's measurements](looped-qwen.md#flash-next-measurements).
 
 ## Edge0-145B and Edge0-120B
 

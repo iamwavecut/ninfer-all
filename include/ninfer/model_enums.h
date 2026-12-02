@@ -231,10 +231,10 @@ enum class LoopCdMode : std::uint8_t {
     Adaptive,
 };
 
-// How a Qwen3.5-core model with a loop adapter runs it: the adapter, passes over its core layers
-// and LoopCD's form, weight and reference. Unset values take the artifact's (--loop-adapter,
-// --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref). Inkling 2 takes the LoopCD
-// values only: unset, it runs without LoopCD, and Artifact names its first pass.
+// How a Qwen3.5-core or Qwen3.8-Flash-Next model with a loop adapter runs it: the adapter, passes
+// over its core layers and LoopCD's form, weight and reference. Unset values take the artifact's
+// (--loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega, --loop-cd-ref). Inkling 2 takes
+// the LoopCD values only: unset, it runs without LoopCD, and Artifact names its first pass.
 struct LoopDepthOptions {
     // A loop adapter overlay (docs/looped-qwen.md): an artifact of a `loop` component, and
     // optionally an `mtp` head, that the engine attaches to the model's artifact; its components

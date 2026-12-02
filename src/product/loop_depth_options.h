@@ -1,8 +1,8 @@
 #pragma once
 
 // --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega and --loop-cd-ref, which ninfer,
-// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core model runs and how,
-// and LoopCD on Inkling 2's looped core (LoopDepthOptions).
+// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core or Qwen3.8-Flash-Next
+// model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
