@@ -291,8 +291,8 @@ def moe(ckpt, layer, m, lora=None):
                 gu = gate_up @ m[t]
                 out[t] += weights[order.index(e)] * (
                     down @ (torch.nn.functional.silu(gu[:width]) * gu[width:]))
-    sp = "mlp.shared_expert."
-    project = lambda n, x: plus(x @ w(sp + n + ".weight").T, lora, sp + n, x)
+    sp = "shared_expert."
+    project = lambda n, x: plus(x @ w(sp + n + ".weight").T, lora, "mlp." + sp + n, x)
     middle = torch.nn.functional.silu(project("gate_proj", m)) * project("up_proj", m)
     return out + shared_gate[:, None] * project("down_proj", middle)
 

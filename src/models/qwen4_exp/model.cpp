@@ -747,6 +747,34 @@ void bind_shared_run(Bindings& b, const TextConfig& c, const std::string& p,
     }
 }
 
+// A loop adapter fits the model it was trained on: an overlay made for another stack width, or
+// one whose router updates score all 512 experts on an expert-pruned build, binds none of its
+// matrices there.
+void check_loop_geometry(const artifact::Binder& binder, const TextConfig& c) {
+    const LoopConfig& loop = *c.loop;
+    const auto& bindings   = binder.reader().directory().bindings;
+    const auto elements    = [&](const std::string& name) -> std::uint64_t {
+        const auto found = bindings.find("loop/" + name);
+        return found == bindings.end() ? 0 : found->second.elements;
+    };
+    const std::uint64_t width = std::uint64_t(c.hc_count) * c.hidden_size;
+    if (const std::uint64_t stored = elements("entry/state_norm"); stored != width) {
+        throw artifact::ArtifactError("the loop adapter's hyper-connection stack is " +
+                                      std::to_string(stored) + " values wide; this model's is " +
+                                      std::to_string(width));
+    }
+    for (std::uint32_t layer = loop.core_begin; layer < loop.coda_end; ++layer) {
+        const std::uint64_t rank = loop.core(layer) ? loop.router_rank : loop.coda_router_rank;
+        const std::uint64_t up =
+            elements("layers/" + std::to_string(layer) + "/moe/router_lora/up");
+        if (rank == 0 || up == 0 || up == rank * c.num_experts) { continue; }
+        throw artifact::ArtifactError(
+            "the loop adapter's router updates score " + std::to_string(up / rank) +
+            " experts a layer; this model routes " + std::to_string(c.num_experts) +
+            " (an adapter trained on the full model does not fit an expert-pruned build)");
+    }
+}
+
 // The loop adapter's parameters under loop/ (tools/convert/loop_adapter.py), every update the
 // artifact stores. With a tensor-parallel `share`, rank `rank`'s copy: each update's rows of the
 // outputs the rank projects (its Gated DeltaNet heads' q/k/v, z, a and b rows, its query, gate,
@@ -755,6 +783,7 @@ void bind_shared_run(Bindings& b, const TextConfig& c, const std::string& p,
 // whole. A rank without KV heads binds no attention updates.
 LoopWeights bind_loop(Bindings& b, const TextConfig& c, std::size_t rank = 0,
                       const TensorShare* share = nullptr) {
+    check_loop_geometry(b.binder, c);
     const LoopConfig& loop = *c.loop;
     const std::uint64_t h = c.hidden_size, slots = loop.gate_slots;
     const std::uint64_t width = std::uint64_t(c.hc_count) * h;
