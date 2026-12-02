@@ -73,6 +73,38 @@ struct LowRankPlain {
     __device__ __forceinline__ const LowRankPlain& bind(int) const { return *this; }
 };
 
+// Columns `stride` elements apart: input k of column t at x[t * stride + k] (k a multiple of four in
+// load4, and the stride even).
+struct LowRankStrided {
+    const __nv_bfloat16* x;
+    std::int64_t stride;
+    __device__ __forceinline__ float operator()(std::int32_t k, std::int32_t t) const {
+        return __bfloat162float(x[static_cast<std::size_t>(t) * stride + k]);
+    }
+    __device__ __forceinline__ void load4(std::int32_t k, std::int32_t t, float (&v)[4]) const {
+        const auto* pair = reinterpret_cast<const __nv_bfloat162*>(
+            x + static_cast<std::size_t>(t) * stride + k);
+        const float2 low  = __bfloat1622float2(pair[0]);
+        const float2 high = __bfloat1622float2(pair[1]);
+        v[0]              = low.x;
+        v[1]              = low.y;
+        v[2]              = high.x;
+        v[3]              = high.y;
+    }
+    __device__ __forceinline__ const LowRankStrided& bind(int) const { return *this; }
+};
+
+// The groups of a grouped input (lowrank_project_groups): down matrix g reads group g's columns,
+// which start `group_stride` elements after group g - 1's and lie `column_stride` apart.
+struct LowRankGroups {
+    const __nv_bfloat16* x;
+    std::int64_t group_stride;
+    std::int64_t column_stride;
+    __device__ __forceinline__ LowRankStrided bind(int matrix) const {
+        return {x + static_cast<std::int64_t>(matrix) * group_stride, column_stride};
+    }
+};
+
 // One or two BF16 sources, each scaled by a per-input weight and a per-column factor: input k of
 // the concatenation [first; second].
 struct LowRankScaled {
@@ -1033,6 +1065,132 @@ __launch_bounds__(kLowRankThreads) __global__ void loop_stack_entry_finalize_wid
         out[index] = loop_stack_entry_value(anchor, previous,
                                             stats + static_cast<std::size_t>(t) * 3 * streams,
                                             index, stream, streams, ws, gs, gm, delta[c]);
+    }
+}
+
+// ---- The stream form of the entry (loop_stream_entry) ------------------------------------------
+//
+// Every stream of the stack is a column of its own: the stack [W, T] read as [H, S T], stream s of
+// token t at column c = t S + s. The streams share one projection; the gates keep a row of H per
+// stream, row (c % S) H + i of column c.
+
+// stats[c] = {1 / rms(m), 1 / rms(a), rms(a) / rms(ns) (RmsMatch) or rms(a)} of stream column c.
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_stream_entry_stats_kernel(
+    const float* __restrict__ anchor, const float* __restrict__ previous, std::int32_t hidden,
+    bool rms_match, float* __restrict__ stats) {
+    __shared__ float partial[kLoopColumnThreads / kWarpSize][2];
+    const std::size_t column = static_cast<std::size_t>(blockIdx.x) * hidden;
+    float sums[2]            = {0.0F, 0.0F};
+    for (int i = static_cast<int>(threadIdx.x); i < hidden; i += kLoopColumnThreads) {
+        const float m = previous[column + i];
+        const float a = anchor[column + i];
+        sums[0] += m * m;
+        sums[1] += a * a;
+    }
+    loop_block_sums<2>(sums, partial);
+    if (threadIdx.x == 0) {
+        const float n         = static_cast<float>(hidden);
+        const float inverse_s = 1.0F / sqrtf(sums[0] / n + kLoopStackEps);
+        const float rms_a     = sqrtf(sums[1] / n + kLoopStackEps);
+        float* out            = stats + static_cast<std::size_t>(blockIdx.x) * 3;
+        out[0]                = inverse_s;
+        out[1]                = 1.0F / rms_a;
+        out[2] = rms_match ? rms_a / sqrtf(sums[0] / n * inverse_s * inverse_s + kLoopStackEps)
+                           : rms_a;
+    }
+}
+
+// [ns; na] of a stream column: its previous and anchor values scaled by the column's statistics.
+struct LowRankStreamColumns {
+    const float* previous;
+    const float* anchor;
+    const float* stats;
+    std::int32_t hidden;
+    __device__ __forceinline__ float operator()(std::int32_t k, std::int32_t t) const {
+        const std::size_t column = static_cast<std::size_t>(t) * hidden;
+        const float* factors     = stats + static_cast<std::size_t>(t) * 3;
+        return k < hidden ? previous[column + k] * factors[0]
+                          : anchor[column + (k - hidden)] * factors[1];
+    }
+    // Inputs k..k+3 (k a multiple of four, and H too: one half of the concatenation).
+    __device__ __forceinline__ void load4(std::int32_t k, std::int32_t t, float (&v)[4]) const {
+        const std::size_t column = static_cast<std::size_t>(t) * hidden;
+        const bool own           = k < hidden;
+        const float4 x = *reinterpret_cast<const float4*>((own ? previous : anchor) + column +
+                                                          (own ? k : k - hidden));
+        const float f  = stats[static_cast<std::size_t>(t) * 3 + (own ? 0 : 1)];
+        v[0]           = x.x * f;
+        v[1]           = x.y * f;
+        v[2]           = x.z * f;
+        v[3]           = x.w * f;
+    }
+    __device__ __forceinline__ const LowRankStreamColumns& bind(int) const { return *this; }
+};
+
+// out = a + tanh(gs) (s_hat - a) + gm delta for row i of stream column c, its gates the stream's.
+__device__ __forceinline__ float loop_stream_entry_value(
+    const float* __restrict__ anchor, const float* __restrict__ previous, const float* column,
+    std::size_t index, LoopGatePointers state_gate, LoopGatePointers mix_gate, std::int32_t gate,
+    float delta) {
+    const float gs    = tanhf(loop_gate_value(state_gate.base, state_gate.pass,
+                                              state_gate.remaining, gate));
+    const float gm    = loop_gate_value(mix_gate.base, mix_gate.pass, mix_gate.remaining, gate);
+    const float a     = anchor[index];
+    const float s_hat = previous[index] * column[0] * column[2];
+    return a + gs * (s_hat - a) + gm * delta;
+}
+
+template <int Lanes>
+__launch_bounds__(kLowRankThreads) __global__ void loop_stream_entry_finalize_kernel(
+    const float* __restrict__ anchor, const float* __restrict__ previous,
+    const float* __restrict__ stats, const float* __restrict__ u, const float* __restrict__ up,
+    LoopGatePointers state_gate, LoopGatePointers mix_gate, std::int32_t hidden,
+    std::int32_t streams, std::int32_t rank, std::int32_t columns, float* __restrict__ out) {
+    __shared__ float u_tile[kLoopMaximumRank][kLoopExpandColumns];
+    const int t0 = static_cast<int>(blockIdx.y) * kLoopExpandColumns;
+    loop_u_tile(u, rank, 0, rank, columns, t0, u_tile);
+    __syncthreads();
+    constexpr int Rows = kLowRankThreads / Lanes;
+    const int lane     = static_cast<int>(threadIdx.x) % Lanes;
+    const int i = static_cast<int>(blockIdx.x) * Rows + static_cast<int>(threadIdx.x) / Lanes;
+    float delta[kLoopExpandColumns];
+    loop_lane_delta<Lanes>(up, rank, i, i < hidden, lane, u_tile, delta);
+    if (i >= hidden || lane != 0) { return; }
+#pragma unroll
+    for (int c = 0; c < kLoopExpandColumns; ++c) {
+        const int t = t0 + c;
+        if (t >= columns) { continue; }
+        const std::size_t index = static_cast<std::size_t>(t) * hidden + i;
+        out[index] = loop_stream_entry_value(anchor, previous,
+                                             stats + static_cast<std::size_t>(t) * 3, index,
+                                             state_gate, mix_gate, (t % streams) * hidden + i,
+                                             delta[c]);
+    }
+}
+
+__launch_bounds__(kLowRankThreads) __global__ void loop_stream_entry_finalize_wide_kernel(
+    const float* __restrict__ anchor, const float* __restrict__ previous,
+    const float* __restrict__ stats, const float* __restrict__ u, const float* __restrict__ up,
+    LoopGatePointers state_gate, LoopGatePointers mix_gate, std::int32_t hidden,
+    std::int32_t streams, std::int32_t rank, std::int32_t columns, float* __restrict__ out) {
+    __shared__ __align__(16) float tile[kLoopMaximumRank * kWideExpandPitch];
+    const int t0 = static_cast<int>(blockIdx.y) * kWideExpandColumns;
+    wide_gated_tile(u, rank, 0, nullptr, nullptr, 1.0F, rank, columns, t0, tile);
+    __syncthreads();
+    const int i  = static_cast<int>(blockIdx.x) * kWideExpandRows + wide_row();
+    const int c0 = wide_column();
+    float delta[8];
+    wide_delta(up, rank, i, i < hidden, c0, tile, delta);
+    if (i >= hidden) { return; }
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int t = t0 + c0 + c;
+        if (t >= columns) { continue; }
+        const std::size_t index = static_cast<std::size_t>(t) * hidden + i;
+        out[index] = loop_stream_entry_value(anchor, previous,
+                                             stats + static_cast<std::size_t>(t) * 3, index,
+                                             state_gate, mix_gate, (t % streams) * hidden + i,
+                                             delta[c]);
     }
 }
 

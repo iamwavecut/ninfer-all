@@ -35,6 +35,7 @@ from .flint import build_model as build_flint
 from .deepseek_v41 import ARCHITECTURES as DEEPSEEK_V41_ARCHITECTURES
 from .deepseek_v41 import RECIPES as DEEPSEEK_V41_RECIPES
 from .deepseek_v41 import GGUFShards
+from .deepseek_v41 import build_loop_overlay as build_deepseek_v41_loop_overlay
 from .deepseek_v41 import build_model as build_deepseek_v41
 from .inkling2 import ARCHITECTURES as INKLING2_ARCHITECTURES
 from .inkling2 import RECIPES as INKLING2_RECIPES
@@ -208,7 +209,8 @@ def main(argv=None):
         "beside text, or loop alone for a loop adapter overlay; "
         "for DeepSeek-V4.1 text,engram (the default), text or engram, and dspark (its drafter, from "
         "--source dspark=DRAFTER.gguf or an STQ pack directory) and vision (its tower, from "
-        "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text; "
+        "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text, or "
+        "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
         "from --source dflash=DIR and --source dspark=DIR) beside text",
@@ -241,6 +243,17 @@ def main(argv=None):
         "head) or pre_norm, the last layer's residual (a head calibrated on it, such as the "
         "Looped-Qwen3.8-27B release's)",
     )
+    parser.add_argument(
+        "--loop-passes", type=int, metavar="N",
+        help="a DeepSeek-V4.1 loop adapter overlay (--components loop): the passes the engine runs "
+        "by default (default 2, the release's)")
+    parser.add_argument(
+        "--loop-cd-omega", type=float, metavar="X",
+        help="a DeepSeek-V4.1 loop adapter overlay: its default LoopCD-Hidden weight (default 0; "
+        "the release recommends 0.3 for its r5a-000250 checkpoint on low-bit weights)")
+    parser.add_argument(
+        "--loop-cd-ref", choices=("prev", "first"),
+        help="a DeepSeek-V4.1 loop adapter overlay: its default LoopCD reference (default prev)")
     parser.add_argument("--ranking", type=Path, default=DEFAULT_RANKING)
     parser.add_argument("--name", help="public instance name saved in metadata")
     parser.add_argument("--out", type=Path, required=True)
@@ -273,6 +286,11 @@ def main(argv=None):
         architectures = base.config.get("architectures") or [None]
         if args.ngram_sha256 is not None and architectures[0] not in QWEN4_EXP_ARCHITECTURES:
             raise ValueError("--ngram-sha256 requires Qwen3.8-Flash-Next")
+        if (args.loop_passes or args.loop_cd_omega is not None or args.loop_cd_ref) and \
+                architectures[0] not in DEEPSEEK_V41_ARCHITECTURES:
+            raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a DeepSeek-V4.1 "
+                             "loop adapter overlay's defaults; a Qwen adapter's come from its "
+                             "metadata")
         if is_dspine(base.config):
             if (paths or overrides or args.layers or args.proposal
                     or (args.components or "dspine") != "dspine"):
@@ -302,6 +320,38 @@ def main(argv=None):
         flint = architectures[0] in FLINT_ARCHITECTURES
         if architectures[0] in DEEPSEEK_V41_ARCHITECTURES:
             components = tuple((args.components or "text,engram").split(","))
+            if components == ("loop",):
+                # A loop adapter overlay: kforge's sushi export of Looped DeepSeek-V4.1-Flash.
+                if set(paths) != {"loop"} or not Path(paths["loop"]).is_dir() or \
+                        args.recipe != "loop_adapter":
+                    raise ValueError("a DeepSeek-V4.1 loop adapter overlay converts with --recipe "
+                                     "loop_adapter --components loop --source loop=DIR, DIR the "
+                                     "export's loop.json, entry.safetensors, core/ and coda/")
+                from .loop_adapter import read_stream_adapter
+                adapter = read_stream_adapter(
+                    paths["loop"], lambda path: stack.enter_context(SafetensorsSource(path)))
+                model = build_deepseek_v41_loop_overlay(
+                    base, adapter, passes=2 if args.loop_passes is None else args.loop_passes,
+                    cd_omega=0.0 if args.loop_cd_omega is None else args.loop_cd_omega,
+                    cd_reference="first" if args.loop_cd_ref == "first" else "previous")
+                recipe = Recipe(model)
+                _function(args.recipe)(model, recipe, {"base": base})
+                report = convert(
+                    model, recipe, args.out, name=args.name,
+                    provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                                "sources": {"base": {"path": str(args.model)},
+                                            "loop": {"path": str(paths["loop"])}}},
+                    device=args.device, rows_per_chunk=args.rows_per_chunk,
+                    max_file_bytes=args.max_file_bytes,
+                    progress=lambda index, total, job: print(
+                        f"[{index+1}/{total}] {job.parameters[0]}: {job.spec.format} "
+                        f"{job.spec.shape}", flush=True))
+                print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} "
+                      f"files, {report['seconds']:.1f}s", flush=True)
+                return
+            if args.loop_passes or args.loop_cd_omega is not None or args.loop_cd_ref:
+                raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a "
+                                 "DeepSeek-V4.1 loop adapter overlay's defaults")
             if args.layers or "engram" not in paths or (
                     "text" in components and "gguf" not in paths) or (
                     ("dspark" in components) != ("dspark" in paths)) or (

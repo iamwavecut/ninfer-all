@@ -14,6 +14,8 @@ namespace ninfer::ops::detail {
 
 void lowrank_project_launch(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
                             cudaStream_t stream);
+void lowrank_project_groups_launch(const Tensor& x, LowRankGroupLayout layout,
+                                   std::span<const Tensor> downs, Tensor& u, cudaStream_t stream);
 void lowrank_expand_add_launch(const Tensor& u, std::span<const LowRankExpansion> expansions,
                                cudaStream_t stream);
 void lowrank_gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& u,
@@ -39,6 +41,10 @@ void loop_stack_entry_launch(const Tensor& anchor, const Tensor& previous, std::
                              const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
                              const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
                              float* stats, float* u, cudaStream_t stream);
+void loop_stream_entry_launch(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
+                              const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
+                              const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
+                              float* stats, float* u, cudaStream_t stream);
 void loop_stack_mix_project_launch(const Tensor& previous, std::int32_t streams,
                                    std::span<const LoopMixDown> mixers, Tensor& u, Tensor& stats,
                                    cudaStream_t stream);

@@ -102,9 +102,10 @@ def _blocks(generator, rows, columns, block_values, block_bytes, scale_bytes=2):
     return blocks.reshape(rows, -1)
 
 
-def _release(tmp_path, kv=None, offsets=None):
+def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
     """A three-block DeepSeek-V4.1 release (window-only, ratio 2, ratio 1; Engram in block 0): the
-    HF text files, a GGUF split in two shards and the Engram GGUF."""
+    HF text files, a GGUF split in two shards and the Engram GGUF. `ratios` gives other blocks
+    (their GGUF metadata from `kv`)."""
 
     hf = tmp_path / "hf"
     hf.mkdir()
@@ -154,7 +155,7 @@ def _release(tmp_path, kv=None, offsets=None):
     integers("engram_offsets.weight",
              np.array([offsets or [0, 5, 12, 23]], dtype="<i8"), TYPE_I64)
     mixes = (2 + HC) * HC
-    for i, ratio in enumerate(RATIOS):
+    for i, ratio in enumerate(ratios):
         g, shard = f"blk.{i}.", i % 2
         for site in ("attn", "ffn"):
             vector(g + f"hc_{site}_fn.weight", (mixes, HC * HIDDEN), shard=shard)
@@ -1072,3 +1073,193 @@ def test_the_image_routing_bias_source_follows_the_layout(tmp_path):
         with pytest.raises(ValueError, match="carries it"):
             deepseek_v41.build_model(base, gguf, components=("text", "vision"), vision=vision,
                                      bias_vl=bias_vl)
+
+
+# ---- Loop adapters (kforge's sushi export of Looped DeepSeek-V4.1-Flash) ---------------------
+
+# Five blocks: kv sources 1 and 2 (the candidate source), index sources 1, 2 and 3; the adapter's
+# core is block 3, its coda block 4, two trained passes over a rank-8 entry and rank-4 updates.
+LOOP_LAYERS = dict(num_hidden_layers=5, compress_ratios=[0, 2, 1, 1, 1, 0],
+                   index_source_layer_ids=[1, 2, 3])
+LOOP_RANK, ENTRY_RANK = 4, 8
+LOOP_TARGETS = ("shexp_w1", "shexp_w2", "shexp_w3", "wkv", "wo_a", "wo_b", "wq_a", "wq_b")
+
+
+def _loop_values(shape, seed):
+    import torch
+    count = int(np.prod(shape))
+    return ((torch.arange(count, dtype=torch.float32) * 0.31 + seed).sin() / 7).reshape(shape)
+
+
+def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=False,
+                 groups=GROUPS, sha=True):
+    """A sushi export of an adapter over the tiny model: its loop.json, entry and adapters."""
+    import hashlib
+    from safetensors.torch import save_file
+
+    root.mkdir(parents=True, exist_ok=True)
+    h, q = HIDDEN, HEADS * HEAD_DIM
+    entry = {}
+    for p in range(1, passes):
+        entry[f"entry.p{p}.gs"] = _loop_values((HC, h), p)
+        entry[f"entry.p{p}.gm"] = _loop_values((HC, h), p + 10)
+        entry[f"entry.p{p}.a"] = _loop_values((2 * h, ENTRY_RANK), p + 20)
+        entry[f"entry.p{p}.b"] = _loop_values((ENTRY_RANK, h), p + 30)
+    save_file(entry, root / "entry.safetensors")
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    shapes = {"wq_a": (h, Q_RANK), "wkv": (h, HEAD_DIM), "wq_b": (Q_RANK, q),
+              "wo_a": (q // GROUPS, O_RANK), "wo_b": (GROUPS * O_RANK, h),
+              "shexp_w1": (h, WIDTH), "shexp_w3": (h, WIDTH), "shexp_w2": (WIDTH, h)}
+    modules = {"wq_a": "attn.linears.wq_a", "wkv": "attn.linears.wkv",
+               "wq_b": "attn.linears.wq_b", "wo_a": "attn.linears.wo_a",
+               "wo_b": "attn.linears.wo_b", "shexp_w1": "ffn.shared_experts.w1",
+               "shexp_w3": "ffn.shared_experts.w3", "shexp_w2": "ffn.shared_experts.w2"}
+    adapters = {}
+    for region, layers in (("core", list(range(*core))), ("coda", list(coda))):
+        tensors, seed = {}, 100 if region == "core" else 200
+        for layer in layers:
+            for target in LOOP_TARGETS:
+                inputs, outputs = shapes[target]
+                keys = ([f"blocks.{layer}.{modules[target]}.g{g}" for g in range(groups)]
+                        if target == "wo_a" else [f"blocks.{layer}.{modules[target]}"])
+                for key in keys:
+                    seed += 1
+                    tensors[key + ".lora_a"] = _loop_values((inputs, LOOP_RANK), seed)
+                    tensors[key + ".lora_b"] = _loop_values((LOOP_RANK, outputs), seed + 0.5)
+        tensors.update((extra or {}).get(region, {}))
+        directory = root / region
+        directory.mkdir(exist_ok=True)
+        save_file(tensors, directory / "adapter.safetensors")
+        config = {"format": "exl3-mlx-deepseek-short-text-v1-wide1", "rank": LOOP_RANK,
+                  "alpha": 2.0 * LOOP_RANK, "adapter_layers": layers,
+                  "expert_adapter_layers": [], "activation_mode": "checkpoint",
+                  "targets": list(LOOP_TARGETS), "wo_a_groups": groups}
+        if sha:
+            config["adapter_sha256"] = digest(directory / "adapter.safetensors")
+        (directory / "adapter_config.json").write_text(json.dumps(config))
+        adapters[region] = {"layers": layers, "targets": list(LOOP_TARGETS)}
+    meta = {"format": "sushi-dsv41-loop-v1", "core": list(core), "coda": list(coda),
+            "passes": passes, "entry_rank": ENTRY_RANK, "hidden": HIDDEN, "hc_mult": HC,
+            "lora_rank": LOOP_RANK, "lora_scale": 2.0, "lora_round": "trainer",
+            "control": control, "adapters": adapters, "source": {"run": "tiny", "step": 1}}
+    if sha:
+        meta["entry_sha256"] = digest(root / "entry.safetensors")
+    (root / "loop.json").write_text(json.dumps(meta))
+    return root
+
+
+def _loop_overlay(tmp_path, export, **options):
+    from contextlib import ExitStack
+
+    from tools.convert.loop_adapter import read_stream_adapter
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    base_dir = tmp_path / "base"
+    base_dir.mkdir(exist_ok=True)
+    (base_dir / "config.json").write_text(json.dumps(_hf_config(**LOOP_LAYERS)))
+    stack = ExitStack()
+    base = stack.enter_context(SafetensorsSource(base_dir))
+    adapter = read_stream_adapter(export, lambda path: stack.enter_context(SafetensorsSource(path)))
+    model = deepseek_v41.build_loop_overlay(base, adapter, **options)
+    return model, stack
+
+
+def test_the_loop_export_becomes_an_overlay_of_transposed_fp32_tensors(tmp_path):
+    from safetensors.torch import load_file
+
+    export = _loop_export(tmp_path / "export")
+    model, stack = _loop_overlay(tmp_path, export, cd_omega=0.3)
+    with stack:
+        assert model.overlay and set(model.components) == {"loop"}
+        assert model.components["loop"]["target"] == "text"
+        assert model.components["loop"]["config"] == {
+            "architectures": ["DeepseekV41LoopAdapter"], "core_layers": [3, 4],
+            "coda_lora_layers": 1, "lora_rank": LOOP_RANK, "lora_alpha": 2.0 * LOOP_RANK,
+            "lora_targets": ["moe/shared_gate", "moe/shared_down", "moe/shared_up",
+                             "attention/kv", "attention/output_a", "attention/output_b",
+                             "attention/query_a", "attention/query_b"],
+            "entry_rank": ENTRY_RANK, "trained_passes": 3, "max_passes": 8, "passes": 2,
+            "loop_cd": {"omega": 0.3, "reference": "previous"},
+            "source": {"run": "tiny", "step": 1}}
+        values = {name: p.source.values() for name, p in model.parameters.items()}
+        assert all(p.direct_format == "fp32" and not p.inputs and p.residency == "loop"
+                   for p in model.parameters.values())
+        # Two entries of four tensors; two layers of seven updates and GROUPS output_a groups.
+        assert len(values) == 2 * 4 + 2 * 2 * (7 + GROUPS)
+        entry = load_file(export / "entry.safetensors")
+        core = load_file(export / "core" / "adapter.safetensors")
+        coda = load_file(export / "coda" / "adapter.safetensors")
+        assert np.array_equal(values["loop/entry/1/state_gate"].numpy(),
+                              entry["entry.p2.gs"].reshape(-1).numpy())
+        assert np.array_equal(values["loop/entry/0/down"].numpy(),
+                              entry["entry.p1.a"].T.reshape(-1).numpy())
+        assert np.array_equal(values["loop/entry/0/up"].numpy(),
+                              entry["entry.p1.b"].T.reshape(-1).numpy())
+        for name, source, key in (
+            ("loop/layers/3/attention/query_a_lora/down", core, "blocks.3.attn.linears.wq_a.lora_a"),
+            ("loop/layers/3/moe/shared_down_lora/up", core,
+             "blocks.3.ffn.shared_experts.w2.lora_b"),
+            ("loop/layers/4/attention/output_a_lora/1/down", coda,
+             "blocks.4.attn.linears.wo_a.g1.lora_a"),
+            ("loop/layers/4/attention/query_b_lora/up", coda, "blocks.4.attn.linears.wq_b.lora_b"),
+        ):
+            assert np.array_equal(values[name].numpy(), source[key].T.reshape(-1).numpy()), name
+        assert tuple(model.parameters["loop/layers/4/attention/output_b_lora/down"].shape) == (
+            LOOP_RANK, GROUPS * O_RANK)
+
+
+def test_the_loop_overlay_converts_into_an_artifact(tmp_path):
+    from tools.artifact.codecs.direct import decode_direct
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import binding_parts
+    from tools.convert.official_recipes import RECIPES
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+
+    export = _loop_export(tmp_path / "export")
+    model, stack = _loop_overlay(tmp_path, export)
+    output = tmp_path / "loop.ninfer"
+    with stack:
+        expected = model.parameters["loop/layers/3/attention/kv_lora/up"].source.values()
+        recipe = Recipe(model)
+        RECIPES["loop_adapter"](model, recipe, {})
+        convert(model, recipe, output, device="cpu", rows_per_chunk=4)
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        assert directory.metadata["overlay"] is True and set(directory.components) == {"loop"}
+        (parent, begin, end), = binding_parts(
+            directory.bindings["loop/layers/3/attention/kv_lora/up"], artifact.by_id)
+        obj = artifact.object(parent)
+        assert obj.format == "fp32"
+        value = decode_direct(artifact.read_object(obj.id), "fp32", obj.shape).flatten()
+        assert np.array_equal(value[begin:end].numpy(), expected.numpy())
+
+
+def test_loop_exports_the_engine_cannot_run_are_refused(tmp_path):
+    import torch
+
+    def refused(message, **export):
+        root = tmp_path / f"refused{len(list(tmp_path.iterdir()))}"
+        with pytest.raises(ValueError, match=message):
+            _, stack = _loop_overlay(tmp_path, _loop_export(root, **export))
+            stack.close()
+
+    # The core would write the compressed caches, or not select its own positions.
+    refused("must follow the blocks", core=(2, 3), coda=(3, 4))
+    refused("start at an index source", core=(4, 5), coda=())
+    refused("control export", control=True)
+    refused("wo_a groups", groups=GROUPS + 1)
+    refused("without a parameter", extra={"core": {"blocks.3.attn.extra.lora_a": torch.zeros(2)}})
+    root = _loop_export(tmp_path / "tampered")
+    with (root / "entry.safetensors").open("r+b") as stream:
+        stream.seek(-4, 2)
+        stream.write(b"\x00\x00\x80\x3f")
+    with pytest.raises(ValueError, match="SHA-256"):
+        _, stack = _loop_overlay(tmp_path, root)
+        stack.close()
+    with pytest.raises(ValueError, match="--loop-passes"):
+        _, stack = _loop_overlay(tmp_path, _loop_export(tmp_path / "passes"), passes=9)
+        stack.close()

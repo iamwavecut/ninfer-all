@@ -72,9 +72,35 @@ struct LayerWeights {
     std::optional<EngramWeights> engram;
 };
 
+// A loop adapter's parameters (TextConfig::loop), FP32 as stored (tools/convert/deepseek_v41.py
+// build_loop_overlay): per entry slot its gate rows over the streams ([hc * hidden] each) and the
+// projection every stream shares (down [rank, 2 hidden], up [hidden, rank]), and per block of the
+// core and coda the low-rank updates it adds (down [rank, inputs], up [outputs, rank]); the
+// grouped output projection's, one per group.
+struct LoopLoraWeights {
+    WeightId down, up;
+};
+
+struct LoopLayerWeights {
+    std::optional<LoopLoraWeights> query_a, kv, query_b, output_b, shared_gate, shared_up,
+        shared_down;
+    std::vector<LoopLoraWeights> output_a;
+};
+
+struct LoopEntryWeights {
+    WeightId state_gate, mix_gate, down, up;
+};
+
+struct LoopWeights {
+    std::vector<LoopEntryWeights> entries;
+    // Stored blocks [core_begin, coda_end).
+    std::vector<LoopLayerWeights> layers;
+};
+
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
     std::vector<LayerWeights> layers;
+    std::optional<LoopWeights> loop;
 };
 
 // An STQ matrix (ops/linear/stq): its trellis words (UINT16 [in/16][out/16][words]), input signs
@@ -146,6 +172,8 @@ struct LoadOptions {
     // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
     // rank 0, the head's device; empty for none. It excludes the DSpark drafter.
     std::filesystem::path dspine;
+    // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
+    LoopDepthOptions loop_depth;
 };
 
 class Model {

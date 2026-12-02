@@ -23,12 +23,24 @@ and the forms the version-3 and version-1 adapters choose: the entry's state sca
 pass's core exit, or the input of the mixer's layer in the previous pass) and LoopCD's RMS scope
 (the whole stack at once, or each stream). Absent fields take the defaults of the authors' loaders
 (loopedqwen-next `LoopNextConfig.from_dict` and `infer_loop_config_from_ckpt`, at 176ba96).
+
+DeepSeek-V4.1's adapters (Jason Titus's Looped DeepSeek-V4.1-Flash) come as kforge's sushi export,
+`sushi-dsv41-loop-v1` (`read_stream_adapter`): a directory of `loop.json`, `entry.safetensors`
+(per trained pass q >= 1 the gate rows `entry.p<q>.gs`, `.gm` [hc, hidden] and the entry's shared
+projection `.a` [2 hidden, rank], `.b` [rank, hidden]) and the low-rank updates of the core and
+coda layers in `core/` and `coda/` (`adapter.safetensors` and `adapter_config.json`, kforge's
+`exl3-mlx-deepseek-short-text-v1-wide1`: `blocks.L.<module>.lora_a` [inputs, rank] and `.lora_b`
+[rank, outputs], the grouped output projection's per group `wo_a.g<g>`). The vLLM plugin of the
+release (`vllm_loop/dsv41_loop`, `math_ops.py`) reads the same files.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from math import isfinite, prod
+from pathlib import Path
 import re
 
 import torch
@@ -500,3 +512,157 @@ def write_lora(writer: Writer, layer: int, module: str, role: str, inputs: int, 
         writer.add(prefix + "pass_gate", a.lora(layer, module, "pass_gate"), (a.gate_slots, rank))
         writer.add(prefix + "remaining_gate", a.lora(layer, module, "remaining_gate"),
                    (a.gate_slots, rank))
+
+
+# ---- DeepSeek-V4.1: kforge's sushi export -----------------------------------------------------
+
+DSV41 = "sushi-dsv41-loop-v1"
+DSV41_LORA = "exl3-mlx-deepseek-short-text-v1-wide1"
+# The trainer's targets: the logical role a DeepSeek-V4.1 block names each update by, and the
+# module's key below `blocks.L.` (wo_a's per group, `.g<g>` appended).
+DSV41_TARGETS = {
+    "wq_a": ("attention/query_a", "attn.linears.wq_a"),
+    "wkv": ("attention/kv", "attn.linears.wkv"),
+    "wq_b": ("attention/query_b", "attn.linears.wq_b"),
+    "wo_a": ("attention/output_a", "attn.linears.wo_a"),
+    "wo_b": ("attention/output_b", "attn.linears.wo_b"),
+    "shexp_w1": ("moe/shared_gate", "ffn.shared_experts.w1"),
+    "shexp_w3": ("moe/shared_up", "ffn.shared_experts.w3"),
+    "shexp_w2": ("moe/shared_down", "ffn.shared_experts.w2"),
+}
+
+
+@dataclass(frozen=True)
+class StreamAdapter:
+    """A DeepSeek-V4.1 loop export: the core [core[0], core[1]) and the coda layers that take
+    low-rank updates, the trained passes (entries 1 .. passes - 1), the entry's rank over each
+    stream's [2 hidden] inputs, and per region the LoRA rank, alpha, targets and wo_a groups."""
+
+    root: Path
+    entry: object
+    lora: dict  # "core" / "coda" -> SafetensorsSource
+    core: tuple[int, int]
+    coda: tuple[int, ...]
+    trained_passes: int
+    hidden: int
+    streams: int
+    entry_rank: int
+    lora_rank: int
+    lora_alpha: float
+    targets: tuple[str, ...]
+    groups: int
+    source: dict
+
+    def lora_store(self, layer: int):
+        return self.lora["core" if self.core[0] <= layer < self.core[1] else "coda"]
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def read_stream_adapter(root, open_store) -> StreamAdapter:
+    """The export in directory `root`, its safetensors opened with `open_store(path)` (a
+    SafetensorsSource). Every file's digest that loop.json and the adapter configs record must
+    match, and every tensor the export holds must be one the engine runs."""
+    root = Path(root)
+    meta = json.loads((root / "loop.json").read_text())
+    if not isinstance(meta, dict) or meta.get("format") != DSV41:
+        raise ValueError(f"{root}: loop.json is not a {DSV41} export")
+    if meta.get("control"):
+        raise ValueError("a control export runs its adapters at one pass; the engine runs the "
+                         "looped adapter")
+    if meta.get("lora_round", "trainer") != "trainer":
+        raise ValueError("loop.json lora_round must be trainer (the delta added to the "
+                         "projection's sum before it rounds)")
+    core = meta.get("core")
+    if (not isinstance(core, list) or len(core) != 2
+            or any(type(v) is not int or v < 0 for v in core) or core[0] >= core[1]):
+        raise ValueError("loop.json core must be [start, end)")
+    coda = meta.get("coda", [])
+    if not isinstance(coda, list) or any(type(v) is not int for v in coda) or \
+            coda != list(range(core[1], core[1] + len(coda))):
+        raise ValueError("loop.json coda must name the layers right after the core")
+    passes = _int(meta.get("passes"), "loop.json passes", minimum=2)
+    hidden = _int(meta.get("hidden"), "loop.json hidden")
+    streams = _int(meta.get("hc_mult"), "loop.json hc_mult")
+    entry_rank = _int(meta.get("entry_rank"), "loop.json entry_rank")
+    rank = _int(meta.get("lora_rank"), "loop.json lora_rank")
+    scale = _real(meta.get("lora_scale"), "loop.json lora_scale")
+    if not scale > 0:
+        raise ValueError("loop.json lora_scale must be positive")
+    entry_path = root / "entry.safetensors"
+    if meta.get("entry_sha256") not in (None, _sha256(entry_path)):
+        raise ValueError(f"{entry_path}: its SHA-256 differs from loop.json entry_sha256")
+    entry = open_store(entry_path)
+    names = set(entry.weight_map)
+    expected = {f"entry.p{q}.{f}" for q in range(1, passes) for f in ("gs", "gm", "a", "b")}
+    if names != expected:
+        raise ValueError(f"{entry_path}: expected exactly entry.p<q>.{{gs,gm,a,b}} for q = 1.."
+                         f"{passes - 1}, found {sorted(names - expected)[:4] or 'fewer'}")
+    for q in range(1, passes):
+        for field, shape in (("gs", (streams, hidden)), ("gm", (streams, hidden)),
+                             ("a", (2 * hidden, entry_rank)), ("b", (entry_rank, hidden))):
+            info = entry.describe(f"entry.p{q}.{field}")
+            if tuple(info.shape) != shape or info.dtype != "F32":
+                raise ValueError(f"entry.p{q}.{field}: expected F32 {shape}, found "
+                                 f"{info.dtype} {tuple(info.shape)}")
+    adapters = meta.get("adapters") or {}
+    lora, targets, groups, alpha = {}, None, 0, None
+    for region, layers in (("core", list(range(*core))), ("coda", coda)):
+        if not layers:
+            continue
+        directory = root / region
+        config = json.loads((directory / "adapter_config.json").read_text())
+        if config.get("format") != DSV41_LORA:
+            raise ValueError(f"{directory}: adapter_config.json is not {DSV41_LORA}")
+        if config.get("activation_mode", "checkpoint") != "checkpoint":
+            raise ValueError(f"{directory}: activation_mode must be checkpoint")
+        if config.get("expert_adapter_layers"):
+            raise ValueError(f"{directory}: updates of the routed experts are not implemented")
+        if config.get("adapter_layers") != layers:
+            raise ValueError(f"{directory}: adapter_layers must be the {region}'s {layers}")
+        if _int(config.get("rank"), f"{region} rank") != rank:
+            raise ValueError(f"{directory}: its rank differs from loop.json lora_rank")
+        region_alpha = _real(config.get("alpha"), f"{region} alpha")
+        if abs(region_alpha / rank - scale) > 1e-6 * scale:
+            raise ValueError(f"{directory}: alpha / rank differs from loop.json lora_scale")
+        region_targets = config.get("targets")
+        if not isinstance(region_targets, list) or not region_targets or \
+                set(region_targets) - set(DSV41_TARGETS):
+            raise ValueError(f"{directory}: targets must be among {sorted(DSV41_TARGETS)}")
+        if targets is not None and sorted(region_targets) != list(targets):
+            raise ValueError("the core's and the coda's adapters update different targets")
+        targets = tuple(sorted(region_targets))
+        alpha = region_alpha
+        if "wo_a" in targets:
+            groups = _int(config.get("wo_a_groups"), f"{region} wo_a_groups")
+        path = directory / "adapter.safetensors"
+        recorded = (adapters.get(region) or {}).get("adapter_sha256", config.get("adapter_sha256"))
+        if recorded not in (None, _sha256(path)):
+            raise ValueError(f"{path}: its SHA-256 differs from the recorded adapter_sha256")
+        lora[region] = open_store(path)
+    if targets is None:
+        raise ValueError(f"{root}: the export holds no low-rank updates")
+    adapter = StreamAdapter(
+        root=root, entry=entry, lora=lora, core=(core[0], core[1]), coda=tuple(coda),
+        trained_passes=passes, hidden=hidden, streams=streams, entry_rank=entry_rank,
+        lora_rank=rank, lora_alpha=alpha, targets=targets, groups=groups,
+        source=dict(meta.get("source") or {}))
+    for name, rank_value in (("entry_rank", entry_rank), ("lora_rank", rank)):
+        if rank_value % 4 or rank_value > 128:
+            raise ValueError(f"loop adapter {name} must be a multiple of four up to 128")
+    return adapter
+
+
+def stream_lora_keys(adapter: StreamAdapter, layer: int, target: str) -> list[str]:
+    """The keys without `.lora_a` / `.lora_b` of `target`'s update in `layer`: one, or one per
+    group for wo_a."""
+    module = f"blocks.{layer}.{DSV41_TARGETS[target][1]}"
+    if target == "wo_a":
+        return [f"{module}.g{g}" for g in range(adapter.groups)]
+    return [module]

@@ -46,6 +46,22 @@ inline constexpr std::size_t kLowRankMaximumDowns = 4;
 void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
                      cudaStream_t stream);
 
+// Where a grouped input keeps its groups' columns (lowrank_project_groups): the groups one after
+// another, [G][T][K] (Groups), or each column's groups together, [T][G][K] (Columns).
+enum class LowRankGroupLayout { Groups, Columns };
+
+// The most groups one grouped product reads.
+inline constexpr std::size_t kLowRankMaximumGroups = 16;
+
+// lowrank_project over G groups of one input, each group through its own down matrix: with x_g
+// group g's [K, T] columns of x (BF16 [K, G T] contiguous, laid out as `layout` says),
+// u[offset_g + r, t] = sum_k A_g[k, r] * x_g[k, t] for one to 16 down matrices A_g FP32 [K, R_g]
+// (sum of R_g = R <= 128), u FP32 [R, T] contiguous (DeepSeek-V4.1's grouped output projection keeps
+// both layouts). No workspace. Column t's values do not depend on the other columns of the call; a
+// call of more than 64 columns sums in another fixed order than a narrower one.
+void lowrank_project_groups(const Tensor& x, LowRankGroupLayout layout,
+                            std::span<const Tensor> downs, Tensor& u, cudaStream_t stream);
+
 // destination[n, t] = bf16(destination[n, t] + sum_r B[r, n] * g[r] * u[rank_offset + r, t]) for
 // B FP32 [R, N] contiguous (R a multiple of four up to 128), u FP32 [>= rank_offset + R, T]
 // contiguous, destination BF16 [N, T] with contiguous rows in each column and any column stride
@@ -222,6 +238,29 @@ void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t
                       const Tensor& up, const LoopGateRow& state_gate, const LoopGateRow& mix_gate,
                       LoopEntryScale scale, Tensor& out, WorkspaceArena& workspace,
                       cudaStream_t stream);
+
+// Workspace of loop_stream_entry for T in [first, last] with S streams and rank R.
+[[nodiscard]] std::size_t loop_stream_entry_workspace_bytes(std::int32_t streams,
+                                                            std::int32_t rank, std::int32_t first,
+                                                            std::int32_t last);
+
+/**
+ * The stack entry of an adapter whose streams share one projection (DeepSeek-V4.1's loop adapter,
+ * docs/looped-qwen.md#looped-deepseek-v41). Per stream s of column t, with a and m the anchor's and
+ * previous's H values of the stream:
+ *
+ *   ns    = m / rms(m),   na = a / rms(a)
+ *   s_hat = ns * rms(a)  (ReferenceRms)   or   ns * rms(a) / rms(ns)  (RmsMatch)
+ *   delta = up^T (down^T [ns; na])         down FP32 [2H, R] and up FP32 [R, H], every stream's
+ *   out   = a + tanh(gs) (s_hat - a) + gm delta
+ *
+ * gs and gm are gate rows of W, each stream its own H values. anchor, previous and out are FP32
+ * stacks [W, T]; out may not alias either input. R is a multiple of four up to 128.
+ */
+void loop_stream_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
+                       const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
+                       const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
+                       WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * The products of a pass's cross-pass mixers over a stack that all read `previous` (FP32 [W, T]):
