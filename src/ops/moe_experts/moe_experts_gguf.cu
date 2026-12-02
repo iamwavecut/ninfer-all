@@ -790,10 +790,10 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
 } // namespace
 
 GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
-                                            const Tensor& shared, const GgufMoeWeights& banks,
+                                            const Tensor* shared, const GgufMoeWeights& banks,
                                             WorkspaceArena& workspace, cudaStream_t stream,
                                             const GgufMoeSide* side) {
-    return decode_begin(m, ids, &shared, banks, workspace, stream, side);
+    return decode_begin(m, ids, shared, banks, workspace, stream, side);
 }
 
 cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
@@ -963,7 +963,7 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
 }
 
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                      const Tensor& shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                      const Tensor* shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
                       Tensor& y, cudaStream_t stream) {
     check_stage_inputs(m, ids, weights);
     require(shaped(y, DType::FP32, kHidden, m.ne[1]), "y must be FP32 [2560, tokens]");
@@ -975,8 +975,37 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
         return;
     }
     const auto stage  = moe_experts_gguf_begin(m, workspace, stream);
-    moe_experts_gguf_add(stage, m, ids, weights, &shared, banks, workspace, stream);
+    moe_experts_gguf_add(stage, m, ids, weights, shared, banks, workspace, stream);
     moe_experts_gguf_finish(stage, y, stream);
+}
+
+namespace {
+__global__ void add_scaled_kernel(const float* __restrict__ expert, const float* __restrict__ shared,
+                                  std::int32_t rows, std::int64_t count, float* __restrict__ y) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) { return; }
+    y[i] = fmaf(shared[i / rows], expert[i], y[i]);
+}
+} // namespace
+
+void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& y,
+                            cudaStream_t stream) {
+    const std::int32_t rows   = expert.ne[0];
+    const std::int32_t tokens = expert.ne[1];
+    require(expert.dtype == DType::FP32 && expert.is_contiguous() && expert.data != nullptr &&
+                rows > 0 && tokens > 0 && expert.ne[2] == 1 && expert.ne[3] == 1,
+            "expert must be a contiguous FP32 [N, tokens] tensor");
+    require(y.dtype == DType::FP32 && y.is_contiguous() && y.data != nullptr && y.ne[0] == rows &&
+                y.ne[1] == tokens && y.data != expert.data,
+            "y must be a contiguous FP32 tensor of expert's shape apart from it");
+    require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.data != nullptr &&
+                shared.numel() == tokens,
+            "shared must be FP32 [tokens]");
+    const std::int64_t count = std::int64_t(rows) * tokens;
+    add_scaled_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+        static_cast<const float*>(expert.data), static_cast<const float*>(shared.data), rows, count,
+        static_cast<float*>(y.data));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t tokens, bool scaled) {

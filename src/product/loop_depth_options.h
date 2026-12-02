@@ -1,8 +1,8 @@
 #pragma once
 
 // --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega and --loop-cd-ref, which ninfer,
-// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core model runs and how,
-// and LoopCD on Inkling 2's looped core (LoopDepthOptions).
+// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core or Qwen3.8-Flash-Next
+// model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -23,8 +23,8 @@ inline constexpr const char* kLoopDepthHelp =
     "                                replace the artifact's own\n"
     "  --loop-passes N               A model with a loop adapter (docs/looped-qwen.md):\n"
     "                                passes over its core layers (default: the\n"
-    "                                adapter's, 3 for Looped Qwen3.8-27B; 1 runs\n"
-    "                                the base model)\n"
+    "                                adapter's, 3 for Looped Qwen3.8-27B, 2 for\n"
+    "                                Looped Flash-Next; 1 runs the base model)\n"
     "  --loop-cd-mode hidden|logits|adaptive\n"
     "                                LoopCD's form: hidden extrapolates the last\n"
     "                                pass's state (default); logits runs the\n"
@@ -33,10 +33,11 @@ inline constexpr const char* kLoopDepthHelp =
     "                                scales that weight by the top-2 margin\n"
     "                                (Inkling 2 only)\n"
     "  --loop-cd-omega X|auto        LoopCD weight, adaptive's largest (auto: the\n"
-    "                                artifact's, 0.15, with three or more\n"
-    "                                passes; 0 turns it off). A request with\n"
-    "                                thinking off runs without it. Inkling 2:\n"
-    "                                off unless given, for every request\n"
+    "                                artifact's with three or more passes, 0.15\n"
+    "                                for Looped Qwen3.8-27B; 0 turns it off).\n"
+    "                                A request with thinking off runs without\n"
+    "                                it. Inkling 2: off unless given, for every\n"
+    "                                request\n"
     "  --loop-cd-ref prev|first      LoopCD reference: the pass before the last\n"
     "                                (default; Inkling 2: the first pass) or the\n"
     "                                first pass\n";

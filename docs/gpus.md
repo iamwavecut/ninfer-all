@@ -133,7 +133,7 @@ means the card calibrates once at its first start.
 | ✅ | RTX A4000 | 16 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and groupwise, with tensor parallelism over two and four cards; Inkling 2 Mini (experts in host memory) |
 | ⬜ | RTX A2000 | 12 GB | Workstation | ✓ | |
 | ⬜ | RTX A1000 | 8 GB | Workstation | | |
-| ✅ | A40 | 48 GB | Data center | ✓ | Flint; Edge0-145B and Edge0-120B (experts on the GPU, in host memory, on disk; two tensor-parallel ranks on one card); Inkling 2 Mini |
+| ✅ | A40 | 48 GB | Data center | ✓ | Flint; Edge0-145B and Edge0-120B (experts on the GPU, in host memory, on disk; two tensor-parallel ranks on one card); Inkling 2 Mini; Qwen3.8-Flash-Next UD-IQ2_XS with its loop adapter (experts in host memory, on disk, on the GPU over two cards) |
 | ⬜ | A10 | 24 GB | Data center | ✓ | |
 | ⬜ | A10G | 24 GB | Data center | | |
 | ⬜ | A16 | 16 GB per GPU | Data center | | |

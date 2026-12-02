@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Mapping
 
 from .config_fields import _f32, _fixed, _positive, _rope_source
+from .loop_adapter import Adapter, Writer as LoopWriter, read_adapter
+from .loop_adapter import write_entry as write_loop_entry, write_lora as write_loop_lora
+from .loop_adapter import write_mixer as write_loop_mixer
 from .model import Model, Parameter
 from .resources import load_resources
 from .sources.logical import LogicalSource, select_rows, transpose_source
@@ -178,12 +181,8 @@ def vision_config(source: dict, text: dict) -> dict:
     return result
 
 
-# A recurrent-depth loop adapter (jasontitus/loopedqwen, `gated_workspace` mode): the defaults its
-# v3.1.2 release serves with, three passes with LoopCD-Hidden at omega 0.15 against the pass before
-# the last, RMS-matched.
+# A recurrent-depth loop adapter (docs/looped-qwen.md) over Qwen3.5 Dense layers.
 LOOP_ARCHITECTURE = "LoopedQwen3_5Adapter"
-LOOP_DEFAULT_PASSES = 3
-LOOP_CD_OMEGA = 0.15
 
 # The LoRA targets of `lora_targets: routing_and_out`: (logical role, source module).
 _LOOP_GDN_TARGETS = (
@@ -201,55 +200,43 @@ _LOOP_ATTENTION_TARGETS = (
 _LOOP_MLP_TARGETS = (("mlp/up", "mlp.up_proj"), ("mlp/down", "mlp.down_proj"))
 
 
-def loop_config(raw: dict, target: dict) -> dict:
-    """The `loop` component's config from a loop adapter's metadata file (version 2: `loop_config`
-    and `T_max`, written beside the adapter's safetensors)."""
-    if raw.get("version") != 2 or not isinstance(raw.get("loop_config"), dict):
-        raise ValueError("loop adapter metadata: expected version 2 with loop_config")
-    lc = raw["loop_config"]
-    for key, value in (
-        ("mode", "gated_workspace"),
-        ("lora_targets", "routing_and_out"),
-        ("per_pass_conditioning", True),
-        ("enable_dflash_bridges", False),
-    ):
-        if lc.get(key) != value:
-            raise ValueError(f"loop adapter metadata: {key} must be {value!r}")
+def loop_config(adapter: Adapter, target: dict) -> dict:
+    """The `loop` component's config for a loop adapter in any published layout
+    (tools/convert/loop_adapter.py), in the forms the Qwen3.5 Dense loop runs: the 27B adapter's
+    RMS-matched entry, a mixer on every core layer reading the previous pass's core exit, one LoRA
+    rank in core and coda, no router."""
     if "num_experts" in target:
         raise ValueError("a loop adapter requires Qwen3.5 Dense mathematics")
-    begin = _positive(lc.get("core_start"), "loop.core_start")
-    end = _positive(lc.get("core_end"), "loop.core_end")
-    coda = int(lc.get("coda_lora_layers", 0))
-    if not begin < end or coda < 0 or end + coda > target["num_hidden_layers"]:
+    begin, end = adapter.core
+    if adapter.coda_end > target["num_hidden_layers"]:
         raise ValueError("loop adapter core and coda layers lie outside the target")
-    rank = _positive(lc.get("lora_rank"), "loop.lora_rank")
-    if int(lc.get("coda_lora_rank", rank)) != rank:
+    if adapter.width != target["hidden_size"]:
+        raise ValueError("loop adapter width differs from the target's hidden size")
+    if (adapter.entry_scale != "rms_match" or adapter.mixer_source != "core_exit"
+            or adapter.mixer_layers != tuple(range(begin, end))
+            or adapter.router_rank or adapter.coda_router_rank):
+        raise ValueError("Qwen3.5 runs a loop adapter with an RMS-matched entry and a mixer on "
+                         "every core layer over the previous pass's core exit, without a router")
+    if adapter.coda_lora_layers and adapter.coda_lora_rank != adapter.lora_rank:
         raise ValueError("loop adapter coda LoRA rank differs from the core's")
-    for name in ("lora_rank", "mixer_rank", "entry_rank"):
-        if _positive(lc.get(name), "loop." + name) % 4 or lc[name] > 128:
-            raise ValueError(f"loop adapter {name} must be a multiple of four up to 128")
-    alpha = float(lc.get("lora_alpha", 0))
-    if not alpha > 0:
-        raise ValueError("loop adapter lora_alpha must be positive")
-    max_passes = _positive(lc.get("max_passes"), "loop.max_passes")
-    trained = _positive(raw.get("T_max", lc.get("T_max")), "loop.T_max")
-    if not 2 <= trained <= max_passes or LOOP_DEFAULT_PASSES > max_passes:
-        raise ValueError("loop adapter T_max must lie in [2, max_passes]")
+    if adapter.trained_passes > adapter.max_passes:
+        raise ValueError("loop adapter trained passes exceed max_passes")
     return {
         "architectures": [LOOP_ARCHITECTURE],
         "core_layers": [begin, end],
-        "coda_lora_layers": coda,
-        "lora_rank": rank,
-        "lora_alpha": alpha,
-        "mixer_rank": _positive(lc.get("mixer_rank"), "loop.mixer_rank"),
-        "entry_rank": _positive(lc.get("entry_rank"), "loop.entry_rank"),
+        "coda_lora_layers": adapter.coda_lora_layers,
+        "lora_rank": adapter.lora_rank,
+        "lora_alpha": adapter.lora_alpha,
+        "mixer_rank": adapter.mixer_rank,
+        "entry_rank": adapter.entry_rank,
         # Per-pass gate rows: pass p of T reads row min(p - 1, T_max - 2) of the pass table and
         # row min(T - 1 - p, T_max - 2) of the remaining table.
-        "gate_slots": max_passes - 1,
-        "trained_passes": trained,
-        "max_passes": max_passes,
-        "passes": LOOP_DEFAULT_PASSES,
-        "loop_cd": {"omega": LOOP_CD_OMEGA, "reference": "previous", "rms_match": True},
+        "gate_slots": adapter.gate_slots,
+        "trained_passes": adapter.trained_passes,
+        "max_passes": adapter.max_passes,
+        "passes": adapter.passes,
+        "loop_cd": {"omega": adapter.cd_omega, "reference": adapter.cd_reference,
+                    "rms_match": adapter.cd_rms_match},
     }
 
 
@@ -786,12 +773,11 @@ class _Builder:
         if companion:
             _offset_gain_norms(self.model, head, "mtp/")
 
-    def loop(self, store, config, target):
+    def loop(self, adapter, config, target):
         """A loop adapter's parameters, FP32 as stored: the workspace entry, each core layer's
         cross-pass mixer and per-pass LoRA, and the coda layers' LoRA. Every adapter tensor maps to
         exactly one parameter."""
-        h, rank = target["hidden_size"], config["lora_rank"]
-        slots = config["gate_slots"]
+        h = target["hidden_size"]
         begin, end = config["core_layers"]
         d, heads = target["head_dim"], target["num_attention_heads"]
         q, kv = heads * d, target["num_key_value_heads"] * d
@@ -810,59 +796,21 @@ class _Builder:
             "mlp/up": (h, inter),
             "mlp/down": (inter, h),
         }
-        used = set()
-
-        def add(name, source, shape, **kwargs):
-            used.add(source)
-            self.add("loop/" + name, store, source, shape, direct="fp32", **kwargs)
-
-        e, w = "entry/", "workspace_entry."
-        add(e + "state_norm", w + "norm_s.weight", (h,))
-        add(e + "anchor_norm", w + "norm_a.weight", (h,))
-        add(e + "down", w + "entry_a", (config["entry_rank"], 2 * h))
-        add(e + "up", w + "entry_b", (h, config["entry_rank"]))
-        for role, field in (("state_gate", "g_state"), ("mix_gate", "g_mix")):
-            add(e + role, w + field + "_base", (h,))
-            add(e + role + "_pass", w + field + "_pass", (slots, h))
-            add(e + role + "_remaining", w + field + "_rem", (slots, h))
+        writer = LoopWriter(self, adapter)
+        write_loop_entry(writer, h)
         for layer in range(begin, end + config["coda_lora_layers"]):
-            core = layer < end
-            prefix = f"layers/{layer}/"
-            source = f"core_steps.{layer - begin}." if core else f"coda.{layer - end}."
-            if core:
-                m = source + "mixer."
-                add(prefix + "mixer/norm", m + "norm.weight", (h,))
-                add(prefix + "mixer/down", m + "mix_a", (config["mixer_rank"], h))
-                add(prefix + "mixer/up", m + "mix_b", (h, config["mixer_rank"]))
-                for role, base, field in (("kappa", "delta_kappa", "dkappa"),
-                                          ("gamma", "gamma", "gamma")):
-                    add(prefix + "mixer/" + role, m + base, (h,))
-                    add(prefix + "mixer/" + role + "_pass", m + field + "_pass", (slots, h))
-                    add(prefix + "mixer/" + role + "_remaining", m + field + "_rem", (slots, h))
-                source += "layer."
+            if layer < end:
+                write_loop_mixer(writer, layer, h)
             kind = target["layer_types"][layer]
             targets = (
                 _LOOP_GDN_TARGETS if kind == "linear_attention" else _LOOP_ATTENTION_TARGETS
             ) + _LOOP_MLP_TARGETS
             for role, module in targets:
                 inputs, outputs = widths[role]
-                name, module = prefix + role + "_lora/", source + module + "."
-                add(name + "down", module + "lora_a", (rank, inputs))
-                if role == "attention/query":
-                    # The query and gate rows of each head, as text/layers/*/attention splits them.
-                    for part, gate in (("up_query", 0), ("up_gate", 1)):
-                        add(name + part, module + "lora_b", (q, rank),
-                            source_shape=(2 * q, rank),
-                            rows=tuple((head * 2 * d + gate * d, head * 2 * d + (gate + 1) * d)
-                                       for head in range(heads)))
-                else:
-                    add(name + "up", module + "lora_b", (outputs, rank))
-                if core:
-                    add(name + "pass_gate", module + "pass_delta", (slots, rank))
-                    add(name + "remaining_gate", module + "rem_delta", (slots, rank))
-        unused = sorted(set(store.weight_map) - used)
-        if unused:
-            raise ValueError(f"loop adapter tensors without a parameter: {unused[:4]}")
+                # The query and gate rows of each head, as text/layers/*/attention splits them.
+                write_loop_lora(writer, layer, module, role, inputs, outputs,
+                                query=(heads, d) if role == "attention/query" else None)
+        writer.finish()
 
     def vision(self, store, config, output_width):
         h, intermediate = config["hidden_size"], config["intermediate_size"]
@@ -1125,10 +1073,12 @@ def build_model(
     companions = {} if companions is None else companions
     config = text_config(base.config, mtp="mtp" in selected)
     records = {} if overlay else {"text": {"config": config}}
+    adapter = None
     if "loop" in selected:
         if "loop" not in companions or loop_metadata is None:
             raise ValueError("selected loop requires its adapter source and metadata")
-        records["loop"] = {"config": loop_config(loop_metadata, config), "target": "text"}
+        adapter = read_adapter(loop_metadata, companions["loop"])
+        records["loop"] = {"config": loop_config(adapter, config), "target": "text"}
     if "vision" in selected:
         records["vision"] = {
             "config": vision_config(base.config, config),
@@ -1155,7 +1105,7 @@ def build_model(
         builder = _Builder(model)
         if "mtp" in selected:
             builder.mtp(companions.get("mtp", base), config, companion="mtp" in companions)
-        builder.loop(companions["loop"], records["loop"]["config"], config)
+        builder.loop(adapter, records["loop"]["config"], config)
         return model
     refs, resources, count, special = load_resources(
         base.root,
@@ -1192,7 +1142,7 @@ def build_model(
     if "vision" in selected:
         builder.vision(base, records["vision"]["config"], h)
     if "loop" in selected:
-        builder.loop(companions["loop"], records["loop"]["config"], config)
+        builder.loop(adapter, records["loop"]["config"], config)
     for backend in ("dflash", "dflash2"):
         if backend in selected:
             if (

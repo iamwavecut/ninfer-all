@@ -654,7 +654,7 @@ struct HybridExperts::Impl {
     }
 
     void run(std::size_t index, const Tensor& x, const Tensor& ids, const Tensor& weights,
-             const Tensor& shared, ops::NativeMoeWeights banks, bool cpu_allowed,
+             const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
              WorkspaceArena& workspace, Tensor& output) {
         auto& layer = layers.at(index);
         auto& rank = ranks[layer.inputs.rank];
@@ -727,7 +727,7 @@ HybridExperts::HybridExperts(DeviceContext& d, std::vector<HybridExpertLayer> la
                                    mapped_exchange.value_or(serialized_copy_queue()))) {}
 HybridExperts::~HybridExperts() = default;
 void HybridExperts::run(std::size_t layer, const Tensor& x, const Tensor& ids, const Tensor& weights,
-                         const Tensor& shared, ops::NativeMoeWeights banks, bool cpu_allowed,
+                         const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
                          WorkspaceArena& workspace, Tensor& output) {
     impl_->run(layer, x, ids, weights, shared, banks, cpu_allowed, workspace, output);
 }

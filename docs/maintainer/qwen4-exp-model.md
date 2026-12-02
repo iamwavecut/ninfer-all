@@ -44,6 +44,8 @@ Built and kept experimental, not published:
   FP8 n-gram table, rejected for its 80% larger rows.
 
 DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](dflash.md#qwen38-flash-next)).
+A loop adapter, the `loop` component or an overlay that `--loop-adapter` attaches, runs the core
+layers again ([§1.12](#112-loop-adapter-loop-looped-qwen38-flash-next)).
 Not supported: DFlash (PixelML's NVFP4 DFlash drafter is a research artifact for vLLM), n-gram copy
 proposals (`--ngram-draft-tokens`), `--lm-head-draft`, a nonzero `--mtp-attention-window`, disk residency of
 native banks. The Windows paths have not been run.
@@ -443,6 +445,34 @@ code, `out_hidden_size` 2560.
   variable (`xhigh` default, `medium`, `low`) that injects a system-prompt sentence, `enable_thinking`, and
   `preserve_thinking` (default true: past assistant turns keep their `<think>` blocks). The serving layer passes
   `reasoning_effort` through.
+
+### 1.12 Loop adapter (`loop`, Looped Qwen3.8-Flash-Next)
+
+The mathematics and the product are in [loop adapters](../looped-qwen.md#looped-qwen38-flash-next);
+the FP64 reference is `tools/reference/qwen4_exp_loop.py`, the canonical config
+`LoopedQwen4ExpAdapter` (`tools/convert/loop_adapter.py`). `TextConfig::loop` lists the visits in
+run order; the stored layers stay the model's.
+
+- **Visits.** The executor builds one plan per visit, a copy of its stored layer's plan with the
+  adapter's work on it: the anchor and the pass entry before the core's first layer, the cross-pass
+  mixer before a mixer layer, the gated updates of a later pass's core visit, the coda's ungated
+  ones, and after the core's last layer the pass's exit, pass 0's copy (LoopCD's `first`
+  reference) and LoopCD-Hidden. Each visit keeps its own Gated DeltaNet state, KV pages, indexer
+  records and route record; the context cache, snapshots and images hold them per visit.
+- **Experts.** A visit's expert calls name its stored layer (`expert_of`), so the device tables,
+  the expert cache with its profile, the expert stream, the staged misses and the CPU share serve
+  every pass of a layer from the same experts.
+- **Router and shared expert.** The router's update adds FP32 logits before the softmax
+  (`ops::moe_route` with a logit delta). A visit with shared-expert updates leaves the shared
+  expert out of the routed call and adds its own run of it, gate and up with their updates in FP32,
+  times the expert's sigmoid score (`ops::moe_experts_add_scaled`).
+- **Pass planes.** A call keeps its columns' anchor, previous exit and pass-0 exit (FP32 `[W, columns]`,
+  `W` = 10,240) and its mixers' products; spans keep them per token. LoopCD's weight is a device
+  value per sequence, zero for a request with thinking off (`Executor::set_loop_cd`); the sequence
+  records the choice in its snapshots and images, and the Engine core reuses a context only with
+  the same choice.
+- **Placement.** Pipeline stages cut outside a looping core; tensor parallelism divides each update
+  with its projection (`bind_loop`) and runs the stack-wide steps on every replica.
 
 ---
 

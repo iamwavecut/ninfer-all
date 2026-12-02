@@ -106,8 +106,10 @@ struct GgufMoeWeights {
 // `scaled` is true when any call using the arena has a non-null expert scale table.
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens,
                                                            bool scaled = false);
+// A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
+// adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                      const Tensor& shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                      const Tensor* shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
                       Tensor& y, cudaStream_t stream);
 
 /**
@@ -156,7 +158,7 @@ struct GgufMoeSide {
  * the pairs `ids` of a second stage lists, through `banks` (missing experts staged elsewhere);
  * finish runs every down row from the two id sets and their banks, adds external products and
  * stores y. The workspace scope stays open from begin to finish. Given a side stream, begin runs
- * the shared expert there and finish waits for it.
+ * the shared expert there and finish waits for it; a null `shared` runs no shared expert.
  */
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
@@ -174,7 +176,7 @@ struct GgufMoeDecode {
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens);
 [[nodiscard]] GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
-                                                          const Tensor& shared,
+                                                          const Tensor* shared,
                                                           const GgufMoeWeights& banks,
                                                           WorkspaceArena& workspace,
                                                           cudaStream_t stream,
@@ -227,6 +229,15 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
                                                   unsigned long long* fixed, cudaStream_t stream,
                                                   const GgufMoeSide* side = nullptr);
 [[nodiscard]] std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens);
+
+/**
+ * A shared expert computed outside the calls above (a loop adapter's, with its low-rank updates),
+ * added with its gate: y[n, t] += shared[t] * expert[n, t] for expert and y FP32 [N, tokens]
+ * contiguous and shared FP32 [tokens], in FP32 with one rounding of the product's sum. The oracle
+ * evaluates it in FP64.
+ */
+void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& y,
+                            cudaStream_t stream);
 
 /**
  * Edge0's latent MoE over GGUF block banks: Qwen3.8-Flash-Next's router and shared expert, with
@@ -395,14 +406,14 @@ struct NativeMoeWeights {
  * weighted merge in FP64 from public BF16 m. Middle products, activation quantization and
  * reduction order are private arithmetic, not oracle boundaries. Repeats with fixed operands
  * and profile are bit-exact. Optional `parts` is U8 [10,tokens]: zero excludes that routed
- * contribution, nonzero evaluates it; null includes every route. The shared expert always
- * contributes. Excluded experts' weight operands are never read. A caller may compute those
+ * contribution, nonzero evaluates it; null includes every route. A null `shared` leaves the
+ * shared expert out (its banks are not read). Excluded experts' weight operands are never read. A caller may compute those
  * experts on the CPU and add their weighted sum after both parts finish.
  * Caller-owned workspace and operand tables are graph-stable;
  * live inputs, weights, output and workspace do not overlap.
  */
 void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                        const Tensor& shared, const NativeMoeWeights& banks,
+                        const Tensor* shared, const NativeMoeWeights& banks,
                         const Tensor* parts, WorkspaceArena& workspace, Tensor& y, cudaStream_t stream);
 
 } // namespace ninfer::ops

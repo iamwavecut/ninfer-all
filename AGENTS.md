@@ -47,7 +47,8 @@ the share of a decode call's host or disk expert misses that CPU threads compute
 Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`,
 `src/models/qwen4_exp`) is a second, explicit family with its own load, executor and Engine core
 (`runtime/engine/qwen4_exp_core`); it shares the Qwen3.5 frontend and Vision tower, runs up to
-64 requests at once (one batched decode step between prompt chunks), and may keep its routed
+64 requests at once (one batched decode step between prompt chunks), takes a loop adapter as the
+dense family does (its core layers' passes as visits of their own, `docs/looped-qwen.md`), and may keep its routed
 experts off the GPU, in pinned host memory with a device cache of the most used
 ones (`--expert-residency host`) or in the artifact's files, read into a device cache as each layer
 routes to them (`--expert-residency disk`). Its n-gram table is stored in the model's artifact or

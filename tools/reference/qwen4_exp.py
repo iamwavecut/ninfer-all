@@ -9,7 +9,8 @@ safetensors shards, so a layer slice needs only that slice's tensors on disk.
     python -m tools.reference.qwen4_exp --checkpoint DIR --tokens 1,2,3 --layers 4 --out dump.pt
 
 RoPE angles follow the reference's FP32 arithmetic (fl32(position) * fl32 frequency); everything
-else is FP64. Single sequence, text only, no MTP.
+else is FP64. Single sequence, text only, no MTP. The mixers and the MoE take an optional `lora`,
+which adds a low-rank update to a projection's output (tools/reference/qwen4_exp_loop.py).
 """
 
 from __future__ import annotations
@@ -43,6 +44,20 @@ class Checkpoint:
 
     def layer(self, index: int, name: str, dtype=F64) -> torch.Tensor:
         return self.tensor(f"{PREFIX}layers.{index}.{name}", dtype)
+
+    def expert(self, index: int, name: str, expert: int) -> torch.Tensor:
+        """One expert's slice of a fused [E, ...] expert tensor, without reading the others."""
+        full = f"{PREFIX}layers.{index}.{name}"
+        file = self.files[full]
+        if file not in self._open:
+            self._open[file] = safe_open(str(self.root / file), framework="pt")
+        return self._open[file].get_slice(full)[expert].to(F64)
+
+
+def plus(y: torch.Tensor, lora, module: str, x: torch.Tensor) -> torch.Tensor:
+    """y with `module`'s low-rank update of x added, when `lora` has one."""
+    delta = None if lora is None else lora(module, x)
+    return y if delta is None else y + delta
 
 
 def rms0(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -174,15 +189,16 @@ def hc_write(R, y, inject):
 
 # --- mixers ---------------------------------------------------------------------------------------
 
-def gdn(ckpt, layer, a, eps, state):
+def gdn(ckpt, layer, a, eps, state, lora=None):
     cfg = ckpt.config
     nk, dk = int(cfg["linear_num_key_heads"]), int(cfg["linear_key_head_dim"])
     nv, dv = int(cfg["linear_num_value_heads"]), int(cfg["linear_value_head_dim"])
     w = lambda n: ckpt.layer(layer, "linear_attn." + n)
-    qkv_all = a @ w("in_proj_qkv.weight").T                      # (T, 10240)
-    z = (a @ w("in_proj_z.weight").T).view(-1, nv, dv)
-    beta = torch.sigmoid(a @ w("in_proj_b.weight").T)
-    g = -torch.exp(w("A_log")) * torch.nn.functional.softplus(a @ w("in_proj_a.weight").T + w("dt_bias"))
+    project = lambda n: plus(a @ w(n + ".weight").T, lora, "linear_attn." + n, a)
+    qkv_all = project("in_proj_qkv")                               # (T, 10240)
+    z = project("in_proj_z").view(-1, nv, dv)
+    beta = torch.sigmoid(project("in_proj_b"))
+    g = -torch.exp(w("A_log")) * torch.nn.functional.softplus(project("in_proj_a") + w("dt_bias"))
     conv = w("conv1d.weight")[:, 0, :]                            # (10240, 4)
     taps = conv.shape[1]
     norm = w("norm.weight")
@@ -203,19 +219,21 @@ def gdn(ckpt, layer, a, eps, state):
         o = torch.einsum("hkv,hk->hv", S, q)
         y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps) * norm * torch.sigmoid(z[t])
         out.append(y.reshape(-1))
-    return torch.stack(out) @ w("out_proj.weight").T
+    y = torch.stack(out)
+    return plus(y @ w("out_proj.weight").T, lora, "linear_attn.out_proj", y)
 
 
-def qsa(ckpt, layer, a, first_position, eps, state):
+def qsa(ckpt, layer, a, first_position, eps, state, lora=None):
     cfg = ckpt.config
     heads, kv_heads, dim = int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]), int(cfg["head_dim"])
     w = lambda n: ckpt.layer(layer, "self_attn." + n)
+    project = lambda n: plus(a @ w(n + ".weight").T, lora, "self_attn." + n, a)
     ratio, top = int(cfg["indexer_compress_ratio"]), int(cfg["indexer_budget"]) // int(cfg["indexer_compress_ratio"])
     ih, idim = int(cfg["indexer_n_heads"]), int(cfg["indexer_head_dim"])
-    qg = (a @ w("q_proj.weight").T).view(-1, heads, 2 * dim)
+    qg = project("q_proj").view(-1, heads, 2 * dim)
     q_all, gate_all = qg[..., :dim], qg[..., dim:]
-    k_all = (a @ w("k_proj.weight").T).view(-1, kv_heads, dim)
-    v_all = (a @ w("v_proj.weight").T).view(-1, kv_heads, dim)
+    k_all = project("k_proj").view(-1, kv_heads, dim)
+    v_all = project("v_proj").view(-1, kv_heads, dim)
     index_all = a @ w("indexer.index_qk_proj.weight").T
     out = []
     for t in range(a.shape[0]):
@@ -247,30 +265,36 @@ def qsa(ckpt, layer, a, first_position, eps, state):
             o.append(torch.softmax(logits, 0) @ V[:, h // group])
         o = torch.stack(o) * torch.sigmoid(gate_all[t])
         out.append(o.reshape(-1))
-    return torch.stack(out) @ w("o_proj.weight").T
+    y = torch.stack(out)
+    return plus(y @ w("o_proj.weight").T, lora, "self_attn.o_proj", y)
 
 
-def moe(ckpt, layer, m):
+def moe(ckpt, layer, m, lora=None):
+    """Router softmax, top-k renormalised, the routed experts (read one at a time) and the
+    shared expert scaled by sigmoid(shared_expert_gate)."""
     cfg = ckpt.config
     top, width = int(cfg["num_experts_per_tok"]), int(cfg["moe_intermediate_size"])
     w = lambda n: ckpt.layer(layer, "mlp." + n)
-    logits = m @ w("gate.weight").T
+    logits = plus(m @ w("gate.weight").T, lora, "mlp.gate", m)
     shared_gate = torch.sigmoid(m @ w("shared_expert_gate.weight").T)[:, 0]
-    gate_up = w("experts.gate_up_proj")   # (E, 2*width, H)
-    down = w("experts.down_proj")         # (E, H, width)
-    sg, su, sd = w("shared_expert.gate_proj.weight"), w("shared_expert.up_proj.weight"), w("shared_expert.down_proj.weight")
-    out = []
+    choices = []
     for t in range(m.shape[0]):
         p = torch.softmax(logits[t], 0)
         order = sorted(range(p.shape[0]), key=lambda e: (-float(p[e]), e))[:top]
-        weights = p[order] / p[order].sum()
-        y = torch.zeros_like(m[t])
-        for weight, e in zip(weights, order):
-            gu = gate_up[e] @ m[t]
-            y += weight * (down[e] @ (torch.nn.functional.silu(gu[:width]) * gu[width:]))
-        y += shared_gate[t] * (sd @ (torch.nn.functional.silu(sg @ m[t]) * (su @ m[t])))
-        out.append(y)
-    return torch.stack(out)
+        choices.append((order, p[order] / p[order].sum()))
+    out = torch.zeros_like(m)
+    for e in sorted({e for order, _ in choices for e in order}):
+        gate_up = ckpt.expert(layer, "mlp.experts.gate_up_proj", e)   # (2*width, H)
+        down = ckpt.expert(layer, "mlp.experts.down_proj", e)         # (H, width)
+        for t, (order, weights) in enumerate(choices):
+            if e in order:
+                gu = gate_up @ m[t]
+                out[t] += weights[order.index(e)] * (
+                    down @ (torch.nn.functional.silu(gu[:width]) * gu[width:]))
+    sp = "shared_expert."
+    project = lambda n, x: plus(x @ w(sp + n + ".weight").T, lora, "mlp." + sp + n, x)
+    middle = torch.nn.functional.silu(project("gate_proj", m)) * project("up_proj", m)
+    return out + shared_gate[:, None] * project("down_proj", middle)
 
 
 # --- the stack ------------------------------------------------------------------------------------

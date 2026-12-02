@@ -17,6 +17,8 @@
 
 // Opt-in public Engine regression: text + MTP, with an embedded or named companion ngram table.
 // The full model needs two 24 GiB cards; NINFER_FLASH_NEXT_DEVICES defaults to 0,1.
+// NINFER_FLASH_NEXT_LOOP_ADAPTER runs every check with a loop adapter overlay
+// (NINFER_FLASH_NEXT_LOOP_PASSES and NINFER_FLASH_NEXT_LOOP_CD_OMEGA set its run).
 namespace {
 int failures = 0;
 int target_differences = 0, batch_differences = 0;
@@ -55,6 +57,15 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
     if (drafts) {
         o.speculative.backend = ninfer::SpeculativeBackend::Mtp;
         o.speculative.draft_tokens = drafts;
+    }
+    if (const char* adapter = std::getenv("NINFER_FLASH_NEXT_LOOP_ADAPTER"); adapter && *adapter) {
+        o.loop_depth.adapter = adapter;
+        if (const char* passes = std::getenv("NINFER_FLASH_NEXT_LOOP_PASSES")) {
+            o.loop_depth.passes = static_cast<std::uint32_t>(std::stoul(passes));
+        }
+        if (const char* omega = std::getenv("NINFER_FLASH_NEXT_LOOP_CD_OMEGA")) {
+            o.loop_depth.cd_omega = std::stof(omega);
+        }
     }
     return o;
 }
@@ -360,6 +371,10 @@ void media_cache_test(const char* artifact) {
         report("again", again);
         check(again.reused_prompt_tokens > 0 && again.timings.vision_seconds == 0.0,
               "the same turn resumes from its own closure");
+        // Another prompt takes the sequence, which keeps the turn's closure in the store for the
+        // restarted Engine below: a prompt that continues the sequence's last one resumes there in
+        // place and stores no image of the closure it passes.
+        (void)engine.generate(engine.prepare_tokens(tokens(64, 5)), r);
         const auto third =
             engine.generate(engine.prepare(media_conversation({a, {}, b}, {first, second})), r);
         report("third", third);
@@ -931,6 +946,116 @@ void tensor_parallel_test(const char* artifact) {
     }
 }
 
+// Both results' tokens, log probabilities and top alternatives are the same.
+bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationResult& b) {
+    if (a.generated_token_ids != b.generated_token_ids ||
+        a.content_logprobs.size() != b.content_logprobs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.content_logprobs.size(); ++i) {
+        const auto &x = a.content_logprobs[i], &y = b.content_logprobs[i];
+        if (x.id != y.id || x.logprob != y.logprob || x.top_ids != y.top_ids ||
+            x.top_values != y.top_values) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The loop adapter (NINFER_FLASH_NEXT_LOOP_ADAPTER, NINFER_FLASH_NEXT_LOOP_ONLY=1): one pass is the
+// base model bit for bit; the passes run the same with and without CUDA Graphs; with LoopCD a
+// prompt with thinking off runs without it -- alone, beside a prompt that runs with it in one
+// batch, and after such a prompt's state in the context cache -- while a prompt with thinking on
+// takes it. Log probabilities cover content tokens only, so a prompt with thinking on closes its
+// reasoning after a budget of four tokens and answers.
+void loop_test(const char* artifact) {
+    auto r          = request(32);
+    r.execution.logprobs = true;
+    auto thought                       = r;
+    thought.execution.thinking.budget  = 4;
+    const auto for_prompt = [&](bool thinking) -> const ninfer::RequestOptions& {
+        return thinking ? thought : r;
+    };
+    const auto run = [&](ninfer::EngineOptions o, bool thinking) {
+        ninfer::Engine engine(o);
+        return engine.generate(engine.prepare(prompt(thinking)), for_prompt(thinking));
+    };
+    auto base = options(artifact);
+    base.loop_depth = {};
+    auto one = options(artifact);
+    one.loop_depth.passes = 1;
+    one.loop_depth.cd_omega.reset();
+    const auto plain = run(base, false);
+    check(same_logprobs(plain, run(one, false)), "one pass is the base model");
+
+    auto looped = options(artifact);
+    looped.cuda_graph_mode = ninfer::CudaGraphMode::On;
+    const auto graphs = run(looped, false);
+    looped.cuda_graph_mode = ninfer::CudaGraphMode::Off;
+    check(same_logprobs(graphs, run(looped, false)), "the passes run the same without graphs");
+    std::cout << "loop adapter's passes differ_from_base=" << !same_logprobs(plain, graphs) << '\n';
+
+    // LoopCD: three passes, omega 0.15 against omega 0.
+    auto contrasted = options(artifact);
+    contrasted.loop_depth.passes   = 3;
+    contrasted.loop_depth.cd_omega = 0.15F;
+    auto uncontrasted = contrasted;
+    uncontrasted.loop_depth.cd_omega = 0.0F;
+    const auto off_alone = run(uncontrasted, false);
+    check(same_logprobs(off_alone, run(contrasted, false)),
+          "a prompt with thinking off runs without LoopCD");
+    const auto on_without = run(uncontrasted, true);
+    const auto on_with    = run(contrasted, true);
+    std::cout << "loopcd thinking=on changes_tokens="
+              << (on_with.generated_token_ids != on_without.generated_token_ids)
+              << " changes_logprobs=" << !same_logprobs(on_with, on_without)
+              << " content_tokens=" << on_with.content_logprobs.size() << '\n';
+    check(!on_with.content_logprobs.empty(), "the prompt with thinking on answers within its budget");
+    check(!same_logprobs(on_with, on_without), "a prompt with thinking on takes LoopCD");
+    {
+        // One batch: the prompt with thinking off beside one with it on, against the same batch
+        // without LoopCD; its column reads its own lane's weight.
+        const auto batch = [&](const ninfer::EngineOptions& o) {
+            ninfer::Engine engine(o);
+            auto on  = engine.submit(engine.prepare(prompt(true)), thought);
+            auto off = engine.submit(engine.prepare(prompt(false)), r);
+            const auto a = on.wait();
+            return std::pair{a, off.wait()};
+        };
+        const auto [on_a, off_a] = batch(contrasted);
+        const auto [on_b, off_b] = batch(uncontrasted);
+        check(same_logprobs(off_a, off_b), "a batch's prompt with thinking off runs without LoopCD");
+        check(!same_logprobs(on_a, on_b), "the prompt with thinking on beside it takes LoopCD");
+    }
+    {
+        // The context cache: the prompt with thinking off shares all but the last tokens with the
+        // one before it, whose states ran with LoopCD, and resumes from none of them.
+        auto cached = contrasted;
+        cached.context_cache.enabled = true;
+        cached.max_concurrency        = 1;
+        auto reuse                    = r;
+        reuse.execution.allow_prefix_reuse = true;
+        // The cache cuts a prompt's chunks at its anchors: the comparison runs with it on.
+        ninfer::GenerationResult alone;
+        {
+            ninfer::Engine engine(cached);
+            alone = engine.generate(engine.prepare(prompt(false)), reuse);
+        }
+        auto reuse_thought                         = thought;
+        reuse_thought.execution.allow_prefix_reuse = true;
+        ninfer::Engine engine(cached);
+        (void)engine.generate(engine.prepare(prompt(true)), reuse_thought);
+        const auto after = engine.generate(engine.prepare(prompt(false)), reuse);
+        check(after.reused_prompt_tokens == 0, "a LoopCD state serves no prompt with thinking off");
+        check(same_logprobs(after, alone), "the prompt with thinking off runs as alone");
+        const auto again = engine.generate(engine.prepare(prompt(false)), reuse);
+        check(again.reused_prompt_tokens > 0,
+              "a prompt with thinking off resumes from one with thinking off");
+        std::cout << "loopcd cache reused=" << again.reused_prompt_tokens
+                  << " equals_cold=" << same_logprobs(again, alone) << '\n';
+    }
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
@@ -973,6 +1098,13 @@ int run_test() {
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");
         shared_only && std::string_view(shared_only) == "1") {
         shared_prefix_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* loop_only = std::getenv("NINFER_FLASH_NEXT_LOOP_ONLY");
+        loop_only && std::string_view(loop_only) == "1") {
+        const char* adapter = std::getenv("NINFER_FLASH_NEXT_LOOP_ADAPTER");
+        if (!adapter || !*adapter) { return 77; }
+        loop_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* parallel_only = std::getenv("NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY");

@@ -38,6 +38,7 @@
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/kv_stream.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/loop.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/ngram_rows.h"
@@ -49,6 +50,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sigmoid_mul.h"
+#include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/sparse_attention.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -58,6 +60,7 @@
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -363,8 +366,12 @@ struct ExpertTable {
     std::int32_t rows      = 0;
     std::vector<const void*> pointers; // each expert's rows where the artifact put them
     std::vector<const void*> device_pointers; // device aliases for pinned host experts, if any
-    DeviceBuffer table;
+    // The device table, which every visit of the layer (a loop adapter's passes) reads, and which
+    // the expert cache and stream rewrite as experts move.
+    std::shared_ptr<DeviceBuffer> table;
     bool aligned16 = false;
+
+    [[nodiscard]] void* table_p() const { return table ? table->p : nullptr; }
 
     // A null entry (another rank's expert) is never read.
     void seal() {
@@ -377,7 +384,7 @@ struct ExpertTable {
     }
 
     [[nodiscard]] ops::GgufExpertTable view() const {
-        return {format, static_cast<const void* const*>(table.p), row_bytes, aligned16};
+        return {format, static_cast<const void* const*>(table_p()), row_bytes, aligned16};
     }
 };
 
@@ -409,9 +416,9 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
         }
         out.rows = w.n;
     }
-    out.table = DeviceBuffer(pointers.size() * sizeof(void*));
+    out.table = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
     const auto& device_entries = pinned_experts ? device_pointers : pointers;
-    out.table.copy_from_host(device_entries.data(), device_entries.size() * sizeof(void*));
+    out.table->copy_from_host(device_entries.data(), device_entries.size() * sizeof(void*));
     out.pointers = std::move(pointers);
     out.device_pointers = std::move(device_pointers);
     out.seal();
@@ -441,8 +448,8 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
         pointers[e] = w.qdata;
         out.rows    = w.n;
     }
-    out.table = DeviceBuffer(pointers.size() * sizeof(void*));
-    out.table.copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
+    out.table = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
+    out.table->copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
     out.pointers = std::move(pointers);
     out.seal();
     return out;
@@ -463,8 +470,8 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
         }
     }
     out.pointers.assign(locations.size(), nullptr);
-    out.table = DeviceBuffer(out.pointers.size() * sizeof(void*));
-    out.table.copy_from_host(out.pointers.data(), out.pointers.size() * sizeof(void*));
+    out.table = std::make_shared<DeviceBuffer>(out.pointers.size() * sizeof(void*));
+    out.table->copy_from_host(out.pointers.data(), out.pointers.size() * sizeof(void*));
     return out;
 }
 
@@ -488,8 +495,8 @@ ExpertTable make_group_table(const Model& model, WeightId id, std::uint32_t grou
         out.pointers[g] = static_cast<const std::byte*>(w.qdata) +
                           std::size_t(g - begin) * out.rows * out.row_bytes;
     }
-    out.table = DeviceBuffer(out.pointers.size() * sizeof(void*));
-    out.table.copy_from_host(out.pointers.data(), out.pointers.size() * sizeof(void*));
+    out.table = std::make_shared<DeviceBuffer>(out.pointers.size() * sizeof(void*));
+    out.table->copy_from_host(out.pointers.data(), out.pointers.size() * sizeof(void*));
     out.seal();
     return out;
 }
@@ -498,10 +505,10 @@ ExpertTable make_group_table(const Model& model, WeightId id, std::uint32_t grou
 struct NativeExpertTable {
     QType format = QType::BF16;
     bool integer_a8 = false;
-    DeviceBuffer table;
+    std::shared_ptr<DeviceBuffer> table; // shared by the layer's visits, as ExpertTable's
     std::vector<Weight> operands;
     [[nodiscard]] ops::NativeExpertTable view() const {
-        return {format, static_cast<const Weight*>(table.p), integer_a8};
+        return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8};
     }
 };
 
@@ -523,8 +530,8 @@ NativeExpertTable make_native_table(const Model& model, std::span<const WeightId
         }
         operands.push_back(operand);
     }
-    out.table = DeviceBuffer(operands.size() * sizeof(Weight));
-    out.table.copy_from_host(operands.data(), operands.size() * sizeof(Weight));
+    out.table = std::make_shared<DeviceBuffer>(operands.size() * sizeof(Weight));
+    out.table->copy_from_host(operands.data(), operands.size() * sizeof(Weight));
     out.operands = std::move(operands);
     return out;
 }
@@ -630,13 +637,80 @@ struct MoePlan {
     }
 };
 
+// A loop visit's low-rank update of one projection (qwen3_5::LoopLoraWeights): down FP32 [K, R],
+// up FP32 [R, N] (a query update's gate rows in up_gate) and the visit's gate rows.
+struct LoraPlan {
+    Tensor down, up, up_gate;
+    ops::LowRankGate gate;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return down.data != nullptr; }
+    [[nodiscard]] std::int32_t rank() const noexcept { return down.ne[1]; }
+};
+
+// The shared expert of a visit with updates of it, outside the routed call: its gate, up and down
+// projections (a tensor-parallel rank's run of it).
+struct SharedExpertPlan {
+    Projection gate, up, down;
+};
+
+// A loop adapter's work on one visit (docs/looped-qwen.md), on its rank's copy of the adapter.
+struct VisitPlan {
+    std::uint32_t pass = 0;
+    // Before the visit: the stack becomes the anchor (pass 0's first core visit), or a later pass
+    // enters from the anchor and the previous pass's exit (its first core visit), and then the
+    // visit's cross-pass mixer updates it.
+    bool anchor = false;
+    struct Entry {
+        Tensor state_norm, anchor_norm, down, up;
+        ops::LoopGateRow state_gate, mix_gate;
+        // The pass's mixers' down sides, in visit order (ops::loop_stack_mix_project).
+        std::vector<ops::LoopMixDown> mixers;
+        std::int32_t mixer_rank = 0; // their rank rows together
+    };
+    std::optional<Entry> entry;
+    struct Mixer {
+        Tensor up;
+        ops::LoopGateRow kappa, gamma;
+        std::int32_t rank_offset = 0; // its rows of the entry's u
+        std::int32_t u_rows      = 0; // the rows of that u: Entry::mixer_rank
+    };
+    std::optional<Mixer> mixer;
+    // After the visit: the stack is the pass's exit, which the next pass reads (exit), which pass 0
+    // keeps as LoopCD's first reference (keep_first), or which LoopCD-Hidden extrapolates
+    // (contrast, the last pass).
+    bool exit = false, keep_first = false, contrast = false;
+    std::array<LoraPlan, kLoopLoraRoles> lora;
+
+    [[nodiscard]] const LoraPlan* update(LoopLoraRole role) const noexcept {
+        const LoraPlan& l = lora[static_cast<std::size_t>(role)];
+        return l ? &l : nullptr;
+    }
+    // The visit computes its shared expert itself, with updates of it.
+    [[nodiscard]] bool shared_updates() const noexcept {
+        return update(LoopLoraRole::SharedGate) != nullptr ||
+               update(LoopLoraRole::SharedUp) != nullptr ||
+               update(LoopLoraRole::SharedDown) != nullptr;
+    }
+};
+
 struct LayerPlan {
     std::size_t rank = 0;
+    // The stored layer the plan runs (a loop adapter's visits copy their layer's plan).
+    std::uint32_t layer = 0;
     HcPlan attn_hc, mlp_hc;
     std::optional<GdnPlan> gdn;
     std::optional<QsaPlan> qsa;
     std::optional<PlePlan> ple;
     MoePlan moe;
+    // A layer the loop adapter updates: its shared expert's projections.
+    std::optional<SharedExpertPlan> shared_expert;
+    // A looping run's visit with work of the adapter's.
+    std::optional<VisitPlan> loop;
+
+    [[nodiscard]] const LoraPlan* update(LoopLoraRole role) const noexcept {
+        return loop ? loop->update(role) : nullptr;
+    }
+    [[nodiscard]] bool own_shared() const noexcept { return loop && loop->shared_updates(); }
 };
 
 // One plane of a sparse-attention layer's paged KV, [leading, 64, heads, pages]: device memory,
@@ -676,6 +750,8 @@ struct SequenceState {
     LayerState mtp;
     DeviceBuffer mtp_pending, mtp_scratch_tail;
     bool drafter_follows = true;
+    // The loop adapter's LoopCD-Hidden is off for the sequence's tokens (Executor::set_loop_cd).
+    bool loop_cd_off = false;
     // The last verify(): the n-gram context before it and the tokens it ran.
     NgramContext verify_context;
     std::vector<std::int32_t> verify_tokens;
@@ -739,6 +815,26 @@ struct ColumnRun {
     std::int32_t count  = 0;
 };
 
+// Where a call keeps a loop adapter's pass states of its columns (FP32, column c at c): the anchor,
+// the previous pass's exit and pass 0's (LoopCD's first reference), each [W, columns] for a stack
+// W wide, and the products of a pass's mixers, [mixer rank, columns].
+struct LoopPlanes {
+    float* anchor   = nullptr;
+    float* previous = nullptr;
+    float* first    = nullptr;
+    float* u        = nullptr;
+    std::int32_t width = 0, u_rows = 0;
+
+    // The planes of the call's columns from `column`.
+    [[nodiscard]] LoopPlanes at(std::int32_t column) const {
+        const auto shift = [&](float* p, std::int32_t rows) {
+            return p != nullptr ? p + std::size_t(rows) * std::size_t(column) : nullptr;
+        };
+        return {shift(anchor, width), shift(previous, width), shift(first, width),
+                shift(u, u_rows), width, u_rows};
+    }
+};
+
 // What one device holds for the layers it runs: activation planes sized for a full chunk and a
 // scoped workspace.
 struct RankState {
@@ -785,6 +881,7 @@ struct RankState {
     std::int32_t* selected  = nullptr;
     std::int32_t* counts    = nullptr;
     std::int32_t* route_ids = nullptr; // a tensor-parallel rank's routes; rank 0 records its own
+    std::int32_t* lanes     = nullptr; // LoopCD: each column's sequence slot
     void* rows              = nullptr; // staged n-gram rows
     void* logits            = nullptr; // head rank only
     // The Gated DeltaNet state of the rank's layers, one slot per sequence (gdn_local maps a layer
@@ -808,6 +905,10 @@ struct RankState {
     std::array<DeviceBuffer, 4> kv_staging;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
+    // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
+    // LoopCD's weight of each sequence (FP32 [sequences]; zero turns it off).
+    DeviceBuffer loop_backing, loop_omega;
+    LoopPlanes loop;
 };
 
 // Where a span keeps a sequence's state (Executor::forward's cut): before chunk `chunk`, the first
@@ -954,6 +1055,9 @@ struct Executor::Impl {
     HcPlan final_mixer;
     std::vector<LayerPlan> layers;
     static constexpr std::size_t kSegmentLayers = 6;
+    // The words a pass stages per token: its id, position, RoPE position, scatter column, three
+    // RoPE axes and LoopCD lane.
+    static constexpr std::uint64_t kStagedWords = 8;
     std::vector<Segment> segments;
     std::vector<RankState> ranks;
     std::vector<SequenceState> sequences;
@@ -1213,6 +1317,9 @@ struct Executor::Impl {
     std::vector<std::uint64_t> span_row_ids;
     // Each chunk's MoE input and hyper-connection injection between a layer's two phases.
     DeviceBuffer span_mixed, span_inject;
+    // A looping loop adapter's pass states of the span's tokens (LoopPlanes, column = token).
+    DeviceBuffer span_loop_backing;
+    LoopPlanes span_loop;
     std::size_t span_row_bytes = 0; // n-gram rows of one token
     // A span's expert phase runs consecutive chunks in one wide call, whose matrix products then
     // take wider column tiles: the group's routes and output. A group is the whole span while its
@@ -1383,6 +1490,7 @@ struct Executor::Impl {
         }
         plan_segments();
         allocate_ranks();
+        allocate_loop();
         allocate_exchange();
         allocate_vision();
         allocate_sequences();
@@ -1483,6 +1591,163 @@ struct Executor::Impl {
 
     [[nodiscard]] bool tensor() const noexcept { return model.tensor_parallel(); }
 
+    // A loop adapter that runs more than one pass, and LoopCD-Hidden on its last.
+    [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
+    [[nodiscard]] bool contrasts() const noexcept { return loops() && config.loop->cd_omega != 0; }
+
+    // The rows of a pass's mixer products (VisitPlan::Entry::mixer_rank), the most of any pass.
+    [[nodiscard]] std::int32_t loop_u_rows() const {
+        std::int32_t rows = 0;
+        for (const LayerPlan& plan : layers) {
+            if (plan.loop && plan.loop->entry) { rows = std::max(rows, plan.loop->entry->mixer_rank); }
+        }
+        return rows;
+    }
+
+    // The bytes of LoopPlanes for `columns` columns.
+    [[nodiscard]] std::uint64_t loop_plane_bytes(std::uint64_t columns) const {
+        if (!loops()) { return 0; }
+        const std::uint64_t width = std::uint64_t(config.hc_count) * config.hidden_size;
+        const bool first = contrasts() && config.loop->cd_reference_first && config.loop->passes >= 3;
+        return columns * ((first ? 3 : 2) * width + std::uint64_t(loop_u_rows())) * 4;
+    }
+
+    // LoopPlanes over `backing` (loop_plane_bytes(columns) bytes) for `columns` columns.
+    [[nodiscard]] LoopPlanes loop_planes(void* backing, std::uint64_t columns) const {
+        const std::int32_t width = static_cast<std::int32_t>(config.hc_count * config.hidden_size);
+        const bool first = contrasts() && config.loop->cd_reference_first && config.loop->passes >= 3;
+        auto* at         = static_cast<float*>(backing);
+        LoopPlanes out;
+        out.width    = width;
+        out.u_rows   = loop_u_rows();
+        out.anchor   = at;
+        out.previous = at + std::size_t(width) * columns;
+        out.first    = first ? at + 2 * std::size_t(width) * columns : nullptr;
+        out.u        = at + std::size_t(first ? 3 : 2) * width * columns;
+        return out;
+    }
+
+    // Every rank that runs a core visit: the pass states of a chunk's columns, and LoopCD's
+    // weight of every sequence.
+    void allocate_loop() {
+        if (!loops()) { return; }
+        for (RankState& rank : ranks) {
+            const bool core = std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& plan) {
+                return (loop_enters(plan) || loop_exits(plan)) &&
+                       (plan.rank == rank.rank || tensor());
+            });
+            if (!core) { continue; }
+            RankBinding bind(device, rank.rank);
+            rank.loop_backing = DeviceBuffer(loop_plane_bytes(options.prefill_chunk));
+            rank.loop         = loop_planes(rank.loop_backing.p, options.prefill_chunk);
+            memory.ranks[rank.rank].workspace_bytes += rank.loop_backing.bytes;
+            if (contrasts()) {
+                const std::vector<float> omega(options.sequences, config.loop->cd_omega);
+                rank.loop_omega = DeviceBuffer(omega.size() * sizeof(float));
+                rank.loop_omega.copy_from_host(omega.data(), omega.size() * sizeof(float));
+            }
+        }
+    }
+
+    // Whether the adapter works on the stack before visit `plan` reads it, or after its experts.
+    [[nodiscard]] static bool loop_enters(const LayerPlan& plan) noexcept {
+        return plan.loop && (plan.loop->anchor || plan.loop->entry || plan.loop->mixer);
+    }
+    [[nodiscard]] static bool loop_exits(const LayerPlan& plan) noexcept {
+        return plan.loop && (plan.loop->exit || plan.loop->keep_first || plan.loop->contrast);
+    }
+
+    // Before visit `plan` over a call's `count` columns of a completed stack (FP32 [W, count] at
+    // `stack`), `planes` at the call's first column: the anchor, the pass's entry with its mixers'
+    // products, and the visit's cross-pass mixer (docs/looped-qwen.md).
+    void loop_enter(const LayerPlan& plan, RankState& rank, float* stack, std::int32_t count,
+                    const LoopPlanes& planes) {
+        const VisitPlan& visit = *plan.loop;
+        const cudaStream_t s   = rank.stream;
+        const auto streams     = static_cast<std::int32_t>(config.hc_count);
+        Tensor x(stack, DType::FP32, {planes.width, count});
+        if (visit.anchor) {
+            CUDA_CHECK(cudaMemcpyAsync(planes.anchor, stack, x.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
+        if (visit.entry) {
+            const VisitPlan::Entry& e = *visit.entry;
+            const Tensor anchor(planes.anchor, DType::FP32, {planes.width, count});
+            const Tensor previous(planes.previous, DType::FP32, {planes.width, count});
+            auto scope = rank.workspace->scope();
+            ops::loop_stack_entry(anchor, previous, streams, e.state_norm, e.anchor_norm, e.down, e.up,
+                                  e.state_gate, e.mix_gate,
+                                  config.loop->entry_rms_match ? ops::LoopEntryScale::RmsMatch
+                                                               : ops::LoopEntryScale::ReferenceRms,
+                                  x, *rank.workspace, s);
+            if (!e.mixers.empty()) {
+                Tensor u(planes.u, DType::FP32, {e.mixer_rank, count});
+                Tensor stats = rank.workspace->alloc(DType::FP32, {streams * count});
+                ops::loop_stack_mix_project(previous, streams, e.mixers, u, stats, s);
+            }
+        }
+        if (visit.mixer) {
+            const VisitPlan::Mixer& m = *visit.mixer;
+            const Tensor u(planes.u, DType::FP32, {m.u_rows, count});
+            ops::loop_stack_mix_apply(x, u, m.rank_offset, m.up, m.kappa, m.gamma, s);
+        }
+    }
+
+    // After visit `plan`'s experts over the same columns, the stack completed: a pass's exit, pass
+    // 0's kept as LoopCD's first reference, and LoopCD-Hidden on the last pass's by each column's
+    // `lanes`.
+    void loop_exit(const LayerPlan& plan, RankState& rank, float* stack, std::int32_t count,
+                   const LoopPlanes& planes, const ops::LoopLaneOmega& lanes) {
+        const VisitPlan& visit = *plan.loop;
+        const cudaStream_t s   = rank.stream;
+        Tensor x(stack, DType::FP32, {planes.width, count});
+        if (visit.exit) {
+            CUDA_CHECK(
+                cudaMemcpyAsync(planes.previous, stack, x.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
+        if (visit.keep_first) {
+            CUDA_CHECK(cudaMemcpyAsync(planes.first, stack, x.bytes(), cudaMemcpyDeviceToDevice, s));
+        }
+        if (visit.contrast) {
+            const LoopConfig& loop = *config.loop;
+            const Tensor reference(planes.first != nullptr ? planes.first : planes.previous,
+                                   DType::FP32, {planes.width, count});
+            ops::loop_stack_cd_hidden(x, reference,
+                                      loop.cd_per_stream ? static_cast<std::int32_t>(config.hc_count)
+                                                         : 1,
+                                      lanes, loop.cd_rms_match, s);
+        }
+    }
+
+    void set_loop_cd(std::uint32_t sequence, bool on) {
+        if (!contrasts()) { return; }
+        sequences.at(sequence).loop_cd_off = !on;
+        const float omega = on ? config.loop->cd_omega : 0.0F;
+        for (RankState& rank : ranks) {
+            if (rank.loop_omega.p == nullptr) { continue; }
+            RankBinding bind(device, rank.rank);
+            // Pageable source: the copy takes the value before it returns.
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(rank.loop_omega.p) + sequence, &omega,
+                                       sizeof(omega), cudaMemcpyHostToDevice, rank.stream));
+        }
+    }
+
+    // LoopCD's lanes of a pass's columns [column, column + count): each column's staged slot.
+    [[nodiscard]] ops::LoopLaneOmega pass_lanes(const RankState& rank, std::int32_t column,
+                                                std::int32_t count) const {
+        if (rank.lanes == nullptr) { return {}; }
+        return {Tensor(rank.loop_omega.p, DType::FP32, {static_cast<std::int32_t>(options.sequences)}),
+                Tensor(rank.lanes + column, DType::I32, {count}), 1};
+    }
+
+    // A span chunk's lanes: every column is its sequence's.
+    [[nodiscard]] ops::LoopLaneOmega chunk_lanes(const RankState& rank, const SequenceState& sequence,
+                                                 std::int32_t count) const {
+        if (!contrasts()) { return {}; }
+        return {Tensor(rank.loop_omega.p, DType::FP32, {static_cast<std::int32_t>(options.sequences)}),
+                Tensor(static_cast<std::int32_t*>(rank.slot_ids.p) + sequence.slot, DType::I32, {1}),
+                count};
+    }
+
     // Tensor parallelism: the head rows rank `rank` projects.
     [[nodiscard]] std::uint64_t head_rows(std::size_t rank) const {
         const auto& rows = model.weights().head_rows;
@@ -1558,20 +1823,152 @@ struct Executor::Impl {
             head_columns = static_cast<std::int32_t>(
                 std::clamp<std::uint64_t>(kHeadGatherBytes / (widest * 2), 1, max_logit_rows));
         }
+        std::vector<LayerPlan> stored;
         for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-            layers.push_back(make_layer_plan(w.layers[i], model.stages().placement(i).stage,
+            stored.push_back(make_layer_plan(w.layers[i], model.stages().placement(i).stage,
                                              config.num_experts,
                                              tensor() ? &w.layers[i].moe : nullptr));
+            finish_layer_plan(stored.back(), i, 0);
         }
+        layers = visit_plans(std::move(stored), 0);
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
             rank_embedding_tables.push_back(native_weight(model.weight(model.embedding(r)).view));
             std::vector<LayerPlan> plans;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
                 plans.push_back(make_layer_plan(model.layer_weights(r, i), r, config.num_experts,
                                                 &w.layers[i].moe));
+                finish_layer_plan(plans.back(), i, r);
             }
-            rank_layers.push_back(std::move(plans));
+            rank_layers.push_back(visit_plans(std::move(plans), r));
         }
+    }
+
+    // The loop adapter's copy on `rank` (LoopWeights; rank 0's without tensor parallelism).
+    [[nodiscard]] const LoopWeights& loop_weights(std::size_t rank) const {
+        return rank == 0 ? *model.weights().loop : model.weights().rank_loop.at(rank - 1);
+    }
+
+    // An FP32 adapter parameter as stored ([rows, columns]: the Tensor [columns, rows]).
+    [[nodiscard]] Tensor loop_tensor(WeightId id) const {
+        const auto& shape = model.weight(id).view.shape;
+        if (shape.size() == 1) {
+            return direct(model, id, {static_cast<std::int32_t>(shape[0])}, DType::FP32);
+        }
+        return direct(model, id,
+                      {static_cast<std::int32_t>(shape[1]), static_cast<std::int32_t>(shape[0])},
+                      DType::FP32);
+    }
+
+    // Stored layer `layer`'s plan on `rank`: its index and, where the adapter updates its shared
+    // expert, that expert's projections (the rank's run of it).
+    void finish_layer_plan(LayerPlan& plan, std::uint32_t layer, std::size_t rank) {
+        plan.layer = layer;
+        if (!config.loop || !config.loop->looping() || layer < config.loop->core_begin ||
+            layer >= config.loop->coda_end) {
+            return;
+        }
+        const LoopLayerWeights& adapter =
+            loop_weights(rank).layers.at(layer - config.loop->core_begin);
+        const auto updated = [&](LoopLoraRole role) {
+            return adapter.lora[static_cast<std::size_t>(role)].has_value();
+        };
+        if (!updated(LoopLoraRole::SharedGate) && !updated(LoopLoraRole::SharedUp) &&
+            !updated(LoopLoraRole::SharedDown)) {
+            return;
+        }
+        const MoeWeights& moe = rank == 0 ? model.weights().layers[layer].moe
+                                          : model.layer_weights(rank, layer).moe;
+        RankBinding bind(device, plan.rank);
+        plan.shared_expert = SharedExpertPlan{make_projection(model, {moe.shared_gate}),
+                                              make_projection(model, {moe.shared_up}),
+                                              make_projection(model, {moe.shared_down})};
+    }
+
+    // The plans a pass runs from the stored layers' plans on `rank`: a loop adapter's visits, each
+    // a copy of its layer's plan with the adapter's work on it, or the stored plans.
+    [[nodiscard]] std::vector<LayerPlan> visit_plans(std::vector<LayerPlan> stored,
+                                                     std::size_t rank) const {
+        if (!config.loop) { return stored; }
+        const LoopConfig& loop = *config.loop;
+        std::vector<LayerPlan> out;
+        out.reserve(loop.visits.size());
+        for (std::size_t v = 0; v < loop.visits.size(); ++v) {
+            LayerPlan plan = stored.at(loop.visits[v].layer);
+            if (loop.looping()) { plan.loop = visit_plan(rank, v); }
+            out.push_back(std::move(plan));
+        }
+        return out;
+    }
+
+    // Visit `v`'s work of the adapter on `rank`, none outside the core and the coda (as
+    // qwen3_5's loop_parameters builds it): the anchor, entry, mixer and exit of a core visit, the
+    // low-rank updates of a later pass's core visit (gated by its rows) and of a coda visit.
+    [[nodiscard]] std::optional<VisitPlan> visit_plan(std::size_t rank, std::size_t v) const {
+        const LoopConfig& loop        = *config.loop;
+        const qwen3_5::LoopVisit visit = loop.visits[v];
+        if (visit.layer < loop.core_begin || visit.layer >= loop.coda_end) { return std::nullopt; }
+        const LoopWeights& weights    = loop_weights(rank);
+        const LoopLayerWeights& layer = weights.layers.at(visit.layer - loop.core_begin);
+        const bool core               = loop.core(visit.layer);
+        const auto row = [&](WeightId table, std::uint32_t slot) {
+            const Tensor t = loop_tensor(table);
+            return t.slice(1, static_cast<std::int32_t>(slot), 1).view({t.ne[0]});
+        };
+        const auto gate_row = [&](const qwen3_5::LoopGateWeights& gate) {
+            return ops::LoopGateRow{loop_tensor(gate.base), row(gate.pass, loop.pass_slot(visit.pass)),
+                                    row(gate.remaining, loop.remaining_slot(visit.pass))};
+        };
+        VisitPlan out;
+        out.pass = visit.pass;
+        if (core) {
+            const bool last = visit.layer + 1 == loop.core_end;
+            out.anchor      = visit.pass == 0 && visit.layer == loop.core_begin;
+            out.exit        = last && visit.pass + 1 < loop.passes;
+            out.keep_first  = last && visit.pass == 0 && loop.cd_reference_first &&
+                             loop.passes >= 3 && loop.cd_omega != 0;
+            out.contrast    = last && visit.pass + 1 == loop.passes && loop.cd_omega != 0;
+            if (visit.pass == 0) { return out; }
+            std::int32_t offset = 0, own = -1;
+            std::vector<ops::LoopMixDown> mixers;
+            for (std::uint32_t l = loop.core_begin; l < loop.core_end; ++l) {
+                const auto& mixer = weights.layers.at(l - loop.core_begin).mixer;
+                if (!mixer) { continue; }
+                if (l == visit.layer) { own = offset; }
+                mixers.push_back({loop_tensor(mixer->norm), loop_tensor(mixer->down)});
+                offset += mixers.back().down.ne[1];
+            }
+            if (visit.layer == loop.core_begin) {
+                out.entry = VisitPlan::Entry{loop_tensor(weights.state_norm),
+                                             loop_tensor(weights.anchor_norm),
+                                             loop_tensor(weights.down),
+                                             loop_tensor(weights.up),
+                                             gate_row(weights.state_gate),
+                                             gate_row(weights.mix_gate),
+                                             std::move(mixers),
+                                             offset};
+            }
+            if (layer.mixer) {
+                out.mixer = VisitPlan::Mixer{loop_tensor(layer.mixer->up),
+                                             gate_row(layer.mixer->kappa),
+                                             gate_row(layer.mixer->gamma), own, offset};
+            }
+        }
+        for (std::size_t role = 0; role < kLoopLoraRoles; ++role) {
+            const auto& stored = layer.lora[role];
+            if (!stored) { continue; }
+            LoraPlan& lora = out.lora[role];
+            lora.down      = loop_tensor(stored->down);
+            lora.up        = loop_tensor(stored->up);
+            if (stored->up_gate.index != WeightId{}.index) {
+                lora.up_gate = loop_tensor(stored->up_gate);
+            }
+            lora.gate.scale = loop.scale(static_cast<std::uint32_t>(lora.down.ne[1]));
+            if (core && stored->pass_gate.index != WeightId{}.index) {
+                lora.gate.pass      = row(stored->pass_gate, loop.pass_slot(visit.pass));
+                lora.gate.remaining = row(stored->remaining_gate, loop.remaining_slot(visit.pass));
+            }
+        }
+        return out;
     }
 
     void plan_mtp() {
@@ -1595,6 +1992,15 @@ struct Executor::Impl {
         plan.layer = make_layer_plan(w.layer, model.head_rank(), model.mtp_config()->num_experts);
         plan.final_mixer = make_hc(model, w.final_mixer, config);
         mtp              = std::move(plan);
+    }
+
+    // The visits a drafter taps: each target layer's last, which a loop's LoopCD-Hidden has
+    // already corrected (as the dense loop's taps read).
+    void assign_taps(std::span<const std::uint32_t> targets) {
+        tap_of.assign(layers.size(), -1);
+        for (std::size_t t = 0; t < targets.size(); ++t) {
+            tap_of.at(config.last_visit(targets[t])) = static_cast<std::int32_t>(t);
+        }
     }
 
     // The DFlash2 drafter's operands on the head rank (it reads the token embedding there, which
@@ -1638,10 +2044,7 @@ struct Executor::Impl {
         }
         dflash2_head = make_projection(
             std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
-        tap_of.assign(layers.size(), -1);
-        for (std::size_t t = 0; t < c.target_layer_ids.size(); ++t) {
-            tap_of.at(c.target_layer_ids[t]) = static_cast<std::int32_t>(t);
-        }
+        assign_taps(c.target_layer_ids);
         dflash2_operands = std::move(p);
     }
 
@@ -1652,10 +2055,7 @@ struct Executor::Impl {
         RankBinding bind(device, model.head_rank());
         dflash2_head = make_projection(
             std::vector{model.input(model.weights().output_head, "text/final_hidden")});
-        tap_of.assign(layers.size(), -1);
-        for (std::size_t t = 0; t < c.target_layer_ids.size(); ++t) {
-            tap_of.at(c.target_layer_ids[t]) = static_cast<std::int32_t>(t);
-        }
+        assign_taps(c.target_layer_ids);
     }
 
     // The feature columns a pass captures: a verification of every sequence, each sequence's
@@ -1969,6 +2369,7 @@ struct Executor::Impl {
                                   projections_workspace({&plan.ple->key, &plan.ple->value}, t),
                                   ops::ple_inject_workspace_bytes(t)});
             }
+            if (plan.loop) { bytes = std::max(bytes, loop_workspace(plan, t)); }
         }
         if (tensor()) {
             // A gather's columns of the rank's head rows, of the text or of a draft; rank 0 places
@@ -2026,6 +2427,34 @@ struct Executor::Impl {
         return bytes + (16U << 20);
     }
 
+    // The workspace of a loop visit's own calls over `t` columns: its pass entry with the mixers'
+    // statistics, a projection group's or router's update u (lowrank_project: at most 128 rows)
+    // beside the router's own, and a shared expert computed with its updates (add_shared_expert).
+    [[nodiscard]] std::size_t loop_workspace(const LayerPlan& plan, std::int32_t t) const {
+        const VisitPlan& visit = *plan.loop;
+        const auto streams     = static_cast<std::int32_t>(config.hc_count);
+        const std::uint64_t u  = round_up(std::uint64_t(128) * t * 4);
+        std::size_t bytes      = u + ops::moe_route_workspace_bytes(
+                                    t, static_cast<std::int32_t>(config.num_experts));
+        if (visit.entry) {
+            bytes = std::max<std::size_t>(
+                bytes, ops::loop_stack_entry_workspace_bytes(
+                           streams, static_cast<std::int32_t>(config.loop->entry_rank), 1, t) +
+                           round_up(std::uint64_t(streams) * t * 4));
+        }
+        if (plan.own_shared()) {
+            const SharedExpertPlan& p   = *plan.shared_expert;
+            const std::uint64_t planes = 2 * round_up(std::uint64_t(p.gate.rows) * t * 4) +
+                                         round_up(std::uint64_t(p.gate.rows) * t * 2) +
+                                         round_up(std::uint64_t(p.down.rows) * t * 4);
+            bytes = std::max<std::size_t>(
+                bytes, planes + std::max<std::size_t>({projection_workspace(p.gate, t, true),
+                                                       projection_workspace(p.up, t, true),
+                                                       projection_workspace(p.down, t, true), u}));
+        }
+        return bytes;
+    }
+
     void allocate_ranks() {
         const std::uint64_t t     = options.prefill_chunk;
         // Prompt pieces (tensor_pieces) exchange FP32 prompt partials; BF16 and 8-bit partials
@@ -2080,6 +2509,7 @@ struct Executor::Impl {
                 {reinterpret_cast<void**>(&rank.counts), t * 4},
                 {reinterpret_cast<void**>(&rank.route_ids),
                  std::uint64_t(config.num_experts_per_tok) * t * 4},
+                {reinterpret_cast<void**>(&rank.lanes), contrasts() ? t * 4 : 0},
                 {&rank.rows, std::uint64_t(config.ngram_heads()) * t * row_b},
             };
             if (r == model.head_rank()) {
@@ -2097,10 +2527,12 @@ struct Executor::Impl {
                 *slot = static_cast<std::byte*>(rank.activations.p) + offset;
                 offset += round_up(bytes);
             }
-            // Without prompt pieces (tensor_pieces) there is no exchanged mixer output plane.
+            // Without prompt pieces (tensor_pieces) there is no exchanged mixer output plane, and
+            // without LoopCD no lanes.
             if (!pieces) {
                 rank.mixer_out = nullptr;
             }
+            if (!contrasts()) { rank.lanes = nullptr; }
             rank.workspace = std::make_unique<DeviceArena>(workspace_bytes(r));
             if (r == 0 && planned_group_chunks() > 1) {
                 group_workspace_from = round_up(workspace_bytes(r, false));
@@ -2113,9 +2545,11 @@ struct Executor::Impl {
             rank.slot_ids.copy_from_host(identity.data(), std::size_t(options.sequences) * 4);
             rank.route_done = DeviceBuffer(4);
             rank.route_done.fill(0);
-            // ids, positions, RoPE positions, scatter columns, three-axis RoPE positions, rows.
+            // ids, positions, RoPE positions, scatter columns, three-axis RoPE positions, LoopCD
+            // lanes, rows.
             rank.staging = std::make_unique<PinnedHostBuffer>(
-                round_up(t * 28) + round_up(std::uint64_t(config.ngram_heads()) * t * row_b));
+                round_up(t * kStagedWords * 4) +
+                round_up(std::uint64_t(config.ngram_heads()) * t * row_b));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.staged, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.done, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, cudaEventDisableTiming));
@@ -2689,13 +3123,26 @@ struct Executor::Impl {
                               : *model.dflash2_config()->sliding_window;
     }
 
-    // The layers whose experts the route records, the expert cache and the expert stream serve:
-    // the text layers, then the MTP block's.
+    // The expert layer of call `call`, a visit or the MTP block's (at layers.size()): the stored
+    // text layer the visit runs, or the MTP block's after the stored ones. The expert cache, the
+    // expert stream, the staged misses and the hybrid experts serve expert layers (a loop
+    // adapter's visits of one layer read its experts through the same tables); the route records
+    // and the slot pools' prefetches follow the calls.
+    [[nodiscard]] std::size_t expert_of(std::size_t call) const {
+        return call < layers.size() ? layers[call].layer : text_experts();
+    }
+
+    // The text model's expert layers: its stored layers.
+    [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
+
+    // The layers whose experts the expert cache and the expert stream serve, by expert layer: the
+    // stored text layers (each one's first visit's plan), then the MTP block's.
     [[nodiscard]] std::vector<std::pair<const LayerPlan*, const MoeWeights*>>
     expert_layers() const {
         std::vector<std::pair<const LayerPlan*, const MoeWeights*>> out;
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            out.emplace_back(&layers[i], &model.weights().layers[i].moe);
+        for (std::uint32_t i = 0; i < text_experts(); ++i) {
+            const std::size_t visit = config.loop ? config.loop->first_visit_of(i) : i;
+            out.emplace_back(&layers.at(visit), &model.weights().layers[i].moe);
         }
         if (mtp) { out.emplace_back(&mtp->layer, &model.mtp_weights()->layer.moe); }
         return out;
@@ -2705,8 +3152,12 @@ struct Executor::Impl {
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         const auto expert = expert_layers();
+        // A route record per call: every visit's, then the MTP block's, a rank's calls side by side.
+        std::vector<std::size_t> calls;
+        for (const LayerPlan& plan : layers) { calls.push_back(plan.rank); }
+        if (mtp) { calls.push_back(mtp->layer.rank); }
         std::vector<std::size_t> on_rank(device.size(), 0);
-        for (const auto& [plan, moe] : expert) { ++on_rank[plan->rank]; }
+        for (const std::size_t rank : calls) { ++on_rank[rank]; }
         route_blocks.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
             if (on_rank[r] == 0) { continue; }
@@ -2714,12 +3165,12 @@ struct Executor::Impl {
             route_blocks[r] = DeviceBuffer(on_rank[r] * pairs * sizeof(std::int32_t));
         }
         std::fill(on_rank.begin(), on_rank.end(), 0);
-        for (const auto& [plan, moe] : expert) {
-            route_records.push_back(static_cast<std::byte*>(route_blocks[plan->rank].p) +
-                                    on_rank[plan->rank]++ * pairs * sizeof(std::int32_t));
+        for (const std::size_t rank : calls) {
+            route_records.push_back(static_cast<std::byte*>(route_blocks[rank].p) +
+                                    on_rank[rank]++ * pairs * sizeof(std::int32_t));
         }
         route_host =
-            std::make_unique<PinnedHostBuffer>(expert.size() * pairs * sizeof(std::int32_t));
+            std::make_unique<PinnedHostBuffer>(calls.size() * pairs * sizeof(std::int32_t));
         const ExpertResidency residency = model.options().experts;
         const bool native_host = residency == ExpertResidency::Host &&
             std::any_of(expert.begin(), expert.end(), [](const auto& item) { return item.first->moe.native.has_value(); });
@@ -2806,10 +3257,10 @@ struct Executor::Impl {
                     .rank        = plan->rank,
                     .stream      = ranks[plan->rank].stream,
                     .experts     = {moe->located_gate, moe->located_up, moe->located_down},
-                    .tables      = {plan->moe.gate.table.p, plan->moe.up.table.p,
-                                    plan->moe.down.table.p},
-                    .widest_call = i >= layers.size() ? widest_draft : widest_call,
-                    .own_pool    = i >= layers.size()});
+                    .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
+                                    plan->moe.down.table_p()},
+                    .widest_call = i >= text_experts() ? widest_draft : widest_call,
+                    .own_pool    = i >= text_experts()});
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, grows,
@@ -2827,7 +3278,7 @@ struct Executor::Impl {
             const auto bank = [](const ExpertTable& table) {
                 return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
                                   .host         = table.pointers,
-                                  .table        = table.table.p,
+                                  .table        = table.table_p(),
                                   .device       = table.device_pointers};
             };
             cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
@@ -2849,7 +3300,7 @@ struct Executor::Impl {
         }
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
                                               profile ? &*profile : nullptr,
-                                              expert.size() > layers.size());
+                                              expert.size() > text_experts());
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += bytes[r];
         }
@@ -2921,10 +3372,10 @@ struct Executor::Impl {
                                       layer.expert_scales.size() * sizeof(float),
                                       cudaMemcpyDeviceToHost));
             }
-            layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table.p);
+            layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
             // The text layers' slots follow their misses; the MTP block's keep the cache's own
             // policy.
-            if (cache && !stream && i < layers.size()) {
+            if (cache && !stream && i < text_experts()) {
                 cache->hand_over(i);
                 layer.admit = true;
             }
@@ -3025,8 +3476,8 @@ struct Executor::Impl {
         }
     }
 
-    // Copies the experts of text layer `index` that `wanted` selects and the cache lacks into the
-    // pool's banks, each at its own index, and points `entries` (the gate, up and down tables) at
+    // Copies the experts of text call `index` (a visit) that `wanted` selects and the cache lacks
+    // into the pool's banks, each at its own index, and points `entries` (the gate, up and down tables) at
     // the cache or the copies; unselected experts get none. While the layer's cache slots are not
     // all taken (a handed-over layer, ExpertCache::admit_free), such an expert goes into a free
     // slot instead and the cache's tables point at it behind the copy, so later calls find it
@@ -3038,6 +3489,7 @@ struct Executor::Impl {
     void stage_pool(const SlotPool& pool, const SlotPool::Buffer& buffer, std::size_t index,
                     Wanted&& wanted, const void** entries, cudaStream_t stream) {
         const MoePlan& m             = layers[index].moe;
+        const std::size_t layer      = expert_of(index); // the cache's
         const std::size_t experts    = m.gate.pointers.size();
         const ExpertTable* tables[3] = {&m.gate, &m.up, &m.down};
         std::array<std::uint64_t, 3> bytes{};
@@ -3046,13 +3498,13 @@ struct Executor::Impl {
         }
         auto* storage     = static_cast<std::byte*>(buffer.storage.p);
         const auto cached = [&](std::size_t e) {
-            return cache && cache->cached(index, 0, std::int32_t(e)) != nullptr;
+            return cache && cache->cached(layer, 0, std::int32_t(e)) != nullptr;
         };
         const std::array<void*, 3> cache_tables =
-            cache ? cache->tables(index) : std::array<void*, 3>{};
+            cache ? cache->tables(layer) : std::array<void*, 3>{};
         const auto admitted = [&](std::size_t e) {
             ExpertCache::Admitted slot;
-            if (!cache || !cache->admit_free(index, std::int32_t(e), slot)) { return false; }
+            if (!cache || !cache->admit_free(layer, std::int32_t(e), slot)) { return false; }
             for (int k = 0; k < 3; ++k) {
                 CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
                                            std::size_t(bytes[k]), cudaMemcpyHostToDevice, stream));
@@ -3093,7 +3545,7 @@ struct Executor::Impl {
                 flush(e);
                 for (int k = 0; k < 3; ++k) {
                     entries[k * experts + e] =
-                        wanted(e) ? cache->cached(index, k, std::int32_t(e)) : nullptr;
+                        wanted(e) ? cache->cached(layer, k, std::int32_t(e)) : nullptr;
                 }
                 continue;
             }
@@ -3106,19 +3558,19 @@ struct Executor::Impl {
         flush(experts);
     }
 
-    // The pool buffer that text layer `index`'s wide calls read: with two, consecutive layers
+    // The pool buffer that text call `index`'s wide calls read: with two, consecutive calls
     // alternate.
     [[nodiscard]] std::size_t pool_buffer(std::size_t index) const {
         return slot_pools[layers[index].rank].buffers.size() == 2 ? index % 2 : 0;
     }
 
-    // Whether text layer `index` exists on `rank` and runs its wide calls through the pool.
+    // Whether text call `index` exists on `rank` and runs its wide calls through the pool.
     [[nodiscard]] bool pooled_layer(std::size_t index, std::size_t rank) const {
         return index < layers.size() && index < pooled_end && layers[index].rank == rank &&
                !layers[index].moe.native;
     }
 
-    // Has the copier copy every expert of text layer `index` that the cache lacks into its pool
+    // Has the copier copy every expert of text call `index` that the cache lacks into its pool
     // buffer (issue_prefetch), which then receives the layer.
     void prefetch_layer(std::size_t index) {
         auto& target  = prefetches[layers[index].rank].buffers[pool_buffer(index)];
@@ -3204,13 +3656,14 @@ struct Executor::Impl {
             // The tier learns from decode and verification passes; a prompt chunk, which routes
             // nearly every expert, only counts toward the statistics.
             const bool decode = pending_decode;
+            // Each visit's routes count toward its stored layer's experts.
             if (pending_routes > 0) {
                 for (std::size_t i = 0; i < pending_route_layers; ++i) {
-                    cache->observe(i, std::span(host + i * pairs, used), decode);
+                    cache->observe(expert_of(i), std::span(host + i * pairs, used), decode);
                 }
             }
             if (mtp_routes > 0) {
-                cache->observe(layers.size(),
+                cache->observe(text_experts(),
                                std::span(host + layers.size() * pairs,
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
                                true);
@@ -3223,7 +3676,7 @@ struct Executor::Impl {
     }
 
     // Brings the pass's routes to the host for the expert cache's counts; nothing else reads them.
-    // `routed`: the text layers that routed the pass's tokens, all but a K/V-only last layer.
+    // `routed`: the text calls (visits) that routed the pass's tokens, all but a K/V-only last one.
     void record_routes(std::uint32_t tokens, std::size_t routed) {
         if (!cache || warming) { return; }
         const std::uint64_t pairs =
@@ -3367,6 +3820,8 @@ struct Executor::Impl {
         // PLE layer's tokens, each part from its own sequence's position and n-gram context, and
         // where a media prompt's tokens take their embeddings and rotate.
         std::vector<std::int32_t> positions(tokens.size()), rope(tokens.size()), scatter;
+        // LoopCD's lane of each column: its sequence's slot.
+        std::vector<std::int32_t> lanes(contrasts() ? tokens.size() : 0);
         std::vector<std::int32_t> mrope_positions;
         std::size_t row_b       = 0;
         const std::size_t heads = config.ngram_heads();
@@ -3383,6 +3838,10 @@ struct Executor::Impl {
             std::iota(first, first + part.count, start);
             for (std::int32_t i = 0; i < part.count; ++i) {
                 rope[std::size_t(part.column + i)] = start + i + sequence.rope_delta;
+            }
+            if (!lanes.empty()) {
+                std::fill_n(lanes.begin() + part.column, part.count,
+                            static_cast<std::int32_t>(sequence.slot));
             }
             if (table) {
                 // A verification hashes from a copy, which commit() replaces by the context
@@ -3455,6 +3914,7 @@ struct Executor::Impl {
                 upload(rank.scatter, 12 * c, scatter);
             }
             if (mrope) { upload(rank.mrope, 16 * c, mrope_positions); }
+            if (rank.lanes != nullptr) { upload(rank.lanes, 28 * c, lanes); }
             if (table && read_rows && rank.rank == rows_rank) {
                 // The rows are read while the layers before the PLE layer run; stage_rows()
                 // uploads them and marks the staging buffer free.
@@ -3471,7 +3931,7 @@ struct Executor::Impl {
     std::span<std::uint8_t> staged_rows(RankState& rank, std::size_t bytes) const {
         auto* base = static_cast<std::byte*>(rank.staging->data());
         return {reinterpret_cast<std::uint8_t*>(
-                    base + round_up(28 * std::uint64_t(options.prefill_chunk))),
+                    base + round_up(kStagedWords * 4 * std::uint64_t(options.prefill_chunk))),
                 bytes};
     }
 
@@ -3726,8 +4186,10 @@ struct Executor::Impl {
     // gdn_project, its projections and gates over every column (projection_groups); gdn_part, the
     // convolution and recurrence of one part, which read and advance its sequence's state; and
     // gdn_output, the gated norm and the output projection over every column.
+    // With a loop visit's updates `loop`, the q/k/v plane and z take theirs after the
+    // projections, and the gates read a and b with theirs (ops::lowrank_gdn_gating).
     void gdn_project(const GdnPlan& g, RankState& rank, std::span<const Part> parts,
-                     std::int32_t t) {
+                     std::int32_t t, const VisitPlan* loop = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const GdnPlanes p    = gdn_planes(g, rank, t);
@@ -3740,7 +4202,55 @@ struct Executor::Impl {
             gb(columns(p.b, nv, span.column, 2), DType::BF16, {nv, span.count});
         Tensor gate(p.gate + at, DType::FP32, {nv, span.count}),
             beta(p.beta + at, DType::FP32, {nv, span.count});
-        ops::gdn_gating(ga, gb, g.a_log, g.dt_bias, gate, beta, s, config.gdn_a_is_log);
+        const std::array<const LoraPlan*, 4> updates{
+            loop ? loop->update(LoopLoraRole::GdnQkv) : nullptr,
+            loop ? loop->update(LoopLoraRole::GdnZ) : nullptr,
+            loop ? loop->update(LoopLoraRole::GdnA) : nullptr,
+            loop ? loop->update(LoopLoraRole::GdnB) : nullptr};
+        if (std::all_of(updates.begin(), updates.end(), [](const LoraPlan* u) { return !u; })) {
+            ops::gdn_gating(ga, gb, g.a_log, g.dt_bias, gate, beta, s, config.gdn_a_is_log);
+            return;
+        }
+        if (!config.gdn_a_is_log) {
+            throw std::invalid_argument("qwen4_exp: a loop adapter's GDN gates take A_log");
+        }
+        const auto h = static_cast<std::int32_t>(config.hidden_size);
+        auto scope   = ws.scope();
+        const Tensor x(columns(rank.mixed, h, span.column, 2), DType::BF16, {h, span.count});
+        std::array<std::int32_t, 4> offsets{};
+        const Tensor u = project_updates(updates, x, ws, s, offsets);
+        Tensor qkv(columns(p.qkv, g.qkv.rows, span.column, 2), DType::BF16,
+                   {g.qkv.rows, span.count});
+        Tensor z(columns(p.z, g.z.rows, span.column, 2), DType::BF16, {g.z.rows, span.count});
+        std::vector<ops::LowRankExpansion> list;
+        Tensor* const outs[2] = {&qkv, &z};
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (updates[i] == nullptr) { continue; }
+            list.push_back({.rank_offset = offsets[i],
+                            .up          = updates[i]->up,
+                            .gate        = updates[i]->gate,
+                            .destination = outs[i]});
+        }
+        if (!list.empty()) { expand_updates(u, list, s); }
+        const auto control = [&](std::size_t i) {
+            return updates[i] != nullptr ? ops::LowRankControl{.rank_offset = offsets[i],
+                                                               .up          = updates[i]->up,
+                                                               .gate        = updates[i]->gate}
+                                         : ops::LowRankControl{};
+        };
+        ops::lowrank_gdn_gating(ga, gb, u, control(2), control(3), g.a_log, g.dt_bias, gate, beta,
+                                s);
+    }
+
+    // A loop visit's update of a mixer's output projection: of its input `x` (BF16 [K, count]
+    // contiguous) into `y`, the projection's output over the same columns.
+    static void add_output_update(const LoraPlan* update, const Tensor& x, Tensor& y,
+                                  WorkspaceArena& ws, cudaStream_t s) {
+        if (update == nullptr) { return; }
+        auto scope = ws.scope();
+        std::array<std::int32_t, 1> offset{};
+        const Tensor u = project_updates(std::span(&update, 1), x, ws, s, offset);
+        ops::lowrank_expand_add(u, 0, update->up, update->gate, y, s);
     }
 
     void gdn_part(const LayerPlan& plan, std::size_t index, LayerState& state, RankState& rank,
@@ -3807,7 +4317,7 @@ struct Executor::Impl {
     }
 
     void gdn_output(const GdnPlan& g, RankState& rank, std::span<const Part> parts, std::int32_t t,
-                    float* partial) {
+                    float* partial, const VisitPlan* loop = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const GdnPlanes p    = gdn_planes(g, rank, t);
@@ -3827,6 +4337,11 @@ struct Executor::Impl {
             Tensor y = mixer_output(rank, group, partial);
             project(g.output, gated, y, ws, s);
         }
+        if (const LoraPlan* update = loop ? loop->update(LoopLoraRole::GdnOutput) : nullptr) {
+            const Tensor gated(columns(p.gated, vd, span.column, 2), DType::BF16, {vd, span.count});
+            Tensor y = mixer_output(rank, span, partial);
+            add_output_update(update, gated, y, ws, s);
+        }
     }
 
     // One part's Gated DeltaNet in a pass of its own.
@@ -3834,9 +4349,10 @@ struct Executor::Impl {
                  const Part& part) {
         const std::span<const Part> parts(&part, 1);
         const std::int32_t t = part.column + part.count;
-        gdn_project(*plan.gdn, rank, parts, t);
+        const VisitPlan* loop = plan.loop ? &*plan.loop : nullptr;
+        gdn_project(*plan.gdn, rank, parts, t, loop);
         gdn_part(plan, index, state, rank, part, t);
-        gdn_output(*plan.gdn, rank, parts, t, nullptr);
+        gdn_output(*plan.gdn, rank, parts, t, nullptr, loop);
     }
 
     // Where a sparse-attention layer finds its positions and keeps its indexer state. By default
@@ -3925,7 +4441,8 @@ struct Executor::Impl {
     // and advance its sequence's state; and qsa_output, the output gate and projection over every
     // column.
     void qsa_project(const QsaPlan& a, RankState& rank, std::span<const Part> parts,
-                     std::int32_t t, void* index, const std::int32_t* rope) {
+                     std::int32_t t, void* index, const std::int32_t* rope,
+                     const VisitPlan* loop = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, index);
@@ -3940,6 +4457,7 @@ struct Executor::Impl {
                          {&a.value, p.v, kv_type},
                          {&a.index, p.index}},
                         rank.mixed, parts, ws, s);
+        if (loop != nullptr) { add_query_updates(a, rank, parts, t, index, *loop); }
         // The parts' columns; a media prompt's three-axis positions hold every column of the pass.
         const ColumnRun span = mrope ? ColumnRun{.column = 0, .count = t} : covered(parts);
         Tensor q3(columns(p.q, d * nq, span.column, 2), DType::BF16, {d, nq, span.count});
@@ -3975,6 +4493,50 @@ struct Executor::Impl {
                               {span.count});
             ops::rmsnorm_rope(line, a.query_norm, a.key_norm, q3, k3, qo, ko, s);
         }
+    }
+
+    // A loop visit's updates of a sparse-attention layer's query (with its output gate's rows),
+    // key and value projections, before their norms and rotation.
+    void add_query_updates(const QsaPlan& a, RankState& rank, std::span<const Part> parts,
+                           std::int32_t t, void* index, const VisitPlan& loop) {
+        const std::array<const LoraPlan*, 3> updates{loop.update(LoopLoraRole::Query),
+                                                     loop.update(LoopLoraRole::Key),
+                                                     loop.update(LoopLoraRole::Value)};
+        if (std::all_of(updates.begin(), updates.end(), [](const LoraPlan* u) { return !u; })) {
+            return;
+        }
+        WorkspaceArena& ws   = *rank.workspace;
+        const cudaStream_t s = rank.stream;
+        const QsaPlanes p    = qsa_planes(a, rank, t, index);
+        const auto h         = static_cast<std::int32_t>(config.hidden_size);
+        const ColumnRun span = covered(parts);
+        const auto kv_type   = kv_input_type();
+        auto scope           = ws.scope();
+        const Tensor x(columns(rank.mixed, h, span.column, 2), DType::BF16, {h, span.count});
+        std::array<std::int32_t, 3> offsets{};
+        const Tensor u = project_updates(updates, x, ws, s, offsets);
+        const auto plane = [&](void* data, const Projection& projection, DType dtype) {
+            return Tensor(columns(data, projection.rows, span.column, dtype_size(dtype)), dtype,
+                          {projection.rows, span.count});
+        };
+        Tensor q = plane(p.q, a.query, DType::BF16), gate = plane(p.gate, a.gate, DType::BF16);
+        Tensor k = plane(p.k, a.key, kv_type), v = plane(p.v, a.value, kv_type);
+        std::vector<ops::LowRankExpansion> list;
+        if (const LoraPlan* query = updates[0]) {
+            list.push_back({.rank_offset = offsets[0], .up = query->up, .gate = query->gate,
+                            .destination = &q});
+            if (query->up_gate.data != nullptr) {
+                list.push_back({.rank_offset = offsets[0], .up = query->up_gate,
+                                .gate = query->gate, .destination = &gate});
+            }
+        }
+        Tensor* const kv[2] = {&k, &v};
+        for (std::size_t i = 1; i < 3; ++i) {
+            if (updates[i] == nullptr) { continue; }
+            list.push_back({.rank_offset = offsets[i], .up = updates[i]->up,
+                            .gate = updates[i]->gate, .destination = kv[i - 1]});
+        }
+        expand_updates(u, list, s);
     }
 
     // With `kv_only` (a K/V-only last layer, kv_only_pass), only the part's KV and indexer appends
@@ -4079,7 +4641,7 @@ struct Executor::Impl {
     }
 
     void qsa_output(const QsaPlan& a, RankState& rank, std::span<const Part> parts,
-                    std::int32_t t, float* partial) {
+                    std::int32_t t, float* partial, const VisitPlan* loop = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -4094,6 +4656,10 @@ struct Executor::Impl {
             Tensor y = mixer_output(rank, group, partial);
             project(a.output, in, y, ws, s);
         }
+        if (const LoraPlan* update = loop ? loop->update(LoopLoraRole::AttentionOutput) : nullptr) {
+            Tensor y = mixer_output(rank, span, partial);
+            add_output_update(update, flat, y, ws, s);
+        }
     }
 
     // One part's sparse attention in a pass of its own; with `kv_only`, its appends alone.
@@ -4106,9 +4672,10 @@ struct Executor::Impl {
                           ? nullptr
                           : static_cast<std::byte*>(in.index) -
                                 std::size_t(plan.qsa->index.rows) * std::size_t(part.column) * 2;
-        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column);
+        const VisitPlan* loop = plan.loop ? &*plan.loop : nullptr;
+        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop);
         qsa_part(*plan.qsa, state, rank, part, t, in, kv_only);
-        if (!kv_only) { qsa_output(*plan.qsa, rank, parts, t, nullptr); }
+        if (!kv_only) { qsa_output(*plan.qsa, rank, parts, t, nullptr, loop); }
     }
 
     // Layer `i`'s mixer over the pass's `parts` (its `t` columns), part k reading and advancing
@@ -4122,13 +4689,14 @@ struct Executor::Impl {
                    std::span<const Part> parts, std::int32_t t, std::size_t slot,
                    const StateOf& state_of, float* partial, bool kv_only = false) {
         const std::size_t first_branch = branch_capture != nullptr ? 1 : 0;
+        const VisitPlan* loop          = plan.loop ? &*plan.loop : nullptr;
         if (kv_only && plan.gdn) {
             throw std::logic_error("qwen4_exp: a K/V-only layer is a sparse-attention one");
         }
         if (plan.gdn) {
-            gdn_project(*plan.gdn, rank, parts, t);
+            gdn_project(*plan.gdn, rank, parts, t, loop);
         } else {
-            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope);
+            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop);
         }
         for (std::size_t k = 0; k < parts.size(); ++k) {
             const Part& part  = parts[k];
@@ -4144,9 +4712,9 @@ struct Executor::Impl {
         }
         if (kv_only) { return; }
         if (plan.gdn) {
-            gdn_output(*plan.gdn, rank, parts, t, partial);
+            gdn_output(*plan.gdn, rank, parts, t, partial, loop);
         } else {
-            qsa_output(*plan.qsa, rank, parts, t, partial);
+            qsa_output(*plan.qsa, rank, parts, t, partial, loop);
         }
     }
 
@@ -4192,7 +4760,7 @@ struct Executor::Impl {
     // memory through tables that point at cache slots and pool slots. False, leaving the call to
     // the vector products over the cache's tables, when the pool cannot hold them.
     bool run_through_slots(const LayerPlan& plan, RankState& rank, std::int32_t t,
-                           std::size_t index, Tensor& ids, Tensor& weights, Tensor& shared) {
+                           std::size_t index, Tensor& ids, Tensor& weights, const Tensor* shared) {
         SlotPool& pool = slot_pools[rank.rank];
         if (pool.slots == 0) { return false; }
         const cudaStream_t s = rank.stream;
@@ -4283,11 +4851,11 @@ struct Executor::Impl {
     // One call over `banks` (device banks, cache slots or a slot pool): Flash-Next's experts, or a
     // latent MoE's through the same routed tables.
     static void run_gguf(const MoePlan& m, const Tensor& mixed, const Tensor& ids,
-                         const Tensor& weights, const Tensor& shared,
+                         const Tensor& weights, const Tensor* shared,
                          const ops::GgufMoeWeights& banks, WorkspaceArena& ws, Tensor& y,
                          cudaStream_t s) {
         if (m.latent) {
-            ops::moe_latent_gguf(mixed, ids, weights, shared, m.latent_banks(banks), ws, y, s);
+            ops::moe_latent_gguf(mixed, ids, weights, *shared, m.latent_banks(banks), ws, y, s);
             return;
         }
         ops::moe_experts_gguf(mixed, ids, weights, shared, banks, ws, y, s);
@@ -4296,7 +4864,7 @@ struct Executor::Impl {
     // A latent layer's call over host or disk experts through the misses (served_by_misses): D and
     // the shared expert, then the cached pairs while the missing experts arrive or CPU threads
     // compute them from the pairs' latent inputs, then U.
-    void run_latent_misses(const MoePlan& m, RankState& rank, std::int32_t t, std::size_t index,
+    void run_latent_misses(const MoePlan& m, RankState& rank, std::int32_t t, std::size_t layer,
                            const Tensor& mixed, const Tensor& ids, const Tensor& weights,
                            const Tensor& shared, Tensor& y) {
         WorkspaceArena& ws       = *rank.workspace;
@@ -4312,16 +4880,16 @@ struct Executor::Impl {
                          {static_cast<std::int32_t>(
                              ops::moe_latent_gguf_input_bytes(stage.pairs, m.latent->width))})
                 : mixed;
-        const auto call = misses->begin(index, ids, inputs, t, m.banks(), s);
+        const auto call = misses->begin(layer, ids, inputs, t, m.banks(), s);
         ops::moe_latent_gguf_add(stage, call.cached_ids, weights, all, ws, s);
         const auto missing = m.latent_banks(call.missing_banks);
         std::int32_t products = 0;
         if (wide) {
-            products = misses->stage_wide(index, s, [&](const Tensor& missing_ids) {
+            products = misses->stage_wide(layer, s, [&](const Tensor& missing_ids) {
                 ops::moe_latent_gguf_add(stage, missing_ids, weights, missing, ws, s);
             });
         } else {
-            misses->await(index, s);
+            misses->await(layer, s);
             ops::moe_latent_gguf_add(stage, call.missing_ids, weights, missing, ws, s);
             products = call.max_products;
         }
@@ -4337,28 +4905,140 @@ struct Executor::Impl {
         return static_cast<std::uint32_t*>(rank.route_done.p);
     }
 
-    // Routes the `t` tokens in the rank's mixed plane: their experts into the layer's route record,
+    // A loop visit's low-rank router update of the MoE input `mixed` (BF16 [hidden, t]), its u in
+    // `ws` within the caller's scope; none without one.
+    [[nodiscard]] static std::optional<ops::RouteLogitUpdate>
+    route_update(const LayerPlan& plan, const Tensor& mixed, WorkspaceArena& ws, cudaStream_t s) {
+        const LoraPlan* lora = plan.update(LoopLoraRole::Router);
+        if (lora == nullptr) { return std::nullopt; }
+        Tensor u = ws.alloc(DType::FP32, {lora->rank(), mixed.ne[1]});
+        ops::lowrank_project(mixed, std::span<const Tensor>(&lora->down, 1), u, s);
+        return ops::RouteLogitUpdate{.u         = u,
+                                     .up        = lora->up,
+                                     .pass      = lora->gate.pass,
+                                     .remaining = lora->gate.remaining,
+                                     .scale     = lora->gate.scale};
+    }
+
+    // ops::moe_route of `mixed` with the visit's router update, in a workspace scope of its own.
+    void route_call(const LayerPlan& plan, const Tensor& mixed, RankState& rank, Tensor& ids,
+                    Tensor& weights, Tensor& shared, const ExpertRouteBias& held = {}) {
+        auto scope        = rank.workspace->scope();
+        const auto update = route_update(plan, mixed, *rank.workspace, rank.stream);
+        ops::moe_route(mixed, plan.moe.router, plan.moe.shared_gate, *rank.workspace, ids, weights,
+                       shared, rank.stream, route_done(rank), held, update ? &*update : nullptr);
+    }
+
+    // Routes the `t` tokens in the rank's mixed plane: their experts into the call's route record,
     // their weights and the shared expert's gate into the rank's route planes.
-    void route(const MoePlan& m, RankState& rank, std::int32_t t, std::size_t index) {
+    void route(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
         const auto h   = static_cast<std::int32_t>(config.hidden_size);
         const auto top = static_cast<std::int32_t>(config.num_experts_per_tok);
         Tensor ids(route_records[index], DType::I32, {top, t});
         Tensor weights(rank.route_weights, DType::FP32, {top, t});
         Tensor shared(rank.route_shared, DType::FP32, {t});
-        auto scope = rank.workspace->scope();
         // The route bias toward the experts the device holds: a text layer's decode and
         // verification calls (HybridExpertOptions::route_bias).
         const float bias = options.hybrid_experts.route_bias;
         const ExpertRouteBias held =
             misses && bias > 0 && index < layers.size() &&
                     (!prompt_pass || options.hybrid_experts.route_bias_prompts)
-                ? misses->route_bias(index, bias)
+                ? misses->route_bias(expert_of(index), bias)
                 : ExpertRouteBias{};
-        ops::moe_route(Tensor(rank.mixed, DType::BF16, {h, t}), m.router, m.shared_gate,
-                       *rank.workspace, ids, weights, shared, rank.stream, route_done(rank), held);
+        route_call(plan, Tensor(rank.mixed, DType::BF16, {h, t}), rank, ids, weights, shared, held);
+    }
+
+    // The low-rank updates `list` of the projections of one input, from its u: one launch per run
+    // of entries with one rank and destination dtype (ops::lowrank_expand_add_many).
+    static void expand_updates(const Tensor& u, std::span<const ops::LowRankExpansion> list,
+                               cudaStream_t s) {
+        for (std::size_t first = 0; first < list.size();) {
+            std::size_t end = first + 1;
+            while (end < list.size() && end - first < ops::kLowRankMaximumExpansions &&
+                   list[end].up.ne[0] == list[first].up.ne[0] &&
+                   list[end].destination->dtype == list[first].destination->dtype) {
+                ++end;
+            }
+            ops::lowrank_expand_add_many(u, list.subspan(first, end - first), s);
+            first = end;
+        }
+    }
+
+    // The u of `updates` (one to four, of one input x BF16 [K, T] contiguous) in `ws`, their rank
+    // rows in order; `offsets` receives each one's first row.
+    static Tensor project_updates(std::span<const LoraPlan* const> updates, const Tensor& x,
+                                  WorkspaceArena& ws, cudaStream_t s,
+                                  std::span<std::int32_t> offsets) {
+        std::array<Tensor, ops::kLowRankMaximumDowns> downs{};
+        std::size_t count  = 0;
+        std::int32_t total = 0;
+        for (std::size_t i = 0; i < updates.size(); ++i) {
+            offsets[i] = total;
+            if (updates[i] == nullptr) { continue; }
+            downs[count++] = updates[i]->down;
+            total += updates[i]->rank();
+        }
+        Tensor u = ws.alloc(DType::FP32, {total, x.ne[1]});
+        ops::lowrank_project(x, std::span<const Tensor>(downs.data(), count), u, s);
+        return u;
+    }
+
+    // A visit with updates of its shared expert: that expert of the MoE input `mixed` (BF16
+    // [hidden, T] contiguous), with the updates, times its gate `score` (FP32 [T]), added to `y`
+    // (FP32 [hidden, T] contiguous) after the routed call, which left it out. Its gate and up and
+    // their updates in FP32, the activation in BF16, the down and its update in FP32
+    // (ops::moe_experts_add_scaled).
+    void add_shared_expert(const LayerPlan& plan, RankState& rank, const Tensor& mixed,
+                           const Tensor& score, Tensor& y) {
+        const SharedExpertPlan& p = plan.shared_expert.value();
+        WorkspaceArena& ws        = *rank.workspace;
+        const cudaStream_t s      = rank.stream;
+        const std::int32_t t      = mixed.ne[1];
+        auto scope                = ws.scope();
+        Tensor gate               = ws.alloc(DType::FP32, {p.gate.rows, t});
+        Tensor up                 = ws.alloc(DType::FP32, {p.up.rows, t});
+        project(p.gate, mixed, gate, ws, s);
+        project(p.up, mixed, up, ws, s);
+        const std::array<const LoraPlan*, 2> inputs{plan.update(LoopLoraRole::SharedGate),
+                                                    plan.update(LoopLoraRole::SharedUp)};
+        if (inputs[0] != nullptr || inputs[1] != nullptr) {
+            std::array<std::int32_t, 2> offsets{};
+            const Tensor u = project_updates(inputs, mixed, ws, s, offsets);
+            std::vector<ops::LowRankExpansion> list;
+            Tensor* const outs[2] = {&gate, &up};
+            for (std::size_t i = 0; i < 2; ++i) {
+                if (inputs[i] == nullptr) { continue; }
+                list.push_back({.rank_offset = offsets[i],
+                                .up          = inputs[i]->up,
+                                .gate        = inputs[i]->gate,
+                                .destination = outs[i]});
+            }
+            expand_updates(u, list, s);
+        }
+        Tensor activation = ws.alloc(DType::BF16, {p.gate.rows, t});
+        ops::silu_mul(gate, up, activation, s);
+        Tensor expert = ws.alloc(DType::FP32, {p.down.rows, t});
+        project(p.down, activation, expert, ws, s);
+        if (const LoraPlan* down = plan.update(LoopLoraRole::SharedDown)) {
+            std::array<std::int32_t, 1> offset{};
+            const Tensor u = project_updates(std::span(&down, 1), activation, ws, s, offset);
+            ops::lowrank_expand_add(u, 0, down->up, down->gate, expert, s);
+        }
+        ops::moe_experts_add_scaled(expert, score, y, s);
     }
 
     void run_moe(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
+        run_routed(plan, rank, t, index);
+        if (!plan.own_shared()) { return; }
+        const auto h = static_cast<std::int32_t>(config.hidden_size);
+        Tensor y(rank.y, DType::FP32, {h, t});
+        add_shared_expert(plan, rank, Tensor(rank.mixed, DType::BF16, {h, t}),
+                          Tensor(rank.route_shared, DType::FP32, {t}), y);
+    }
+
+    // The call's routing and routed experts into rank.y, with the shared expert unless the visit
+    // computes its own (add_shared_expert).
+    void run_routed(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
         const MoePlan& m     = plan.moe;
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
@@ -4368,16 +5048,20 @@ struct Executor::Impl {
         Tensor ids(route_records[index], DType::I32, {top, t});
         Tensor weights(rank.route_weights, DType::FP32, {top, t});
         Tensor shared(rank.route_shared, DType::FP32, {t});
-        route(m, rank, t, index);
+        const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
+        // The experts' layer: the stored layer of a visit, the MTP block's after the text's.
+        const std::size_t layer = expert_of(index);
+        route(plan, rank, t, index);
         if (m.native) {
             Tensor y(rank.y, DType::FP32, {h, t});
             if (hybrid) {
-                hybrid->run(hybrid_layers[index], mixed, ids, weights, shared, m.native->banks(), t == 1 || verifying,
-                            ws, y);
+                hybrid->run(hybrid_layers[layer], mixed, ids, weights, with_shared,
+                            m.native->banks(), t == 1 || verifying, ws, y);
                 return;
             }
             auto scope = ws.scope();
-            ops::moe_experts_native(mixed, ids, weights, shared, m.native->banks(), nullptr, ws, y, s);
+            ops::moe_experts_native(mixed, ids, weights, with_shared, m.native->banks(), nullptr, ws,
+                                    y, s);
             return;
         }
         if (served_by_misses(t)) {
@@ -4386,19 +5070,19 @@ struct Executor::Impl {
             Tensor y(rank.y, DType::FP32, {h, t});
             auto scope      = ws.scope();
             if (m.latent) {
-                run_latent_misses(m, rank, t, index, mixed, ids, weights, shared, y);
+                run_latent_misses(m, rank, t, layer, mixed, ids, weights, shared, y);
                 return;
             }
-            const auto call = misses->begin(index, ids, mixed, t, m.banks(), s);
+            const auto call = misses->begin(layer, ids, mixed, t, m.banks(), s);
             if (t > kVectorTokens) {
                 // As over device banks: the cached experts' slots while the missing experts
                 // cross the bus, then each round of them, and the CPU's products of the few-pair
                 // experts it took (stage_wide).
                 const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s);
-                ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, &shared,
+                ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
-                    misses->stage_wide(index, s, [&](const Tensor& missing_ids) {
+                    misses->stage_wide(layer, s, [&](const Tensor& missing_ids) {
                         ops::moe_experts_gguf_add(stage, mixed, missing_ids, weights, nullptr,
                                                   call.missing_banks, ws, s);
                     });
@@ -4411,8 +5095,8 @@ struct Executor::Impl {
             }
             if (ops::moe_experts_gguf_decode_supported(m.banks(), t)) {
                 const auto state = ops::moe_experts_gguf_decode_begin(
-                    mixed, call.cached_ids, shared, m.banks(), ws, s, &rank.side);
-                misses->await(index, s);
+                    mixed, call.cached_ids, with_shared, m.banks(), ws, s, &rank.side);
+                misses->await(layer, s);
                 ops::moe_experts_gguf_decode_missing(state, mixed, call.missing_ids,
                                                      call.missing_banks, s);
                 ops::moe_experts_gguf_decode_finish(state, call.cached_ids, &call.missing_ids,
@@ -4421,9 +5105,9 @@ struct Executor::Impl {
                 return;
             }
             const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s);
-            ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, &shared, m.banks(),
-                                      ws, s);
-            misses->await(index, s);
+            ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
+                                      m.banks(), ws, s);
+            misses->await(layer, s);
             ops::moe_experts_gguf_add(stage, mixed, call.missing_ids, weights, nullptr,
                                       call.missing_banks, ws, s);
             if (call.max_products > 0) {
@@ -4436,7 +5120,7 @@ struct Executor::Impl {
         // The slot pools are sized for the text layers' experts (the MTP block's calls, a draft
         // step's, take the vector products).
         if (t > kVectorTokens && !slot_pools.empty() && index < layers.size() &&
-            run_through_slots(plan, rank, t, index, ids, weights, shared)) {
+            run_through_slots(plan, rank, t, index, ids, weights, with_shared)) {
             return;
         }
         if (stream) {
@@ -4446,7 +5130,7 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
                                        cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(ninfer::wait_for_stream(s));
-            stream->prepare(index, std::span<const std::int32_t>(host, std::size_t(top) * t),
+            stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
                             span_last);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
@@ -4462,13 +5146,13 @@ struct Executor::Impl {
         }
         if (ops::moe_experts_gguf_decode_supported(m.banks(), t)) {
             // The shared expert on the side stream beside the routed pairs, as with staged misses.
-            const auto state = ops::moe_experts_gguf_decode_begin(mixed, ids, shared, m.banks(), ws,
-                                                                  s, &rank.side);
+            const auto state = ops::moe_experts_gguf_decode_begin(mixed, ids, with_shared, m.banks(),
+                                                                  ws, s, &rank.side);
             ops::moe_experts_gguf_decode_finish(state, ids, nullptr, weights, m.banks(), nullptr,
                                                 nullptr, nullptr, nullptr, y, s);
             return;
         }
-        ops::moe_experts_gguf(mixed, ids, weights, shared, m.banks(), ws, y, s);
+        ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
     }
 
     // The staged tokens' embeddings into `mixed` [hidden, t]: a media prompt's image and video
@@ -4521,6 +5205,12 @@ struct Executor::Impl {
         bool pending = false;
         for (std::size_t i = segment.begin; i < segment.end; ++i) {
             const LayerPlan& plan = layers[i];
+            // The loop adapter works on the completed stack.
+            if (loop_enters(plan)) {
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+                pending = false;
+                loop_enter(plan, rank, rank.stack, t, rank.loop);
+            }
             if (plan.ple) {
                 if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
@@ -4563,10 +5253,15 @@ struct Executor::Impl {
             }
             run_moe(plan, rank, t, i);
             pending = true;
+            if (loop_exits(plan)) {
+                ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
+                pending = false;
+                loop_exit(plan, rank, rank.stack, t, rank.loop, pass_lanes(rank, 0, t));
+            }
             if (taps(i)) {
                 // The DFlash2 tap reads the completed stack, which takes the deferred write's
                 // rounding now.
-                ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 capture_tap(rank, rank.stack, i);
             }
@@ -4811,8 +5506,15 @@ struct Executor::Impl {
                     Tensor inject         = inject_of(rank);
                     const Tensor moe_out(rank.y, DType::FP32, {h, t});
                     bool write_read = pending;
+                    if (loop_enters(plan)) {
+                        if (write_read) {
+                            ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
+                        }
+                        write_read = false;
+                        loop_enter(plan, rank, rank.stack, t, rank.loop);
+                    }
                     if (plan.ple) {
-                        if (pending) {
+                        if (write_read) {
                             ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
                         }
                         write_read = false;
@@ -4884,9 +5586,23 @@ struct Executor::Impl {
                                             ColumnRun{.column = 0, .count = t});
                           });
             pending = true;
+            if (loop_exits(layers[i])) {
+                // Every replica completes its stack and takes the adapter's step.
+                for (std::size_t r = 0; r < n; ++r) {
+                    on(r, [&](RankState& rank) {
+                        Tensor stack  = stack_of(rank);
+                        Tensor inject = inject_of(rank);
+                        ops::hyper_connection_write(stack, Tensor(rank.y, DType::FP32, {h, t}),
+                                                    inject, rank.stream);
+                        loop_exit(plan_of(r, i), rank, rank.stack, t, rank.loop,
+                                  pass_lanes(rank, 0, t));
+                    });
+                }
+                pending = false;
+            }
             if (taps(i)) {
                 // Every replica completes its stack; rank 0, the head rank, keeps the features.
-                for (std::size_t r = 0; r < n; ++r) {
+                for (std::size_t r = 0; r < n && pending; ++r) {
                     on(r, [&](RankState& rank) {
                         Tensor stack  = stack_of(rank);
                         Tensor inject = inject_of(rank);
@@ -5075,9 +5791,19 @@ struct Executor::Impl {
                             Tensor mixed          = mixed_of(rank, run);
                             Tensor inject         = inject_of(rank, run);
                             take_back(r, rank, p);
+                            bool write_read = pending;
+                            if (loop_enters(plan)) {
+                                if (write_read) {
+                                    ops::hyper_connection_write(stack, moe_out_of(rank, run),
+                                                                inject, rank.stream);
+                                }
+                                write_read = false;
+                                loop_enter(plan, rank, static_cast<float*>(stack.data), run.count,
+                                           rank.loop.at(run.column));
+                            }
                             {
                                 auto scope = rank.workspace->scope();
-                                if (pending) {
+                                if (write_read) {
                                     ops::hyper_connection_write_read(
                                         stack, moe_out_of(rank, run), inject,
                                         plan.attn_hc.weights(prompt_weights()), config.rms_norm_eps,
@@ -5111,8 +5837,17 @@ struct Executor::Impl {
                     Tensor mixed          = mixed_of(rank, run);
                     Tensor inject         = inject_of(rank, run);
                     bool write_read       = pending;
+                    if (loop_enters(plan)) {
+                        if (write_read) {
+                            ops::hyper_connection_write(stack, moe_out_of(rank, run), inject,
+                                                        rank.stream);
+                        }
+                        write_read = false;
+                        loop_enter(plan, rank, static_cast<float*>(stack.data), run.count,
+                                   rank.loop.at(run.column));
+                    }
                     if (plan.ple) {
-                        if (pending) {
+                        if (write_read) {
                             ops::hyper_connection_write(stack, moe_out_of(rank, run), inject,
                                                         rank.stream);
                         }
@@ -5157,9 +5892,28 @@ struct Executor::Impl {
                            run_moe_share(plan_of(r, i), rank, i, partial, run);
                        });
             pending = true;
+            if (loop_exits(layers[i])) {
+                // Every replica completes each piece's stack and takes the adapter's step.
+                for (std::size_t p = 0; p < pieces.size(); ++p) {
+                    for (std::size_t r = 0; r < n; ++r) {
+                        on(r, [&](RankState& rank) {
+                            const ColumnRun& run = pieces[p];
+                            take_back(r, rank, p);
+                            Tensor stack  = stack_of(rank, run);
+                            Tensor inject = inject_of(rank, run);
+                            ops::hyper_connection_write(stack, moe_out_of(rank, run), inject,
+                                                        rank.stream);
+                            loop_exit(plan_of(r, i), rank, static_cast<float*>(stack.data),
+                                      run.count, rank.loop.at(run.column),
+                                      pass_lanes(rank, run.column, run.count));
+                        });
+                    }
+                }
+                pending = false;
+            }
             if (taps(i)) {
                 // Every replica completes its stack; rank 0, the head rank, keeps the features.
-                for (std::size_t p = 0; p < pieces.size(); ++p) {
+                for (std::size_t p = 0; p < pieces.size() && pending; ++p) {
                     for (std::size_t r = 0; r < n; ++r) {
                         on(r, [&](RankState& rank) {
                             take_back(r, rank, p);
@@ -5221,25 +5975,27 @@ struct Executor::Impl {
                    DType::I32, {top, n});
         Tensor weights(columns(rank.route_weights, top, run.column, 4), DType::FP32, {top, n});
         Tensor shared(rank.route_shared + run.column, DType::FP32, {n});
-        {
-            auto scope = ws.scope();
-            ops::moe_route(mixed, m.router, m.shared_gate, ws, ids, weights, shared, s,
-                           route_done(rank));
-        }
-        auto scope   = ws.scope();
-        Tensor fixed = ws.alloc(DType::I64, {h, n});
-        if (m.latent) {
-            ops::moe_latent_gguf_part(mixed, ids, weights, &shared, m.latent_banks(),
-                                      static_cast<std::int32_t>(m.group_begin),
-                                      static_cast<std::int32_t>(m.group_end), ws, fixed, s,
-                                      &rank.side);
-        } else {
-            ops::moe_experts_gguf_part(
-                mixed, ids, weights, &shared, m.banks(), static_cast<std::int32_t>(m.expert_begin),
-                static_cast<std::int32_t>(m.expert_end), ws, fixed, s, &rank.side);
-        }
+        route_call(plan, mixed, rank, ids, weights, shared);
         Tensor y(partial + std::size_t(h) * std::size_t(run.column), DType::FP32, {h, n});
-        ops::moe_experts_gguf_combine(std::span<const Tensor>(&fixed, 1), y, s);
+        {
+            // A visit that computes its shared expert itself adds its run of it after the part.
+            const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
+            auto scope   = ws.scope();
+            Tensor fixed = ws.alloc(DType::I64, {h, n});
+            if (m.latent) {
+                ops::moe_latent_gguf_part(mixed, ids, weights, with_shared, m.latent_banks(),
+                                          static_cast<std::int32_t>(m.group_begin),
+                                          static_cast<std::int32_t>(m.group_end), ws, fixed, s,
+                                          &rank.side);
+            } else {
+                ops::moe_experts_gguf_part(mixed, ids, weights, with_shared, m.banks(),
+                                           static_cast<std::int32_t>(m.expert_begin),
+                                           static_cast<std::int32_t>(m.expert_end), ws, fixed, s,
+                                           &rank.side);
+            }
+            ops::moe_experts_gguf_combine(std::span<const Tensor>(&fixed, 1), y, s);
+        }
+        if (plan.own_shared()) { add_shared_expert(plan, rank, mixed, shared, y); }
     }
 
     // Whether a pass over one part of `t` tokens of `sequence` (a decode step, or a verification
@@ -5440,10 +6196,11 @@ struct Executor::Impl {
             options.max_context <= kSpanChunks * options.prefill_chunk) {
             return;
         }
-        // A token's stack, MoE input and injection: nearly all of its planes (allocate_span).
+        // A token's stack, MoE input and injection, and a loop adapter's pass states: nearly all
+        // of its planes (allocate_span).
         const std::uint64_t token_bytes =
             std::uint64_t(config.hc_count) * config.hidden_size * 4 + config.hidden_size * 2 +
-            config.hc_count * 4;
+            config.hc_count * 4 + loop_plane_bytes(1);
         if (further * token_bytes <= start_free_bytes / kLoneSpanShare) {
             span_chunks = kLoneSpanChunks;
         }
@@ -5538,7 +6295,7 @@ struct Executor::Impl {
         }
         bytes += std::uint64_t(group) *
                  (2 * std::uint64_t(config.num_experts_per_tok) * 4 + 4 + config.hidden_size * 4);
-        return bytes;
+        return bytes + loop_plane_bytes(t);
     }
 
     // A span of `tokens`: its stacks, staged positions and n-gram rows, and with `group` > 0 the
@@ -5564,6 +6321,11 @@ struct Executor::Impl {
             span_rows      = DeviceBuffer(std::size_t(tokens) * span_row_bytes);
             span_host_rows = std::make_unique<PinnedHostBuffer>(span_rows.bytes);
             bytes += span_rows.bytes;
+        }
+        if (loops()) {
+            span_loop_backing = DeviceBuffer(loop_plane_bytes(tokens));
+            span_loop         = loop_planes(span_loop_backing.p, tokens);
+            bytes += span_loop_backing.bytes;
         }
         if (group > 0) {
             const std::size_t pairs = std::size_t(group) * config.num_experts_per_tok;
@@ -5634,9 +6396,7 @@ struct Executor::Impl {
             Tensor ids(ids_p + at * std::size_t(top), DType::I32, {top, t});
             Tensor weights(weights_p + at * std::size_t(top), DType::FP32, {top, t});
             Tensor shared(shared_p + at, DType::FP32, {t});
-            auto scope = rank.workspace->scope();
-            ops::moe_route(mixed, m.router, m.shared_gate, *rank.workspace, ids, weights, shared,
-                           st, route_done(rank));
+            route_call(plan, mixed, rank, ids, weights, shared);
         }
         const auto t = static_cast<std::int32_t>(chunks[last - 1].at +
                                                  std::size_t(chunks[last - 1].count) -
@@ -5644,6 +6404,7 @@ struct Executor::Impl {
         Tensor ids(ids_p, DType::I32, {top, t});
         Tensor weights(weights_p, DType::FP32, {top, t});
         Tensor shared(shared_p, DType::FP32, {t});
+        const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
         if (device_groups()) {
             // The group's rows over the device banks, as run_moe() runs a chunk's.
             const Tensor mixed(rank.mixed, DType::BF16, {h, t});
@@ -5655,21 +6416,43 @@ struct Executor::Impl {
                                      y, st);
                 return;
             }
-            auto scope = group_arena->scope();
-            ops::moe_experts_gguf(mixed, ids, weights, shared, m.banks(), *group_arena, y, st);
+            {
+                auto scope = group_arena->scope();
+                ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), *group_arena, y,
+                                      st);
+            }
+            add_group_shared(plan, rank, chunks, first, last);
             return;
         }
         void* const own_y = rank.y;
         rank.y            = span_y.p;
         bool pooled       = false;
         try {
-            pooled = run_through_slots(plan, rank, t, index, ids, weights, shared);
+            pooled = run_through_slots(plan, rank, t, index, ids, weights, with_shared);
         } catch (...) {
             rank.y = own_y;
             throw;
         }
         rank.y = own_y;
         if (!pooled) { throw std::logic_error("qwen4_exp: a span group ran outside the pool"); }
+        add_group_shared(plan, rank, chunks, first, last);
+    }
+
+    // A group's visit that computes its shared expert itself: each chunk's into its rows of
+    // span_y, as run_moe() adds a chunk's.
+    void add_group_shared(const LayerPlan& plan, RankState& rank, std::span<const SpanChunk> chunks,
+                          std::size_t first, std::size_t last) {
+        if (!plan.own_shared()) { return; }
+        const auto h = static_cast<std::int32_t>(config.hidden_size);
+        for (std::size_t j = first; j < last; ++j) {
+            const auto t         = chunks[j].count;
+            const std::size_t at = chunks[j].at - chunks[first].at;
+            const Tensor mixed(static_cast<std::byte*>(rank.mixed) + at * std::size_t(h) * 2,
+                               DType::BF16, {h, t});
+            Tensor y(static_cast<float*>(span_y.p) + at * std::size_t(h), DType::FP32, {h, t});
+            add_shared_expert(plan, rank, mixed,
+                              Tensor(static_cast<float*>(span_shared.p) + at, DType::FP32, {t}), y);
+        }
     }
 
     // A prompt span of one sequence's chunks (prompt_step() tokens at most), layer by layer; with
@@ -5984,6 +6767,10 @@ struct Executor::Impl {
                     Tensor stack(rank.stack, DType::FP32, {h, hc, t});
                     Tensor mixed(rank.mixed, DType::BF16, {h, t});
                     Tensor inject(rank.inject, DType::FP32, {hc, t});
+                    if (loop_enters(plan)) {
+                        loop_enter(plan, rank, rank.stack, t,
+                                   span_loop.at(static_cast<std::int32_t>(chunk.at)));
+                    }
                     if (plan.ple) { run_ple(plan, state, rank, part); }
                     {
                         auto scope = rank.workspace->scope();
@@ -6044,7 +6831,15 @@ struct Executor::Impl {
                         }
                     }
                 }
-                // Every chunk's stack has completed the layer: its DFlash2 features.
+                // Every chunk's stack has completed the layer: the adapter's step after it, then
+                // its DFlash2 features.
+                if (loop_exits(plan)) {
+                    for (std::size_t k = 0; k < chunks.size(); ++k) {
+                        loop_exit(plan, rank, chunk_stack(k), chunks[k].count,
+                                  span_loop.at(static_cast<std::int32_t>(chunks[k].at)),
+                                  chunk_lanes(rank, *chunks[k].sequence, chunks[k].count));
+                    }
+                }
                 if (drafter && tap_of[i] >= 0) {
                     for (std::size_t k = 0; k < chunks.size(); ++k) {
                         if (span_capture[k].count == 0) { continue; }
@@ -6934,7 +7729,7 @@ struct Executor::Impl {
             run_moe(plan, rank, n, layers.size());
             ops::hyper_connection_write(stack, Tensor(rank.y, DType::FP32, {h, n}), inject, s);
         } else {
-            route(plan.moe, rank, n, layers.size());
+            route(plan, rank, n, layers.size());
         }
         record_mtp_routes(n);
     }
@@ -7594,6 +8389,7 @@ struct Executor::Impl {
         out.position        = sequence.position;
         out.context         = sequence.context;
         out.drafter_follows = (mtp || drafter) && sequence.drafter_follows;
+        out.loop_cd_off     = sequence.loop_cd_off;
     }
 
     // Gives `out` its buffers, sized as `sequence`'s regions, unless it has them.
@@ -7637,6 +8433,7 @@ struct Executor::Impl {
         sequence.drafter_follows =
             ((mtp && !from.mtp.empty()) || (drafter && from.ring.bytes != 0)) &&
             from.drafter_follows;
+        set_loop_cd(s, !from.loop_cd_off);
         // A media prompt that resumes from the state sets its media again (set_media), which
         // skips the items the state already holds.
         sequence.media_columns.clear();
@@ -7778,7 +8575,8 @@ struct Executor::Impl {
                              .context  = at != nullptr ? at->context : sequence.context,
                              .drafter_follows = (mtp || drafter) &&
                                                 (at != nullptr ? at->drafter_follows
-                                                               : sequence.drafter_follows)};
+                                                               : sequence.drafter_follows),
+                             .loop_cd_off = at != nullptr ? at->loop_cd_off : sequence.loop_cd_off};
     }
 
     void load_image(std::uint32_t s, const SequenceImage& image,
@@ -7792,6 +8590,7 @@ struct Executor::Impl {
         sequence.position    = image.position;
         sequence.context     = image.context;
         sequence.drafter_follows = (mtp || drafter) && image.drafter_follows;
+        set_loop_cd(s, !image.loop_cd_off);
         sequence.media_columns.clear();
         sequence.media_rope.clear();
         sequence.rope_delta = 0;
@@ -7896,6 +8695,10 @@ std::string Executor::tensor_parallel_routes() const {
 }
 
 void Executor::reset(std::uint32_t sequence) { impl_->reset(sequence); }
+void Executor::set_loop_cd(std::uint32_t sequence, bool on) { impl_->set_loop_cd(sequence, on); }
+bool Executor::loop_cd_off(std::uint32_t sequence) const {
+    return impl_->sequences.at(sequence).loop_cd_off;
+}
 
 void Executor::warm_up() { impl_->warm_up(); }
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }
