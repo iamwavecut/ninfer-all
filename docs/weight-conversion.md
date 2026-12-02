@@ -257,6 +257,12 @@ norm, as the Looped-Qwen3.8-27B release's calibrated head does (`--source
 mtp=model-mtp.safetensors`); the default, `final_norm`, is the base releases'. Commands and the
 published adapter: [Looped Qwen3.8-27B](looped-qwen.md#converting).
 
+A DeepSeek-V4.1 adapter, kforge's sushi export (`sushi-dsv41-loop-v1`), converts the same way from
+the export's directory (`--source loop=DIR`), with `--model` naming a directory with
+DeepSeek-V4.1's `config.json`. The export records no run settings: `--loop-passes`,
+`--loop-cd-omega` and `--loop-cd-ref` set the overlay's defaults. Commands and the published
+overlays: [Looped DeepSeek-V4.1](looped-qwen.md#converting-the-deepseek-v41-adapter).
+
 ### A mixed-precision Qwen3.8-27B GGUF
 
 `qwen3_8_27b_gguf` ([`gguf_blocks.py`](../tools/convert/gguf_blocks.py)) imports a Qwen3.8-27B GGUF
