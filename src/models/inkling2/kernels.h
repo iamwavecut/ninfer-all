@@ -297,6 +297,10 @@ struct AttentionArgs {
 };
 [[nodiscard]] std::size_t attention_workspace_floats(int rows, int query_heads, int splits);
 void attention(const AttentionArgs& args, cudaStream_t stream);
+// The splits of a window visit's decode and verification rows on the current device (F16 rings,
+// `kv_heads` key heads, `window` keys at most): as many as one row's blocks fill one wave of the
+// tensor-core kernel's resident blocks, at most 12 and at most one a 64 keys of the window.
+[[nodiscard]] int window_decode_splits(int multiprocessors, int kv_heads, int window);
 
 // The residual update of a product y (FP32 rows [T][hidden]; or a MoE's output, the 2^-32
 // fixed-point sums `fixed` [T][hidden] or its pairs' FP32 rows [T * top_k][hidden] weighted by
