@@ -962,13 +962,19 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
 // base model bit for bit; the passes run the same with and without CUDA Graphs; with LoopCD a
 // prompt with thinking off runs without it -- alone, beside a prompt that runs with it in one
 // batch, and after such a prompt's state in the context cache -- while a prompt with thinking on
-// takes it.
+// takes it. Log probabilities cover content tokens only, so a prompt with thinking on closes its
+// reasoning after a budget of four tokens and answers.
 void loop_test(const char* artifact) {
     auto r          = request(32);
     r.execution.logprobs = true;
+    auto thought                       = r;
+    thought.execution.thinking.budget  = 4;
+    const auto for_prompt = [&](bool thinking) -> const ninfer::RequestOptions& {
+        return thinking ? thought : r;
+    };
     const auto run = [&](ninfer::EngineOptions o, bool thinking) {
         ninfer::Engine engine(o);
-        return engine.generate(engine.prepare(prompt(thinking)), r);
+        return engine.generate(engine.prepare(prompt(thinking)), for_prompt(thinking));
     };
     auto base = options(artifact);
     base.loop_depth = {};
@@ -983,8 +989,7 @@ void loop_test(const char* artifact) {
     const auto graphs = run(looped, false);
     looped.cuda_graph_mode = ninfer::CudaGraphMode::Off;
     check(same_logprobs(graphs, run(looped, false)), "the passes run the same without graphs");
-    std::cout << "loop passes=" << looped.loop_depth.passes << " differs_from_base="
-              << !same_logprobs(plain, graphs) << '\n';
+    std::cout << "loop adapter's passes differ_from_base=" << !same_logprobs(plain, graphs) << '\n';
 
     // LoopCD: three passes, omega 0.15 against omega 0.
     auto contrasted = options(artifact);
@@ -999,14 +1004,16 @@ void loop_test(const char* artifact) {
     const auto on_with    = run(contrasted, true);
     std::cout << "loopcd thinking=on changes_tokens="
               << (on_with.generated_token_ids != on_without.generated_token_ids)
-              << " changes_logprobs=" << !same_logprobs(on_with, on_without) << '\n';
+              << " changes_logprobs=" << !same_logprobs(on_with, on_without)
+              << " content_tokens=" << on_with.content_logprobs.size() << '\n';
+    check(!on_with.content_logprobs.empty(), "the prompt with thinking on answers within its budget");
     check(!same_logprobs(on_with, on_without), "a prompt with thinking on takes LoopCD");
     {
         // One batch: the prompt with thinking off beside one with it on, against the same batch
         // without LoopCD; its column reads its own lane's weight.
         const auto batch = [&](const ninfer::EngineOptions& o) {
             ninfer::Engine engine(o);
-            auto on  = engine.submit(engine.prepare(prompt(true)), r);
+            auto on  = engine.submit(engine.prepare(prompt(true)), thought);
             auto off = engine.submit(engine.prepare(prompt(false)), r);
             const auto a = on.wait();
             return std::pair{a, off.wait()};
@@ -1030,8 +1037,10 @@ void loop_test(const char* artifact) {
             ninfer::Engine engine(cached);
             alone = engine.generate(engine.prepare(prompt(false)), reuse);
         }
+        auto reuse_thought                         = thought;
+        reuse_thought.execution.allow_prefix_reuse = true;
         ninfer::Engine engine(cached);
-        (void)engine.generate(engine.prepare(prompt(true)), reuse);
+        (void)engine.generate(engine.prepare(prompt(true)), reuse_thought);
         const auto after = engine.generate(engine.prepare(prompt(false)), reuse);
         check(after.reused_prompt_tokens == 0, "a LoopCD state serves no prompt with thinking off");
         check(same_logprobs(after, alone), "the prompt with thinking off runs as alone");
