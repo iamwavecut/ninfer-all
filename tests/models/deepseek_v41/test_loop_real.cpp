@@ -182,81 +182,86 @@ void executor_checks(DeviceContext& device, const char* artifact, const char* ad
                   "a zero adapter at " + std::to_string(passes) + " passes is the base model");
         }
     }
-    const Loaded looped = load(device, artifact, adapter, {.passes = 2, .cd_omega = 0.3F});
-    auto options        = executor_options(looped, artifact);
+    // One model and one executor at a time: an executor's expert cache takes the memory left.
     std::vector<Logits> graphs;
+    std::vector<Logits> off;
     {
-        ds::Executor executor(*looped.model, device, options);
-        executor.warm_up();
-        graphs = generate(executor, 0, prompt, 6, domain);
-        check(graphs != base, "two passes change the logits");
-        // A snapshot after the prompt resumes every pass's window latents.
-        executor.reset(0);
-        (void)generate(executor, 0, prompt, 0, domain);
-        ds::SequenceSnapshot snapshot;
-        executor.snapshot(0, snapshot);
-        std::vector<std::int32_t> next;
-        std::vector<Logits> first;
-        Logits row = read(executor, 1)[0];
-        for (int i = 0; i < 4; ++i) {
+        const Loaded looped = load(device, artifact, adapter, {.passes = 2, .cd_omega = 0.3F});
+        auto options        = executor_options(looped, artifact);
+        {
+            ds::Executor executor(*looped.model, device, options);
+            executor.warm_up();
+            graphs = generate(executor, 0, prompt, 6, domain);
+            check(graphs != base, "two passes change the logits");
+            // A snapshot after the prompt resumes every pass's window latents.
+            executor.reset(0);
+            (void)generate(executor, 0, prompt, 0, domain);
+            ds::SequenceSnapshot snapshot;
+            executor.snapshot(0, snapshot);
+            std::vector<std::int32_t> next;
+            std::vector<Logits> first;
+            Logits row = read(executor, 1)[0];
+            for (int i = 0; i < 4; ++i) {
+                const std::uint32_t s = 0;
+                next.push_back(argmax(row, domain));
+                executor.decode({&s, 1}, {&next.back(), 1});
+                row = read(executor, 1)[0];
+                first.push_back(row);
+            }
+            // A sequence beside it writes other rings in between.
+            (void)generate(executor, 1, tokens(300, 5), 2, domain);
+            executor.restore(0, snapshot);
+            std::vector<Logits> again;
+            for (const std::int32_t t : next) {
+                const std::uint32_t s = 0;
+                executor.decode({&s, 1}, {&t, 1});
+                again.push_back(read(executor, 1)[0]);
+            }
+            check(again == first, "a restored snapshot resumes every pass");
+            // A verification of the same tokens: its rows are the decode steps'.
+            executor.restore(0, snapshot);
             const std::uint32_t s = 0;
-            next.push_back(argmax(row, domain));
-            executor.decode({&s, 1}, {&next.back(), 1});
-            row = read(executor, 1)[0];
-            first.push_back(row);
+            executor.verify({&s, 1}, next);
+            const auto rows = read(executor, std::uint32_t(next.size()));
+            check(rows == first, "a verification's rows are its decode steps'");
+            const std::uint32_t kept = std::uint32_t(next.size());
+            executor.commit({&s, 1}, {&kept, 1});
+            // LoopCD off for this sequence, compared below with the adapter without it.
+            executor.set_loop_cd(0, false);
+            check(executor.loop_cd_off(0), "the sequence records LoopCD off");
+            off = generate(executor, 0, prompt, 6, domain);
+            check(off != graphs, "LoopCD changes the logits");
         }
-        // A sequence beside it writes other rings in between.
-        (void)generate(executor, 1, tokens(300, 5), 2, domain);
-        executor.restore(0, snapshot);
-        std::vector<Logits> again;
-        for (const std::int32_t t : next) {
-            const std::uint32_t s = 0;
-            executor.decode({&s, 1}, {&t, 1});
-            again.push_back(read(executor, 1)[0]);
+        {
+            options.cuda_graphs = false;
+            ds::Executor executor(*looped.model, device, options);
+            executor.warm_up();
+            check(generate(executor, 0, prompt, 6, domain) == graphs,
+                  "the passes run the same without CUDA Graphs");
         }
-        check(again == first, "a restored snapshot resumes every pass");
-        // A verification of the same tokens: its rows are the decode steps'.
-        executor.restore(0, snapshot);
-        const std::uint32_t s = 0;
-        executor.verify({&s, 1}, next);
-        const auto rows = read(executor, std::uint32_t(next.size()));
-        check(rows == first, "a verification's rows are its decode steps'");
-        const std::uint32_t kept = std::uint32_t(next.size());
-        executor.commit({&s, 1}, {&kept, 1});
-        // LoopCD off for this sequence: the adapter without it.
-        executor.set_loop_cd(0, false);
-        check(executor.loop_cd_off(0), "the sequence records LoopCD off");
-        const auto off = generate(executor, 0, prompt, 6, domain);
-        const Loaded plain = load(device, artifact, adapter, {.passes = 2, .cd_omega = 0.0F});
-        ds::Executor without(*plain.model, device, executor_options(plain, artifact));
-        without.warm_up();
-        check(off == generate(without, 0, prompt, 6, domain),
-              "a sequence with LoopCD off runs as the adapter without it");
-        check(off != graphs, "LoopCD changes the logits");
-    }
-    {
-        options.cuda_graphs = false;
-        ds::Executor executor(*looped.model, device, options);
-        executor.warm_up();
-        check(generate(executor, 0, prompt, 6, domain) == graphs,
-              "the passes run the same without CUDA Graphs");
-    }
-    {
         // A prompt longer than the decoder visits reach: the exact tail runs only their rows.
         const auto longer = tokens(5200, 23);
-        auto full         = executor_options(looped, artifact);
-        auto exact        = full;
-        exact.prefill_tail = PrefillTail::Exact;
-        ds::Executor a(*looped.model, device, full);
-        a.warm_up();
-        const auto want = generate(a, 0, longer, 3, domain);
-        ds::Executor b(*looped.model, device, exact);
-        b.warm_up();
-        std::cout << "exact tail rows " << b.exact_tail_rows() << " of " << longer.size() << '\n';
-        check(b.exact_tail_rows() < longer.size(), "the prompt is longer than the tail");
-        check(generate(b, 0, longer, 3, domain) == want,
+        std::vector<Logits> want;
+        {
+            ds::Executor full(*looped.model, device, executor_options(looped, artifact));
+            full.warm_up();
+            want = generate(full, 0, longer, 3, domain);
+        }
+        auto tail         = executor_options(looped, artifact);
+        tail.prefill_tail = PrefillTail::Exact;
+        ds::Executor exact(*looped.model, device, tail);
+        exact.warm_up();
+        std::cout << "exact tail rows " << exact.exact_tail_rows() << " of " << longer.size()
+                  << '\n';
+        check(exact.exact_tail_rows() < longer.size(), "the prompt is longer than the tail");
+        check(generate(exact, 0, longer, 3, domain) == want,
               "the exact prefill tail gives the full prompt's state");
     }
+    const Loaded plain = load(device, artifact, adapter, {.passes = 2, .cd_omega = 0.0F});
+    ds::Executor without(*plain.model, device, executor_options(plain, artifact));
+    without.warm_up();
+    check(off == generate(without, 0, prompt, 6, domain),
+          "a sequence with LoopCD off runs as the adapter without it");
 }
 
 // The public Engine: a prompt with thinking off runs without LoopCD, alone and after a state that
