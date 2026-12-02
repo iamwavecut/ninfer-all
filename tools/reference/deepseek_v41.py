@@ -56,7 +56,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tools.convert.deepseek_v41 import GGUFShards
+from tools.convert.deepseek_v41 import UPSTREAM_KEYS, GGUFShards
 from tools.convert.sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, GGUFFile
 
 from .gemma4 import rms, target_nll
@@ -273,6 +273,11 @@ class Context:
                  threads: int = 1, roundings: bool = True):
         kv = gguf.kv
         self.gguf, self.table, self.ids, self.threads = gguf, table, ids, threads
+
+        def key(name: str) -> str:
+            # llama.cpp's layout (ISTA-DASLab's GGUF since October 27, 2026) names some keys anew.
+            return P + (UPSTREAM_KEYS.get(name, name) if gguf.upstream else name)
+
         self.fp8 = fp8_rounded if roundings else (lambda x: x)
         self.fp4 = fp4_rounded if roundings else (lambda x, block, e4m3_scale: x)
         self.w = Weights(gguf)
@@ -285,11 +290,11 @@ class Context:
         self.window = int(kv[P + "attention.sliding_window"])
         self.eps = float(kv[P + "attention.layer_norm_rms_epsilon"])
         self.ratios = list(kv[P + "attention.compress_ratios"])
-        self.kv_sources = set(kv[P + "kv_source_layer_ids"])
-        self.index_sources = set(kv[P + "index_source_layer_ids"])
-        self.candidate_source = int(kv[P + "attention.candidate_source_layer_id"])
-        self.candidate_blocks = int(kv[P + "attention.candidate_topk_blocks"])
-        self.candidate_width = int(kv[P + "attention.candidate_block_size"])
+        self.kv_sources = set(kv[key("kv_source_layer_ids")])
+        self.index_sources = set(kv[key("index_source_layer_ids")])
+        self.candidate_source = int(kv[key("attention.candidate_source_layer_id")])
+        self.candidate_blocks = int(kv[key("attention.candidate_topk_blocks")])
+        self.candidate_width = int(kv[key("attention.candidate_block_size")])
         self.index_heads = int(kv[P + "attention.indexer.head_count"])
         self.index_dim = int(kv[P + "attention.indexer.key_length"])
         self.index_topk = int(kv[P + "attention.indexer.top_k"])
@@ -308,6 +313,9 @@ class Context:
         self.window_base = float(kv[P + "rope.freq_base"])
         self.compress_base = float(kv[P + "attention.compress_rope_freq_base"])
         # Without the table (the engine's --no-ngram-table) the blocks add no Engram rows.
+        if table is not None and gguf.upstream:
+            raise ValueError("the Engram of llama.cpp's GGUF layout is not transcribed here: run "
+                             "--no-engram, or a GGUF of the earlier layout")
         self.engram = engram_constants(gguf) if table is not None else {"layers": []}
         n = self.n = len(ids)
         self.pos = np.arange(n)
