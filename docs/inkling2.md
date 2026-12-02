@@ -131,7 +131,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   multiprocessor (at most 512, each at least 64 keys), the same split for every row of every call;
   a verification call's rows of one sequence go up to four to a block, two to each set of four
   warps, which read each key tile once for them, and each row reads the tiles of its own split.
-  Every product and sum the kernel rounds is an explicit operation, so the compiler cannot fuse a
+  A sliding-window visit's decode and verification rows run on the same kernel, one row a block,
+  and split the window into as many parts as fill one wave of the GPU with one row's blocks, at
+  most 12 (10 on an RTX 3060), the same for every row of every call. Every product and sum the kernel rounds is an explicit operation, so the compiler cannot fuse a
   block's second row differently from a decode row: a verification row computes the bits a decode
   step computes. Volta, whose tensor-core products are emulated, keeps the SIMT kernels for decode
   rows (about 32 blocks a multiprocessor) and for the near field of prompt chunks. On an RTX 3090 a
@@ -683,6 +685,29 @@ and 10.2 µs on the RTX 5090. Against an FP64 oracle both kernels' outputs have 
 MXFP8 after 114,754 keys, mostly the BF16 output's rounding). On a Tesla V100, whose tensor-core
 products are emulated, the tensor-core kernel took 1,914 µs against the SIMT kernel's 1,235
 (MXFP8) and 1,624 against 841 (F16), so Volta keeps the SIMT kernel.
+
+The window visits' splits, December 2, 2026 (CUDA 13.4.3, build `75;80;86;89;120a`): 40 calls on
+random F16 rings of 1,024 keys in one CUDA Graph, µs a call with the 16 splits before and the
+splits each card takes now:
+
+| GPU | Splits | One row | Four rows | Eight rows |
+|---|---|---:|---:|---:|
+| RTX 3060 (170 W) | 16 → 10 | 27.8 → 23.1 | 54.3 → 42.3 | 95.3 → 74.0 |
+| RTX 3090 (390 W) | 16 → 12 | 13.7 → 13.4 | 25.5 → 21.1 | 39.3 → 30.3 |
+| A40 (300 W) | 16 → 12 | 17.0 → 16.7 | 29.0 → 24.5 | 42.3 → 33.6 |
+| RTX 4090 (450 W) | 16 → 12 | 11.3 → 11.4 | 16.2 → 12.3 | 20.6 → 17.3 |
+| RTX 5090 (575 W) | 16 → 12 | 10.5 → 10.7 | 14.8 → 11.4 | 20.3 → 18.1 |
+
+`ninfer-serve` (host experts, greedy, 512 tokens after a 16,338-token prompt, two requests each) on
+the A40 decoded at 78.3 and 78.4 tok/s against 78.1 and 78.2 with `--spec none`, and at 113.7 and
+113.7 against 110.5 and 110.9 with DSpark (+2.8%); after prompts of 50-82 tokens, whose windows
+are not full, both builds' rates stayed within 0.8%. On an RTX 3060 (PCIe 4.0 x16) a build with
+these splits decoded after the same prompt at 46.2, 46.2, 45.5 and 45.6 tok/s against master's
+45.3, 45.3, 45.4 and 45.4 with `--spec none`; that build also loaded the relative bias in 16-byte
+pieces and issued the combine's loads eight splits ahead, both dropped since: at the splits each
+card takes now they changed one row's call by -1.8% (RTX 3060) to +4.8% (RTX 5090) and four or
+eight rows' by -3.3% to +4.5%. The text after the 16,338-token prompt changed with the splits'
+rounding; DSpark's equals `--spec none`'s in every run.
 
 The near field of prompt chunks on tensor cores, November 23, 2026: the CLI (`--greedy
 --max-context 131072 --max-new 4 --spec none`, MXFP8 KV, experts on the GPU, CUDA 13.4, build

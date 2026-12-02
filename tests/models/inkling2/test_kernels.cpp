@@ -2083,6 +2083,9 @@ int main() {
         const int ring = kWindow + 64;
         attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 1}, rng);
         attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 9}, rng);
+        // The executor's window splits: 12 on most cards, 10 on an RTX 3060.
+        attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 12}, rng);
+        attention_case({"window ring, verification", {{2000, 2001, 2002}, {0, 0, 0}}, ring, kWindow, 10}, rng);
         attention_case({"full cache, decode", {{0, 900, 1500}, {0, 1, 2}}, 0, 0, 1}, rng);
         attention_case({"full cache, decode", {{0, 900, 1500}, {0, 1, 2}}, 0, 0, 48}, rng);
         attention_case({"full cache, verification", {{2000, 2001, 2002, 2003}, {0, 0, 0, 0}}, 0, 0, 16}, rng);

@@ -3570,6 +3570,23 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     }
 }
 
+int window_decode_splits(int multiprocessors, int kv_heads, int window) {
+    // 16 splits of 1,024 keys (four tiles each) against 12 (six): one row at most 1.6% faster,
+    // four or eight rows, each row's blocks of their own, 12-32% slower (RTX 3090, 4090, 5090).
+    constexpr int kMostWindowSplits = 12;
+    const int most = std::clamp(window / (kSplitTiles * kTile), 1, kMostWindowSplits);
+    const std::size_t fold_bytes = std::size_t(kOctetWarps - 1) * kMaxGroup * (kD + 2) * sizeof(float);
+    int resident = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, decode_attention_kernel<KvCoding::F16, KvCoding::F16, 1>,
+            32 * kOctetWarps, fold_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        resident = 0;
+    }
+    if (resident <= 0) { return most; }
+    return std::clamp(resident * multiprocessors / std::max(1, kv_heads), 1, most);
+}
+
 void residual(const ResidualArgs& args, cudaStream_t stream) {
     if (args.rows.tokens <= 0) { return; }
     if (args.mix.query_count > 0) {

@@ -588,13 +588,21 @@ struct Executor::Impl {
         // multiprocessors three blocks), 349 with 41 and 434 with 10; four verification rows took
         // 689 us with 20, 688 with 10 and 694 with 30; after 32,070 keys 20 splits took 94 us and
         // 41 took 110. Volta's SIMT kernel keeps about 32 blocks a multiprocessor.
+        // A window visit's row splits its window of keys so that one row's blocks fill one wave of
+        // the tensor-core kernel, at most 12 splits (kernels::window_decode_splits); every row of
+        // every call splits alike here too. Random F16 rings of 1,024 keys, us a call for one,
+        // four and eight rows against the 16 splits before: 23.1, 42.3 and 74.0 against 27.8, 54.3
+        // and 95.3 with 10 on an RTX 3060 (28 multiprocessors, three blocks each: 16 took two
+        // waves); with 12, 13.4, 21.1 and 30.3 against 13.7, 25.5 and 39.3 on an RTX 3090, 11.4,
+        // 12.3 and 17.3 against 11.3, 16.2 and 20.6 on an RTX 4090, 10.7, 11.4 and 18.1 against
+        // 10.5, 14.8 and 20.3 on an RTX 5090. Volta's SIMT kernel keeps 16.
         const int sms = device.multiprocessor_count();
         const int kv_divisor = std::max(1, kv_heads);
-        decode_splits_full =
-            ops::kBuildVolta && ops::device_tier(device.rank(0).device) == ops::DeviceTier::Volta
-                ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
-                : std::clamp(2 * sms / kv_divisor, 1, 512);
-        decode_splits_sliding = 16;
+        const bool volta =
+            ops::kBuildVolta && ops::device_tier(device.rank(0).device) == ops::DeviceTier::Volta;
+        decode_splits_full = volta ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
+                                   : std::clamp(2 * sms / kv_divisor, 1, 512);
+        decode_splits_sliding = volta ? 16 : kernels::window_decode_splits(sms, kv_heads, window);
         // Visit-by-visit prompt spans with host or disk experts (forward_span), unless a drafter
         // keeps a chunk's taps or a visit stores into another's caches (--loop-kv: a chunk's
         // earlier pass reads keys a later pass of the chunk before it writes).
