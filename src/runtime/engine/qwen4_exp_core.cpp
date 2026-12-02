@@ -49,6 +49,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -104,12 +105,13 @@ bool request_error(const std::exception_ptr& error) {
 // with the same units; the context cache stores them beside the tokens (16 bytes each on disk).
 using MediaMark = ContextMediaMark;
 
-// An image's n-gram context and whether the drafter followed its state cross a record beside its
-// position.
+// An image's n-gram context, whether the drafter followed its state and whether it ran without the
+// loop adapter's LoopCD-Hidden cross a record beside its position.
 struct FlashNextImageHeader {
     static void write(const models::qwen4_exp::SequenceImage& header,
                       std::vector<std::byte>& extra) {
-        const std::uint32_t follows = header.drafter_follows ? 1U : 0U;
+        const std::uint32_t follows =
+            (header.drafter_follows ? 1U : 0U) | (header.loop_cd_off ? 2U : 0U);
         const auto& previous        = header.context.previous;
         extra.resize(4 + 4 * previous.size());
         std::memcpy(extra.data(), &follows, 4);
@@ -120,7 +122,9 @@ struct FlashNextImageHeader {
         if (extra.size() < 4 || extra.size() % 4 != 0) { return false; }
         std::uint32_t follows = 0;
         std::memcpy(&follows, extra.data(), 4);
-        header.drafter_follows = follows != 0;
+        if (follows > 3) { return false; }
+        header.drafter_follows = (follows & 1U) != 0;
+        header.loop_cd_off     = (follows & 2U) != 0;
         header.context.previous.resize((extra.size() - 4) / 4);
         std::memcpy(header.context.previous.data(), extra.data() + 4, extra.size() - 4);
         return true;
@@ -251,9 +255,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
-    const auto text =
-        models::qwen4_exp::parse_text_config(reader.directory().component("text").config);
+    // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
+    // artifact's (artifact::Reader).
+    std::vector<std::filesystem::path> overlays;
+    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    const artifact::Reader reader(options.artifact_path, overlays);
+    const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     const bool has_ple = !text.ple_layers.empty();
     if (!has_ple &&
         (!table.path.empty() || table.residency != defaults.residency || table.io != defaults.io ||
@@ -313,6 +320,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
     load.dflash2      = dflash2;
+    load.loop_depth   = options.loop_depth;
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert divided over
     // the devices, and the head's rows; the MTP block, the DFlash2 drafter and Vision on the first.
@@ -346,7 +354,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                                  .max_context             = options.max_context,
                                  .media_cache_bytes       = options.media_cache_bytes,
                                  .media_live_bytes        = options.media_live_bytes,
-                                 .thinking_budget_message = options.thinking_budget_message}),
+                                 .thinking_budget_message = options.thinking_budget_message,
+                                 .loop_cd = text.loop && text.loop->looping() &&
+                                            text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -472,6 +482,23 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
+    if (const auto& loop = model->config().loop) {
+        std::string contrast;
+        if (loop->looping() && loop->cd_omega != 0) {
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          ", LoopCD-Hidden with omega %g against pass %u (off for prompts with "
+                          "thinking off)",
+                          double(loop->cd_omega),
+                          loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
+            contrast = line;
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Qwen3.8-Flash-Next: loop adapter, core layers %u-%u in %u pass(es), "
+                           "%zu layer visits a token%s",
+                           loop->core_begin, loop->core_end - 1, loop->passes,
+                           loop->visits.size(), contrast.c_str());
+    }
     if (model->tensor_parallel()) {
         std::string keys, kv, experts, shared, head;
         const auto range = [](std::string& out, std::size_t rank, std::uint64_t begin,
@@ -624,6 +651,9 @@ struct Qwen4ExpCore::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
+    // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
+    bool loop_cd_off = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
     // current branch's tokens fed, branch_results the branches read; the first branch's token and
@@ -1381,7 +1411,10 @@ struct Qwen4ExpCore::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes) { return 0; }
+        const auto s = static_cast<std::uint32_t>(&slot - slots.data());
+        if (!reuse_prefixes || instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
+            return 0;
+        }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1391,7 +1424,8 @@ struct Qwen4ExpCore::Impl {
     // The disk tier's directory for this model and execution profile: an image holds the KV in its
     // storage format and the drafter's state (the MTP block's, or the DFlash2 or DSpine ring
     // lane's) only when it runs. Verify width changes reductions; disabling PLE changes every layer's
-    // recurrent/KV state. Each needs its own store.
+    // recurrent/KV state; a loop adapter (in the artifact identity, an overlay's included) changes
+    // them with its passes and LoopCD-Hidden's weight and reference. Each needs its own store.
     [[nodiscard]] std::string profile_name(const EngineOptions& options) const {
         std::string id;
         for (const std::byte b : instance.model->info().artifact_id) {
@@ -1399,7 +1433,13 @@ struct Qwen4ExpCore::Impl {
             std::snprintf(hex, sizeof(hex), "%02x", std::to_integer<unsigned>(b));
             id += hex;
         }
-        return "qwen4_exp-image2-" + id + "-kv" +
+        std::string loop;
+        if (const auto& run = instance.model->config().loop; run && run->looping()) {
+            loop = "-loop" + std::to_string(run->passes) + "-cd" +
+                   std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
+                   (run->cd_reference_first ? "f" : "p");
+        }
+        return "qwen4_exp-image2-" + id + loop + "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dspine() != nullptr
@@ -1422,6 +1462,7 @@ struct Qwen4ExpCore::Impl {
     find_stored(const Request& prompt, bool drafting, bool whole) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
             if (drafting && !image.header.drafter_follows) { return 0; }
+            if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt, whole);
         });
     }
@@ -1576,10 +1617,14 @@ struct Qwen4ExpCore::Impl {
             // prompt passes skip the block (stop_drafting).
             const bool drafting          = drafts_for(r);
             const bool whole             = r.branches != nullptr;
+            // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
+            const bool same_cd = executor.loop_cd_off(s) == r.loop_cd_off;
             const std::uint32_t live =
-                drafting && !executor.can_draft(s) ? 0 : prefix_reuse(slot.fed, slot.media, r, whole);
+                (drafting && !executor.can_draft(s)) || !same_cd
+                    ? 0
+                    : prefix_reuse(slot.fed, slot.media, r, whole);
             const std::uint32_t anchored =
-                drafting && !slot.snapshot.drafter_follows
+                (drafting && !slot.snapshot.drafter_follows) || !same_cd
                     ? 0
                     : prefix_reuse(slot.anchor, slot.anchor_media, r, whole);
             const auto [image, from_store] = find_stored(r, drafting, whole);
@@ -1616,6 +1661,7 @@ struct Qwen4ExpCore::Impl {
             // The snapshot's prefix is about to be overwritten.
             forget(slot);
         }
+        executor.set_loop_cd(s, !r.loop_cd_off);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -3490,6 +3536,8 @@ struct Qwen4ExpCore::Impl {
         // Logits for position p predict token p + 1; the executor keeps at most 512 logit rows.
         const std::uint32_t chunk = std::min<std::uint32_t>(executor.options().prefill_chunk, 512);
         executor.reset(0);
+        // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
+        executor.set_loop_cd(0, true);
         forget(slots[0]);
         std::vector<float> out;
         out.reserve(n - first_target);
@@ -3723,7 +3771,8 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable = identity.reusable;
+        request->reusable    = identity.reusable;
+        request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==

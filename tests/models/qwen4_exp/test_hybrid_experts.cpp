@@ -204,7 +204,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
         DecodeGraphExecutable graph;
         for (int repeat = 0; repeat < 3; ++repeat) {
             hybrid.begin(nullptr, true);
-            const auto call = [&] { hybrid.run(0, tx, ti, tw, ts, banks, tokens <= 16, workspace, ty); };
+            const auto call = [&] { hybrid.run(0, tx, ti, tw, &ts, banks, tokens <= 16, workspace, ty); };
             if (repeat == 0) { call(); }
             else {
                 if (!graph.ready()) {

@@ -200,7 +200,7 @@ def test_build_model_adds_the_qwen3_5_vision_tower(tmp_path):
                                             "video_preprocessor_config.json"}
         assert model.parameters["vision/merger/fc2"].shape == (8, 64)
         assert model.parameters["vision/layers/1/attention/query"].shape == (16, 16)
-        with pytest.raises(ValueError, match="vision and mtp optional beside text"):
+        with pytest.raises(ValueError, match="vision, mtp and loop optional beside text"):
             build_model(source, components=("ngram", "vision"))
 
 

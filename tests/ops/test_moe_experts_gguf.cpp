@@ -336,18 +336,41 @@ int run_case(const Case& c, std::uint32_t seed) {
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
         WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(tokens, c.scaled));
-        ops::moe_experts_gguf(t_m, t_ids, t_w, t_s, banks, workspace, t_y, nullptr);
+        ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
         d_y.copy_to_host(got.data(), got.size() * 4);
         // A second run must reproduce every bit: the accumulation is order independent.
-        ops::moe_experts_gguf(t_m, t_ids, t_w, t_s, banks, workspace, t_y, nullptr);
+        ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf repeat");
         std::vector<float> again(got.size());
         d_y.copy_to_host(again.data(), again.size() * 4);
         if (std::memcmp(got.data(), again.data(), got.size() * 4) != 0) {
             std::cerr << "FAIL " << c.name << " T=" << tokens << ": a repeat differs\n";
             ++failures;
+        }
+        {
+            // No shared expert gives the bytes of a shared gate of zero: its tables go unread.
+            DeviceBuffer d_zero(shared.size() * 4);
+            check(cudaMemset(d_zero.p, 0, d_zero.bytes), "zero gate");
+            const Tensor t_zero(d_zero.p, DType::FP32, {tokens});
+            ops::moe_experts_gguf(t_m, t_ids, t_w, &t_zero, banks, workspace, t_y, nullptr);
+            check(cudaDeviceSynchronize(), "moe_experts_gguf zero shared");
+            std::vector<float> zero(got.size()), none(got.size());
+            d_y.copy_to_host(zero.data(), zero.size() * 4);
+            ops::GgufMoeWeights unshared = banks;
+            unshared.shared_gate.experts = nullptr;
+            unshared.shared_up.experts   = nullptr;
+            unshared.shared_down.experts = nullptr;
+            ops::moe_experts_gguf(t_m, t_ids, t_w, nullptr, unshared, workspace, t_y, nullptr);
+            check(cudaDeviceSynchronize(), "moe_experts_gguf without shared");
+            d_y.copy_to_host(none.data(), none.size() * 4);
+            if (std::memcmp(zero.data(), none.data(), zero.size() * 4) != 0) {
+                std::cerr << "FAIL " << c.name << " T=" << tokens
+                          << ": no shared expert differs from a gate of zero\n";
+                ++failures;
+            }
+            d_y.copy_from_host(got.data(), got.size() * 4);
         }
         // The FP64 oracle of every output, and a y's relative L2 and gross error against it.
         std::vector<double> oracle(std::size_t(kHidden) * tokens, 0.0);
@@ -588,7 +611,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             const Tensor t_second(d_second.p, DType::I32, {kTopK, tokens});
             {
                 auto scope       = workspace.scope();
-                const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_first, t_s, banks,
+                const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_first, &t_s, banks,
                                                                       workspace, nullptr);
                 ops::moe_experts_gguf_decode_missing(state, t_m, t_second, banks, nullptr);
                 ops::moe_experts_gguf_decode_finish(state, t_first, &t_second, t_w, banks, &banks,
@@ -604,7 +627,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 {
                     auto scope       = workspace.scope();
                     const auto state = ops::moe_experts_gguf_decode_begin(
-                        t_m, t_first, t_s, banks, workspace, nullptr, &side);
+                        t_m, t_first, &t_s, banks, workspace, nullptr, &side);
                     ops::moe_experts_gguf_decode_missing(state, t_m, t_second, banks, nullptr);
                     ops::moe_experts_gguf_decode_finish(state, t_first, &t_second, t_w, banks,
                                                         &banks, nullptr, nullptr, nullptr, t_y,
@@ -651,7 +674,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const Tensor t_none(d_none.p, DType::I32, {kTopK, tokens});
                 {
                     auto scope       = workspace.scope();
-                    const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_first, t_s, banks,
+                    const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_first, &t_s, banks,
                                                                           workspace, nullptr);
                     ops::moe_experts_gguf_decode_missing(state, t_m, t_none, banks, nullptr);
                     ops::moe_experts_gguf_decode_finish(
@@ -681,7 +704,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 mapped.device_resident     = false;
                 bool refused               = false;
                 try {
-                    ops::moe_experts_gguf(t_m, t_ids, t_w, t_s, mapped, workspace, t_y, nullptr);
+                    ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, mapped, workspace, t_y, nullptr);
                 } catch (const std::invalid_argument&) { refused = true; }
                 std::cout << (refused ? "OK   " : "FAIL ") << c.name << " T=" << tokens
                           << ": banks read across the bus are " << (refused ? "" : "not ")
@@ -834,7 +857,7 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
             t_s(at(d_s, 1, 4), DType::FP32, {tokens}),
             t_y(static_cast<std::uint8_t*>(y) + std::size_t(first) * kHidden * 4, DType::FP32,
                 {kHidden, tokens});
-        ops::moe_experts_gguf(t_m, t_ids, t_w, t_s, banks, workspace, t_y, nullptr);
+        ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf wide");
     };
     run(0, kTokens, d_y.p);
@@ -852,6 +875,36 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
 }
 
 } // namespace
+
+// moe_experts_add_scaled: y += shared * expert against FP64, one FP32 rounding of each sum.
+int add_scaled(std::int32_t rows, std::int32_t tokens, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> value(-4.0f, 4.0f), gate(0.0f, 1.0f);
+    std::vector<float> expert(std::size_t(rows) * tokens), y(expert.size()), shared(tokens);
+    for (auto& v : expert) { v = value(rng); }
+    for (auto& v : y) { v = value(rng); }
+    for (auto& v : shared) { v = gate(rng); }
+    DeviceBuffer d_e(expert.size() * 4), d_y(y.size() * 4), d_s(shared.size() * 4);
+    d_e.copy_from_host(expert.data(), d_e.bytes);
+    d_y.copy_from_host(y.data(), d_y.bytes);
+    d_s.copy_from_host(shared.data(), d_s.bytes);
+    Tensor t_y(d_y.p, DType::FP32, {rows, tokens});
+    ops::moe_experts_add_scaled(Tensor(d_e.p, DType::FP32, {rows, tokens}),
+                                Tensor(d_s.p, DType::FP32, {tokens}), t_y, nullptr);
+    check(cudaDeviceSynchronize(), "moe_experts_add_scaled");
+    std::vector<float> got(y.size());
+    d_y.copy_to_host(got.data(), d_y.bytes);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double want = double(y[i]) + double(shared[i / rows]) * double(expert[i]);
+        const double size = std::abs(double(y[i])) + std::abs(double(shared[i / rows]) * double(expert[i]));
+        if (!(std::abs(double(got[i]) - want) <= 1.2e-7 * size + 1e-30)) {
+            std::cerr << "FAIL moe_experts_add_scaled N=" << rows << " T=" << tokens << ": element "
+                      << i << " is " << got[i] << ", expected " << want << '\n';
+            return 1;
+        }
+    }
+    return 0;
+}
 
 int main() {
     int devices = 0;
@@ -1034,6 +1087,9 @@ int main() {
         for (const auto& c : cases) { failures += run_case(c, seed++); }
         failures += wide_call("iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
         failures += wide_call("mxfp4", QType::GGUF_MXFP4, QType::GGUF_MXFP4, seed++);
+        failures += add_scaled(2560, 1, seed++);
+        failures += add_scaled(2560, 37, seed++);
+        failures += add_scaled(640, 9, seed++);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " MoE experts GGUF\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

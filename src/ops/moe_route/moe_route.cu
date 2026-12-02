@@ -5,7 +5,8 @@
 // token taking ten rounds of an arg-max over its logits that prefers the lower index on ties
 // (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
 // second step in the GEMV's last CTA instead of a launch of its own, with the same code. On
-// Blackwell code a call of up to four tokens stages its inputs in shared memory.
+// Blackwell code a call of up to four tokens stages its inputs in shared memory. A low-rank logit
+// update joins each expert logit as the GEMV stores it, or in a launch of its own after the GEMMs.
 #include "ninfer/ops/moe_route.h"
 
 #include "core/device_launch.h"
@@ -175,6 +176,40 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
     }
 }
 
+// The low-rank logit update (RouteLogitUpdate) as the kernels read it; a null `up` is none.
+struct LogitUpdate {
+    const float* u         = nullptr;
+    const float* up        = nullptr;
+    const float* pass      = nullptr;
+    const float* remaining = nullptr;
+    float scale            = 1.0f;
+    int u_rows = 0, offset = 0, rank = 0;
+};
+
+// The update of expert e's logit of token t: its rank values in ascending order, one FMA each.
+__device__ __forceinline__ float logit_update(const LogitUpdate& d, int e, int t) {
+    const float* row    = d.up + static_cast<std::int64_t>(e) * d.rank;
+    const float* column = d.u + static_cast<std::int64_t>(t) * d.u_rows + d.offset;
+    float sum           = 0.0f;
+    for (int r = 0; r < d.rank; ++r) {
+        float g = 1.0f;
+        if (d.pass != nullptr) { g += d.pass[r]; }
+        if (d.remaining != nullptr) { g += d.remaining[r]; }
+        sum = fmaf(row[r], d.scale * g * column[r], sum);
+    }
+    return sum;
+}
+
+// The update added into the logits of a call whose logits a GEMM wrote: a thread a logit.
+__global__ void moe_route_update_kernel(float* __restrict__ logits, int experts, int tokens,
+                                        LogitUpdate update) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<std::int64_t>(experts) * tokens) { return; }
+    const int e = static_cast<int>(i % experts);
+    const int t = static_cast<int>(i / experts);
+    logits[static_cast<std::int64_t>(t) * (experts + 1) + e] += logit_update(update, e, t);
+}
+
 __global__ void __launch_bounds__(kSelectWarps * 32)
     moe_route_select_kernel(const float* __restrict__ logits, int experts, int tokens,
                             int* __restrict__ ids, float* __restrict__ weights,
@@ -196,7 +231,8 @@ __global__ void __launch_bounds__(kRowWarps * 32)
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
                             float* __restrict__ logits, unsigned int* __restrict__ done,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared, ExpertRouteBias held) {
+                            float* __restrict__ shared, ExpertRouteBias held,
+                            LogitUpdate update) {
     const int row    = blockIdx.x * kRowWarps + (threadIdx.x >> 5);
     const int lane   = threadIdx.x & 31;
     const int t0     = blockIdx.y * kColumnChunk;
@@ -253,6 +289,9 @@ __global__ void __launch_bounds__(kRowWarps * 32)
             }
         }
         if (lane < count) {
+            if (update.up != nullptr && row < experts) {
+                mine += logit_update(update, row, t0 + lane);
+            }
             logits[static_cast<std::int64_t>(t0 + lane) * (experts + 1) + row] = mine;
         }
     }
@@ -324,7 +363,8 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts)
 
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
-               cudaStream_t stream, std::uint32_t* done, const ExpertRouteBias& held) {
+               cudaStream_t stream, std::uint32_t* done, const ExpertRouteBias& held,
+               const RouteLogitUpdate* update) {
     require((m.dtype == DType::BF16 || m.dtype == DType::FP32) && m.is_contiguous() &&
                 m.data != nullptr && aligned16(m.data) && m.ne[0] == kHidden && m.ne[1] > 0 &&
                 m.ne[2] == 1,
@@ -348,6 +388,33 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
     require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.data != nullptr &&
                 shared.ne[0] == tokens,
             "shared must be FP32 [tokens]");
+    LogitUpdate lowrank;
+    if (update != nullptr) {
+        const auto vector = [](const Tensor& t, std::int32_t n) {
+            return t.data == nullptr ||
+                   (t.dtype == DType::FP32 && t.is_contiguous() && t.numel() == n);
+        };
+        const std::int32_t rank = update->up.ne[0];
+        require(update->up.dtype == DType::FP32 && update->up.is_contiguous() &&
+                    update->up.data != nullptr && rank > 0 && rank <= 128 && rank % 4 == 0 &&
+                    update->up.ne[1] == experts && update->up.ne[2] == 1,
+                "an update's up must be a contiguous FP32 [R, experts] tensor, R a multiple of four "
+                "up to 128");
+        require(update->u.dtype == DType::FP32 && update->u.is_contiguous() &&
+                    update->u.data != nullptr && update->rank_offset >= 0 &&
+                    update->rank_offset + rank <= update->u.ne[0] && update->u.ne[1] == tokens,
+                "an update's u must be a contiguous FP32 [>= offset + R, tokens] tensor");
+        require(vector(update->pass, rank) && vector(update->remaining, rank),
+                "an update's gate rows must be FP32 [R] or empty");
+        lowrank = {static_cast<const float*>(update->u.data),
+                   static_cast<const float*>(update->up.data),
+                   static_cast<const float*>(update->pass.data),
+                   static_cast<const float*>(update->remaining.data),
+                   update->scale,
+                   update->u.ne[0],
+                   update->rank_offset,
+                   rank};
+    }
     auto scope     = workspace.scope();
     Tensor logits  = workspace.alloc(DType::FP32, {experts + 1, tokens});
     const auto* r  = static_cast<const __nv_bfloat16*>(router.data);
@@ -366,7 +433,7 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         auto* const kernel = staged ? moe_route_logits_kernel<Input, Select, true>
                                     : moe_route_logits_kernel<Input, Select, false>;
         kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done, ids_p,
-                                                    weights_p, shared_p, held);
+                                                    weights_p, shared_p, held, lowrank);
     };
     if (m.dtype == DType::FP32) {
         const auto* x = static_cast<const float*>(m.data);
@@ -375,6 +442,11 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         const auto* x = static_cast<const __nv_bfloat16*>(m.data);
         logits_gemm(stream, r, experts, x, tokens, logits_p, experts + 1);
         logits_gemm(stream, g, 1, x, tokens, logits_p + experts, experts + 1);
+        if (lowrank.up != nullptr) {
+            const std::int64_t count = std::int64_t(experts) * tokens;
+            moe_route_update_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,
+                                      stream>>>(logits_p, experts, tokens, lowrank);
+        }
     } else {
         const auto* x = static_cast<const __nv_bfloat16*>(m.data);
         fused ? gemv.template operator()<__nv_bfloat16, true>(x)

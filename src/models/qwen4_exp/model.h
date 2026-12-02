@@ -97,10 +97,50 @@ struct LayerWeights {
     std::optional<PleWeights> ple;
 };
 
+// A loop adapter's parameters (TextConfig::loop), FP32 as stored (tools/convert/loop_adapter.py):
+// the workspace entry over the stack, and per stored layer of the core and coda its cross-pass
+// mixer (core mixer layers) and its low-rank updates. A low-rank update is a down matrix [rank,
+// inputs] and an up matrix [outputs, rank]; an attention query update's up matrix is split into
+// the query rows and the gate rows. A core update's gate tables hold one row per pass slot.
+enum class LoopLoraRole : std::uint8_t {
+    GdnQkv,
+    GdnZ,
+    GdnA,
+    GdnB,
+    GdnOutput,
+    Query,
+    Key,
+    Value,
+    AttentionOutput,
+    Router,
+    SharedGate,
+    SharedUp,
+    SharedDown,
+};
+inline constexpr std::size_t kLoopLoraRoles = 13;
+
+struct LoopLayerWeights {
+    std::optional<qwen3_5::LoopMixerWeights> mixer;
+    // The updates the adapter stores for the layer; absent ones leave their projection as it is.
+    std::array<std::optional<qwen3_5::LoopLoraWeights>, kLoopLoraRoles> lora;
+};
+
+struct LoopWeights {
+    WeightId state_norm, anchor_norm, down, up;
+    qwen3_5::LoopGateWeights state_gate, mix_gate;
+    // Stored layers [core_begin, coda_end).
+    std::vector<LoopLayerWeights> layers;
+};
+
 struct TextWeights {
     WeightId token_embedding, output_head;
     HyperConnectionWeights final_mixer;
     std::vector<LayerWeights> layers;
+    // The loop adapter, rank 0's copy; under tensor parallelism every later rank's in rank_loop
+    // [rank - 1]: replicas of the stack's parameters and of the updates' input sides, its rows of
+    // the updates of its heads and shared-expert run, its columns of the output projections'.
+    std::optional<LoopWeights> loop;
+    std::vector<LoopWeights> rank_loop;
     // Tensor parallelism: what every rank after the first holds, [rank - 1]: its replica of the
     // token embedding and its part of each layer (its MoE weights are the router's and the shared
     // score's replicas and its run of the shared expert; `layers` lists every rank's routed
@@ -186,6 +226,8 @@ struct LoadOptions {
     // the PLE layer, a run of each shared expert and of the head's rows; rank 0 also the MTP block
     // and the Vision tower. One stage; the experts must be device resident.
     std::vector<double> tensor_split;
+    // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
+    LoopDepthOptions loop_depth;
 };
 
 class Model {

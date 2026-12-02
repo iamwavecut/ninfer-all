@@ -11,6 +11,10 @@ A latent MoE (`text_config.latent_moe`, Edge0's models) keeps the router and the
 moves the routed experts into a narrower space: each layer has `groups` pairs of projections, an
 encoder `[width, hidden]` and a decoder `[hidden, width]`, every expert belongs to one group, its
 gate and up rows read the encoder's output and its down rows write the decoder's input.
+
+A loop adapter (the `loop` component; docs/looped-qwen.md) reenters the core layers; its entry,
+mixers and LoopCD act on the whole hyper-connection stack, and its low-rank updates reach the
+mixers' projections, the MoE router's logits and the shared expert's projections.
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ _ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
 
 # The reference's class default for the n-gram multipliers (absent from config.json).
 _NGRAM_SEED = 1234
+
+LOOP_ARCHITECTURE = "LoopedQwen4ExpAdapter"
 
 
 def _nonnegative(value, name):
@@ -360,8 +366,104 @@ def ngram_hash_constants(text: dict, ple_layer_index: int = 0) -> tuple[list[int
     return multipliers, head_vocab
 
 
+def loop_modules(config: dict, kind: str) -> tuple:
+    """The modules a loop adapter may update in a layer of `kind`: (logical role, the author's
+    module, input width, output width)."""
+    h, shared = config["hidden_size"], config["shared_expert_intermediate_size"]
+    if kind == "linear_attention":
+        kg = config["linear_num_key_heads"] * config["linear_key_head_dim"]
+        vg = config["linear_num_value_heads"] * config["linear_value_head_dim"]
+        nv = config["linear_num_value_heads"]
+        mixer = (("gdn/qkv", "linear_attn.in_proj_qkv", h, 2 * kg + vg),
+                 ("gdn/z", "linear_attn.in_proj_z", h, vg),
+                 ("gdn/a", "linear_attn.in_proj_a", h, nv),
+                 ("gdn/b", "linear_attn.in_proj_b", h, nv),
+                 ("gdn/output", "linear_attn.out_proj", vg, h))
+    else:
+        q = config["num_attention_heads"] * config["head_dim"]
+        kv = config["num_key_value_heads"] * config["head_dim"]
+        mixer = (("attention/query", "self_attn.q_proj", h, 2 * q),
+                 ("attention/key", "self_attn.k_proj", h, kv),
+                 ("attention/value", "self_attn.v_proj", h, kv),
+                 ("attention/output", "self_attn.o_proj", q, h))
+    return mixer + (("moe/router", "mlp.gate", h, config["num_experts"]),
+                    ("moe/shared/gate", "mlp.shared_expert.gate_proj", h, shared),
+                    ("moe/shared/up", "mlp.shared_expert.up_proj", h, shared),
+                    ("moe/shared/down", "mlp.shared_expert.down_proj", shared, h))
+
+
+def loop_config(adapter, config: dict, offset: int = 0) -> dict:
+    """The `loop` component's config for a loop adapter in any published layout
+    (tools/convert/loop_adapter.py) over `config`, whose layer i is the adapter's layer
+    offset + i (a layer slice's)."""
+    if "latent_moe" in config:
+        raise ValueError("a loop adapter updates a router of ordinary experts; a latent MoE has none")
+    begin, end = adapter.core[0] - offset, adapter.core[1] - offset
+    if begin < 0 or adapter.coda_end - offset > config["num_hidden_layers"]:
+        raise ValueError("loop adapter core and coda layers lie outside the target's layers")
+    if adapter.width != config["hc_count"] * config["hidden_size"]:
+        raise ValueError("loop adapter stack width differs from the target's streams x hidden size")
+    for layer, modules in adapter.modules.items():
+        kind = config["layer_types"][layer - offset]
+        known = {module for _, module, _, _ in loop_modules(config, kind)}
+        if set(modules) - known:
+            raise ValueError(f"loop adapter: layer {layer} updates {sorted(set(modules) - known)}, "
+                             f"which a {kind} layer lacks")
+        if "mlp.gate" in modules:
+            experts = adapter.lora(layer, "mlp.gate", "up").shape[0]
+            if experts != config["num_experts"]:
+                raise ValueError(f"loop adapter: its router update covers {experts} experts, "
+                                 f"the target {config['num_experts']}")
+    return {
+        "architectures": [LOOP_ARCHITECTURE],
+        "core_layers": [begin, end],
+        "coda_lora_layers": adapter.coda_lora_layers,
+        "lora_rank": adapter.lora_rank,
+        "coda_lora_rank": adapter.coda_lora_rank,
+        "router_rank": adapter.router_rank,
+        "coda_router_rank": adapter.coda_router_rank,
+        "lora_alpha": adapter.lora_alpha,
+        "mixer_rank": adapter.mixer_rank,
+        "entry_rank": adapter.entry_rank,
+        "mixer_layers": [layer - offset for layer in adapter.mixer_layers],
+        # core_exit: a mixer reads the previous pass's core exit; layer_tap: its own layer's
+        # pre-mixer stack in the previous pass.
+        "mixer_source": adapter.mixer_source,
+        # reference_rms: the normed state times the anchor's RMS; rms_match: the normed state
+        # scaled to the anchor's RMS.
+        "entry_scale": adapter.entry_scale,
+        "gate_slots": adapter.gate_slots,
+        "trained_passes": adapter.trained_passes,
+        "max_passes": adapter.max_passes,
+        "passes": adapter.passes,
+        "loop_cd": {"omega": adapter.cd_omega, "reference": adapter.cd_reference,
+                    "rms_match": adapter.cd_rms_match, "scope": adapter.cd_scope},
+    }
+
+
+def _loop(builder, adapter, config, offset):
+    """A loop adapter's parameters, FP32 as stored (a version-1 norm as its gain): the entry, the
+    mixers and each layer's low-rank updates. Every adapter tensor but a training bridge maps to
+    exactly one parameter."""
+    from .loop_adapter import Writer, write_entry, write_lora, write_mixer
+
+    width = config["hc_count"] * config["hidden_size"]
+    writer = Writer(builder, adapter, layer_offset=offset)
+    write_entry(writer, width)
+    for layer in range(adapter.core[0], adapter.coda_end):
+        if layer in adapter.mixer_layers:
+            write_mixer(writer, layer, width)
+        for role, module, inputs, outputs in loop_modules(config,
+                                                          config["layer_types"][layer - offset]):
+            if adapter.rank(layer, module):
+                write_lora(writer, layer, module, role, inputs, outputs,
+                           query=((config["num_attention_heads"], config["head_dim"])
+                                  if role == "attention/query" else None))
+    writer.finish()
+
+
 def build_model(base, *, components=("text", "ngram"), companions=None, resource_overrides=None,
-                layers=None):
+                layers=None, loop_metadata=None):
     """A Qwen3.8-Flash-Next checkpoint's text component, optionally its Vision tower and its MTP
     block, and its n-gram table.
 
@@ -369,6 +471,8 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
     stores the table's rows. `text,ngram` is the self-contained model, `text` the model alone (its
     rows come from a table artifact at run time), and `ngram` alone that table artifact; `vision`
     adds the tower to a model and `mtp` the MTP block that drafts for speculative decoding.
+    `loop` adds a loop adapter (companions["loop"], its metadata `loop_metadata`) beside `text`,
+    or alone forms an overlay the engine attaches to an artifact of the model (--loop-adapter).
     `layers=(begin, end)` selects a zero-based, half-open source layer range for qualification.
     The slice retains the embedding, final mixer and head. A slice without PLE has no table.
     """
@@ -389,15 +493,22 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
 
     selected = set(components)
     if len(selected) != len(tuple(components)) or not (
-        selected == {"ngram"}
-        or ("text" in selected and selected <= {"text", "ngram", "vision", "mtp"})
+        selected in ({"ngram"}, {"loop"})
+        or ("text" in selected and selected <= {"text", "ngram", "vision", "mtp", "loop"})
     ):
         raise ValueError(
             "Qwen3.8-Flash-Next converts --components text,ngram (the model with its n-gram "
-            "table), text (the model alone) or ngram (the table alone), with vision and mtp "
-            "optional beside text"
+            "table), text (the model alone), ngram (the table alone) or loop (a loop adapter "
+            "overlay), with vision, mtp and loop optional beside text"
         )
-    if "text" not in selected:
+    adapter = None
+    if "loop" in selected:
+        from .loop_adapter import read_adapter
+
+        if "loop" not in (companions or {}) or loop_metadata is None:
+            raise ValueError("selected loop requires its adapter source and metadata")
+        adapter = read_adapter(loop_metadata, companions["loop"])
+    if selected == {"ngram"}:
         if layers is not None:
             raise ValueError("--layers requires the text component")
         model = Model({"ngram": {"config": ngram_config(base.config)}})
@@ -418,7 +529,16 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
     config["num_hidden_layers"] = len(source_layers)
     config["layer_types"] = config["layer_types"][begin:end]
     config["ple_layers"] = [i - begin for i in config["ple_layers"] if begin <= i < end]
+    if selected == {"loop"}:
+        if resource_overrides:
+            raise ValueError("a loop adapter overlay has no frontend resources")
+        model = Model({"loop": {"config": loop_config(adapter, config, begin), "target": "text"}},
+                      overlay_target=config, source_layers=source_layers)
+        _loop(_Builder(model), adapter, config, begin)
+        return model
     records = {"text": {"config": config}}
+    if "loop" in selected:
+        records["loop"] = {"config": loop_config(adapter, config, begin), "target": "text"}
     if config["ple_layers"]:
         records["ngram"] = {"config": ngram_config(base.config)}
     if "vision" in selected:
@@ -492,6 +612,8 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         _mtp(builder, mtp_store, config, records["mtp"]["config"]["num_experts"])
     if "ngram" in selected and "ngram" in records:
         _ngram_table(model)
+    if "loop" in selected:
+        _loop(builder, adapter, config, begin)
     if config.get("fp32_direct", False):
         from dataclasses import replace
         for name, parameter in model.parameters.items():

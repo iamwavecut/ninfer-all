@@ -49,7 +49,7 @@ public:
     // The cancellation flag must outlive finish(). Bind it outside graph capture/replay.
     void begin(const std::atomic<bool>* cancelled, bool observe);
     void run(std::size_t layer, const Tensor& x, const Tensor& ids, const Tensor& weights,
-             const Tensor& shared, ops::NativeMoeWeights banks, bool cpu_allowed,
+             const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
              WorkspaceArena& workspace, Tensor& output);
     void finish();
     [[nodiscard]] ExpertRouteCounts route_counts() const;

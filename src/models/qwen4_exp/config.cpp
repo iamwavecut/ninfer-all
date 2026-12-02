@@ -1,11 +1,13 @@
 #include "models/qwen4_exp/config.h"
 
 #include "models/qwen3_5/draft_config.h"
+#include "ninfer/model_enums.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::qwen4_exp {
 namespace {
@@ -222,6 +224,156 @@ TextConfig parse_text_config(const Json& value) {
         out.latent_moe = moe;
     }
     return out;
+}
+
+void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& options) {
+    artifact::require_members(
+        value,
+        {"architectures", "core_layers", "coda_lora_layers", "lora_rank", "coda_lora_rank",
+         "router_rank", "coda_router_rank", "lora_alpha", "mixer_rank", "entry_rank",
+         "mixer_layers", "mixer_source", "entry_scale", "gate_slots", "trained_passes",
+         "max_passes", "passes", "loop_cd"},
+        {}, "loop config");
+    const auto& architectures = value.at("architectures");
+    if (!architectures.is_array() || architectures.size() != 1 ||
+        architectures[0] != "LoopedQwen4ExpAdapter") {
+        throw ArtifactError("a Qwen3.8-Flash-Next loop adapter is a LoopedQwen4ExpAdapter");
+    }
+    if (text.latent_moe) {
+        throw ArtifactError("Edge0's latent experts take no loop adapter: its adapters train "
+                            "Qwen3.8-Flash-Next's own experts");
+    }
+    if (options.cd_mode != LoopCdMode::Hidden) {
+        throw ArtifactError("a loop adapter takes LoopCD-Hidden (--loop-cd-mode hidden)");
+    }
+    LoopConfig loop;
+    const auto& core = value.at("core_layers");
+    if (!core.is_array() || core.size() != 2) {
+        throw ArtifactError("loop core_layers must be [begin, end]");
+    }
+    loop.core_begin = static_cast<std::uint32_t>(artifact::require_u64(core[0], "loop core", false));
+    loop.core_end   = static_cast<std::uint32_t>(artifact::require_u64(core[1], "loop core", true));
+    loop.coda_end   = loop.core_end + integer(value, "coda_lora_layers", false);
+    if (loop.core_begin >= loop.core_end || loop.coda_end > text.num_hidden_layers) {
+        throw ArtifactError("loop core and coda layers lie outside the text model");
+    }
+    // A rank of 0 leaves those updates out (an adapter without a coda router's, for instance).
+    loop.lora_rank        = integer(value, "lora_rank");
+    loop.coda_lora_rank   = integer(value, "coda_lora_rank", false);
+    loop.router_rank      = integer(value, "router_rank", false);
+    loop.coda_router_rank = integer(value, "coda_router_rank", false);
+    loop.mixer_rank       = integer(value, "mixer_rank");
+    loop.entry_rank       = integer(value, "entry_rank");
+    for (const auto rank : {loop.lora_rank, loop.coda_lora_rank, loop.router_rank,
+                            loop.coda_router_rank, loop.mixer_rank, loop.entry_rank}) {
+        if (rank > 128 || rank % 4 != 0) {
+            throw ArtifactError("loop adapter ranks are multiples of four up to 128");
+        }
+    }
+    // One low-rank product reads a Gated DeltaNet layer's four input updates, an attention
+    // layer's three, or the router's and the shared expert's gate and up (ops::lowrank_project).
+    for (const auto& [lora, router] : {std::pair{loop.lora_rank, loop.router_rank},
+                                      std::pair{loop.coda_lora_rank, loop.coda_router_rank}}) {
+        if (4 * lora > 128 || router + 2 * lora > 128) {
+            throw ArtifactError("loop adapter ranks exceed one low-rank product's 128");
+        }
+    }
+    loop.lora_alpha = positive_float(value, "lora_alpha");
+    const auto& mixers = value.at("mixer_layers");
+    if (!mixers.is_array()) { throw ArtifactError("loop mixer_layers must be an array"); }
+    for (const auto& entry : mixers) {
+        const auto layer = artifact::require_u64(entry, "loop mixer layer", false);
+        if (layer < loop.core_begin || layer >= loop.core_end ||
+            (!loop.mixer_layers.empty() && layer <= loop.mixer_layers.back())) {
+            throw ArtifactError("loop mixer_layers must be increasing core layers");
+        }
+        loop.mixer_layers.push_back(static_cast<std::uint32_t>(layer));
+    }
+    const std::string source = artifact::require_id(value.at("mixer_source"), "mixer_source");
+    if (source == "layer_tap") {
+        throw ArtifactError("loop mixers that read each layer's own input of the previous pass "
+                            "(mixer_source layer_tap) would keep a stack per mixer layer; this "
+                            "engine runs core_exit mixers");
+    }
+    if (source != "core_exit") { throw ArtifactError("unknown loop mixer_source"); }
+    const std::string scale = artifact::require_id(value.at("entry_scale"), "entry_scale");
+    if (scale != "reference_rms" && scale != "rms_match") {
+        throw ArtifactError("loop entry_scale is reference_rms or rms_match");
+    }
+    loop.entry_rms_match = scale == "rms_match";
+    loop.gate_slots      = integer(value, "gate_slots");
+    loop.trained_passes  = integer(value, "trained_passes");
+    loop.max_passes      = integer(value, "max_passes");
+    if (loop.trained_passes < 2 || loop.gate_slots + 1 != loop.max_passes) {
+        throw ArtifactError("loop pass counts are inconsistent");
+    }
+    loop.passes = options.passes != 0 ? options.passes : integer(value, "passes");
+    if (loop.passes > loop.max_passes) {
+        throw ArtifactError("--loop-passes " + std::to_string(loop.passes) +
+                            " exceeds the adapter's " + std::to_string(loop.max_passes));
+    }
+    const auto& cd = value.at("loop_cd");
+    artifact::require_members(cd, {"omega", "reference", "rms_match", "scope"}, {},
+                              "LoopCD config");
+    if (!cd.at("omega").is_number() || !cd.at("rms_match").is_boolean()) {
+        throw ArtifactError("LoopCD omega is a number and rms_match a boolean");
+    }
+    const std::string reference = artifact::require_id(cd.at("reference"), "LoopCD reference");
+    if (reference != "previous" && reference != "first") {
+        throw ArtifactError("LoopCD reference is previous or first");
+    }
+    const std::string scope = artifact::require_id(cd.at("scope"), "LoopCD scope");
+    if (scope != "stack" && scope != "stream") {
+        throw ArtifactError("LoopCD scope is stack or stream");
+    }
+    loop.cd_reference_first = options.cd_reference == LoopCdReference::Artifact
+                                  ? reference == "first"
+                                  : options.cd_reference == LoopCdReference::First;
+    loop.cd_rms_match  = cd.at("rms_match").get<bool>();
+    loop.cd_per_stream = scope == "stream";
+    if (options.cd_omega) {
+        if (*options.cd_omega != 0 && loop.passes < 2) {
+            throw ArtifactError("--loop-cd-omega contrasts passes: it needs --loop-passes 2 or more");
+        }
+        loop.cd_omega = *options.cd_omega;
+    } else {
+        loop.cd_omega = loop.passes >= 3 ? cd.at("omega").get<float>() : 0.0F;
+    }
+    if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
+    // Pass 0 runs every layer in order; the later passes repeat the core after it, before the
+    // layers that follow it.
+    for (std::uint32_t layer = 0; layer < text.num_hidden_layers; ++layer) {
+        if (layer == loop.core_end) {
+            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                    loop.visits.push_back({core, pass});
+                }
+            }
+        }
+        loop.visits.push_back({layer, 0});
+    }
+    if (loop.core_end == text.num_hidden_layers) {
+        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+            for (std::uint32_t core = loop.core_begin; core < loop.core_end; ++core) {
+                loop.visits.push_back({core, pass});
+            }
+        }
+    }
+    text.loop = std::move(loop);
+}
+
+TextConfig parse_text_config(const artifact::Directory& directory,
+                             const LoopDepthOptions& options) {
+    TextConfig text = parse_text_config(directory.component("text").config);
+    if (directory.components.contains("loop")) {
+        const auto& component = directory.component("loop");
+        if (component.target != "text") { throw ArtifactError("loop: target must be text"); }
+        apply_loop(text, component.config, options);
+    } else if (!options.defaulted()) {
+        throw ArtifactError("--loop-passes, --loop-cd-omega and --loop-cd-ref need a loop "
+                            "adapter, and this artifact has none");
+    }
+    return text;
 }
 
 MtpConfig parse_mtp_config(const Json& value, const TextConfig& text) {

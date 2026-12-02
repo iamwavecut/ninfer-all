@@ -38,9 +38,28 @@ namespace ninfer::ops {
  * With `held` (the route bias, core/expert_route_bias.h), ids are the 10 largest p + held.bias for
  * a held expert (p alone for the others), weighted as without.
  */
+/**
+ * With `update` (a loop adapter's low-rank router update, docs/looped-qwen.md), the expert logits
+ * take it before the softmax:
+ *
+ *   logits[e, t] += sum_r up[r, e] * g[r] * u[rank_offset + r, t],
+ *   g[r] = scale * (1 + pass[r] + remaining[r])
+ *
+ * u FP32 [>= rank_offset + R, tokens] contiguous (lowrank_project's product of m), up FP32 [R, E]
+ * contiguous with R a multiple of four up to 128, pass and remaining FP32 [R] or empty. The shared
+ * gate's logit takes none. The update is summed in FP32 and added to each FP32 logit once; the
+ * oracle adds it in FP64.
+ */
+struct RouteLogitUpdate {
+    Tensor u;
+    std::int32_t rank_offset = 0;
+    Tensor up;
+    Tensor pass, remaining;
+    float scale = 1.0F;
+};
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
                cudaStream_t stream, std::uint32_t* done = nullptr,
-               const ExpertRouteBias& held = {});
+               const ExpertRouteBias& held = {}, const RouteLogitUpdate* update = nullptr);
 
 } // namespace ninfer::ops

@@ -163,6 +163,9 @@ struct SequenceSnapshot {
     // The DFlash2 drafter: the sequence's context ring lane (every layer's K, then its V).
     DeviceBuffer ring;
     bool drafter_follows   = false;
+    // The state was computed without the loop adapter's LoopCD-Hidden (Executor::set_loop_cd);
+    // restore() sets the sequence so again.
+    bool loop_cd_off       = false;
     std::uint32_t position = 0;
     NgramContext context;
 };
@@ -175,6 +178,8 @@ struct SequenceImage {
     std::uint32_t position = 0;
     NgramContext context;
     bool drafter_follows = false;
+    // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
+    bool loop_cd_off = false;
 };
 
 class Executor {
@@ -195,6 +200,12 @@ public:
 
     // Empties the sequence: position zero, zero states, a fresh n-gram context.
     void reset(std::uint32_t sequence);
+    // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass
+    // on (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state
+    // computed one way serves only prompts that run the same way: snapshots and images record it
+    // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
+    void set_loop_cd(std::uint32_t sequence, bool on);
+    [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
     // Discards a pass interrupted inside a layer, draining its row reads and device work before
     // releasing provisional state. The caller must discard this sequence's reusable prefix.
     void abort(std::uint32_t sequence);

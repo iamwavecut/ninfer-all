@@ -148,8 +148,8 @@ int main(int argc, char** argv) try {
         WorkspaceArena workspace(native ? ops::moe_experts_native_workspace_bytes(t) :
                                           ops::moe_experts_gguf_workspace_bytes(t));
         const auto execute = [&] {
-            if (native) { ops::moe_experts_native(tx, ti, tw, ts, native_banks, nullptr, workspace, ty, stream); }
-            else { ops::moe_experts_gguf(tx, ti, tw, ts, banks, workspace, ty, stream); }
+            if (native) { ops::moe_experts_native(tx, ti, tw, &ts, native_banks, nullptr, workspace, ty, stream); }
+            else { ops::moe_experts_gguf(tx, ti, tw, &ts, banks, workspace, ty, stream); }
         };
         execute();
         check(cudaStreamSynchronize(stream));

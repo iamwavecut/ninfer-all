@@ -559,6 +559,7 @@ __global__ void merge_kernel(const float* products, const float* weights, const 
 #pragma unroll
     for (int slot = 0; slot < kSlots; ++slot) {
         if (slot < kTop && parts && !parts[token * kTop + slot]) { continue; }
+        if (slot == kTop && shared == nullptr) { continue; }
         const float scale = slot == kTop ? shared[token] : weights[token * kTop + slot];
         sum = fmaf(scale, products[(token * kSlots + slot) * kHidden + row], sum);
     }
@@ -693,7 +694,7 @@ std::size_t moe_experts_native_workspace_bytes(int tokens) {
 }
 
 void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                        const Tensor& shared, const NativeMoeWeights& banks,
+                        const Tensor* shared, const NativeMoeWeights& banks,
                         const Tensor* parts, WorkspaceArena& workspace, Tensor& y, cudaStream_t stream) {
     const int tokens = m.ne[1];
     require(tokens > 0 && tokens <= 65535 && shaped(m, DType::BF16, kHidden, tokens),
@@ -701,11 +702,16 @@ void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weight
     require(shaped(ids, DType::I32, kTop, tokens) && shaped(weights, DType::FP32, kTop, tokens),
             "route ids and weights must be contiguous I32/FP32 [10,tokens]");
     require(!parts || shaped(*parts, DType::U8, kTop, tokens), "parts must be U8 [10,tokens]");
-    require(shaped(shared, DType::FP32, tokens, 1) && shaped(y, DType::FP32, kHidden, tokens),
+    require((shared == nullptr || shaped(*shared, DType::FP32, tokens, 1)) &&
+                shaped(y, DType::FP32, kHidden, tokens),
             "shared/output must be FP32 [tokens]/[2560,tokens]");
     require(banks.experts >= kTop && banks.experts <= 512, "expert count must be in [10,512]");
-    for (const auto* bank : {&banks.gate, &banks.up, &banks.down, &banks.shared_gate,
-                             &banks.shared_up, &banks.shared_down}) { validate(*bank); }
+    for (const auto* bank : {&banks.gate, &banks.up, &banks.down}) { validate(*bank); }
+    if (shared != nullptr) {
+        for (const auto* bank : {&banks.shared_gate, &banks.shared_up, &banks.shared_down}) {
+            validate(*bank);
+        }
+    }
     auto scope = workspace.scope();
     Tensor selected = ids;
     if (parts) {
@@ -750,7 +756,7 @@ void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weight
         CUDA_CHECK(cudaGetLastError());
     }
     if (banks.gate.integer_a8 || banks.up.integer_a8 ||
-        banks.shared_gate.integer_a8 || banks.shared_up.integer_a8) {
+        (shared != nullptr && (banks.shared_gate.integer_a8 || banks.shared_up.integer_a8))) {
         const int groups = tokens * (kHidden / 32);
         quantize_groups<__nv_bfloat16, kHidden><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(m.data), tokens, input_q, input_scales);
@@ -758,9 +764,12 @@ void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weight
     }
     dispatch<false>(m, selected, banks.gate, banks.up, banks.down, middle_p, products_p,
                     input_q, input_scales, middle_q, middle_scales, groups, stream, true);
-    dispatch<true>(m, ids, banks.shared_gate, banks.shared_up, banks.shared_down, middle_p,
-                   products_p, input_q, input_scales, middle_q, middle_scales, groups, stream, true);
-    if (banks.down.integer_a8 || banks.shared_down.integer_a8) {
+    if (shared != nullptr) {
+        dispatch<true>(m, ids, banks.shared_gate, banks.shared_up, banks.shared_down, middle_p,
+                       products_p, input_q, input_scales, middle_q, middle_scales, groups, stream,
+                       true);
+    }
+    if (banks.down.integer_a8 || (shared != nullptr && banks.shared_down.integer_a8)) {
         const int groups = tokens * kSlots * (kWidth / 32);
         quantize_groups<float, kWidth><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
             middle_p, tokens * kSlots, middle_q, middle_scales);
@@ -768,11 +777,15 @@ void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weight
     }
     dispatch<false>(m, selected, banks.gate, banks.up, banks.down, middle_p, products_p,
                     input_q, input_scales, middle_q, middle_scales, groups, stream, false);
-    dispatch<true>(m, ids, banks.shared_gate, banks.shared_up, banks.shared_down, middle_p,
-                   products_p, input_q, input_scales, middle_q, middle_scales, groups, stream, false);
+    if (shared != nullptr) {
+        dispatch<true>(m, ids, banks.shared_gate, banks.shared_up, banks.shared_down, middle_p,
+                       products_p, input_q, input_scales, middle_q, middle_scales, groups, stream,
+                       false);
+    }
     const std::int64_t count = std::int64_t(kHidden) * tokens;
     merge_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(products_p,
-        static_cast<const float*>(weights.data), static_cast<const float*>(shared.data),
+        static_cast<const float*>(weights.data),
+        shared != nullptr ? static_cast<const float*>(shared->data) : nullptr,
         parts ? static_cast<const unsigned char*>(parts->data) : nullptr, count,
         static_cast<float*>(y.data));
     CUDA_CHECK(cudaGetLastError());

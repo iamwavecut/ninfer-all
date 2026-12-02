@@ -203,11 +203,11 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
                 ty(dy.p, DType::FP32, {H, tokens});
             WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens));
-            const auto execute = [&] { ops::moe_experts_native(tx, ti, tw, ts, banks, nullptr, workspace, ty, nullptr); };
+            const auto execute = [&] { ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr); };
             if (tokens == 1) {
                 const auto refused = [&](const ops::NativeMoeWeights& invalid) {
                     bool rejected = false;
-                    try { ops::moe_experts_native(tx, ti, tw, ts, invalid, nullptr, workspace, ty, nullptr); }
+                    try { ops::moe_experts_native(tx, ti, tw, &ts, invalid, nullptr, workspace, ty, nullptr); }
                     catch (const std::invalid_argument&) { rejected = true; }
                     require(rejected, "native expert accepted an unsupported bank contract");
                 };
@@ -223,11 +223,29 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
             dy.copy_to_host(actual.data(), dy.bytes);
             execute(); check(cudaDeviceSynchronize()); dy.copy_to_host(repeat.data(), dy.bytes);
             require(std::memcmp(actual.data(), repeat.data(), dy.bytes) == 0, "native expert repeat differs");
+            {
+                // No shared expert gives the bytes of a shared gate of zero, its banks unread.
+                DeviceBuffer zero_gate(shared.size() * 4);
+                zero_gate.fill(0);
+                const Tensor tz(zero_gate.p, DType::FP32, {tokens});
+                std::vector<float> zero(expected.size()), none(expected.size());
+                ops::moe_experts_native(tx, ti, tw, &tz, banks, nullptr, workspace, ty, nullptr);
+                check(cudaDeviceSynchronize()); dy.copy_to_host(zero.data(), dy.bytes);
+                auto unshared = banks;
+                unshared.shared_gate.experts = nullptr;
+                unshared.shared_up.experts = nullptr;
+                unshared.shared_down.experts = nullptr;
+                ops::moe_experts_native(tx, ti, tw, nullptr, unshared, nullptr, workspace, ty, nullptr);
+                check(cudaDeviceSynchronize()); dy.copy_to_host(none.data(), dy.bytes);
+                require(std::memcmp(zero.data(), none.data(), dy.bytes) == 0,
+                        "native experts without a shared expert differ from a gate of zero");
+                dy.copy_from_host(actual.data(), dy.bytes);
+            }
             if (tokens == 9 || tokens == 17 || tokens == 33) {
                 cudaStream_t stream; cudaGraph_t graph; cudaGraphExec_t executable;
                 check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-                ops::moe_experts_native(tx, ti, tw, ts, banks, nullptr, workspace, ty, stream);
+                ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, stream);
                 check(cudaStreamEndCapture(stream, &graph));
                 check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
                 for (int replay = 0; replay < 3; ++replay) { check(cudaGraphLaunch(executable, stream)); }
@@ -267,7 +285,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                         partitioned.down.experts = static_cast<const Weight*>(empty_operands.p);
                     }
                     const auto partition = [&] {
-                        ops::moe_experts_native(tx, ti, tw, ts, partitioned, &parts, workspace, ty, nullptr);
+                        ops::moe_experts_native(tx, ti, tw, &ts, partitioned, &parts, workspace, ty, nullptr);
                     };
                     partition();
                     dy.copy_to_host(actual.data(), dy.bytes);

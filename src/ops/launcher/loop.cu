@@ -336,6 +336,114 @@ void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOme
     CUDA_CHECK(cudaGetLastError());
 }
 
+void loop_stack_entry_launch(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
+                             const Tensor& state_norm, const Tensor& anchor_norm,
+                             const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
+                             const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
+                             float* stats, float* u, cudaStream_t stream) {
+    const std::int32_t width   = anchor.ne[0];
+    const std::int32_t hidden  = width / streams;
+    const std::int32_t columns = anchor.ne[1];
+    const std::int32_t rank    = down.ne[1];
+    loop_stack_entry_stats_kernel<<<columns, kLoopColumnThreads, 0, stream>>>(
+        f32(anchor), f32(previous), f32(state_norm), hidden, streams,
+        scale == LoopEntryScale::RmsMatch, stats);
+    CUDA_CHECK(cudaGetLastError());
+    // [ns; na] = [m w_s / rms_s(m); a w_a / rms_s(a)], scaled as the product reads them.
+    const LowRankStack input{f32(previous), f32(state_norm), f32(anchor), f32(anchor_norm),
+                             stats,         hidden,          width,       0,
+                             streams,       3 * streams};
+    project(input, single_down(down), 2 * width, columns, u, stream);
+    auto* const o = static_cast<float*>(out.data);
+    if (wide(columns)) {
+        loop_stack_entry_finalize_wide_kernel<<<wide_grid(width, columns), kLowRankThreads, 0,
+                                                stream>>>(
+            f32(anchor), f32(previous), f32(state_norm), stats, u, f32(up), pointers(state_gate),
+            pointers(mix_gate), hidden, streams, rank, columns, o);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    with_lanes(rank, [&]<int Lanes>() {
+        loop_stack_entry_finalize_kernel<Lanes>
+            <<<lane_grid(width, rank, columns), kLowRankThreads, 0, stream>>>(
+                f32(anchor), f32(previous), f32(state_norm), stats, u, f32(up),
+                pointers(state_gate), pointers(mix_gate), hidden, streams, rank, columns, o);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void loop_stack_mix_project_launch(const Tensor& previous, std::int32_t streams,
+                                   std::span<const LoopMixDown> mixers, Tensor& u, Tensor& stats,
+                                   cudaStream_t stream) {
+    const std::int32_t width   = previous.ne[0];
+    const std::int32_t hidden  = width / streams;
+    const std::int32_t columns = previous.ne[1];
+    auto* const scale          = static_cast<float*>(stats.data);
+    loop_stack_inverse_rms_kernel<<<columns, kLoopColumnThreads, 0, stream>>>(
+        f32(previous), hidden, streams, scale);
+    CUDA_CHECK(cudaGetLastError());
+    std::int32_t row = 0;
+    for (std::size_t first = 0; first < mixers.size(); first += kLowRankTableEntries) {
+        const std::size_t count =
+            std::min<std::size_t>(kLowRankTableEntries, mixers.size() - first);
+        LowRankStackMixers input{};
+        input.previous = f32(previous);
+        input.stats    = scale;
+        input.hidden   = hidden;
+        input.width    = width;
+        input.streams  = streams;
+        LowRankDowns table{};
+        for (std::size_t i = 0; i < count; ++i) {
+            const Tensor& down = mixers[first + i].down;
+            input.weight[i]    = f32(mixers[first + i].norm);
+            table.data[i]      = f32(down);
+            table.rank[i]      = down.ne[1];
+            table.offset[i]    = table.total_rank;
+            table.tile[i + 1] =
+                table.tile[i] + static_cast<std::int32_t>(blocks(down.ne[1], kLowRankRows));
+            table.total_rank += down.ne[1];
+        }
+        table.count  = static_cast<std::int32_t>(count);
+        table.stride = u.ne[0];
+        project(input, table, width, columns, static_cast<float*>(u.data) + row, stream);
+        row += table.total_rank;
+    }
+}
+
+void loop_stack_mix_apply_launch(Tensor& x, const Tensor& u, std::int32_t rank_offset,
+                                 const Tensor& up, const LoopGateRow& kappa,
+                                 const LoopGateRow& gamma, cudaStream_t stream) {
+    const std::int32_t width   = x.ne[0];
+    const std::int32_t columns = x.ne[1];
+    const std::int32_t rank    = up.ne[0];
+    auto* const data           = static_cast<float*>(x.data);
+    if (wide(columns)) {
+        loop_stack_mix_finalize_wide_kernel<<<wide_grid(width, columns), kLowRankThreads, 0,
+                                              stream>>>(data, f32(u), u.ne[0], rank_offset,
+                                                        f32(up), pointers(kappa), pointers(gamma),
+                                                        width, rank, columns);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    with_lanes(rank, [&]<int Lanes>() {
+        loop_stack_mix_finalize_kernel<Lanes>
+            <<<lane_grid(width, rank, columns), kLowRankThreads, 0, stream>>>(
+                data, f32(u), u.ne[0], rank_offset, f32(up), pointers(kappa), pointers(gamma),
+                width, rank, columns);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void loop_stack_cd_hidden_launch(Tensor& m, const Tensor& reference, std::int32_t groups,
+                                 const LoopLaneOmega& omega, bool rms_match, cudaStream_t stream) {
+    loop_stack_cd_hidden_kernel<<<m.ne[1], kLoopColumnThreads, 0, stream>>>(
+        static_cast<float*>(m.data), f32(reference), f32(omega.lane_omega),
+        static_cast<std::int32_t>(omega.lane_omega.numel()),
+        static_cast<const std::int32_t*>(omega.rows.data), omega.row_width, m.ne[0], groups,
+        rms_match);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 std::size_t loop_cd_logits_partial_bytes(std::int32_t columns) {
     return static_cast<std::size_t>(columns) * kLoopCdSplits * sizeof(LoopCdTop2);
 }
