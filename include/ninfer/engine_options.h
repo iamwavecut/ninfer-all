@@ -690,8 +690,9 @@ struct EngineOptions {
     // Inkling 2 only: which keys and values the three passes of its looped core keep
     // (LoopKvCache). Anything but PerPass is lossy and never the default.
     LoopKvCache loop_kv = LoopKvCache::PerPass;
-    // Qwen3.5-core and Qwen3.8-Flash-Next models with a loop adapter (an artifact's `loop`
-    // component): its passes and LoopCD-Hidden. Refused for any other artifact unless defaulted.
+    // Qwen3.5-core, Qwen3.8-Flash-Next and DeepSeek-V4.1 models with a loop adapter (an artifact's
+    // `loop` component): its passes and LoopCD-Hidden. Refused for any other artifact unless
+    // defaulted.
     LoopDepthOptions loop_depth;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;

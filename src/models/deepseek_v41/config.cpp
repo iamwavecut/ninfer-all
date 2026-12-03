@@ -1,8 +1,11 @@
 #include "models/deepseek_v41/config.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::deepseek_v41 {
 namespace {
@@ -176,6 +179,134 @@ TextConfig parse_text_config(const Json& value) {
     }
     if (!ok) { throw ArtifactError("DeepSeek-V4.1 config: geometry outside the implemented kernels"); }
     return out;
+}
+
+void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& options) {
+    artifact::require_members(value,
+                              {"architectures", "core_layers", "coda_lora_layers", "lora_rank",
+                               "lora_alpha", "lora_targets", "entry_rank", "trained_passes",
+                               "max_passes", "passes", "loop_cd"},
+                              {"source"}, "DeepSeek-V4.1 loop config");
+    const auto& architectures = value.at("architectures");
+    if (!architectures.is_array() || architectures.size() != 1 ||
+        architectures[0] != "DeepseekV41LoopAdapter") {
+        throw ArtifactError("a DeepSeek-V4.1 loop adapter is a DeepseekV41LoopAdapter");
+    }
+    if (options.cd_mode != LoopCdMode::Hidden) {
+        throw ArtifactError("a loop adapter takes LoopCD-Hidden (--loop-cd-mode hidden)");
+    }
+    LoopConfig loop;
+    const auto& core = value.at("core_layers");
+    if (!core.is_array() || core.size() != 2) {
+        throw ArtifactError("loop core_layers must be [begin, end]");
+    }
+    loop.core_begin = static_cast<std::uint32_t>(artifact::require_u64(core[0], "loop core", false));
+    loop.core_end   = static_cast<std::uint32_t>(artifact::require_u64(core[1], "loop core", true));
+    loop.coda_end   = loop.core_end + integer(value, "coda_lora_layers", false);
+    if (loop.core_begin >= loop.core_end || loop.coda_end > text.num_hidden_layers) {
+        throw ArtifactError("loop core and coda blocks lie outside the text model");
+    }
+    // The core's passes read the same compressed caches and candidate blocks: no block of the
+    // core writes them, and each pass selects its own positions from its first block on.
+    int last_source = -1;
+    for (std::uint32_t i = 0; i < text.num_hidden_layers; ++i) {
+        if (text.kv_source[i]) { last_source = int(i); }
+    }
+    if (int(loop.core_begin) <= last_source || int(loop.core_begin) <= text.candidate_source ||
+        !text.index_source[loop.core_begin]) {
+        throw ArtifactError("a loop core must follow the blocks that write the compressed caches "
+                            "and choose the candidate blocks, and start at an index source");
+    }
+    loop.lora_rank  = integer(value, "lora_rank");
+    loop.entry_rank = integer(value, "entry_rank");
+    // One product reads the query and key/value updates (two ranks), another the grouped output
+    // projection's (a rank per group): ops::lowrank_project(_groups) take 128 rows.
+    for (const auto rank : {loop.lora_rank, loop.entry_rank}) {
+        if (rank > 128 || rank % 4 != 0) {
+            throw ArtifactError("loop adapter ranks are multiples of four up to 128");
+        }
+    }
+    if (loop.lora_rank * std::max(text.o_groups, 2U) > 128) {
+        throw ArtifactError("loop adapter ranks exceed one low-rank product's 128");
+    }
+    loop.lora_alpha = real(value, "lora_alpha");
+    const auto& targets = value.at("lora_targets");
+    if (!targets.is_array() || targets.empty()) {
+        throw ArtifactError("loop lora_targets must list the updated projections");
+    }
+    for (const auto& target : targets) {
+        static constexpr std::array kTargets{"attention/query_a", "attention/kv",
+                                             "attention/query_b", "attention/output_a",
+                                             "attention/output_b", "moe/shared_gate",
+                                             "moe/shared_up", "moe/shared_down"};
+        const std::string name = artifact::require_id(target, "loop lora target");
+        if (std::find(kTargets.begin(), kTargets.end(), name) == kTargets.end()) {
+            throw ArtifactError("loop lora target " + name + " is not a DeepSeek-V4.1 projection");
+        }
+    }
+    loop.trained_passes = integer(value, "trained_passes");
+    loop.max_passes     = integer(value, "max_passes");
+    if (loop.trained_passes < 2 || loop.max_passes < loop.trained_passes) {
+        throw ArtifactError("loop pass counts are inconsistent");
+    }
+    loop.passes = options.passes != 0 ? options.passes : integer(value, "passes");
+    if (loop.passes > loop.max_passes) {
+        throw ArtifactError("--loop-passes " + std::to_string(loop.passes) +
+                            " exceeds the adapter's " + std::to_string(loop.max_passes));
+    }
+    const auto& cd = value.at("loop_cd");
+    artifact::require_members(cd, {"omega", "reference"}, {}, "LoopCD config");
+    if (!cd.at("omega").is_number()) { throw ArtifactError("LoopCD omega is a number"); }
+    const std::string reference = artifact::require_id(cd.at("reference"), "LoopCD reference");
+    if (reference != "previous" && reference != "first") {
+        throw ArtifactError("LoopCD reference is previous or first");
+    }
+    loop.cd_reference_first = options.cd_reference == LoopCdReference::Artifact
+                                  ? reference == "first"
+                                  : options.cd_reference == LoopCdReference::First;
+    // The release runs LoopCD from two passes on (its low-bit recipe: two passes, omega 0.3).
+    if (options.cd_omega) {
+        if (*options.cd_omega != 0 && loop.passes < 2) {
+            throw ArtifactError("--loop-cd-omega contrasts passes: it needs --loop-passes 2 or more");
+        }
+        loop.cd_omega = *options.cd_omega;
+    } else {
+        loop.cd_omega = loop.passes >= 2 ? cd.at("omega").get<float>() : 0.0F;
+    }
+    if (!std::isfinite(loop.cd_omega)) { throw ArtifactError("LoopCD omega must be finite"); }
+    // Pass 0 runs every block in order; the later passes repeat the core after it, before the
+    // blocks that follow it.
+    for (std::uint32_t layer = 0; layer < text.num_hidden_layers; ++layer) {
+        if (layer == loop.core_end) {
+            for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+                for (std::uint32_t block = loop.core_begin; block < loop.core_end; ++block) {
+                    loop.visits.push_back({block, pass});
+                }
+            }
+        }
+        loop.visits.push_back({layer, 0});
+    }
+    if (loop.core_end == text.num_hidden_layers) {
+        for (std::uint32_t pass = 1; pass < loop.passes; ++pass) {
+            for (std::uint32_t block = loop.core_begin; block < loop.core_end; ++block) {
+                loop.visits.push_back({block, pass});
+            }
+        }
+    }
+    text.loop = std::move(loop);
+}
+
+TextConfig parse_text_config(const artifact::Directory& directory, const LoopDepthOptions& options) {
+    TextConfig text = parse_text_config(directory.component("text").config);
+    if (directory.components.contains("loop")) {
+        const auto& component = directory.component("loop");
+        if (component.target != "text") { throw ArtifactError("loop: target must be text"); }
+        apply_loop(text, component.config, options);
+    } else if (!options.defaulted()) {
+        throw ArtifactError("--loop-passes, --loop-cd-omega and --loop-cd-ref need a loop "
+                            "adapter, and this artifact has none");
+    }
+    return text;
 }
 
 DSparkConfig parse_dspark_config(const Json& value, const TextConfig& text) {

@@ -216,6 +216,22 @@ NINFER_TEST_LOOP_ADAPTER=$PWD/out/looped-qwen3.8-27b-adapter.ninfer NINFER_TEST_
   ctest --test-dir build -R ninfer_qwen3_5_loop_real_test --output-on-failure
 ```
 
+`ninfer_deepseek_v41_loop_real_test` takes a DeepSeek-V4.1 artifact and a loop adapter overlay
+([Looped DeepSeek-V4.1](../docs/looped-qwen.md#looped-deepseek-v41)), the experts from the
+artifact's files (`NINFER_DEEPSEEK_EXPERTS=host` pins them). It compares tokens and logits exactly:
+one pass and, with `NINFER_DEEPSEEK_LOOP_ZERO` (an overlay with zero entry gates and up matrices),
+two and three passes against the base model; CUDA Graphs against eager execution; a restored
+snapshot, a verification's rows and the exact prefill tail against the runs they stand for; LoopCD
+off against the adapter without it; and through the Engine a prompt with thinking off, alone and
+after a LoopCD state in the context cache:
+
+```bash
+NINFER_DEEPSEEK_ARTIFACT=$PWD/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_ENGRAM_TABLE=$PWD/models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer \
+  ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
+```
+
 Run the 35B-A3B MoE route independently:
 
 ```bash

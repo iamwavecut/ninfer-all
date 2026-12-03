@@ -1,8 +1,8 @@
 #pragma once
 
 // --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega and --loop-cd-ref, which ninfer,
-// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core or Qwen3.8-Flash-Next
-// model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
+// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core, Qwen3.8-Flash-Next or
+// DeepSeek-V4.1 model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -24,7 +24,8 @@ inline constexpr const char* kLoopDepthHelp =
     "  --loop-passes N               A model with a loop adapter (docs/looped-qwen.md):\n"
     "                                passes over its core layers (default: the\n"
     "                                adapter's, 3 for Looped Qwen3.8-27B, 2 for\n"
-    "                                Looped Flash-Next; 1 runs the base model)\n"
+    "                                Looped Flash-Next and DeepSeek-V4.1; 1 runs\n"
+    "                                the base model)\n"
     "  --loop-cd-mode hidden|logits|adaptive\n"
     "                                LoopCD's form: hidden extrapolates the last\n"
     "                                pass's state (default); logits runs the\n"
@@ -34,7 +35,8 @@ inline constexpr const char* kLoopDepthHelp =
     "                                (Inkling 2 only)\n"
     "  --loop-cd-omega X|auto        LoopCD weight, adaptive's largest (auto: the\n"
     "                                artifact's with three or more passes, 0.15\n"
-    "                                for Looped Qwen3.8-27B; 0 turns it off).\n"
+    "                                for Looped Qwen3.8-27B; DeepSeek-V4.1's from\n"
+    "                                two passes; 0 turns it off).\n"
     "                                A request with thinking off runs without\n"
     "                                it. Inkling 2: off unless given, for every\n"
     "                                request\n"

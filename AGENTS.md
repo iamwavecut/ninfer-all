@@ -98,7 +98,8 @@ share of a decode call's misses from the stored IQ1/IQ2 blocks while the GPU cop
 Engram table is embedded or a separate table artifact (`--ngram-table`), read a row at a time or
 held in RAM. It encodes images with the release's vision tower (the artifact's `vision` component,
 from the release's mmproj and its routing bias of image positions; resident or streamed from pinned
-memory).
+memory), and takes a loop adapter (its core blocks' passes as visits of their own, each with its
+own window latents, `docs/looped-qwen.md`).
 No video, rotation scaling or pipeline stages; several GPUs divide its host or disk experts
 (`--tensor-parallel`, each device its own banks and copies).
 Inkling 2 Mini (`Inkling2ForCausalLM`, the text component of

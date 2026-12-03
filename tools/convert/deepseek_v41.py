@@ -68,6 +68,7 @@ import hashlib
 import json
 import re
 import struct
+from math import isfinite
 from pathlib import Path
 
 import numpy as np
@@ -79,7 +80,8 @@ from .gguf_blocks import block_source
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
-from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
+from .sources.logical import (EncodedRows, LogicalSource, array_source, select_rows,
+                              transpose_source)
 from .sources.safetensors import SafetensorsSource, tensor_source
 from .ternary import rows
 
@@ -1201,6 +1203,129 @@ def deepseek_v41_gguf(model, recipe, sources):
     if "vision" in model.components:
         for i in range(model.components["vision"]["config"]["num_hidden_layers"]):
             recipe.group([f"vision/layers/{i}/mlp/gate", f"vision/layers/{i}/mlp/up"])
+
+
+# ---- Loop adapters ------------------------------------------------------------------------------
+
+LOOP_ARCHITECTURE = "DeepseekV41LoopAdapter"
+# The most passes an overlay allows: kforge's sushi export runs 1 to 8 (--loop-depth).
+LOOP_MAX_PASSES = 8
+
+
+def loop_modules(config: dict) -> dict:
+    """Each trainer target's logical role, inputs and outputs in a block of `config`."""
+    h, w = config["hidden_size"], config["moe_intermediate_size"]
+    q = config["num_attention_heads"] * config["head_dim"]
+    return {
+        "wq_a": ("attention/query_a", h, config["q_lora_rank"]),
+        "wkv": ("attention/kv", h, config["head_dim"]),
+        "wq_b": ("attention/query_b", config["q_lora_rank"], q),
+        "wo_a": ("attention/output_a", q // config["o_groups"], config["o_lora_rank"]),
+        "wo_b": ("attention/output_b", config["o_groups"] * config["o_lora_rank"], h),
+        "shexp_w1": ("moe/shared_gate", h, w),
+        "shexp_w3": ("moe/shared_up", h, w),
+        "shexp_w2": ("moe/shared_down", w, h),
+    }
+
+
+def loop_config(adapter, config: dict, *, passes: int = 2, cd_omega: float = 0.0,
+                cd_reference: str = "previous") -> dict:
+    """The `loop` component's config for a DeepSeek-V4.1 loop export (loop_adapter
+    read_stream_adapter) over `config`, with the run's defaults: passes, LoopCD's weight and its
+    reference (the pass before the last, or the first). The core must lie past the blocks that
+    write the compressed caches and the candidate blocks, and start at an index source: its passes
+    then read the same caches, and each pass selects its own positions."""
+    layers = config["num_hidden_layers"]
+    begin, end = adapter.core
+    coda_end = adapter.coda[-1] + 1 if adapter.coda else end
+    if coda_end > layers:
+        raise ValueError("loop adapter core and coda layers lie outside the target's layers")
+    if (adapter.hidden, adapter.streams) != (config["hidden_size"], config["hc_mult"]):
+        raise ValueError(f"loop adapter: {adapter.streams} streams of {adapter.hidden} differ from "
+                         f"the target's {config['hc_mult']} of {config['hidden_size']}")
+    if "wo_a" in adapter.targets and adapter.groups != config["o_groups"]:
+        raise ValueError(f"loop adapter: {adapter.groups} wo_a groups, the target "
+                         f"{config['o_groups']}")
+    if any(begin <= layer < end for layer in config["kv_source_layer_ids"]) or \
+            begin <= max(config["kv_source_layer_ids"], default=-1) or \
+            begin <= config["candidate_source_layer_id"]:
+        raise ValueError("loop adapter: its core must follow the blocks that write the compressed "
+                         "caches and choose the candidate blocks")
+    if begin not in config["index_source_layer_ids"]:
+        raise ValueError("loop adapter: its core must start at an index source, so that each "
+                         "pass selects its own positions")
+    if not 1 <= passes <= LOOP_MAX_PASSES:
+        raise ValueError(f"--loop-passes must lie in 1..{LOOP_MAX_PASSES}")
+    if not isfinite(cd_omega) or cd_reference not in ("previous", "first"):
+        raise ValueError("LoopCD takes a finite weight and the reference previous or first")
+    return {
+        "architectures": [LOOP_ARCHITECTURE],
+        "core_layers": [begin, end],
+        "coda_lora_layers": coda_end - end,
+        "lora_rank": adapter.lora_rank,
+        "lora_alpha": adapter.lora_alpha,
+        "lora_targets": [loop_modules(config)[t][0] for t in sorted(adapter.targets)],
+        "entry_rank": adapter.entry_rank,
+        "trained_passes": adapter.trained_passes,
+        "max_passes": LOOP_MAX_PASSES,
+        "passes": passes,
+        "loop_cd": {"omega": float(cd_omega), "reference": cd_reference},
+        "source": adapter.source,
+    }
+
+
+def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
+                       cd_reference: str = "previous"):
+    """A loop adapter overlay of DeepSeek-V4.1 (--components loop), every tensor FP32 as stored:
+    per trained pass q >= 1 its entry's gate rows loop/entry/{q-1}/state_gate and mix_gate [hc
+    hidden] and shared projection down [rank, 2 hidden], up [hidden, rank], and each core and coda
+    layer's updates loop/layers/L/<role>_lora/down [rank, inputs] and up [outputs, rank] (the
+    grouped output projection's per group, output_a_lora/<g>/). The export keeps its matrices as
+    [inputs, rank] and [rank, outputs]; the overlay stores their transposes, rank-major."""
+    from .loop_adapter import stream_lora_keys
+    from .model import Model, Parameter
+
+    config = text_config(base.config)
+    model = Model({"loop": {"config": loop_config(adapter, config, passes=passes,
+                                                  cd_omega=cd_omega, cd_reference=cd_reference),
+                            "target": "text"}},
+                  overlay_target=config)
+    used = {id(store): set() for store in (adapter.entry, *adapter.lora.values())}
+
+    def add(name, store, key, shape, *, source_shape=None, transpose=False):
+        used[id(store)].add(key)
+        if transpose:
+            stored = source_shape or (shape[1], shape[0])
+            source = transpose_source(tensor_source(store, key, stored), (1, 0), tuple(shape))
+        else:
+            source = tensor_source(store, key, tuple(shape), source_shape=source_shape)
+        model.add(Parameter("loop/" + name, tuple(shape), source, direct_format="fp32",
+                            residency="loop"))
+
+    h, hc, rank = adapter.hidden, adapter.streams, adapter.entry_rank
+    for q in range(1, adapter.trained_passes):
+        prefix = f"entry/{q - 1}/"
+        for field, role in (("gs", "state_gate"), ("gm", "mix_gate")):
+            add(prefix + role, adapter.entry, f"entry.p{q}.{field}", (hc * h,),
+                source_shape=(hc, h))
+        add(prefix + "down", adapter.entry, f"entry.p{q}.a", (rank, 2 * h), transpose=True)
+        add(prefix + "up", adapter.entry, f"entry.p{q}.b", (h, rank), transpose=True)
+    modules = loop_modules(config)
+    r = adapter.lora_rank
+    for layer in [*range(*adapter.core), *adapter.coda]:
+        store = adapter.lora_store(layer)
+        for target in adapter.targets:
+            role, inputs, outputs = modules[target]
+            keys = stream_lora_keys(adapter, layer, target)
+            for g, key in enumerate(keys):
+                prefix = f"layers/{layer}/{role}_lora/" + (f"{g}/" if target == "wo_a" else "")
+                add(prefix + "down", store, key + ".lora_a", (r, inputs), transpose=True)
+                add(prefix + "up", store, key + ".lora_b", (outputs, r), transpose=True)
+    for store in (adapter.entry, *adapter.lora.values()):
+        unused = sorted(set(store.weight_map) - used[id(store)])
+        if unused:
+            raise ValueError(f"loop adapter tensors without a parameter: {unused[:4]}")
+    return model
 
 
 RECIPES = {"deepseek_v41_gguf": deepseek_v41_gguf}

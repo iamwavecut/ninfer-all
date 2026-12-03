@@ -139,6 +139,84 @@ int run_project(std::int32_t inputs, const std::vector<std::int32_t>& ranks, std
     return failures;
 }
 
+// --- lowrank_project_groups ----------------------------------------------------------------
+
+// G groups of K inputs, each through its own down matrix of rank R, laid out as `layout` keeps
+// them: against FP64, and (decode widths) column 0 alone bit for bit.
+int run_project_groups(std::int32_t inputs, std::int32_t groups, std::int32_t rank,
+                       std::int32_t columns, ops::LowRankGroupLayout layout, std::uint32_t seed) {
+    const bool by_group     = layout == ops::LowRankGroupLayout::Groups;
+    const std::string label = "lowrank_project_groups K=" + std::to_string(inputs) + " G=" +
+                              std::to_string(groups) + " R=" + std::to_string(rank) + " T=" +
+                              std::to_string(columns) + (by_group ? " groups" : " columns");
+    const std::int32_t total = groups * rank;
+    const auto x = uniform(std::size_t(inputs) * groups * columns, seed, -6.0F, 6.0F, true);
+    // Group g's column t, K values from there.
+    const auto at = [&](std::int32_t g, std::int32_t t) {
+        return std::size_t(by_group ? g * columns + t : t * groups + g) * inputs;
+    };
+    std::vector<std::vector<float>> downs;
+    for (std::int32_t g = 0; g < groups; ++g) {
+        downs.push_back(uniform(std::size_t(inputs) * rank, seed + 1 + std::uint32_t(g), -0.05F,
+                                0.05F));
+    }
+    std::vector<double> expected(std::size_t(total) * columns), magnitude(expected.size());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        for (std::int32_t g = 0; g < groups; ++g) {
+            for (std::int32_t r = 0; r < rank; ++r) {
+                double sum = 0.0, size = 0.0;
+                for (std::int32_t k = 0; k < inputs; ++k) {
+                    const double term =
+                        double(downs[g][std::size_t(r) * inputs + k]) * double(x[at(g, t) + k]);
+                    sum += term;
+                    size += std::abs(term);
+                }
+                expected[std::size_t(t) * total + g * rank + r]  = sum;
+                magnitude[std::size_t(t) * total + g * rank + r] = size;
+            }
+        }
+    }
+    DeviceBuffer device_x = to_device_bf16(x);
+    std::vector<DeviceBuffer> device_downs;
+    std::vector<Tensor> down_tensors;
+    for (std::int32_t g = 0; g < groups; ++g) {
+        device_downs.push_back(to_device_f32(downs[g]));
+        down_tensors.emplace_back(device_downs.back().p, DType::FP32,
+                                  std::initializer_list<std::int32_t>{inputs, rank});
+    }
+    GuardedDeviceBuffer device_u(expected.size() * sizeof(float));
+    Tensor ut(device_u.data(), DType::FP32, {total, columns});
+    ops::lowrank_project_groups(Tensor(device_x.p, DType::BF16, {inputs, groups * columns}), layout,
+                                down_tensors, ut, nullptr);
+    cuda_synchronize();
+    std::vector<float> got_f(expected.size());
+    device_u.copy_to_host(got_f.data(), got_f.size() * sizeof(float));
+    int failures = verify_sums(label, std::vector<double>(got_f.begin(), got_f.end()), expected,
+                               magnitude) +
+                   device_u.verify_guards(label);
+    if (columns > 1 && columns <= 64) {
+        // Column 0 alone, its groups as the layout keeps a one-column call's.
+        std::vector<float> single_x(std::size_t(inputs) * groups);
+        for (std::int32_t g = 0; g < groups; ++g) {
+            std::copy_n(x.begin() + std::ptrdiff_t(at(g, 0)), inputs,
+                        single_x.begin() + std::ptrdiff_t(g) * inputs);
+        }
+        DeviceBuffer device_single = to_device_bf16(single_x);
+        GuardedDeviceBuffer single_u(std::size_t(total) * sizeof(float));
+        Tensor single(single_u.data(), DType::FP32, {total, 1});
+        ops::lowrank_project_groups(Tensor(device_single.p, DType::BF16, {inputs, groups}), layout,
+                                    down_tensors, single, nullptr);
+        cuda_synchronize();
+        std::vector<float> alone(total);
+        single_u.copy_to_host(alone.data(), alone.size() * sizeof(float));
+        if (!std::equal(alone.begin(), alone.end(), got_f.begin())) {
+            std::cerr << label << ": column 0 differs from a one-column call\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 // --- lowrank_expand_add ---------------------------------------------------------------------
 
 // The destination is rows [row, row + N) of a plane of `plane_rows` rows (N when 0), BF16 or, with
@@ -502,6 +580,100 @@ int run_stack_entry(std::int32_t streams, std::int32_t hidden, std::int32_t rank
     dout.copy_to_host(got_f.data(), got_f.size() * sizeof(float));
     return verify_sums(label, std::vector<double>(got_f.begin(), got_f.end()), expected, magnitude) +
            dout.verify_guards(label);
+}
+
+// The stream form (DeepSeek-V4.1): every stream its own column through one shared projection,
+// each stream's own gate rows, no norm gains.
+int run_stream_entry(std::int32_t streams, std::int32_t hidden, std::int32_t rank,
+                     std::int32_t columns, ops::LoopEntryScale scale, bool tables,
+                     std::uint32_t seed) {
+    const std::int32_t width = streams * hidden;
+    const std::string label  = "loop_stream_entry S=" + std::to_string(streams) + " H=" +
+                              std::to_string(hidden) + " R=" + std::to_string(rank) + " T=" +
+                              std::to_string(columns) +
+                              (scale == ops::LoopEntryScale::RmsMatch ? " rms_match" : "");
+    const auto anchor   = uniform(std::size_t(width) * columns, seed, -8.0F, 8.0F);
+    const auto previous = uniform(std::size_t(width) * columns, seed + 1, -12.0F, 12.0F);
+    const auto down     = uniform(std::size_t(2 * hidden) * rank, seed + 4, -0.03F, 0.03F);
+    const auto up       = uniform(std::size_t(rank) * hidden, seed + 5, -0.1F, 0.1F);
+    const GateRow gs(width, seed + 6, 0.8F, tables), gm(width, seed + 9, 0.5F, tables);
+    std::vector<double> expected(std::size_t(width) * columns), magnitude(expected.size());
+    for (std::int32_t t = 0; t < columns; ++t) {
+        for (std::int32_t s = 0; s < streams; ++s) {
+            const std::size_t first = std::size_t(t) * width + std::size_t(s) * hidden;
+            std::vector<double> m(hidden), a(hidden), ns(hidden), cat(2 * hidden);
+            for (std::int32_t i = 0; i < hidden; ++i) {
+                m[i] = previous[first + i];
+                a[i] = anchor[first + i];
+            }
+            const double rm = stream_rms(m, 0, hidden);
+            const double ra = stream_rms(a, 0, hidden);
+            for (std::int32_t i = 0; i < hidden; ++i) {
+                ns[i]           = m[i] / rm;
+                cat[i]          = ns[i];
+                cat[hidden + i] = a[i] / ra;
+            }
+            const double factor =
+                scale == ops::LoopEntryScale::RmsMatch ? ra / stream_rms(ns, 0, hidden) : ra;
+            std::vector<double> u(rank, 0.0), u_size(rank, 0.0);
+            for (std::int32_t r = 0; r < rank; ++r) {
+                for (std::int32_t k = 0; k < 2 * hidden; ++k) {
+                    const double term = double(down[std::size_t(r) * 2 * hidden + k]) * cat[k];
+                    u[r] += term;
+                    u_size[r] += std::abs(term);
+                }
+            }
+            for (std::int32_t i = 0; i < hidden; ++i) {
+                double delta = 0.0, size = 0.0;
+                for (std::int32_t r = 0; r < rank; ++r) {
+                    delta += double(up[std::size_t(i) * rank + r]) * u[r];
+                    size += std::abs(double(up[std::size_t(i) * rank + r])) * u_size[r];
+                }
+                const std::size_t gate  = std::size_t(s) * hidden + i;
+                const double g          = std::tanh(gs.value(gate));
+                const double shat       = ns[i] * factor;
+                const std::size_t index = first + i;
+                expected[index]  = a[i] + g * (shat - a[i]) + gm.value(gate) * delta;
+                magnitude[index] = std::abs(a[i]) + std::abs(g) * (std::abs(shat) + std::abs(a[i])) +
+                                   std::abs(gm.value(gate)) * size;
+            }
+        }
+    }
+    DeviceBuffer da = to_device_f32(anchor), dm = to_device_f32(previous);
+    DeviceBuffer dd = to_device_f32(down), du = to_device_f32(up);
+    GuardedDeviceBuffer dout(expected.size() * sizeof(float));
+    Workspace scratch(ops::loop_stream_entry_workspace_bytes(streams, rank, columns, columns));
+    WorkspaceArena arena = scratch.arena();
+    Tensor out(dout.data(), DType::FP32, {width, columns});
+    ops::loop_stream_entry(Tensor(da.p, DType::FP32, {width, columns}),
+                           Tensor(dm.p, DType::FP32, {width, columns}), streams,
+                           Tensor(dd.p, DType::FP32, {2 * hidden, rank}),
+                           Tensor(du.p, DType::FP32, {rank, hidden}), gs.row(width), gm.row(width),
+                           scale, out, arena, nullptr);
+    cuda_synchronize();
+    std::vector<float> got_f(expected.size());
+    dout.copy_to_host(got_f.data(), got_f.size() * sizeof(float));
+    int failures =
+        verify_sums(label, std::vector<double>(got_f.begin(), got_f.end()), expected, magnitude) +
+        dout.verify_guards(label);
+    if (columns > 1 && columns * streams <= 64) {
+        // Token 0 alone gives the same values bit for bit: a decode step and a verification row.
+        GuardedDeviceBuffer single(std::size_t(width) * sizeof(float));
+        Tensor one(single.data(), DType::FP32, {width, 1});
+        ops::loop_stream_entry(Tensor(da.p, DType::FP32, {width, 1}),
+                               Tensor(dm.p, DType::FP32, {width, 1}), streams,
+                               Tensor(dd.p, DType::FP32, {2 * hidden, rank}),
+                               Tensor(du.p, DType::FP32, {rank, hidden}), gs.row(width),
+                               gm.row(width), scale, one, arena, nullptr);
+        cuda_synchronize();
+        std::vector<float> alone(width);
+        single.copy_to_host(alone.data(), alone.size() * sizeof(float));
+        if (!std::equal(alone.begin(), alone.end(), got_f.begin())) {
+            std::cerr << label << ": token 0 differs from a one-token call\n";
+            ++failures;
+        }
+    }
+    return failures;
 }
 
 // A pass's stack mixers: their u rows and x after each mixer lands, against FP64.
@@ -1172,6 +1344,20 @@ int run_refusals() {
                               Tensor(f.p, DType::FP32, {128, 4}), Tensor(f.p, DType::FP32, {4, 64}),
                               {}, {}, ops::LoopEntryScale::RmsMatch, out, arena, nullptr);
     });
+    refuse("loop_stream_entry down over the stack", [&] {
+        DeviceBuffer s(64 * 2 * 4), p(64 * 2 * 4), o(64 * 2 * 4);
+        Tensor out(o.p, DType::FP32, {64, 2});
+        ops::loop_stream_entry(Tensor(s.p, DType::FP32, {64, 2}), Tensor(p.p, DType::FP32, {64, 2}),
+                               4, Tensor(f.p, DType::FP32, {128, 4}),
+                               Tensor(f.p, DType::FP32, {4, 16}), {}, {},
+                               ops::LoopEntryScale::RmsMatch, out, arena, nullptr);
+    });
+    refuse("lowrank_project_groups columns not of whole groups", [&] {
+        Tensor ut(u.p, DType::FP32, {8, 2});
+        const std::array downs{Tensor(f.p, DType::FP32, {64, 4}), Tensor(f.p, DType::FP32, {64, 4}),
+                               Tensor(f.p, DType::FP32, {64, 4})};
+        ops::lowrank_project_groups(x, ops::LowRankGroupLayout::Groups, downs, ut, nullptr);
+    });
     refuse("loop_stack_mix_project stats too short", [&] {
         DeviceBuffer s(64 * 4 * 4), stats(4 * sizeof(float));
         Tensor ut(u.p, DType::FP32, {8, 4}), st(stats.p, DType::FP32, {4});
@@ -1283,6 +1469,25 @@ int main() {
     failures += run_stack_entry(4, 2560, 128, 5, ops::LoopEntryScale::RmsMatch, true, 121);
     failures += run_stack_entry(2, 12, 8, 130, ops::LoopEntryScale::RmsMatch, false, 122);
     failures += run_stack_entry(3, 20, 4, 65, ops::LoopEntryScale::ReferenceRms, true, 123);
+    // DeepSeek-V4.1's entry (four streams of 5120, rank 128, RMS-matched), its two gate rows per
+    // pass: decode and verification widths (up to 64 stream columns), prompt widths past them, and
+    // small odd shapes.
+    for (const std::int32_t columns : {1, 8, 16, 17, 70}) {
+        failures += run_stream_entry(4, 5120, 128, columns, ops::LoopEntryScale::RmsMatch, false,
+                                     140 + columns);
+    }
+    failures += run_stream_entry(4, 5120, 128, 3, ops::LoopEntryScale::ReferenceRms, true, 141);
+    failures += run_stream_entry(3, 20, 4, 23, ops::LoopEntryScale::RmsMatch, true, 142);
+    // Its grouped output projection's updates: eight groups of 4096 inputs at rank 16, a decode or
+    // verification call's pairs ([T][G][K]) and a prompt chunk's groups ([G][T][K]); ragged shapes.
+    for (const std::int32_t columns : {1, 8}) {
+        failures += run_project_groups(4096, 8, 16, columns, ops::LowRankGroupLayout::Columns,
+                                       150 + columns);
+    }
+    failures += run_project_groups(4096, 8, 16, 9, ops::LowRankGroupLayout::Groups, 151);
+    failures += run_project_groups(4096, 8, 16, 130, ops::LowRankGroupLayout::Groups, 152);
+    failures += run_project_groups(100, 3, 4, 70, ops::LowRankGroupLayout::Columns, 153);
+    failures += run_project_groups(102, 2, 8, 5, ops::LowRankGroupLayout::Groups, 154);
     failures += run_stack_mix(4, 2560, 16, 128, 1, 124);
     failures += run_stack_mix(4, 2560, 16, 128, 9, 125);
     failures += run_stack_mix(4, 2560, 3, 128, 70, 126);

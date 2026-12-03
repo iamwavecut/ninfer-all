@@ -40,10 +40,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -214,7 +217,12 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    // A loop adapter overlay joins the artifact's directory: its `loop` component replaces the
+    // artifact's (artifact::Reader).
+    std::vector<std::filesystem::path> overlays;
+    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    const artifact::Reader reader(options.artifact_path, overlays);
+    const auto text = models::deepseek_v41::parse_text_config(reader.directory(), options.loop_depth);
     if (dspark && !models::deepseek_v41::has_dspark(reader)) {
         throw std::invalid_argument("DeepSeek-V4.1: --spec dspark needs an artifact converted with "
                                     "the DSpark drafter (--components text,dspark)");
@@ -228,8 +236,6 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     std::optional<models::qwen4_exp::NgramTableLayout> engram;
     std::vector<std::uint32_t> hot_rows;
     if (!table.disabled) {
-        const auto text =
-            models::deepseek_v41::parse_text_config(reader.directory().component("text").config);
         const bool ram_hot = table.residency == NgramResidency::RamHot;
         auto source        = models::deepseek_v41::engram_table_source(
             reader, options.artifact_path, text, table.path, ram_hot && table.hot_profile.empty());
@@ -258,7 +264,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
          .draft_experts = speculative.draft_experts,
          .vision   = vision,
          .dspine   = dspine ? std::filesystem::path(speculative.draft_model)
-                            : std::filesystem::path()},
+                            : std::filesystem::path(),
+         .loop_depth = options.loop_depth},
         device, &options.startup_observer);
     // An image's span takes the release's 1024 prompt positions at most, fewer with
     // --vision-max-merged.
@@ -301,7 +308,8 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
              .media_cache_bytes        = options.media_cache_bytes,
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
-             .vision_max_merged_tokens = options.vision_max_merged_tokens}),
+             .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
@@ -428,6 +436,23 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(memory.workspace_bytes) / 1048576.0);
+    if (const auto& loop = model->config().loop) {
+        std::string contrast;
+        if (loop->looping() && loop->cd_omega != 0) {
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          ", LoopCD-Hidden with omega %g against pass %u (off for prompts with "
+                          "thinking off)",
+                          double(loop->cd_omega),
+                          loop->cd_reference_first && loop->passes >= 3 ? 1U : loop->passes - 1);
+            contrast = line;
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "DeepSeek-V4.1: loop adapter, core blocks %u-%u in %u pass(es), %zu "
+                           "block visits a token%s",
+                           loop->core_begin, loop->core_end - 1, loop->passes,
+                           loop->visits.size(), contrast.c_str());
+    }
     {
         const auto& ex          = *instance->executor;
         const std::uint32_t all = ex.exact_tail_rows();
@@ -609,18 +634,23 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
 // and grid).
 using MediaMark = ContextMediaMark;
 
-// An image's Engram history crosses a record beside its position.
+// An image's Engram history, and whether it ran without the loop adapter's LoopCD-Hidden, cross a
+// record beside its position.
 struct DeepSeekImageHeader {
     static void write(const models::deepseek_v41::SequenceImage& header,
                       std::vector<std::byte>& extra) {
-        extra.resize(sizeof(header.history));
+        extra.resize(sizeof(header.history) + 1);
         std::memcpy(extra.data(), &header.history, sizeof(header.history));
+        extra.back() = std::byte{header.loop_cd_off ? std::uint8_t(1) : std::uint8_t(0)};
     }
 
     static bool read(std::span<const std::byte> extra,
                      models::deepseek_v41::SequenceImage& header) {
-        if (extra.size() != sizeof(header.history)) { return false; }
-        std::memcpy(&header.history, extra.data(), extra.size());
+        if (extra.size() != sizeof(header.history) + 1 || std::to_integer<int>(extra.back()) > 1) {
+            return false;
+        }
+        std::memcpy(&header.history, extra.data(), sizeof(header.history));
+        header.loop_cd_off = std::to_integer<int>(extra.back()) == 1;
         return header.history.count <= std::size(header.history.ids);
     }
 };
@@ -674,6 +704,9 @@ struct DeepSeekV41Core::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
+    // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
+    bool loop_cd_off = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
     // current branch's tokens fed, branch_results the branches read; the first branch's token and
@@ -894,11 +927,20 @@ struct DeepSeekV41Core::Impl {
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
             const auto* spine_model   = i.model->dspine();
+            // A loop adapter (in the artifact identity, an overlay's included) changes the states
+            // with its passes and LoopCD-Hidden's weight and reference.
+            std::string loop;
+            if (const auto& run = i.model->config().loop; run && run->looping()) {
+                loop = "-loop" + std::to_string(run->passes) + "-cd" +
+                       std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
+                       (run->cd_reference_first ? "f" : "p");
+            }
             const std::string profile = context_image_profile(
                 "deepseek_v41", i.model->info().artifact_id, options.kv_cache,
                 executor->image_bytes(0),
                 executor->image_bytes(1),
-                spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string());
+                (spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string()) +
+                    loop);
             store.configure(
                 context_image_store_options(cache, budget, budget, profile), profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
@@ -1327,7 +1369,8 @@ struct DeepSeekV41Core::Impl {
 
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
-        return store.best([&](const Store::Image& image) {
+        return store.best([&](const Store::Image& image) -> std::uint32_t {
+            if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt);
         });
     }
@@ -1539,7 +1582,15 @@ struct DeepSeekV41Core::Impl {
     // inside a prefill step), or its checkpoint at its last prompt's anchor.
     [[nodiscard]] std::uint32_t live_reuse(std::uint32_t s, const Request& prompt) const {
         const Slot& slot = slots[s];
-        return instance.executor->resumable(s) ? prefix_reuse(slot.fed, slot.media, prompt) : 0;
+        return instance.executor->resumable(s) && same_loop_cd(s, prompt)
+                   ? prefix_reuse(slot.fed, slot.media, prompt)
+                   : 0;
+    }
+
+    // Whether sequence s's states ran with LoopCD-Hidden on or off as the prompt runs (its live
+    // state and its checkpoint alike: restoring the checkpoint keeps the sequence's setting).
+    [[nodiscard]] bool same_loop_cd(std::uint32_t s, const Request& prompt) const {
+        return instance.executor->loop_cd_off(s) == prompt.loop_cd_off;
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -1550,7 +1601,7 @@ struct DeepSeekV41Core::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(std::uint32_t s, const Request& prompt) const {
-        if (!reuse_prefixes) { return 0; }
+        if (!reuse_prefixes || !same_loop_cd(s, prompt)) { return 0; }
         return std::max(live_reuse(s, prompt),
                         prefix_reuse(slots[s].anchor, slots[s].anchor_media, prompt));
     }
@@ -1613,8 +1664,9 @@ struct DeepSeekV41Core::Impl {
         std::uint32_t reused = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
-            const std::uint32_t live       = live_reuse(s, r);
-            const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
+            const std::uint32_t live     = live_reuse(s, r);
+            const std::uint32_t anchored =
+                same_loop_cd(s, r) ? prefix_reuse(slot.anchor, slot.anchor_media, r) : 0;
             const auto [image, from_store] = find_stored(r);
             if (from_store > std::max(live, anchored)) {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
@@ -1654,6 +1706,8 @@ struct DeepSeekV41Core::Impl {
             slot.media.clear();
             slot.anchor_media.clear();
         }
+        // The sequence runs LoopCD-Hidden as the prompt does from here on.
+        executor.set_loop_cd(s, !r.loop_cd_off);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -3379,6 +3433,8 @@ struct DeepSeekV41Core::Impl {
         const std::uint32_t chunk = std::min<std::uint32_t>(
             executor.options().prefill_chunk, models::deepseek_v41::Executor::kMaxLogitRows);
         executor.reset(0);
+        // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
+        executor.set_loop_cd(0, true);
         slots[0].fed.clear();
         slots[0].anchor.clear();
         slots[0].media.clear();
@@ -3618,9 +3674,10 @@ DeepSeekV41Core::make_request(GroupMember& member, std::optional<std::uint32_t>&
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable   = identity.reusable;
-        request->disposable = data.tap_hints.disposable;
-        request->anchor_at  = prompt_n;
+        request->reusable    = identity.reusable;
+        request->disposable  = data.tap_hints.disposable;
+        request->loop_cd_off = data.loop_cd_off;
+        request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==
                 models::qwen3_5::RewriteCheckpointKind::TurnClosure &&

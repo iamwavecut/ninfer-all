@@ -28,6 +28,11 @@
 // its span's rows, and a prompt call's image rows take the place of their tokens' embeddings: they
 // route with the image routing bias, and the Engram neither adds to them nor looks back past them.
 //
+// With a loop adapter (TextConfig::loop) a pass runs the model's visits: the core blocks once a
+// pass, each visit with window latents of its own, the adapter's workspace entry before each later
+// pass, its low-rank updates of the visits' projections and LoopCD-Hidden on the last pass's exit,
+// which every sequence takes or not (set_loop_cd).
+//
 // The blocks after the last kv source block (the decoder blocks) keep no compressed state: each
 // reads that block's caches and its own window ring. Under a prefill tail (ExecutorOptions::
 // prefill_tail) a prompt call runs them only over the rows that the state at the caller's next kept
@@ -180,6 +185,9 @@ struct ExecutorMemory {
 struct SequenceSnapshot {
     std::uint32_t position = 0;
     EngramHasher::History history;
+    // The state was computed without the loop adapter's LoopCD-Hidden (Executor::set_loop_cd);
+    // restoring it sets the sequence so again.
+    bool loop_cd_off = false;
 };
 
 // A sequence's state in host memory, laid out as image_bytes() sizes it: its rings, tails,
@@ -188,6 +196,8 @@ struct SequenceSnapshot {
 struct SequenceImage {
     std::uint32_t position = 0;
     EngramHasher::History history;
+    // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
+    bool loop_cd_off = false;
 };
 
 class Executor {
@@ -204,6 +214,12 @@ public:
     [[nodiscard]] ExecutorMemory memory() const noexcept;
     // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
     void reset(std::uint32_t sequence);
+    // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass on
+    // (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state computed
+    // one way serves only prompts that run the same way: snapshots and images record it
+    // (loop_cd_off) and restoring them sets it. No effect without LoopCD-Hidden.
+    void set_loop_cd(std::uint32_t sequence, bool on);
+    [[nodiscard]] bool loop_cd_off(std::uint32_t sequence) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();

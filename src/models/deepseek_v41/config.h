@@ -15,9 +15,12 @@
 // an n-gram hash table to the stream before their attention, each copy gated by its match.
 
 #include "artifact/schema.h"
+#include "ninfer/model_enums.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace ninfer::models::deepseek_v41 {
@@ -40,6 +43,49 @@ struct EngramHash {
         }
         return -1;
     }
+};
+
+// A loop adapter (the artifact's `loop` component, or an overlay's: Jason Titus's Looped
+// DeepSeek-V4.1-Flash, docs/looped-qwen.md#looped-deepseek-v41): passes 1..passes-1 run the core
+// blocks [core_begin, core_end) again, each entered from the core's input streams (the anchor),
+// with the anchor's pre mix, and the previous pass's exit through a workspace entry; every core
+// block of those passes adds low-rank updates (alpha / rank) to its attention's query, key/value,
+// grouped and output projections and its shared expert. With more than one pass the coda blocks
+// [core_end, coda_end) add theirs, and LoopCD-Hidden may extrapolate the last pass's exit. Every
+// visit of a block keeps window latents of its own; the core reads compressed caches that blocks
+// before it wrote, and starts at an index source.
+struct LoopVisit {
+    // The stored block the visit runs and the pass it belongs to (0 outside the core).
+    std::uint32_t layer = 0;
+    std::uint32_t pass  = 0;
+};
+
+struct LoopConfig {
+    std::uint32_t core_begin = 0, core_end = 0, coda_end = 0;
+    std::uint32_t lora_rank = 0, entry_rank = 0;
+    float lora_alpha = 0;
+    // The passes the adapter trained (its entries are 1 .. trained_passes - 1) and allows.
+    std::uint32_t trained_passes = 0, max_passes = 0;
+    // The run: passes over the core, LoopCD-Hidden's weight (0: off) and reference.
+    std::uint32_t passes    = 1;
+    float cd_omega          = 0;
+    bool cd_reference_first = false;
+    // Visit v runs stored block visits[v].layer in pass visits[v].pass.
+    std::vector<LoopVisit> visits;
+
+    [[nodiscard]] bool looping() const noexcept { return passes > 1; }
+    [[nodiscard]] bool core(std::uint32_t layer) const noexcept {
+        return layer >= core_begin && layer < core_end;
+    }
+    [[nodiscard]] bool coda(std::uint32_t layer) const noexcept {
+        return layer >= core_end && layer < coda_end;
+    }
+    // The entry slot pass p (1..passes-1) reads: the last trained one past the trained passes.
+    [[nodiscard]] std::uint32_t entry_slot(std::uint32_t pass) const noexcept {
+        return std::min(pass, trained_passes - 1) - 1;
+    }
+    // The factor of every low-rank update.
+    [[nodiscard]] float scale() const noexcept { return lora_alpha / float(lora_rank); }
 };
 
 struct TextConfig {
@@ -80,6 +126,16 @@ struct TextConfig {
         return -1;
     }
     [[nodiscard]] std::uint32_t hc_mixes() const noexcept { return (2 + hc_mult) * hc_mult; }
+
+    // A loop adapter (apply_loop). The blocks above stay the stored ones.
+    std::optional<LoopConfig> loop;
+    // The blocks a pass runs: the loop's visits, or each stored block once.
+    [[nodiscard]] std::vector<LoopVisit> visits() const {
+        if (loop) { return loop->visits; }
+        std::vector<LoopVisit> out(num_hidden_layers);
+        for (std::uint32_t i = 0; i < num_hidden_layers; ++i) { out[i].layer = i; }
+        return out;
+    }
 };
 
 // The DSpark drafter (the `dspark` component): `layers` blocks of the backbone's shape (window
@@ -125,6 +181,13 @@ struct VisionConfig {
 // Throws artifact::ArtifactError naming the field that is missing, malformed or outside the
 // implemented geometry.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
+// The text config with the loop adapter `value` (a `loop` component's config) run as `options`
+// ask (passes, LoopCD-Hidden's weight and reference), its visits in run order.
+void apply_loop(TextConfig& text, const artifact::Json& value, const LoopDepthOptions& options);
+// The artifact's text config, with its `loop` component when it has one (or an overlay gave it
+// one); loop options without an adapter are refused.
+[[nodiscard]] TextConfig parse_text_config(const artifact::Directory& directory,
+                                           const LoopDepthOptions& options);
 [[nodiscard]] DSparkConfig parse_dspark_config(const artifact::Json& value, const TextConfig& text);
 [[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value, const TextConfig& text);
 

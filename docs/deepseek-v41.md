@@ -10,7 +10,9 @@ repository's BF16 mmproj). It is its own
 model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint: its own executor
 (`src/models/deepseek_v41`) and Engine core
 (`src/runtime/engine/deepseek_v41_core`), sharing the Qwen3.5 frontend for tokenization, chat
-templates, output parsing and the serving protocols in a DeepSeek dialect.
+templates, output parsing and the serving protocols in a DeepSeek dialect. `--loop-adapter`
+attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a token
+([Looped DeepSeek-V4.1](looped-qwen.md#looped-deepseek-v41)).
 
 ## What runs
 

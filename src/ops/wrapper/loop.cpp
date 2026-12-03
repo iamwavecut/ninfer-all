@@ -75,6 +75,28 @@ void lowrank_project(const Tensor& x, std::span<const Tensor> downs, Tensor& u,
     detail::lowrank_project_launch(x, downs, u, stream);
 }
 
+void lowrank_project_groups(const Tensor& x, LowRankGroupLayout layout,
+                            std::span<const Tensor> downs, Tensor& u, cudaStream_t stream) {
+    const char* op = "lowrank_project_groups";
+    require(!downs.empty() && downs.size() <= kLowRankMaximumGroups, op,
+            "a grouped product reads one to 16 down matrices");
+    require(layout == LowRankGroupLayout::Groups || layout == LowRankGroupLayout::Columns, op,
+            "unknown group layout");
+    const auto groups = static_cast<std::int32_t>(downs.size());
+    require(matrix(x, DType::BF16) && x.ne[0] > 0 && x.ne[1] > 0 && x.ne[1] % groups == 0, op,
+            "x must be a contiguous BF16 [K, G T] tensor");
+    std::int64_t rank = 0;
+    for (const Tensor& down : downs) {
+        require(matrix(down, DType::FP32) && down.ne[0] == x.ne[0] && down.ne[1] > 0, op,
+                "each down must be a contiguous FP32 [K, R_g] tensor");
+        rank += down.ne[1];
+    }
+    require(rank <= kMaximumRank, op, "the down matrices' ranks sum to at most 128");
+    require(matrix(u, DType::FP32) && u.ne[0] == rank && u.ne[1] == x.ne[1] / groups, op,
+            "u must be a contiguous FP32 [R, T] tensor");
+    detail::lowrank_project_groups_launch(x, layout, downs, u, stream);
+}
+
 void lowrank_expand_add(const Tensor& u, std::int32_t rank_offset, const Tensor& up,
                         const LowRankGate& gate, Tensor& destination, cudaStream_t stream) {
     const LowRankExpansion expansion{
@@ -331,6 +353,43 @@ void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t
     auto* u = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
     detail::loop_stack_entry_launch(anchor, previous, streams, state_norm, anchor_norm, down, up,
                                     state_gate, mix_gate, scale, out, stats, u, stream);
+}
+
+std::size_t loop_stream_entry_workspace_bytes(std::int32_t streams, std::int32_t rank,
+                                              std::int32_t first, std::int32_t last) {
+    require_interval(first, last, "loop_stream_entry");
+    require(streams > 0, "loop_stream_entry", "streams must be positive");
+    return block_bytes(3 * streams, rank * streams, last);
+}
+
+void loop_stream_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
+                       const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
+                       const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
+                       WorkspaceArena& workspace, cudaStream_t stream) {
+    const char* op = "loop_stream_entry";
+    require(stack(anchor, streams), op,
+            "anchor must be a 16-byte aligned FP32 [W, T] stack of whole streams of 4k values");
+    const std::int32_t width   = anchor.ne[0];
+    const std::int32_t hidden  = width / streams;
+    const std::int32_t columns = anchor.ne[1];
+    require(stack(previous, streams) && previous.ne[0] == width && previous.ne[1] == columns &&
+                stack(out, streams) && out.ne[0] == width && out.ne[1] == columns,
+            op, "previous and out must be FP32 stacks of anchor's shape");
+    require(out.data != anchor.data && out.data != previous.data, op,
+            "out must not alias anchor or previous");
+    require(matrix(down, DType::FP32) && down.ne[0] == 2 * hidden && lane_rank(down.ne[1]), op,
+            "down must be a contiguous FP32 [2H, R] tensor, R a multiple of four up to 128");
+    require(matrix(up, DType::FP32) && up.ne[0] == down.ne[1] && up.ne[1] == hidden, op,
+            "up must be a contiguous FP32 [R, H] tensor");
+    require_gate(state_gate, width, op);
+    require_gate(mix_gate, width, op);
+    auto scope              = workspace.scope();
+    const std::int32_t rank = down.ne[1];
+    const std::size_t stream_columns = std::size_t(streams) * columns;
+    auto* stats = static_cast<float*>(workspace.alloc_bytes(3 * stream_columns * 4).data);
+    auto* u = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * stream_columns * 4).data);
+    detail::loop_stream_entry_launch(anchor, previous, streams, down, up, state_gate, mix_gate,
+                                     scale, out, stats, u, stream);
 }
 
 void loop_stack_mix_project(const Tensor& previous, std::int32_t streams,
