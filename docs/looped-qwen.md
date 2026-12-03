@@ -789,6 +789,33 @@ LoopCD off gives the logits of the adapter without LoopCD; and through the Engin
 thinking off runs without LoopCD, alone and after a LoopCD state in the context cache, which it
 does not resume from.
 
+**Against an FP64 reference.** [`tools/reference/deepseek_v41_loop.py`](../tools/reference/deepseek_v41_loop.py)
+transcribes the release's looped forward in FP64 over the GGUF's exactly decoded blocks and
+`r5a-000300`'s FP32 tensors read from the release's export, with the release's FP8 and FP4
+attention roundings and without the Engram table on both sides. Its 81 targets are the first 360
+bytes of WikiText `00.txt` after the BOS; NInfer's per-token NLLs come from the Engine's causal
+scoring (`Engine::score_tokens`). The IQ1 products, which take their activations as q8_1 blocks,
+put NInfer's per-token NLL 0.126 nats from the reference on average at `T = 1` (mean 2.975718
+against 2.966969, +0.29%), more than the loop's mean effect, so the comparison is of each change
+token by token:
+
+| Change | Reference, mean NLL change | NInfer | Per-token correlation |
+|---|---:|---:|---:|
+| `T = 2` against `T = 1` | -0.033914 | -0.024674 | 0.908 |
+| `T = 3` against `T = 1` | -0.027482 | -0.028019 | 0.916 |
+| LoopCD 0.3, `prev`, at `T = 2` | -0.002281 | +0.012441 | 0.276 |
+| LoopCD 2, `prev`, at `T = 2` | +0.018258 | +0.015065 | 0.853 |
+| LoopCD 2, `first`, at `T = 3` | +0.017702 | -0.022280 | 0.919 |
+| LoopCD 2, `prev`, at `T = 3` | +0.020371 | -0.018257 | 0.353 |
+
+The passes follow the reference token by token. LoopCD 0.3 moves a token's NLL by 0.05 nats (the
+reference's standard deviation), below the IQ1 noise, so the check runs LoopCD at 2 as well. At
+`T = 2` its mean change matches; at `T = 3` both references move NInfer's mean NLL 0.038-0.040 nats
+below the reference's while the tokens follow it (correlation 0.919 against the first pass; 0.353
+against the previous one, whose change is 2.6 times smaller in the reference). Whether the
+extrapolation, which multiplies the last pass's deviation by three, accounts for that offset was
+not established. Neither published overlay runs LoopCD at three passes by default.
+
 **Perplexity**, one 2,048-token window of WikiText `00.txt` (`--disjoint`, 2,047 scored tokens):
 
 | Run | Mean NLL | Perplexity | Against the base |
@@ -821,4 +848,4 @@ instead of 6,694 MiB (940).
 
 Not run with the adapter: answer quality (AIME and the like), the Coder IQ2_XXS artifact, a card
 other than the RTX 4090, every expert pinned, expert parallelism over several devices, images,
-DSpine, context lookup, LoopCD against the first pass, and more than two sequences at once.
+DSpine, context lookup, and more than two sequences at once.
