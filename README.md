@@ -1,9 +1,12 @@
 # NInfer-all
 
 A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,
-their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter), Qwen3.8-Flash-Next (also looped by his adapter) and Edge0's latent-MoE models built on it,
-Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash (also looped by his adapter) and Thinking Machines' looped
-Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of memory. It serves the
+their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter),
+Qwen3.8-Flash-Next (also looped by his adapter) with dense Qwen4, Qwen4-35B-A3B and Edge0's latent-MoE
+models built on it,
+Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash (also looped by his adapter) and
+Thinking Machines' looped Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of
+memory. It serves the
 OpenAI, Anthropic and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
 answers [typed decisions](docs/serving.md#typed-decisions): choice, yes/no and score questions about
 a state, each option with its probability, through TypeSafe's System One and OpenAI's Decisions APIs.
@@ -26,6 +29,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
+- **2026-12-04:** [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [published](#qwen4-35b-a3b); [dense Qwen4](docs/qwen4-dense.md).
 - **2026-12-03:** [Looped DeepSeek-V4.1-Flash](docs/looped-qwen.md#looped-deepseek-v41), [published](#looped-deepseek-v41-flash).
 - **2026-12-02:** [Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next), [published](#looped-qwen38-flash-next).
 - **2026-12-01:** [W4A4 GGUF experts](docs/gguf.md#products); faster [Inkling 2 prefill](docs/inkling2.md#what-runs); Inkling 2's [LoopCD-Logits](docs/inkling2.md#loopcd-logits).
@@ -200,11 +204,11 @@ Every card by name, with what has run on it:
 
 Each name links to its Hugging Face card. `hf download REPO FILE.ninfer --local-dir models` fetches a file, and the
 programs also take the repository itself in place of a path ([artifacts from the Hub](docs/cli.md#artifacts-from-the-hugging-face-hub)).
-The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 artifacts use formats that only this engine reads.
+The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Qwen4-35B-A3B, Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 artifacts use formats that only this engine reads.
 Rows go from the fewest bits per weight to the most.
 ✓ means the artifact carries the component, — that it does not.
 Drafting lists the drafters the artifact carries; a linked one is an artifact of its own.
-Flash-Next, Edge0 and DeepSeek-V4.1-Flash models also need an n-gram table, an artifact of its own:
+Flash-Next, Edge0, Qwen4-35B-A3B and DeepSeek-V4.1-Flash models also need an n-gram table, an artifact of its own:
 their Notes link it, and [N-gram tables](#n-gram-tables) lists them all.
 
 ### Ternary Bonsai 2 27B
@@ -266,6 +270,14 @@ artifact keeps its own drafters, and without `--loop-adapter` it runs as before
 The merged loop adapter (`ckpt_final`) runs two passes over layers 16-31; the base artifact keeps
 its drafters, and without `--loop-adapter` it runs as before
 ([Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next)).
+
+### Qwen4-35B-A3B
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 9.96 | GGUF blocks, IQ1_S to IQ2_XS experts | ✓ | MTP | Unsloth's UD-IQ1_S GGUF byte for byte, its Q4_K hyper-connection matrices in Q8_0; requires an n-gram table ([IQ4_NL or Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
+| [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 22.84 | GGUF blocks, IQ4_XS to Q6_K experts | ✓ | MTP | Unsloth's UD-Q4_K_M GGUF byte for byte, its MTP block's Q5_K hyper-connection matrices in Q8_0; requires an n-gram table ([IQ4_NL or Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
+| [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.40 | GGUF Q8_0 blocks | ✓ | MTP | Unsloth's Q8_0 GGUF byte for byte; requires an n-gram table ([Q8_0 or IQ4_NL](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
 
 ### Edge0
 
@@ -338,6 +350,14 @@ Perplexity: the first 40 KB of WikiText, INT8 KV, one A40.
 |---|---:|---|:-:|---|---|
 | [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3) | 26.92 | IQ4_NL blocks, 90 bytes a row: the GSQ-RCO and Unsloth releases' table byte for byte | ✓ | Flash-Next builds, Coder | 2.542153 · 5.017691 |
 | [FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-v3) | 48.38 | FP8 E4M3 codes and an FP16 scale, 162 bytes a row: Edge0's `ple-fp8.gguf` codes byte for byte, its one scale in every row | ✓ | Edge0 builds | 2.531971 · 4.964565 |
+
+Qwen4-35B-A3B models read either of its two tables, 128 values a row; Flash-Next's and Edge0's
+tables do not fit them. Perplexity: the first 40 KB of WikiText, BF16 KV, one RTX A6000.
+
+| Table | Size, GiB | Rows | Hot-row profile | Named by | Perplexity: UD-Q4_K_M · Q8_0 |
+|---|---:|---|:-:|---|---|
+| [IQ4_NL](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 | IQ4_NL blocks, 72 bytes a row: the table shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL byte for byte | — | UD-IQ1_S, UD-Q4_K_M | 6.586407 · 6.560306 |
+| [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 20.27 | Q8_0 blocks, 136 bytes a row: the table shard of Unsloth's Q8_0 and UD-Q6_K to UD-Q8_K_XL byte for byte | — | Q8_0 | 6.582979 · 6.565311 |
 
 DeepSeek-V4.1-Flash models read the Engram table, the release's IQ4_NL rows with a hot-row profile
 (`--ngram-residency ram-hot`).

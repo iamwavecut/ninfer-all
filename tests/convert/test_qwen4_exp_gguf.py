@@ -300,3 +300,121 @@ def test_bf16_ssm_out_rows_take_the_grouped_column_order(tmp_path):
         grouped = source.rows(0, 3).view(torch.int16).numpy().view(np.uint16)
     assert not encoded and source.read_encoded is None
     assert np.array_equal(grouped[:, gguf_blocks.tiled_input_columns()], words)
+
+
+def _a3b_like_config():
+    # A Qwen4 MoE text config small enough to write: GDN value heads tiled over two key heads.
+    return {
+        "architectures": ["Qwen4ExpForCausalLM"], "hidden_size": 32, "vocab_size": 16,
+        "num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 8,
+        "linear_num_key_heads": 2, "linear_key_head_dim": 4, "linear_num_value_heads": 4,
+        "linear_value_head_dim": 4, "linear_conv_kernel_dim": 4, "num_experts": 4,
+        "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32, "hc_count": 2, "hc_lowrank": 32,
+        "indexer_n_heads": 2, "indexer_head_dim": 8, "indexer_budget": 16, "ple_layers": [],
+        "gdn_gate_silu": False, "eos_token_id": 15,
+    }
+
+
+def _a3b_like_gguf(path, config, fused: bool):
+    """The model's two layers and its MTP block (block 2) in one GGUF, as Unsloth's Qwen4 releases
+    store them; `fused` writes llama.cpp's concatenated matrices from the same values."""
+
+    kv = {
+        "general.architecture": "qwen4exp", "qwen4exp.block_count": 3,
+        "qwen4exp.nextn_predict_layers": 1, "qwen4exp.embedding_length": 32,
+        "qwen4exp.expert_count": 4, "qwen4exp.expert_used_count": 2,
+        "qwen4exp.expert_feed_forward_length": 32, "qwen4exp.expert_shared_feed_forward_length": 32,
+        "qwen4exp.attention.head_count": 4, "qwen4exp.attention.head_count_kv": 1,
+        "qwen4exp.attention.key_length": 8, "qwen4exp.attention.value_length": 8,
+        "qwen4exp.ssm.conv_kernel": 4, "qwen4exp.ssm.state_size": 4, "qwen4exp.ssm.group_count": 2,
+        "qwen4exp.ssm.time_step_rank": 4, "qwen4exp.ssm.inner_size": 16,
+        "qwen4exp.full_attention_interval": 2, "qwen4exp.hyper_connection.count": 2,
+        "qwen4exp.hyper_connection.low_rank": 32, "qwen4exp.attention.indexer.head_count": 2,
+        "qwen4exp.attention.indexer.key_length": 8, "qwen4exp.attention.indexer.top_k": 16,
+    }
+    generator = np.random.default_rng(31)
+    expected = (qwen4_exp_gguf.expected_tensors((), 4, config=config)
+                | qwen4_exp_gguf.expected_mtp_tensors(4, config=config, block=2))
+    values = {}
+    for name, (shape, kind) in expected.items():
+        if name.endswith("ssm_a"):
+            values[name] = -generator.uniform(0.5, 2.0, size=shape).astype("<f4")
+        elif kind == "direct":
+            values[name] = generator.uniform(0.5, 1.5, size=shape).astype("<f4")
+        else:
+            # BF16 words of values that BF16 represents exactly.
+            values[name] = (np.round(generator.normal(size=shape) * 64) / 64).astype("<f4")
+    if fused:
+        for first, second, merged in (("attn_qkv", "attn_gate", "attn_qkv_gate"),
+                                      ("ssm_beta", "ssm_alpha", "ssm_beta_alpha"),
+                                      ("hc_attn_down", "hc_attn_inject", "hc_attn_down_inject"),
+                                      ("hc_ffn_down", "hc_ffn_inject", "hc_ffn_down_inject")):
+            for block in range(3):
+                a, b = f"blk.{block}.{first}.weight", f"blk.{block}.{second}.weight"
+                if a in values:
+                    values[f"blk.{block}.{merged}.weight"] = np.concatenate(
+                        [values.pop(a), values.pop(b)])
+    tensors = []
+    for name, array in values.items():
+        if name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
+            tensors.append((name, array.shape, qwen4_exp_gguf.TYPE_F32, array.tobytes()))
+        else:
+            words = (array.view("<u4") >> 16).astype("<u2")
+            tensors.append((name, array.shape, TYPE_BF16, words.tobytes()))
+    write_gguf(path, kv, tensors)
+
+
+def _logical_values(found):
+    out = {}
+    for name, (source, encoded) in found.items():
+        numel = int(np.prod(source.shape))
+        out[name] = (source.read_encoded(0, source.shape[0]).codes if encoded
+                     else source.values(0, numel))
+    return out
+
+
+def test_llama_cpp_concatenated_matrices_read_as_their_parts(tmp_path):
+    # A model GGUF with llama.cpp's [attn_qkv; attn_gate], [ssm_beta; ssm_alpha] and
+    # [hc_*_down; hc_*_inject] and its MTP block after the last layer gives every parameter the
+    # values of the GGUF that keeps them apart.
+    config = _a3b_like_config()
+    found = {}
+    for fused in (False, True):
+        path = tmp_path / f"fused-{fused}.gguf"
+        _a3b_like_gguf(path, config, fused)
+        with GGUFFile(path) as gguf:
+            assert qwen4_exp_gguf.nextn_block(gguf) == 2
+            assert bool(qwen4_exp_gguf.fused_layout(gguf)) == fused
+            qwen4_exp_gguf.validate(gguf, config)
+            qwen4_exp_gguf.validate_mtp(gguf, 4, config)
+            with pytest.raises(ValueError, match="experts in the MTP block"):
+                qwen4_exp_gguf.validate_mtp(gguf, 8, config)
+            found[fused] = _logical_values(
+                qwen4_exp_gguf.text_sources(gguf, config)
+                | qwen4_exp_gguf.mtp_sources(gguf, 4, config=config))
+    assert set(found[True]) == set(found[False])
+    assert "mtp/layer/mlp_hc/inject" in found[True] and "text/layers/0/gdn/z" in found[True]
+    for name, expected in found[False].items():
+        assert torch.equal(found[True][name], expected), name
+    # The tiled value heads return to the grouped order in both layouts: gate rows of grouped head
+    # h = k * 2 + r come from tiled head r * 2 + k.
+    with GGUFFile(tmp_path / "fused-False.gguf") as gguf:
+        gate = torch.from_numpy(gguf.read_direct("blk.0.attn_gate.weight").reshape(16, 32))
+    z = found[True]["text/layers/0/gdn/z"].float().reshape(16, 32)
+    for grouped, tiled in ((0, 0), (1, 2), (2, 1), (3, 3)):
+        assert torch.equal(z[grouped * 4:grouped * 4 + 4], gate[tiled * 4:tiled * 4 + 4])
+
+
+def test_gguf_hash_constants_must_be_the_configs():
+    class Stub:
+        path = "stub.gguf"
+        kv = {"general.architecture": "qwen4exp",
+              "qwen4exp.ple.layer_multipliers": [3, 5, 7],
+              "qwen4exp.ple.head_vocab_sizes": [11, 13]}
+
+    descriptor = {"multipliers": [3, 5, 7], "head_vocab": [11, 13], "head_offset": [0, 11]}
+    qwen4_exp_gguf.check_hash_constants(Stub, descriptor)
+    with pytest.raises(ValueError, match="head_vocab_sizes"):
+        qwen4_exp_gguf.check_hash_constants(Stub, descriptor | {"head_vocab": [11, 17]})

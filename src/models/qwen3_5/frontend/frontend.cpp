@@ -53,8 +53,8 @@ constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.\n</think>\n\n";
 static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
-// The early-close guidance of DeepSeek-V4.1, Flint and Gemma 4, which each one's close marker
-// follows (</think>, </think> and <channel|>).
+// The early-close guidance of DeepSeek-V4.1, Flint, Gemma 4 and Qwen4's compact layout, which
+// each one's close marker follows (</think>, </think>, <channel|> and </think>).
 constexpr std::string_view kDeepSeekThinkingGuidance =
     "\n\nConsidering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.";
@@ -1194,6 +1194,41 @@ public:
                                                           kThinkClose, deepseek->think_close);
             return;
         }
+        if (chat_template.reasoning_layout() == fi::ReasoningLayout::Compact) {
+            // Qwen4's template writes the answer right after </think>, so the model's </think>
+            // token closes its reasoning whatever follows it, as DeepSeek's does. A reached
+            // thinking budget closes it with the guidance (or --thinking-budget-message) and
+            // that token, as the template writes a closed block.
+            const std::vector<TokenId> close = tokenizer->encode(std::string(kThinkClose));
+            if (close.size() != 1) {
+                throw std::invalid_argument("a chat template that writes </think> right before "
+                                            "the answer needs </think> as one token");
+            }
+            compact_close           = close.front();
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          kThinkClose, *compact_close);
+        } else {
+            thinking_control_tokens = spaced_close_control(options);
+        }
+        for (const PromptGraft& graft : grafts) {
+            const std::uint32_t slots = graft_context_slots(graft);
+            if (slots == 0 || slots >= options.max_context) {
+                throw std::invalid_argument("graft '" + graft.name +
+                                            "' leaves no room for a prompt within max_context");
+            }
+            for (const TokenId token : graft.tokens) {
+                if (!tokenizer->is_valid_token(token)) {
+                    throw std::invalid_argument("graft '" + graft.name +
+                                                "' contains a token outside the vocabulary");
+                }
+            }
+        }
+    }
+
+    // Qwen3.5's control suffix: the guidance (or --thinking-budget-message) and the canonical
+    // close serialization, `\n</think>\n\n`, as the template writes a closed block.
+    [[nodiscard]] std::shared_ptr<const std::vector<TokenId>>
+    spaced_close_control(const FrontendOptions& options) const {
         std::string control_suffix(kThinkingControl);
         const char* control_name = "canonical thinking control suffix";
         if (!options.thinking_budget_message.empty()) {
@@ -1223,20 +1258,7 @@ public:
                                             " contains a default terminal token");
             }
         }
-        thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
-        for (const PromptGraft& graft : grafts) {
-            const std::uint32_t slots = graft_context_slots(graft);
-            if (slots == 0 || slots >= options.max_context) {
-                throw std::invalid_argument("graft '" + graft.name +
-                                            "' leaves no room for a prompt within max_context");
-            }
-            for (const TokenId token : graft.tokens) {
-                if (!tokenizer->is_valid_token(token)) {
-                    throw std::invalid_argument("graft '" + graft.name +
-                                                "' contains a token outside the vocabulary");
-                }
-            }
-        }
+        return std::make_shared<const std::vector<TokenId>>(std::move(encoded));
     }
 
     // The syntax the model writes its calls in, which a forced call's opener has to match.
@@ -1272,6 +1294,9 @@ public:
     std::shared_ptr<const fi::FlintMarkers> flint; // the Flint dialect, null for Qwen
     std::shared_ptr<const fi::DeepSeekMarkers> deepseek; // the DeepSeek dialect, null for Qwen
     std::shared_ptr<const fi::InklingMarkers> inkling;   // the Inkling dialect, null for Qwen
+    // Qwen4's </think> token, which closes the reasoning whatever follows it; empty for a template
+    // that writes Qwen3.5's spaced close and for the other dialects.
+    std::optional<TokenId> compact_close;
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -2079,7 +2104,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, prompt.data_->tool_call_output,
                          std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling, std::move(filter));
+                         impl_->inkling, std::move(filter), impl_->compact_close);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

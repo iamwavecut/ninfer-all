@@ -18,6 +18,26 @@ namespace ninfer::models::qwen3_5::frontend {
 
 inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
 
+// How a Qwen-dialect template writes an assistant turn's reasoning block: Qwen3.5's spaced
+// `<think>\n` ... `\n</think>\n\n` before the answer, or Qwen4's compact `<think>` ... `</think>`
+// with the answer right after the close. A template is compact when its generation prompt with
+// thinking off ends with `<think></think>`.
+enum class ReasoningLayout : std::uint8_t {
+    Spaced,
+    Compact,
+};
+
+// The bytes that open the reasoning block and end it before the answer, in `layout`.
+[[nodiscard]] constexpr std::string_view reasoning_open(ReasoningLayout layout) noexcept {
+    return layout == ReasoningLayout::Compact ? std::string_view("<think>")
+                                              : std::string_view("<think>\n");
+}
+
+[[nodiscard]] constexpr std::string_view reasoning_close(ReasoningLayout layout) noexcept {
+    return layout == ReasoningLayout::Compact ? std::string_view("</think>")
+                                              : kCanonicalReasoningCloseSerialization;
+}
+
 struct ToolCall {
     std::string id;
     std::string name;
@@ -155,6 +175,7 @@ public:
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
+    [[nodiscard]] ReasoningLayout reasoning_layout() const noexcept { return reasoning_layout_; }
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
@@ -171,7 +192,10 @@ private:
     // raising, found by rendering each once at resolve. A rejected effort renders as the nearest
     // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
     std::uint8_t accepted_efforts_ = 0x3f;
-    DisableEffort disable_effort_  = DisableEffort::None;
+    DisableEffort disable_effort_ = DisableEffort::None;
+    // Found by rendering a one-message generation prompt with thinking off at resolve; spaced
+    // when the probe cannot render.
+    ReasoningLayout reasoning_layout_ = ReasoningLayout::Spaced;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

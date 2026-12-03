@@ -29,11 +29,62 @@ def test_ple_layers_are_zero_based_gdn_blocks():
     assert config["ngram_seed"] == 1234
 
 
+def test_layer_types_as_transformers_saves_or_derives_them():
+    expected = text_config(_checkpoint())
+    # transformers' config renames full_attention to indexed_attention and saves that name.
+    source = deepcopy(_checkpoint())
+    text = source["text_config"]
+    text["layer_types"] = ["indexed_attention" if k == "full_attention" else k
+                           for k in text["layer_types"]]
+    assert text_config(source) == expected
+    # Without the list, it derives the blocks from full_attention_interval.
+    del text["layer_types"]
+    text["full_attention_interval"] = 4
+    assert text_config(source) == expected
+
+
+@pytest.mark.parametrize("gate, silu", [("sigmoid", False), ("silu", True), (None, True),
+                                         ("absent", True)])
+def test_the_gated_deltanet_gate_defaults_to_hidden_act(gate, silu):
+    # Flash-Next declares sigmoid; transformers' Qwen4 MoE reads an absent or null
+    # output_gate_type as hidden_act (SiLU).
+    source = _checkpoint()
+    if gate == "absent":
+        del source["text_config"]["output_gate_type"]
+    else:
+        source["text_config"]["output_gate_type"] = gate
+    assert text_config(source)["gdn_gate_silu"] is silu
+
+
+@pytest.mark.parametrize("ids", [[], None, "absent"])
+def test_a_moe_without_ple_has_no_ple_fields(ids):
+    # transformers saves the PLE fields' defaults beside an empty ple_layer_ids; they mean nothing
+    # there and stay out of the artifact.
+    source = _checkpoint()
+    text = source["text_config"]
+    if ids == "absent":
+        del text["ple_layer_ids"]
+    else:
+        text["ple_layer_ids"] = ids
+    config = text_config(source)
+    assert config["ple_layers"] == []
+    assert not {"ngram_seed", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size",
+                "heads_per_ngram", "ngram_vocab_size_base",
+                "make_ngram_vocab_size_divisible_by"} & set(config)
+    expected = json.loads((_FIXTURES / "text_config.json").read_text())
+    assert {k: v for k, v in config.items() if k != "ple_layers"} == {
+        k: v for k, v in expected.items()
+        if k not in ("ple_layers", "ngram_seed", "ple_embed_dim", "ple_conv_kernel_size",
+                     "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
+                     "make_ngram_vocab_size_divisible_by")}
+
+
 @pytest.mark.parametrize(
     "edit, message",
     [
-        (lambda t: t.update(output_gate_type="silu"), "output_gate_type"),
+        (lambda t: t.update(output_gate_type="gelu"), "output_gate_type"),
         (lambda t: t.update(ple_layer_ids=[4]), "Gated DeltaNet"),
+        (lambda t: t.update(ple_layer_ids=[3, 2]), "increasing"),
         (lambda t: t.update(indexer_kv_heads=2), "indexer_kv_heads"),
         (lambda t: t.update(indexer_budget=2047), "compressed blocks"),
         (lambda t: t.update(eos_token_id=248320), "vocabulary"),
@@ -159,6 +210,81 @@ def test_build_model_maps_the_text_component(tmp_path):
         bare = build_model(source, components=("text",))
         assert set(bare.components) == {"text", "ngram"}
         assert set(bare.parameters) == names - {"ngram/table"}
+
+
+def test_build_model_without_ple_has_no_table(tmp_path):
+    # A Qwen4 MoE that names no PLE block, as transformers saves it (the PLE fields' defaults
+    # beside an empty ple_layer_ids), converts without PLE weights or an n-gram table.
+    from safetensors.torch import save_file
+
+    from tools.convert.qwen4_exp import build_model
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    config = _tiny_config()
+    config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    config["text_config"].update(model_type="qwen4_moe_text", ple_layer_ids=[],
+                                 split_ngram_parts=4)
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps(config))
+    save_file({"unused": torch.zeros(1)}, root / "model.safetensors")
+    for name, value in {
+        "tokenizer.json": {"model": {"vocab": {str(i): i for i in range(6)}}},
+        "tokenizer_config.json": {},
+        "generation_config.json": {},
+    }.items():
+        (root / name).write_text(json.dumps(value))
+    (root / "chat_template.jinja").write_text("{{ messages }}")
+    with SafetensorsSource(root) as source:
+        model = build_model(source, components=("text",))
+        assert set(model.components) == {"text"}
+        assert model.config["ple_layers"] == [] and "ple_embed_dim" not in model.config
+        assert not any("/ple/" in name for name in model.parameters)
+        assert "text/layers/1/moe/experts/2/down" in model.parameters
+        with pytest.raises(ValueError, match="no n-gram table"):
+            build_model(source)
+
+
+@pytest.mark.parametrize("template_file", [True, False])
+def test_build_model_reads_the_tokenizer_compat_folder(tmp_path, template_file):
+    # The original Qwen4 MoE checkpoints: a tiktoken vocabulary and remote-code tokenizer config at
+    # the root, the regular tokenizer and chat template in tokenizer-compat.
+    from safetensors.torch import save_file
+
+    from tools.convert.qwen4_exp import build_model
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    config = _tiny_config()
+    config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+    config["text_config"].update(model_type="qwen4_moe_text", ple_layer_ids=[])
+    root = tmp_path / "source"
+    compat = root / "tokenizer-compat"
+    compat.mkdir(parents=True)
+    (root / "config.json").write_text(json.dumps(config))
+    save_file({"unused": torch.zeros(1)}, root / "model.safetensors")
+    (root / "qwen.tiktoken").write_text("unused")
+    (root / "tokenizer_config.json").write_text(json.dumps(
+        {"auto_map": {"AutoTokenizer": ["tokenization_qwen.QwenTokenizer", None]}}))
+    (root / "generation_config.json").write_text("{}")
+    template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    (compat / "tokenizer.json").write_text(
+        json.dumps({"model": {"vocab": {str(i): i for i in range(6)}}}))
+    compat_config = {"tokenizer_class": "Qwen2Tokenizer"}
+    if template_file:
+        (compat / "chat_template.jinja").write_text(template)
+    else:
+        compat_config["chat_template"] = template
+    (compat / "tokenizer_config.json").write_text(json.dumps(compat_config))
+    with SafetensorsSource(root) as source:
+        model = build_model(source, components=("text",))
+    assert model.resources["resource/text/chat_template.jinja"] == template.encode()
+    stored = json.loads(model.resources["resource/text/tokenizer_config.json"])
+    assert stored["tokenizer_class"] == "Qwen2Tokenizer" and "auto_map" not in stored
+    # Without either, the converter names the missing template.
+    (compat / "chat_template.jinja").unlink(missing_ok=True)
+    (compat / "tokenizer_config.json").write_text("{}")
+    with SafetensorsSource(root) as source, pytest.raises(ValueError, match="no chat_template"):
+        build_model(source, components=("text",))
 
 
 def test_build_model_adds_the_qwen3_5_vision_tower(tmp_path):

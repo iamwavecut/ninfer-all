@@ -61,6 +61,20 @@ release folders (`text_config.latent_moe`): each text layer's routed experts are
 8 groups (NVFP4, or Q3_K and IQ4_NL) between Q8_0 or Q4_0 group encoders and decoders, which
 `moe_latent_gguf` runs with the family's placements, CPU share and tensor parallelism by whole
 groups.
+Dense Qwen4 (`Qwen4ForCausalLM`, `docs/qwen4-dense.md`) is another form of this family: the same
+blocks with a SwiGLU MLP in every layer and in the MTP block in place of the MoE, hidden 2560 or
+5120, 2 or 4 sparse-attention KV heads and no PLE, converted from its safetensors checkpoint. No
+checkpoint is public; transformers implements it as Qwen4 (`Qwen4ForConditionalGeneration`), and
+its geometry is inferred from third-party code. It has no routed experts (device weights only, no
+CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads and MLP rows
+(`--tensor-parallel`).
+Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
+heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
+the family's placements, CPU share, MTP, Vision and tensor parallelism. Qwen released it on
+2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
+Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
+safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
+`qwen3_8_flash_next_q8`.
 Native Qwen MoE, Gemma MoE, Flint and Inkling 2 also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.

@@ -19,7 +19,10 @@
 namespace {
 using namespace ninfer;
 using namespace ninfer::models::qwen4_exp;
-constexpr int H = 2560, I = 640, E = 16, TOP = 10;
+// The expert geometry under test: Qwen3.8-Flash-Next's (hidden 2560, ten 640-wide experts a
+// token), then Qwen4-35B-A3B's (2048, eight 512-wide).
+int H = 2560, I = 640, TOP = 10;
+constexpr int E = 16;
 
 void require(bool value, const char* message) {
     if (!value) { throw std::runtime_error(message); }
@@ -128,6 +131,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     const ops::CpuExpertWeights operands{{memory(gate), a8}, {memory(up), a8}, {memory(down), a8}};
     const ops::CpuExpertWeights other{{memory(gate_b), a8}, {memory(up_b), a8}, {memory(down_b), a8}};
     HybridExpertLayer layer;
+    layer.top = TOP;
     for (int e = 0; e < E; ++e) { layer.experts.push_back(e % 2 ? other : operands); }
     layer.registered = direct;
     if (direct) {
@@ -293,6 +297,11 @@ int main() {
             run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
             run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
         }
+        H = 2048, I = 512, TOP = 8;
+        const bool mapped = serialized_copy_queue();
+        run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
+        run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
+        run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
         std::cout << "HYBRID_EXPERT_ORACLE_PASS\n";
         return 0;
     } catch (const std::exception& error) {

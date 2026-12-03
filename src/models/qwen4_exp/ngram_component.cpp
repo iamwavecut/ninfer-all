@@ -77,7 +77,7 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     require_equal(artifact, artifact::require_u64(c.at("heads_per_ngram"), "heads_per_ngram"),
                   config.ngram.heads_per_ngram, "heads_per_ngram");
     Descriptor out;
-    out.width = config.ple_embed_dim / config.ngram_heads();
+    out.width = config.ngram_width();
     out.rows  = expected.rows;
     require_equal(artifact, artifact::require_u64(c.at("row_width"), "row_width"), out.width,
                   "row_width");
@@ -119,7 +119,8 @@ NgramTableSource stored_rows(const artifact::Reader& reader, const std::filesyst
     out.table_format                = d.format;
     out.table_digest                = d.digest;
     out.format                      = row_format(artifact, tensor.format);
-    out.layout.row_bytes            = ops::ngram_row_bytes(out.format);
+    out.layout.row_bytes =
+        ops::ngram_row_bytes(out.format, static_cast<std::uint32_t>(d.width));
     out.layout.rows                 = d.rows;
     const std::uint64_t table_bytes = out.layout.rows * out.layout.row_bytes;
     if (tensor.shape != artifact::Shape{d.rows, d.width} || part.begin != 0 ||

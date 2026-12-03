@@ -43,9 +43,10 @@
 namespace ninfer::models::qwen4_exp {
 namespace {
 
-constexpr int kTop            = 10;
-constexpr int kHidden         = 2560;
-constexpr int kWidth          = 640;
+// Buffers hold the widest geometry, Qwen3.8-Flash-Next's ten routes a token and 2560 values;
+// each layer runs its own (MissLayer::top, the projections' shapes).
+constexpr int kMaxTop         = 10;
+constexpr int kMaxHidden      = 2560;
 constexpr int kMaxExperts     = 512;
 constexpr int kSplitThreads   = kMaxExperts / 2; // two expert flags a thread
 constexpr std::uint64_t kTail = 256;
@@ -92,7 +93,8 @@ __global__ void __launch_bounds__(kSplitThreads)
                  std::int32_t* __restrict__ host_missing, std::int32_t* __restrict__ missing_ids,
                  std::int32_t* product_count, const uint4* __restrict__ m,
                  uint4* __restrict__ host_m, int m_vectors, Mailbox* box,
-                 std::uint32_t layer, int tokens, int keep_ranks, bool post, std::uint32_t* need) {
+                 std::uint32_t layer, int tokens, int top, int keep_ranks, bool post,
+                 std::uint32_t* need) {
     __shared__ unsigned char missing[kMaxExperts];
     __shared__ int warp_total[kSplitThreads / 32];
     __shared__ int count;
@@ -103,8 +105,8 @@ __global__ void __launch_bounds__(kSplitThreads)
         bool resident = false;
         if (e >= 0 && e < experts) {
             resident = in_ranges(reinterpret_cast<std::uintptr_t>(gate[e]), ranges);
-            // Pairs come in rank order, ten a token (the route's top ten, largest weight first).
-            if (!resident && (keep_ranks == 0 || p % kTop < keep_ranks)) { missing[e] = 1; }
+            // Pairs come in rank order, `top` a token (the route's, largest weight first).
+            if (!resident && (keep_ranks == 0 || p % top < keep_ranks)) { missing[e] = 1; }
         }
         cached[p]      = resident ? e : -1;
         missing_ids[p] = -1; // the service rewrites the missing pairs' entries of a request
@@ -375,10 +377,10 @@ struct ExpertMisses::Impl {
         if (options.token_capacity == 0 || options.token_capacity > (1U << 16) || layers.empty() ||
             !std::isfinite(options.cpu_share) || options.cpu_share < 0 ||
             options.cpu_share > 1 || (options.cpu_balance && options.cpu_share != 0) ||
-            options.tail_skip_rank >= std::uint32_t(kTop)) {
+            options.tail_skip_rank >= std::uint32_t(kMaxTop)) {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
-        pair_capacity = options.token_capacity * kTop;
+        pair_capacity = options.token_capacity * kMaxTop;
         copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true));
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         cpu_tokens    = std::min(options.token_capacity, kCpuMissTokens);
@@ -398,8 +400,10 @@ struct ExpertMisses::Impl {
                     largest_cover = std::max(largest_cover, cover);
                 }
             }
-            if (layer.rank >= ranks.size() || layer.experts < kTop || layer.experts > kMaxExperts ||
-                !layer.gate_table) {
+            if (layer.rank >= ranks.size() || layer.top == 0 || layer.top > std::uint32_t(kMaxTop) ||
+                options.tail_skip_rank >= layer.top || layer.experts < layer.top ||
+                layer.experts > kMaxExperts || !layer.gate_table ||
+                layer.projections[2].rows > kMaxHidden) {
                 throw std::invalid_argument("expert misses: invalid layer");
             }
             std::uint64_t bytes = 0;
@@ -434,7 +438,7 @@ struct ExpertMisses::Impl {
         // and a wide round's, which fills at most a device staging half.
         if (disk) {
             const std::uint64_t narrow_experts =
-                std::min<std::uint64_t>(std::uint64_t(narrow_tokens) * kTop, widest);
+                std::min<std::uint64_t>(std::uint64_t(narrow_tokens) * kMaxTop, widest);
             file_half_bytes = std::max(half_bytes, narrow_experts * largest_file);
             file_half_bytes = (file_half_bytes + kAlign - 1) / kAlign * kAlign;
         }
@@ -444,12 +448,12 @@ struct ExpertMisses::Impl {
         max_rounds = options.token_capacity > kNarrowMissTokens
                          ? std::uint32_t((kMaxExperts + per_round - 1) / per_round)
                          : 0;
-        const std::size_t narrow_pairs = std::size_t(narrow_tokens) * kTop;
-        const std::size_t cpu_pairs    = std::size_t(cpu_tokens) * kTop;
+        const std::size_t narrow_pairs = std::size_t(narrow_tokens) * kMaxTop;
+        const std::size_t cpu_pairs    = std::size_t(cpu_tokens) * kMaxTop;
         // The CPU's input and products of the widest call it shares: hidden columns, or a latent
         // layer's pair inputs and its products `latent_width` long.
-        std::size_t input_bytes = std::size_t(cpu_tokens) * kHidden * 2;
-        std::size_t product_width = kHidden;
+        std::size_t input_bytes = std::size_t(cpu_tokens) * kMaxHidden * 2;
+        std::size_t product_width = kMaxHidden;
         for (const auto& layer : layers) {
             if (layer.latent_width <= 0) { continue; }
             if (layer.latent_width % 256 != 0 ||
@@ -696,25 +700,28 @@ struct ExpertMisses::Impl {
         const auto& up_p              = layer.projections[1];
         const auto& down_p            = layer.projections[2];
         const bool own_up             = up_p.format != gate_p.format;
+        // The layer's hidden and middle widths: 2560 and 640, or 2048 and 512.
+        const int hidden              = down_p.rows;
+        const int width               = gate_p.rows;
         // The call's tokens, and one expert's: a narrow call's, or a wide call's at most
         // kGgufMoeVectorPairs (the CPU takes no expert with more).
         const int capacity            = int(cpu_tokens);
         const int expert_capacity     = std::max(int(narrow_tokens), int(ops::kGgufMoeVectorPairs));
         constexpr int kGroupsPerPiece = 16; // 512 values
-        constexpr int kHiddenPieces   = kHidden / 32 / kGroupsPerPiece;
+        const int hidden_pieces       = hidden / 32 / kGroupsPerPiece;
         int token_count               = 0;
         for (const auto& job : cpu_experts) {
             for (const auto t : job.tokens) { token_count = std::max(token_count, int(t) + 1); }
         }
-        if (shared.k() != kHidden) { shared = ops::GgufCpuActivation(capacity, kHidden); }
+        if (shared.k() != hidden) { shared = ops::GgufCpuActivation(capacity, hidden); }
         shared.reset(gate_p.format, token_count);
         if (own_up) {
-            if (shared_up.k() != kHidden) { shared_up = ops::GgufCpuActivation(capacity, kHidden); }
+            if (shared_up.k() != hidden) { shared_up = ops::GgufCpuActivation(capacity, hidden); }
             shared_up.reset(up_p.format, token_count);
         }
         pieces.clear();
         for (int t = 0; t < token_count; ++t) {
-            for (int piece = 0; piece < kHiddenPieces; ++piece) {
+            for (int piece = 0; piece < hidden_pieces; ++piece) {
                 pieces.push_back({0, t, piece, false});
                 if (own_up) { pieces.push_back({0, t, piece, true}); }
             }
@@ -724,7 +731,7 @@ struct ExpertMisses::Impl {
             [&](std::size_t index) {
                 const Piece& piece = pieces[index];
                 (piece.up ? shared_up : shared)
-                    .quantize_bf16(piece.token, m + std::size_t(piece.token) * kHidden,
+                    .quantize_bf16(piece.token, m + std::size_t(piece.token) * hidden,
                                    piece.part * kGroupsPerPiece, (piece.part + 1) * kGroupsPerPiece);
             },
             [] {}, pin);
@@ -736,13 +743,13 @@ struct ExpertMisses::Impl {
                 job.every_token = job.tokens[std::size_t(j)] == j;
             }
             if (!job.every_token) {
-                if (job.input.k() != kHidden) {
-                    job.input = ops::GgufCpuActivation(expert_capacity, kHidden);
+                if (job.input.k() != hidden) {
+                    job.input = ops::GgufCpuActivation(expert_capacity, hidden);
                 }
                 job.input.reset(gate_p.format, n);
                 if (own_up) {
-                    if (job.input_up.k() != kHidden) {
-                        job.input_up = ops::GgufCpuActivation(expert_capacity, kHidden);
+                    if (job.input_up.k() != hidden) {
+                        job.input_up = ops::GgufCpuActivation(expert_capacity, hidden);
                     }
                     job.input_up.reset(up_p.format, n);
                 }
@@ -753,13 +760,13 @@ struct ExpertMisses::Impl {
                     }
                 }
             }
-            if (job.middle.k() != kWidth) {
-                job.middle = ops::GgufCpuActivation(expert_capacity, kWidth);
+            if (job.middle.k() != width) {
+                job.middle = ops::GgufCpuActivation(expert_capacity, width);
             }
             job.middle.reset(down_p.format, n);
-            job.gate.resize(std::size_t(n) * kWidth);
-            job.up.resize(std::size_t(n) * kWidth);
-            job.middle_bf16.resize(std::size_t(n) * kWidth);
+            job.gate.resize(std::size_t(n) * width);
+            job.up.resize(std::size_t(n) * width);
+            job.middle_bf16.resize(std::size_t(n) * width);
             job.first = first;
             for (int j = 0; j < n; ++j) { product_pairs[first + j] = job.pairs[std::size_t(j)]; }
             first += n;
@@ -768,8 +775,8 @@ struct ExpertMisses::Impl {
         parts.clear();
         for (const auto& job : cpu_experts) {
             const double cost = ExpertSplit::cpu_work(1.0, int(job.tokens.size()));
-            parts.push_back({kWidth, cost});
-            parts.push_back({kWidth, cost});
+            parts.push_back({width, cost});
+            parts.push_back({width, cost});
         }
         tasks = row_tasks(parts, pool->threads(), kRowQuantum);
         pool->run(
@@ -784,7 +791,7 @@ struct ExpertMisses::Impl {
                 const auto& x = is_up && own_up ? (job.every_token ? shared_up : job.input_up)
                                                 : (job.every_token ? shared : job.input);
                 ops::gguf_cpu_rows(w, x, task.begin, task.end, (is_up ? job.up : job.gate).data(),
-                                   kWidth, backend);
+                                   width, backend);
             },
             side, pin);
         const double rows_us =
@@ -802,22 +809,22 @@ struct ExpertMisses::Impl {
             [&](std::size_t index) {
                 const Piece& piece   = pieces[index];
                 auto& job            = cpu_experts[piece.job];
-                const std::size_t at = std::size_t(piece.token) * kWidth;
+                const std::size_t at = std::size_t(piece.token) * width;
                 if (!layer.expert_scales.empty()) {
                     const float* scale = layer.expert_scales.data() + 3 * std::size_t(job.expert);
-                    for (int i = 0; i < kWidth; ++i) {
+                    for (int i = 0; i < width; ++i) {
                         job.gate[at + i] *= scale[0];
                         job.up[at + i] *= scale[1];
                     }
                 }
-                ops::gguf_cpu_swiglu_bf16(job.gate.data() + at, job.up.data() + at, kWidth,
+                ops::gguf_cpu_swiglu_bf16(job.gate.data() + at, job.up.data() + at, width,
                                           job.middle_bf16.data() + at, backend);
-                job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, kWidth / 32);
+                job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, width / 32);
             },
             [] {}, pin);
         parts.clear();
         for (const auto& job : cpu_experts) {
-            parts.push_back({kHidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
+            parts.push_back({hidden, ExpertSplit::cpu_work(1.0, int(job.tokens.size()))});
         }
         tasks = row_tasks(parts, pool->threads(), kRowQuantum);
         pool->run(
@@ -828,12 +835,12 @@ struct ExpertMisses::Impl {
                 const ops::GgufCpuMatrix w{down_p.format, job.bytes[2], down_p.row_bytes,
                                            down_p.rows, down_p.k};
                 ops::gguf_cpu_rows(w, job.middle, task.begin, task.end,
-                                   products + std::size_t(job.first) * kHidden, kHidden, backend);
+                                   products + std::size_t(job.first) * hidden, hidden, backend);
                 if (!layer.expert_scales.empty()) {
                     const float scale = layer.expert_scales[3 * std::size_t(job.expert) + 2];
                     for (std::size_t t = 0; t < job.tokens.size(); ++t) {
                         for (int r = task.begin; r < task.end; ++r) {
-                            products[(std::size_t(job.first) + t) * kHidden + r] *= scale;
+                            products[(std::size_t(job.first) + t) * hidden + r] *= scale;
                         }
                     }
                 }
@@ -856,7 +863,7 @@ struct ExpertMisses::Impl {
         using Clock               = std::chrono::steady_clock;
         const auto started        = Clock::now();
         const int width           = layer.latent_width;
-        const auto pairs          = std::int32_t(tokens) * kTop;
+        const auto pairs          = std::int32_t(tokens) * int(layer.top);
         const auto* input         = static_cast<const std::uint8_t*>(rank.host_m->data());
         const auto* codes         = reinterpret_cast<const std::int8_t*>(input);
         const auto* ds            = reinterpret_cast<const std::uint16_t*>(
@@ -867,6 +874,7 @@ struct ExpertMisses::Impl {
         const auto& up_p          = layer.projections[1];
         const auto& down_p        = layer.projections[2];
         const bool own_up         = up_p.format != gate_p.format;
+        const int middle_width    = gate_p.rows; // each expert's middle, 640
         const int expert_capacity = std::max(int(narrow_tokens), int(ops::kGgufMoeVectorPairs));
         std::int32_t first        = 0;
         for (auto& job : cpu_experts) {
@@ -876,13 +884,13 @@ struct ExpertMisses::Impl {
             if (own_up && job.input_up.k() != width) {
                 job.input_up = ops::GgufCpuActivation(expert_capacity, width);
             }
-            if (job.middle.k() != kWidth) {
-                job.middle = ops::GgufCpuActivation(expert_capacity, kWidth);
+            if (job.middle.k() != middle_width) {
+                job.middle = ops::GgufCpuActivation(expert_capacity, middle_width);
             }
             job.middle.reset(down_p.format, n);
-            job.gate.resize(std::size_t(n) * kWidth);
-            job.up.resize(std::size_t(n) * kWidth);
-            job.middle_bf16.resize(std::size_t(n) * kWidth);
+            job.gate.resize(std::size_t(n) * middle_width);
+            job.up.resize(std::size_t(n) * middle_width);
+            job.middle_bf16.resize(std::size_t(n) * middle_width);
             job.first = first;
             for (int j = 0; j < n; ++j) { product_pairs[first + j] = job.pairs[std::size_t(j)]; }
             first += n;
@@ -899,8 +907,8 @@ struct ExpertMisses::Impl {
         parts.clear();
         for (const auto& job : cpu_experts) {
             const double cost = ExpertSplit::cpu_work(1.0, int(job.tokens.size()));
-            parts.push_back({kWidth, cost});
-            parts.push_back({kWidth, cost});
+            parts.push_back({middle_width, cost});
+            parts.push_back({middle_width, cost});
         }
         tasks = row_tasks(parts, pool->threads(), kRowQuantum);
         pool->run(
@@ -913,7 +921,7 @@ struct ExpertMisses::Impl {
                 const ops::GgufCpuMatrix w{p.format, job.bytes[is_up ? 1 : 0], p.row_bytes, p.rows,
                                            p.k};
                 ops::gguf_cpu_rows(w, is_up && own_up ? job.input_up : job.input, task.begin,
-                                   task.end, (is_up ? job.up : job.gate).data(), kWidth, backend);
+                                   task.end, (is_up ? job.up : job.gate).data(), middle_width, backend);
             },
             side, pin);
         const double rows_us =
@@ -932,18 +940,18 @@ struct ExpertMisses::Impl {
             [&](std::size_t index) {
                 const Piece& piece   = pieces[index];
                 auto& job            = cpu_experts[piece.job];
-                const std::size_t at = std::size_t(piece.token) * kWidth;
+                const std::size_t at = std::size_t(piece.token) * middle_width;
                 float* gate          = job.gate.data() + at;
                 float* up            = job.up.data() + at;
                 if (!layer.latent_scales.empty()) {
                     const float* scale = layer.latent_scales.data() + 3 * std::size_t(job.expert);
-                    for (int i = 0; i < kWidth; ++i) {
+                    for (int i = 0; i < middle_width; ++i) {
                         gate[i] = scale[0] * gate[i];
                         up[i]   = scale[1] * up[i];
                     }
                 }
-                ops::gguf_cpu_swiglu_bf16(gate, up, kWidth, job.middle_bf16.data() + at, backend);
-                job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, kWidth / 32);
+                ops::gguf_cpu_swiglu_bf16(gate, up, middle_width, job.middle_bf16.data() + at, backend);
+                job.middle.quantize_bf16(piece.token, job.middle_bf16.data() + at, 0, middle_width / 32);
             },
             [] {}, pin);
         parts.clear();
@@ -1081,7 +1089,7 @@ struct ExpertMisses::Impl {
         const auto* list       = static_cast<const std::int32_t*>(rank.host_missing->data());
         auto* tables           = static_cast<const void**>(rank.tables->data());
         auto* missing_ids      = static_cast<std::int32_t*>(rank.missing_ids->data());
-        const std::uint32_t pairs = tokens * kTop;
+        const std::uint32_t pairs = tokens * layer.top;
         ExpertSplit& split        = rank.split;
         // Requests of a rank come one at a time: a layer's request is posted only after the stage
         // two of the one before has run on the same stream, so both staging halves are free.
@@ -1200,7 +1208,7 @@ struct ExpertMisses::Impl {
                 for (std::uint32_t p = 0; p < pairs; ++p) {
                     if (ids[p] == job.expert) {
                         job.pairs.push_back(std::int32_t(p));
-                        job.tokens.push_back(std::int32_t(p / kTop));
+                        job.tokens.push_back(std::int32_t(p / layer.top));
                     }
                 }
                 cpu_pairs += job.pairs.size();
@@ -1338,12 +1346,16 @@ struct ExpertMisses::Impl {
         } else {
             keep_alive();
         }
-        const int pairs = tokens * kTop;
+        const int top   = int(layer.top);
+        const int pairs = tokens * top;
         // The CPU may take a share: its input reaches the host with the split.
         const bool cpu_input = rank.host_m && std::uint32_t(tokens) <= cpu_tokens &&
                                cpu_capable(layer) && !(wide && disk);
         // The CPU's input: the BF16 columns, or a latent layer's quantized pair inputs.
-        std::size_t input_bytes = std::size_t(tokens) * kHidden * 2;
+        if (ids.ne[0] != top) {
+            throw std::invalid_argument("expert misses: the routes differ from the layer's top-k");
+        }
+        std::size_t input_bytes = std::size_t(tokens) * std::size_t(layer.projections[2].rows) * 2;
         if (cpu_input && layer.latent_width > 0) {
             input_bytes = ops::moe_latent_gguf_input_bytes(pairs, layer.latent_width);
             if (m.dtype != DType::U8 || std::size_t(m.numel()) != input_bytes) {
@@ -1364,7 +1376,7 @@ struct ExpertMisses::Impl {
             static_cast<std::int32_t*>(rank.product_count->data()),
             static_cast<const uint4*>(m.data),
             cpu_input ? static_cast<uint4*>(rank.host_m->data()) : nullptr,
-            int(input_bytes / 16), rank.box, std::uint32_t(index), tokens,
+            int(input_bytes / 16), rank.box, std::uint32_t(index), tokens, top,
             int(options.tail_skip_rank),
             !wide, static_cast<std::uint32_t*>(rank.need->data()));
         CUDA_CHECK(cudaGetLastError());
@@ -1373,8 +1385,8 @@ struct ExpertMisses::Impl {
             rank.wide_tokens = std::uint32_t(tokens);
         }
         Call call;
-        call.cached_ids  = Tensor(rank.cached_ids.p, DType::I32, {kTop, tokens});
-        call.missing_ids = Tensor(rank.missing_device.p, DType::I32, {kTop, tokens});
+        call.cached_ids  = Tensor(rank.cached_ids.p, DType::I32, {top, tokens});
+        call.missing_ids = Tensor(rank.missing_device.p, DType::I32, {top, tokens});
         call.missing_banks = banks;
         auto* tables       = static_cast<const void* const*>(rank.tables->data());
         call.missing_banks.gate.experts = tables;
@@ -1421,7 +1433,7 @@ struct ExpertMisses::Impl {
         const std::uint32_t missing = static_cast<volatile std::uint32_t*>(rank.need->data())[1];
         if (missing == 0) { return 0; }
         const std::uint32_t tokens = rank.wide_tokens;
-        const std::uint32_t pairs  = tokens * kTop;
+        const std::uint32_t pairs  = tokens * layer.top;
         const auto* ids            = static_cast<const std::int32_t*>(rank.host_ids->data());
         const auto* list           = static_cast<const std::int32_t*>(rank.host_missing->data());
         auto* tables               = static_cast<const void**>(rank.tables->data());
@@ -1540,7 +1552,7 @@ struct ExpertMisses::Impl {
                     timed_megabytes = double(bytes) / 1e6;
                 }
                 CUDA_CHECK(cudaStreamWaitEvent(stream, rank.round_copied[h], 0));
-                stage(Tensor(round_device, DType::I32, {kTop, std::int32_t(tokens)}));
+                stage(Tensor(round_device, DType::I32, {std::int32_t(layer.top), std::int32_t(tokens)}));
                 CUDA_CHECK(cudaEventRecord(rank.round_free[h], stream));
             }
         };
@@ -1557,7 +1569,7 @@ struct ExpertMisses::Impl {
                 for (std::uint32_t p = 0; p < pairs; ++p) {
                     if (ids[p] == job.expert) {
                         job.pairs.push_back(std::int32_t(p));
-                        job.tokens.push_back(std::int32_t(p / kTop));
+                        job.tokens.push_back(std::int32_t(p / layer.top));
                     }
                 }
                 cpu_pairs += std::int32_t(job.pairs.size());

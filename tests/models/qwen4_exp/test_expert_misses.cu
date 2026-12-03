@@ -2,7 +2,8 @@
 // after the call's keep-alive has lapsed and the service has gone to sleep: eagerly, the host
 // waiting for the call (a prompt span's narrow chunk behind the span's attention and wide calls),
 // and replayed from a CUDA graph, only the device waiting. Without and with a CPU share. Every call
-// routes one token to ten uncached Q8_0 experts at Flash-Next's shapes; the service stages them (or
+// routes one token to ten uncached Q8_0 experts at Flash-Next's shapes (eight at Qwen4-35B-A3B's,
+// which a shorter pass also covers); the service stages them (or
 // the CPU computes its share) and releases the call, which must return within seconds. On Linux an
 // idle service and its CPU workers sleep: the process then uses almost no CPU time.
 //
@@ -70,7 +71,9 @@ using namespace ninfer::models::qwen4_exp;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
-constexpr int kHidden = 2560, kWidth = 640, kTop = 10, kExperts = 16;
+// The expert geometry under test (use_geometry): Qwen3.8-Flash-Next's or Qwen4-35B-A3B's.
+int kHidden = 2560, kWidth = 640, kTop = 10;
+constexpr int kExperts = 16;
 // The device stays busy this long before a call posts its request: past the call's keep-alive.
 constexpr auto kLate = kMissKeepAlive + 300ms;
 // A call that has not returned by then has lost its request.
@@ -147,6 +150,7 @@ struct Fixture {
         MissLayer layer;
         layer.rank    = 0;
         layer.experts = kExperts;
+        layer.top     = kTop;
         const std::array<int, 3> rows = {kWidth, kWidth, kHidden}, ks = {kHidden, kHidden, kWidth};
         for (std::size_t p = 0; p < 3; ++p) {
             auto& projection        = layer.projections[p];
@@ -172,10 +176,10 @@ struct Fixture {
         gate_table = DeviceBuffer(kExperts * sizeof(void*));
         gate_table.fill(0);
         layer.gate_table = static_cast<const void* const*>(gate_table.p);
-        std::array<std::int32_t, kTop> routed{};
+        std::vector<std::int32_t> routed(std::size_t(kTop), 0);
         for (int i = 0; i < kTop; ++i) { routed[std::size_t(i)] = i; }
-        ids = DeviceBuffer(sizeof(routed));
-        ids.copy_from_host(routed.data(), sizeof(routed));
+        ids = DeviceBuffer(routed.size() * 4);
+        ids.copy_from_host(routed.data(), routed.size() * 4);
         input = DeviceBuffer(kHidden * 2);
         input.fill(0);
         MissOptions options;
@@ -204,10 +208,10 @@ void check_served(const Fixture& f, const ExpertMisses::Call& call, const MissSt
     const auto computed   = after.computed - before.computed;
     const auto staged     = after.staged + after.mapped - before.staged - before.mapped;
     expect(after.requests == before.requests + 1, label + ": the request was served");
-    expect(computed == (cpu ? 5U : 0U), label + ": the CPU computed its share");
+    expect(computed == (cpu ? std::uint64_t(kTop / 2) : 0U), label + ": the CPU computed its share");
     expect(computed + staged == std::uint64_t(kTop), label + ": every missing expert was served");
-    std::array<std::int32_t, kTop> missing{};
-    CUDA_CHECK(cudaMemcpy(missing.data(), call.missing_ids.data, sizeof(missing),
+    std::vector<std::int32_t> missing(std::size_t(kTop), 0);
+    CUDA_CHECK(cudaMemcpy(missing.data(), call.missing_ids.data, missing.size() * 4,
                           cudaMemcpyDeviceToHost));
     std::uint64_t on_gpu = 0;
     for (int p = 0; p < kTop; ++p) {
@@ -279,9 +283,12 @@ struct DiskMode {
 // e's projection k is 1 + 3e + k), behind a staging of two experts a half: a wide call of 16
 // tokens routes all 16, none cached. Uniform: token j to experts j..j + 9 mod 16, ten pairs each.
 // Mixed: every token to experts 0..5 (16 pairs each) and four of experts 6..15 in turn (six or
-// seven pairs each).
+// seven pairs each). At Qwen4-35B-A3B's eight routes, 32 tokens: 16 pairs each, or 32 for
+// experts 0..5 and two of experts 6..15 in turn (six or seven pairs each).
 struct WideFixture {
-    static constexpr int kTokens = 16;
+    // Every expert of a plain call routes more pairs than the vector kernel takes: 16 tokens of
+    // ten routes, 32 of eight.
+    static inline int kTokens = 16;
     static constexpr int kHot    = 6; // mixed: the experts every token routes
     [[nodiscard]] static std::int32_t route(bool mixed, int token, int slot) {
         if (!mixed) { return (token + slot) % kExperts; }
@@ -307,6 +314,7 @@ struct WideFixture {
         MissLayer layer;
         layer.rank    = 0;
         layer.experts = kExperts;
+        layer.top     = kTop;
         const std::array<int, 3> rows = {kWidth, kWidth, kHidden}, ks = {kHidden, kHidden, kWidth};
         for (std::size_t p = 0; p < 3; ++p) {
             auto& projection        = layer.projections[p];
@@ -529,7 +537,7 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
            label + ": the CPU computed its share");
     f.misses->raise_failure();
 
-    // A narrow call after the wide one: token 0's ten experts, served by the service.
+    // A narrow call after the wide one: token 0's experts, served by the service.
     const Tensor one(f.ids.p, DType::I32, {kTop, 1});
     const Tensor one_m(f.input.p, DType::BF16, {kHidden, 1});
     const MissStats narrow_before = f.misses->stats();
@@ -542,12 +550,13 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
     const MissStats narrow_after = f.misses->stats();
     expect(!narrow.missing_banks.device_resident, label + ": a narrow call reads its banks as mapped");
     expect(narrow_after.requests == narrow_before.requests + 1, label + ": the narrow call was served");
-    expect(narrow_after.computed - narrow_before.computed == (cpu_share > 0 ? 5U : 0U),
+    expect(narrow_after.computed - narrow_before.computed ==
+               (cpu_share > 0 ? std::uint64_t(kTop / 2) : 0U),
            label + ": the CPU takes its share of the narrow call");
     // The GPU's share: the staged experts in device memory hold their bytes; the others are read
     // across the bus where they are.
-    std::array<std::int32_t, kTop> narrow_missing{};
-    CUDA_CHECK(cudaMemcpy(narrow_missing.data(), narrow.missing_ids.data, sizeof(narrow_missing),
+    std::vector<std::int32_t> narrow_missing(std::size_t(kTop), 0);
+    CUDA_CHECK(cudaMemcpy(narrow_missing.data(), narrow.missing_ids.data, narrow_missing.size() * 4,
                           cudaMemcpyDeviceToHost));
     std::uint64_t staged = 0;
     for (const std::int32_t e : narrow_missing) {
@@ -588,6 +597,15 @@ void idle_sleeps(const std::string& label) {
                            " s of CPU time in a second)");
 }
 #endif
+
+// Qwen3.8-Flash-Next's expert geometry (hidden 2560) or Qwen4-35B-A3B's (2048).
+void use_geometry(int hidden) {
+    const bool a3b         = hidden == 2048;
+    kHidden                = hidden;
+    kWidth                 = a3b ? 512 : 640;
+    kTop                   = a3b ? 8 : 10;
+    WideFixture::kTokens   = a3b ? 32 : 16;
+}
 
 int run() {
     int count = 0;
@@ -643,6 +661,20 @@ int run() {
                       copy_kernel);
         }
     }
+    // Qwen4-35B-A3B's geometry (hidden 2048, eight 512-wide experts a token): the narrow calls
+    // with and without the CPU share, and wide calls of host and disk experts.
+    use_geometry(2048);
+    for (const bool cpu : {false, true}) {
+        const std::string label = std::string("A3B, ") + (cpu ? "CPU share" : "GPU only");
+        Fixture f(device, cpu ? 0.5 : 0.0, true);
+        eager_late(f, stream, cpu, label + ", eager");
+        replay_late(f, stream, cpu, label + ", replayed");
+        wide_call(device, stream, cpu ? 0.5 : 0.0, false, label + ", wide", {}, true);
+        wide_call(device, stream, cpu ? 0.5 : 0.0, true, label + ", wide with few-pair experts", {},
+                  true);
+    }
+    wide_call(device, stream, 0.0, true, "A3B, disk, wide with few-pair experts",
+              DiskMode{true, false, false}, true);
     CUDA_CHECK(cudaStreamDestroy(stream));
     if (failures != 0) { return 1; }
     std::cout << "PASS qwen4_exp expert misses\n";

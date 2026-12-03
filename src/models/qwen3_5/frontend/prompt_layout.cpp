@@ -160,7 +160,7 @@ std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, s
 }
 
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
-                                   std::span<const Modality> media) {
+                                   std::span<const Modality> media, ReasoningLayout reasoning) {
     std::size_t role_at = std::string::npos;
     if (find_marker(output, kQwenStart, 0) == std::string::npos &&
         find_marker(output, kGemmaStart, 0) == std::string::npos) {
@@ -210,16 +210,16 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         result.messages.push_back({parsed, pos, header_end + 1, content_end, end, closed});
         if (parsed == ChatRole::Assistant) {
             result.execution_boundaries.push_back(header_end + 1);
-            constexpr std::string_view open = "<think>\n";
+            const std::string_view open  = reasoning_open(reasoning);
+            const std::string_view close = reasoning_close(reasoning);
             const auto body = source.substr(header_end + 1, content_end - header_end - 1);
             if (body.starts_with(open) &&
                 template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
                 result.execution_boundaries.push_back(header_end + 1 + open.size());
-                const auto reasoning_close = find_marker(
-                    output, kCanonicalReasoningCloseSerialization, header_end + 1 + open.size());
-                if (reasoning_close != std::string::npos && reasoning_close < content_end) {
-                    result.execution_boundaries.push_back(
-                        reasoning_close + kCanonicalReasoningCloseSerialization.size());
+                const auto reasoning_end =
+                    find_marker(output, close, header_end + 1 + open.size());
+                if (reasoning_end != std::string::npos && reasoning_end < content_end) {
+                    result.execution_boundaries.push_back(reasoning_end + close.size());
                 }
             }
             if (!closed && next == std::string::npos) {

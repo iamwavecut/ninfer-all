@@ -355,7 +355,7 @@ E4M3FN bytes followed immediately by its two little-endian binary16 scale bytes.
 `row_bytes = K + 2`, `payload_bytes = N * (K + 2)`, and row `n` starts at `n * row_bytes`.
 There is no padding between rows. Object alignment remains 256 bytes; an artifact part boundary
 may split a row. A row slice or gather copies complete row records without requantization.
-For the Flash-Next table `K=160`, each record is 162 bytes.
+For the Flash-Next table `K=160`, each record is 162 bytes; for Qwen4-35B-A3B's `K=128`, 130.
 
 ## 6. `gguf_blocks_v1`
 

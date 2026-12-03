@@ -1184,6 +1184,10 @@ int run_test() {
                               requests[c].execution.requested_output_tokens,
                           label + " consumes exactly its output budget");
                 }
+                // A structured request decodes a step without drafts while its grammar masks take
+                // longer than a verification hides (runtime::kSpeculativeMaskSeconds, wall-clock
+                // time), so its widths, and its tokens at a near tie, repeat only on a host whose
+                // CPUs other work does not hold.
                 const auto repeated = engine.generate(engine.prepare(prompt()), requests[c]);
                 check(repeated.generated_token_ids == result.generated_token_ids &&
                           repeated.content == result.content &&

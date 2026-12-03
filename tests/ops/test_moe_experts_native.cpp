@@ -1,4 +1,6 @@
-// Native Flash-Next experts against independently decoded stored words and complete FP64 math.
+// Native experts against independently decoded stored words and complete FP64 math, at
+// Qwen3.8-Flash-Next's geometry (hidden 2560, experts 640 wide, ten of 512 a token) and
+// Qwen4-35B-A3B's (2048, 512, eight of 256).
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/qtype.h"
@@ -19,7 +21,11 @@
 
 namespace {
 using namespace ninfer;
-constexpr int H = 2560, I = 640, TOP = 10, E = 512, DISTINCT = 3;
+int H = 2560, I = 640, TOP = 10, E = 512;
+constexpr int DISTINCT = 3;
+void use_geometry(int hidden, int width, int top, int experts) {
+    H = hidden, I = width, TOP = top, E = experts;
+}
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
@@ -186,7 +192,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 for (int c = 0; c < H; ++c) { x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]); }
                 shared[t] = t == 0 ? 0 : 0.1f + (t % 7) * 0.1f;
                 for (int slot = 0; slot < TOP; ++slot) {
-                    const int e = t == 0 && slot == 0 ? 511 : (t * 13 + slot * 51) % E;
+                    const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
                     ids[t * TOP + slot] = e;
                     weights[t * TOP + slot] = float(slot + 1) / 55;
                     for (int c = 0; c < H; ++c) {
@@ -212,7 +218,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                     require(rejected, "native expert accepted an unsupported bank contract");
                 };
                 auto invalid = banks;
-                invalid.experts = 9; refused(invalid);
+                invalid.experts = TOP - 1; refused(invalid); // fewer experts than a token routes
                 invalid = banks; invalid.gate.format = QType::GGUF_Q2_0; refused(invalid);
                 invalid = banks; invalid.shared_down.experts = nullptr; refused(invalid);
                 invalid = banks; invalid.up.format = QType::BF16;
@@ -263,7 +269,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
             }
             const double relative = std::sqrt(error / std::max(norm, 1e-30));
             const double gross = largest / std::max(peak, 1e-15);
-            std::cout << "native gu=" << int(gu) << " down=" << int(d) << " panel=" << panel
+            std::cout << "native H=" << H << " gu=" << int(gu) << " down=" << int(d) << " panel=" << panel
                       << " mixed=" << mixed << " a8=" << a8 << " T=" << tokens << " relative_l2=" << relative
                       << " max_over_peak=" << gross << '\n';
             require(relative < (a8 ? 0.04 : 0.001) && gross < (a8 ? 0.16 : 0.004),
@@ -309,7 +315,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                     }
                     const double part_relative = std::sqrt(part_error / std::max(part_norm, 1e-30));
                     const double part_gross = part_largest / std::max(part_peak, 1e-15);
-                    std::cout << "native parts none=" << none << " T=" << tokens << " a8=" << a8
+                    std::cout << "native H=" << H << " parts none=" << none << " T=" << tokens << " a8=" << a8
                               << " panel=" << panel << " relative_l2=" << part_relative
                               << " max_over_peak=" << part_gross << '\n';
                     require(part_relative < (a8 ? 0.04 : 0.001) && part_gross < (a8 ? 0.16 : 0.004),
@@ -336,6 +342,15 @@ int main() try {
     run(QType::BF16, QType::BF16, false);
     run(QType::Q2_G64_FP16, QType::Q2_G64_FP16, false, true);
     run(QType::Q2_G64_FP16, QType::Q2_G64_FP16, true, true);
+    run(QType::BF16, QType::BF16, false, true);
+    use_geometry(2048, 512, 8, 256);
+    for (bool panel : {false, true}) {
+        run(QType::Q4_G64_FP16, QType::Q5_G64_FP16, panel);
+        run(QType::Q8_G32_FP16, QType::Q8_G32_FP16, panel);
+        run(QType::Q2_G64_FP16, QType::Q2_G64_FP16, panel, true);
+    }
+    run(QType::Q6_G64_FP16, QType::Q6_G64_FP16, true);
+    run(QType::BF16, QType::BF16, false);
     run(QType::BF16, QType::BF16, false, true);
     std::cout << "NATIVE_EXPERTS_PASS\n";
     return 0;

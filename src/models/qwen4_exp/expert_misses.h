@@ -51,6 +51,9 @@ namespace ninfer::models::qwen4_exp {
 struct MissLayer {
     std::size_t rank   = 0;
     std::size_t experts = 0;
+    // The experts each token selects, its routes' rows: 10 (Qwen3.8-Flash-Next) or 8
+    // (Qwen4-35B-A3B). The hidden width is the down projection's rows.
+    std::uint32_t top  = 0;
     struct Projection {
         QType format              = QType::GGUF_Q2_0;
         std::int64_t row_bytes    = 0;
@@ -151,7 +154,7 @@ public:
         std::int32_t max_products    = 0;
     };
     // Enqueued on `stream` (capturable when narrow): splits `ids` of `tokens` tokens and, for a
-    // narrow call, posts the missing experts. `m` is the layer's BF16 input [2560, tokens], or a
+    // narrow call, posts the missing experts. `m` is the layer's BF16 input [hidden, tokens], or a
     // latent layer's quantized pair inputs (U8, ops::moe_latent_gguf_input_bytes), copied to the
     // host when the CPU takes a share. A wide call's missing_banks are device-resident.
     [[nodiscard]] Call begin(std::size_t layer, const Tensor& ids, const Tensor& m,

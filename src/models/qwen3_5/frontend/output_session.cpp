@@ -162,13 +162,21 @@ consteval std::array<std::size_t, Size> make_prefix_failure_table(std::string_vi
     return failure;
 }
 
+// The end of a prompt-opened reasoning block in the model's output, where the history the
+// template renders gains an execution boundary: the canonical close serialization, or the model's
+// close token where that token alone closes the reasoning (Qwen4's compact layout, DeepSeek's).
 struct PrefixExecutionTracker {
     static constexpr std::string_view kBoundary = fi::kCanonicalReasoningCloseSerialization;
     static constexpr auto kFailure = make_prefix_failure_table<kBoundary.size()>(kBoundary);
 
     // Returns the byte offset immediately after the first completed boundary in this token.
-    [[nodiscard]] std::optional<std::size_t> feed(std::string_view bytes) noexcept {
+    [[nodiscard]] std::optional<std::size_t> feed(TokenId token, std::string_view bytes) noexcept {
         if (!tracking) { return std::nullopt; }
+        if (close_token) {
+            if (token != *close_token) { return std::nullopt; }
+            tracking = false;
+            return bytes.size();
+        }
         for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
             const char byte = bytes[offset];
             while (matched != 0 && byte != kBoundary[matched]) { matched = kFailure[matched - 1U]; }
@@ -183,6 +191,7 @@ struct PrefixExecutionTracker {
 
     std::size_t matched = 0;
     bool tracking       = false;
+    std::optional<TokenId> close_token;
 };
 
 // A content token's logprob record, held until the content channel publishes the token's first
@@ -678,7 +687,7 @@ public:
          std::shared_ptr<const fi::GemmaMarkers> gemma_,
          std::shared_ptr<const fi::FlintMarkers> flint_,
          std::shared_ptr<const fi::DeepSeekMarkers> deepseek_,
-         std::shared_ptr<const fi::InklingMarkers> inkling_)
+         std::shared_ptr<const fi::InklingMarkers> inkling_, std::optional<TokenId> compact_close)
         : gemma(output.raw ? nullptr : std::move(gemma_)),
           flint(output.raw ? nullptr : std::move(flint_)),
           deepseek(output.raw ? nullptr : std::move(deepseek_)),
@@ -699,8 +708,14 @@ public:
         early_close_available     = thinking.early_close_available;
         answer_now                = thinking.answer_now;
         state.in_reasoning        = split_reasoning;
-        prefix_execution.tracking = starts_in_reasoning;
-        started_in_reasoning      = starts_in_reasoning;
+        if (deepseek && deepseek->think_close >= 0) {
+            close_token = deepseek->think_close;
+        } else if (!output.raw) {
+            close_token = compact_close;
+        }
+        prefix_execution.tracking    = starts_in_reasoning;
+        prefix_execution.close_token = close_token;
+        started_in_reasoning         = starts_in_reasoning;
         semantic.budget           = thinking.effective_budget.has_value()
                                         ? thinking.effective_budget
                                         : thinking.budget;
@@ -762,6 +777,16 @@ public:
     // request declared tools).
     std::shared_ptr<const fi::DeepSeekMarkers> deepseek;
     std::optional<fi::DeepSeekToolCallDecoder> deepseek_tools;
+    // The close token of a prompt-opened reasoning block that closes it whatever follows it:
+    // DeepSeek's </think>, or Qwen4's where the template writes the answer right after it (its
+    // compact layout). Empty for Qwen3.5's spaced layout, where only a line break after the
+    // marker confirms it.
+    std::optional<TokenId> close_token;
+
+    // Whether `token` is that close token.
+    [[nodiscard]] bool closes_reasoning(TokenId token) const noexcept {
+        return close_token && token == *close_token;
+    }
     // Inkling's dialect: the model writes every block's header itself, its thinking blocks are
     // reasoning, its text blocks content, and its JSON calls go into the content as
     // `<|content_invoke_tool_json|>JSON<|end_message|>` for inkling_tools (present when the
@@ -1109,12 +1134,12 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::FlintMarkers> flint,
     std::shared_ptr<const frontend::DeepSeekMarkers> deepseek,
     std::shared_ptr<const frontend::InklingMarkers> inkling,
-    std::shared_ptr<const text::BadWordsFilter> bad_words)
+    std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(gemma), std::move(flint), std::move(deepseek),
-                                   std::move(inkling))) {
+                                   std::move(inkling), compact_close)) {
     impl_->grammar = std::move(grammar);
     // Banned words alone leave the output's structure as it is without them.
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
@@ -1215,7 +1240,7 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
         const TokenId token                = tokens[index];
         const fi::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
 
-        if (const auto boundary = impl_->preview_prefix_execution.feed(decoded.bytes);
+        if (const auto boundary = impl_->preview_prefix_execution.feed(token, decoded.bytes);
             boundary && *boundary == decoded.bytes.size()) {
             impl_->preview_execution_split_after = count;
         }
@@ -1232,11 +1257,12 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             if (impl_->thinking_body(token)) { ++impl_->preview_semantic.model_thinking_tokens; }
         }
         SemanticThinkingState& thinking = impl_->preview_semantic;
-        // DeepSeek's </think> token closes its reasoning whatever follows it; a line break after
-        // it is what closes the channel for the scans, and the content's leading break is dropped.
-        const bool deepseek_close = impl_->deepseek && token == impl_->deepseek->think_close;
+        // DeepSeek's and compact Qwen4's </think> token closes the reasoning whatever follows it;
+        // a line break after it is what closes the channel for the scans, and the content's
+        // leading break is dropped.
+        const bool token_close = impl_->closes_reasoning(token);
         const std::string_view thinking_bytes =
-            deepseek_close ? std::string_view("</think>\n") : decoded.bytes;
+            token_close ? std::string_view("</think>\n") : decoded.bytes;
         if (thinking.in_reasoning) {
             const bool held = holds_semantic_close(thinking);
             if (held) {
@@ -1319,7 +1345,7 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
                 append_words(bytes, thinking.loop_partial, thinking.loop_round);
                 append_tail(bytes, thinking.loop_tail);
             }
-        } else if (deepseek_close && impl_->preview_state.in_reasoning) {
+        } else if (token_close && impl_->preview_state.in_reasoning) {
             bytes = thinking_bytes;
         } else if (impl_->flint) {
             const fi::FlintMarkers& markers = *impl_->flint;
@@ -1809,7 +1835,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const TokenId token                = tokens[index];
         const fi::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
-        if (const auto boundary = impl_->preview_prefix_execution.feed(decoded.bytes);
+        if (const auto boundary = impl_->preview_prefix_execution.feed(token, decoded.bytes);
             boundary && *boundary == decoded.bytes.size()) {
             impl_->preview_execution_split_after = static_cast<std::uint32_t>(index + 1U);
         }
@@ -1841,16 +1867,17 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
             count_fed_token(impl_->preview_state);
             continue;
         }
-        // DeepSeek's </think> token closes its reasoning whatever follows it, as in its own output.
-        const bool deepseek_close = impl_->deepseek && token == impl_->deepseek->think_close;
+        // DeepSeek's and compact Qwen4's </think> token closes the reasoning whatever follows it,
+        // as in the model's own output.
+        const bool token_close = impl_->closes_reasoning(token);
         const std::string_view thinking_bytes =
-            deepseek_close ? std::string_view("</think>\n") : decoded.bytes;
+            token_close ? std::string_view("</think>\n") : decoded.bytes;
         feed_semantic_thinking(impl_->preview_semantic, thinking_bytes);
-        const bool shown_close = deepseek_close && impl_->preview_state.in_reasoning;
+        const bool shown_close = token_close && impl_->preview_state.in_reasoning;
         const std::string_view presentation_bytes =
             shown_close ? thinking_bytes
-            : deepseek_close || (!impl_->preserve_special && decoded.special) ? std::string_view{}
-                                                                              : decoded.bytes;
+            : token_close || (!impl_->preserve_special && decoded.special) ? std::string_view{}
+                                                                           : decoded.bytes;
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->tool_guard, impl_->preview_output,
                          static_cast<std::uint32_t>(index + 1), nullptr);

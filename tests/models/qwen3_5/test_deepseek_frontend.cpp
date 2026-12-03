@@ -627,10 +627,15 @@ void test_prompt_and_output() {
         expect(control.size() > 1 && control.back() == kThinkCloseId &&
                    frontend.thinking_control_token_count() == control.size(),
                "the control span ends with the </think> token");
+        expect(!session.reasoning_closed(), "the reasoning is open before the control span");
         const auto forced = session.preview_control(control, 1022);
         expect(forced.accepted_tokens == control.size() && !forced.finished(),
                "the control span is accepted whole");
         commit();
+        // The </think> token ends the reasoning: the history's execution boundary follows it, and
+        // the session reports the close (post-thinking sampling starts there).
+        expect(forced.prefix_execution_split_after == control.size() && session.reasoning_closed(),
+               "the control span's </think> token closes the reasoning");
         std::vector<ninfer::TokenId> answer = bytes("Hello!");
         answer.push_back(kEosId);
         (void)session.preview_model(answer, 512, ninfer::FinishReason::OutputLimit);

@@ -116,9 +116,9 @@ def nvidia_q8_ngram_source(store: SafetensorsSource, descriptor: dict) -> Logica
     if len(scales) != 1:
         raise ValueError("NVIDIA PLE requires exactly one ngram_embedding.weight_scale")
     info = store.describe(scales[0])
-    if info.dtype != "BF16" or info.shape != (1,):
-        raise ValueError("NVIDIA PLE weight_scale must be one BF16 value")
-    scale = float(store.read_flat(scales[0]).float()[0])
+    if info.dtype not in ("BF16", "F32") or info.shape not in ((), (1,)):
+        raise ValueError("NVIDIA PLE weight_scale must be one BF16 or F32 scalar value")
+    scale = float(store.read_flat(scales[0]).float().reshape(-1)[0])
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("NVIDIA PLE weight_scale must be finite and positive")
     width = descriptor["row_width"]
