@@ -44,9 +44,9 @@ Changes to the file take effect after restarting NInfer:
 ```
 
 Omitted thinking and effort options use the selected template's defaults. `--no-thinking` or
-`--reasoning-effort none` requests disabled thinking; other effort values cannot be combined with
+`--reasoning-effort none` (alias `off`) requests disabled thinking; other effort values cannot be combined with
 `--no-thinking`. The template interprets the selected effort; a value the template rejects renders
-as the nearest one it accepts (see [serving](serving.md)). `--greedy` selects exact argmax
+as the nearest one it accepts, and `none`/`off` maps to whichever disable keyword the template expects (see [serving](serving.md)). `--greedy` selects exact argmax
 decoding independently.
 
 `--thinking-budget N` places a positive upper bound on accepted model-origin tokens while the
@@ -433,7 +433,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--no-thinking` | disable thinking | template default |
 | `--thinking-budget N` | positive model-origin thinking-token cap; omitted means unlimited | unset |
 | `--reasoning-loop off\|stop\|conclude` | end the reply or close the thinking when it keeps repeating itself | `off` |
-| `--reasoning-effort none\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template | template default |
+| `--reasoning-effort none\|off\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template (`off` aliases `none`) | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--post-thinking` | sample the answer with the post-thinking preset (temperature `0.2`) from the token after the reasoning block closes | off |
 | `--post-thinking-temperature F`, `--post-thinking-top-p F`, `--post-thinking-top-k N` | post-thinking overrides; each implies `--post-thinking` | preset |

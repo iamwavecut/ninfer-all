@@ -1517,7 +1517,9 @@ and a request for a value the template rejects renders with the nearest accepted
 rounding up: on Qwen3.8, `high` and `max` render as `xhigh` and `minimal` as `low`, so clients such
 as Claude Code that send `high` work against it, while a template that accepts `high` receives it.
 This applies to every endpoint, `chat_template_kwargs.reasoning_effort`,
-`--default-reasoning-effort` and the CLI's `--reasoning-effort`. The values are tried on a
+`--default-reasoning-effort` and the CLI's `--reasoning-effort`. `off` is accepted as an alias for
+`none` (disabling thinking), and both map to whichever disable keyword the template accepts (`none`,
+`off`, or omitting `reasoning_effort` with `enable_thinking=false`). The values are tried on a
 one-message chat; a template that rejects every value, or cannot render that chat at all (one that
 requires a system message, for example), keeps the request's value and its error. Request logs
 record the effort the client asked for.
@@ -2826,7 +2828,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--lenient-image-detail` | read an OpenAI image `detail` other than `auto`, `low` or `high` as `auto` instead of failing with `image_detail_not_supported`, for clients that send values NInfer does not know (see [image detail](#image-detail)) | off |
 | `--thinking-budget-message TEXT` | message a thinking-enabled request receives at its thinking budget instead of the built-in notice; the canonical `</think>` close is appended when missing | built-in |
 | `--reasoning-loop off\|stop\|conclude` | reasoning-loop guard for thinking-enabled requests: end the reply or close the thinking when it keeps repeating itself (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
-| `--default-reasoning-effort E` | effort for requests that name none: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` | unset |
+| `--default-reasoning-effort E` | effort for requests that name none: `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` | unset |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--vision-residency resident\|overlay\|cpu` | `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next keeps its tower resident | `resident` |
 | `--vision-cpu` | `--vision` with `--vision-residency cpu` | off |

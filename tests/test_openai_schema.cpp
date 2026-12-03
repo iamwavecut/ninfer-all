@@ -712,6 +712,12 @@ int test_tools() {
             resolve_prompt_semantics(parse(plain).generation, effort_server);
         failures += check(explicit_effort.reasoning_effort == ninfer::ReasoningEffort::High,
                           "a request effort overrides the server default effort");
+        plain["reasoning_effort"] = "off";
+        const ResolvedPromptSemantics off_effort =
+            resolve_prompt_semantics(parse(plain).generation, effort_server);
+        failures += check(off_effort.enable_thinking == false &&
+                              off_effort.reasoning_effort == ninfer::ReasoningEffort::None,
+                          "reasoning_effort='off' aliases 'none' and disables thinking");
         plain.erase("reasoning_effort");
         plain["enable_thinking"] = false;
         const ResolvedPromptSemantics disabled =

@@ -1262,7 +1262,7 @@ private:
 
     void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
                        std::optional<GenerationTimingObservation> timing = std::nullopt) {
-        apply_post_thinking_sampling(*request);
+        sync_request_sampling(*request);
         if (output.empty() && !timing) { return; }
         const bool streaming = request->consumer_mode == OutputConsumerMode::Streaming;
         {
@@ -1278,20 +1278,35 @@ private:
         if (streaming) { request->cv.notify_one(); }
     }
 
-    // Every commit ends here, whether the model or a thinking-budget control closed the reasoning
-    // block, so the lane switches before its next round samples.
-    void apply_post_thinking_sampling(Request& request) {
-        if (request.post_thinking_applied || !request.options.execution.post_thinking_sampling ||
-            !request.sequence || !request.output.reasoning_closed()) {
+    // Every commit and sequence admission ends here so the lane switches sampling on reasoning
+    // close and exempts open tool-call bodies from presence/frequency penalties before the next
+    // round samples.
+    void sync_request_sampling(Request& request) {
+        if (!request.sequence) { return; }
+        const ResolvedExecutionOptions& exec = request.options.execution;
+        const bool post_thinking =
+            request.post_thinking_applied ||
+            (exec.post_thinking_sampling && request.output.reasoning_closed());
+        const bool exempt = request.output.in_tool_call();
+        if (post_thinking == request.post_thinking_applied &&
+            exempt == request.tool_penalty_exempt) {
             return;
         }
-        instance_.program->update_sampling(*request.sequence,
-                                           *request.options.execution.post_thinking_sampling);
-        request.post_thinking_applied = true;
-        if (request.requeue) {
-            request.requeue->post_thinking_at =
-                static_cast<std::uint32_t>(request.generated.size());
+        ResolvedSamplingParameters effective =
+            post_thinking ? *exec.post_thinking_sampling : exec.sampling;
+        if (exempt) {
+            effective.presence_penalty  = 0.0F;
+            effective.frequency_penalty = 0.0F;
         }
+        instance_.program->update_sampling(*request.sequence, effective);
+        if (post_thinking && !request.post_thinking_applied) {
+            request.post_thinking_applied = true;
+            if (request.requeue) {
+                request.requeue->post_thinking_at =
+                    static_cast<std::uint32_t>(request.generated.size());
+            }
+        }
+        request.tool_penalty_exempt = exempt;
     }
 
     void publish_prompt_progress(const std::shared_ptr<Request>& request) {
@@ -1611,6 +1626,7 @@ private:
                 ? target - std::min(target, words.post_thinking_at.value_or(target))
                 : target;
         request->post_thinking_applied = post_thinking;
+        request->tool_penalty_exempt   = false;
         if (!post_thinking) { words.post_thinking_at.reset(); }
 
         request->prompt = instance_.frontend.continue_prompt(words.prompt, request->generated,
@@ -2849,6 +2865,8 @@ private:
                     resources_.adopt(*instance_.program, std::move(activation));
                     consecutive_context_cache_exhaustions_.store(0, std::memory_order_relaxed);
                     request->sequence.emplace(sequence);
+                    request->tool_penalty_exempt = false;
+                    sync_request_sampling(*request);
                     request->budget.emplace(std::move(control.budget));
                     request->lane.emplace(control.destination);
                     request->remaining_service_work      = control.summary.service_work_quanta;

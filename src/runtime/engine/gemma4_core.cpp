@@ -605,6 +605,7 @@ struct Gemma4Core::Impl {
         std::uint32_t position                   = 0;
         std::uint32_t slot                       = 0;
         bool counts                              = false;
+        bool exempt_penalties                    = false;
         bool logprobs                            = false;
         const std::uint32_t* mask                = nullptr; // a grammar's next-token mask
         // The typed readout's token ids, on a request's first generated token only.
@@ -1741,8 +1742,10 @@ struct Gemma4Core::Impl {
             config.top_k             = row.params->top_k;
             config.top_p             = row.params->top_p;
             config.min_p             = row.params->min_p;
-            config.presence_penalty  = row.params->presence_penalty;
-            config.frequency_penalty = row.params->frequency_penalty;
+            config.presence_penalty =
+                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+            config.frequency_penalty =
+                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
             config.seed              = row.params->seed;
             config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
                                                           : ops::kSampleDrawInverseCdf;
@@ -1871,10 +1874,11 @@ struct Gemma4Core::Impl {
             r.post_thinking = true;
         }
         return SampleRow{.params = r.post_thinking ? &*exec.post_thinking_sampling : &exec.sampling,
-                         .position = r.position,
-                         .slot     = r.slot,
-                         .counts   = r.penalties,
-                         .logprobs = exec.logprobs,
+                         .position         = r.position,
+                         .slot             = r.slot,
+                         .counts           = r.penalties,
+                         .exempt_penalties = r.output.in_tool_call(),
+                         .logprobs         = exec.logprobs,
                          .mask     = r.mask ? r.mask->masks() : nullptr,
                          .readout  = exec.logprobs && !exec.readout_tokens.empty() &&
                                              r.first_token == Clock::time_point{}
@@ -2937,8 +2941,10 @@ struct Gemma4Core::Impl {
             config.top_k             = row.params->top_k;
             config.top_p             = row.params->top_p;
             config.min_p             = row.params->min_p;
-            config.presence_penalty  = row.params->presence_penalty;
-            config.frequency_penalty = row.params->frequency_penalty;
+            config.presence_penalty =
+                row.exempt_penalties ? 0.0F : row.params->presence_penalty;
+            config.frequency_penalty =
+                row.exempt_penalties ? 0.0F : row.params->frequency_penalty;
             config.seed              = row.params->seed;
             config.draw              = row.params->gumbel ? ops::kSampleDrawGumbel
                                                           : ops::kSampleDrawInverseCdf;

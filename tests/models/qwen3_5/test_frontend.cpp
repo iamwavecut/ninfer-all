@@ -1483,6 +1483,29 @@ int test_reasoning_effort_substitution() {
             sparse.render(question).text.ends_with("[unset]"),
         "a rejected effort did not render as the nearest accepted one");
 
+    // Qwen4-style template: accepts ('xhigh', 'high', 'low', 'off') and raises on 'none'.
+    // ReasoningEffort::None, chat_template_kwargs.reasoning_effort='off', and enable_thinking=false
+    // must all map cleanly to 'off' without raising.
+    const auto qwen4_style = fi::CompiledChatTemplate::resolve(
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', "
+        "'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- set effort = 'off' if enable_thinking is defined and not enable_thinking else "
+        "(reasoning_effort if reasoning_effort is not none else 'high') -%}"
+        "<|im_start|>system\nReasoning effort is set to {{ effort }}.<|im_end|>\n"
+        "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n<|im_start|>assistant\n");
+    failures += check(
+        effort_is(rendered_effort(qwen4_style, ReasoningEffort::None), "off") &&
+            effort_is(qwen4_style.render(question, {.chat_template_kwargs_json =
+                                                        R"({"reasoning_effort":"off"})"})
+                          .text,
+                      "off") &&
+            effort_is(qwen4_style.render(question, {.enable_thinking = false}).text, "off") &&
+            effort_is(rendered_effort(qwen4_style, ReasoningEffort::Medium), "high"),
+        "Qwen4-style template did not map none/off and nearest efforts cleanly");
+
     // A template that cannot render the probe (a lone user message) reveals nothing about its
     // efforts, so none is substituted: an effort it rejects keeps the request's value and raises,
     // where a probed template would have rendered the nearest accepted one.
@@ -4954,5 +4977,101 @@ int main() {
     failures += test_gemma_media_layout();
     failures += test_gemma_forced_tool_call();
     failures += test_gemma_reasoning_loop_guard();
+    // Stop-string guard inside open tool calls, in_tool_call() state tracking, and special
+    // <tool_call>/</tool_call> wrapper preservation.
+    {
+        auto res = resources();
+        auto tok = nlohmann::json::parse(res.tokenizer_json);
+        // Mark <tool_call> and </tool_call> as special:true added tokens (Qwen4 tokenizer layout).
+        const int open_id  = 300;
+        const int close_id = 301;
+        tok["added_tokens"].push_back({{"id", open_id},
+                                       {"content", "<tool_call>"},
+                                       {"single_word", false},
+                                       {"lstrip", false},
+                                       {"rstrip", false},
+                                       {"normalized", false},
+                                       {"special", true}});
+        tok["added_tokens"].push_back({{"id", close_id},
+                                       {"content", "</tool_call>"},
+                                       {"single_word", false},
+                                       {"lstrip", false},
+                                       {"rstrip", false},
+                                       {"normalized", false},
+                                       {"special", true}});
+        res.tokenizer_json        = tok.dump();
+        const Frontend special_fe = make_frontend(res);
+
+        ninfer::ChatMessage msg;
+        msg.role = ninfer::ChatRole::User;
+        msg.parts.push_back(
+            ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "run", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(msg);
+        input.options.enable_thinking = false;
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"body":{"type":"string"}},"required":["body"]}}})");
+        auto prompt = special_fe.prepare(std::move(input));
+
+        // Caller stop string "STOP" appears inside the tool call body AND after </tool_call>.
+        // Must NOT trigger inside the open call; MUST trigger after </tool_call>.
+        ninfer::StopPolicy stops;
+        stops.strings.push_back(ninfer::StopString{.text = "STOP"});
+        auto session = special_fe.make_output_session(
+            prompt, stops, ninfer::OutputOptions{.tool_name_max_length = 64});
+        failures += check(!session.in_tool_call(),
+                          "unforced session started with in_tool_call() == true");
+
+        const auto part1_prefix = fixture_tokens("Intro ");
+        std::vector<ninfer::TokenId> round1 = part1_prefix;
+        round1.push_back(open_id);
+        const auto part1_body =
+            fixture_tokens("\n<function=Write>\n<parameter=body>\nhello STOP world\n</parameter>");
+        round1.insert(round1.end(), part1_body.begin(), part1_body.end());
+        const auto d1 = session.preview_model(round1, 128, ninfer::FinishReason::OutputLimit);
+        failures += check(!d1.finished() && d1.accepted_tokens == round1.size(),
+                          "caller stop string inside open <tool_call> prematurely ended generation");
+        (void)session.commit_preview();
+        failures += check(session.in_tool_call(),
+                          "in_tool_call() was false while inside an open <tool_call>");
+
+        std::vector<ninfer::TokenId> round2 = fixture_tokens("\n</function>\n");
+        round2.push_back(close_id);
+        const auto d2 = session.preview_model(round2, 64, ninfer::FinishReason::OutputLimit);
+        failures += check(!d2.finished() && d2.accepted_tokens == round2.size(),
+                          "closing </tool_call> did not complete cleanly");
+        (void)session.commit_preview();
+        failures += check(!session.in_tool_call(),
+                          "in_tool_call() remained true after </tool_call> closed");
+
+        const auto round3 = fixture_tokens(" after STOP tail");
+        const auto d3 = session.preview_model(round3, 64, ninfer::FinishReason::OutputLimit);
+        failures += check(d3.finish_reason == ninfer::FinishReason::StopString,
+                          "caller stop string after </tool_call> did not trigger stop");
+        (void)session.commit_preview();
+        const auto calls = session.take_tool_calls();
+        failures += check(calls.size() == 1 && calls.front().name == "Write" &&
+                              nlohmann::json::parse(calls.front().arguments_json).at("body") ==
+                                  "hello STOP world",
+                          "special <tool_call>/</tool_call> or guarded body was not parsed intact");
+
+        // Quoted `<tool_call>` inside Markdown inline code must NOT open in_tool_call or hide STOP.
+        ninfer::PromptInput md_input;
+        md_input.messages.push_back(msg);
+        md_input.options.enable_thinking = false;
+        md_input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"body":{"type":"string"}}}}})");
+        auto md_prompt  = special_fe.prepare(std::move(md_input));
+        auto md_session = special_fe.make_output_session(
+            md_prompt, stops, ninfer::OutputOptions{.tool_name_max_length = 64});
+        const auto md_tokens = fixture_tokens("Use `<tool_call>` then STOP here");
+        const auto md_dec =
+            md_session.preview_model(md_tokens, 64, ninfer::FinishReason::OutputLimit);
+        failures += check(md_dec.finish_reason == ninfer::FinishReason::StopString,
+                          "quoted <tool_call> in Markdown code suppressed caller stop string");
+        (void)md_session.commit_preview();
+        failures += check(!md_session.in_tool_call(),
+                          "quoted <tool_call> in Markdown code set in_tool_call() == true");
+    }
     return failures == 0 ? 0 : 1;
 }

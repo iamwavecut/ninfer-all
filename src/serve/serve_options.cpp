@@ -657,7 +657,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                thinking repeats whole passages; stop ends the\n"
            "                                reply as length, conclude closes the thinking\n"
            "                                and lets the model answer (default off)\n"
-           "  --default-reasoning-effort E  none, minimal, low, medium, high, xhigh or max\n"
+           "  --default-reasoning-effort E  none, off, minimal, low, medium, high, xhigh or max\n"
            "                                for requests that set no effort and keep\n"
            "                                thinking on\n"
            "\n"
@@ -1504,8 +1504,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             const std::string value = require_value("--default-reasoning-effort");
             const auto effort       = parse_requested_reasoning_effort(value);
             if (!effort) {
-                throw std::invalid_argument("--default-reasoning-effort must be none, minimal, low, "
-                                            "medium, high, xhigh, or max");
+                throw std::invalid_argument("--default-reasoning-effort must be none, off, "
+                                            "minimal, low, medium, high, xhigh, or max");
             }
             options.default_reasoning_effort = *effort;
             continue;
