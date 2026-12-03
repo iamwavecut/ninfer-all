@@ -176,13 +176,19 @@ constexpr unsigned long kDxgEnumAdapters3        = _IOWR(0x47, 0x3e, DxgEnumAdap
 constexpr unsigned long kDxgQueryVideoMemoryInfo = _IOWR(0x47, 0x0a, DxgQueryVideoMemoryInfo);
 constexpr unsigned long kDxgCloseAdapter         = _IOWR(0x47, 0x15, std::uint32_t);
 constexpr std::uint64_t kDxgIncludeComputeOnly   = 1;
+constexpr std::uint32_t kDxgSegmentGroupLocal    = 0;
 constexpr std::uint32_t kDxgSegmentGroupNonLocal = 1;
 
-// What the shared WDDM segment of the GPU whose LUID is at `luid` can still lock for this process:
-// its budget less this process's use, as DXGI reports it on Windows. When no adapter has that
-// LUID, the tightest adapter answers: this process's page-locked memory is charged to the CUDA
-// device's adapter. Empty when the driver gives no budget.
-std::optional<std::uint64_t> wsl_pinnable_bytes(const void* luid) {
+struct DxgSegmentUsage {
+    std::uint64_t usage  = 0;
+    std::uint64_t budget = 0;
+};
+
+// Queries one WDDM memory segment group (local VRAM or non-local shared memory) through WSL2's
+// /dev/dxg for the adapter matching `luid`. When `fallback_tightest` is true and no adapter matches
+// `luid`, returns the tightest remaining budget among all adapters.
+std::optional<DxgSegmentUsage> wsl_segment_usage(const void* luid, std::uint32_t segment_group,
+                                                 bool fallback_tightest) {
     const int dxg = ::open("/dev/dxg", O_RDWR | O_CLOEXEC);
     if (dxg < 0) { return std::nullopt; }
     std::array<DxgAdapterInfo, 64> adapters{};
@@ -190,21 +196,25 @@ std::optional<std::uint64_t> wsl_pinnable_bytes(const void* luid) {
                           .count    = static_cast<std::uint32_t>(adapters.size()),
                           .reserved = 0,
                           .adapters = reinterpret_cast<std::uintptr_t>(adapters.data())};
-    std::optional<std::uint64_t> matched, tightest_adapter;
+    std::optional<DxgSegmentUsage> matched, tightest_adapter;
     if (::ioctl(dxg, kDxgEnumAdapters3, &list) >= 0) {
         const std::uint32_t count = std::min<std::uint32_t>(list.count, adapters.size());
         for (std::uint32_t i = 0; i < count; ++i) {
             DxgQueryVideoMemoryInfo info{};
             info.adapter       = adapters[i].adapter;
-            info.segment_group = kDxgSegmentGroupNonLocal;
+            info.segment_group = segment_group;
             if (::ioctl(dxg, kDxgQueryVideoMemoryInfo, &info) >= 0 && info.budget > 0) {
-                const std::uint64_t remaining =
-                    info.budget > info.current_usage ? info.budget - info.current_usage : 0;
+                const DxgSegmentUsage sample{.usage = info.current_usage, .budget = info.budget};
                 if (luid != nullptr && std::memcmp(adapters[i].luid, luid, 8) == 0) {
-                    matched = remaining;
+                    matched = sample;
                 }
-                tightest_adapter =
-                    tightest_adapter ? std::min(*tightest_adapter, remaining) : remaining;
+                const auto remaining = [](const DxgSegmentUsage& s) {
+                    return s.budget > s.usage ? s.budget - s.usage : 0ULL;
+                };
+                if (fallback_tightest &&
+                    (!tightest_adapter || remaining(sample) < remaining(*tightest_adapter))) {
+                    tightest_adapter = sample;
+                }
             }
             std::uint32_t handle = adapters[i].adapter;
             (void)::ioctl(dxg, kDxgCloseAdapter, &handle);
@@ -212,6 +222,62 @@ std::optional<std::uint64_t> wsl_pinnable_bytes(const void* luid) {
     }
     ::close(dxg);
     return matched ? matched : tightest_adapter;
+}
+
+std::optional<std::uint64_t> wsl_pinnable_bytes(const void* luid) {
+    if (const auto sample = wsl_segment_usage(luid, kDxgSegmentGroupNonLocal, true)) {
+        return sample->budget > sample->usage ? sample->budget - sample->usage : 0ULL;
+    }
+    return std::nullopt;
+}
+#endif
+
+#if defined(_WIN32)
+struct DxgiSegmentUsage {
+    std::uint64_t usage  = 0;
+    std::uint64_t budget = 0;
+};
+
+std::optional<DxgiSegmentUsage> dxgi_segment_usage(const void* luid,
+                                                   DXGI_MEMORY_SEGMENT_GROUP group) noexcept {
+    if (luid == nullptr) { return std::nullopt; }
+    try {
+        // dxgi.dll is loaded when asked, not linked.
+        HMODULE dxgi = LoadLibraryA("dxgi.dll");
+        if (dxgi == nullptr) { return std::nullopt; }
+        using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+        const auto create = reinterpret_cast<CreateFactory>(
+            reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")));
+        IDXGIFactory1* factory = nullptr;
+        std::optional<DxgiSegmentUsage> result;
+        if (create != nullptr &&
+            SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) &&
+            factory != nullptr) {
+            IDXGIAdapter1* adapter = nullptr;
+            for (UINT i = 0; !result && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND;
+                 ++i) {
+                DXGI_ADAPTER_DESC1 desc{};
+                IDXGIAdapter3* adapter3 = nullptr;
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (adapter != nullptr && SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                    std::memcmp(&desc.AdapterLuid, luid, sizeof(desc.AdapterLuid)) == 0 &&
+                    SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3),
+                                                      reinterpret_cast<void**>(&adapter3))) &&
+                    adapter3 != nullptr &&
+                    SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, group, &info)) &&
+                    info.Budget > 0) {
+                    result = DxgiSegmentUsage{.usage  = static_cast<std::uint64_t>(info.CurrentUsage),
+                                              .budget = static_cast<std::uint64_t>(info.Budget)};
+                }
+                if (adapter3 != nullptr) { adapter3->Release(); }
+                if (adapter != nullptr) { adapter->Release(); }
+                adapter = nullptr;
+            }
+            factory->Release();
+        }
+        FreeLibrary(dxgi);
+        return result;
+    } catch (...) { return std::nullopt; }
 }
 #endif
 
@@ -249,40 +315,8 @@ std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
 std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexcept {
 #if defined(_WIN32)
     try {
-        // dxgi.dll is loaded when asked, not linked.
-        if (HMODULE dxgi = LoadLibraryA("dxgi.dll"); dxgi != nullptr) {
-            using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-            const auto create = reinterpret_cast<CreateFactory>(
-                reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")));
-            IDXGIFactory1* factory = nullptr;
-            std::optional<std::uint64_t> remaining;
-            if (create != nullptr && luid != nullptr &&
-                SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) &&
-                factory != nullptr) {
-                IDXGIAdapter1* adapter = nullptr;
-                for (UINT i = 0; !remaining && factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND;
-                     ++i) {
-                    DXGI_ADAPTER_DESC1 desc{};
-                    IDXGIAdapter3* adapter3 = nullptr;
-                    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-                    if (adapter != nullptr && SUCCEEDED(adapter->GetDesc1(&desc)) &&
-                        std::memcmp(&desc.AdapterLuid, luid, sizeof(desc.AdapterLuid)) == 0 &&
-                        SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3),
-                                                          reinterpret_cast<void**>(&adapter3))) &&
-                        adapter3 != nullptr &&
-                        SUCCEEDED(adapter3->QueryVideoMemoryInfo(
-                            0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) &&
-                        info.Budget > 0) {
-                        remaining = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
-                    }
-                    if (adapter3 != nullptr) { adapter3->Release(); }
-                    if (adapter != nullptr) { adapter->Release(); }
-                    adapter = nullptr;
-                }
-                factory->Release();
-            }
-            FreeLibrary(dxgi);
-            if (remaining) { return remaining; }
+        if (const auto sample = dxgi_segment_usage(luid, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) {
+            return sample->budget > sample->usage ? sample->budget - sample->usage : 0ULL;
         }
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
@@ -295,6 +329,24 @@ std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexce
     // Windows' memory, whatever memory the guest has; without a budget from the driver the pins
     // stop at the first part the host refuses.
     return wsl_pinnable_bytes(luid);
+#else
+    (void)luid;
+    return std::nullopt;
+#endif
+}
+
+std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexcept {
+#if defined(_WIN32)
+    if (const auto sample = dxgi_segment_usage(luid, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)) {
+        return LocalVideoMemory{.usage_bytes = sample->usage, .budget_bytes = sample->budget};
+    }
+    return std::nullopt;
+#elif defined(__linux__)
+    if (luid == nullptr) { return std::nullopt; }
+    if (const auto sample = wsl_segment_usage(luid, kDxgSegmentGroupLocal, false)) {
+        return LocalVideoMemory{.usage_bytes = sample->usage, .budget_bytes = sample->budget};
+    }
+    return std::nullopt;
 #else
     (void)luid;
     return std::nullopt;

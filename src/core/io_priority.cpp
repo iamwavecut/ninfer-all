@@ -55,4 +55,45 @@ std::optional<IoPriorityRaise> raise_low_io_priority() noexcept {
 #endif
 }
 
+bool disable_power_throttling() noexcept {
+#if defined(_WIN32)
+    static std::once_flag once;
+    static bool disabled = false;
+    try {
+        std::call_once(once, [] {
+#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            constexpr ULONG kExecutionSpeed = 0x1U;
+#else
+            constexpr ULONG kExecutionSpeed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#endif
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+            constexpr ULONG kIgnoreTimerResolution = 0x4U;
+#else
+            constexpr ULONG kIgnoreTimerResolution =
+                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+            PROCESS_POWER_THROTTLING_STATE state{};
+            state.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            state.ControlMask = kExecutionSpeed | kIgnoreTimerResolution;
+            state.StateMask   = 0;
+            if (::SetProcessInformation(::GetCurrentProcess(), ProcessPowerThrottling, &state,
+                                        sizeof(state)) != 0) {
+                disabled = true;
+                return;
+            }
+            // Older Windows 10 builds reject IGNORE_TIMER_RESOLUTION (introduced in Win11):
+            // retry with EXECUTION_SPEED alone.
+            state.ControlMask = kExecutionSpeed;
+            state.StateMask   = 0;
+            disabled          = ::SetProcessInformation(::GetCurrentProcess(),
+                                                        ProcessPowerThrottling, &state,
+                                                        sizeof(state)) != 0;
+        });
+    } catch (...) {}
+    return disabled;
+#else
+    return false;
+#endif
+}
+
 } // namespace ninfer

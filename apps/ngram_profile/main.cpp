@@ -4,6 +4,7 @@
 // corpus's row reads a profile's leading rows serve at a range of RAM budgets.
 
 #include "artifact/reader.h"
+#include "core/io_priority.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -390,6 +391,8 @@ int evaluate(const Options& options, const Hash& hash) {
 } // namespace
 
 int main(int argc, char** argv) {
+    (void)ninfer::disable_power_throttling();
+    (void)ninfer::raise_low_io_priority();
     try {
         Options options = parse(argc, argv);
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.

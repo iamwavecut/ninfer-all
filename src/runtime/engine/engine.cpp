@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
+#include "core/host_memory.h"
 #include "core/io_priority.h"
 #include "core/nvtx.h"
 #include "core/startup.h"
@@ -1024,6 +1025,35 @@ private:
         }
     }
 
+public:
+    void warn_if_wddm_vram_spilled() const {
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            bool duplicate = false;
+            for (std::size_t prev = 0; prev < rank; ++prev) {
+                if (device.same_physical_device(prev, rank)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) { continue; }
+            const RankContext& ctx = device.rank(rank);
+            const auto local       = local_video_memory_bytes(ctx.props.luid);
+            if (!local || local->usage_bytes <= local->budget_bytes) { continue; }
+            const double usage_gib  = static_cast<double>(local->usage_bytes) / double(1ULL << 30);
+            const double budget_gib = static_cast<double>(local->budget_bytes) / double(1ULL << 30);
+            const double spill_mib =
+                static_cast<double>(local->usage_bytes - local->budget_bytes) / double(1ULL << 20);
+            runtime::publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Warning,
+                "device %d (%s) exceeds its WDDM dedicated VRAM budget (%.2f GiB used vs %.2f "
+                "GiB budget; ~%.0f MiB spilled into shared system memory over PCIe): decode and "
+                "prefill may slow down sharply; reduce --max-context, use a narrower --kv-dtype, "
+                "or move routed experts with --expert-residency host",
+                ctx.device, ctx.props.name, usage_gib, budget_gib, spill_mib);
+        }
+    }
+
+private:
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
     std::deque<PendingWrite> pending_writes;
@@ -1032,6 +1062,8 @@ private:
 };
 
 Engine::Engine(EngineOptions options) {
+    // Opt out of Windows EcoQoS CPU/timer throttling before loading or spawning worker threads.
+    (void)disable_power_throttling();
     // Before the artifact is read: Windows throttles the reads of a process that inherited a low
     // I/O priority (a Task Scheduler task, a service, some IDE terminals).
     if (const auto io = raise_low_io_priority()) {
@@ -1053,6 +1085,7 @@ Engine::Engine(EngineOptions options) {
     StartupObserver startup_observer = options.startup_observer;
     StartupPhaseScope startup_phase(startup_observer, StartupPhase::EngineStartup);
     impl_ = std::make_shared<Impl>(std::move(options));
+    impl_->warn_if_wddm_vram_spilled();
     startup_phase.complete();
 }
 

@@ -162,7 +162,12 @@ A process started
 by a low-priority parent (a Task Scheduler task at its default priority, a service, some IDE
 terminals) inherits I/O priority Low, and Windows throttles its reads; the Engine raises such a
 priority to normal before it reads the artifact and logs that it did, or warns when Windows refuses
-(`ninfer_io_priority_test`; not run on a Windows host). The Windows-only
+(`ninfer_io_priority_test`; not run on a Windows host). At startup it also opts out of Windows
+EcoQoS (`SetProcessInformation(ProcessPowerThrottling)` for execution speed and timer resolution),
+opens artifact files with `FILE_FLAG_OVERLAPPED` using a per-thread reusable event so concurrent
+reads never serialize on the kernel file-object lock or allocate an event per call, and warns when
+DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budget (spilling into
+shared system memory over PCIe). The Windows-only
 build option, untested:
 
 | option | effect |

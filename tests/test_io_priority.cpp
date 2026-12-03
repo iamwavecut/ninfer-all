@@ -2,6 +2,7 @@
 // priority Low, as one started by a Task Scheduler task does, is raised to normal and told so;
 // elsewhere the call does nothing.
 
+#include "core/host_memory.h"
 #include "core/io_priority.h"
 
 #if defined(_WIN32)
@@ -62,9 +63,16 @@ int main() {
           "the process does not run at normal I/O priority");
     const auto again = ninfer::raise_low_io_priority();
     check(again && again->before == 1, "a second call did not return the first call's outcome");
+    const bool qos_off = ninfer::disable_power_throttling();
+    check(ninfer::disable_power_throttling() == qos_off,
+          "a second disable_power_throttling call changed its outcome");
 #else
     check(!ninfer::raise_low_io_priority(),
           "a platform without Windows I/O priorities reported a raise");
+    check(!ninfer::disable_power_throttling(),
+          "a platform without Windows EcoQoS reported disabling power throttling");
+    check(!ninfer::local_video_memory_bytes(nullptr),
+          "null LUID must not report local video memory");
 #endif
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

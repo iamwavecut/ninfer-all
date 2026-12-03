@@ -22,4 +22,11 @@ struct IoPriorityRaise {
 // be read, or the platform has no such priority (every build but Windows).
 [[nodiscard]] std::optional<IoPriorityRaise> raise_low_io_priority() noexcept;
 
+// Opts the calling process out of Windows EcoQoS (CPU execution-speed throttling) and timer
+// resolution throttling via SetProcessInformation(ProcessPowerThrottling), once per process.
+// Backgrounded servers and CLI invocations on hybrid Intel/AMD CPUs otherwise get parked on
+// efficiency cores or have their sleep timers coarsened. Returns true when Windows accepted the
+// opt-out, false on failure or on platforms without ProcessPowerThrottling.
+bool disable_power_throttling() noexcept;
+
 } // namespace ninfer
