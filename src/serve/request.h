@@ -181,7 +181,7 @@ enum class RequestedReasoningEffort : std::uint8_t {
 
 [[nodiscard]] constexpr std::optional<RequestedReasoningEffort>
 parse_requested_reasoning_effort(std::string_view value) noexcept {
-    if (value == "none") { return RequestedReasoningEffort::None; }
+    if (value == "none" || value == "off") { return RequestedReasoningEffort::None; }
     if (value == "minimal") { return RequestedReasoningEffort::Minimal; }
     if (value == "low") { return RequestedReasoningEffort::Low; }
     if (value == "medium") { return RequestedReasoningEffort::Medium; }

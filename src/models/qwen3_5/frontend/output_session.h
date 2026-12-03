@@ -105,6 +105,10 @@ public:
     // that opens its own reasoning (Inkling, Flint, Gemma): once it has committed a reasoning
     // block's close, an early close, or the start of an answer it began without reasoning.
     [[nodiscard]] bool reasoning_closed() const noexcept;
+    // True while the committed content stream is inside an open tool-call block (when tools are
+    // declared and output is not raw). Used by engine cores to exempt tool-call bodies from
+    // presence and frequency penalties.
+    [[nodiscard]] bool in_tool_call() const noexcept;
     // The reasoning opener a model that opens its own reasoning (Inkling, Flint, Gemma) cannot
     // write again after an early close.
     [[nodiscard]] std::optional<TokenId> banned_token() const noexcept;

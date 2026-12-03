@@ -102,17 +102,23 @@ std::string_view accepted_effort(std::string_view requested, std::uint8_t accept
     return requested;
 }
 
-// Renders a one-message thinking chat once per effort. A template that cannot render the probe
-// without an effort says nothing about its efforts, so every effort stays accepted.
-std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
-                                    const Json& special_tokens) {
+struct ProbedEfforts {
+    std::uint8_t accepted = 0x3f;
+    CompiledChatTemplate::DisableEffort disable = CompiledChatTemplate::DisableEffort::None;
+};
+
+// Renders a one-message chat once per effort to learn which thinking efforts and which disable
+// keyword ("none", "off", or omitted) the template accepts without raising. A template that cannot
+// render the probe without an effort says nothing about its efforts, so every effort stays accepted.
+ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
+                                     const Json& special_tokens) {
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
     const text::TemplateRenderOptions execution{.control_variables = control_variables};
     const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    const auto renders  = [&](std::optional<std::string_view> effort) {
+    const auto renders  = [&](bool enable_thinking, std::optional<std::string_view> effort) {
         Json context               = Json::object();
-        context["enable_thinking"] = true;
+        context["enable_thinking"] = enable_thinking;
         if (effort) context["reasoning_effort"] = *effort;
         context["continue_final_message"] = false;
         context["messages"]               = messages;
@@ -124,12 +130,20 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
         } catch (const std::exception&) { return false; }
     };
     constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
-    if (!renders(std::nullopt)) return kAll;
-    std::uint8_t accepted = 0;
+    ProbedEfforts out{.accepted = kAll, .disable = CompiledChatTemplate::DisableEffort::None};
+    if (!renders(true, std::nullopt)) return out;
+    out.accepted = 0;
     for (std::size_t i = 0; i < kThinkingEfforts.size(); ++i) {
-        if (renders(kThinkingEfforts[i])) accepted |= static_cast<std::uint8_t>(1U << i);
+        if (renders(true, kThinkingEfforts[i])) out.accepted |= static_cast<std::uint8_t>(1U << i);
     }
-    return accepted;
+    if (renders(false, "none")) {
+        out.disable = CompiledChatTemplate::DisableEffort::None;
+    } else if (renders(false, "off")) {
+        out.disable = CompiledChatTemplate::DisableEffort::Off;
+    } else if (renders(false, std::nullopt)) {
+        out.disable = CompiledChatTemplate::DisableEffort::Omit;
+    }
+    return out;
 }
 
 void merge_option(Json& context, std::string_view key, const Json& value) {
@@ -141,7 +155,8 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
 }
 
 Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
-                         std::uint8_t accepted_efforts) {
+                         std::uint8_t accepted_efforts,
+                         CompiledChatTemplate::DisableEffort disable_effort) {
     Json context = options.chat_template_kwargs_json.empty()
                        ? Json::object()
                        : Json::parse(options.chat_template_kwargs_json);
@@ -166,7 +181,13 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (options.reasoning_effort) {
         const auto name = reasoning_effort_name(*options.reasoning_effort);
         if (name.empty()) throw std::invalid_argument("invalid reasoning effort");
-        merge_option(context, "reasoning_effort", name);
+        // Treat "off" in chat_template_kwargs as the same disable intent as ReasoningEffort::None.
+        if (*options.reasoning_effort == ReasoningEffort::None &&
+            context.contains("reasoning_effort") && context["reasoning_effort"] == "off") {
+            context["reasoning_effort"] = name;
+        } else {
+            merge_option(context, "reasoning_effort", name);
+        }
     }
     if (options.add_vision_id) merge_option(context, "add_vision_id", true);
     for (const char* name : {"enable_thinking", "preserve_thinking", "add_vision_id"}) {
@@ -177,18 +198,30 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+            (effort != "none" && effort != "off" && effort != "minimal" && effort != "low" &&
+             effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max")) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none";
+        const bool thinking = effort != "none" && effort != "off";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults and
-        // render as the nearest effort the template accepts.
+        // The protocol's 'none'/'off' is an explicit disable mapped to the template's own disable
+        // vocabulary. Other efforts retain template defaults and render as the nearest effort the
+        // template accepts.
         if (!thinking) {
             context["enable_thinking"] = false;
+            switch (disable_effort) {
+            case CompiledChatTemplate::DisableEffort::None:
+                context["reasoning_effort"] = "none";
+                break;
+            case CompiledChatTemplate::DisableEffort::Off:
+                context["reasoning_effort"] = "off";
+                break;
+            case CompiledChatTemplate::DisableEffort::Omit:
+                context.erase("reasoning_effort");
+                break;
+            }
         } else {
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
@@ -265,7 +298,9 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
                                                    Json special_tokens) {
     CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
                                 std::move(special_tokens));
-    result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_);
+    const ProbedEfforts probed = probe_accepted_efforts(result.compiled_, result.special_tokens_);
+    result.accepted_efforts_   = probed.accepted;
+    result.disable_effort_     = probed.disable;
     return result;
 }
 
@@ -295,11 +330,15 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
-    Json context = template_parameters(options, special_tokens_, accepted_efforts_);
-    if (options.tool_call_syntax == ToolCallSyntax::Inkling &&
-        context.value("enable_thinking", true) == false && !context.contains("reasoning_effort")) {
-        // Inkling's template has no thinking switch: its effort level 0 is the model's own.
-        context["reasoning_effort"] = "none";
+    Json context =
+        template_parameters(options, special_tokens_, accepted_efforts_, disable_effort_);
+    if (context.value("enable_thinking", true) == false && !context.contains("reasoning_effort")) {
+        if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
+            // Inkling's template has no thinking switch: its effort level 0 is the model's own.
+            context["reasoning_effort"] = "none";
+        } else if (disable_effort_ == DisableEffort::Off) {
+            context["reasoning_effort"] = "off";
+        }
     }
     if (continuation) {
         const auto& final = messages.back();

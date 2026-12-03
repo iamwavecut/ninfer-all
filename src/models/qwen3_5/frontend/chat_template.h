@@ -145,6 +145,10 @@ struct RenderedChat {
 
 class CompiledChatTemplate {
 public:
+    // How the template expects disabled thinking to be named in `reasoning_effort`: "none"
+    // (Inkling, Qwen3.8), "off" (Qwen4), or omitted (only `enable_thinking = false`).
+    enum class DisableEffort : std::uint8_t { None, Off, Omit };
+
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
             nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
@@ -167,6 +171,7 @@ private:
     // raising, found by rendering each once at resolve. A rejected effort renders as the nearest
     // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
     std::uint8_t accepted_efforts_ = 0x3f;
+    DisableEffort disable_effort_  = DisableEffort::None;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

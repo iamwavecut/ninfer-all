@@ -158,7 +158,7 @@ constexpr product::SettingAlias kSettingAliases[] = {
 };
 
 ReasoningEffort parse_reasoning_effort(std::string_view text) {
-    if (text == "none") { return ReasoningEffort::None; }
+    if (text == "none" || text == "off") { return ReasoningEffort::None; }
     if (text == "minimal") { return ReasoningEffort::Minimal; }
     if (text == "high") { return ReasoningEffort::High; }
     if (text == "max") { return ReasoningEffort::Max; }
@@ -392,7 +392,7 @@ std::string usage_text(const char* argv0) {
            "\n"
            "THINKING (off by default; an explicit effort or budget enables it)\n"
            "  --no-thinking                 disable thinking\n"
-           "  --reasoning-effort E          none, minimal, low, medium, high, xhigh or max\n"
+           "  --reasoning-effort E          none, off, minimal, low, medium, high, xhigh or max\n"
            "  --thinking-budget N           cap model-origin thinking tokens; inserted\n"
            "                                control tokens count toward --max-new\n"
            "  --reasoning-loop off|stop|conclude\n"
