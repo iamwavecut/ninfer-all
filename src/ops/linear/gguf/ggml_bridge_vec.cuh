@@ -1931,8 +1931,9 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
             }
         }
         // Every load is unconditional (rows and slices clamped into range) and only the sums
-        // are predicated, so nothing orders one pass's loads after another's products.
-#pragma unroll
+        // are predicated; gate and up share one decoded Slice register set per pass to avoid
+        // spilling on the 128-register budget of kUpWarps * 32 threads.
+#pragma unroll 1
         for (int it = 0; it < kSliceIters; ++it) {
             const bool live = lane + 32 * it < slices;
             const int s     = min(lane + 32 * it, slices - 1);
@@ -1957,17 +1958,18 @@ __launch_bounds__(kUpWarps * 32, 1) __global__ void moe_decode_up_kernel(MoeDeco
                 // Slice s of the row (a dead lane reads the last one).
                 const std::int64_t at = std::int64_t(row) * p.row_bytes +
                                         std::int64_t(s / kPerBlock) * D::kBlockBytes;
-                Slice gate_slice, up_slice;
-                decode_slice<D, Cooperative>(first + at, s % kPerBlock, table, gate_slice);
-                decode_slice<D, Cooperative>(second + at, s % kPerBlock, table, up_slice);
+                Slice slice;
+                decode_slice<D, Cooperative>(first + at, s % kPerBlock, table, slice);
 #pragma unroll
                 for (int j = 0; j < T; ++j) {
-                    const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
-                    const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
-                    if (live) {
-                        acc[pass][0][j] += g;
-                        acc[pass][1][j] += u;
-                    }
+                    const float g = dot_slice<D>(slice, a[j], d[j], sum[j], qs_sum[j]);
+                    if (live) { acc[pass][0][j] += g; }
+                }
+                decode_slice<D, Cooperative>(second + at, s % kPerBlock, table, slice);
+#pragma unroll
+                for (int j = 0; j < T; ++j) {
+                    const float u = dot_slice<D>(slice, a[j], d[j], sum[j], qs_sum[j]);
+                    if (live) { acc[pass][1][j] += u; }
                 }
             }
         }

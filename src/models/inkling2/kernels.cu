@@ -588,7 +588,7 @@ __global__ void __launch_bounds__(kGemvThreads)
 constexpr int kControlRowWarps = 4;
 constexpr int kControlWarpRows = 64;
 // Loads of x and of the message a lane issues before their squares.
-constexpr int kControlAhead = 6;
+constexpr int kControlAhead = 4;
 
 // Block (t, input): [rms(x); rms(message)] into concat, their scales into scales; the rows of a
 // decode or verification call (up to kControlWarpRows), each over the whole block.
@@ -1280,7 +1280,7 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
 // memory fits Turing's 64 KiB too. One group (Volta's small calls, far_attention): two blocks a
 // multiprocessor.
 template <int Group, int Groups>
-__global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
+__global__ void __launch_bounds__(64 * Group * Groups, (Group * Groups >= 4) ? 1 : (2 / Groups))
     far_attention_kernel(AttentionArgs a) {
     static_assert(Groups == 1 || Groups == 2);
     ninfer::pdl::arch_enter();
@@ -3454,10 +3454,11 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
             if (args.window != 0 || args.ring != 0) {
                 throw std::invalid_argument("inkling2 attention: a far field is a full visit's");
             }
-            // Two groups of 32 rows a block; on Volta, whose products are emulated, one group a
-            // block where two-group blocks would leave multiprocessors idle (a 256-row scoring
-            // call).
-            int groups = 2;
+            // Two groups of 32 rows a block for group <= 3; group == 4 uses one group (256 threads,
+            // 255 regs/thread) to avoid spilling on the 128-register budget of 512-thread blocks.
+            // On Volta, whose products are emulated, one group a block where two-group blocks would
+            // leave multiprocessors idle (a 256-row scoring call).
+            int groups = group == 4 ? 1 : 2;
 #if defined(NINFER_TIER_VOLTA)
             if (ops::current_device_volta() &&
                 std::int64_t(blocks_for(t, 2 * kFarRows)) * args.kv_heads <
@@ -3467,22 +3468,25 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             const dim3 grid(blocks_for(t, groups * kFarRows), unsigned(args.kv_heads));
             const unsigned threads = unsigned(64 * group * groups);
-            const auto launch = [&]<int Groups>() {
-                void (*kernel)(AttentionArgs) = group == 1   ? far_attention_kernel<1, Groups>
-                                                : group == 2 ? far_attention_kernel<2, Groups>
-                                                : group == 3 ? far_attention_kernel<3, Groups>
-                                                             : far_attention_kernel<4, Groups>;
-                ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
-            };
-#if defined(NINFER_TIER_VOLTA)
-            if (groups == 1) {
-                launch.template operator()<1>();
+            if (group == 4) {
+                ninfer::pdl::launch_arch(grid, threads, 0, stream, far_attention_kernel<4, 1>, args);
             } else {
-                launch.template operator()<2>();
-            }
+                const auto launch = [&]<int Groups>() {
+                    void (*kernel)(AttentionArgs) = group == 1   ? far_attention_kernel<1, Groups>
+                                                    : group == 2 ? far_attention_kernel<2, Groups>
+                                                                 : far_attention_kernel<3, Groups>;
+                    ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
+                };
+#if defined(NINFER_TIER_VOLTA)
+                if (groups == 1) {
+                    launch.template operator()<1>();
+                } else {
+                    launch.template operator()<2>();
+                }
 #else
-            launch.template operator()<2>();
+                launch.template operator()<2>();
 #endif
+            }
             check_launch("far_attention");
         }
         // The near field on tensor cores for the release's three query heads per KV head; Volta,

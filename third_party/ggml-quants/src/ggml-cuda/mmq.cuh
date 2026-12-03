@@ -994,8 +994,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_x(
     constexpr int row_chunks = row_bytes / word;
     constexpr int chunks     = I * row_chunks;
     const unsigned int dst   = ggml_cuda_cvta_generic_to_shared(x_raw);
-#pragma unroll
-    for (int l0 = 0; l0 < chunks; l0 += nthreads) {
+    const auto copy_chunk    = [&](int l0) {
         const int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
         if (l < chunks) {
@@ -1009,6 +1008,17 @@ static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_x(
             } else {
                 cp_async_ca_4(dst + l*4, row + (l - i*row_chunks)*4);
             }
+        }
+    };
+    if constexpr (chunks > 6 * nthreads) {
+#pragma unroll 1
+        for (int l0 = 0; l0 < chunks; l0 += nthreads) {
+            copy_chunk(l0);
+        }
+    } else {
+#pragma unroll
+        for (int l0 = 0; l0 < chunks; l0 += nthreads) {
+            copy_chunk(l0);
         }
     }
 }
