@@ -44,27 +44,36 @@ struct EventHandle {
     }
 };
 
-// One positional read. Overlapped I/O carries the offset, so reads on the same handle never share
-// a file pointer; a synchronous handle completes the request inside ReadFile. An overlapped request
-// waits on an event of its own: without one GetOverlappedResult waits on the file handle, which
-// any completed request on it signals, so a thread whose read was still in flight while another
-// thread's finished would take 0 bytes and leave the read writing into a dead OVERLAPPED.
-DWORD positional_read(HANDLE file, bool overlapped, std::uint64_t offset, std::byte* destination,
-                      DWORD count, const std::filesystem::path& path, const char* operation) {
+// One manual-reset event per calling thread so overlapped reads never pay CreateEventW/CloseHandle
+// per call while still isolating each thread's in-flight request from every other thread's.
+HANDLE thread_read_event(const std::filesystem::path& path) {
+    thread_local EventHandle event;
+    if (event.value == nullptr) {
+        event.value = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (event.value == nullptr) { fail(path, "CreateEventW", ::GetLastError()); }
+    } else if (!::ResetEvent(event.value)) {
+        fail(path, "ResetEvent", ::GetLastError());
+    }
+    return event.value;
+}
+
+// One positional overlapped read. Overlapped I/O carries the offset and does not take the kernel
+// file-object lock, so concurrent reads on the same handle run in parallel like POSIX pread().
+// Each call waits on its calling thread's own event: without one GetOverlappedResult waits on the
+// file handle, which any completed request on it signals, so a thread whose read was still in
+// flight while another thread's finished would take 0 bytes and leave the read writing into a dead
+// OVERLAPPED.
+DWORD positional_read(HANDLE file, std::uint64_t offset, std::byte* destination, DWORD count,
+                      const std::filesystem::path& path, const char* operation) {
     OVERLAPPED request{};
     request.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
     request.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-    EventHandle event;
-    if (overlapped) {
-        event.value = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (event.value == nullptr) { fail(path, "CreateEventW", ::GetLastError()); }
-        request.hEvent = event.value;
-    }
-    DWORD read = 0;
+    request.hEvent     = thread_read_event(path);
+    DWORD read         = 0;
     if (!::ReadFile(file, destination, count, &read, &request)) {
         const DWORD error = ::GetLastError();
         if (error == ERROR_HANDLE_EOF) { return 0; }
-        if (!overlapped || error != ERROR_IO_PENDING) { fail(path, operation, error); }
+        if (error != ERROR_IO_PENDING) { fail(path, operation, error); }
         if (!::GetOverlappedResult(file, &request, &read, TRUE)) {
             const DWORD final_error = ::GetLastError();
             if (final_error == ERROR_HANDLE_EOF) { return 0; }
@@ -95,7 +104,8 @@ off_t file_offset(std::uint64_t offset) {
 
 InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
     const HANDLE file = ::CreateFileW(path_.c_str(), GENERIC_READ, kShareMode, nullptr,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                                      nullptr);
     if (file == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW", ::GetLastError()); }
     file_ = file;
     BY_HANDLE_FILE_INFORMATION information{};
@@ -126,8 +136,8 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
     while (!destination.empty()) {
         const auto count =
             static_cast<DWORD>(std::min<std::size_t>(destination.size(), 64ULL * 1024 * 1024));
-        const DWORD read = positional_read(handle(file_), false, offset, destination.data(), count,
-                                           path_, "ReadFile");
+        const DWORD read =
+            positional_read(handle(file_), offset, destination.data(), count, path_, "ReadFile");
         if (read == 0) { throw ArtifactError(path_.string() + ": unexpected EOF"); }
         offset += read;
         destination = destination.subspan(read);
@@ -159,7 +169,7 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     while (total < destination.size()) {
         const auto count =
             static_cast<DWORD>(std::min<std::size_t>(destination.size() - total, kMaximumRequest));
-        const DWORD read = positional_read(handle(direct_file_), true, offset + total,
+        const DWORD read = positional_read(handle(direct_file_), offset + total,
                                            destination.data() + total, count, path_,
                                            "direct ReadFile");
         total += read;

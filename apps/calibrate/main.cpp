@@ -6,6 +6,7 @@
 #include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "core/device_launch.h"
+#include "core/io_priority.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -94,6 +95,7 @@ Arguments parse_arguments(const std::vector<std::string>& arguments,
 } // namespace
 
 int main(int argc, char** argv) {
+    (void)ninfer::disable_power_throttling();
     Arguments arguments;
     try {
         const ninfer::product::CommandLine command_line = ninfer::product::read_command_line(

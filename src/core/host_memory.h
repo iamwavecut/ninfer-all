@@ -32,6 +32,15 @@ cgroup_remaining_bytes(const std::filesystem::path& cgroup_root, std::string_vie
 // what the host has available.
 [[nodiscard]] std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexcept;
 
+// Dedicated VRAM usage and OS budget for this process on a WDDM adapter (Windows via DXGI,
+// WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, WDDM is paging dedicated GPU allocations
+// into shared system memory over PCIe. Empty on native Linux or when the driver gives no budget.
+struct LocalVideoMemory {
+    std::uint64_t usage_bytes  = 0;
+    std::uint64_t budget_bytes = 0;
+};
+[[nodiscard]] std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexcept;
+
 // The tightest memory limit (not the remainder) any cgroup level above the process sets.
 [[nodiscard]] std::optional<std::uint64_t>
 cgroup_limit_bytes(const std::filesystem::path& cgroup_root, std::string_view proc_self_cgroup);
