@@ -28,7 +28,14 @@ std::int64_t row_bytes(const Weight& w) {
     return std::int64_t(w.k / block.elements) * block.bytes;
 }
 
-bool matrix_kernel(const Weight& w) { return gguf::has_matrix_kernel(gguf_type(w.qtype)); }
+// Whether a product of `rows` rows takes the integer matrix kernel. The kernel runs whole 128-row
+// tiles; a matrix of fewer or other rows (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
+// value heads) takes the route of a type without the kernel, as does IQ1_M.
+bool matrix_kernel(QType qtype, std::int32_t rows) {
+    return gguf::has_matrix_kernel(gguf_type(qtype)) && rows % 128 == 0;
+}
+
+bool matrix_kernel(const Weight& w) { return matrix_kernel(w.qtype, w.n); }
 
 void check_capture(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
@@ -304,7 +311,7 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
             throw std::invalid_argument("gguf workspace: unsupported product geometry");
         }
         const auto type = gguf_type(shape.qtype);
-        if (gguf::has_matrix_kernel(type)) {
+        if (matrix_kernel(shape.qtype, shape.rows)) {
             const int layout = gguf::matrix_activation_layout(type);
             if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
                 layouts.push_back(layout);
@@ -520,7 +527,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         const bool direct = p.f32 != nullptr && p.epilogue == GgufEpilogue::Store;
         float* out        = direct ? p.f32 + p.row : plane;
         const std::int64_t stride = direct ? p.f32_rows : w.n;
-        if (gguf::has_matrix_kernel(type)) {
+        if (matrix_kernel(w)) {
             const int layout = gguf::matrix_activation_layout(type);
             auto found = std::find_if(activations.begin(), activations.end(), [&](const Activation& a) {
                 return a.layout == layout && a.columns == w.input_columns;
@@ -558,8 +565,11 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         } else if (t <= kDequantizedVectorColumns) {
             for (std::int32_t first = 0; first < t; first += gguf::kMaxVectorColumns) {
                 const std::int32_t columns = std::min(gguf::kMaxVectorColumns, t - first);
+                // A pass that PTQ1_0's lane kernel takes (one column on sm_80 and newer, up to
+                // eight before) reads the transposed form.
                 gguf::quantize_vector_activation(xb + std::int64_t(first) * k, k, columns,
-                                                 w.input_columns, vector_activation, stream);
+                                                 w.input_columns, vector_activation, stream,
+                                                 transposed(w, columns));
                 gguf::vector_product(type, w.qdata, row_bytes(w), w.n, k, vector_activation,
                                      columns, output(p, first), stream);
             }

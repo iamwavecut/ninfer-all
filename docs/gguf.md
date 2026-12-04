@@ -103,7 +103,10 @@ sums](flint.md#f16-activation-sums)).
   in `third_party/ggml-quants` under its MIT license with the changes its `README.ninfer.md`
   lists) with its Ampere tile table; `PTQ1_0` takes it with a tile loader that expands each
   block to int8 values -1, 0 and 1 and its scale, as `Q2_0`'s does. `IQ1_M` has no such kernel for
-  dense matrices, whose wide products dequantize to BF16 and run cuBLAS; routed experts in `IQ1_M`
+  dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
+  wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
+  number of the kernel's 128-row tiles (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
+  rows) takes the same route. Routed experts in `IQ1_M`
   take that kernel with NInfer's tile loader for the format once a call routes more than 16 rows to
   each expert on average for gate and up products and 6 for down products, the vector kernel in
   groups of eight columns below that (`--iq1m-experts`,

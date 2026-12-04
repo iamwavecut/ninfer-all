@@ -660,14 +660,18 @@ def q8_native_source(
                          raw_source.read_values, encoded)
 
 
-def tiled_input_columns() -> np.ndarray:
+def tiled_input_columns(
+    k_heads: int = GDN_KEY_HEADS,
+    v_heads: int = GDN_VALUE_HEADS,
+    head_dim: int = GDN_HEAD_DIM,
+) -> np.ndarray:
     """For each stored ``ssm_out`` column (tiled value heads), its grouped activation element."""
 
-    columns = np.arange(GDN_VALUE_DIM, dtype=np.int64)
-    tiled_head, lane = columns // GDN_HEAD_DIM, columns % GDN_HEAD_DIM
-    per_key = GDN_VALUE_HEADS // GDN_KEY_HEADS
-    grouped_head = (tiled_head % GDN_KEY_HEADS) * per_key + tiled_head // GDN_KEY_HEADS
-    return (grouped_head * GDN_HEAD_DIM + lane).astype(np.int32)
+    columns = np.arange(v_heads * head_dim, dtype=np.int64)
+    tiled_head, lane = columns // head_dim, columns % head_dim
+    per_key = v_heads // k_heads
+    grouped_head = (tiled_head % k_heads) * per_key + tiled_head // k_heads
+    return (grouped_head * head_dim + lane).astype(np.int32)
 
 
 def _attention(

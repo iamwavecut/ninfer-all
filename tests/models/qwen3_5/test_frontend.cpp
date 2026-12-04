@@ -32,6 +32,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -4893,6 +4894,221 @@ int test_gemma_forced_tool_call() {
     return failures;
 }
 
+// Qwen4's compact reasoning layout. tests/fixtures/qwen4/chat_template.jinja is the Qwen4-35B-A3B
+// release's compatibility template (Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja at
+// 849378c8, Apache-2.0) with LF line ends: the release stores CRLF, which the Jinja lexer reads as
+// LF. llama.cpp ships the same rendering as models/templates/Qwen4-35B-A3B.jinja. It renders every
+// conversation of tests/fixtures/qwen4/chat_cases.json as transformers' Jinja environment renders
+// it (the fixture's `expected`, written by jinja2 3.1.6), at each effort the frontend maps onto the
+// template's xhigh, high, low and off. It writes a closed block as `<think>R</think>C`, so the
+// model's </think> token closes the reasoning whatever follows it.
+const std::string& qwen4_template_source() {
+    static const std::string source =
+        read_template_fixture(NINFER_SOURCE_DIR "/tests/fixtures/qwen4/chat_template.jinja");
+    return source;
+}
+
+std::vector<fi::ChatMessage> qwen4_messages(const nlohmann::ordered_json& item) {
+    std::vector<fi::ChatMessage> messages;
+    for (const nlohmann::ordered_json& source : item.at("messages")) {
+        fi::ChatMessage message;
+        const std::string role = source.at("role");
+        message.role           = role == "system"      ? ninfer::ChatRole::System
+                                 : role == "user"      ? ninfer::ChatRole::User
+                                 : role == "assistant" ? ninfer::ChatRole::Assistant
+                                                       : ninfer::ChatRole::Tool;
+        const nlohmann::ordered_json content = source.value("content", nlohmann::ordered_json(""));
+        if (content.is_array()) {
+            for (const nlohmann::ordered_json& block : content) {
+                message.parts.push_back(block.at("type") == "image"
+                                            ? fi::ChatPart::image(fi::MediaData{})
+                                            : fi::ChatPart::text_part(block.at("text")));
+            }
+        } else if (!content.get<std::string>().empty()) {
+            message.parts.push_back(fi::ChatPart::text_part(content.get<std::string>()));
+        }
+        message.reasoning_content = source.value("reasoning_content", "");
+        message.tool_call_id      = source.value("tool_call_id", "");
+        for (const nlohmann::ordered_json& call :
+             source.value("tool_calls", nlohmann::ordered_json::array())) {
+            message.tool_calls.push_back({.id             = call.at("id"),
+                                          .name           = call.at("name"),
+                                          .arguments_json = call.at("arguments").dump()});
+        }
+        messages.push_back(std::move(message));
+    }
+    return messages;
+}
+
+std::optional<ninfer::ReasoningEffort> qwen4_effort(const nlohmann::ordered_json& item) {
+    if (!item.contains("reasoning_effort")) { return std::nullopt; }
+    const std::string name = item["reasoning_effort"];
+    if (name == "minimal") { return ninfer::ReasoningEffort::Minimal; }
+    if (name == "low") { return ninfer::ReasoningEffort::Low; }
+    if (name == "medium") { return ninfer::ReasoningEffort::Medium; }
+    if (name == "high") { return ninfer::ReasoningEffort::High; }
+    if (name == "xhigh") { return ninfer::ReasoningEffort::XHigh; }
+    if (name == "max") { return ninfer::ReasoningEffort::Max; }
+    throw std::runtime_error("fixture effort " + name);
+}
+
+int test_qwen4_chat_template() {
+    const auto compiled = fi::CompiledChatTemplate::resolve(qwen4_template_source(), "qwen4");
+    int failures = check(compiled.reasoning_layout() == fi::ReasoningLayout::Compact &&
+                             thinking_toggle_template().reasoning_layout() ==
+                                 fi::ReasoningLayout::Spaced &&
+                             fi::CompiledChatTemplate::resolve(reasoning_effort_template_source())
+                                     .reasoning_layout() == fi::ReasoningLayout::Spaced,
+                         "the templates' reasoning layouts were misread");
+    const auto cases = nlohmann::ordered_json::parse(
+        read_file(NINFER_SOURCE_DIR "/tests/fixtures/qwen4/chat_cases.json"));
+    for (const nlohmann::ordered_json& item : cases) {
+        fi::ChatRenderOptions options;
+        options.reasoning_effort = qwen4_effort(item);
+        if (item.contains("thinking")) { options.enable_thinking = item["thinking"].get<bool>(); }
+        if (item.contains("preserve_thinking")) {
+            options.preserve_thinking = item["preserve_thinking"].get<bool>();
+        }
+        const nlohmann::ordered_json tools = item.value("tools", nlohmann::ordered_json::array());
+        for (const nlohmann::ordered_json& tool : tools) {
+            options.tool_jsons.push_back(tool.dump());
+        }
+        const fi::RenderedChat rendered = compiled.render(qwen4_messages(item), options);
+        const std::string name          = item.at("name");
+        if (rendered.text != item.at("expected").get<std::string>()) {
+            std::cerr << "Qwen4 chat case '" << name << "':\n" << rendered.text << '\n';
+            ++failures;
+        }
+        failures += check(rendered.starts_in_reasoning == item.value("thinking", true),
+                          "a Qwen4 prompt opened its reasoning only when thinking");
+    }
+
+    // An earlier turn's execution boundaries follow its opener and its close.
+    const nlohmann::ordered_json& kept = cases.at(7);
+    const fi::RenderedChat history     = compiled.render(qwen4_messages(kept), {});
+    const std::string turn             = "<|im_start|>assistant\n<think>Count.</think>1";
+    const std::size_t at               = history.text.find(turn);
+    const auto& boundaries             = history.rewrite_execution_boundaries;
+    const auto has                     = [&](std::size_t offset) {
+        return std::find(boundaries.begin(), boundaries.end(), offset) != boundaries.end();
+    };
+    failures += check(at != std::string::npos && has(at + turn.size() - 15) &&
+                          has(at + turn.size() - 1),
+                      "a compact turn's boundaries do not follow <think> and </think>");
+
+    // A forced call opens right after the closed empty block, as the template writes calls.
+    fi::ChatRenderOptions forced;
+    forced.enable_thinking  = false;
+    forced.forced_tool_name = "get_weather";
+    for (const nlohmann::ordered_json& tool : cases.at(6).at("tools")) {
+        forced.tool_jsons.push_back(tool.dump());
+    }
+    const std::string forced_text =
+        compiled.render({chat_message(ninfer::ChatRole::User, "x")}, forced).text;
+    failures += check(forced_text.ends_with("<|im_start|>assistant\n<think></think><tool_call>\n"
+                                            "<function=get_weather>\n"),
+                      "a forced Qwen4 call did not open after the closed reasoning block");
+    return failures;
+}
+
+int test_qwen4_reasoning_close() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    // The reasoning and content `tokens` publish, the execution boundary and the reported close.
+    const auto split = [&](const ninfer::models::qwen3_5::PreparedPrompt& prompt,
+                           const std::vector<ninfer::TokenId>& tokens, bool streamed) {
+        auto session = frontend.make_output_session(prompt, {});
+        std::string reasoning, content;
+        std::optional<std::uint32_t> boundary;
+        const auto feed = [&](std::span<const ninfer::TokenId> round, std::uint32_t before) {
+            const auto decision =
+                session.preview_model(round, 64, ninfer::FinishReason::OutputLimit);
+            if (decision.prefix_execution_split_after) {
+                boundary = before + *decision.prefix_execution_split_after;
+            }
+            const auto output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        };
+        if (streamed) {
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                feed(std::span(&tokens[i], 1), static_cast<std::uint32_t>(i));
+            }
+        } else {
+            feed(tokens, 0);
+        }
+        return std::tuple{reasoning, content, boundary, session.reasoning_closed()};
+    };
+
+    // The </think> token closes the reasoning with the answer right after it, in one round or a
+    // token per round, and the history's execution boundary follows it.
+    const auto prompt                   = thinking_prompt(frontend);
+    std::vector<ninfer::TokenId> answer = fixture_tokens("plan");
+    answer.push_back(kFixtureThinkCloseToken);
+    const auto tail = fixture_tokens("answer");
+    answer.insert(answer.end(), tail.begin(), tail.end());
+    int failures = 0;
+    for (const bool streamed : {false, true}) {
+        const auto [reasoning, content, boundary, closed] = split(prompt, answer, streamed);
+        failures += check(reasoning == "plan" && content == "answer" && boundary == 5U && closed,
+                          "Qwen4's </think> token did not close the reasoning before the answer");
+    }
+
+    // The same bytes spelled by other tokens are text the reasoning quotes.
+    const auto [quoted_reasoning, quoted_content, quoted_boundary, quoted_closed] =
+        split(prompt, fixture_tokens("a</think>b"), false);
+    failures += check(quoted_reasoning == "a</think>b" && quoted_content.empty() &&
+                          !quoted_boundary && !quoted_closed,
+                      "a quoted </think> closed Qwen4's reasoning");
+
+    // With thinking off the prompt closes an empty block and the output is the answer.
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "x", .media = {}});
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+    input.options.enable_thinking = false;
+    const auto off                = frontend.prepare(std::move(input));
+    const auto [off_reasoning, off_content, off_boundary, off_closed] =
+        split(off, fixture_tokens("answer"), false);
+    failures += check(!off.summary().starts_in_reasoning && off_reasoning.empty() &&
+                          off_content == "answer",
+                      "a Qwen4 prompt without thinking did not answer at once");
+
+    // A reached thinking budget closes the reasoning with the guidance and the </think> token.
+    auto session = frontend.make_output_session(prompt, {}, {},
+                                                ninfer::ThinkingControlOptions{.budget = 2});
+    // The fixture spells the guidance a byte a token.
+    constexpr std::uint32_t kOutput = 400;
+    const auto reached = session.preview_model(std::array<ninfer::TokenId, 2>{0, 0}, kOutput,
+                                               ninfer::FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    const std::span<const ninfer::TokenId> pending = session.pending_control_tokens();
+    const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+    const std::vector<int> guidance_ids(control.begin(), control.end() - (control.empty() ? 0 : 1));
+    failures += check(
+        reached.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+            control.size() > 1 && control.back() == kFixtureThinkCloseToken &&
+            fixture_tokenizer().decode(guidance_ids) ==
+                "\n\nConsidering the limited time by the user, I have to give the solution based "
+                "on the thinking directly now.",
+        "Qwen4's thinking control is not the guidance and the </think> token");
+    const auto applied = session.preview_control(control, kOutput - 2);
+    const auto control_output = session.commit_preview();
+    failures += check(applied.accepted_tokens == control.size() &&
+                          applied.prefix_execution_split_after == control.size() &&
+                          session.reasoning_closed() &&
+                          channel_text(control_output, ninfer::OutputChannel::Content).empty(),
+                      "Qwen4's thinking control did not close the reasoning");
+    (void)session.preview_model(std::array<ninfer::TokenId, 1>{0},
+                                kOutput - 2 - static_cast<std::uint32_t>(control.size()),
+                                ninfer::FinishReason::OutputLimit);
+    failures += check(channel_text(session.commit_preview(), ninfer::OutputChannel::Content) == "x",
+                      "the answer after Qwen4's thinking control is not content");
+    return failures;
+}
+
 int main() {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
@@ -4957,6 +5173,8 @@ int main() {
     failures += test_thinking_budget_control(frontend);
     failures += test_answer_now(frontend);
     failures += test_thinking_budget_ignores_quoted_close(frontend);
+    failures += test_qwen4_chat_template();
+    failures += test_qwen4_reasoning_close();
     failures += test_held_close_accounting(frontend);
     failures += test_constrained_close_is_exact(frontend);
     failures += test_structured_thinking_control(frontend);

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <utility>
@@ -44,27 +45,54 @@ void require_value(std::uint32_t actual, std::uint32_t implemented, const char* 
 } // namespace
 
 TextConfig parse_text_config(const Json& value) {
-    artifact::require_members(
-        value,
-        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
-         "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "eos_token_id",
-         "layer_types", "num_attention_heads", "num_key_value_heads", "head_dim",
-         "rope_parameters", "indexer_n_heads", "indexer_head_dim", "indexer_compress_ratio",
-         "indexer_budget", "linear_num_key_heads", "linear_key_head_dim",
-         "linear_num_value_heads", "linear_value_head_dim", "linear_conv_kernel_dim",
-         "num_experts", "num_experts_per_tok", "moe_intermediate_size",
-         "shared_expert_intermediate_size", "hc_count", "hc_lowrank", "ple_layers",
-         "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
-         "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "ngram_seed"},
-        {"latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject", "gdn_a_is_log",
-         "expert_output_scales"},
-        "Qwen4Exp text config");
+    if (!value.is_object() || !value.contains("architectures") || !value.contains("model_type")) {
+        throw ArtifactError("Qwen4 text config: missing architectures or model_type");
+    }
     const auto& architectures = value.at("architectures");
-    if (!architectures.is_array() || architectures.size() != 1 ||
-        architectures[0] != "Qwen4ExpForCausalLM" || value.at("model_type") != "qwen4_exp_text") {
-        throw ArtifactError("Qwen4Exp text config: architecture/model_type mismatch");
+    if (!architectures.is_array() || architectures.size() != 1) {
+        throw ArtifactError("Qwen4 text config: architectures must name one architecture");
+    }
+    const bool dense = architectures[0] == "Qwen4ForCausalLM";
+    if (dense ? value.at("model_type") != "qwen4_text"
+              : architectures[0] != "Qwen4ExpForCausalLM" ||
+                    value.at("model_type") != "qwen4_exp_text") {
+        throw ArtifactError("Qwen4 text config: architecture/model_type mismatch");
+    }
+    if (dense) {
+        // No MoE, PLE or n-gram field.
+        artifact::require_members(
+            value,
+            {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+             "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "eos_token_id",
+             "layer_types", "num_attention_heads", "num_key_value_heads", "head_dim",
+             "rope_parameters", "indexer_n_heads", "indexer_head_dim", "indexer_compress_ratio",
+             "indexer_budget", "linear_num_key_heads", "linear_key_head_dim",
+             "linear_num_value_heads", "linear_value_head_dim", "linear_conv_kernel_dim",
+             "intermediate_size", "hc_count", "hc_lowrank", "ple_layers"},
+            {"fp32_direct", "norm_unit_offset", "hc_prefill_inject", "gdn_a_is_log",
+             "gdn_gate_silu"},
+            "Qwen4 text config");
+    } else {
+        // The PLE and n-gram fields come together: with PLE blocks, and optionally in a model
+        // without them (a layer slice of a model with PLE keeps its fields; checked below).
+        artifact::require_members(
+            value,
+            {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+             "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "eos_token_id",
+             "layer_types", "num_attention_heads", "num_key_value_heads", "head_dim",
+             "rope_parameters", "indexer_n_heads", "indexer_head_dim", "indexer_compress_ratio",
+             "indexer_budget", "linear_num_key_heads", "linear_key_head_dim",
+             "linear_num_value_heads", "linear_value_head_dim", "linear_conv_kernel_dim",
+             "num_experts", "num_experts_per_tok", "moe_intermediate_size",
+             "shared_expert_intermediate_size", "hc_count", "hc_lowrank", "ple_layers"},
+            {"ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
+             "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "ngram_seed",
+             "latent_moe", "fp32_direct", "norm_unit_offset", "hc_prefill_inject",
+             "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales"},
+            "Qwen4Exp text config");
     }
     TextConfig out;
+    out.ffn = dense ? FfnKind::Dense : FfnKind::Moe;
     const auto boolean = [&](const char* name, bool fallback) {
         if (!value.contains(name)) { return fallback; }
         if (!value.at(name).is_boolean()) {
@@ -76,6 +104,7 @@ TextConfig parse_text_config(const Json& value) {
     out.norm_unit_offset        = boolean("norm_unit_offset", true);
     out.hc_prefill_inject       = boolean("hc_prefill_inject", false);
     out.gdn_a_is_log            = boolean("gdn_a_is_log", true);
+    out.gdn_gate_silu           = boolean("gdn_gate_silu", false);
     out.expert_output_scales    = boolean("expert_output_scales", false);
     out.hidden_size             = integer(value, "hidden_size");
     out.vocab_size              = integer(value, "vocab_size");
@@ -135,27 +164,52 @@ TextConfig parse_text_config(const Json& value) {
     out.linear_num_value_heads = integer(value, "linear_num_value_heads");
     out.linear_value_head_dim  = integer(value, "linear_value_head_dim");
     out.linear_conv_kernel_dim = integer(value, "linear_conv_kernel_dim");
-    out.num_experts                     = integer(value, "num_experts");
-    out.num_experts_per_tok             = integer(value, "num_experts_per_tok");
-    out.moe_intermediate_size           = integer(value, "moe_intermediate_size");
-    out.shared_expert_intermediate_size = integer(value, "shared_expert_intermediate_size");
-    out.hc_count             = integer(value, "hc_count");
-    out.hc_lowrank           = integer(value, "hc_lowrank");
-    out.ple_embed_dim        = integer(value, "ple_embed_dim");
-    out.ple_conv_kernel_size = integer(value, "ple_conv_kernel_size");
-    out.ngram                = NgramHashSpec{
-        .vocab_size      = out.vocab_size,
-        .ngram_size      = integer(value, "ngram_size"),
-        .heads_per_ngram = integer(value, "heads_per_ngram"),
-        .ple_layer_index = 0,
-        .vocab_base      = artifact::require_u64(value.at("ngram_vocab_size_base"),
-                                                 "ngram_vocab_size_base", true),
-        .divisible_by    = artifact::require_u64(value.at("make_ngram_vocab_size_divisible_by"),
-                                                 "make_ngram_vocab_size_divisible_by", true),
-        .seed = artifact::require_u64(value.at("ngram_seed"), "ngram_seed", false),
-    };
+    if (dense) {
+        out.intermediate_size = integer(value, "intermediate_size");
+    } else {
+        out.num_experts                     = integer(value, "num_experts");
+        out.num_experts_per_tok             = integer(value, "num_experts_per_tok");
+        out.moe_intermediate_size           = integer(value, "moe_intermediate_size");
+        out.shared_expert_intermediate_size = integer(value, "shared_expert_intermediate_size");
+    }
+    out.hc_count   = integer(value, "hc_count");
+    out.hc_lowrank = integer(value, "hc_lowrank");
     const auto& ple = value.at("ple_layers");
     if (!ple.is_array()) { throw ArtifactError("ple_layers must be an array of blocks"); }
+    constexpr const char* kPleFields[] = {"ple_embed_dim",
+                                          "ple_conv_kernel_size",
+                                          "ngram_size",
+                                          "heads_per_ngram",
+                                          "ngram_vocab_size_base",
+                                          "make_ngram_vocab_size_divisible_by",
+                                          "ngram_seed"};
+    std::size_t carried = 0;
+    for (const char* name : kPleFields) { carried += value.contains(name) ? 1 : 0; }
+    if (carried != 0 && carried != std::size(kPleFields)) {
+        throw ArtifactError("the PLE and n-gram fields come together");
+    }
+    const bool ple_fields = carried != 0;
+    // Dense Qwen4's member list already refuses the PLE fields.
+    if (dense && !ple.empty()) { throw ArtifactError("dense Qwen4 has no PLE blocks"); }
+    if (!ple.empty() && !ple_fields) {
+        throw ArtifactError("PLE blocks require the PLE and n-gram fields");
+    }
+    if (ple_fields) {
+        out.ple_embed_dim        = integer(value, "ple_embed_dim");
+        out.ple_conv_kernel_size = integer(value, "ple_conv_kernel_size");
+        out.ngram                = NgramHashSpec{
+            .vocab_size      = out.vocab_size,
+            .ngram_size      = integer(value, "ngram_size"),
+            .heads_per_ngram = integer(value, "heads_per_ngram"),
+            .ple_layer_index = 0,
+            .vocab_base      = artifact::require_u64(value.at("ngram_vocab_size_base"),
+                                                     "ngram_vocab_size_base", true),
+            .divisible_by    = artifact::require_u64(
+                value.at("make_ngram_vocab_size_divisible_by"),
+                "make_ngram_vocab_size_divisible_by", true),
+            .seed = artifact::require_u64(value.at("ngram_seed"), "ngram_seed", false),
+        };
+    }
     for (const auto& block : ple) {
         const auto index = artifact::require_u64(block, "PLE block", false);
         if (index >= out.num_hidden_layers ||
@@ -166,10 +220,51 @@ TextConfig parse_text_config(const Json& value) {
         out.ple_layers.push_back(static_cast<std::uint32_t>(index));
     }
 
-    // The implemented geometry (Ops registered for these shapes only).
-    require_value(out.hidden_size, 2560, "hidden_size");
-    require_value(out.num_attention_heads, 24, "num_attention_heads");
-    require_value(out.num_key_value_heads, 2, "num_key_value_heads");
+    // The implemented geometry (Ops registered for these shapes only). Dense Qwen4 may also take
+    // hidden 5120 with its hyper-connection rank 640, and four KV heads of six query heads each.
+    // The MoE takes Qwen3.8-Flash-Next's hidden 2560 (24 query heads, 48 Gated DeltaNet value
+    // heads, ten 640-wide experts a token) or Qwen4-35B-A3B's 2048 (16, 32, eight 512-wide).
+    const bool moe_a3b = !dense && out.hidden_size == 2048;
+    if (dense) {
+        if (out.hidden_size != 2560 && out.hidden_size != 5120) {
+            throw ArtifactError("hidden_size is " + std::to_string(out.hidden_size) +
+                                "; this engine implements 2560 or 5120");
+        }
+        require_value(out.hc_lowrank, out.hidden_size / 8, "hc_lowrank");
+        if (out.num_key_value_heads != 2 && out.num_key_value_heads != 4) {
+            throw ArtifactError("num_key_value_heads is " +
+                                std::to_string(out.num_key_value_heads) +
+                                "; this engine implements 2 or 4");
+        }
+        // Whole 256-value blocks of every stored format along the down projection's inputs.
+        if (out.intermediate_size % 256 != 0) {
+            throw ArtifactError("intermediate_size is " + std::to_string(out.intermediate_size) +
+                                "; this engine implements multiples of 256");
+        }
+    } else {
+        if (out.hidden_size != 2048 && out.hidden_size != 2560) {
+            throw ArtifactError("hidden_size is " + std::to_string(out.hidden_size) +
+                                "; this engine implements 2048 or 2560");
+        }
+        require_value(out.hc_lowrank, out.hidden_size / 8, "hc_lowrank");
+        require_value(out.num_key_value_heads, 2, "num_key_value_heads");
+    }
+    if (dense) {
+        const std::uint32_t group =
+            out.num_attention_heads % out.num_key_value_heads == 0
+                ? out.num_attention_heads / out.num_key_value_heads
+                : 0;
+        if (out.num_attention_heads > 24 ||
+            (group != 4 && group != 6 && group != 8 && group != 12)) {
+            throw ArtifactError("num_attention_heads is " +
+                                std::to_string(out.num_attention_heads) + " for " +
+                                std::to_string(out.num_key_value_heads) +
+                                " KV heads; this engine implements 4, 6, 8 or 12 per KV head, "
+                                "at most 24");
+        }
+    } else {
+        require_value(out.num_attention_heads, moe_a3b ? 16 : 24, "num_attention_heads");
+    }
     require_value(out.head_dim, 256, "head_dim");
     require_value(out.indexer_n_heads, 4, "indexer_n_heads");
     require_value(out.indexer_head_dim, 128, "indexer_head_dim");
@@ -177,25 +272,34 @@ TextConfig parse_text_config(const Json& value) {
     require_value(out.indexer_budget, 2048, "indexer_budget");
     require_value(out.linear_num_key_heads, 16, "linear_num_key_heads");
     require_value(out.linear_key_head_dim, 128, "linear_key_head_dim");
-    require_value(out.linear_num_value_heads, 48, "linear_num_value_heads");
+    require_value(out.linear_num_value_heads, moe_a3b ? 32 : 48, "linear_num_value_heads");
     require_value(out.linear_value_head_dim, 128, "linear_value_head_dim");
     require_value(out.linear_conv_kernel_dim, 4, "linear_conv_kernel_dim");
-    // 512 experts, or fewer in an expert-pruned release (the router keeps one row per expert).
-    if (out.num_experts < out.num_experts_per_tok || out.num_experts > 512) {
-        throw ArtifactError("num_experts is " + std::to_string(out.num_experts) +
-                            "; this engine implements 10 to 512");
+    if (!dense) {
+        // Up to 512 experts (Flash-Next 512, Qwen4-35B-A3B 256), or fewer in an expert-pruned
+        // release (the router keeps one row per expert).
+        const std::uint32_t top = moe_a3b ? 8 : 10, width = moe_a3b ? 512 : 640;
+        require_value(out.num_experts_per_tok, top, "num_experts_per_tok");
+        if (out.num_experts < out.num_experts_per_tok || out.num_experts > 512) {
+            throw ArtifactError("num_experts is " + std::to_string(out.num_experts) +
+                                "; this engine implements " + std::to_string(top) + " to 512");
+        }
+        require_value(out.moe_intermediate_size, width, "moe_intermediate_size");
+        require_value(out.shared_expert_intermediate_size, width,
+                      "shared_expert_intermediate_size");
     }
-    require_value(out.num_experts_per_tok, 10, "num_experts_per_tok");
-    require_value(out.moe_intermediate_size, 640, "moe_intermediate_size");
-    require_value(out.shared_expert_intermediate_size, 640, "shared_expert_intermediate_size");
     require_value(out.hc_count, 4, "hc_count");
-    require_value(out.hc_lowrank, 320, "hc_lowrank");
-    require_value(out.ple_embed_dim, 2560, "ple_embed_dim");
-    require_value(out.ple_conv_kernel_size, 4, "ple_conv_kernel_size");
-    require_value(out.ngram.ngram_size, 3, "ngram_size");
-    require_value(out.ngram.heads_per_ngram, 8, "heads_per_ngram");
-    require_value(out.ple_embed_dim / out.ngram_heads(), 160, "n-gram head width");
+    if (ple_fields) {
+        // 16 n-gram heads (ngram_rows) of an embedding 2560 wide (160 values a head), or 2048 (128)
+        // at Qwen4-35B-A3B's hidden width.
+        require_value(out.ple_embed_dim, moe_a3b ? 2048 : 2560, "ple_embed_dim");
+        require_value(out.ple_conv_kernel_size, 4, "ple_conv_kernel_size");
+        require_value(out.ngram.ngram_size, 3, "ngram_size");
+        require_value(out.ngram.heads_per_ngram, 8, "heads_per_ngram");
+    }
     if (value.contains("latent_moe")) {
+        // Edge0's latent experts: Flash-Next's geometry only (ops::moe_latent_gguf).
+        if (moe_a3b) { throw ArtifactError("latent_moe requires hidden_size 2560"); }
         if (out.expert_output_scales) {
             throw ArtifactError("expert_output_scales requires ordinary, not latent experts");
         }
@@ -242,6 +346,10 @@ void apply_loop(TextConfig& text, const Json& value, const LoopDepthOptions& opt
     if (text.latent_moe) {
         throw ArtifactError("Edge0's latent experts take no loop adapter: its adapters train "
                             "Qwen3.8-Flash-Next's own experts");
+    }
+    if (text.dense()) {
+        throw ArtifactError("dense Qwen4 takes no loop adapter: the adapters update a router and "
+                            "a shared expert, which its MLP blocks lack");
     }
     if (options.cd_mode != LoopCdMode::Hidden) {
         throw ArtifactError("a loop adapter takes LoopCD-Hidden (--loop-cd-mode hidden)");
@@ -377,23 +485,38 @@ TextConfig parse_text_config(const artifact::Directory& directory,
 }
 
 MtpConfig parse_mtp_config(const Json& value, const TextConfig& text) {
-    artifact::require_members(value, {"architectures", "rope_theta", "num_experts"}, {},
-                              "Qwen4Exp MTP config");
+    if (text.dense()) {
+        artifact::require_members(value, {"architectures", "rope_theta", "intermediate_size"}, {},
+                                  "Qwen4 MTP config");
+    } else {
+        artifact::require_members(value, {"architectures", "rope_theta", "num_experts"}, {},
+                                  "Qwen4Exp MTP config");
+    }
     const auto& architectures = value.at("architectures");
     if (!architectures.is_array() || architectures.size() != 1 ||
-        architectures[0] != "Qwen4ExpMTP") {
-        throw ArtifactError("Qwen4Exp MTP config: architecture mismatch");
+        architectures[0] != (text.dense() ? "Qwen4MTP" : "Qwen4ExpMTP")) {
+        throw ArtifactError("Qwen4 MTP config: architecture mismatch");
     }
     MtpConfig out;
-    out.rope_theta  = positive_float(value, "rope_theta");
-    out.num_experts = integer(value, "num_experts");
+    out.rope_theta = positive_float(value, "rope_theta");
     // The sparse-attention kernels rotate at the text model's theta.
     if (out.rope_theta != text.rope_theta) {
         throw ArtifactError("the MTP block's rope_theta differs from the text model's");
     }
+    if (text.dense()) {
+        out.intermediate_size = integer(value, "intermediate_size");
+        if (out.intermediate_size % 256 != 0) {
+            throw ArtifactError("the MTP block's intermediate_size is " +
+                                std::to_string(out.intermediate_size) +
+                                "; this engine implements multiples of 256");
+        }
+        return out;
+    }
+    out.num_experts = integer(value, "num_experts");
     if (out.num_experts < text.num_experts_per_tok || out.num_experts > 512) {
         throw ArtifactError("the MTP block keeps " + std::to_string(out.num_experts) +
-                            " experts; this engine implements 10 to 512");
+                            " experts; this engine implements " +
+                            std::to_string(text.num_experts_per_tok) + " to 512");
     }
     return out;
 }

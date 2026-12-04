@@ -139,7 +139,8 @@ private:
                   std::shared_ptr<const frontend::FlintMarkers> flint       = {},
                   std::shared_ptr<const frontend::DeepSeekMarkers> deepseek = {},
                   std::shared_ptr<const frontend::InklingMarkers> inkling   = {},
-                  std::shared_ptr<const text::BadWordsFilter> bad_words     = {});
+                  std::shared_ptr<const text::BadWordsFilter> bad_words     = {},
+                  std::optional<TokenId> compact_close                      = {});
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<BadWords> bad_words_;
 

@@ -146,6 +146,26 @@ ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
     return out;
 }
 
+// Renders a one-message generation prompt with thinking off: Qwen4's template closes an empty
+// reasoning block there as `<think></think>`, Qwen3.5's as `<think>\n\n</think>\n\n`.
+ReasoningLayout probe_reasoning_layout(const text::JinjaTemplate& compiled,
+                                       const Json& special_tokens) {
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+    const text::TemplateRenderOptions execution{.control_variables = control_variables};
+    Json context                      = Json::object();
+    context["enable_thinking"]        = false;
+    context["continue_final_message"] = false;
+    context["messages"] = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
+    context["add_generation_prompt"] = true;
+    context.update(special_tokens);
+    try {
+        return compiled.render(context, execution).text.ends_with("<think></think>")
+                   ? ReasoningLayout::Compact
+                   : ReasoningLayout::Spaced;
+    } catch (const std::exception&) { return ReasoningLayout::Spaced; }
+}
+
 void merge_option(Json& context, std::string_view key, const Json& value) {
     const std::string name(key);
     if (context.contains(name) && !context[name].is_null() && context[name] != value) {
@@ -301,6 +321,7 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
     const ProbedEfforts probed = probe_accepted_efforts(result.compiled_, result.special_tokens_);
     result.accepted_efforts_   = probed.accepted;
     result.disable_effort_     = probed.disable;
+    result.reasoning_layout_   = probe_reasoning_layout(result.compiled_, result.special_tokens_);
     return result;
 }
 
@@ -536,7 +557,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         ~StopProbes() { stop.store(true, std::memory_order_relaxed); }
     } stop_on_exit{stop_probes};
     auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    auto layout = inspect_prompt_layout(output, media, reasoning_layout_);
     if (continuation) {
         const auto content = unique_output_region(output, sources.back().tag);
         if (!content || layout.messages.empty())
@@ -557,7 +578,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        layout = inspect_prompt_layout(output, media, reasoning_layout_);
     }
     RenderedChat result;
     result.starts_in_reasoning = layout.starts_in_reasoning;

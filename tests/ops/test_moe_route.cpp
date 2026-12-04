@@ -1,6 +1,7 @@
-// moe_route against an FP64 oracle: the 512- and 256-expert softmax top-10 with renormalised
-// weights and the shared-expert sigmoid gate, from FP32 and BF16 block inputs, including tied
-// logits. A token whose input is NaN (an overflowed hidden state) still selects ten distinct
+// moe_route against an FP64 oracle: the 512- and 256-expert softmax top-10 over hidden 2560
+// (Qwen3.8-Flash-Next) and the 256-expert top-8 over hidden 2048 (Qwen4-35B-A3B), with
+// renormalised weights and the shared-expert sigmoid gate, from FP32 and BF16 block inputs,
+// including tied logits. A token whose input is NaN (an overflowed hidden state) still selects ten distinct
 // experts in range, and the other tokens keep their oracle selection. Every case runs twice more
 // with a completion counter (the selection in the GEMV's last CTA for up to eight tokens): ids,
 // weights and shared equal the first call's bit for bit, and the counter is zero after each call.
@@ -23,7 +24,12 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kHidden = 2560, kTop = 10;
+// The geometry under test: hidden 2560 with ten routes a token, or 2048 with eight.
+int kHidden = 2560, kTop = 10;
+void use_geometry(int hidden, int top) {
+    kHidden = hidden;
+    kTop    = top;
+}
 
 // `kExperts` experts: 512, or the 256 an expert-pruned release keeps.
 int run(int tokens, bool fp32_input, bool ties, std::uint32_t seed, int kExperts = 512,
@@ -227,6 +233,20 @@ int main() {
     failures += run(9, false, false, 9214u, 512, -1, 16, true);
     failures += run(300, false, false, 9215u, 512, -1, 16, true);
     failures += run(3, true, false, 9216u, 256, -1, 4, true);
+
+    // Qwen4-35B-A3B: 256 experts, eight a token, over hidden 2048, at decode, the staged kernel's
+    // widest call, verify, the GEMV/GEMM seam and prefill widths, with ties and a NaN token.
+    use_geometry(2048, 8);
+    failures += run(1, true, false, 9211u, 256);
+    failures += run(4, false, false, 9218u, 256);
+    failures += run(8, false, false, 9212u, 256);
+    failures += run(9, true, false, 9213u, 256);
+    failures += run(1024, false, true, 9214u, 256);
+    failures += run(3, true, true, 9215u, 256);
+    failures += run(3, false, false, 9216u, 256, 1);
+    // The loop adapter's router update at this geometry: the counter form and the GEMM form.
+    failures += run(1, false, false, 9217u, 256, -1, 16, true);
+    failures += run(40, false, false, 9219u, 256, -1, 8, false);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_route\n";
     return failures == 0 ? 0 : 1;
 }

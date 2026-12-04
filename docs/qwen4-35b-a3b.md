@@ -1,0 +1,292 @@
+# Qwen4-35B-A3B
+
+NInfer runs Qwen4-35B-A3B ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B),
+released on 2026-12-03 under Apache-2.0) as a form of [Qwen3.8-Flash-Next](qwen3-8-flash-next.md)
+(`Qwen4ExpForCausalLM`): the same blocks of Gated DeltaNet and Qwen Sparse Attention behind a
+four-stream hyper-connection residual, a hashed n-gram embedding (PLE), a routed MoE with a shared
+expert in every block and an MTP block, at hidden 2048 instead of 2560, with the release's Vision
+tower. It uses the family's load, executor, Engine core, frontend, n-gram table, context cache,
+expert placements, CPU share, MTP drafting, pipeline stages and tensor parallelism.
+
+## Published artifacts
+
+Three of Unsloth's GGUFs ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))
+are converted with the Vision tower and the MTP block. The models are stored without the n-gram
+table, which is published once, in two row formats:
+
+| Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
+|---|---:|---|---|---|
+| [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 9.96 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
+| [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 22.84 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
+| [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.40 | Q8_0 | Q8_0 | Q8_0 |
+| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte | — |
+
+Every matrix keeps its GGUF blocks byte for byte except the hyper-connection matrices, which the
+engine reads as Q8_0 rows. Where Unsloth stores one in another format (UD-IQ1_S's text up matrices
+and its MTP block's mixers, Q4_K; UD-Q4_K_M's MTP block's mixers, Q5_K), the converter decodes it
+and quantizes the values to Q8_0 by ggml's reference rounding. The GGUFs' F32 matrices (the routers
+and the Gated DeltaNet convolutions, 22,478,848 values) hold BF16 values exactly and are stored as
+BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`, kept in BF16. Each repository's `NOTICE`
+lists the sources and these changes.
+
+The IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0
+table that of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. Each model reads either table
+([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)); the
+tables of Flash-Next and Edge0 have 160 values a row and do not fit.
+
+## The release
+
+The release's `config.json` (`Qwen4MoeForConditionalGeneration`, `model_type` `qwen4_moe`, text
+`qwen4_moe_text`) describes 40 layers (30 Gated DeltaNet, 10 QSA), hidden 2048, 16 query heads of
+256 over 2 KV heads, Gated DeltaNet 16 key heads and 32 value heads of 128, 256 routed experts of
+width 512 with eight a token beside a shared expert of the same width, hyper-connections of 4
+streams and rank 256, Flash-Next's indexer (4 heads of 128, compression 4, budget 2048), a PLE
+embedding of 2048 before the second layer (`ple_layer_ids` [2], one-indexed) from 16 n-gram heads
+of 128 over a table of 160,003,584 rows (`ngram_vocab_size_base` 10,000,000), the sigmoid output
+gate, a rotary base of 1e7 over 64 of 256 dimensions (interleaved M-RoPE sections 11, 11 and 10), a
+native context of 1,048,576 positions, one MTP layer and a vocabulary of 248,320. Its Vision tower
+has 27 blocks of 1152 and patches of 16, merged into 2048-wide tokens. The weights are BF16; the
+n-gram table alone holds 20.5 billion values (40.96 GB).
+
+The tokenizer at the release's root is a tiktoken vocabulary that a remote-code `Qwen4Tokenizer`
+renders in Python. The release's `tokenizer-compat` folder holds a regular tokenizer and its chat
+template; where the root has no `tokenizer.json`, the converter takes the tokenizer, its config and
+the chat template from that folder.
+
+### Chat template
+
+The release's compatibility template (`tokenizer-compat/chat_template.jinja`; llama.cpp ships the
+same rendering as `models/templates/Qwen4-35B-A3B.jinja`; the frontend tests pin it in
+`tests/fixtures/qwen4`) opens every prompt with the system message
+`Reasoning effort is set to xhigh|high|low|off.`, puts a caller's system message in a second
+system turn, writes a closed turn as `<think>R</think>C` with tool calls right after `C` and no
+line breaks, and opens the answer with `<think>` (`<think></think>` with thinking off). The native
+Qwen4 renderer of vLLM's draft [pull request 71659](https://github.com/vllm-project/vllm/pull/71659)
+writes the same layout and keeps `<think>`, `</think>`, `<tool_call>` and `</tool_call>` as special
+tokens. The frontend reads this compact layout from the template at startup (the thinking-off
+generation prompt ends with `<think></think>`):
+
+- the model's `</think>` token closes its reasoning whatever follows it, the same text spelled by
+  other tokens stays reasoning;
+- a thinking budget or the reasoning-loop guard's `conclude` closes the reasoning with the
+  early-close guidance and that token;
+- a request's effort renders as the nearest one the template accepts: `minimal` as `low`, `medium`
+  as `high`, `max` as `xhigh`, `none` and disabled thinking as `off`.
+
+## What the engine accepts
+
+`tools/convert/qwen4_exp.py` reads the checkpoint's `config.json` under Flash-Next's architectures
+or `Qwen4MoeForConditionalGeneration` / `Qwen4MoeForCausalLM`, with the text `model_type`
+`qwen4_exp_text`, `qwen4_moe_text` or `qwen4_moe` (transformers' names), and writes Flash-Next's
+text config; `src/models/qwen4_exp/config.cpp` checks it. A MoE text config at hidden
+2048 must have:
+
+| Field | Accepted |
+|---|---|
+| `hidden_size`, `hc_lowrank`, `hc_count` | 2048, 256, 4 |
+| `num_attention_heads`, `num_key_value_heads`, `head_dim` | 16 query heads of 256 over 2 KV heads |
+| `linear_*` | Gated DeltaNet with 16 key heads and 32 value heads of 128, a convolution of 4 |
+| `indexer_*` | Flash-Next's: 4 indexer heads of 128, one key head, compression 4, budget 2048 |
+| `num_experts`, `num_experts_per_tok` | 8 to 512 routed experts (the release: 256), eight a token |
+| `moe_intermediate_size`, `shared_expert_intermediate_size` | 512 and 512 |
+| `ple_layer_ids` and the PLE fields | none (an empty or absent list: the converter leaves the PLE and n-gram fields out, and the model has no table), or one Gated DeltaNet layer (the release: the second) with an embedding of 2048 from 16 n-gram heads of 128 (eight of each order, n-grams of 3) and a convolution of 4 |
+| `output_gate_type` | `"sigmoid"` (the release) or `"silu"`; absent or null is `hidden_act` (SiLU), as in transformers |
+| `latent_moe` | refused (Edge0's latent experts exist at 2560 only) |
+
+transformers implements the model as Qwen4 MoE since its pull request 51678 (`Qwen4MoeConfig`,
+`Qwen4MoeForConditionalGeneration`), and the FP64 reference matches it
+([checks](qwen4-dense.md#checks-against-transformers)). transformers' config defaults (512 experts,
+ten a token, hyper-connection rank 320 and 4 indexer heads of 256 at hidden 2048) are not the
+release's, and the engine does not implement them.
+
+## Converting
+
+### From Unsloth's GGUFs
+
+`qwen3_8_flash_next_gguf` reads Unsloth's GGUFs as it reads Flash-Next's: every matrix in its block
+format ([Published artifacts](#published-artifacts)). `--model` needs only the release's
+configuration and tokenizer files, not its safetensors. Each of Unsloth's quantized releases is
+two shards: the model, and the n-gram table (`--source ngram`). The model's shard stores the MTP
+block after the 40 layers (block 40, `nextn_predict_layers` 1), and `mtp` among the components
+reads it from there; `--source mtp` takes an MTP GGUF instead. llama.cpp's exporter writes
+matrices that read the same input as one tensor (`attn_qkv_gate`, `ssm_beta_alpha`,
+`hc_{attn,ffn}_down_inject`); the converter splits them by rows. Where the GGUF stores n-gram hash
+constants, they must equal those the config derives.
+
+```bash
+hf download Qwen/Qwen4-35B-A3B --local-dir models/Qwen4-35B-A3B \
+  --include '*.json' 'tokenizer-compat/*'
+hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir models/Qwen4-35B-A3B-GGUF \
+  --include 'UD-Q4_K_M/*' mmproj-BF16.gguf
+
+# The model without its table, with the Vision tower and the MTP block.
+python3 -m tools.convert --model models/Qwen4-35B-A3B \
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
+  --source gguf=models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+  --source ngram=models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf \
+  --source vision=models/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf \
+  --device cpu --rows-per-chunk 65536 \
+  --name qwen4-35b-a3b --out models/Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer
+
+# The table, as an artifact of its own.
+python3 -m tools.convert --model models/Qwen4-35B-A3B \
+  --recipe qwen3_8_flash_next_gguf --components ngram \
+  --source ngram=models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf \
+  --device cpu --rows-per-chunk 65536 \
+  --out models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer
+```
+
+Unsloth's other sizes were not converted.
+
+### From the safetensors checkpoint
+
+Two recipes read the release's safetensors. Both write the attention, Gated DeltaNet and embedding
+Q8, the head Q6 and the n-gram table as FP8 rows; they differ in the experts:
+
+| Recipe | Routed and shared experts | Routed experts of the 40 layers | Placements |
+|---|---|---|---|
+| `qwen3_8_flash_next` | gate and up Q4, down Q5, the shared expert Q8 (native rows) | about 18.5 GB | the device or pinned host memory, with the CPU share |
+| `qwen3_8_flash_next_q8` | GGUF Q8_0 banks (8.5 bits a weight), the MTP block's too | about 34.2 GB | every placement: the device, pinned host memory or the artifact's files (`--expert-residency disk`), the CPU share, tensor parallelism |
+
+The sizes are computed from the geometry (32.2 billion routed-expert weights). Disk residency and
+tensor parallelism run GGUF block banks only, so the first recipe's experts take neither. The
+n-gram table's 160,003,584 rows hold 128 values each (130 bytes as FP8 rows, 20.8 GB).
+
+```bash
+# Text, MTP block and the n-gram table in one file, experts as GGUF Q8_0 banks:
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
+  --components text,mtp,ngram --source ngram=models/Qwen4-35B-A3B \
+  --out models/qwen4-35b-a3b-q8-ninfer-v3.ninfer
+```
+
+`--components text` writes the model without its table, and `--components ngram` the table
+artifact, as for Flash-Next. A model without PLE converts with `--components text,mtp` and has no
+table. Both recipes bind every one of the release's 32,931 parameters (text, MTP, n-gram table and
+Vision tower) from its safetensors headers; neither has converted the release's weights.
+
+## Running
+
+```bash
+hf download WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3 Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
+  --local-dir models
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
+  Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer --local-dir models
+
+./build/apps/ninfer-serve models/Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
+  --ngram-table models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
+  --spec mtp --draft-tokens 3 --vision --max-context 32768
+```
+
+The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
+in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
+(`--expert-residency disk`), the CPU share of a decode call's misses (`--expert-dma-share`), MTP
+drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
+Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
+`--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
+tower (`--vision`; video is not checked on this model). Disk residency and tensor parallelism need
+GGUF expert banks: the published artifacts, or the `qwen3_8_flash_next_q8` recipe.
+
+What differs at hidden 2048:
+
+- The GGUF experts' decode form (the few-launch path Flash-Next takes up to eight tokens) is
+  implemented for hidden 2560 only; Qwen4-35B-A3B's GGUF experts decode through the staged
+  kernels. The native experts of `qwen3_8_flash_next` have kernels of their own geometry.
+- The Gated DeltaNet a and b projections have 32 rows (one a value head), no whole 128-row tile of
+  the GGUF matrix kernel. Up to 64 columns they take the vector kernel in groups of eight columns,
+  above that the BF16 dequantization with cuBLAS ([GGUF products](gguf.md#products)).
+- A KV head of the sparse attention serves eight query heads. Prompt calls of more than eight
+  tokens attend on tensor cores where that measured faster than the SIMT kernel
+  ([measurements](#prompt-attention-on-tensor-cores)).
+
+## Checks on the release
+
+On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for
+`75;80;86;89;120a`, 2026-12-04), with the published artifacts:
+
+| Check | Result |
+|---|---|
+| `ninfer_linear_gguf_test` | 234 cases pass, among them every format at K = 2048 with 32 and with 200 rows |
+| `ninfer-perplexity`, the first 40 KB of `wikitext/00.txt` (9,450 targets, context 4,096, stride 2,048, BF16 KV), each model with the table it names | UD-IQ1_S 6.711792, UD-Q4_K_M 6.586407, Q8_0 6.565311 |
+| The same with the other table | Q8_0 with the IQ4_NL table 6.560306, UD-Q4_K_M with the Q8_0 table 6.582979 |
+| UD-Q4_K_M with INT8 KV and the context of 4,096, experts in host memory and on disk | 6.573124 both, the same total NLL |
+| llama.cpp's `llama-perplexity` (1579b02, 2026-12-04) on the same GGUFs and text, `-c 4096` | the 2,048 targets both score at the same positions (llama.cpp's second chunk, NInfer's third window): NInfer's mean NLL 0.76% (UD-IQ1_S), 0.35% (UD-Q4_K_M) and 0.32% (Q8_0) higher; with `-c 2048` on Q8_0, the three windows that match chunks differ by −0.12%, +0.33% and −0.24% |
+| Greedy decode after a 133-token code prompt (`examples/cli/messages/scenario_code_python.json`), 256 tokens, thinking off | the table below; MTP's tokens are plain decoding's in all three |
+| Chat, UD-Q4_K_M, a train from 9:40 to 13:05 | at effort `low` (117 tokens with the reasoning) and with thinking off: "The trip takes 3 hours and 25 minutes." |
+| Vision, UD-Q4_K_M, `examples/cli/messages/image_chart.json` | `NIFER VISION 731；3；左侧`: the title, the three red circles, the blue square on the left |
+
+| Artifact | Weights on the GPU, GiB | Decode, tok/s | MTP, 3 drafts, tok/s | Drafts accepted | Prompt, tok/s |
+|---|---:|---:|---:|---|---:|
+| UD-IQ1_S | 8.65 (9.11 with MTP) | 137.7 | 179.1 | 48.9%, 2.47 tokens a round | 2.05k |
+| UD-Q4_K_M | 21.4 (22.0) | 115.0 | 143.3 | 50.5%, 2.51 | 1.95k |
+| Q8_0 | 34.7 (35.6) | 108.6 | 124.0 | 49.2%, 2.48 | 1.65k |
+
+The workspace took 2.38-2.39 GiB. The llama.cpp windows compare one or three windows of 2,048
+targets; NInfer's own window 0 scores 4,095 targets and llama.cpp's first chunk 2,047, so they are
+left out.
+
+Not checked on the release: video; the FP8 release
+([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)); the safetensors recipes'
+output; pipeline stages, tensor parallelism, the CPU share, the context cache and the KV formats
+other than BF16 and INT8 (the [synthetic checks](#checks-on-a-synthetic-checkpoint) cover them);
+speed with host or disk experts and on other cards.
+
+## Checks on a synthetic checkpoint
+
+Before the release, the code was checked on a synthetic checkpoint of its geometry.
+[`qwen4_synthetic.py`](../tools/reference/qwen4_synthetic.py) `--model a3b` writes a safetensors
+checkpoint of the geometry above with seeded random weights from Flash-Next's config
+(`tests/fixtures/qwen4_exp`): PLE on layer 1, 256 experts, the MTP block. The checks below ran on
+eight of its 40 layers (Gated DeltaNet in layers 0-2 and 4-6, QSA in 3 and 7; 17 GB of BF16).
+
+```bash
+python3.11 -m tools.reference.qwen4_synthetic --model a3b --layers 8 --out models/a3b-synth \
+  --tokenizer models/Qwen3.6-35B-A3B
+python3.11 -m tools.convert --model models/a3b-synth --recipe qwen3_8_flash_next \
+  --components text,mtp,ngram --source ngram=models/a3b-synth --out models/a3b-synth.ninfer
+```
+
+Results on two RTX 3090s at 350 W, their default limit (driver 580.178.04, CUDA 13.4.3, the build
+for `75;80;86;89;120a`, 2026-12-01):
+
+| Check | Result |
+|---|---|
+| Op and model tests at the A3B geometry against their FP64 oracles: the router, the native, GGUF and CPU experts, expert misses, hyper-connections, PLE injection, sparse attention with groups of eight, the indexer | pass; on 2026-11-30, before the n-gram rows took 128 values, also on an RTX 5060 Ti (180 W of 180 W, driver 580.159.03) and an RTX 2080 Ti (250 W of 250 W) |
+| A 4-layer slice (PLE on layer 1, QSA in layer 3) in BF16 against the FP64 reference (`tools.reference.qwen4_exp --compare`, prefixes of 128 and 2,112 tokens, 16 steps each) | logits relative L2 2.75-3.17e-3 and KL 0.90-1.33e-4 at 30 of 32 steps, 8.3e-3 and 3.2e-4 at two; the top-1 token differs at 2 steps (FP64 margins 0.0041 and 0.034) |
+| The same slice in the `qwen3_8_flash_next` recipe | relative L2 2.58-2.95e-2, KL 2.4-3.3e-3; top-1 differs at the first of those 2 steps |
+| `ninfer_qwen4_exp_generate_real`, the 8-layer artifact on one GPU and as two stages | pass |
+| `ninfer-perplexity`, 1,900 tokens of wikitext, `qwen3_8_flash_next` | mean NLL 16.062116-16.062979 over `bf16`, `bf16p`, `fp16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `rk4v4` and `rk8v4`; `bf16` 16.062581, and `bf16p`, host experts, host experts with a CPU share of 0.5 and two stages equal to it |
+| The same in `qwen3_8_flash_next_q8`, `bf16` | 16.062481 with experts on the device, on the host, on disk and on the host with a CPU share of 0.5, and as two stages; 16.063116 with tensor parallelism over both cards |
+| `ninfer`, `qwen3_8_flash_next_q8`, a 2,765-token prompt | completes with tensor parallelism and MTP over both cards, and with disk experts |
+| `ninfer_qwen4_exp_engine_real`, `qwen3_8_flash_next_q8` as two stages, MTP with 1, 4, 8 and 15 drafts | pass except the check that needs a trained model (below); a restarted Engine resumes from the 700-token prefix its disk tier kept; with tensor parallelism the first token of a three-chunk prompt is the two stages' |
+| `ninfer-serve` with the context cache, a 1,574-token prompt three times | 1,557 and 1,567 prompt tokens reused |
+
+At the two steps whose top-1 token differs, the logits' error is that of the other steps, and no
+router ranks its eighth and ninth experts closer than 7.9e-3 of the mean of its top eight logits
+(the median over all positions is 3.7e-3): the two tokens are near a tie in the logits themselves.
+The two steps of 8.3e-3 are the same token after both prefixes; there layer 0's router ranks those
+experts 1.3e-4 apart, a near tie consistent with the engine routing that token to another expert
+than the reference does, which these checks do not prove.
+
+Random weights do not check what a trained model does: the MTP block's drafts are not accepted
+there (0 of 186 in the `ninfer` run with tensor parallelism), and the reference never draws its EOS
+token in 256 tokens (`the default EOS token actually terminates the reference` fails). The release's
+drafts and speed are in [Checks on the release](#checks-on-the-release).
+
+## Prompt attention on tensor cores
+
+A prompt call of more than eight tokens attends on tensor cores or on the SIMT kernel by the
+cache's storage and the card's generation, as the sparse-attention kernel measured both at eight
+query heads per KV head (two KV heads, 1,024 queries over 2,051 positions, the median of 20 runs
+each). SIMT time over tensor-core time, above 1 where tensor cores are faster:
+
+| Storage | RTX 3090 | RTX 5080 | RTX 2080 Ti |
+|---|---|---|---|
+| `bf16` | 2.26 | 2.59 | 0.28 |
+| `fp16` | 1.37 | 1.51 | 1.34 |
+| `bf16p` | 1.12 | 1.03 | 0.23 |
+| `int8`, `rk8v4`, `fp8`, `k8v4`, `nvfp4` | 0.84-0.89 | 0.78-0.86 | 1.21-1.36 |
+| `rk4v4`, `rk4v4-e8`, `rk2v4-e8` | 0.82-0.84 | 0.74-0.78 | 1.17-1.24 |
+
+Ampere and Blackwell cards take tensor cores for `bf16`, `fp16` and `bf16p`; Turing cards for every
+storage that the kernel decodes to FP16 tiles (all but `bf16` and `bf16p`, whose BF16 MMAs Turing
+emulates). Volta emulates every MMA and keeps the SIMT kernel. The RTX 5080's `bf16p` margin is 3%.

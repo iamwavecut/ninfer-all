@@ -521,7 +521,9 @@ holds `ckpt_final` as an overlay, `Looped-Qwen3.8-Flash-Next-adapter-ninfer-v3.n
 ([Qwen3.8-Flash-Next](qwen3-8-flash-next.md)), which share the model's geometry; each keeps its
 MTP block and DFlash2 drafter. The measurements [below](#flash-next-measurements) ran UD-IQ2_XS. The
 Coder IQ1_M build refuses it: its router scores 256 experts a layer and the adapter's router updates
-score 512. Edge0's latent experts refuse it too.
+score 512. Edge0's latent experts refuse it too, and so does dense Qwen4, whose MLP blocks have no
+router or shared expert for its updates; Qwen4-35B-A3B refuses it by its hyper-connection stack
+(4 × 2048 values, the adapter's 4 × 2560).
 
 ### Converting the Flash-Next adapter
 

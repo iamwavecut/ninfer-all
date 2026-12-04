@@ -164,6 +164,9 @@ its name, `weight_scale_inv` is the dequantization multiplier. Source overrides 
 selected checkpoint's layout, including MTP. Unscaled FP8 banks are refused.
 An FP8 text checkpoint still needs a separate supported table source: IQ4_NL GGUF or HF BF16
 shards. Import of the FP8 checkpoint's own n-gram encoding is not implemented.
+`qwen3_8_flash_next_q8` writes every routed and shared expert, the MTP block's too, as GGUF Q8_0
+banks instead (8.5 bits a weight), which disk residency and tensor parallelism take; the other
+recipe's native expert rows take the device and host placements only.
 
 ```bash
 python3.11 -m tools.convert --model /path/to/HF-BF16-checkpoint \

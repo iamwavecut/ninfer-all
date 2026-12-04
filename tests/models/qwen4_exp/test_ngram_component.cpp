@@ -4,7 +4,8 @@
 // both tables' descriptors. It refuses a model stored without its rows when no table artifact is
 // given, a table artifact without rows, rows stored in another format than described, and a
 // descriptor whose constants differ from the model's; is_ngram_table_artifact tells a table
-// artifact from a model.
+// artifact from a model. Rows are Qwen3.8-Flash-Next's 160 values a head, and Qwen4-35B-A3B's 128
+// in a narrower model, which refuses a table of the wider rows.
 #include "artifact/framing.h"
 #include "artifact/reader.h"
 #include "models/qwen4_exp/ngram_component.h"
@@ -27,7 +28,7 @@ using ninfer::artifact::Json;
 
 namespace {
 
-constexpr std::uint64_t kWidth = 160;
+std::uint64_t kWidth = 160; // a row's values in the case running
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -349,6 +350,48 @@ int run() {
     return 0;
 }
 
+// Qwen4-35B-A3B's rows of 128 values a head: their bytes in each format, and a table of
+// Flash-Next's 160-value rows refused for the narrower model.
+int run_narrow() {
+    kWidth                   = 160;
+    const TextConfig wide    = text_config();
+    kWidth                   = 128;
+    const TextConfig config  = text_config();
+    require(config.ngram_width() == 128 && wide.ngram_width() == 160, "the two row widths");
+    const std::uint64_t rows = derive_ngram_hash_constants(config.ngram).rows;
+    const std::string digest(64, 'c');
+    const Directory dir;
+    const Json text = {{"config", Json::object()}};
+    for (const auto& [table, bytes] : std::vector<std::pair<Table, std::uint32_t>>{
+             {Table{"gguf_iq4_nl", 72, "gguf_blocks_v1"}, 72},
+             {Table{"gguf_q8_0", 136, "gguf_blocks_v1"}, 136},
+             {Table{"bf16", 256, "contiguous_le_v1"}, 256},
+             {Table{"fp8_e4m3fn_row_fp16", 130, "row_interleaved_v1"}, 130}}) {
+        const auto path = dir.write(
+            table.format + ".ninfer",
+            {{"text", text}, {"ngram", {{"config", descriptor(config, table.format, digest)}}}},
+            &table, rows, true);
+        const auto source = ngram_table_source(ninfer::artifact::Reader(path), path, config);
+        require(source.layout.row_bytes == bytes && source.layout.segments[0].bytes == rows * bytes,
+                table.format + " rows of 128 values");
+    }
+    kWidth = 160;
+    const Table wider{"gguf_iq4_nl", 90, "gguf_blocks_v1"};
+    const auto wide_table = dir.write(
+        "wide.ninfer", {{"ngram", {{"config", descriptor(wide, wider.format, digest)}}}}, &wider,
+        rows, false);
+    kWidth          = 128;
+    const auto bare = dir.write(
+        "bare.ninfer",
+        {{"text", text}, {"ngram", {{"config", descriptor(config, wider.format, digest)}}}},
+        nullptr, rows, true);
+    refuses([&] {
+        (void)ngram_table_source(ninfer::artifact::Reader(bare), bare, config, wide_table);
+    }, "row_width", "a table of 160-value rows for a model of 128");
+    kWidth = 160;
+    return 0;
+}
+
 int writer_fixture(const std::filesystem::path& path, const std::filesystem::path& oracle) {
     using namespace ninfer;
     using namespace ninfer::test;
@@ -408,7 +451,7 @@ int main(int argc, char** argv) {
         if (argc == 4 && std::string(argv[1]) == "--writer-fixture") {
             return writer_fixture(argv[2], argv[3]);
         }
-        const int result = run();
+        const int result = run() + run_narrow();
         std::cout << "PASS qwen4_exp n-gram table source\n";
         return result;
     } catch (const std::exception& error) {

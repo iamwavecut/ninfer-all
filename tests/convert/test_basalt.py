@@ -304,6 +304,8 @@ def test_text_scalar_mapping_retains_native_precision(monkeypatch):
     shapes = q.expected_tensors()
 
     class Source:
+        tensors = shapes
+
         def read_direct(self, name):
             value = -1.123456 if name.endswith("ssm_a") else 1.0009765625 if "ple_conv1d" in name else 1.123456
             return np.full(shapes[name][0], value, dtype=np.float32)
@@ -313,9 +315,11 @@ def test_text_scalar_mapping_retains_native_precision(monkeypatch):
 
     monkeypatch.setattr(q, "matrix_source", matrix)
     monkeypatch.setattr(q, "hc_matrix_source", lambda src, name, shape: matrix(src, name, shape)[0])
-    config = {"num_hidden_layers": 2, "num_experts": 10,
-              "layer_types": ["linear_attention", "full_attention"], "ple_layers": [0],
-              "gdn_a_is_log": False}
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "qwen4_exp" / "config.json"
+    config = qwen4_exp.text_config(json.loads(fixture.read_text())) | {
+        "num_hidden_layers": 2, "num_experts": 10,
+        "layer_types": ["linear_attention", "full_attention"], "ple_layers": [0],
+        "gdn_a_is_log": False}
     mapped = q.text_sources(Source(), config, (1, 3),
         norm_source=lambda src, name, _: basalt.stored_norm(src.read_direct(name), name),
         direct_dtype=torch.float32)
