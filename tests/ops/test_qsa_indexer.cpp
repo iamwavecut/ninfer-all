@@ -391,6 +391,17 @@ int main() {
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
+    // Calls of more than 256 queries select span by span: a last span of 88 queries, one of a
+    // single query that selects split, and a prompt chunk of 1,024 in a quarter of its key rows.
+    failures += selection_case(600, 700, 2050);
+    failures += selection_case(257, 8300, 32700);
+    failures += selection_case(1024, 16385, 0);
+    failures += selection_case(1024, 16385, 61000, true);
+    if (ops::qsa_indexer_select_workspace_bytes(1024, 65537) >
+        ops::qsa_indexer_select_workspace_bytes(256, 65537) + 4096) {
+        std::cout << "FAIL: a 1,024-query call takes more workspace than its spans\n";
+        ++failures;
+    }
     // YaRN at the factor of Flash-Next's 589,824-token window: the whole prefill / decode / verify
     // flow, the scalar and tiled scoring routes, and queries near that window's end.
     const Yarn yarn{2.25, 262144.0};

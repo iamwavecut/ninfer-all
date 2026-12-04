@@ -54,6 +54,11 @@ constexpr int kTensorMinTokens = 80;
 // A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
 // query's last CTA selects 512 of those, where one CTA read every block four to six times.
 constexpr int kPartBlocks = 4096;
+// A call scores at most this many queries at once. Each query's keys take four bytes a block
+// (256 MiB for a 1,024-token prompt chunk over 65,537 blocks, more than any other call of the
+// chunk), and queries are selected independently, so a longer call runs span after span in the
+// workspace of one.
+constexpr int kSelectSpan = 256;
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -723,6 +728,11 @@ bool split_selection(std::int32_t tokens, std::int32_t capacity) {
 
 int select_parts(std::int32_t capacity) { return (capacity + kPartBlocks - 1) / kPartBlocks; }
 
+// The position of a span's first query, for the kernels that read a call's first position.
+__global__ void qsa_span_position_kernel(const int* first, int offset, int* position) {
+    *position = *first + offset;
+}
+
 QsaRope make_rope(const RopeYarn& yarn) {
     require(!(yarn.interpolation_factor > 1.0F), "linear position interpolation is not supported");
     QsaRope rope{};
@@ -765,8 +775,11 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
 
 std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity) {
     require(tokens > 0 && capacity > 0, "tokens and capacity must be positive");
-    const auto layout_bytes = [capacity](std::int32_t n) {
+    const bool spans = tokens > kSelectSpan;
+    const auto layout_bytes = [capacity, spans](std::int32_t n) {
         WorkspaceLayoutBuilder layout;
+        // A span's first position.
+        if (spans) { (void)layout.alloc(DType::I32, {1}); }
         (void)layout.alloc(DType::I32, {capacity, n});
         // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
         if (n >= kTileMinTokens && capacity > kTopBlocks) {
@@ -779,8 +792,10 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         }
         return layout.peak_bytes(1);
     };
-    // Any call of at most `tokens` queries: a split call of fewer may need more than `tokens`.
-    return std::max(layout_bytes(tokens), layout_bytes(std::min(tokens, kTileMinTokens - 1)));
+    // Any call of at most `tokens` queries, span by span: a split call or a last span of fewer
+    // queries may need more than a whole span.
+    const std::int32_t span = std::min(tokens, kSelectSpan);
+    return std::max(layout_bytes(span), layout_bytes(std::min(span, kTileMinTokens - 1)));
 }
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
@@ -804,6 +819,24 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
     require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
     auto scope                  = workspace.scope();
+    if (tokens > kSelectSpan) {
+        Tensor position = workspace.alloc(DType::I32, {1});
+        for (std::int32_t begin = 0; begin < tokens; begin += kSelectSpan) {
+            const std::int32_t count = std::min(kSelectSpan, tokens - begin);
+            qsa_span_position_kernel<<<1, 1, 0, stream>>>(first, begin,
+                                                          static_cast<int*>(position.data));
+            CUDA_CHECK(cudaGetLastError());
+            const Tensor span_projection(static_cast<__nv_bfloat16*>(projection.data) +
+                                             std::size_t(begin) * kProjection,
+                                         DType::BF16, {kProjection, count});
+            Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
+                                 DType::I32, {kTopBlocks, count});
+            Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
+            qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
+                               span_selected, span_counts, stream);
+        }
+        return;
+    }
     Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
     const bool split            = split_selection(tokens, capacity);
     Tensor candidates, done;
