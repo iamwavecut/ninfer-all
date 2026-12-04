@@ -268,15 +268,17 @@ cell, two where a range is given:
 
 | Artifact | Experts | Without drafts, tok/s | Automatic MTP: code | Greedy prose | Sampled prose | Tokens a round: code, prose |
 |---|---|---:|---:|---:|---:|---|
-| UD-IQ1_S | on the GPU | 177.6 | 240.3 | 202.6 | 192.1 | 2.31, 1.79 |
-| UD-IQ4_XS | on the GPU | 163.1 | 223.1-228.2 | 187.9-191.8 | 181.7-185.1 | 2.33, 1.81 |
+| UD-IQ1_S | on the GPU | 176.6-177.1 | 255.9-259.9 | 208.7-211.8 | 198.8-199.2 | 2.31, 1.79 |
+| UD-IQ4_XS | on the GPU | 161.7-161.9 | 235.3-235.6 | 196.7-198.2 | 186.2-188.9 | 2.33, 1.81 |
 | UD-Q4_K_M | in host memory | 122.8 | 173.7 | 152.5 | not run | 2.45, 1.83 |
 | Q8_0 | in host memory | 103.0 | 123.9 | 113.4 | not run | 2.37, 1.81 |
 
 With host experts the engine drafts three tokens a round and keeps 2.67 GiB (UD-Q4_K_M) or
 2.83 GiB (Q8_0) of weights on the GPU beside the expert cache; greedy prose without drafts decoded
 at 126.6 and 109.5 tok/s, so drafting gained 20% and 3.6% on prose, 41% and 20% on code. Every run
-with drafts wrote the tokens of the same run without them. The first build decoded
+with drafts wrote the tokens of the same run without them. The host-expert rows and the five prompts
+below were measured before the narrower unrolling of the experts' gate and up rows (the second item
+below), which made UD-IQ4_XS's automatic drafting 3.8% faster on code. The first build decoded
 UD-IQ4_XS at 147.1 tok/s without drafts and 192.7 with three drafts through the whole head
 (`--spec mtp --draft-tokens 3`), UD-IQ1_S at 161.8 and 211.6, on the same card and code prompt.
 Five more of the repository's prompts (`scenario_translation_markdown`, `text_code_review`,
@@ -289,10 +291,21 @@ and on disk alike.
 - The GGUF experts' few-launch decode form, which Flash-Next takes at hidden 2560, also runs at
   2048; a call of one token reads the shared expert in one pass beside the routed experts, and the
   router picks its experts with `redux.sync` on sm_80 and newer.
+- An expert that serves fewer of a call's tokens than the decode form's column unrolling runs a
+  narrower unrolling of its gate and up rows (one to four columns): a verification of three tokens
+  no longer computes four columns for its experts of one token, and the four-column form no longer
+  spills registers. UD-IQ4_XS's verification round took 8.62 ms instead of 9.09 (its routed gate and
+  up 1.55 instead of 1.99), and Qwen3.8-Flash-Next's Coder IQ1_M with host experts decoded 113.9-114.1
+  tok/s with DFlash2's drafts and 105.8 with three MTP drafts, against 112.4-112.6 and 103.7-104.3
+  before the decode form changed. The down rows keep the call's unrolling: the narrower ones made
+  them slower.
 - Two drafts a round decode faster than three at this step cost. Through the whole head with the
   floor 0.5, UD-IQ4_XS decoded 227.8 tok/s with two drafts and 211.8 with three on code, 185.1 and
   176.6 on greedy prose; UD-IQ1_S 245.9 and 239.4 on code, 199.5 and 202.8 on prose. Without the
-  floor, three drafts decoded UD-IQ4_XS's prose at 155.5 tok/s, slower than none (161.8).
+  floor, three drafts decoded UD-IQ4_XS's prose at 155.5 tok/s, slower than none (161.8). Through the
+  proposal head and with the narrower unrolling, two drafts against three (the mean of two runs):
+  UD-IQ4_XS 235.6 and 220.6 tok/s on code, 196.7 and 192.1 on greedy prose; UD-IQ1_S 258.6 and 250.1
+  on code, 208.6 and 214.1 on prose.
 - The proposal head (131,072 rows instead of 248,320) made the automatic drafting of UD-IQ4_XS
   1.4% faster on code (-0.2% and +3.1% in two passes), 5.0% on greedy prose and 6.3% on sampled
   prose; a code round kept 2.33 tokens instead of 2.44. A head of 40,960 rows was 5.7% slower on

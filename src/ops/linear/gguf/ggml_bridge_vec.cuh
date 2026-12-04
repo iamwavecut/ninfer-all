@@ -1928,15 +1928,18 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     const int warp             = threadIdx.x >> 5;
     const int lane             = threadIdx.x & 31;
     const int row_begin        = blockIdx.x * kUpRows;
-    for (int c0 = 0; c0 < n; c0 += T) {
-        const int m_cols = min(T, n - c0);
-        float acc[kUpPasses][2][T];
+    // An expert serves n of the call's columns; a chunk of fewer than T runs the narrower unrolling
+    // (1, 2, 3 or 4 columns), so a verification's single-pair experts do the products of one column.
+    // Each column's sums are the same whatever the unrolling.
+    const auto up_columns = [&]<int C>(int c0) {
+        const int m_cols = min(C, n - c0);
+        float acc[kUpPasses][2][C];
 #pragma unroll
         for (int pass = 0; pass < kUpPasses; ++pass) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
-                for (int j = 0; j < T; ++j) { acc[pass][r][j] = 0.0f; }
+                for (int j = 0; j < C; ++j) { acc[pass][r][j] = 0.0f; }
             }
         }
         // Every load is unconditional (rows and slices clamped into range) and only the sums
@@ -1945,10 +1948,10 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
         for (int it = 0; it < kSliceIters; ++it) {
             const bool live = lane + 32 * it < slices;
             const int s     = min(lane + 32 * it, slices - 1);
-            int a[T][8], qs_sum[T];
-            float d[T], sum[T];
+            int a[C][8], qs_sum[C];
+            float d[C], sum[C];
 #pragma unroll
-            for (int j = 0; j < T; ++j) {
+            for (int j = 0; j < C; ++j) {
                 const int c     = c0 + min(j, m_cols - 1);
                 const int col   = prepared ? columns[c] : c;
                 const float2 dv = __half22float2(d_base[col * slices + s]);
@@ -1970,7 +1973,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
                 decode_slice<D, Cooperative>(first + at, s % kPerBlock, table, gate_slice);
                 decode_slice<D, Cooperative>(second + at, s % kPerBlock, table, up_slice);
 #pragma unroll
-                for (int j = 0; j < T; ++j) {
+                for (int j = 0; j < C; ++j) {
                     const float g = dot_slice<D>(gate_slice, a[j], d[j], sum[j], qs_sum[j]);
                     const float u = dot_slice<D>(up_slice, a[j], d[j], sum[j], qs_sum[j]);
                     if (live) {
@@ -1987,7 +1990,7 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
-                for (int j = 0; j < T; ++j) {
+                for (int j = 0; j < C; ++j) {
 #pragma unroll
                     for (int o = 16; o > 0; o >>= 1) {
                         acc[pass][r][j] += __shfl_xor_sync(0xFFFFFFFFu, acc[pass][r][j], o);
@@ -1996,12 +1999,22 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
             }
             if (lane != 0 || row >= p.rows) { continue; }
 #pragma unroll
-            for (int j = 0; j < T; ++j) {
+            for (int j = 0; j < C; ++j) {
                 if (j >= m_cols) { break; }
                 p.middle[std::int64_t(pairs[c0 + j]) * p.rows + row] =
                     __float2bfloat16(vec_silu(acc[pass][0][j]) * acc[pass][1][j]);
             }
         }
+    };
+    for (int c0 = 0; c0 < n; c0 += T) {
+        const int m = min(T, n - c0);
+        if constexpr (T >= 2) { if (m == 1) { up_columns.template operator()<1>(c0); continue; } }
+        if constexpr (T >= 4) {
+            if (m == 2) { up_columns.template operator()<2>(c0); continue; }
+            if (m == 3) { up_columns.template operator()<3>(c0); continue; }
+        }
+        if constexpr (T >= 8) { if (m <= 4) { up_columns.template operator()<4>(c0); continue; } }
+        up_columns.template operator()<T>(c0);
     }
     if (p.middle_qs == nullptr) { return; }
     // The group's last block to finish quantizes it. Every thread's middles are made visible
@@ -2130,6 +2143,8 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         // lane past the last slice reads the last one) and only the sums are predicated.
         const bool live                = part < slices;
         const int s                    = min(part, slices - 1);
+        // Every chunk runs the T-column unrolling: its inputs come from shared memory, and
+        // moe_decode_up's narrower unrollings made these blocks slower on an RTX 3090.
         for (int c0 = 0; c0 < n; c0 += T) {
             const int m_cols = min(T, n - c0);
             float acc[Passes][kRows][T];
