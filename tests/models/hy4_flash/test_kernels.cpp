@@ -60,7 +60,7 @@ std::vector<float> rand_vec(std::mt19937& rng, std::size_t n, float lo = -1.0F, 
 
 void test_ihc(std::mt19937& rng, cudaStream_t stream) {
     const int T = 5, S = 4, H = 256;
-    const float rms_eps = 1e-5F, hc_eps = 1e-6F, mag = 1.0F;
+    const float rms_eps = 1e-5F, hc_eps = 1e-6F, mag = 2.0F;
     auto h_init = rand_vec(rng, std::size_t(T) * S * H, -1.5F, 1.5F);
     auto fn     = rand_vec(rng, std::size_t(2) * S * S * H, -0.05F, 0.05F);
     auto scale  = std::vector<float>{0.15F, 0.25F};
@@ -94,7 +94,7 @@ void test_ihc(std::mt19937& rng, cudaStream_t stream) {
             if (half == 0) {
                 pre_ref[std::size_t(t) * S + r] = sig + double(hc_eps);
             } else {
-                post_ref[std::size_t(t) * S + (r - S)] = 2.0 * double(mag) * sig + double(hc_eps);
+                post_ref[std::size_t(t) * S + (r - S)] = double(mag) * sig + double(hc_eps);
             }
         }
         std::vector<double> collapsed(H, 0.0);

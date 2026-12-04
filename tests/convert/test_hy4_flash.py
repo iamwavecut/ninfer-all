@@ -118,18 +118,41 @@ def _build_synthetic_release(tmp_path: Path):
     hf = tmp_path / "hf"
     hf.mkdir()
     (hf / "config.json").write_text(json.dumps(_hf_config()))
-    vocab = {f"t{i}": i for i in range(VOCAB - 3)}
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    vocab = {chr(c): i for i, c in enumerate(cs)}
+    for i in range(256, VOCAB - 5):
+        vocab[f"t{i}"] = i
     (hf / "tokenizer.json").write_text(json.dumps({
         "model": {"type": "BPE", "vocab": vocab, "merges": []},
         "added_tokens": [
-            {"id": VOCAB - 3, "content": "<｜hy_pad:opensource｜>", "special": True},
-            {"id": VOCAB - 2, "content": "<｜hy_start:opensource｜>", "special": True},
-            {"id": VOCAB - 1, "content": "<｜hy_end:opensource｜>", "special": True},
+            {"id": VOCAB - 5, "content": "<think:opensource>", "single_word": False,
+             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": VOCAB - 4, "content": "</think:opensource>", "single_word": False,
+             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": VOCAB - 3, "content": "<｜hy_pad:opensource｜>", "single_word": False,
+             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": VOCAB - 2, "content": "<｜hy_start:opensource｜>", "single_word": False,
+             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
+            {"id": VOCAB - 1, "content": "<｜hy_end:opensource｜>", "single_word": False,
+             "lstrip": False, "rstrip": False, "normalized": False, "special": True},
         ],
     }))
     (hf / "tokenizer_config.json").write_text("{}")
     (hf / "chat_template.jinja").write_text("{{ messages[0]['content'] }}")
-    (hf / "generation_config.json").write_text(json.dumps({"temperature": 0.9, "top_p": 1.0}))
+    (hf / "generation_config.json").write_text(json.dumps({
+        "bos_token_id": VOCAB - 2,
+        "eos_token_id": [VOCAB - 1],
+        "pad_token_id": VOCAB - 3,
+        "temperature": 0.9,
+        "top_p": 1.0,
+    }))
 
     primes = [31, 37, 41, 43]
     offsets = [0, 31, 68, 109]

@@ -1270,17 +1270,10 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             if (impl_->thinking_body(token)) { ++impl_->preview_semantic.model_thinking_tokens; }
         }
         SemanticThinkingState& thinking = impl_->preview_semantic;
-<<<<<<< HEAD
-        // DeepSeek's and compact Qwen4's </think> token closes the reasoning whatever follows it;
-        // a line break after it is what closes the channel for the scans, and the content's
-        // leading break is dropped.
+        // DeepSeek's, Hy4's and compact Qwen4's </think> token closes the reasoning whatever
+        // follows it; a line break after it is what closes the channel for the scans, and the
+        // content's leading break is dropped.
         const bool token_close = impl_->closes_reasoning(token);
-=======
-        // DeepSeek's </think> token closes its reasoning whatever follows it; a line break after
-        // it is what closes the channel for the scans, and the content's leading break is dropped.
-        const bool deepseek_close = (impl_->deepseek && token == impl_->deepseek->think_close) ||
-                                    (impl_->hy4 && token == impl_->hy4->think_close);
->>>>>>> 6d53c7b446 (feat(hy4_flash): implement Hy4-Flash family, converter, frontend, core, tests, and docs)
         const std::string_view thinking_bytes =
             token_close ? std::string_view("</think>\n") : decoded.bytes;
         if (thinking.in_reasoning) {

@@ -753,8 +753,9 @@ struct Executor::Impl {
             }
             return;
         }
-        if (gguf::has_matrix_kernel(m.ggml)) {
-            const int pk     = gguf::matrix_padded_k(m.k);
+        const int pk = gguf::matrix_padded_k(m.k);
+        if (gguf::has_matrix_kernel(m.ggml) && m.rows % 128 == 0 && pk % 512 == 0 &&
+            (pk == m.k || m.k % 32 == 0)) {
             const bool tail  = pk != m.k;
             const bool guard = gguf::matrix_activation_f16_sums(m.ggml);
             const __nv_bfloat16* xin = x;
@@ -851,7 +852,7 @@ struct Executor::Impl {
                                              gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
             gguf::MoeOutput mo;
             mo.f32 = static_cast<float*>(gu_buf.p);
-            const int chunk = std::min(8, std::max(1, T));
+            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
             gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
                                      chunk, st);
         }
@@ -874,7 +875,7 @@ struct Executor::Impl {
             gguf::MoeOutput mo;
             mo.weighted = fixed_sums;
             mo.weights  = weights;
-            const int chunk = std::min(8, std::max(1, T));
+            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
             gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
                                      mo, chunk, st);
         }

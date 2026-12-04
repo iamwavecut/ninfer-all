@@ -80,7 +80,9 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
         if (lane == 0) { smem[0] = total; }
     }
     __syncthreads();
-    return smem[0];
+    const float result = smem[0];
+    __syncthreads();
+    return result;
 }
 
 __global__ void gemv_f32_kernel(int m, int n, int k, const float* __restrict__ w,
