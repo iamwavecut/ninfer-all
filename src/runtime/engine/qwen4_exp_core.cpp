@@ -528,9 +528,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             contrast = line;
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: loop adapter, core layers %u-%u in %u pass(es), "
+                           "%s: loop adapter, core layers %u-%u in %u pass(es), "
                            "%zu layer visits a token%s",
-                           loop->core_begin, loop->core_end - 1, loop->passes,
+                           family.c_str(), loop->core_begin, loop->core_end - 1, loop->passes,
                            loop->visits.size(), contrast.c_str());
     }
     if (model->tensor_parallel()) {
@@ -559,10 +559,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         } else {
             publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info,
-                "Qwen3.8-Flash-Next: tensor parallelism, by device Gated DeltaNet key "
+                "%s: tensor parallelism, by device Gated DeltaNet key "
                 "heads %s, sparse-attention KV heads %s, %s %s, shared-expert "
                 "middle %s, head rows %s",
-                keys.c_str(), kv.c_str(),
+                family.c_str(), keys.c_str(), kv.c_str(),
                 model->config().latent_moe
                     ? "latent groups cut in each layer nearest the routed experts' shares"
                     : "routed experts",
@@ -582,7 +582,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 ? std::string("split by measured speeds")
                 : std::to_string(1.0F - *options.hybrid_experts.dma_share) + " of them";
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: the CPU computes missing experts (%s; %s)",
+                           "%s: the CPU computes missing experts (%s; %s)", family.c_str(),
                            cpu.c_str(), share.c_str());
     }
     if (drafts) {

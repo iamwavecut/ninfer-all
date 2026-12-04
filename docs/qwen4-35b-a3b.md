@@ -383,6 +383,74 @@ drafted faster than MTP up to 1,009 tokens and at 1,048,098, slower in between. 
 23.9-24.9 GiB on the device at the context of 262,144, 26.8-28.1 GiB at 524,288 and 33.1-33.7 GiB
 at 1,048,576 (10.3 GiB of INT8 KV). Every run wrote the tokens of the same prompt without drafts.
 
+The same runs went on an RTX 5090 (32 GB, 575 W), an RTX 4090 (24 GB, 450 W) and an RTX 3090
+(24 GB, 350 W; another host than the first table's), each at its default limit with the same
+build. A context that leaves no room beside the experts on the device ran with them in host memory
+(`--expert-residency host`, "host" in the Experts column), which also keeps the sparse-attention KV
+in pinned host memory with 330 MiB of its blocks on the device; the 65,130-token prompt ran both
+ways. On the device the RTX 5090 held the contexts up to 524,288 and ran out of memory at startup
+at 1,048,576; the RTX 4090 and the RTX 3090 held 262,144 without drafts only, with the workspace
+shrunk to 928 and 925 MiB (the MTP block's weights then ran out of memory at startup).
+
+On the RTX 5090 (EPYC 9B14, PCIe 5.0):
+
+| Prompt tokens | Experts | Prompt | Decode without drafts | Automatic MTP | DFlash2 |
+|---:|---|---:|---:|---:|---:|
+| 133 (code) | GPU | 3.45k | 279.5 | 426.4 (2.34) | 494.7 (3.15) |
+| 1,009 | GPU | 13.1k | 280.0 | 426.0 (2.33) | 483.7 (3.04) |
+| 3,965 | GPU | 14.9k | 269.8 | 419.3 (2.38) | 387.9 (2.32) |
+| 17,254 | GPU | 14.7k | 268.9 | 415.2 (2.38) | 375.8 (2.33) |
+| 33,225 | GPU | 14.7k | 266.7 | 405.4 (2.32) | 378.8 (2.34) |
+| 65,130 | GPU | 14.5k | 260.5 | 377.1 (2.22) | 334.6 (2.06) |
+| 65,130 | host | 13.1k | 222.7 | 321.1 (2.28) | 313.4 (2.06) |
+| 261,666 | GPU | 13.1k | 235.3 | 310.9 (2.04) | 285.3 (1.89) |
+| 523,810 | GPU | 11.4k | 210.0 | 285.8 (2.08) | 257.3 (1.90) |
+| 1,048,098 | host | 8.86k | 157.6 | 207.1 (2.57) | 236.3 (2.51) |
+
+On the RTX 4090 (EPYC 7R13, PCIe 4.0):
+
+| Prompt tokens | Experts | Prompt | Decode without drafts | Automatic MTP | DFlash2 |
+|---:|---|---:|---:|---:|---:|
+| 133 (code) | GPU | 3.55k | 208.7 | 307.8 (2.28) | 342.5 (2.99) |
+| 1,009 | GPU | 9.68k | 207.1 | 313.2 (2.27) | 350.1 (2.92) |
+| 3,965 | GPU | 10.6k | 203.5 | 314.8 (2.36) | 286.3 (2.37) |
+| 17,254 | GPU | 10.7k | 199.8 | 299.5 (2.28) | 280.4 (2.35) |
+| 33,225 | GPU | 10.6k | 198.0 | 278.8 (2.11) | 275.9 (2.23) |
+| 65,130 | GPU | 10.4k | 195.8 | 277.3 (2.12) | 256.8 (2.12) |
+| 65,130 | host | 8.96k | 161.5 | 236.8 (2.30) | 229.4 (2.12) |
+| 261,666 | GPU | 8.20k | 177.7 | out of memory | not run |
+| 261,666 | host | not run | not run | 184.7 (2.24) | 187.0 (1.90) |
+| 523,810 | host | 7.21k | 133.6 | 164.2 (1.98) | 164.8 (1.82) |
+| 1,048,098 | host | 5.69k | 111.4 | 124.0 (2.22) | 123.2 (1.84) |
+
+On the RTX 3090 (EPYC 7502, PCIe 4.0):
+
+| Prompt tokens | Experts | Prompt | Decode without drafts | Automatic MTP | DFlash2 |
+|---:|---|---:|---:|---:|---:|
+| 133 (code) | GPU | 2.09k | 164.0 | 237.8 (2.40) | 241.7 (2.95) |
+| 1,009 | GPU | 5.10k | 160.4 | 232.7 (2.34) | 247.0 (2.85) |
+| 3,965 | GPU | 5.12k | 158.7 | 227.1 (2.35) | 219.6 (2.55) |
+| 17,254 | GPU | 5.03k | 155.5 | 215.2 (2.26) | 194.8 (2.36) |
+| 33,225 | GPU | 4.96k | 154.1 | 225.4 (2.38) | 206.8 (2.37) |
+| 65,130 | GPU | 4.83k | 151.1 | 206.3 (2.24) | 190.0 (2.18) |
+| 65,130 | host | 4.53k | 129.1 | 174.7 (2.34) | 175.1 (2.18) |
+| 261,666 | GPU | 3.68k | 137.3 | out of memory | not run |
+| 261,666 | host | not run | not run | 151.7 (2.30) | 146.8 (2.06) |
+| 523,810 | host | 3.58k | 107.2 | 128.2 (2.23) | 118.7 (1.85) |
+| 1,048,098 | host | 2.90k | 91.0 | 107.4 (2.28) | 102.5 (1.95) |
+
+Decoding without drafts slows from 133 to 65,130 tokens by 6.8% on the RTX 5090, 6.2% on the RTX
+4090 and 7.9% on the RTX 3090, and by 25% to 523,810 tokens on the RTX 5090 (26% on the RTX PRO
+6000).
+At 65,130 tokens host experts decode 15%, 18% and 15% slower than device experts. With them the
+1,048,098-token prompt took 118 seconds on the RTX 5090, 184 on the RTX 4090 and 362 on the RTX
+3090, and decoding ran at 157.6, 111.4 and 91.0 tok/s without drafts; MTP, which drafts three
+tokens a round with host experts (two with device experts), gained 31%, 11% and 18%, DFlash2 50%,
+11% and 13%. Each card's device profile chooses its own kernel routes, so the cards wrote different
+tokens after the same prompt and kept different numbers of tokens a round. On every card each run
+with drafts wrote the tokens of the same run without them, and host experts wrote the tokens of
+device experts at 65,130.
+
 ## DFlash2 drafting
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
