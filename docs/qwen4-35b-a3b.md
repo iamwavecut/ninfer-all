@@ -159,10 +159,25 @@ python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_
   --out models/qwen4-35b-a3b-q8-ninfer-v3.ninfer
 ```
 
+```bash
+# The same with the release's Vision tower; the file is self-contained.
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
+  --components text,mtp,ngram,vision --source ngram=models/Qwen4-35B-A3B \
+  --out models/qwen4-35b-a3b-q8-vision-ninfer-v3.ninfer
+```
+
 `--components text` writes the model without its table, and `--components ngram` the table
 artifact, as for Flash-Next. A model without PLE converts with `--components text,mtp` and has no
 table. Both recipes bind every one of the release's 32,931 parameters (text, MTP, n-gram table and
-Vision tower) from its safetensors headers; neither has converted the release's weights.
+Vision tower) from its safetensors headers.
+
+`qwen3_8_flash_next_q8` converts the release's weights: `--components text,mtp,ngram` writes 842
+objects and 59.2 GB, and adding `vision` 1177 objects and 60.1 GB, in about eight and a half minutes
+on 20 CPU cores (`torch 2.15.0+cpu`, `--rows-per-chunk 65536`). The n-gram table is 20.5 GB of that
+file; leave `ngram` out to write the model without it. The Vision tower is the release's own
+(`model.visual.*`, 335 BF16 tensors): `out_hidden_size` 2048 equals the text `hidden_size`, so
+`--components vision` passes the converter's check, and Flash-Next's 2560-wide mmproj is not
+needed.
 
 ## Running
 
@@ -183,8 +198,10 @@ in pinned host memory with a device cache (`--expert-residency host`) or in the 
 drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
 Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
-tower (`--vision`; video is not checked on this model). Disk residency and tensor parallelism need
-GGUF expert banks: the published artifacts, or the `qwen3_8_flash_next_q8` recipe.
+tower (`--vision`, with the tower resident on the device: `--vision-residency resident`; `cpu` and
+`overlay` are refused for this family; video is not checked on this model). Disk residency and
+tensor parallelism need GGUF expert banks: the published artifacts, or the
+`qwen3_8_flash_next_q8` recipe.
 
 What differs at hidden 2048:
 
