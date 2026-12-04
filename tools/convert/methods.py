@@ -307,10 +307,13 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     _preflight(request)
     n, k = request.target.shape
     scale_dtype = torch.float16 if request.target.format.endswith("_fp16") else torch.bfloat16
+    # Rows quantize independently, so the chunk only sets the cost per call: narrow matrices such
+    # as the 160M-row n-gram table of width 128 read at least 2M values a chunk.
+    chunk = max(request.rows_per_chunk, (1 << 21) // k)
 
     def produce(output):
-        for begin in range(0, n, request.rows_per_chunk):
-            end = min(n, begin + request.rows_per_chunk)
+        for begin in range(0, n, chunk):
+            end = min(n, begin + chunk)
             values = (
                 request.values(begin * k, end * k)
                 .reshape(end - begin, k)
