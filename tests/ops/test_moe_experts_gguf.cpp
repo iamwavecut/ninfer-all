@@ -1,8 +1,10 @@
 // The Qwen4 family's MoE experts over GGUF block banks (moe_experts_gguf) against an FP64 product
 // of the exactly dequantized weights, at Qwen3.8-Flash-Next's geometry (hidden 2560, ten of 512
-// experts of width 640) and Qwen4-35B-A3B's (2048, eight of 256 of width 512, which has no decode
-// form: its decode widths take the staged kernels). The tables point several experts at one
-// buffer, so a few distinct banks cover every expert while the routing still groups by expert id. The products
+// experts of width 640) and Qwen4-35B-A3B's (2048, eight of 256 of width 512). The tables point
+// several experts at one buffer, so a few distinct banks cover every expert while the routing
+// still groups by expert id. Where the decode form applies (up to eight tokens over fusable banks
+// whose down rows split into whole blocks: at width 512 K-quant blocks too), it must equal the
+// staged kernels bit for bit, whole and in two stages. The products
 // quantize their activations to q8_1 as llama.cpp does, so they are held to that arithmetic's
 // error; on a Tesla V100 the matrix kernel's FP16 route (FP16 activations and weights) stays well
 // within it. Up to eight tokens take the vector kernel. Wider calls need device-resident banks
@@ -1142,7 +1144,7 @@ int main() {
              Q::GGUF_Q3_K,
              Q::GGUF_Q5_0,
              8,
-             {9, 24, 64},
+             {1, 8, 9, 24, 64},
              30},
             {"a3b iq2_s/iq2_xxs unfused",
              Q::GGUF_IQ2_S,

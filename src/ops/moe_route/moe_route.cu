@@ -90,6 +90,12 @@ __device__ __forceinline__ bool better(float value, int index, float other, int 
     return value > other || (value == other && index < other_index);
 }
 
+// A logit as an unsigned key in the logits' order, both zeros one key (they tie in `better`).
+__device__ __forceinline__ unsigned int order_key(float value) {
+    const unsigned int u = __float_as_uint(value == 0.0f ? 0.0f : value);
+    return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
+}
+
 // Token t's selection from its logits `row` (the E experts, then the shared gate), by one warp.
 // The loads bypass L1: in the GEMV's last CTA, other CTAs wrote the row.
 // With `held` (the route bias), the selection ranks p = softmax(logits) plus held.bias for each
@@ -144,6 +150,14 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
         }
         // A lane with nothing left offers an index past every expert.
         int index = best == -INFINITY ? kMaxExperts + lane : lane + 32 * slot;
+#if __CUDA_ARCH__ >= 800
+        // The warp's best by two reductions: the largest key, then the lowest index holding it;
+        // the value comes from the lane that offered it (index % 32), as the butterfly carries it.
+        const unsigned int top = __reduce_max_sync(0xffffffffu, order_key(best));
+        index = int(__reduce_min_sync(0xffffffffu, order_key(best) == top ? unsigned(index)
+                                                                           : 0xffffffffu));
+        best  = __shfl_sync(0xffffffffu, best, index & 31);
+#else
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             const float other     = __shfl_xor_sync(0xffffffffu, best, offset);
@@ -153,6 +167,7 @@ __device__ __forceinline__ void select_token(const float* __restrict__ row, int 
                 index = other_index;
             }
         }
+#endif
         chosen[k]       = best;
         chosen_index[k] = index;
         if (index == lane + 32 * slot) {
@@ -234,8 +249,11 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
 // logits[t, row] for rows 0..E (row E the shared gate), FP32 [E + 1, tokens]. With Select (one
 // column chunk, a grid of one row of CTAs), each CTA counts itself in `done` once its logits have
 // reached the device, and the last one counted selects every token, a warp a token, and leaves
-// `done` at zero.
-template <class G, typename Input, bool Select, bool Staged>
+// `done` at zero. A CTA takes Columns token columns (at least its chunk's count): every column's
+// input load is unconditional (a column past the chunk's last token reads that token again), so
+// the loads go out together instead of each step waiting on its own, and only the kept columns'
+// sums are reduced and stored. A column's sum is the same at every Columns.
+template <class G, typename Input, bool Select, bool Staged, int Columns>
 __global__ void __launch_bounds__(kRowWarps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
@@ -269,31 +287,30 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         __syncthreads();
     }
     if (owned) {
-        float acc[kColumnChunk] = {};
+        float acc[Columns] = {};
 #pragma unroll
         for (int i = 0; i < G::kVectorsPerLane; ++i) {
             const int v = lane + 32 * i;
             float wf[8];
             unpack_bf16x8(wv[i], wf);
 #pragma unroll
-            for (int j = 0; j < kColumnChunk; ++j) {
-                if (j < count) {
-                    float x[8];
-                    if constexpr (Staged) {
-                        load_input(reinterpret_cast<const Input*>(staged) +
-                                       static_cast<std::int64_t>(j) * G::kHidden + 8 * v,
-                                   x);
-                    } else {
-                        load_input(m + static_cast<std::int64_t>(t0 + j) * G::kHidden + 8 * v, x);
-                    }
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
+            for (int j = 0; j < Columns; ++j) {
+                const int c = min(j, count - 1);
+                float x[8];
+                if constexpr (Staged) {
+                    load_input(reinterpret_cast<const Input*>(staged) +
+                                   static_cast<std::int64_t>(c) * G::kHidden + 8 * v,
+                               x);
+                } else {
+                    load_input(m + static_cast<std::int64_t>(t0 + c) * G::kHidden + 8 * v, x);
                 }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
             }
         }
         float mine = 0.0f;
 #pragma unroll
-        for (int j = 0; j < kColumnChunk; ++j) {
+        for (int j = 0; j < Columns; ++j) {
             if (j < count) { // uniform across the warp
                 const float v = warp_sum(acc[j]);
                 if (j == lane) { mine = v; }
@@ -451,10 +468,19 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         const bool staged =
             tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
         const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
-            auto* const kernel = staged ? moe_route_logits_kernel<G, Input, Select, true>
-                                        : moe_route_logits_kernel<G, Input, Select, false>;
-            kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done,
-                                                        ids_p, weights_p, shared_p, held, lowrank);
+            // The fewest columns that hold a chunk: a narrow call's loads are its own.
+            const auto with = [&]<int Columns>() {
+                auto* const kernel = staged
+                                         ? moe_route_logits_kernel<G, Input, Select, true, Columns>
+                                         : moe_route_logits_kernel<G, Input, Select, false, Columns>;
+                kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p,
+                                                            done, ids_p, weights_p, shared_p, held,
+                                                            lowrank);
+            };
+            if (tokens == 1) { return with.template operator()<1>(); }
+            if (tokens == 2) { return with.template operator()<2>(); }
+            if (tokens <= 4) { return with.template operator()<4>(); }
+            with.template operator()<kColumnChunk>();
         };
         if (m.dtype == DType::FP32) {
             const auto* x = static_cast<const float*>(m.data);

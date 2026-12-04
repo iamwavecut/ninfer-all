@@ -243,11 +243,21 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (!drafts && speculative.ngram_draft_tokens != 0) {
         throw std::invalid_argument("n-gram copy proposals are not available for " + family);
     }
-    if (speculative.mtp_attention_window.value_or(0) != 0 ||
-        speculative.proposal_head == ProposalHead::Optimized || speculative.ngram_archive_bytes != 0) {
-        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window, "
-                                    "--lm-head-draft or n-gram archive");
+    if (speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0) {
+        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window or "
+                                    "n-gram archive");
     }
+    // The MTP block's drafts project through the artifact's proposal head when it stores one
+    // (--lm-head-draft requires it), unless --full-draft-head asks for the whole head.
+    const bool stored_proposal = reader.directory().component("text").proposal.has_value();
+    if (speculative.proposal_head == ProposalHead::Optimized && (!mtp || !stored_proposal)) {
+        throw std::invalid_argument(
+            mtp ? "--lm-head-draft: the artifact stores no proposal head (convert it with "
+                  "--proposal)"
+                : family + " drafts through a proposal head with its MTP block only (--spec mtp)");
+    }
+    const bool proposal =
+        mtp && stored_proposal && speculative.proposal_head != ProposalHead::Full;
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
@@ -338,6 +348,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
+    load.proposal     = proposal;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     if (dspine) { load.dspine = speculative.draft_model; }
@@ -576,9 +587,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: %s speculative decoding, %u drafts a round", family.c_str(),
+                           "%s: %s speculative decoding, %u drafts a round%s", family.c_str(),
                            dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
-                           speculative.draft_tokens);
+                           speculative.draft_tokens,
+                           proposal ? ", through the proposal head" : "");
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "%s drafts with its %s only; n-gram copy proposals "

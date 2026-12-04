@@ -23,8 +23,9 @@ namespace ninfer::ops {
  *   [valid_rows,physical_rows) do not participate in either the denominator or target lookup.
  *
  * Supported domain:
- *   logits is contiguous finite BF16 or FP32, target_ids is contiguous I32, and output is
- *   contiguous FP32. Storage has its dtype's natural alignment.
+ *   logits is contiguous BF16 or FP32, finite or -inf (a token the distribution excludes, whose
+ *   exp(l) is 0), with a finite value at every column's target row; target_ids is contiguous I32,
+ *   and output is contiguous FP32. Storage has its dtype's natural alignment.
  *
  * Numeric:
  *   output is the FP32 numerical approximation of ideal. Reduction association and private

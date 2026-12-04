@@ -229,11 +229,16 @@ EngineOptions with_family_attention(EngineOptions options) {
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
-// once decoded 0.84-0.87 times as fast with drafts as without. Inkling 2 drafts with its DSpark
-// drafter whenever it serves one request at a time: three passes of its core make a token's step
-// cost enough that verification pays with device experts too. Three drafts a round adapting from
-// one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times as
-// fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
+// once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
+// with its MTP block with device experts too when it serves one request on one device, two drafts
+// a round ending at the first draft at or below 0.5, through the proposal head of the published
+// artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) 1.35-1.40 times as fast on code, 1.14-1.19 on
+// greedy prose and 1.09-1.15 on prose at the release's sampling; three drafts without the floor
+// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. Inkling 2 drafts with its
+// DSpark drafter whenever it serves one request at a time: three passes of its core make a token's
+// step cost enough that verification pays with device experts too. Three drafts a round adapting
+// from one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times
+// as fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
 // 0.99-1.05 times as fast on prose and 1.24 on code at the release's temperature; with slower
 // decode kernels, a fixed three drafts had decoded sampled prose 0.87-0.95 times as fast, one
 // draft 1.06-1.12 times. Its expert parallelism drafts too: the drafter runs on rank 0 and a
@@ -266,9 +271,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
     const artifact::Reader reader(options.artifact_path);
     const auto& components = reader.directory().components;
-    const bool latent = flash_next && components.at("text").config.contains("latent_moe");
-    if ((options.expert_residency == ExpertResidency::Device &&
-         !(latent && options.max_concurrency == 1)) ||
+    const auto& text  = components.at("text").config;
+    const bool latent = flash_next && text.contains("latent_moe");
+    const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
+                     text.value("hidden_size", std::int64_t{0}) == 2048;
+    const bool device_drafts =
+        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+    if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
     }
@@ -288,7 +297,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+    speculative.draft_tokens = a3b && options.expert_residency == ExpertResidency::Device
+                                   ? SpeculativeOptions::kAutomaticDeviceDraftTokens
+                                   : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
     // --draft-min-p sets the floor.
     if (flash_next && !speculative.draft_min_p) {

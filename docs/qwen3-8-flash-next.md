@@ -832,10 +832,11 @@ cached ones run; a round of several requests verifies at most 64 tokens,
 on one device ([DFlash2](#dflash2-speculative-decoding)); with disk experts it decodes without
 drafts ([below](#mtp-with-several-requests)), and `--spec none` decodes without drafts. An
 [Edge0](edge0.md#drafting) artifact also drafts with device experts when the engine serves one
-request at a time. Decoding
+request at a time, and a [Qwen4-35B-A3B](qwen4-35b-a3b.md#running) artifact then drafts two tokens
+a round on one device. Decoding
 requests then run rounds: the MTP block (one more sparse-attention layer with its own 512-expert
-MoE, its own final mixer and the model's head) drafts N tokens from the stack the model left at the
-request's last position (the head's argmax at each step; with `--gumbel-sampling` a sampled
+MoE, its own final mixer and the model's head, or the artifact's proposal head) drafts N tokens
+from the stack the model left at the request's last position (the head's argmax at each step; with `--gumbel-sampling` a sampled
 request's draw under the target's keyed noise, [coupled draws](cli.md#speculative-decoding)), the
 model verifies the last sampled token
 and the N drafts in one pass, and the acceptance keeps the drafts while they equal the model's own
@@ -881,7 +882,15 @@ rounds together, one MTP pass for all of them per draft and one verification pas
 without drafts when its prompt ends with a media token, near the end of its context, with one token
 left in its output or thinking budget, and while a `--post-thinking` request still reasons. N-gram
 copy proposals (`--ngram-draft-tokens`) are not available for this model; a nonzero
-`--mtp-attention-window` and `--lm-head-draft` are refused.
+`--mtp-attention-window` is refused.
+
+An artifact converted with `--proposal` stores a proposal head: 131,072 rows of the output head in
+its own blocks, for the tokens that the repository's frequency ranking lists first
+([Speculative decoding](cli.md#speculative-decoding)). The MTP block's drafts then project through
+those rows instead of the whole head, and a draft's probability for `--draft-min-p` is taken over
+them; `--full-draft-head` keeps the whole head and `--lm-head-draft` requires the proposal head.
+[Qwen4-35B-A3B](qwen4-35b-a3b.md#speed-on-an-rtx-3090) measures it; the published Flash-Next and
+Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
 earlier in its sequence proposes what followed them then, up to the round's width (`--draft-tokens`,

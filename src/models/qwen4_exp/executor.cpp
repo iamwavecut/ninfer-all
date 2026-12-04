@@ -53,6 +53,7 @@
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/sparse_attention.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -1014,13 +1015,18 @@ struct Executor::Impl {
     // The MTP block's operands on the head rank: its input norms and projections, its layer and
     // final mixer, and the head as its final mixer's output reads it.
     // Under tensor parallelism `head` is rank 0's rows of the head, and each rank after the first
-    // projects its rows of a draft with rank_heads[rank - 1] (run_divided_mtp_head).
+    // projects its rows of a draft with rank_heads[rank - 1] (run_divided_mtp_head). With a
+    // proposal head the drafts project through `proposal` instead, whole on the head rank, whose
+    // row i is the public token proposal_ids[i].
     struct MtpPlan {
         Tensor embedding_norm, hidden_norm;
         Projection fc_embedding, fc_hidden, head;
         LayerPlan layer;
         HcPlan final_mixer;
         std::vector<Projection> rank_heads;
+        std::optional<Projection> proposal;
+        const std::int32_t* proposal_ids = nullptr;
+        std::int32_t proposal_rows       = 0;
     };
 
     // One sequence's cells of an MTP pass: `count` consecutive cells from position `first`, at
@@ -2021,6 +2027,13 @@ struct Executor::Impl {
             plan.rank_heads.push_back(make_projection(
                 std::vector{model.input(weights.head_shares[r], "mtp/final_hidden")}));
         }
+        if (w.proposal) {
+            plan.proposal_rows = static_cast<std::int32_t>(w.proposal->rows);
+            plan.proposal      = make_projection(
+                std::vector{model.input(w.proposal->head, "mtp/final_hidden")});
+            plan.proposal_ids = static_cast<const std::int32_t*>(
+                direct(model, w.proposal->token_ids, {plan.proposal_rows}, DType::I32).data);
+        }
         plan.layer = make_layer_plan(w.layer, model.head_rank(), model.mtp_config()->num_experts);
         plan.final_mixer = make_hc(model, w.final_mixer, config);
         mtp              = std::move(plan);
@@ -2370,12 +2383,19 @@ struct Executor::Impl {
                  projection_workspace(mtp->fc_hidden,
                                       t * static_cast<std::int32_t>(config.hc_count)),
                  projection_workspace(mtp->head, static_cast<std::int32_t>(max_logit_rows)),
-                 // A sampled draft step's sampler, beside the step's argmax pair for the prefetch.
+                 mtp->proposal ? projection_workspace(*mtp->proposal,
+                                                      static_cast<std::int32_t>(max_logit_rows))
+                               : 0,
+                 // A sampled draft step's sampler, beside the step's argmax pair for the prefetch;
+                 // with a proposal head, beside its logits spread over the public tokens.
                  options.sampled_drafts
                      ? ops::sampling_workspace_capacity_bytes(
                            static_cast<std::int32_t>(model.resources().public_token_count), 1,
                            static_cast<std::int32_t>(options.sequences)) +
-                           round_up(std::uint64_t(options.sequences) * 4)
+                           2 * round_up(std::uint64_t(options.sequences) * 4) +
+                           (mtp->proposal ? round_up(std::uint64_t(options.sequences) *
+                                                     model.resources().public_token_count * 4)
+                                          : 0)
                      : 0});
         }
         for (const LayerPlan* layer : planned) {
@@ -7917,13 +7937,17 @@ struct Executor::Impl {
             ops::hyper_connection_read(stack, mtp->final_mixer.weights(), config.rms_norm_eps, ws,
                                        mixed, nullptr, s);
         }
+        Tensor tokens(out, DType::I32, {n});
+        if (mtp->proposal) {
+            proposal_head(mixed, tokens, second, logprobs, sampled_step);
+            return;
+        }
         Tensor logits(rank.logits, DType::BF16, {static_cast<std::int32_t>(config.vocab_size), n});
         if (tensor()) {
             run_divided_mtp_head(mixed);
         } else {
             project(mtp->head, mixed, logits, ws, s);
         }
-        Tensor tokens(out, DType::I32, {n});
         if (sampled_step >= 0) {
             auto scope = ws.scope();
             if (second) {
@@ -7948,6 +7972,46 @@ struct Executor::Impl {
             Tensor probabilities(logprobs, DType::FP32, {n});
             ops::target_logprobs(logits, tokens, domain, probabilities, s);
         }
+    }
+
+    // mtp_head through the proposal head: its logits of the shortlisted tokens, whose argmax (and
+    // second best) is mapped to public token ids. A sampled row draws over the public tokens from
+    // the shortlist's logits (every other token's -inf), each token's draw keyed by its own id as
+    // the target's is; a greedy row keeps the shortlist's argmax, whose equal maxima select the
+    // lowest shortlist row. `logprobs` is the drafted token's log-probability over the shortlist.
+    void proposal_head(const Tensor& mixed, Tensor& tokens, std::int32_t* second,
+                       float* logprobs, std::int32_t sampled_step) {
+        RankState& rank      = ranks[model.head_rank()];
+        const cudaStream_t s = rank.stream;
+        WorkspaceArena& ws   = *rank.workspace;
+        const std::int32_t n = mixed.ne[1], rows = mtp->proposal_rows;
+        const std::int32_t* ids = mtp->proposal_ids;
+        Tensor subset(rank.logits, DType::BF16, {rows, n});
+        project(*mtp->proposal, mixed, subset, ws, s);
+        auto scope = ws.scope();
+        if (second) {
+            Tensor alternative(second, DType::I32, {n});
+            ops::argmax_top2(subset, tokens, alternative, rows, s);
+            ops::proposal_remap_token_ids(alternative, ids, rows, s);
+        } else {
+            ops::argmax(subset, tokens, rows, s);
+        }
+        Tensor probabilities(logprobs, DType::FP32, {n});
+        if (logprobs && sampled_step < 0) {
+            ops::target_logprobs(subset, tokens, rows, probabilities, s);
+        }
+        ops::proposal_remap_token_ids(tokens, ids, rows, s);
+        if (sampled_step < 0) { return; }
+        const auto* configs = static_cast<const ops::SamplingConfig*>(mtp_draft_configs.p);
+        Tensor expanded     = ws.alloc(DType::FP32, {domain, n});
+        ops::proposal_expand_logits(subset, ids, rows, expanded, s);
+        const Tensor keys(static_cast<std::int32_t*>(mtp_draft_keys.p) +
+                              std::int64_t(sampled_step) * n,
+                          DType::I32, {n});
+        Tensor sampled = ws.alloc(DType::I32, {n});
+        ops::sample(expanded, sampled, domain, configs, keys, ops::kSamplePurposeDecode, ws, s);
+        ops::proposal_select_sampled(tokens, sampled, configs, s);
+        if (logprobs) { ops::target_logprobs(expanded, tokens, domain, probabilities, s); }
     }
 
     // Tensor parallelism: the head of the MTP block's drafts divided over the ranks. Rank 0 sends
