@@ -56,6 +56,7 @@ add_library(ninfer_engine STATIC
   engine/flint_core.cpp
   engine/inkling2_core.cpp
   engine/deepseek_v41_core.cpp
+  engine/hy4_flash_core.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

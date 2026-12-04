@@ -626,6 +626,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     const bool own_cache = architecture == "Gemma4ForCausalLM" ||
                            architecture == "FlintForCausalLM" ||
                            architecture == "DeepseekV41ForCausalLM" ||
+                           architecture == "HYV4FlashForCausalLM" ||
                            architecture == "Inkling2ForCausalLM" ||
                            architecture == "Qwen4ExpForCausalLM" ||
                            architecture == "Qwen4ForCausalLM";
