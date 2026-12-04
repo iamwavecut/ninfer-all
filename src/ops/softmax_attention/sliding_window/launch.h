@@ -11,8 +11,15 @@ enum class SlidingWindowAttentionRoute {
     SplitKv,
 };
 
+// The registered head geometries of 128 lanes: 32 query heads over 8 KV heads (T up to 16), and
+// 16 over 2 (T up to 8, one MMA row tile of 64 query rows a KV head).
+[[nodiscard]] bool sliding_window_attention_heads_registered(AttentionHeadGeometry geometry);
+[[nodiscard]] std::int32_t sliding_window_attention_max_tokens(AttentionHeadGeometry geometry);
+
 struct SlidingWindowAttentionPlan {
     SlidingWindowAttentionRoute route;
+    std::int32_t query_heads;
+    std::int32_t kv_heads;
     std::int32_t tokens;
     std::int32_t warps;
     std::int32_t key_block;
@@ -23,10 +30,9 @@ struct SlidingWindowAttentionPlan {
     bool causal;
 };
 
-[[nodiscard]] SlidingWindowAttentionPlan
-sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask mask,
-                                      std::int32_t tokens, std::int32_t batch,
-                                      SlidingWindowAttentionExecutionEnvelope envelope);
+[[nodiscard]] SlidingWindowAttentionPlan sliding_window_attention_resolve_plan(
+    AttentionHeadGeometry geometry, std::uint32_t window, SlidingWindowMask mask,
+    std::int32_t tokens, std::int32_t batch, SlidingWindowAttentionExecutionEnvelope envelope);
 [[nodiscard]] const char* sliding_window_attention_route_name(SlidingWindowAttentionRoute route);
 
 void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,

@@ -4,6 +4,7 @@
 
 #include "core/tensor.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -21,6 +22,19 @@ struct CausalConvSplitGeometry {
     bool operator==(const CausalConvSplitGeometry&) const = default;
 };
 
+// The GDN gates a split call may compute in a block after the channel tiles (n = 0: none).
+struct CausalConvGating {
+    const __nv_bfloat16* a = nullptr;
+    const __nv_bfloat16* b = nullptr;
+    const float* A_log     = nullptr;
+    const float* dt_bias   = nullptr;
+    float* g               = nullptr;
+    float* beta            = nullptr;
+    std::int64_t n         = 0;
+    std::int32_t heads     = 1;
+    bool a_is_log          = true;
+};
+
 inline constexpr std::int32_t kCausalConvParallelMaxTokens = 32;
 
 void causal_conv1d_prefill_launch(const Tensor& x, const Tensor& weight,
@@ -32,10 +46,12 @@ void causal_conv1d_prefill_split_launch(const Tensor& x, const Tensor& weight,
                                         CausalConvSplitGeometry geometry, cudaStream_t stream);
 void causal_conv1d_smallt_launch(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                                  Tensor& conv_state_out, Tensor& out, cudaStream_t stream);
+// `gating`, when given, also computes those gates in a block after the channel tiles.
 void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
                                        const Tensor& conv_state_in, Tensor& conv_state_out,
                                        Tensor& out0, Tensor& out1, Tensor& out2,
-                                       CausalConvSplitGeometry geometry, cudaStream_t stream);
+                                       CausalConvSplitGeometry geometry, cudaStream_t stream,
+                                       const CausalConvGating* gating = nullptr);
 void causal_conv1d_decode_launch(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                                  Tensor& conv_state_out, Tensor& out, cudaStream_t stream);
 void causal_conv1d_snapshot_launch(const Tensor& x, const Tensor& weight, Tensor& conv_states,

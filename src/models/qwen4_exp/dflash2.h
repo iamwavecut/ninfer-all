@@ -36,7 +36,7 @@ struct DFlash2LayerOperands {
 struct DFlash2Operands {
     Tensor context_norm, final_norm; // BF16 [H]
     ops::SingleProjectionWeight feature_projection, selector_projection;
-    Weight predecessor_codebook, successor_codebook; // GGUF Q4_0 [vocab, 256]
+    Weight predecessor_codebook, successor_codebook; // GGUF Q4_0 or BF16 [vocab, 256]
     Weight embedding;                                // the text model's token rows
     std::vector<DFlash2LayerOperands> layers;
 };

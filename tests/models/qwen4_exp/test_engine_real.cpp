@@ -631,10 +631,10 @@ void hybrid_test(const char* artifact) {
 // At floor one, a wider draft chain must stop after, and verify exactly, the same first draft as
 // K=1. Repeated requests exercise the per-step graphs' capture and replay, width-specific
 // verification graphs, logprob strides and recovery. Without --spec, host experts draft with the
-// DFlash2 drafter of an artifact that carries one, kAutomaticDFlash2Tokens a round with the floor
-// kAutomaticDFlash2MinP, else with the MTP block, kAutomaticDraftTokens a round with the floor
-// kAutomaticDraftMinP; --draft-min-p sets another floor (zero: the whole window). DFlash2 drafts
-// at most seven tokens a round.
+// DFlash2 drafter of an artifact that carries one (Qwen4-35B-A3B keeps its MTP block),
+// kAutomaticDFlash2Tokens a round with the floor kAutomaticDFlash2MinP, else with the MTP block,
+// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP; --draft-min-p sets another
+// floor (zero: the whole window). DFlash2 drafts at most seven tokens a round.
 void draft_confidence_test(const char* artifact) {
     const auto input = tokens(128, 47);
     std::vector<ninfer::TokenId> one_draft;

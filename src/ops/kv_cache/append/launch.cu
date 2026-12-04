@@ -134,6 +134,25 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The prefix copies' registered KV head counts (k.ne[1]): 8 (Flash-Next's DFlash2 drafter), 2
+// (Qwen4-35B-A3B's) and 4.
+template <typename Body>
+void with_prefix_heads(std::int64_t heads, Body&& body) {
+    switch (heads) {
+    case 2:
+        body.template operator()<2>();
+        return;
+    case 4:
+        body.template operator()<4>();
+        return;
+    case 8:
+        body.template operator()<8>();
+        return;
+    default:
+        throw std::invalid_argument("kv_cache_append_prefix: KV heads must be 2, 4 or 8");
+    }
+}
+
 void validate_plan(const Tensor& k, const KVCacheAppendPrefixPlan& plan) {
     if (plan.tokens != k.ne[2] || plan.min_count < 0 || plan.max_count < plan.min_count ||
         plan.max_count > plan.tokens) {
@@ -157,10 +176,13 @@ void launch_paged(const Tensor& k, const Tensor& v, const Tensor& positions, con
     const auto* rows    = static_cast<const std::int32_t*>(table_rows.data);
     const auto* tables  = static_cast<const std::int32_t*>(cache.block_tables.data);
 
-    const dim3 grid(1 + (plan.max_count - 1) / 4, k.ne[3], 1);
-    kv_cache_append_prefix_paged_kernel<<<grid, kBlock, 0, stream>>>(
-        input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
-        cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+    with_prefix_heads(k.ne[1], [&]<int Heads>() {
+        constexpr int TokensPerBlock = kBlock / (Heads * 8);
+        const dim3 grid(1 + (plan.max_count - 1) / TokensPerBlock, k.ne[3], 1);
+        kv_cache_append_prefix_paged_kernel<Heads><<<grid, kBlock, 0, stream>>>(
+            input_k, input_v, pos, count, rows, cache_k, cache_v, tables, cache.k_pages.ne[2],
+            cache.block_tables.ne[0], plan.min_count, plan.max_count, plan.tokens);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -179,11 +201,13 @@ void launch_cyclic_profile(const Tensor& k, const Tensor& v, const Tensor& posit
     const int padded    = static_cast<int>(cache.padded_capacity);
 
     const auto launch = [&]<int Threads>() {
-        constexpr int UnitsPerToken = 128;
-        const dim3 grid((plan.max_count * UnitsPerToken + Threads - 1) / Threads, k.ne[3], 1);
-        kv_cache_append_prefix_cyclic_kernel<Capacity, Threads>
-            <<<grid, Threads, 0, stream>>>(input_k, input_v, pos, count, lane, cache_k, cache_v,
-                                           plan.min_count, plan.max_count, plan.tokens, padded);
+        with_prefix_heads(k.ne[1], [&]<int Heads>() {
+            constexpr int UnitsPerToken = Heads * 16;
+            const dim3 grid((plan.max_count * UnitsPerToken + Threads - 1) / Threads, k.ne[3], 1);
+            kv_cache_append_prefix_cyclic_kernel<Capacity, Threads, Heads>
+                <<<grid, Threads, 0, stream>>>(input_k, input_v, pos, count, lane, cache_k, cache_v,
+                                               plan.min_count, plan.max_count, plan.tokens, padded);
+        });
         CUDA_CHECK(cudaGetLastError());
     };
     // A half-token per CTA exposes enough independent copies for decode prefixes. At

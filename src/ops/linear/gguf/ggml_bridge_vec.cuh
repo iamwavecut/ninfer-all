@@ -2503,8 +2503,8 @@ void moe_decode_down_launch(const MoeDecodeDownArgs& args, int chunk, cudaStream
 
 template <ggml_type type>
 void moe_decode_prep_launch(const MoeDecodePrepArgs& args, cudaStream_t stream) {
-    if (args.tokens <= 0 || args.tokens > vec::kDecodeTokens || args.slots <= 0 ||
-        args.records == nullptr || args.qs == nullptr ||
+    if (args.tokens <= 0 || args.tokens > vec::kDecodeTokens || args.slots < 0 ||
+        (args.slots > 0 && args.records == nullptr) || args.qs == nullptr ||
         (args.k != vec::kDecodeHidden[0] && args.k != vec::kDecodeHidden[1])) {
         throw std::invalid_argument("gguf moe decode: invalid preparation");
     }

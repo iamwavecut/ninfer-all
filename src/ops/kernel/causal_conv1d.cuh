@@ -4,6 +4,8 @@
 // SiLU is computed as x / (1 + exp(-x)) in fp32, with no polynomial approximation.
 
 #include "ops/common/math.cuh"
+#include "ops/kernel/gdn_gating_math.cuh"
+#include "ops/launcher/causal_conv1d.h"
 
 #include <cuda_bf16.h>
 
@@ -198,7 +200,16 @@ template <class Output>
 __global__ void causal_conv1d_smallt_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                             const __nv_bfloat16* conv_state_in,
                                             __nv_bfloat16* conv_state_out, Output out,
-                                            std::int32_t C, std::int32_t T) {
+                                            std::int32_t C, std::int32_t T,
+                                            detail::CausalConvGating gating = {}) {
+    if (gating.n > 0 && blockIdx.x == gridDim.x - 1) {
+        // The fused gating block: gdn_gating's elements, strided over this block's threads.
+        const std::int64_t threads = static_cast<std::int64_t>(blockDim.x) * blockDim.y;
+        const std::int64_t tid = static_cast<std::int64_t>(threadIdx.y) * blockDim.x + threadIdx.x;
+        gdn_gating_elements(gating.a, gating.b, gating.A_log, gating.dt_bias, gating.g, gating.beta,
+                            gating.n, gating.heads, gating.a_is_log, tid, threads);
+        return;
+    }
     __shared__ __nv_bfloat16 history[3][kCausalConvChannelTile];
     __shared__ __nv_bfloat16 weights[4][kCausalConvChannelTile];
 

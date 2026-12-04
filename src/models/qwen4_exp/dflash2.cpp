@@ -46,6 +46,11 @@ void require(bool condition, const std::string& message) {
     if (!condition) { throw std::invalid_argument("Qwen4Exp DFlash2: " + message); }
 }
 
+// A BF16 codebook's rows (vocab rows of rank values) as the selector's [rank, vocab] operand.
+Tensor codebook_rows(const Weight& codebook) {
+    return Tensor(const_cast<void*>(codebook.qdata), DType::BF16, {codebook.k, codebook.n});
+}
+
 } // namespace
 
 DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& config,
@@ -58,9 +63,16 @@ DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& co
             "one context ring layer per drafter layer");
     require(config_.dflash2.has_value() && config_.sliding_window.has_value(),
             "the drafter needs its DFlash2 fields and a sliding window");
-    for (const Weight* codebook : {&p_.predecessor_codebook, &p_.successor_codebook}) {
-        require(codebook->qtype == QType::GGUF_Q4_0,
-                "the selector's codebooks must be stored as GGUF Q4_0 rows");
+    const QType codebooks = p_.predecessor_codebook.qtype;
+    require((codebooks == QType::GGUF_Q4_0 || codebooks == QType::BF16) &&
+                p_.successor_codebook.qtype == codebooks,
+            "the selector's codebooks must both be GGUF Q4_0 rows or both BF16");
+    if (codebooks == QType::BF16) {
+        for (const Weight* codebook : {&p_.predecessor_codebook, &p_.successor_codebook}) {
+            require(codebook->layout == QuantLayout::Contiguous && codebook->qdata != nullptr &&
+                        codebook->k == dim(config_.dflash2->selector_rank) && codebook->n == vocab_,
+                    "BF16 codebooks are contiguous [vocab rows of rank]");
+        }
     }
     require(domain_ >= kCandidates && domain_ <= vocab_ && head_ != nullptr,
             "the head and its vocabulary");
@@ -175,8 +187,10 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
             Tensor attended = work.alloc(DType::BF16, {d, hq, w, b});
             ops::sliding_window_attention(q, k, v, positions, call.valid_columns, call.lanes,
                                           {d, hq, kv}, *config_.sliding_window,
-                                          ops::SlidingWindowMask::Symmetric, scale, ring_[l],
-                                          envelope, work, attended, stream);
+                                          config_.dflash2->causal
+                                              ? ops::SlidingWindowMask::Causal
+                                              : ops::SlidingWindowMask::Symmetric,
+                                          scale, ring_[l], envelope, work, attended, stream);
             Tensor output = work.alloc(DType::BF16, {h, w, b});
             Tensor out_flat = output.view({h, columns});
             project(layer.output, attended.view({d * hq, columns}), out_flat, work, stream);
@@ -230,9 +244,16 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
     Tensor drafts     = call.drafts;
     Tensor proposal_q = call.proposal_q;
     Tensor confidence = call.confidence;
-    ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
-                                 p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
-                                 call.configs, drafts, proposal_q, work, stream, &confidence);
+    if (p_.predecessor_codebook.qtype == QType::BF16) {
+        ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
+                                     codebook_rows(p_.predecessor_codebook),
+                                     codebook_rows(p_.successor_codebook), call.frontiers,
+                                     call.configs, drafts, proposal_q, work, stream, &confidence);
+    } else {
+        ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
+                                     p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
+                                     call.configs, drafts, proposal_q, work, stream, &confidence);
+    }
 }
 
 std::size_t DFlash2Drafter::workspace_bytes(const DFlash2Operands& p, const DFlash2Config& config,

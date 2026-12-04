@@ -775,18 +775,8 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
 
 namespace {
 
-// The decode form's begin, with the shared expert when `shared` is given.
-GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* shared,
-                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
-                           cudaStream_t stream, const GgufMoeSide* side) {
-    const std::int32_t tokens = m.ne[1];
-    require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
-    const Shape g = shape_of(banks.hidden);
-    require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
-    require(shaped(ids, DType::I32, g.top, tokens), "ids must be I32 [top, tokens]");
-    require(shared == nullptr || (shared->dtype == DType::FP32 && shared->numel() == tokens),
-            "shared must be FP32 [tokens]");
-    if (shared != nullptr) { require_shared_width(banks); }
+// A decode call's buffers, from the workspace scope the caller keeps open to finish.
+GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, WorkspaceArena& workspace) {
     GgufMoeDecode out;
     out.tokens = tokens;
     out.hidden = g.hidden;
@@ -801,23 +791,60 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
                                               pairs}).data;
     out.inputs  = workspace.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)}).data;
     out.middles = workspace.alloc(DType::U8, {prepared_bytes(g.width, pairs)}).data;
-    const int chunk = decode_chunk(tokens);
-    // Once for every block: the slots' pairs, the inputs quantized, the sum zeroed.
-    const Prepared inputs = prepared_at(out.inputs, g.hidden, tokens);
+    return out;
+}
+
+// The preparation of a call: the tokens' inputs quantized once for all blocks and the sum zeroed,
+// with every slot's pairs listed when `ids` is given (else the up blocks scan the ids).
+void prepare(const Tensor& m, const std::int32_t* ids, const GgufMoeWeights& banks,
+             const GgufMoeDecode& out, cudaStream_t stream) {
+    const Shape g            = shape_of(banks.hidden);
+    const std::int32_t pairs = out.tokens * g.top;
+    const Prepared inputs    = prepared_at(out.inputs, g.hidden, out.tokens);
     gguf::MoeDecodePrepArgs prep;
     prep.m          = static_cast<const __nv_bfloat16*>(m.data);
     prep.k          = g.hidden;
-    prep.tokens     = tokens;
-    prep.ids        = static_cast<const std::int32_t*>(ids.data);
-    prep.slots      = pairs;
+    prep.tokens     = out.tokens;
+    prep.ids        = ids;
+    prep.slots      = ids != nullptr ? pairs : 0;
     prep.per_token  = g.top;
     prep.records    = static_cast<gguf::MoeDecodeRecord*>(out.records);
     prep.qs         = inputs.qs;
     prep.ds         = inputs.ds;
     prep.qsum       = inputs.qsum;
     prep.zero       = out.fixed;
-    prep.zero_count = words;
+    prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens);
     gguf::moe_decode_prep(detail::gguf_type(banks.gate.format), prep, stream);
+}
+
+// The decode form's begin, with the shared expert when `shared` is given; `opened` is the call's
+// state from moe_experts_gguf_decode_open (its buffers, prepared beside the routing).
+GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* shared,
+                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                           cudaStream_t stream, const GgufMoeSide* side,
+                           const GgufMoeDecode* opened) {
+    const std::int32_t tokens = m.ne[1];
+    require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
+    const Shape g = shape_of(banks.hidden);
+    require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
+    require(shaped(ids, DType::I32, g.top, tokens), "ids must be I32 [top, tokens]");
+    require(shared == nullptr || (shared->dtype == DType::FP32 && shared->numel() == tokens),
+            "shared must be FP32 [tokens]");
+    if (shared != nullptr) { require_shared_width(banks); }
+    require(opened == nullptr || (opened->tokens == tokens && opened->hidden == g.hidden &&
+                                  opened->prepared != nullptr),
+            "decode form: the opened state must be the call's");
+    GgufMoeDecode out        = opened != nullptr ? *opened : decode_buffers(tokens, g, workspace);
+    const std::int32_t pairs = tokens * g.top;
+    const int chunk          = decode_chunk(tokens);
+    const Prepared inputs    = prepared_at(out.inputs, g.hidden, tokens);
+    if (opened != nullptr) {
+        // The inputs and the zeroed sum come from the side stream; the up blocks list the pairs.
+        CUDA_CHECK(cudaStreamWaitEvent(stream, opened->prepared, 0));
+        out.prepared = nullptr;
+    } else {
+        prepare(m, static_cast<const std::int32_t*>(ids.data), banks, out, stream);
+    }
     const Prepared middles = prepared_at(out.middles, g.width, pairs);
     gguf::MoeDecodeUpArgs up;
     up.m          = static_cast<const __nv_bfloat16*>(m.data);
@@ -830,7 +857,12 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     up.up         = table_of(banks.up);
     up.row_bytes  = banks.gate.row_bytes;
     up.middle     = static_cast<__nv_bfloat16*>(out.middle);
-    up.records    = prep.records;
+    if (opened != nullptr) {
+        up.write_records = static_cast<gguf::MoeDecodeRecord*>(out.records);
+        up.record_source = 0;
+    } else {
+        up.records = static_cast<const gguf::MoeDecodeRecord*>(out.records);
+    }
     up.qs         = inputs.qs;
     up.ds         = inputs.ds;
     up.qsum       = inputs.qsum;
@@ -858,11 +890,28 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
 
 } // namespace
 
+GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
+                                           WorkspaceArena& workspace, cudaStream_t stream,
+                                           const GgufMoeSide& side) {
+    const std::int32_t tokens = m.ne[1];
+    require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
+    const Shape g = shape_of(banks.hidden);
+    require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
+    GgufMoeDecode out = decode_buffers(tokens, g, workspace);
+    // The preparation reads only m: it runs on the side stream while the caller routes the call.
+    CUDA_CHECK(cudaEventRecord(side.fork, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.fork, 0));
+    prepare(m, nullptr, banks, out, side.stream);
+    CUDA_CHECK(cudaEventRecord(side.join, side.stream));
+    out.prepared = side.join;
+    return out;
+}
+
 GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
                                             const Tensor* shared, const GgufMoeWeights& banks,
                                             WorkspaceArena& workspace, cudaStream_t stream,
-                                            const GgufMoeSide* side) {
-    return decode_begin(m, ids, shared, banks, workspace, stream, side);
+                                            const GgufMoeSide* side, const GgufMoeDecode* opened) {
+    return decode_begin(m, ids, shared, banks, workspace, stream, side, opened);
 }
 
 cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
@@ -1119,7 +1168,7 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
     CUDA_CHECK(cudaGetLastError());
     const std::size_t bytes = std::size_t(g.hidden) * tokens * sizeof(unsigned long long);
     if (moe_experts_gguf_decode_supported(banks, tokens)) {
-        const auto state = decode_begin(m, kept, shared, banks, workspace, stream, side);
+        const auto state = decode_begin(m, kept, shared, banks, workspace, stream, side, nullptr);
         decode_down(state, kept, nullptr, weights, banks, nullptr, stream);
         CUDA_CHECK(
             cudaMemcpyAsync(fixed.data, state.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
