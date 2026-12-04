@@ -65,10 +65,44 @@ struct HcSplitArgs {
 };
 void hc_split(const HcSplitArgs& args, cudaStream_t stream);
 
+// Split-K factor for fused hc_mix_split at small token counts (<= 8).
+inline constexpr int kHcMixSplits = 4;
+
+// Floats of scratch workspace needed by hc_mix_split for `tokens` rows and `mixes` projections.
+[[nodiscard]] inline constexpr std::size_t hc_mix_scratch_floats(int tokens, int mixes) noexcept {
+    const std::size_t plain = std::size_t(tokens) * std::size_t(mixes);
+    const std::size_t split =
+        std::size_t(tokens) * std::size_t(mixes + 1) * std::size_t(kHcMixSplits);
+    return plain > split ? plain : split;
+}
+
+// Fused projection + norm-squared + Sinkhorn split for a site: computes `fn . flatten(h[t])` and
+// `mean(h[t]^2)` in one pass over `h` with split-K parallelism for decode/verify widths (T <= 8),
+// falling back to gemm_f32 + hc_split for wider chunks. `scratch` holds at least
+// hc_mix_scratch_floats(tokens, (2 + streams) * streams) floats.
+struct HcMixSplitArgs {
+    const float* h     = nullptr; // [T][S][H]
+    const float* fn    = nullptr; // [M][S * H]
+    float* scratch     = nullptr; // hc_mix_scratch_floats(T, M)
+    int tokens = 0, streams = 4, hidden = 0;
+    const float* scale = nullptr; // [3]
+    const float* base  = nullptr; // [M]
+    float norm_eps = 0, hc_eps = 0;
+    int iterations = 20;
+    float* pre  = nullptr; // [T][S]
+    float* post = nullptr; // [T][S]
+    float* comb = nullptr; // [T][S][S]
+};
+void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream);
+
 // y = bf16(sum_s mix[t][s] h[t][s]) (stream 0 when mix is null); out[t] = bf16(y * rsqrt(mean(y^2)
-// + eps) * w), and out_f32 (when given) the same BF16 values in FP32.
+// + eps) * w), and out_f32 (when given) the same BF16 values in FP32. When `guard_scale` is given
+// (non-null, requires hidden % 32 == 0 and out != nullptr), applies guard_columns to `out` in
+// registers and writes each column's power-of-two factor to `guard_scale[t]` while keeping
+// `out_f32` unguarded.
 void hc_pre_norm(const float* h, const float* mix, const float* w, int tokens, int streams,
-                 int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream);
+                 int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
+                 float* guard_scale = nullptr);
 
 // h[t][k] = post[t][k] y[t] + sum_j comb[t][j][k] h[t][j], in place.
 void hc_post(float* h, const float* y, const float* post, const float* comb, int tokens,

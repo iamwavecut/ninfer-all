@@ -2101,10 +2101,13 @@ struct Executor::Impl {
         const std::size_t sites = 2 * (2 * s + s * s) * 4;
         // A decode or verification pass's listed candidate blocks (index_block) beside its masks.
         const std::size_t listed = std::size_t(std::max(candidate_keep, 0));
-        std::size_t pass = sum({t * s * h * 4, t * sites, t * mixes * 4, t * std::size_t(index_topk) * 4,
+        const std::size_t mix_scratch_bytes =
+            kernels::hc_mix_scratch_floats(int(t), int(mixes)) * 4;
+        std::size_t pass = sum({t * s * h * 4, t * sites, mix_scratch_bytes,
+                                t * std::size_t(index_topk) * 4,
                                 t * std::size_t(candidate_words) * 4, t * listed * 4, t * 4,
                                 t * loop_row_floats() * 4});
-        if (n > t) { pass = std::max(pass, span_buffers(n) + sum({t * mixes * 4})); }
+        if (n > t) { pass = std::max(pass, span_buffers(n) + sum({mix_scratch_bytes})); }
         const std::size_t columns = std::size_t(config.engram.columns()) * config.engram.head_dim;
         const std::size_t engram_bytes = sum({t * columns * 2, t * 4, t * (s + 1) * h * 4});
         const std::size_t decode_width = std::size_t(decode_rows()) * std::size_t(capacity_rows) * 4;
@@ -2474,11 +2477,10 @@ struct Executor::Impl {
     };
 
     void mixes(const Site& site, const float* h, int t, float* scratch, const Coefficients& out) {
-        const int m = int(config.hc_mixes());
-        kernels::gemm_f32(m, t, streams * hidden, site.fn, h, scratch, stream);
-        kernels::HcSplitArgs a;
+        kernels::HcMixSplitArgs a;
         a.h          = h;
-        a.mixes      = scratch;
+        a.fn         = site.fn;
+        a.scratch    = scratch;
         a.tokens     = t;
         a.streams    = streams;
         a.hidden     = hidden;
@@ -2490,7 +2492,7 @@ struct Executor::Impl {
         a.pre        = out.pre;
         a.post       = out.post;
         a.comb       = out.comb;
-        kernels::hc_split(a, stream);
+        kernels::hc_mix_split(a, stream);
     }
 
     void engram_block(const LayerPlan& p, float* h, int t, const Pass& s) {
@@ -2979,12 +2981,12 @@ struct Executor::Impl {
         auto scope = workspace->scope();
         Tensor x   = alloc_bf16(hidden, t);
         auto* x32  = alloc<float>(std::size_t(t) * hidden);
-        kernels::hc_pre_norm(h, pre, p.ffn_norm, t, streams, hidden, eps,
-                             static_cast<__nv_bfloat16*>(x.data), x32, stream);
         // Every product of x (the routed and the shared experts' gate and up rows) sees it guarded
-        // for F16 sums; the clamped SwiGLU takes the factors back before its nonlinearity.
+        // for F16 sums; the clamped SwiGLU takes the factors back before its nonlinearity. `x32`
+        // keeps the unguarded values for the router.
         auto* scale = alloc<float>(t);
-        kernels::guard_columns(static_cast<__nv_bfloat16*>(x.data), hidden, t, scale, stream);
+        kernels::hc_pre_norm(h, pre, p.ffn_norm, t, streams, hidden, eps,
+                             static_cast<__nv_bfloat16*>(x.data), x32, stream, scale);
         auto* y = alloc<float>(std::size_t(t) * hidden);
         // `xq`: x's vector activation when the routed experts quantized it (up to 8 tokens), which
         // the shared expert's gate and up rows read instead of quantizing x a second time.
@@ -3508,7 +3510,7 @@ struct Executor::Impl {
             c->post    = base + std::size_t(b) * streams;
             c->comb    = base + std::size_t(b) * 2 * streams;
         }
-        auto* mix_scratch = alloc<float>(std::size_t(b) * config.hc_mixes());
+        auto* mix_scratch = alloc<float>(kernels::hc_mix_scratch_floats(b, int(config.hc_mixes())));
         Pass s;
         s.t              = b;
         s.visible        = static_cast<const std::int32_t*>(d_positions.p) + b;
@@ -3622,7 +3624,7 @@ struct Executor::Impl {
             c->post    = base + std::size_t(t) * streams;
             c->comb    = base + std::size_t(t) * 2 * streams;
         }
-        auto* mix_scratch = alloc<float>(std::size_t(t) * config.hc_mixes());
+        auto* mix_scratch = alloc<float>(kernels::hc_mix_scratch_floats(t, int(config.hc_mixes())));
         auto* topk        = alloc<std::int32_t>(std::size_t(t) * index_topk);
         auto* candidates  = candidate_words > 0 ? alloc<std::uint32_t>(std::size_t(t) * candidate_words)
                                                 : nullptr;
@@ -3745,7 +3747,7 @@ struct Executor::Impl {
             c->post    = base + std::size_t(t) * streams;
             c->comb    = base + std::size_t(t) * 2 * streams;
         }
-        auto* mix_scratch = alloc<float>(std::size_t(t) * config.hc_mixes());
+        auto* mix_scratch = alloc<float>(kernels::hc_mix_scratch_floats(t, int(config.hc_mixes())));
         auto* topk        = alloc<std::int32_t>(std::size_t(t) * index_topk);
         auto* candidates  = candidate_words > 0 ? alloc<std::uint32_t>(std::size_t(t) * candidate_words)
                                                 : nullptr;
@@ -3998,7 +4000,7 @@ struct Executor::Impl {
             loops() ? static_cast<float*>(span_alloc(std::size_t(n) * loop_row_floats() * 4))
                     : nullptr,
             std::size_t(n));
-        auto* mix_scratch = alloc<float>(std::size_t(c) * config.hc_mixes());
+        auto* mix_scratch = alloc<float>(kernels::hc_mix_scratch_floats(c, int(config.hc_mixes())));
         const auto rows_of = [&](const Coefficients& co, int row) {
             return Coefficients{co.pre + std::size_t(row) * streams, co.post + std::size_t(row) * streams,
                                 co.comb + std::size_t(row) * streams * streams};

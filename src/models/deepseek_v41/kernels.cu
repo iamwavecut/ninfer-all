@@ -438,6 +438,141 @@ __global__ void hc_split_kernel(HcSplitArgs a) {
     if (entry) { a.comb[std::int64_t(t) * S * S + lane] = c; }
 }
 
+// Split-K GEMV for hyper-connection mixes [M][S*H] x [T][S*H] (T = N <= kGemvRows).
+// Grid: (M, splits), block: kGemvThreads (256). Block (0, sp) also accumulates sum(h^2) for its
+// split using the already-loaded `xv` registers so hc_split_reduce_kernel never re-reads `h`.
+template <int N>
+__global__ void __launch_bounds__(kGemvThreads)
+    hc_mix_gemv_kernel(const float* __restrict__ w, const float* __restrict__ x, int m, int k,
+                       int splits, float* __restrict__ partials, float* __restrict__ ss_partials) {
+    const int row           = blockIdx.x;
+    const int sp            = blockIdx.y;
+    const int lane          = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int quads         = k / 4;
+    const int q_lo          = (quads * sp) / splits;
+    const int q_hi          = (quads * (sp + 1)) / splits;
+    const float4* w4        = reinterpret_cast<const float4*>(w + std::int64_t(row) * k);
+    const bool compute_norm = (row == 0);
+    float dot[N]{};
+    float ss[N]{};
+    int i = q_lo + threadIdx.x;
+    for (; i + (kGemvAhead - 1) * kGemvThreads < q_hi; i += kGemvAhead * kGemvThreads) {
+        float4 wv[kGemvAhead];
+        float4 xv[kGemvAhead][N];
+#pragma unroll
+        for (int a = 0; a < kGemvAhead; ++a) {
+            const int idx = i + a * kGemvThreads;
+            wv[a]         = w4[idx];
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                xv[a][t] = reinterpret_cast<const float4*>(x + std::int64_t(t) * k)[idx];
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < kGemvAhead; ++a) {
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                dot[t] += wv[a].x * xv[a][t].x + wv[a].y * xv[a][t].y + wv[a].z * xv[a][t].z +
+                          wv[a].w * xv[a][t].w;
+                if (compute_norm) {
+                    ss[t] += xv[a][t].x * xv[a][t].x + xv[a][t].y * xv[a][t].y +
+                             xv[a][t].z * xv[a][t].z + xv[a][t].w * xv[a][t].w;
+                }
+            }
+        }
+    }
+    for (; i < q_hi; i += kGemvThreads) {
+        const float4 wv = w4[i];
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float4 xv = reinterpret_cast<const float4*>(x + std::int64_t(t) * k)[i];
+            dot[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            if (compute_norm) { ss[t] += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w; }
+        }
+    }
+    __shared__ float part[kGemvThreads / 32][N];
+    __shared__ float ss_part[kGemvThreads / 32][N];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float v = warp_sum(dot[t]);
+        if (lane == 0) { part[warp][t] = v; }
+        if (compute_norm) {
+            const float s = warp_sum(ss[t]);
+            if (lane == 0) { ss_part[warp][t] = s; }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < N) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w8 = 0; w8 < kGemvThreads / 32; ++w8) { v += part[w8][threadIdx.x]; }
+        partials[(std::int64_t(sp) * N + threadIdx.x) * m + row] = v;
+        if (compute_norm) {
+            float s = 0.0f;
+#pragma unroll
+            for (int w8 = 0; w8 < kGemvThreads / 32; ++w8) { s += ss_part[w8][threadIdx.x]; }
+            ss_partials[std::int64_t(sp) * N + threadIdx.x] = s;
+        }
+    }
+}
+
+// Single-warp Sinkhorn reduction reading split-K partials of mixes and norm-squared (no `h` reads).
+__global__ void __launch_bounds__(32)
+    hc_split_reduce_kernel(HcMixSplitArgs a, int splits, const float* __restrict__ partials,
+                           const float* __restrict__ ss_partials) {
+    const int t              = blockIdx.x;
+    const int lane           = int(threadIdx.x);
+    const int S              = a.streams;
+    const int M              = (2 + S) * S;
+    const std::int64_t width = std::int64_t(S) * a.hidden;
+    float m_val              = 0.0f;
+    if (lane < M) {
+        for (int sp = 0; sp < splits; ++sp) {
+            m_val += partials[(std::int64_t(sp) * a.tokens + t) * M + lane];
+        }
+    }
+    float total = 0.0f;
+    if (lane == 0) {
+        for (int sp = 0; sp < splits; ++sp) {
+            total += ss_partials[std::int64_t(sp) * a.tokens + t];
+        }
+    }
+    total              = __shfl_sync(0xFFFFFFFFu, total, 0);
+    const float r      = rsqrtf(total / float(width) + a.norm_eps);
+    const float m_pre  = __shfl_sync(0xFFFFFFFFu, m_val, lane < S ? lane : 0);
+    const float m_post = __shfl_sync(0xFFFFFFFFu, m_val, lane < S ? S + lane : 0);
+    const float m_comb = __shfl_sync(0xFFFFFFFFu, m_val, lane < S * S ? 2 * S + lane : 0);
+    if (lane < S) {
+        a.pre[t * S + lane]  = sigmoid(m_pre * r * a.scale[0] + a.base[lane]) + a.hc_eps;
+        a.post[t * S + lane] = 2.0f * sigmoid(m_post * r * a.scale[1] + a.base[S + lane]);
+    }
+    const bool entry = lane < S * S;
+    const int j = entry ? lane / S : 0, k = entry ? lane % S : 0;
+    const auto at = [&](float v, int row, int column) {
+        return __shfl_sync(0xFFFFFFFFu, v, row * S + column);
+    };
+    float c  = entry ? m_comb * r * a.scale[2] + a.base[2 * S + lane] : 0.0f;
+    float mx = -INFINITY;
+    for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
+    c         = expf(c - mx);
+    float sum = 0.0f;
+    for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
+    c = c / sum + a.hc_eps;
+    const auto columns = [&] {
+        float column = 0.0f;
+        for (int q = 0; q < S; ++q) { column += at(c, q, k); }
+        c = c / (column + a.hc_eps);
+    };
+    columns();
+    for (int it = 1; it < a.iterations; ++it) {
+        float row = 0.0f;
+        for (int q = 0; q < S; ++q) { row += at(c, j, q); }
+        c = c / (row + a.hc_eps);
+        columns();
+    }
+    if (entry) { a.comb[std::int64_t(t) * S * S + lane] = c; }
+}
+
 __device__ __forceinline__ float4 mix_streams(const float* h, const float* mix, int streams,
                                               int hidden, int i) {
     if (mix == nullptr) { return bf16r4(ld4(h + 4 * i)); }
@@ -458,9 +593,11 @@ __device__ __forceinline__ float4 mix_streams(const float* h, const float* mix, 
 // stream's row after the sum took 5.7 us at 5,120 values and four streams on an RTX 4090.
 constexpr int kPreNormThreads = 256, kPreNormSteps = 8;
 
+template <bool Guarded>
 __global__ void hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                    const float* __restrict__ w, int streams, int hidden, float eps,
-                                   __nv_bfloat16* __restrict__ out, float* __restrict__ out_f32) {
+                                   __nv_bfloat16* __restrict__ out, float* __restrict__ out_f32,
+                                   float* __restrict__ guard_scale) {
     const int t     = blockIdx.x;
     const float* ht = h + std::int64_t(t) * streams * hidden;
     const float* mt = mix != nullptr ? mix + std::int64_t(t) * streams : nullptr;
@@ -477,15 +614,51 @@ __global__ void hc_pre_norm_kernel(const float* __restrict__ h, const float* __r
         }
     }
     const float inv = rsqrtf(block_sum(ss) / float(hidden) + eps);
+    if constexpr (!Guarded) {
 #pragma unroll
-    for (int s = 0; s < kPreNormSteps; ++s) {
-        const int i = threadIdx.x + s * kPreNormThreads;
-        if (i >= quads) { continue; }
-        const float4 o = bf16r4(make_float4(y[s].x * inv * wv[s].x, y[s].y * inv * wv[s].y,
-                                            y[s].z * inv * wv[s].z, y[s].w * inv * wv[s].w));
-        if (out != nullptr) { st_bf16x4(out + std::int64_t(t) * hidden + 4 * i, o); }
-        if (out_f32 != nullptr) {
-            *reinterpret_cast<float4*>(out_f32 + std::int64_t(t) * hidden + 4 * i) = o;
+        for (int s = 0; s < kPreNormSteps; ++s) {
+            const int i = threadIdx.x + s * kPreNormThreads;
+            if (i >= quads) { continue; }
+            const float4 o = bf16r4(make_float4(y[s].x * inv * wv[s].x, y[s].y * inv * wv[s].y,
+                                                y[s].z * inv * wv[s].z, y[s].w * inv * wv[s].w));
+            if (out != nullptr) { st_bf16x4(out + std::int64_t(t) * hidden + 4 * i, o); }
+            if (out_f32 != nullptr) {
+                *reinterpret_cast<float4*>(out_f32 + std::int64_t(t) * hidden + 4 * i) = o;
+            }
+        }
+    } else {
+        float largest = 0.0f;
+#pragma unroll
+        for (int s = 0; s < kPreNormSteps; ++s) {
+            const int i     = threadIdx.x + s * kPreNormThreads;
+            float slice_sum = 0.0f;
+            if (i < quads) {
+                const float4 o = bf16r4(make_float4(y[s].x * inv * wv[s].x, y[s].y * inv * wv[s].y,
+                                                    y[s].z * inv * wv[s].z,
+                                                    y[s].w * inv * wv[s].w));
+                y[s]           = o;
+                if (out_f32 != nullptr) {
+                    *reinterpret_cast<float4*>(out_f32 + std::int64_t(t) * hidden + 4 * i) = o;
+                }
+                slice_sum = (o.x + o.y) + (o.z + o.w);
+            }
+            // Eight consecutive lanes hold 8 * 4 = 32 contiguous elements (one guard slice).
+            slice_sum += __shfl_xor_sync(0xFFFFFFFFu, slice_sum, 4);
+            slice_sum += __shfl_xor_sync(0xFFFFFFFFu, slice_sum, 2);
+            slice_sum += __shfl_xor_sync(0xFFFFFFFFu, slice_sum, 1);
+            if (i < quads) { largest = fmaxf(largest, fabsf(slice_sum)); }
+        }
+        const int k = f16_sum_exponent(block_max(largest));
+        if (threadIdx.x == 0) { guard_scale[t] = ldexpf(1.0f, k); }
+#pragma unroll
+        for (int s = 0; s < kPreNormSteps; ++s) {
+            const int i = threadIdx.x + s * kPreNormThreads;
+            if (i >= quads) { continue; }
+            const float4 o =
+                k == 0 ? y[s]
+                       : bf16r4(make_float4(ldexpf(y[s].x, -k), ldexpf(y[s].y, -k),
+                                            ldexpf(y[s].z, -k), ldexpf(y[s].w, -k)));
+            st_bf16x4(out + std::int64_t(t) * hidden + 4 * i, o);
         }
     }
 }
@@ -1626,14 +1799,73 @@ void hc_split(const HcSplitArgs& args, cudaStream_t stream) {
     check_launch("hc_split");
 }
 
+void hc_mix_split(const HcMixSplitArgs& args, cudaStream_t stream) {
+    if (args.streams < 1 || args.streams > kMaxStreams || args.hidden % 4 != 0) {
+        throw std::invalid_argument("deepseek_v41 hc_mix_split: 1..4 streams of whole float4s");
+    }
+    if (args.tokens <= 0) { return; }
+    const int m = (2 + args.streams) * args.streams;
+    const int k = args.streams * args.hidden;
+    if (args.tokens <= kGemvRows && m <= 32 && k % 4 == 0) {
+        const int splits   = (k / 4) >= 1024 ? kHcMixSplits : 1;
+        float* partials    = args.scratch;
+        float* ss_partials = args.scratch + std::int64_t(splits) * args.tokens * m;
+        const dim3 grid(m, splits);
+        const auto launch = [&](auto tokens) {
+            hc_mix_gemv_kernel<decltype(tokens)::value><<<grid, kGemvThreads, 0, stream>>>(
+                args.fn, args.h, m, k, splits, partials, ss_partials);
+        };
+        switch (args.tokens) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        default: launch(std::integral_constant<int, 8>{}); break;
+        }
+        check_launch("hc_mix_gemv");
+        hc_split_reduce_kernel<<<args.tokens, 32, 0, stream>>>(args, splits, partials, ss_partials);
+        check_launch("hc_split_reduce");
+        return;
+    }
+    gemm_f32(m, args.tokens, k, args.fn, args.h, args.scratch, stream);
+    HcSplitArgs split;
+    split.h          = args.h;
+    split.mixes      = args.scratch;
+    split.tokens     = args.tokens;
+    split.streams    = args.streams;
+    split.hidden     = args.hidden;
+    split.scale      = args.scale;
+    split.base       = args.base;
+    split.norm_eps   = args.norm_eps;
+    split.hc_eps     = args.hc_eps;
+    split.iterations = args.iterations;
+    split.pre        = args.pre;
+    split.post       = args.post;
+    split.comb       = args.comb;
+    hc_split(split, stream);
+}
+
 void hc_pre_norm(const float* h, const float* mix, const float* w, int tokens, int streams,
-                 int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream) {
+                 int hidden, float eps, __nv_bfloat16* out, float* out_f32, cudaStream_t stream,
+                 float* guard_scale) {
     if (hidden % 4 != 0 || hidden / 4 > kPreNormThreads * kPreNormSteps) {
         throw std::invalid_argument("deepseek_v41 hc_pre_norm: at most 8192 values in whole float4s");
     }
+    if (guard_scale != nullptr && (hidden % 32 != 0 || out == nullptr)) {
+        throw std::invalid_argument(
+            "deepseek_v41 hc_pre_norm: guard_scale requires out and hidden % 32 == 0");
+    }
     if (tokens <= 0) { return; }
-    hc_pre_norm_kernel<<<tokens, kPreNormThreads, 0, stream>>>(h, mix, w, streams, hidden, eps, out,
-                                                               out_f32);
+    if (guard_scale != nullptr) {
+        hc_pre_norm_kernel<true><<<tokens, kPreNormThreads, 0, stream>>>(
+            h, mix, w, streams, hidden, eps, out, out_f32, guard_scale);
+    } else {
+        hc_pre_norm_kernel<false><<<tokens, kPreNormThreads, 0, stream>>>(
+            h, mix, w, streams, hidden, eps, out, out_f32, nullptr);
+    }
     check_launch("hc_pre_norm");
 }
 
