@@ -150,6 +150,8 @@ int run() {
                 for (int pass = 0; pass < 2; ++pass) {
                     std::vector<std::uint8_t> out(ids.size() * kRowBytes);
                     reader->prefetch(ids);
+                    // The deferred hints run beside the reads of the same rows.
+                    reader->prefetch_deferred(ids);
                     if (pass == 0) {
                         reader->read_rows(ids, out);
                     } else {
@@ -176,6 +178,8 @@ int run() {
                                            name + ": a row past the table");
                 refused<std::out_of_range>([&] { reader->prefetch(std::span(&past, 1)); },
                                            name + ": prefetch past the table");
+                refused<std::out_of_range>([&] { reader->prefetch_deferred(std::span(&past, 1)); },
+                                           name + ": deferred prefetch past the table");
             }
     if (direct_skipped) { std::cout << "SKIP direct I/O: the file system has none\n"; }
 
@@ -190,6 +194,7 @@ int run() {
             const std::vector<std::uint64_t> repeated{0, 2500, kRows - 1, 7, 2500};
             std::vector<std::uint8_t> small(repeated.size() * kRowBytes);
             reader.prefetch(repeated);
+            reader.prefetch_deferred(repeated);
             require(reader.counters().rows == 0 && reader.resident_rows() == 0,
                     "prefetch neither counts a read nor admits a row");
             for (int pass = 0; pass < 2; ++pass) {

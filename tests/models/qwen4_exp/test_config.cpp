@@ -4,8 +4,8 @@
 // Qwen4 MoE without PLE and for dense Qwen4 (tests/fixtures/qwen4, at the 27B's inferred
 // geometry), apply_loop on the loop config the converter writes for
 // sliderforthewin/Looped-Qwen3.8-Flash-Next's ckpt_final
-// (tests/fixtures/qwen4_exp/loop_config.json), parse_mtp_config on the MTP blocks', and their
-// refusals.
+// (tests/fixtures/qwen4_exp/loop_config.json), parse_mtp_config on the MTP blocks',
+// parse_dflash2_config on Qwen4-35B-A3B's drafter, and their refusals.
 #include "models/qwen4_exp/config.h"
 
 #include <fstream>
@@ -248,8 +248,55 @@ Json a3b_fixture() {
     return c;
 }
 
+// RadixArk's Qwen4-35B-A3B drafter as the converter writes its config (five causal sliding-window
+// layers of 16 query and 2 KV heads, five taps), with the feature it reads at its taps.
+Json a3b_drafter() {
+    return {
+        {"architectures", Json::array({"DFlash2DraftModel"})},
+        {"model_type", "qwen3"},
+        {"intermediate_size", 6144},
+        {"num_attention_heads", 16},
+        {"num_key_value_heads", 2},
+        {"head_dim", 128},
+        {"num_hidden_layers", 5},
+        {"max_position_embeddings", 1048576},
+        {"rms_norm_eps", 1e-6},
+        {"rope_parameters", {{"rope_theta", 10000000.0}}},
+        {"layer_types", Json::array({"sliding_attention", "sliding_attention", "sliding_attention",
+                                     "sliding_attention", "sliding_attention"})},
+        {"sliding_window", 2048},
+        {"dflash_config",
+         {{"target_layer_ids", Json::array({19, 23, 27, 31, 35})},
+          {"mask_token_id", 248077},
+          {"causal", true},
+          {"target_feature", "attention_read"},
+          {"conv_kernel_size", 2},
+          {"conv_group_size", 16},
+          {"selector_rank", 256},
+          {"selector_top_k", 16}}}};
+}
+
+void check_drafter(const TextConfig& text) {
+    using Feature = ninfer::models::qwen3_5::DFlash2Config::Feature;
+    Json drafter  = a3b_drafter();
+    require(parse_dflash2_config(drafter, text).dflash2->feature == Feature::AttentionRead,
+            "the drafter reads the next layer's attention input");
+    drafter["dflash_config"].erase("target_feature");
+    require(parse_dflash2_config(drafter, text).dflash2->feature == Feature::StreamMean,
+            "a drafter without a feature reads the mean of the streams");
+    for (const Json& feature : {Json("final"), Json(1), Json(true)}) {
+        drafter["dflash_config"]["target_feature"] = feature;
+        bool refused                               = false;
+        try {
+            (void)parse_dflash2_config(drafter, text);
+        } catch (const ninfer::artifact::ArtifactError&) { refused = true; }
+        require(refused, "not refused: the drafter feature " + feature.dump());
+    }
+}
+
 int a3b() {
     const TextConfig config = parse_text_config(a3b_fixture());
+    check_drafter(config);
     require(config.hidden_size == 2048 && config.num_experts == 256 &&
                 config.num_experts_per_tok == 8 && config.ngram_heads() == 16 &&
                 config.ngram_width() == 128 && config.max_position_embeddings == 1048576,

@@ -186,6 +186,14 @@ struct DFlash2Config {
     std::uint32_t conv_group_size  = 0;
     std::uint32_t selector_rank    = 0;
     std::uint32_t selector_top_k   = 0;
+    // A block row sees the block rows at or before it (the config's "causal"); otherwise all.
+    bool causal = false;
+    // What a tapped block gives the drafter (the config's "target_feature"): the residual after
+    // the block, of a hyper-connection target the mean of its streams ("stream_mean", the
+    // default), or the next block's attention read of the block's streams ("attention_read", a
+    // hyper-connection target only).
+    enum class Feature { StreamMean, AttentionRead };
+    Feature feature = Feature::StreamMean;
 };
 
 struct DraftConfig {

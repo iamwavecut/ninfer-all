@@ -246,11 +246,25 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     _fixed(raw, "model_type", "qwen3", backend)
     _fixed(raw, "hidden_act", "silu", backend)
     _fixed(raw, "attention_bias", False, backend)
-    _fixed(raw, "is_causal", False, backend)
+    # DFlash drafts attend across the whole block. A DFlash2 drafter may declare causal attention
+    # inside the block (RadixArk's Qwen4-35B-A3B drafter, served by SGLang as decoder attention).
+    causal = raw.get("is_causal", False)
+    if type(causal) is not bool or (causal and backend != "dflash2"):
+        raise ValueError(f"{backend}.is_causal: expected a boolean, True only for DFlash2")
     for key, value in (
         ("hidden_size", target["hidden_size"]),
         ("vocab_size", target["vocab_size"]),
-        ("num_target_layers", target["num_hidden_layers"]),
+    ):
+        _fixed(raw, key, value, backend)
+    if raw.get("num_target_layers") is not None:
+        _fixed(raw, "num_target_layers", target["num_hidden_layers"], backend)
+    # SGLang's draft options this engine does not implement must keep their plain values.
+    for key, value in (
+        ("use_gemma_norm", False),
+        ("attention_sink_bias", False),
+        ("partial_rotary_factor", 1.0),
+        ("rope_is_neox_style", True),
+        ("is_neox_style", True),
     ):
         _fixed(raw, key, value, backend)
     result = {"architectures": [architecture], "model_type": "qwen3"}
@@ -272,6 +286,8 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
         raw.get("rms_norm_eps", 1e-6), backend + ".rms_norm_eps"
     )
     rope = _rope_source(raw, backend)
+    for key, value in (("use_fope", False), ("partial_rotary_factor", 1.0)):
+        _fixed(rope, key, value, backend + ".rope_parameters")
     result["rope_parameters"] = {
         "rope_theta": _f32(
             rope.get("rope_theta", raw.get("rope_theta", 10_000_000)),
@@ -317,6 +333,29 @@ def draft_config(raw: dict, target: dict, backend: str) -> dict:
     if type(mask) is not int or not 0 <= mask < target["vocab_size"]:
         raise ValueError(f"{backend}: mask token outside target embedding")
     output = {"target_layer_ids": list(taps), "mask_token_id": mask}
+    if raw.get("num_target_layers") is None and draft.get("num_target_layers") is not None:
+        _fixed(draft, "num_target_layers", target["num_hidden_layers"], backend)
+    for key, value in (("attention_sink_bias", False), ("attention_mode", "gqa")):
+        _fixed(draft, key, value, backend)
+    for key in ("attention_value_scale", "projector_type"):
+        if draft.get(key) is not None:
+            raise ValueError(f"{backend}.{key} must be unset")
+    if causal:
+        output["causal"] = True
+    # What a tapped layer gives a DFlash2 drafter: the residual after it (the default; of a
+    # hyper-connection target the mean of its streams), or the next layer's attention read of its
+    # streams, which SGLang's Qwen4-35B-A3B drafter (RadixArk) was trained on.
+    feature = draft.get("target_feature")
+    if feature is not None:
+        if backend != "dflash2" or feature not in ("stream_mean", "attention_read"):
+            raise ValueError(
+                f"{backend}.target_feature: expected stream_mean or attention_read (DFlash2)"
+            )
+        if feature == "attention_read" and target.get("hc_count", 1) < 2:
+            raise ValueError(
+                f"{backend}.target_feature attention_read needs a hyper-connection target"
+            )
+        output["target_feature"] = feature
     if backend == "dflash2":
         for key in (
             "conv_kernel_size",

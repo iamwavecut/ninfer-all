@@ -3,7 +3,10 @@ import hashlib
 import numpy as np
 import pytest
 
-from scripts.pods.attach_dflash2 import attach, plan
+import json
+
+from scripts.pods.attach_dflash2 import (Encoded, SafetensorsEncoded, attach, plan,
+                                         safetensors_name)
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
@@ -66,7 +69,7 @@ def inputs(root, **kwargs):
     gguf_path, base_path = root / "drafter.gguf", root / "base.ninfer"
     write_gguf(gguf_path, {"general.architecture": "dflash2"}, tensors(**kwargs))
     config = {"architectures": ["Qwen4ExpForCausalLM"], "hidden_size": H, "vocab_size": VOCAB,
-              "num_hidden_layers": 4}
+              "num_hidden_layers": 4, "hc_count": 4}
     with ArtifactWriter(base_path, [TensorSpec("head", (VOCAB, H), "bf16", "contiguous_le_v1")],
                         components={"text": {"config": config}},
                         bindings={"text/output_head": {"object": "head"}},
@@ -80,7 +83,7 @@ def test_attachment_keeps_blocks_and_target_bytes(tmp_path):
     gguf_path, base_path = inputs(tmp_path)
     out = tmp_path / "result.ninfer"
     with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
-        report = attach(base, gguf, RAW, out)
+        report = attach(base, Encoded(gguf), RAW, out)
         assert report["file_sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
         with Artifact(out) as result:
             d = result.directory
@@ -109,17 +112,17 @@ def test_attachment_keeps_blocks_and_target_bytes(tmp_path):
             assert report["dflash2_bindings"] == 23
             assert report["dflash2_objects_verified"] == 21
             with pytest.raises(ValueError, match="already contains"):
-                plan(d, gguf, RAW)
+                plan(d, Encoded(gguf), RAW)
 
 
 @pytest.mark.parametrize("kwargs, message", [({"norm": 1.0000001}, "not BF16"),
-                                             ({"extra": True}, "unexpected GGUF tensors")])
+                                             ({"extra": True}, "unexpected source tensors")])
 def test_refused_before_output(tmp_path, kwargs, message):
     gguf_path, base_path = inputs(tmp_path, **kwargs)
     out = tmp_path / "refused.ninfer"
     with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
         with pytest.raises(ValueError, match=message):
-            attach(base, gguf, RAW, out)
+            attach(base, Encoded(gguf), RAW, out)
     assert not out.exists()
 
 
@@ -128,4 +131,121 @@ def test_geometry_mismatch_refused(tmp_path):
     raw = {**RAW, "intermediate_size": 64}
     with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
         with pytest.raises(ValueError, match="shape"):
-            attach(base, gguf, raw, tmp_path / "refused.ninfer")
+            attach(base, Encoded(gguf), raw, tmp_path / "refused.ninfer")
+
+
+# RadixArk's SGLang release of Qwen4-35B-A3B's drafter: BF16 safetensors, causal inside the block.
+RADIX = {**RAW, "is_causal": True, "num_target_layers": None, "use_gemma_norm": False,
+         "attention_sink_bias": False, "partial_rotary_factor": 1.0, "rope_is_neox_style": True,
+         "rope_parameters": {"rope_theta": 10000, "rope_type": "default", "use_fope": False,
+                             "partial_rotary_factor": 1.0},
+         "dflash_config": {**RAW["dflash_config"], "num_target_layers": None,
+                           "attention_mode": "gqa", "attention_sink_bias": False,
+                           "attention_value_scale": None, "projector_type": None}}
+
+
+def write_safetensors(path, arrays):
+    header, blobs, offset = {}, [], 0
+    for name, array in arrays.items():
+        data = array.astype("<u2").tobytes()
+        header[name] = {"dtype": "BF16", "shape": list(array.shape),
+                        "data_offsets": [offset, offset + len(data)]}
+        blobs.append(data)
+        offset += len(data)
+    encoded = json.dumps(header).encode()
+    path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + b"".join(blobs))
+
+
+def radix_inputs(root):
+    _, base_path = inputs(root)
+    geometry = {t: shape for t, shape, _, _ in tensors()}
+    rng = np.random.default_rng(7)
+    arrays = {}
+    gguf_names = {"fc.weight": "feature_projection", "enc.output_norm.weight": "context_norm",
+                  "output_norm.weight": "final_norm",
+                  "selector_hidden.weight": "candidate_selector/hidden_projection",
+                  "selector_predecessor.weight": "candidate_selector/predecessor_codebook",
+                  "selector_successor.weight": "candidate_selector/successor_codebook"}
+    from scripts.pods.attach_dflash2 import LAYER
+    gguf_names.update({"blk.0." + v: "layers/0/" + k for k, v in LAYER.items()})
+    for tensor, shape in geometry.items():
+        values = rng.standard_normal(shape).astype(np.float32)
+        arrays[safetensors_name("dflash2/" + gguf_names[tensor])] = (
+            values.view("<u4") >> 16).astype("<u2")
+    path = root / "model.safetensors"
+    write_safetensors(path, arrays)
+    return path, base_path, arrays
+
+
+@pytest.mark.parametrize("matrix_format", ["bf16", "q8_0"])
+def test_safetensors_attachment(tmp_path, matrix_format):
+    path, base_path, arrays = radix_inputs(tmp_path)
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base:
+        report = attach(base, SafetensorsEncoded(path, matrix_format), RADIX, out)
+    assert report["transformation"]["type"] == "append_dflash2_safetensors"
+    with Artifact(out) as result:
+        d = result.directory
+        assert d.components["dflash2"]["config"]["dflash_config"]["causal"] is True
+        # An SGLang release's drafter reads the next layer's attention input at its taps.
+        assert d.components["dflash2"]["config"]["dflash_config"]["target_feature"] == (
+            "attention_read")
+        q = d.bindings["dflash2/layers/0/attention/query"]["object"]
+        words = arrays["layers.0.self_attn.q_proj.weight"]
+        if matrix_format == "bf16":
+            assert result.by_id[q].format == "bf16"
+            assert result.read_object(q) == words.tobytes()
+        else:
+            assert result.by_id[q].format == "gguf_q8_0"
+            blocks = np.frombuffer(result.read_object(q), np.uint8).reshape(Q, -1, 34)
+            scale = blocks[..., :2].copy().view("<f2").astype(np.float32)
+            codes = blocks[..., 2:].copy().view(np.int8).astype(np.float32)
+            values = (words.astype("<u4") << 16).view("<f4").reshape(Q, -1, 32)
+            # Codes round x / d at d = amax / 127 in FP32; the block stores d as binary16.
+            exact = np.abs(values).max(axis=-1, keepdims=True) / np.float32(127)
+            bound = exact * 0.5 + 127 * np.abs(scale - exact) + 1e-7
+            assert np.all(np.abs(codes) <= 127)
+            assert np.all(np.abs(codes * scale - values) <= bound)
+        for name in ("predecessor_codebook", "successor_codebook"):
+            book = d.bindings[f"dflash2/candidate_selector/{name}"]["object"]
+            assert result.by_id[book].format == "bf16"
+            assert result.read_object(book) == arrays[f"candidate_selector.{name}"].tobytes()
+        uses = {(u["parameter"], u["input"]): u.get("activation_policy") for u in d.uses}
+        expected = "A16Only" if matrix_format == "bf16" else "AllowA8"
+        assert uses[("dflash2/layers/0/mlp/down", "dflash2/layers/0/mlp_product")] == expected
+        assert uses[("dflash2/layers/0/attention/context_key",
+                      "dflash2/context_input")] == expected
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"use_gemma_norm": True}, "use_gemma_norm"),
+    ({"num_target_layers": 3}, "num_target_layers"),
+    ({"is_causal": "yes"}, "is_causal"),
+])
+def test_safetensors_config_refused(tmp_path, change, message):
+    path, base_path, _ = radix_inputs(tmp_path)
+    with Artifact(base_path) as base:
+        with pytest.raises(ValueError, match=message):
+            attach(base, SafetensorsEncoded(path), {**RADIX, **change}, tmp_path / "no.ninfer")
+
+
+@pytest.mark.parametrize("feature", [None, "stream_mean", "attention_read"])
+def test_target_feature(tmp_path, feature):
+    gguf_path, base_path = inputs(tmp_path)
+    out = tmp_path / "result.ninfer"
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        attach(base, Encoded(gguf), RAW, out, target_feature=feature)
+    with Artifact(out) as result:
+        draft = result.directory.components["dflash2"]["config"]["dflash_config"]
+        # A GGUF release's drafter reads the mean of a tapped layer's streams, the default the
+        # config leaves unstated.
+        assert draft.get("target_feature") == (None if feature in (None, "stream_mean")
+                                               else feature)
+
+
+def test_target_feature_refused(tmp_path):
+    gguf_path, base_path = inputs(tmp_path)
+    raw = {**RAW, "dflash_config": {**RAW["dflash_config"], "target_feature": "final"}}
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        with pytest.raises(ValueError, match="target_feature"):
+            attach(base, Encoded(gguf), raw, tmp_path / "no.ninfer")

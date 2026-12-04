@@ -331,9 +331,19 @@ this geometry:
 | Candidate selector | Top-16 conditional path, rank 256 |
 
 The target's residual is a hyper-connection stack of four FP32 streams. The feature of block l at
-position t is the streams' mean once block l's MoE output is written into them, rounded to BF16
-(`hyper_connection_stream_mean`); the five blocks' features are concatenated in recorded order. The
-published drafter, nazeshinjite's Q4_0 GGUF of incoai's release, keeps every matrix in its stored
+position t is what the drafter's config names (`target_feature`), once block l's MoE output is
+written into the streams:
+
+- `stream_mean`, the default: the streams' mean, rounded to BF16
+  (`hyper_connection_stream_mean`).
+- `attention_read`: block l+1's attention read of the streams, the BF16 input of its attention that
+  `hyper_connection_read` computes with block l+1's attention mixer (the final mixer's after the
+  last block). The PLE that block l+1 may add first is not in it.
+
+The five blocks' features are concatenated in recorded order. incoai's drafter reads the mean:
+with Coder IQ1_M, host experts and seven drafts on an RTX 3090 it kept 3.62 tokens a round on code
+and 2.27 on prose with the mean, 2.50 and 1.81 with the read.
+[RadixArk's Qwen4-35B-A3B drafter](#qwen4-35b-a3b) reads the read. The published drafter, nazeshinjite's Q4_0 GGUF of incoai's release, keeps every matrix in its stored
 Q4_0 blocks, which Linear runs as stored; its norms and convolution bases are BF16 (the GGUF's F32
 words are BF16 values) and its codebooks are Q4_0 rows the selector gathers
 ([`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h)). Each layer's context
@@ -364,6 +374,46 @@ operands and the two calls:
   call the graph of its run length; the warm-up captures both, so a request takes no device memory
   for them. A round of several sequences runs both calls eagerly.
 - Pipeline stages are refused. With tensor parallelism the drafter runs on the head's device.
+
+## Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](../qwen4-35b-a3b.md) takes [RadixArk's drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
+an SGLang release of BF16 safetensors, through the Flash-Next executor and drafter above with this
+geometry:
+
+| Quantity | Qwen4-35B-A3B DFlash2 |
+|---|---:|
+| Hidden width H | 2048 (the target's) |
+| Draft layers | 5, all local, causal inside the block |
+| Intermediate width | 6144 |
+| Q heads / KV heads / head dimension | 16 / 2 / 128 |
+| Target block IDs | `[19,23,27,31,35]` |
+| Sliding-window scalar S | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e7` |
+| Dynamic convolution | Two taps, group width 16 |
+| Candidate selector | Top-16 conditional path, rank 256 |
+
+- The config's `is_causal` makes each block row attend to the ring and to the block rows at or
+  before it (`SlidingWindowMask::Causal`); the converter writes it as the drafter config's
+  `causal`. A causal drafter has local layers only.
+- Its feature is `attention_read`. The release does not say which reduction of the four streams
+  its training used, and SGLang (c19e9c7d) wires no taps for this architecture. Over
+  UD-IQ4_XS with seven drafts on an RTX 3090, greedy, a round kept these tokens on code without
+  thinking and on AIME 2026 problem 1 with thinking:
+
+  | Feature at the five taps | Code | AIME |
+  |---|---:|---:|
+  | Mean of the streams | 2.47 | 4.26 |
+  | One stream (each of the four) | 1.38-1.72 | 1.46-2.86 |
+  | Block l+1's attention read | 3.95 | 5.89 |
+  | The final mixer's read | 2.57 | 4.85 |
+  | Mean at blocks l-1, l+1 | 2.29, 2.54 | 3.65, 4.35 |
+  | Block l's own attention read | 1.91 | 3.06 |
+
+- `scripts/pods/attach_dflash2.py --safetensors` keeps every tensor's BF16 words, or with
+  `--matrix-format q8_0` stores the projections as Q8_0 blocks (ggml's reference rounding); the
+  selector's codebooks stay BF16 rows, which the selector reads as stored. It writes
+  `target_feature` `attention_read` for an SGLang release unless `--target-feature` names another.
 
 ## Inkling 2
 

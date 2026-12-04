@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <iterator>
@@ -11,6 +12,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -636,6 +638,55 @@ private:
     ReadPool pool_;
 };
 
+// prefetch() of the batches prefetch_deferred() queues, on a thread of its own.
+class NgramTableReader::Deferred {
+public:
+    explicit Deferred(NgramTableReader& owner) : owner_(owner), thread_([this] { run(); }) {}
+
+    ~Deferred() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        ready_.notify_one();
+        thread_.join();
+    }
+
+    void submit(std::span<const std::uint64_t> rows) {
+        {
+            std::lock_guard lock(mutex_);
+            if (queued_.size() + rows.size() > kDeferredRows) { queued_.clear(); }
+            queued_.insert(queued_.end(), rows.begin(), rows.end());
+        }
+        ready_.notify_one();
+    }
+
+private:
+    void run() {
+        std::vector<std::uint64_t> rows;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, [this] { return stop_ || !queued_.empty(); });
+                if (stop_) { return; }
+                rows.swap(queued_);
+            }
+            // Hints are advisory: a failed one leaves the read to find the row itself.
+            try {
+                owner_.prefetch(rows);
+            } catch (...) {}
+            rows.clear();
+        }
+    }
+
+    NgramTableReader& owner_;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::vector<std::uint64_t> queued_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
 NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptions& options)
     : layout_(std::move(layout)), options_(options) {
     if (layout_.row_bytes == 0 || layout_.rows == 0 || layout_.segments.empty()) {
@@ -695,6 +746,9 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
         lookahead_ = std::make_unique<Lookahead>(*this);
     } else if (options_.residency != NgramResidency::Ram) {
         hints_ = std::make_unique<Hints>(*this);
+    }
+    if (options_.residency != NgramResidency::Ram) {
+        deferred_ = std::make_unique<Deferred>(*this);
     }
     // The profile has served its purpose.
     options_.hot_rows = {};
@@ -1063,6 +1117,13 @@ void NgramTableReader::prefetch(std::span<const std::uint64_t> row_ids) {
         return;
     }
     for (const auto& range : ranges) { files_[range.segment]->prefetch(range.begin, range.bytes); }
+}
+
+void NgramTableReader::prefetch_deferred(std::span<const std::uint64_t> row_ids) {
+    for (const auto row : row_ids) {
+        if (row >= layout_.rows) { throw std::out_of_range("n-gram prefetch: row past the table"); }
+    }
+    if (deferred_) { deferred_->submit(row_ids); }
 }
 
 NgramTableStats NgramTableReader::counters() const {

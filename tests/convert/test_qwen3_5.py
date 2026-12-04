@@ -440,6 +440,12 @@ def test_rope_aliases_preserve_supported_parameters_and_reject_changed_mathemati
     draft["rope_scaling"] = {"rope_type": "linear", "factor": 2, "rope_theta": 500_000}
     with pytest.raises(ValueError, match="rope_type"):
         draft_config(draft, target, "dflash")
+    del draft["rope_scaling"]
+    # A Qwen3.5 target has no hyper-connection streams for a drafter to read at its taps, and a
+    # DFlash drafter reads the residual only.
+    draft["dflash_config"]["target_feature"] = "attention_read"
+    with pytest.raises(ValueError, match="target_feature"):
+        draft_config(draft, target, "dflash")
 
 
 def test_selected_vision_processor_geometry_is_checked_before_conversion(tmp_path):

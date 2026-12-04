@@ -301,8 +301,8 @@ the same options, and the Docker image's `serve` command takes them with the fil
 With device experts every expert runs on the GPU. With GGUF host and disk experts, by default the
 CPU computes a share of the missing experts of each call of up to eight tokens, and with host
 experts of those with at most eight pairs in calls of up to 64 ([the CPU share](#the-cpu-share));
-host experts draft with the artifact's DFlash2 drafter, four tokens a round, or without one with its
-MTP block, three ([DFlash2](#dflash2-speculative-decoding), [MTP](#mtp-speculative-decoding)); and
+host experts draft with the artifact's DFlash2 drafter, four tokens a round, or without one (or on
+Qwen4-35B-A3B) with its MTP block, three ([DFlash2](#dflash2-speculative-decoding), [MTP](#mtp-speculative-decoding)); and
 the sparse-attention KV past 32,768 positions streams from host memory ([streamed
 KV](#streamed-sparse-attention-kv)), which leaves the device memory to the expert cache.
 Native-format experiments are retained for reference. The existing GGUF artifacts support both host
@@ -829,7 +829,8 @@ with the block and host experts drafts up to three tokens a round with `--draft-
 verification window's routes share the layer's missing experts, which the CPU computes while the
 cached ones run; a round of several requests verifies at most 64 tokens,
 [below](#mtp-with-several-requests)), unless it also carries the DFlash2 drafter, which then drafts
-on one device ([DFlash2](#dflash2-speculative-decoding)); with disk experts it decodes without
+on one device ([DFlash2](#dflash2-speculative-decoding); a Qwen4-35B-A3B artifact keeps its MTP
+block); with disk experts it decodes without
 drafts ([below](#mtp-with-several-requests)), and `--spec none` decodes without drafts. An
 [Edge0](edge0.md#drafting) artifact also drafts with device experts when the engine serves one
 request at a time, and a [Qwen4-35B-A3B](qwen4-35b-a3b.md#running) artifact then drafts two tokens
@@ -957,7 +958,8 @@ under `--spec mtp`.
 carries it ([Convert](#convert)); without it the engine refuses to start, and the MTP block, if the
 artifact has one, is not loaded. The drafter is five sliding-window layers of the model's width
 conditioned on the model's own states: after each of blocks 5, 15, 25, 35 and 45 the mean of the
-four hyper-connection streams is kept for every committed position and projected into each
+four hyper-connection streams (the feature the drafter's config names,
+[`target_feature`](maintainer/dflash.md#qwen38-flash-next)) is kept for every committed position and projected into each
 layer's ring of the last 2,048 positions (40 MiB a request). A round proposes all N drafts in one
 pass over the last token and N masks, through the model's head and a selector that walks the 16
 likeliest tokens of each position. The model verifies them as it verifies MTP's drafts, with the

@@ -22,10 +22,12 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kD       = 128;
-constexpr int kQHeads  = 32;
-constexpr int kKVHeads = 8;
 constexpr float kScale = 0.08838834764831844055f;
-constexpr ops::AttentionHeadGeometry kGeometry{kD, kQHeads, kKVHeads};
+// The registered head geometry under test: 32 query heads over 8 KV heads, then 16 over 2.
+int g_query_heads = 32;
+int g_kv_heads    = 8;
+
+ops::AttentionHeadGeometry geometry() { return {kD, g_query_heads, g_kv_heads}; }
 
 constexpr ReductionCriterion kSlidingWindowBf16Criterion{
     .relative_l2                     = 3.95e-3,
@@ -37,14 +39,14 @@ std::size_t q_index(int d, int q_head, int token) {
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kD) *
                (static_cast<std::size_t>(q_head) +
-                static_cast<std::size_t>(kQHeads) * static_cast<std::size_t>(token));
+                static_cast<std::size_t>(g_query_heads) * static_cast<std::size_t>(token));
 }
 
 std::size_t query_kv_index(int d, int kv_head, int token) {
     return static_cast<std::size_t>(d) +
            static_cast<std::size_t>(kD) *
                (static_cast<std::size_t>(kv_head) +
-                static_cast<std::size_t>(kKVHeads) * static_cast<std::size_t>(token));
+                static_cast<std::size_t>(g_kv_heads) * static_cast<std::size_t>(token));
 }
 
 std::size_t context_index(int window, int d, int kv_head, int slot) {
@@ -70,7 +72,7 @@ void sliding_window_attention_oracle(int window, ops::SlidingWindowMask mask,
                                      const std::vector<int>& positions, int context_length,
                                      int valid_columns, std::vector<double>& out) {
     const int tokens = static_cast<int>(positions.size());
-    out.assign(static_cast<std::size_t>(kD) * kQHeads * tokens, 0.0);
+    out.assign(static_cast<std::size_t>(kD) * g_query_heads * tokens, 0.0);
 
     for (int token = 0; token < valid_columns; ++token) {
         const int query_position = positions[static_cast<std::size_t>(token)];
@@ -80,7 +82,7 @@ void sliding_window_attention_oracle(int window, ops::SlidingWindowMask mask,
             mask == ops::SlidingWindowMask::Causal ? token + 1 : valid_columns;
         const int key_count = context_keys + query_keys;
         naive_dense_softmax_attention(
-            kGeometry, 1, key_count, static_cast<double>(kScale),
+            geometry(), 1, key_count, static_cast<double>(kScale),
             [&](int d, int head, int) { return static_cast<double>(q[q_index(d, head, token)]); },
             [&](int d, int head, int key) {
                 return key < context_keys
@@ -104,11 +106,11 @@ void sliding_window_attention_oracle(int window, ops::SlidingWindowMask mask,
 CyclicKVCacheLayerView make_context_view(int window, DeviceBuffer& k, DeviceBuffer& v,
                                          int lane_capacity = 1) {
     return {
-        .k               = Tensor(k.p, DType::BF16, {kD, window, kKVHeads, lane_capacity}),
-        .v               = Tensor(v.p, DType::BF16, {kD, window, kKVHeads, lane_capacity}),
+        .k               = Tensor(k.p, DType::BF16, {kD, window, g_kv_heads, lane_capacity}),
+        .v               = Tensor(v.p, DType::BF16, {kD, window, g_kv_heads, lane_capacity}),
         .capacity        = static_cast<std::uint32_t>(window),
         .padded_capacity = static_cast<std::uint32_t>(window),
-        .num_kv_heads    = kKVHeads,
+        .num_kv_heads    = g_kv_heads,
         .head_dim        = kD,
         .lane_capacity   = lane_capacity,
     };
@@ -129,9 +131,9 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     const int kWindow = p.window;
     if (envelope_max < 0) envelope_max = context_length;
     if (valid_columns < 0) valid_columns = tokens;
-    const std::size_t q_count        = static_cast<std::size_t>(kD) * kQHeads * tokens;
-    const std::size_t query_kv_count = static_cast<std::size_t>(kD) * kKVHeads * tokens;
-    const std::size_t context_count  = static_cast<std::size_t>(kD) * kWindow * kKVHeads;
+    const std::size_t q_count        = static_cast<std::size_t>(kD) * g_query_heads * tokens;
+    const std::size_t query_kv_count = static_cast<std::size_t>(kD) * g_kv_heads * tokens;
+    const std::size_t context_count  = static_cast<std::size_t>(kD) * kWindow * g_kv_heads;
 
     std::vector<float> q(q_count);
     std::vector<float> query_k(query_kv_count);
@@ -151,7 +153,7 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
         std::fill(query_v.begin(), query_v.end(), 0.0f);
         std::fill(context_k.begin(), context_k.end(), 0.0f);
         std::fill(context_v.begin(), context_v.end(), 0.0f);
-        for (int kv_head = 0; kv_head < kKVHeads; ++kv_head) {
+        for (int kv_head = 0; kv_head < g_kv_heads; ++kv_head) {
             for (int d = 0; d < kD; ++d) {
                 context_v[context_index(kWindow, d, kv_head, 0)] = 512.0f;
                 context_v[context_index(kWindow, d, kv_head, 1)] = 256.0f;
@@ -193,23 +195,23 @@ int run_case(Profile p, int tokens, int context_length, InputProfile profile = I
     GuardedDeviceBuffer d_out(q_count * sizeof(std::uint16_t));
     d_out.fill(0x7f);
 
-    Tensor q_tensor(d_q.p, DType::BF16, {kD, kQHeads, tokens, 1});
-    Tensor query_k_tensor(d_query_k.p, DType::BF16, {kD, kKVHeads, tokens, 1});
-    Tensor query_v_tensor(d_query_v.p, DType::BF16, {kD, kKVHeads, tokens, 1});
+    Tensor q_tensor(d_q.p, DType::BF16, {kD, g_query_heads, tokens, 1});
+    Tensor query_k_tensor(d_query_k.p, DType::BF16, {kD, g_kv_heads, tokens, 1});
+    Tensor query_v_tensor(d_query_v.p, DType::BF16, {kD, g_kv_heads, tokens, 1});
     Tensor positions_tensor(d_positions.p, DType::I32, {tokens, 1});
     Tensor valid_tensor(d_valid.p, DType::I32, {1});
     Tensor lane_tensor(d_lane.p, DType::I32, {1});
-    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, 1});
+    Tensor out_tensor(d_out.data(), DType::BF16, {kD, g_query_heads, tokens, 1});
     CyclicKVCacheLayerView context = make_context_view(kWindow, d_context_k, d_context_v);
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(envelope_max)};
     const std::size_t workspace_bytes = ops::sliding_window_attention_workspace_capacity_bytes(
-        kGeometry, kWindow, envelope, tokens, tokens, 1);
+        geometry(), kWindow, envelope, tokens, tokens, 1);
     // Direct-route shapes need no split partials, so this is legitimately zero.
     DeviceArena workspace(std::max<std::size_t>(workspace_bytes, 1));
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lane_tensor, kGeometry, kWindow, p.mask, kScale,
+                                  valid_tensor, lane_tensor, geometry(), kWindow, p.mask, kScale,
                                   context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
@@ -261,9 +263,9 @@ int run_batch_case(Profile p) {
     const int kWindow                    = p.window;
     constexpr int tokens                 = 2;
     constexpr int batch                  = 2;
-    const std::size_t row_q_count        = static_cast<std::size_t>(kD) * kQHeads * tokens;
-    const std::size_t row_kv_count       = static_cast<std::size_t>(kD) * kKVHeads * tokens;
-    const std::size_t lane_context_count = static_cast<std::size_t>(kD) * kWindow * kKVHeads;
+    const std::size_t row_q_count        = static_cast<std::size_t>(kD) * g_query_heads * tokens;
+    const std::size_t row_kv_count       = static_cast<std::size_t>(kD) * g_kv_heads * tokens;
+    const std::size_t lane_context_count = static_cast<std::size_t>(kD) * kWindow * g_kv_heads;
     std::vector<float> q(row_q_count * batch);
     std::vector<float> query_k(row_kv_count * batch);
     std::vector<float> query_v(row_kv_count * batch);
@@ -297,17 +299,19 @@ int run_batch_case(Profile p) {
     GuardedDeviceBuffer d_out(row_q_count * batch * sizeof(std::uint16_t));
     d_out.fill(0x7f);
 
-    Tensor q_tensor(d_q.p, DType::BF16, {kD, kQHeads, tokens, batch});
-    Tensor query_k_tensor(d_query_k.p, DType::BF16, {kD, kKVHeads, tokens, batch});
-    Tensor query_v_tensor(d_query_v.p, DType::BF16, {kD, kKVHeads, tokens, batch});
+    Tensor q_tensor(d_q.p, DType::BF16, {kD, g_query_heads, tokens, batch});
+    Tensor query_k_tensor(d_query_k.p, DType::BF16, {kD, g_kv_heads, tokens, batch});
+    Tensor query_v_tensor(d_query_v.p, DType::BF16, {kD, g_kv_heads, tokens, batch});
     Tensor positions_tensor(d_positions.p, DType::I32, {tokens, batch});
     Tensor valid_tensor(d_valid.p, DType::I32, {batch});
     Tensor lanes_tensor(d_lanes.p, DType::I32, {batch});
-    Tensor out_tensor(d_out.data(), DType::BF16, {kD, kQHeads, tokens, batch});
+    Tensor out_tensor(d_out.data(), DType::BF16, {kD, g_query_heads, tokens, batch});
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{
         0, static_cast<std::uint32_t>(kWindow)};
-    DeviceArena workspace(std::max<std::size_t>(ops::sliding_window_attention_workspace_capacity_bytes(
-        kGeometry, kWindow, envelope, tokens, tokens, batch), 1));
+    DeviceArena workspace(
+        std::max<std::size_t>(ops::sliding_window_attention_workspace_capacity_bytes(
+                                  geometry(), kWindow, envelope, tokens, tokens, batch),
+                              1));
     auto context = make_context_view(kWindow, d_context_k, d_context_v, batch);
 
     std::vector<double> expected(row_q_count * batch);
@@ -339,7 +343,7 @@ int run_batch_case(Profile p) {
     }
 
     ops::sliding_window_attention(q_tensor, query_k_tensor, query_v_tensor, positions_tensor,
-                                  valid_tensor, lanes_tensor, kGeometry, kWindow, p.mask, kScale,
+                                  valid_tensor, lanes_tensor, geometry(), kWindow, p.mask, kScale,
                                   context, envelope, workspace, out_tensor, nullptr);
     cuda_synchronize();
 
@@ -364,16 +368,16 @@ int main() {
     int failures = 0;
     constexpr ops::SlidingWindowAttentionExecutionEnvelope capacity_envelope{0, 8194};
     const std::size_t interval = ops::sliding_window_attention_workspace_capacity_bytes(
-        kGeometry, 4096, capacity_envelope, 1, 16, 1);
+        geometry(), 4096, capacity_envelope, 1, 16, 1);
     const std::size_t endpoint = ops::sliding_window_attention_workspace_capacity_bytes(
-        kGeometry, 4096, capacity_envelope, 16, 16, 1);
+        geometry(), 4096, capacity_envelope, 16, 16, 1);
     if (interval != endpoint) {
         std::cerr << "sliding_window_attention interval capacity did not resolve to its monotonic "
                      "endpoint\n";
         ++failures;
     }
     try {
-        (void)ops::sliding_window_attention_workspace_capacity_bytes(kGeometry, 4096,
+        (void)ops::sliding_window_attention_workspace_capacity_bytes(geometry(), 4096,
                                                                      capacity_envelope, 0, 16, 1);
         std::cerr << "sliding_window_attention accepted an invalid token interval\n";
         ++failures;
@@ -408,6 +412,28 @@ int main() {
     failures += run_batch_case(dspine);
     failures += run_case({8192, ops::SlidingWindowMask::Symmetric}, 16, 8300);
     failures += run_case({4096, ops::SlidingWindowMask::Causal}, 16, 4500);
+    // 16 query heads over 2 KV heads (a query head group of 8, T up to 8): Qwen4-35B-A3B's DFlash2
+    // drafter over its 2048 window, causal inside the block as its config declares, and symmetric.
+    g_query_heads = 16;
+    g_kv_heads    = 2;
+    for (const auto mask : {ops::SlidingWindowMask::Causal, ops::SlidingWindowMask::Symmetric}) {
+        const Profile narrow{2048, mask};
+        failures += run_case(narrow, 1, 0);
+        failures += run_case(narrow, 8, 1);
+        failures += run_case(narrow, 7, 65, InputProfile::Random, 96);
+        failures += run_case(narrow, 8, 65, InputProfile::Random, 96, 5);
+        failures += run_case(narrow, 8, 2047);
+        failures += run_case(narrow, 8, 2048);
+        failures += run_case(narrow, 3, 5000, InputProfile::Random, 5000, 0);
+        failures += run_case(narrow, 2, 2048, InputProfile::WindowBoundary);
+        failures += run_batch_case(narrow);
+    }
+    try {
+        (void)ops::sliding_window_attention_workspace_capacity_bytes(geometry(), 2048,
+                                                                     capacity_envelope, 1, 9, 1);
+        std::cerr << "sliding_window_attention accepted T=9 at 16x2 heads\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
     } catch (const std::exception& error) {
         std::cerr << "sliding_window_attention threw: " << error.what() << (char)10;
         return 1;

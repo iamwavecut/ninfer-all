@@ -1049,7 +1049,8 @@ void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cu
 }
 
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream) {
-    if (args.m == nullptr || args.ids == nullptr || args.ds == nullptr || args.qsum == nullptr) {
+    if (args.m == nullptr || (args.slots > 0 && args.ids == nullptr) || args.ds == nullptr ||
+        args.qsum == nullptr) {
         throw std::invalid_argument("gguf moe decode: invalid preparation arguments");
     }
     detail::decode_launcher<void (*)(const MoeDecodePrepArgs&, cudaStream_t), detail::PickPrep>(

@@ -150,8 +150,12 @@ void require_split_cover(const CausalConvSplitGeometry& rows, std::int32_t chann
 void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
                                        const Tensor& conv_state_in, Tensor& conv_state_out,
                                        Tensor& out0, Tensor& out1, Tensor& out2,
-                                       CausalConvSplitGeometry geometry, cudaStream_t stream) {
+                                       CausalConvSplitGeometry geometry, cudaStream_t stream,
+                                       const CausalConvGating* gating) {
     if (weight.dtype == DType::FP32) {
+        if (gating != nullptr) {
+            throw std::invalid_argument("causal_conv1d: fused gating needs the small-T kernel");
+        }
         causal_conv1d_prefill_split_launch(x, weight, conv_state_in, conv_state_out, out0, out1,
                                            out2, geometry, stream);
         return;
@@ -160,16 +164,17 @@ void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
     const std::int32_t T = x.ne[1];
     require_split_cover(geometry, C);
     const dim3 block(kCausalConvChannelTile, static_cast<unsigned int>(T));
-    const int grid = grid_for(C, kCausalConvChannelTile, "small-T");
-    with_split_output(static_cast<__nv_bfloat16*>(out0.data),
-                      static_cast<__nv_bfloat16*>(out1.data),
-                      static_cast<__nv_bfloat16*>(out2.data), geometry, 1, [&](auto out_map) {
-                          causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
-                              static_cast<const __nv_bfloat16*>(x.data),
-                              static_cast<const __nv_bfloat16*>(weight.data),
-                              static_cast<const __nv_bfloat16*>(conv_state_in.data),
-                              static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T);
-                      });
+    const CausalConvGating gates = gating != nullptr ? *gating : CausalConvGating{};
+    const int grid = grid_for(C, kCausalConvChannelTile, "small-T") + (gates.n > 0 ? 1 : 0);
+    with_split_output(
+        static_cast<__nv_bfloat16*>(out0.data), static_cast<__nv_bfloat16*>(out1.data),
+        static_cast<__nv_bfloat16*>(out2.data), geometry, 1, [&](auto out_map) {
+            causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weight.data),
+                static_cast<const __nv_bfloat16*>(conv_state_in.data),
+                static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, gates);
+        });
     CUDA_CHECK(cudaGetLastError());
 }
 

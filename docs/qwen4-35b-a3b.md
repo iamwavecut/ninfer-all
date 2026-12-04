@@ -6,7 +6,8 @@ released on 2026-12-03 under Apache-2.0) as a form of [Qwen3.8-Flash-Next](qwen3
 four-stream hyper-connection residual, a hashed n-gram embedding (PLE), a routed MoE with a shared
 expert in every block and an MTP block, at hidden 2048 instead of 2560, with the release's Vision
 tower. It uses the family's load, executor, Engine core, frontend, n-gram table, context cache,
-expert placements, CPU share, MTP drafting, pipeline stages and tensor parallelism.
+expert placements, CPU share, MTP drafting, pipeline stages and tensor parallelism, and drafts
+with RadixArk's DFlash2 drafter too ([DFlash2 drafting](#dflash2-drafting)).
 
 ## Published artifacts
 
@@ -200,9 +201,11 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
 Serving one request at a time on one GPU with every expert, the engine drafts with the MTP block,
 two tokens a round, each round ending at the first draft at or below probability 0.5; with host
 experts it drafts three tokens a round, as Flash-Next does
-([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)). The drafts go through the artifact's
-proposal head when it stores one; `--spec mtp --full-draft-head` drafts through the whole head, and
-`--spec none` decodes without drafts. [Speed on an RTX 3090](#speed-on-an-rtx-3090) compares them.
+([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
+DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
+go through the artifact's proposal head when it stores one; `--spec mtp --full-draft-head` drafts
+through the whole head, and `--spec none` decodes without drafts. [Speed on an RTX
+3090](#speed-on-an-rtx-3090) compares them.
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
@@ -269,7 +272,7 @@ cell, two where a range is given:
 | Artifact | Experts | Without drafts, tok/s | Automatic MTP: code | Greedy prose | Sampled prose | Tokens a round: code, prose |
 |---|---|---:|---:|---:|---:|---|
 | UD-IQ1_S | on the GPU | 176.6-177.1 | 255.9-259.9 | 208.7-211.8 | 198.8-199.2 | 2.31, 1.79 |
-| UD-IQ4_XS | on the GPU | 161.7-161.9 | 235.3-235.6 | 196.7-198.2 | 186.2-188.9 | 2.33, 1.81 |
+| UD-IQ4_XS | on the GPU | 163.4-163.9 | 240.2-241.8 | 201.0-202.2 | 193.8 | 2.33, 1.81 |
 | UD-Q4_K_M | in host memory | 122.8 | 173.7 | 152.5 | not run | 2.45, 1.83 |
 | Q8_0 | in host memory | 103.0 | 123.9 | 113.4 | not run | 2.37, 1.81 |
 
@@ -278,7 +281,8 @@ With host experts the engine drafts three tokens a round and keeps 2.67 GiB (UD-
 at 126.6 and 109.5 tok/s, so drafting gained 20% and 3.6% on prose, 41% and 20% on code. Every run
 with drafts wrote the tokens of the same run without them. The host-expert rows and the five prompts
 below were measured before the narrower unrolling of the experts' gate and up rows (the second item
-below), which made UD-IQ4_XS's automatic drafting 3.8% faster on code. The first build decoded
+below), which made UD-IQ4_XS's automatic drafting 3.8% faster on code, and UD-IQ1_S's row before the
+last item below. The first build decoded
 UD-IQ4_XS at 147.1 tok/s without drafts and 192.7 with three drafts through the whole head
 (`--spec mtp --draft-tokens 3`), UD-IQ1_S at 161.8 and 211.6, on the same card and code prompt.
 Five more of the repository's prompts (`scenario_translation_markdown`, `text_code_review`,
@@ -311,6 +315,71 @@ and on disk alike.
   prose; a code round kept 2.33 tokens instead of 2.44. A head of 40,960 rows was 5.7% slower on
   code and 1.4-3.2% faster on prose; the head's rows re-quantized to Q4_K changed the speed by
   -0.7% to +2.1% (+0.8% on average). Neither is used.
+- A decode call of GGUF experts prepares its inputs and clears its sum on a side stream beside the
+  router instead of after it, a small call's Gated DeltaNet gates are computed in one more block of
+  its convolution's launch, and the n-gram table's read-ahead hints for a round's drafts go out from
+  a thread of their own instead of the stream's host callback. On UD-IQ4_XS (two passes each)
+  decoding without drafts went from 161.1-161.4 tok/s to 163.4-163.9, automatic drafting from
+  233.3-235.5 to 240.2-241.8 on code and from 193.4-197.3 to 201.0-202.2 on greedy prose;
+  Qwen3.8-Flash-Next's Coder IQ1_M with host experts decoded 75.1-75.2 tok/s instead of 72.1-73.3
+  without drafts on code and 78.5-78.6 instead of 77.5-78.1 on prose, and its automatic DFlash2
+  drafting kept its speed (109.4-111.3 against 109.6-112.1 on code in five alternating passes,
+  103.1-103.5 against 103.0-103.9 on prose). The n-gram table held in RAM (`--ngram-residency ram`)
+  still drafts 2.5% faster (247.3-247.5 and 207.1-207.2).
+
+## DFlash2 drafting
+
+RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
+SGLang release of BF16 safetensors (790 MB), drafts a block of tokens from the features of five of
+the model's layers ([the drafter](maintainer/dflash.md#qwen4-35b-a3b)). The published artifacts do
+not carry it; `attach_dflash2.py` appends it to one:
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
+python3.11 -m scripts.pods.attach_dflash2 \
+  --base models/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer \
+  --safetensors models/Qwen4-35B-A3B-Dflash2/model.safetensors \
+  --config models/Qwen4-35B-A3B-Dflash2/config.json \
+  --source repo=RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --output models/Qwen4-35B-A3B-UD-IQ4_XS-dflash2-ninfer-v3.ninfer
+```
+
+The drafter keeps its BF16 words; `--matrix-format q8_0` stores its projections as Q8_0 blocks,
+251 MB less in the artifact and on the GPU (0.5 GiB of weights instead of 0.8). Without `--spec`
+the engine still drafts with the MTP block; `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
+drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code without
+thinking and loses on prose.
+
+One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a
+context of 8,192, one run per cell: AIME 2026 problem 1
+(`examples/cli/messages/long_decode_aime26_01.json`) with thinking, the repository's code and prose
+prompts without thinking (256 tokens) and with thinking (512 tokens), greedy except sampled prose
+at the release's settings. Tok/s, with the tokens a round kept:
+
+| Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 165.1 | 165.2 | 164.4 | 162.7 | 162.3 | 161.6 |
+| MTP, 2, floor 0.5 (automatic) | 271.0 (2.66) | 241.8 (2.33) | 198.7 (1.81) | 235.3 (2.19) | 209.9 (1.92) | 193.8 (1.76) |
+| DFlash2 BF16, 4, floor 0.7 | 326.8 (4.09) | 257.3 (3.00) | 175.2 (1.75) | 217.2 (2.33) | 199.1 (2.08) | 178.4 (1.80) |
+| DFlash2 Q8_0, 4, floor 0.7 | 332.7 (4.12) | 258.6 (3.02) | 176.7 (1.72) | 225.0 (2.38) | 205.9 (2.09) | 182.6 (1.80) |
+| DFlash2 Q8_0, 6, floor 0.6 | 372.2 (5.21) | 254.3 (3.30) | 171.0 (1.73) | 226.0 (2.57) | 210.7 (2.29) | 179.2 (1.83) |
+| DFlash2 Q8_0, 7, floor 0.5 | 372.2 (5.68) | 247.8 (3.43) | 167.9 (1.78) | not run | not run | not run |
+| DFlash2 BF16, 7, floor 0.5 | 352.4 (5.62) | 239.2 (3.43) | 161.0 (1.81) | not run | not run | not run |
+
+With the experts in host memory (`--expert-residency host`; the AIME and greedy prompts):
+
+| Drafts | AIME, thinking | Code | Greedy prose | Code, thinking |
+|---|---:|---:|---:|---:|
+| none | 142.6 | 135.7 | 139.2 | 141.4 |
+| MTP, 3, floor 0.5 (automatic) | 246.3 (2.95) | 193.9 (2.37) | 174.2 (1.86) | 205.4 (2.24) |
+| DFlash2 BF16, 4, floor 0.7 | 302.2 (4.09) | 224.8 (3.00) | 159.7 (1.75) | 201.3 (2.33) |
+| DFlash2 Q8_0, 4, floor 0.7 | 310.2 (4.12) | 225.9 (3.02) | 163.4 (1.72) | 208.5 (2.38) |
+
+Every greedy run wrote the tokens of the same prompt without drafts. Drafting one token less, five
+drafts at floors 0.5 and 0.6 decoded AIME at 353.9-356.1 tok/s, code at 246.4-252.3 and prose at
+171.7-174.5. Seven drafts without a floor were slower than with the floor 0.5 on every prompt
+(greedy prose 113.2-116.1 tok/s). The n-gram lookup (`--lookup-ngram 3`) beside the MTP block or
+four DFlash2 drafts was 2-11% slower on AIME and code and within 1.6% on prose.
 
 ## Checks on a synthetic checkpoint
 

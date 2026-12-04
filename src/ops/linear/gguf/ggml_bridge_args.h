@@ -55,7 +55,7 @@ struct MoeDecodeRecord {
 struct MoeDecodePrepArgs {
     const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
     int k = 2560, tokens   = 0;
-    const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a)
+    const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a); none at 0 slots
     int slots = 0, per_token = 10;
     MoeDecodeRecord* records = nullptr; // [slots]
     // The inputs as `type`'s up kernel reads them: q8_1 values [tokens][k], (d, sum) and the

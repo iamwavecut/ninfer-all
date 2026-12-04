@@ -234,7 +234,12 @@ EngineOptions with_family_attention(EngineOptions options) {
 // a round ending at the first draft at or below 0.5, through the proposal head of the published
 // artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) 1.35-1.40 times as fast on code, 1.14-1.19 on
 // greedy prose and 1.09-1.15 on prose at the release's sampling; three drafts without the floor
-// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. Inkling 2 drafts with its
+// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. It keeps the block where the
+// artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
+// drafts, the floor 0.7, BF16 or Q8_0 projections) decoded an AIME problem with thinking 1.21-1.23
+// times as fast as the block and code without thinking 1.06-1.07 times, but code with thinking
+// 0.92-0.96 times, greedy prose 0.88-0.89, prose with thinking 0.95-0.98 and sampled prose
+// 0.92-0.94. Inkling 2 drafts with its
 // DSpark drafter whenever it serves one request at a time: three passes of its core make a token's
 // step cost enough that verification pays with device experts too. Three drafts a round adapting
 // from one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times
@@ -283,8 +288,8 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
-    // drafts instead.
-    if (flash_next && !stages && components.contains("dflash2") &&
+    // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
+    if (flash_next && !a3b && !stages && components.contains("dflash2") &&
         options.max_concurrency <= kMaximumSpeculativeRows) {
         speculative.backend      = SpeculativeBackend::DFlash2;
         speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;

@@ -1,4 +1,5 @@
 #include "ninfer/ops/causal_conv1d_silu.h"
+#include "ninfer/ops/gdn_gating.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
@@ -400,6 +401,87 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     failures += verify_buffer_guards(tag + " q", q);
     failures += verify_buffer_guards(tag + " k", k);
     failures += verify_buffer_guards(tag + " v", v);
+    return failures;
+}
+
+// The split entry with the GDN gates: its outputs, state and gates bit for bit those of the plain
+// split call followed by gdn_gating on the same inputs (both of which the cases above and
+// ninfer_gdn_gating_test qualify against their oracles), on both routes.
+int split_gating_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim,
+                      std::int32_t value_dim, std::int32_t T, std::int32_t heads, bool a_is_log,
+                      std::uint32_t seed) {
+    const LogicalInput input                     = make_input(C, T, seed, false);
+    const std::vector<float> state               = make_state(C, seed + 2U);
+    const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
+    const std::vector<std::uint16_t> weight_bits = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> state_bits  = bf16_bits(state);
+    const std::size_t n = static_cast<std::size_t>(heads) * static_cast<std::size_t>(T);
+    std::vector<float> a(n), b(n), a_log(heads), dt_bias(heads);
+    for (std::size_t i = 0; i < n; ++i) {
+        a[i] = std::sin(0.37F * float(i) + float(seed)) * 6.0F;
+        b[i] = std::cos(0.53F * float(i) + float(seed)) * 5.0F;
+    }
+    for (std::int32_t h = 0; h < heads; ++h) {
+        a_log[h]   = a_is_log ? 0.1F * float(h % 7) - 0.3F : -0.05F * float(h + 1);
+        dt_bias[h] = 0.25F * float(h % 5) - 0.5F;
+    }
+    const std::vector<std::uint16_t> a_bits = bf16_bits(a), b_bits = bf16_bits(b);
+    const std::size_t width = static_cast<std::size_t>(T) * sizeof(std::uint16_t);
+
+    GuardedDeviceBuffer x(x_bits.size() * 2), weight(weight_bits.size() * 2);
+    GuardedDeviceBuffer s1(state_bits.size() * 2), s2(state_bits.size() * 2);
+    GuardedDeviceBuffer q1(q_dim * width), k1(k_dim * width), v1(value_dim * width);
+    GuardedDeviceBuffer q2(q_dim * width), k2(k_dim * width), v2(value_dim * width);
+    GuardedDeviceBuffer da(n * 2), db(n * 2), dlog(heads * 4), dbias(heads * 4);
+    GuardedDeviceBuffer g1(n * 4), beta1(n * 4), g2(n * 4), beta2(n * 4);
+    x.copy_from_host(x_bits.data(), x.bytes());
+    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    s1.copy_from_host(state_bits.data(), s1.bytes());
+    s2.copy_from_host(state_bits.data(), s2.bytes());
+    da.copy_from_host(a_bits.data(), da.bytes());
+    db.copy_from_host(b_bits.data(), db.bytes());
+    dlog.copy_from_host(a_log.data(), dlog.bytes());
+    dbias.copy_from_host(dt_bias.data(), dbias.bytes());
+    for (GuardedDeviceBuffer* out : {&q1, &k1, &v1, &q2, &k2, &v2, &g1, &beta1, &g2, &beta2}) {
+        out->fill(kOutputPoison);
+    }
+
+    Tensor tx(x.data(), DType::BF16, {C, T}), tw(weight.data(), DType::BF16, {C, 4});
+    Tensor ts1(s1.data(), DType::BF16, {C, 3}), ts2(s2.data(), DType::BF16, {C, 3});
+    Tensor tq1(q1.data(), DType::BF16, {q_dim, T}), tk1(k1.data(), DType::BF16, {k_dim, T});
+    Tensor tv1(v1.data(), DType::BF16, {value_dim, T});
+    Tensor tq2(q2.data(), DType::BF16, {q_dim, T}), tk2(k2.data(), DType::BF16, {k_dim, T});
+    Tensor tv2(v2.data(), DType::BF16, {value_dim, T});
+    const Tensor ta(da.data(), DType::BF16, {heads, T}), tb(db.data(), DType::BF16, {heads, T});
+    const Tensor tlog(dlog.data(), DType::FP32, {heads}), tbias(dbias.data(), DType::FP32, {heads});
+    Tensor tg1(g1.data(), DType::FP32, {heads, T}), tbeta1(beta1.data(), DType::FP32, {heads, T});
+    Tensor tg2(g2.data(), DType::FP32, {heads, T}), tbeta2(beta2.data(), DType::FP32, {heads, T});
+
+    const ops::GdnGatingOperands gating{.a        = &ta,
+                                        .b        = &tb,
+                                        .A_log    = &tlog,
+                                        .dt_bias  = &tbias,
+                                        .g        = &tg1,
+                                        .beta     = &tbeta1,
+                                        .a_is_log = a_is_log};
+    ops::causal_conv1d_silu_split(tx, tw, ts1, ts1, tq1, tk1, tv1, nullptr, &gating);
+    ops::causal_conv1d_silu_split(tx, tw, ts2, ts2, tq2, tk2, tv2, nullptr);
+    ops::gdn_gating(ta, tb, tlog, tbias, tg2, tbeta2, nullptr, a_is_log);
+    cuda_synchronize();
+
+    const std::string tag = "causal_conv1d_silu_split gating C=" + std::to_string(C) +
+                            " T=" + std::to_string(T) + " H=" + std::to_string(heads) +
+                            (a_is_log ? "" : " direct A");
+    const auto same       = [&](const std::string& what, GuardedDeviceBuffer& got,
+                                GuardedDeviceBuffer& want) {
+        const auto g = from_device<std::uint8_t>(got.data(), got.bytes());
+        const auto w = from_device<std::uint8_t>(want.data(), want.bytes());
+        return verify_exact((tag + " " + what).c_str(), g, w) +
+               verify_buffer_guards(tag + " " + what, got);
+    };
+    int failures = 0;
+    failures += same("q", q1, q2) + same("k", k1, k2) + same("v", v1, v2) + same("state", s1, s2);
+    failures += same("g", g1, g2) + same("beta", beta1, beta2);
     return failures;
 }
 
@@ -818,6 +900,17 @@ int main() {
                                6200U + static_cast<std::uint32_t>(T));
         failures += split_case(kQwen35Channels, 2048, 2048, 4096, T, false, true,
                                7200U + static_cast<std::uint32_t>(T));
+    }
+
+    // The split entry with the GDN gates: whole A3B and 27B layers and a tensor-parallel share,
+    // on the small-T route (one more block) and above it (gdn_gating after the convolution).
+    for (const std::int32_t T : {1, 2, 3, 8, 32, 33, 64}) {
+        failures += split_gating_case(kQwen35Channels, 2048, 2048, 4096, T, 32, true,
+                                      9500U + static_cast<std::uint32_t>(T));
+        failures += split_gating_case(kQwen27Channels, 2048, 2048, 6144, T, 48, true,
+                                      9600U + static_cast<std::uint32_t>(T));
+        failures += split_gating_case(2560, 640, 640, 1280, T, 10, false,
+                                      9700U + static_cast<std::uint32_t>(T));
     }
 
     // Argument rejection, on both sides of the route bound.

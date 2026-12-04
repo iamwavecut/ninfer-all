@@ -42,6 +42,12 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
+// A DFlash2 drafter that declares causal attention sees the block rows at or before each row.
+ops::SlidingWindowMask block_mask(const DraftConfig& config) {
+    return config.dflash2 && config.dflash2->causal ? ops::SlidingWindowMask::Causal
+                                                    : ops::SlidingWindowMask::Symmetric;
+}
+
 using detail::DFlashPersistentState;
 
 void require_dflash_state(const PrefillContext& state) {
@@ -398,7 +404,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
                     {dimension(config.attention.head_dim),
                      dimension(config.attention.num_attention_heads),
                      dimension(config.attention.num_key_value_heads)},
-                    dimension(config.sliding_window.value_or(0)), ops::SlidingWindowMask::Symmetric,
+                    dimension(config.sliding_window.value_or(0)), block_mask(config),
                     static_cast<float>(1.0 / std::sqrt(double(config.attention.head_dim))),
                     state.dflash.local_layer(static_cast<std::uint32_t>(layer_index)),
                     envelopes.local, work, attention, stream);
@@ -627,8 +633,7 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& f
                         {dimension(config.attention.head_dim),
                          dimension(config.attention.num_attention_heads),
                          dimension(config.attention.num_key_value_heads)},
-                        dimension(config.sliding_window.value_or(0)),
-                        ops::SlidingWindowMask::Symmetric,
+                        dimension(config.sliding_window.value_or(0)), block_mask(config),
                         static_cast<float>(1.0 / std::sqrt(double(config.attention.head_dim))),
                         dflash_state(state).local_layer(config.compact_layer_index(layer)),
                         envelopes.local, state.execution.work, attention_batch,

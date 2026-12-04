@@ -92,9 +92,15 @@ public:
     // bounded staging. Hints do not change demand counters or admit rows to the resident cache.
     // A batch of more than kInlineHints page ranges is hinted by a worker thread and dropped
     // while the worker still hints the previous one. Unlike submit/wait, it may run on another
-    // thread while the owner reads (the draft prefetch calls it from stream callbacks).
+    // thread while the owner reads.
     void prefetch(std::span<const std::uint64_t> row_ids);
     static constexpr std::size_t kInlineHints = 256;
+    // prefetch() on a worker thread of its own: checks and copies the row ids and returns at
+    // once, for callers that hold the GPU (a CUDA stream callback, a host node of a graph, the
+    // thread that queues a speculative round). Batches that arrive while the worker hints merge
+    // into its next one, up to kDeferredRows rows past which the older ones are dropped.
+    void prefetch_deferred(std::span<const std::uint64_t> row_ids);
+    static constexpr std::size_t kDeferredRows = 1 << 20;
 
     // The counters of every finished batch; any thread may read them.
     [[nodiscard]] NgramTableStats counters() const;
@@ -105,6 +111,7 @@ private:
     class RowCache;
     class Lookahead;
     class Hints;
+    class Deferred;
 
     // Reads `bytes` of the table at table offset `offset`, across segments, from the files.
     void read(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
@@ -146,6 +153,8 @@ private:
 
     std::atomic<std::uint64_t> rows_{0}, resident_hits_{0}, batches_{0}, latency_ns_{0};
     std::array<std::atomic<std::uint64_t>, NgramTableStats::kLatencyBuckets> histogram_{};
+    // Last, so that its worker, which calls prefetch(), stops before any member it reads goes.
+    std::unique_ptr<Deferred> deferred_;
 };
 
 } // namespace ninfer::models::qwen4_exp

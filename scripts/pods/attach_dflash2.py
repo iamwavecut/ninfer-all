@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Append Qwen3.8-Flash-Next's DFlash2 drafter from its llama.cpp GGUF without changing the target.
+"""Append a DFlash2 drafter to a Qwen4Exp target (Qwen3.8-Flash-Next, Qwen4-35B-A3B) unchanged.
 
-Every drafter matrix keeps its ggml blocks as stored (``gguf_blocks_v1``); the norms and the
-convolution bases, F32 words in the GGUF whose values are BF16, become BF16 words (a value that is
-not BF16 is refused). Each layer's context K/V projections share the block's own K/V objects, as
-in the official recipe, and the drafter invokes the target's output head with the activation
-contract the target declares for its own final hidden state. The component's config is the
-release's ``config.json``, checked against the target's text geometry.
+From a llama.cpp GGUF (``--gguf``), every drafter matrix keeps its ggml blocks as stored
+(``gguf_blocks_v1``); the norms and the convolution bases, F32 words in the GGUF whose values are
+BF16, become BF16 words (a value that is not BF16 is refused). From an SGLang safetensors release
+(``--safetensors``, RadixArk's Qwen4-35B-A3B drafter), every tensor keeps its BF16 words, or
+``--matrix-format q8_0`` stores the projections as ggml Q8_0 blocks (quantize_row_q8_0_ref); the
+selector's codebooks stay BF16 either way. Each layer's context K/V projections share the block's
+own K/V objects, as in the official recipe, and the drafter invokes the target's output head with
+the activation contract the target declares for its own final hidden state. The component's config
+is the release's ``config.json``, checked against the target's text geometry, with the feature the
+drafter reads at its taps (``--target-feature``): the mean of a tapped layer's streams for a GGUF
+release (incoai's Flash-Next drafter), the next layer's attention read of them for an SGLang
+release (as SGLang serves RadixArk's Qwen4-35B-A3B drafter).
 """
 import argparse
 import hashlib
@@ -20,6 +26,8 @@ from scripts.pods.attach_mtp import spec, verify_copy
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
+from tools.artifact.formats import GGUF_Q8_0
+from tools.convert.gguf_blocks import quantize_q8_0
 from tools.convert.qwen3_5 import draft_config
 from tools.convert.sources.gguf import BLOCK_FORMATS, TYPE_F32, GGUFFile
 
@@ -51,6 +59,33 @@ LAYER = {
     "attention_conv/kernel_projection": "attn_conv_proj.weight",
     "mlp_conv/base_kernel": "ffn_conv_base",
     "mlp_conv/kernel_projection": "ffn_conv_proj.weight",
+}
+
+# The same parameters in an SGLang safetensors release (DFlash2DraftModel).
+ST_GLOBAL = {
+    "feature_projection": "fc.weight",
+    "context_norm": "hidden_norm.weight",
+    "final_norm": "norm.weight",
+    "candidate_selector/hidden_projection": "candidate_selector.hidden_projection.weight",
+    "candidate_selector/predecessor_codebook": "candidate_selector.predecessor_codebook",
+    "candidate_selector/successor_codebook": "candidate_selector.successor_codebook",
+}
+ST_LAYER = {
+    "input_norm": "input_layernorm.weight",
+    "post_attention_norm": "post_attention_layernorm.weight",
+    "attention/query": "self_attn.q_proj.weight",
+    "attention/key": "self_attn.k_proj.weight",
+    "attention/value": "self_attn.v_proj.weight",
+    "attention/output": "self_attn.o_proj.weight",
+    "attention/query_norm": "self_attn.q_norm.weight",
+    "attention/key_norm": "self_attn.k_norm.weight",
+    "mlp/gate": "mlp.gate_proj.weight",
+    "mlp/up": "mlp.up_proj.weight",
+    "mlp/down": "mlp.down_proj.weight",
+    "attention_conv/base_kernel": "attention_conv.base_kernel",
+    "attention_conv/kernel_projection": "attention_conv.kernel_projection.weight",
+    "mlp_conv/base_kernel": "mlp_conv.base_kernel",
+    "mlp_conv/kernel_projection": "mlp_conv.kernel_projection.weight",
 }
 
 
@@ -99,11 +134,27 @@ def source_name(parameter):
     return GLOBAL[name]
 
 
+def safetensors_name(parameter):
+    name = parameter.removeprefix("dflash2/")
+    if name.startswith("layers/"):
+        _, layer, rest = name.split("/", 2)
+        return f"layers.{layer}.{ST_LAYER[rest]}"
+    return ST_GLOBAL[name]
+
+
 class Encoded:
     """The drafter's objects, read from the GGUF in the form the artifact stores them."""
 
+    # A GGUF projection must keep its blocks: its F32 words hold only the norms and bases.
+    bf16_projections = False
+
     def __init__(self, gguf):
         self.gguf, self.objects = gguf, {}
+        self.tensors = set(gguf.tensors)
+
+    @staticmethod
+    def name(parameter):
+        return source_name(parameter)
 
     def add(self, object_id, tensor, shape):
         info = self.gguf.info(tensor)
@@ -131,16 +182,76 @@ class Encoded:
             yield data[begin:begin + (8 << 20)].tobytes()
 
 
-def plan(base, gguf, raw_config):
+class SafetensorsEncoded:
+    """The drafter's objects from an SGLang safetensors release: BF16 words as stored, or the
+    projections as Q8_0 blocks (``matrix_format="q8_0"``)."""
+
+    bf16_projections = True
+
+    def __init__(self, path, matrix_format="bf16"):
+        if matrix_format not in ("bf16", "q8_0"):
+            raise ValueError(f"matrix format {matrix_format!r}: expected bf16 or q8_0")
+        self.path, self.matrix_format, self.objects = Path(path), matrix_format, {}
+        with self.path.open("rb") as stream:
+            size = int.from_bytes(stream.read(8), "little")
+            header = json.loads(stream.read(size))
+        header.pop("__metadata__", None)
+        self.base, self.header = 8 + size, header
+        self.tensors = set(header)
+
+    @staticmethod
+    def name(parameter):
+        return safetensors_name(parameter)
+
+    def _words(self, tensor):
+        info = self.header[tensor]
+        begin, end = info["data_offsets"]
+        with self.path.open("rb") as stream:
+            stream.seek(self.base + begin)
+            data = stream.read(end - begin)
+        if len(data) != end - begin:
+            raise ValueError(f"{tensor}: truncated data")
+        return np.frombuffer(data, dtype="<u2")
+
+    def add(self, object_id, tensor, shape, projection=False):
+        info = self.header[tensor]
+        if info["dtype"] != "BF16" or tuple(info["shape"]) != tuple(shape):
+            raise ValueError(f"{tensor}: {info['dtype']} {info['shape']}, expected BF16 {shape}")
+        if projection and self.matrix_format == "q8_0":
+            if shape[-1] % 32:
+                raise ValueError(f"{tensor}: rows are not whole Q8_0 blocks")
+            self.objects[object_id] = ("q8_0", tensor, shape)
+            return TensorSpec(object_id, tuple(shape), GGUF_Q8_0.name, "gguf_blocks_v1")
+        self.objects[object_id] = ("bf16", tensor, shape)
+        return TensorSpec(object_id, tuple(shape), "bf16", "contiguous_le_v1")
+
+    def iter_object(self, object_id):
+        kind, tensor, shape = self.objects[object_id]
+        words = self._words(tensor)
+        if kind == "bf16":
+            data = words.tobytes()
+            for begin in range(0, len(data), 8 << 20):
+                yield data[begin:begin + (8 << 20)]
+            return
+        rows = words.reshape(shape[0], -1)
+        for begin in range(0, shape[0], 4096):
+            values = (rows[begin:begin + 4096].astype("<u4") << 16).view("<f4")
+            yield quantize_q8_0(values).tobytes()
+
+
+def plan(base, encoded, raw_config, target_feature=None):
     """The drafter's component, objects, bindings and Uses beside the target's."""
     if "dflash2" in base.components or any(k.startswith("dflash2/") for k in base.bindings):
         raise ValueError("target already contains DFlash2; refusing to replace it")
     text = base.components.get("text", {}).get("config", {})
     if text.get("architectures") != ["Qwen4ExpForCausalLM"]:
         raise ValueError("expected the Flash-Next architecture")
+    feature = target_feature or ("stream_mean" if isinstance(encoded, Encoded) else "attention_read")
+    raw_config = json.loads(json.dumps(raw_config))
+    if feature != "stream_mean":
+        raw_config.setdefault("dflash_config", {})["target_feature"] = feature
     config = draft_config(raw_config, text, "dflash2")
     shapes = geometry(config, text)
-    encoded = Encoded(gguf)
     existing = {obj.id for obj in base.objects}
     specs, bindings, uses = [], {}, []
     shared = {}
@@ -148,14 +259,18 @@ def plan(base, gguf, raw_config):
         role = parameter.rsplit("/", 1)[-1]
         if role in ("context_key", "context_value"):
             continue
-        tensor = source_name(parameter)
+        tensor = encoded.name(parameter)
         object_id = PREFIX + tensor
         if object_id in existing:
             raise ValueError(f"object {object_id} already exists in the target")
-        object_spec = encoded.add(object_id, tensor, shape)
+        if encoded.bf16_projections:
+            object_spec = encoded.add(object_id, tensor, shape, projection=bool(inputs))
+        else:
+            object_spec = encoded.add(object_id, tensor, shape)
         specs.append(object_spec)
         bindings[parameter] = {"object": object_id}
-        policy = "AllowA8" if object_spec.layout == "gguf_blocks_v1" else None
+        policy = "AllowA8" if object_spec.layout == "gguf_blocks_v1" else (
+            "A16Only" if encoded.bf16_projections else None)
         for name in inputs:
             if policy is None:
                 raise ValueError(f"{parameter}: a projection must keep its GGUF blocks")
@@ -166,11 +281,12 @@ def plan(base, gguf, raw_config):
     for parameter, object_id in shared.items():
         context = parameter.rsplit("/", 1)[0] + "/context_" + parameter.rsplit("/", 1)[1]
         bindings[context] = {"object": object_id}
+        policy = next(u["activation_policy"] for u in uses if u["parameter"] == parameter)
         uses.append({"parameter": context, "input": "dflash2/context_input",
-                     "activation_policy": "AllowA8"})
-    used = {source_name(p) for p in shapes if not p.endswith(("/context_key", "/context_value"))}
-    if set(gguf.tensors) != used:
-        raise ValueError(f"unexpected GGUF tensors: {sorted(set(gguf.tensors) ^ used)[:8]}")
+                     "activation_policy": policy})
+    used = {encoded.name(p) for p in shapes if not p.endswith(("/context_key", "/context_value"))}
+    if encoded.tensors != used:
+        raise ValueError(f"unexpected source tensors: {sorted(encoded.tensors ^ used)[:8]}")
     head = [u for u in base.uses if u["parameter"] == "text/output_head"
             and u["input"] == "text/final_hidden"]
     if len(head) != 1:
@@ -181,7 +297,7 @@ def plan(base, gguf, raw_config):
                   "dflash2": {"config": config, "target": "text"}}
     all_bindings = {**json.loads(json.dumps(base.bindings)), **bindings}
     all_uses = [*json.loads(json.dumps(list(base.uses))), *uses, head_use]
-    return specs, encoded, components, all_bindings, all_uses
+    return specs, components, all_bindings, all_uses
 
 
 def file_sha(path):
@@ -189,13 +305,14 @@ def file_sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def attach(base, gguf, raw_config, output: Path, *, provenance=None):
+def attach(base, encoded, raw_config, output: Path, *, provenance=None, target_feature=None):
     report_path = Path(str(output) + ".conversion.json")
     if output.exists() or report_path.exists():
         raise FileExistsError(output)
     started = time.monotonic()
-    specs, encoded, components, bindings, uses = plan(base.directory, gguf, raw_config)
-    transformation = {"type": "append_dflash2_gguf", "parent_artifact_id": base.artifact_id.hex(),
+    specs, components, bindings, uses = plan(base.directory, encoded, raw_config, target_feature)
+    kind = "append_dflash2_gguf" if isinstance(encoded, Encoded) else "append_dflash2_safetensors"
+    transformation = {"type": kind, "parent_artifact_id": base.artifact_id.hex(),
                       "source": provenance or {},
                       "dflash2_bytes": sum(len(b) for o in specs for b in encoded.iter_object(o.id))}
     all_specs = [spec(obj, obj.id) for obj in base.objects] + specs
@@ -236,18 +353,36 @@ def attach(base, gguf, raw_config, output: Path, *, provenance=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, required=True, help="the target .ninfer artifact")
-    parser.add_argument("--gguf", type=Path, required=True, help="the drafter's GGUF")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--gguf", type=Path, help="the drafter's llama.cpp GGUF")
+    source.add_argument("--safetensors", type=Path, help="the drafter's SGLang safetensors")
+    parser.add_argument("--matrix-format", choices=("bf16", "q8_0"), default="bf16",
+                        help="safetensors projections: BF16 as released, or Q8_0 blocks")
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
+    parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
+                        help="what the drafter reads at its taps (default: stream_mean from "
+                             "--gguf, attention_read from --safetensors)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", action="append", default=[], metavar="KEY=VALUE",
                         help="provenance recorded with the attachment (repeatable)")
     args = parser.parse_args()
     provenance = dict(item.split("=", 1) for item in args.source)
-    provenance["gguf_sha256"] = file_sha(args.gguf)
     provenance["config_sha256"] = file_sha(args.config)
     raw = json.loads(args.config.read_text())
-    with Artifact(args.base) as base, GGUFFile(args.gguf) as gguf:
-        report = attach(base, gguf, raw, args.output, provenance=provenance)
+    if args.gguf is not None:
+        if args.matrix_format != "bf16":
+            parser.error("--matrix-format applies to --safetensors")
+        provenance["gguf_sha256"] = file_sha(args.gguf)
+        with Artifact(args.base) as base, GGUFFile(args.gguf) as gguf:
+            report = attach(base, Encoded(gguf), raw, args.output, provenance=provenance,
+                            target_feature=args.target_feature)
+    else:
+        provenance["safetensors_sha256"] = file_sha(args.safetensors)
+        provenance["matrix_format"] = args.matrix_format
+        with Artifact(args.base) as base:
+            encoded = SafetensorsEncoded(args.safetensors, args.matrix_format)
+            report = attach(base, encoded, raw, args.output, provenance=provenance,
+                            target_feature=args.target_feature)
     print(json.dumps({k: report[k] for k in ("artifact_id", "file", "bytes", "file_sha256",
                                               "dflash2_objects_verified", "dflash2_bindings")}))
 

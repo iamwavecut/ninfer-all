@@ -51,7 +51,7 @@ void NgramDraftPrefetch::issue(std::span<const std::int32_t> tokens) {
         ngram_row_ids(hash_, tokens.subspan(i, 1), eos_, vocab_, contexts_[i],
                        std::span(rows_).subspan(i * hash_.heads(), hash_.heads()));
     }
-    table_.prefetch(std::span(rows_).first(batch_ * hash_.heads()));
+    table_.prefetch_deferred(std::span(rows_).first(batch_ * hash_.heads()));
 }
 
 void NgramDraftPrefetch::issue_candidates(const std::int32_t* first, const std::int32_t* second) {
@@ -63,7 +63,7 @@ void NgramDraftPrefetch::issue_candidates(const std::int32_t* first, const std::
         ngram_row_ids(hash_, {first + i, 1}, eos_, vocab_, contexts_[i],
                        std::span(rows_).subspan(i * heads, heads));
     }
-    table_.prefetch(rows_);
+    table_.prefetch_deferred(rows_);
 }
 
 void NgramDraftPrefetch::hint(std::span<const std::int32_t> drafts, std::size_t stride,
@@ -77,7 +77,7 @@ void NgramDraftPrefetch::hint(std::span<const std::int32_t> drafts, std::size_t 
             ngram_row_ids(hash_, drafts.subspan(j * stride + i, 1), eos_, vocab_, contexts_[j],
                           std::span(rows_).subspan(j * heads, heads));
         }
-        table_.prefetch(std::span(rows_).first(batch_ * heads));
+        table_.prefetch_deferred(std::span(rows_).first(batch_ * heads));
     }
 }
 
@@ -102,7 +102,7 @@ void NgramDraftPrefetch::enqueue(std::size_t step, const std::int32_t* first,
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(out + capacity_, second, batch_ * sizeof(std::int32_t),
                                cudaMemcpyDeviceToHost, stream_));
-    // This callback hashes host tokens and issues OS hints; it calls no CUDA API.
+    // This callback hashes host tokens and queues their OS hints; it calls no CUDA API.
     CUDA_CHECK(cudaLaunchHostFunc(stream_, &prefetch, &entry));
 }
 
@@ -148,7 +148,7 @@ void CUDART_CB NgramDraftPrefetch::prefetch_verification(void* data) noexcept {
                                std::span(self.rows_).subspan((count + at) * heads, heads));
             }
         }
-        self.table_.prefetch(self.rows_);
+        self.table_.prefetch_deferred(self.rows_);
     } catch (...) { self.failure_ = std::current_exception(); }
 }
 

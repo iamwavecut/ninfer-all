@@ -373,7 +373,7 @@ DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
-                        {}, "DFlash2 config");
+                        {"causal", "target_feature"}, "DFlash2 config");
     } else {
         require_members(config, {"target_layer_ids", "mask_token_id"}, {}, "DFlash config");
     }
@@ -397,6 +397,25 @@ DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
         DFlash2Config extra{
             dimension(config, "conv_kernel_size"), dimension(config, "conv_group_size"),
             dimension(config, "selector_rank"), dimension(config, "selector_top_k")};
+        if (config.contains("causal")) {
+            if (!config.at("causal").is_boolean() || !config.at("causal").get<bool>()) {
+                throw ArtifactError("DFlash2 causal must be true when present");
+            }
+            if (out.full_layer_count() != 0) {
+                throw ArtifactError("a causal DFlash2 drafter has sliding-window layers only");
+            }
+            extra.causal = true;
+        }
+        if (config.contains("target_feature")) {
+            const auto& feature = config.at("target_feature");
+            if (!feature.is_string() || (feature.get<std::string>() != "stream_mean" &&
+                                         feature.get<std::string>() != "attention_read")) {
+                throw ArtifactError("DFlash2 target_feature must be stream_mean or attention_read");
+            }
+            if (feature.get<std::string>() == "attention_read") {
+                extra.feature = DFlash2Config::Feature::AttentionRead;
+            }
+        }
         if (target.hidden_size % extra.conv_group_size) {
             throw ArtifactError("DFlash2 conv group does not divide hidden width");
         }
@@ -559,6 +578,12 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                               {out.text.hidden_size, out.text.vocab_size,
                                out.text.stored_layers()},
                               options.speculative == SpeculativeBackend::DFlash2);
+            if (out.draft->dflash2 &&
+                out.draft->dflash2->feature != DFlash2Config::Feature::StreamMean) {
+                throw ArtifactError("a Qwen3.5 target's DFlash2 drafter taps the residual "
+                                    "(target_feature stream_mean): it has no hyper-connection "
+                                    "streams to read");
+            }
         }
         if (options.speculative == SpeculativeBackend::DSpine) {
             const auto drafter = dspine::read_config(options.draft_model);

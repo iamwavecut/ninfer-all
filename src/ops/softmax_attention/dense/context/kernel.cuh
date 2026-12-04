@@ -5,6 +5,7 @@
 namespace ninfer::ops {
 
 struct ContextAttentionPolicy {
+    using Heads                      = ContextQueryWide;
     static constexpr bool PageMapped = true;
 
     const std::int32_t* block_table;
