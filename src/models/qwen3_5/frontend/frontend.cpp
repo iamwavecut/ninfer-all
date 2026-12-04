@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -984,6 +985,17 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return with_post_thinking(sampling);
     }
+    if (architecture == Architecture::Hy4Flash) {
+        // Hy4-Flash's generation_config.json (temperature 0.9, top_p 1.0, top_k -1).
+        sampling.thinking      = {.temperature       = 0.9F,
+                                  .top_k             = kSamplingTopKCap,
+                                  .top_p             = 1.0F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::DeepSeekV41) {
         // DeepSeek-V4.1's recommended sampling (temperature 1.0, top_p 1.0), thinking or not,
         // with top_k held at the 64 candidates the sampler keeps.
@@ -1030,12 +1042,14 @@ public:
                                     options.architecture != Architecture::Gemma4 &&
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
-                                        options.architecture != Architecture::Inkling2)),
+                                        options.architecture != Architecture::Inkling2 &&
+                                        options.architecture != Architecture::Hy4Flash)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
@@ -1181,6 +1195,15 @@ public:
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
         }
+        if (options.architecture == Architecture::Hy4Flash) {
+            hy4 = std::make_shared<const fi::Hy4Markers>(fi::Hy4Markers::from(*tokenizer));
+            if (hy4->think_close < 0) {
+                throw std::invalid_argument("Hy4-Flash's tokenizer lacks its </think:opensource> marker");
+            }
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          fi::kHy4ThinkClose, hy4->think_close);
+            return;
+        }
         if (options.architecture == Architecture::DeepSeekV41) {
             // DeepSeek-V4.1's prompt opens its reasoning as Qwen's does, and its tool calls are
             // DSML. A reached thinking budget closes the reasoning with Qwen's guidance (or
@@ -1267,6 +1290,7 @@ public:
                : flint    ? fi::ToolCallSyntax::Flint
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
+               : hy4      ? fi::ToolCallSyntax::Hy4
                           : fi::ToolCallSyntax::Qwen;
     }
 
@@ -1297,6 +1321,7 @@ public:
     // Qwen4's </think> token, which closes the reasoning whatever follows it; empty for a template
     // that writes Qwen3.5's spaced close and for the other dialects.
     std::optional<TokenId> compact_close;
+    std::shared_ptr<const fi::Hy4Markers> hy4; // the Hy4-Flash dialect, null for Qwen
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -2104,7 +2129,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, prompt.data_->tool_call_output,
                          std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling, std::move(filter), impl_->compact_close);
+                         impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

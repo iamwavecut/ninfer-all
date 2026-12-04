@@ -4,8 +4,8 @@ A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27
 their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter),
 Qwen3.8-Flash-Next (also looped by his adapter) with dense Qwen4, Qwen4-35B-A3B and Edge0's latent-MoE
 models built on it,
-Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash (also looped by his adapter) and
-Thinking Machines' looped Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of
+Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash (also looped by his adapter),
+Tencent's Hy4-Flash and Thinking Machines' looped Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of
 memory. It serves the
 OpenAI, Anthropic and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
 answers [typed decisions](docs/serving.md#typed-decisions): choice, yes/no and score questions about
@@ -29,7 +29,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-12-04:** [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [published](#qwen4-35b-a3b); [dense Qwen4](docs/qwen4-dense.md).
+- **2026-12-04:** [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [published](#qwen4-35b-a3b); [dense Qwen4](docs/qwen4-dense.md); [Tencent Hy4-Flash](docs/hy4-flash.md).
 - **2026-12-03:** [Looped DeepSeek-V4.1-Flash](docs/looped-qwen.md#looped-deepseek-v41), [published](#looped-deepseek-v41-flash).
 - **2026-12-02:** [Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next), [published](#looped-qwen38-flash-next).
 - **2026-12-01:** [W4A4 GGUF experts](docs/gguf.md#products); faster [Inkling 2 prefill](docs/inkling2.md#what-runs); Inkling 2's [LoopCD-Logits](docs/inkling2.md#loopcd-logits).

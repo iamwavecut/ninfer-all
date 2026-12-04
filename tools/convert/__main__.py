@@ -42,6 +42,10 @@ from .deepseek_v41 import build_model as build_deepseek_v41
 from .inkling2 import ARCHITECTURES as INKLING2_ARCHITECTURES
 from .inkling2 import RECIPES as INKLING2_RECIPES
 from .inkling2 import build_model as build_inkling2
+from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
+from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
+from .hy4_flash import Hy4GGUFShards
+from .hy4_flash import build_model as build_hy4_flash
 from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
 from .dspine import is_dspine
@@ -152,7 +156,7 @@ def _layers(value: str):
 def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **DSPINE_RECIPES}
+               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -398,6 +402,42 @@ def main(argv=None):
             source_paths = {"base": {"path": str(args.model)},
                             "engram": {"path": str(paths["engram"])}}
             for name in ("gguf", "dspark", "vision", "bias_vl"):
+                if name in paths:
+                    source_paths[name] = {"path": str(paths[name])}
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                            "sources": source_paths},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
+                  f"{report['seconds']:.1f}s", flush=True)
+            return
+        if architectures[0] in HY4_FLASH_ARCHITECTURES:
+            components = tuple((args.components or "text,engram").split(","))
+            if args.layers or ("text" in components and "gguf" not in paths):
+                raise ValueError("Hy4-Flash converts its text component from --source "
+                                 "gguf=SHARD1.gguf and its Engram table from the last shard "
+                                 "or --source engram=ENGRAM.gguf")
+            gguf = (stack.enter_context(Hy4GGUFShards(paths["gguf"]))
+                    if "gguf" in paths else None)
+            engram = (stack.enter_context(GGUFFile(paths["engram"]))
+                      if "engram" in paths else None)
+            model = build_hy4_flash(base, gguf, components=components, engram=engram,
+                                    resource_overrides=overrides)
+            recipe = Recipe(model)
+            hy4_sources = ({"base": base}
+                           | ({"gguf": gguf} if gguf is not None else {})
+                           | ({"engram": engram} if engram is not None else {}))
+            _function(args.recipe)(model, recipe, hy4_sources)
+            if args.override:
+                _function(args.override)(model, recipe, hy4_sources)
+            source_paths = {"base": {"path": str(args.model)}}
+            for name in ("gguf", "engram"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(

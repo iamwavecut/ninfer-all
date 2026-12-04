@@ -119,6 +119,7 @@ enum class ToolCallSyntax : std::uint8_t {
     Flint,    // <tool_call>NAME<arg_key> ...
     DeepSeek, // \n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="NAME">\n ...
     Inkling,  // <|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}
+    Hy4,      // <tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource> ...
 };
 
 struct ChatRenderOptions {
@@ -166,8 +167,8 @@ struct RenderedChat {
 class CompiledChatTemplate {
 public:
     // How the template expects disabled thinking to be named in `reasoning_effort`: "none"
-    // (Inkling, Qwen3.8), "off" (Qwen4), or omitted (only `enable_thinking = false`).
-    enum class DisableEffort : std::uint8_t { None, Off, Omit };
+    // (Inkling, Qwen3.8), "off" (Qwen4), "no_think" (Hy4-Flash), or omitted.
+    enum class DisableEffort : std::uint8_t { None, Off, NoThink, Omit };
 
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",

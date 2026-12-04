@@ -3,6 +3,7 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
@@ -68,6 +69,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
     case ToolCallSyntax::Inkling:
         // A call block's header names the function; the model writes the call's JSON after it.
         return {.head = std::string(kInklingHeader), .tail = kInklingCallOpen};
+    case ToolCallSyntax::Hy4:
+        return {.head = std::string(kHy4CallsOpen) + std::string(kHy4CallOpen), .tail = {}};
     }
     throw std::invalid_argument("invalid tool call syntax");
 }
@@ -140,6 +143,8 @@ ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
         out.disable = CompiledChatTemplate::DisableEffort::None;
     } else if (renders(false, "off")) {
         out.disable = CompiledChatTemplate::DisableEffort::Off;
+    } else if (renders(false, "no_think")) {
+        out.disable = CompiledChatTemplate::DisableEffort::NoThink;
     } else if (renders(false, std::nullopt)) {
         out.disable = CompiledChatTemplate::DisableEffort::Omit;
     }
@@ -218,17 +223,18 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "off" && effort != "minimal" && effort != "low" &&
-             effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max")) {
+            (effort != "none" && effort != "off" && effort != "no_think" && effort != "minimal" &&
+             effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" &&
+             effort != "max")) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none" && effort != "off";
+        const bool thinking = effort != "none" && effort != "off" && effort != "no_think";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none'/'off' is an explicit disable mapped to the template's own disable
-        // vocabulary. Other efforts retain template defaults and render as the nearest effort the
-        // template accepts.
+        // The protocol's 'none'/'off'/'no_think' is an explicit disable mapped to the template's
+        // own disable vocabulary. Other efforts retain template defaults and render as the nearest
+        // effort the template accepts.
         if (!thinking) {
             context["enable_thinking"] = false;
             switch (disable_effort) {
@@ -238,6 +244,9 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
             case CompiledChatTemplate::DisableEffort::Off:
                 context["reasoning_effort"] = "off";
                 break;
+            case CompiledChatTemplate::DisableEffort::NoThink:
+                context["reasoning_effort"] = "no_think";
+                break;
             case CompiledChatTemplate::DisableEffort::Omit:
                 context.erase("reasoning_effort");
                 break;
@@ -246,6 +255,9 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
         }
+    } else if (disable_effort == CompiledChatTemplate::DisableEffort::NoThink &&
+               context.contains("enable_thinking") && context["enable_thinking"] == false) {
+        context["reasoning_effort"] = "no_think";
     }
     context.update(special_tokens);
     return context;

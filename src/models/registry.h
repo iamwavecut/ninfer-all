@@ -4,10 +4,10 @@
 
 namespace ninfer::models {
 
-// Qwen4Exp (Qwen3.8-Flash-Next), Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 are their own
-// families (models/qwen4_exp, models/gemma4, models/flint, models/deepseek_v41, models/inkling2);
-// dense Qwen4 (Qwen4) is the dense form of Qwen4Exp's family (models/qwen4_exp). The Qwen3.5
-// config parser never resolves them.
+// Qwen4Exp (Qwen3.8-Flash-Next), Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash and Inkling 2 are their
+// own families (models/qwen4_exp, models/gemma4, models/flint, models/deepseek_v41,
+// models/hy4_flash, models/inkling2); dense Qwen4 (Qwen4) is the dense form of Qwen4Exp's family
+// (models/qwen4_exp). The Qwen3.5 config parser never resolves them.
 enum class Architecture {
     Qwen3_5,
     Qwen3_5Moe,
@@ -16,7 +16,8 @@ enum class Architecture {
     Gemma4,
     Flint,
     DeepSeekV41,
-    Inkling2
+    Inkling2,
+    Hy4Flash
 };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,

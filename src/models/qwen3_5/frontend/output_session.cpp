@@ -5,6 +5,7 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
@@ -687,19 +688,21 @@ public:
          std::shared_ptr<const fi::GemmaMarkers> gemma_,
          std::shared_ptr<const fi::FlintMarkers> flint_,
          std::shared_ptr<const fi::DeepSeekMarkers> deepseek_,
-         std::shared_ptr<const fi::InklingMarkers> inkling_, std::optional<TokenId> compact_close)
+         std::shared_ptr<const fi::InklingMarkers> inkling_, std::optional<TokenId> compact_close,
+         std::shared_ptr<const fi::Hy4Markers> hy4_)
         : gemma(output.raw ? nullptr : std::move(gemma_)),
           flint(output.raw ? nullptr : std::move(flint_)),
           deepseek(output.raw ? nullptr : std::move(deepseek_)),
-          inkling(output.raw ? nullptr : std::move(inkling_)), tokenizer(std::move(tokenizer_)),
+          inkling(output.raw ? nullptr : std::move(inkling_)),
+          hy4(output.raw ? nullptr : std::move(hy4_)), tokenizer(std::move(tokenizer_)),
           policy(std::move(policy_)), thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           split_reasoning(starts_in_reasoning && !output.raw),
           // Copied, not moved: the body still asks whether the request declared tools. Gemma's,
-          // Flint's, DeepSeek's and Inkling's calls go through their own decoders; the Qwen
+          // Flint's, DeepSeek's, Inkling's and Hy4's calls go through their own decoders; the Qwen
           // decoder would seed its own opener for a forced call.
-          tool_call_output(output.raw || gemma || flint || deepseek || inkling ? nullptr
-                                                                               : tool_call_output_,
+          tool_call_output(output.raw || gemma || flint || deepseek || inkling || hy4 ? nullptr
+                                                                                      : tool_call_output_,
                            output.tool_name_max_length) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
@@ -710,6 +713,8 @@ public:
         state.in_reasoning        = split_reasoning;
         if (deepseek && deepseek->think_close >= 0) {
             close_token = deepseek->think_close;
+        } else if (hy4 && hy4->think_close >= 0) {
+            close_token = hy4->think_close;
         } else if (!output.raw) {
             close_token = compact_close;
         }
@@ -726,7 +731,7 @@ public:
         // loop guard reads it. Cost: one close-marker scan per generated thinking token.
         semantic.in_reasoning = starts_in_reasoning;
         collect_open_reasoning = split_reasoning && gemma == nullptr && flint == nullptr &&
-                                 !deepseek && !inkling && tool_call_output_ != nullptr;
+                                 !deepseek && !inkling && !hy4 && tool_call_output_ != nullptr;
         if (gemma && tool_call_output_ != nullptr) {
             // A forced call's opener, `<|tool_call>call:NAME{`, is already in the prompt.
             gemma_tools.emplace(tool_call_output_->forced_tool_name);
@@ -752,6 +757,11 @@ public:
             if (!tool_call_output_->forced_tool_name.empty()) {
                 state.inkling_block = fi::InklingBlock::Call;
             }
+        } else if (hy4 && tool_call_output_ != nullptr) {
+            hy4_tools.emplace(tool_call_output_);
+            tool_guard = ToolCallGuard{.open_tag              = fi::kHy4CallsOpen,
+                                       .close_tag             = fi::kHy4CallsClose,
+                                       .respect_markdown_code = false};
         } else if (!output.raw && tool_call_output_ != nullptr) {
             qwen_tools_active = true;
             tool_guard        = ToolCallGuard{.open_tag              = "<tool_call>",
@@ -793,6 +803,8 @@ public:
     // request declared tools).
     std::shared_ptr<const fi::InklingMarkers> inkling;
     std::optional<fi::InklingToolCallDecoder> inkling_tools;
+    std::shared_ptr<const fi::Hy4Markers> hy4;
+    std::optional<fi::Hy4ToolCallDecoder> hy4_tools;
 
     // Whether the model opens its reasoning itself (Gemma's thought channel, Flint's <think>,
     // Inkling's thinking blocks), so the decoder's channel, not the prompt-opened semantic state,
@@ -1134,12 +1146,13 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::FlintMarkers> flint,
     std::shared_ptr<const frontend::DeepSeekMarkers> deepseek,
     std::shared_ptr<const frontend::InklingMarkers> inkling,
-    std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close)
+    std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close,
+    std::shared_ptr<const frontend::Hy4Markers> hy4)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(gemma), std::move(flint), std::move(deepseek),
-                                   std::move(inkling), compact_close)) {
+                                   std::move(inkling), compact_close, std::move(hy4))) {
     impl_->grammar = std::move(grammar);
     // Banned words alone leave the output's structure as it is without them.
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
@@ -1257,9 +1270,9 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             if (impl_->thinking_body(token)) { ++impl_->preview_semantic.model_thinking_tokens; }
         }
         SemanticThinkingState& thinking = impl_->preview_semantic;
-        // DeepSeek's and compact Qwen4's </think> token closes the reasoning whatever follows it;
-        // a line break after it is what closes the channel for the scans, and the content's
-        // leading break is dropped.
+        // DeepSeek's, Hy4's and compact Qwen4's </think> token closes the reasoning whatever
+        // follows it; a line break after it is what closes the channel for the scans, and the
+        // content's leading break is dropped.
         const bool token_close = impl_->closes_reasoning(token);
         const std::string_view thinking_bytes =
             token_close ? std::string_view("</think>\n") : decoded.bytes;
@@ -1867,8 +1880,8 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
             count_fed_token(impl_->preview_state);
             continue;
         }
-        // DeepSeek's and compact Qwen4's </think> token closes the reasoning whatever follows it,
-        // as in the model's own output.
+        // DeepSeek's, Hy4's and compact Qwen4's </think> token closes the reasoning whatever
+        // follows it, as in the model's own output.
         const bool token_close = impl_->closes_reasoning(token);
         const std::string_view thinking_bytes =
             token_close ? std::string_view("</think>\n") : decoded.bytes;
@@ -2063,6 +2076,7 @@ PublishedOutput OutputSession::commit_tokens() {
                          : impl_->flint_tools    ? impl_->flint_tools->feed(delta.text)
                          : impl_->deepseek_tools ? impl_->deepseek_tools->feed(delta.text)
                          : impl_->inkling_tools  ? impl_->inkling_tools->feed(delta.text)
+                         : impl_->hy4_tools      ? impl_->hy4_tools->feed(delta.text)
                                                  : impl_->tool_call_output.feed(delta.text);
         } else if (delta.channel == OutputChannel::Reasoning && impl_->collect_open_reasoning) {
             impl_->open_reasoning.append(delta.text);
@@ -2094,6 +2108,11 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.content     = std::move(inkling.content);
             terminal.tool_calls  = std::move(inkling.tool_calls);
             terminal.diagnostics = inkling.diagnostics;
+        } else if (impl_->hy4_tools) {
+            auto hy4             = impl_->hy4_tools->finish();
+            terminal.content     = std::move(hy4.content);
+            terminal.tool_calls  = std::move(hy4.tool_calls);
+            terminal.diagnostics = hy4.diagnostics;
         } else {
             // The collected thinking survives only when the turn ended without closing it.
             terminal =
