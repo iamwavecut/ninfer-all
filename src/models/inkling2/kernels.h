@@ -159,6 +159,27 @@ struct ControlApply {
 };
 void control_apply(const ControlApply& args, cudaStream_t stream);
 
+// Fused up projection + gating + RMSNorm for small-T decode/verification (tokens <= kGemvRows,
+// rank <= 128, rank % 4 == 0): computes forget and gain from `state` in one pass into a single
+// gated `y` scratch buffer, then RMS-norms `y` with `norm[i]` into the outputs.
+struct ControlUpApply {
+    const float* x[kMaxQueries]        = {};
+    const float* message[kMaxQueries]  = {};
+    const float* state[kMaxQueries]    = {};
+    const float* w_forget[kMaxQueries] = {};
+    const float* w_gain[kMaxQueries]   = {};
+    const float* norm[kMaxQueries]     = {};
+    float* y[kMaxQueries]              = {};
+    int count = 0, tokens = 0, hidden = 0, rank = 0;
+    float eps                 = 1e-6f;
+    std::int64_t query_stride = 0;
+    std::int64_t q8_stride    = 0;
+    __nv_bfloat16* out = nullptr;
+    Q8Rows out_q;
+    float* f32 = nullptr;
+};
+void control_up_apply(const ControlUpApply& args, cudaStream_t stream);
+
 // LoopCD-Hidden (arXiv:2610.02185, Eq. 2) at the end of the last pass's core, every row in FP32:
 // the current state cur += omega (cur - ref_cur), and each of the pass's core blocks after its
 // first, b = (1 + omega) s(b) - omega s(ref_b) against the reference pass's block ref_b, with

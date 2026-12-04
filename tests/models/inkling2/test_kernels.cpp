@@ -502,6 +502,65 @@ void control_case(int count, int tokens, std::mt19937& rng) {
                std::to_string(scaled) + " input value(s) other than row times scale");
 }
 
+// control_up_apply: bit-identical to gemm_f32_batch(up) + control_apply for small-T decode/verify.
+void control_up_apply_case(int count, int tokens, std::mt19937& rng) {
+    constexpr int kRank   = 64;
+    const std::size_t per = std::size_t(tokens) * kHidden;
+    std::vector<DeviceBuffer> dx, dm, ds, dwf, dwg, dn;
+    DeviceBuffer forget(std::size_t(count) * per * 4), gain(std::size_t(count) * per * 4),
+        gated(std::size_t(count) * per * 4);
+    DeviceBuffer want_f32(std::size_t(count) * per * 4), got_f32(std::size_t(count) * per * 4);
+    DeviceBuffer want_bf16(std::size_t(count) * per * 2), got_bf16(std::size_t(count) * per * 2);
+    k::GemvBatch up;
+    k::ControlApply ap;
+    k::ControlUpApply ua;
+    for (int c = 0; c < count; ++c) {
+        dx.push_back(upload(normal(per, 1.5f, rng)));
+        dm.push_back(upload(normal(per, 0.8f, rng)));
+        ds.push_back(upload(normal(std::size_t(tokens) * kRank, 0.5f, rng)));
+        dwf.push_back(upload(normal(std::size_t(kHidden) * kRank, 0.08f, rng)));
+        dwg.push_back(upload(normal(std::size_t(kHidden) * kRank, 0.08f, rng)));
+        dn.push_back(upload(normal(kHidden, 1.0f, rng)));
+        up.w[2 * c]       = as<float>(dwf[c]);
+        up.x[2 * c]       = as<float>(ds[c]);
+        up.out[2 * c]     = as<float>(forget) + std::size_t(c) * per;
+        up.w[2 * c + 1]   = as<float>(dwg[c]);
+        up.x[2 * c + 1]   = as<float>(ds[c]);
+        up.out[2 * c + 1] = as<float>(gain) + std::size_t(c) * per;
+        ap.x[c] = ua.x[c] = as<float>(dx[c]);
+        ap.message[c] = ua.message[c] = as<float>(dm[c]);
+        ap.forget[c] = as<float>(forget) + std::size_t(c) * per;
+        ap.gain[c]   = as<float>(gain) + std::size_t(c) * per;
+        ap.norm[c] = ua.norm[c] = as<float>(dn[c]);
+        ua.state[c]    = as<float>(ds[c]);
+        ua.w_forget[c] = as<float>(dwf[c]);
+        ua.w_gain[c]   = as<float>(dwg[c]);
+        ua.y[c]        = as<float>(gated) + std::size_t(c) * per;
+    }
+    up.count        = 2 * count;
+    ap.count = ua.count = count;
+    ap.tokens = ua.tokens = tokens;
+    ap.hidden = ua.hidden = kHidden;
+    ua.rank         = kRank;
+    ap.eps = ua.eps = kEps;
+    ap.query_stride = ua.query_stride = std::int64_t(per);
+    ap.out  = as<bf16>(want_bf16);
+    ap.f32  = as<float>(want_f32);
+    ua.out  = as<bf16>(got_bf16);
+    ua.f32  = as<float>(got_f32);
+    k::gemm_f32_batch(kHidden, tokens, kRank, up, nullptr, nullptr);
+    k::control_apply(ap, nullptr);
+    k::control_up_apply(ua, nullptr);
+    sync("control_up_apply");
+    const bool same_f = same_bits(download<float>(got_f32, std::size_t(count) * per),
+                                  download<float>(want_f32, std::size_t(count) * per));
+    const auto gb = download<bf16>(got_bf16, std::size_t(count) * per);
+    const auto wb = download<bf16>(want_bf16, std::size_t(count) * per);
+    const bool same_b = std::memcmp(gb.data(), wb.data(), gb.size() * sizeof(bf16)) == 0;
+    report(same_f && same_b, "control_up_apply of " + std::to_string(count) + " input(s) over " +
+                                 std::to_string(tokens) + " rows matches unfused up+apply");
+}
+
 // loop_contrast: cur + omega (cur - ref) for the current state, (1 + omega) s(b) - omega s(r) for
 // each block, s the unweighted norm (kMixEps), against FP64.
 void loop_contrast_case(int count, int tokens, float omega, std::mt19937& rng) {
@@ -2048,9 +2107,15 @@ int main() {
         control_case(3, 7, rng);
         control_case(2, 41, rng);
         control_case(2, 97, rng);
+        control_down_case(1, 1, rng);
+        control_down_case(2, 4, rng);
+        control_down_case(3, 8, rng);
         control_down_case(1, 37, rng);
         control_down_case(2, 97, rng);
         control_down_case(3, 300, rng);
+        control_up_apply_case(1, 1, rng);
+        control_up_apply_case(3, 4, rng);
+        control_up_apply_case(3, 8, rng);
         loop_contrast_case(1, 1, 0.3f, rng);
         loop_contrast_case(1, 37, 0.3f, rng);
         loop_contrast_case(0, 5, -1.0f, rng);
@@ -2086,6 +2151,8 @@ int main() {
         // The executor's window splits: 12 on most cards, 10 on an RTX 3060.
         attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 12}, rng);
         attention_case({"window ring, verification", {{2000, 2001, 2002}, {0, 0, 0}}, ring, kWindow, 10}, rng);
+        attention_case({"window ring, verification", {{2000, 2001, 2002, 2003}, {0, 0, 0, 0}}, ring, kWindow, 12, 0.0f, false, 4}, rng);
+        attention_case({"window ring, verification", {{2000, 2001, 2002, 1500, 1501, 1502, 1503}, {0, 0, 0, 1, 1, 1, 1}}, ring, kWindow, 12, 0.0f, false, 2}, rng);
         attention_case({"full cache, decode", {{0, 900, 1500}, {0, 1, 2}}, 0, 0, 1}, rng);
         attention_case({"full cache, decode", {{0, 900, 1500}, {0, 1, 2}}, 0, 0, 48}, rng);
         attention_case({"full cache, verification", {{2000, 2001, 2002, 2003}, {0, 0, 0, 0}}, 0, 0, 16}, rng);

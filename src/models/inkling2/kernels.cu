@@ -661,6 +661,124 @@ __global__ void __launch_bounds__(32 * kControlRowWarps) control_inputs_kernel(C
     }
 }
 
+// Block (m, b): output row m of controller down product b, scaling x and message in registers
+// with control_inputs' scales so small-T decode/verification never materializes `concat`.
+template <int N>
+__global__ void __launch_bounds__(kGemvThreads)
+    control_down_gemv_kernel(GemvBatch b, ControlInputs in, int out_stride) {
+    ninfer::pdl::arch_enter();
+    __shared__ float part[kGemvThreads / 32][N];
+    const int e    = int(blockIdx.y);
+    const int row  = int(blockIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int hidden     = in.hidden;
+    const int k          = 2 * hidden;
+    const int quads      = k >> 2;
+    const int half_quads = hidden >> 2;
+    const auto* w4       = reinterpret_cast<const float4*>(b.w[e] + std::int64_t(row) * k);
+    const float* x       = in.x[e];
+    const float* msg     = in.message[e];
+    const float* sc      = in.scales + std::int64_t(e) * in.tokens * 2;
+    float sx[N], sm[N];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        sx[t] = sc[2 * t];
+        sm[t] = sc[2 * t + 1];
+    }
+    float dot[N] = {};
+    for (int i = threadIdx.x; i < quads; i += kGemvAhead * kGemvThreads) {
+        float4 wv[kGemvAhead], xv[kGemvAhead][N];
+#pragma unroll
+        for (int a = 0; a < kGemvAhead; ++a) {
+            const int at = i + a * kGemvThreads;
+            if (at >= quads) { continue; }
+            wv[a]           = w4[at];
+            const bool hi   = at >= half_quads;
+            const int off   = hi ? at - half_quads : at;
+            const float* bp = hi ? msg : x;
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                xv[a][t] = scale4(
+                    reinterpret_cast<const float4*>(bp + std::int64_t(t) * hidden)[off],
+                    hi ? sm[t] : sx[t]);
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < kGemvAhead; ++a) {
+            if (i + a * kGemvThreads >= quads) { continue; }
+#pragma unroll
+            for (int t = 0; t < N; ++t) { dot[t] += dot4(wv[a], xv[a][t]); }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) { dot[t] = warp_sum(dot[t]); }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < N; ++t) { part[warp][t] = dot[t]; }
+    }
+    __syncthreads();
+    if (threadIdx.x < N) {
+        float s = 0.0f;
+        for (int w2 = 0; w2 < kGemvThreads / 32; ++w2) { s += part[w2][threadIdx.x]; }
+        b.out[e][std::int64_t(threadIdx.x) * out_stride + row] = s;
+    }
+}
+
+// Block (row_tile, c): fused forget/gain short-k GEMV + tanh gating into one scratch plane y[c].
+template <int N>
+__global__ void __launch_bounds__(kGemvThreads) control_up_gate_kernel(ControlUpApply a) {
+    ninfer::pdl::arch_enter();
+    const int c    = int(blockIdx.y);
+    const int lane = threadIdx.x & 31;
+    const int row  = int(blockIdx.x) * kShortRows + int(threadIdx.x >> 5);
+    if (row >= a.hidden) { return; }
+    const int k        = a.rank;
+    const float* state = a.state[c];
+    float df[N]        = {};
+    float dg[N]        = {};
+    if (lane < k / 4) {
+        const float4 wf = reinterpret_cast<const float4*>(a.w_forget[c] + std::int64_t(row) * k)[lane];
+        const float4 wg = reinterpret_cast<const float4*>(a.w_gain[c] + std::int64_t(row) * k)[lane];
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const float4 sv = reinterpret_cast<const float4*>(state + std::int64_t(t) * k)[lane];
+            df[t] += dot4(wf, sv);
+            dg[t] += dot4(wg, sv);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        df[t] = warp_sum(df[t]);
+        dg[t] = warp_sum(dg[t]);
+    }
+    if (lane == 0) {
+        const float* x = a.x[c];
+        const float* m = a.message[c];
+        float* y       = a.y[c];
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            const std::int64_t idx = std::int64_t(t) * a.hidden + row;
+            const float xv         = x[idx];
+            const float mv         = m[idx];
+            y[idx]                 = xv - tanhf(0.0f + df[t]) * xv + tanhf(0.0f + dg[t]) * mv;
+        }
+    }
+}
+
+// Block (t, c): RMS-norms the gated scratch row y[c][t] and writes the outputs.
+__global__ void __launch_bounds__(kRowBlock) control_norm_kernel(ControlUpApply a) {
+    ninfer::pdl::arch_enter_glue();
+    const int t = blockIdx.x, c = blockIdx.y, i = threadIdx.x, quads = a.hidden >> 2;
+    const bool valid       = i < quads;
+    const std::int64_t row = std::int64_t(t) * a.hidden;
+    const float4 y         = valid ? ld4(a.y[c] + row, i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float n          = rsqrtf(block_sum(dot4(y, y)) / float(a.hidden) + a.eps);
+    const float4 wv        = valid && a.norm[c] != nullptr ? ld4(a.norm[c], i)
+                                                           : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    store_outputs(a.out, a.out_q, a.f32, c * a.query_stride, c * a.q8_stride, a.hidden, t, i,
+                  mul4(scale4(y, n), wv), valid);
+}
+
 // Block (t, input).
 __global__ void __launch_bounds__(kRowBlock) control_apply_kernel(ControlApply a) {
     ninfer::pdl::arch_enter_glue();
@@ -3369,9 +3487,28 @@ void control_inputs(const ControlInputs& args, cudaStream_t stream) {
 void control_down(int rank, const GemvBatch& down, const ControlInputs& in, float* split,
                   cudaStream_t stream) {
     if (in.count <= 0 || in.tokens <= 0) { return; }
-    if (in.tokens <= kGemvRows || in.scales == nullptr || down.count != in.count) {
+    if (in.scales == nullptr || down.count != in.count || in.hidden % 4 != 0) {
         throw std::invalid_argument("inkling2 control_down: " + std::to_string(in.count) +
                                     " input(s) of " + std::to_string(in.tokens) + " rows");
+    }
+    if (in.tokens <= kGemvRows) {
+        const auto launch = [&](auto tokens) {
+            constexpr int N = decltype(tokens)::value;
+            ninfer::pdl::launch_arch(dim3(unsigned(rank), unsigned(in.count)), kGemvThreads, 0,
+                                     stream, control_down_gemv_kernel<N>, down, in, rank);
+        };
+        switch (in.tokens) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        default: launch(std::integral_constant<int, 8>{}); break;
+        }
+        check_launch("control_down_gemv");
+        return;
     }
     ops::F32TileBatch b;
     ops::F32TileHalves h;
@@ -3393,6 +3530,32 @@ void control_apply(const ControlApply& args, cudaStream_t stream) {
     ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
                              control_apply_kernel, args);
     check_launch("control_apply");
+}
+
+void control_up_apply(const ControlUpApply& args, cudaStream_t stream) {
+    if (args.count <= 0 || args.tokens <= 0) { return; }
+    if (args.tokens > kGemvRows || args.rank <= 0 || args.rank > 128 || args.rank % 4 != 0) {
+        throw std::invalid_argument("inkling2 control_up_apply: requires 1..8 rows and rank <= 128");
+    }
+    const auto launch = [&](auto tokens) {
+        constexpr int N = decltype(tokens)::value;
+        ninfer::pdl::launch_arch(dim3(blocks_for(args.hidden, kShortRows), unsigned(args.count)),
+                                 kGemvThreads, 0, stream, control_up_gate_kernel<N>, args);
+    };
+    switch (args.tokens) {
+    case 1: launch(std::integral_constant<int, 1>{}); break;
+    case 2: launch(std::integral_constant<int, 2>{}); break;
+    case 3: launch(std::integral_constant<int, 3>{}); break;
+    case 4: launch(std::integral_constant<int, 4>{}); break;
+    case 5: launch(std::integral_constant<int, 5>{}); break;
+    case 6: launch(std::integral_constant<int, 6>{}); break;
+    case 7: launch(std::integral_constant<int, 7>{}); break;
+    default: launch(std::integral_constant<int, 8>{}); break;
+    }
+    check_launch("control_up_gate");
+    ninfer::pdl::launch_arch(dim3(args.tokens, args.count), row_threads(args.hidden), 0, stream,
+                             control_norm_kernel, args);
+    check_launch("control_norm");
 }
 
 void loop_contrast(const LoopContrast& args, cudaStream_t stream) {
@@ -3514,8 +3677,9 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         return;
     }
     if (args.row_group < 1 || args.row_group > kMaxRowGroup ||
-        (args.row_group > 1 && (args.window != 0 || args.ring != 0)) || args.row_groups < 0) {
-        throw std::invalid_argument("inkling2 attention: row groups of 1..4 rows, a full visit's");
+        (args.row_group > 1 && args.ring != 0 && args.ring < args.window + args.row_group - 1) ||
+        args.row_groups < 0) {
+        throw std::invalid_argument("inkling2 attention: row groups of 1..4 rows");
     }
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
 #if defined(NINFER_TIER_VOLTA)

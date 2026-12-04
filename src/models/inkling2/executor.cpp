@@ -2529,59 +2529,83 @@ struct Executor::Impl {
                  const std::array<const float*, 3>& message, const std::array<int, 3>& which,
                  const std::array<const float*, 3>& norm, __nv_bfloat16* out_bf16,
                  const Q8Act& out_q, std::size_t q_stride, float* out_f32) {
-        auto scope    = workspace->scope();
-        const int t   = c.t, r = int(config.gate_rank);
-        // Past kGemvRows rows the down products scale the inputs' rows as they load them; up to
-        // kGemvRows the vector kernels read the concat rows.
-        const bool tiled = t > kernels::kGemvRows;
-        auto* concat     = tiled ? nullptr
-                                 : static_cast<float*>(workspace->alloc_bytes(
-                                       std::size_t(count) * t * 2 * hidden * 4).data);
-        auto* scales     = tiled ? static_cast<float*>(
-                                       workspace->alloc_bytes(std::size_t(count) * t * 2 * 4).data)
-                                 : nullptr;
+        auto scope       = workspace->scope();
+        const int t      = c.t, r = int(config.gate_rank);
+        const bool fused_up = t <= kernels::kGemvRows && r <= 128 && r % 4 == 0;
+        auto* scales     = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(count) * t * 2 * 4).data);
         auto* state   = static_cast<float*>(workspace->alloc_bytes(std::size_t(count) * t * r * 4).data);
-        auto* forget  = static_cast<float*>(
-            workspace->alloc_bytes(std::size_t(count) * c.plane * 4).data);
-        auto* gain    = static_cast<float*>(
-            workspace->alloc_bytes(std::size_t(count) * c.plane * 4).data);
         kernels::ControlInputs ci;
-        kernels::ControlApply ca;
         for (int i = 0; i < count; ++i) {
-            ci.x[i] = ca.x[i] = x[i];
-            ci.message[i] = ca.message[i] = message[i];
-            ca.forget[i] = forget + i * c.plane;
-            ca.gain[i]   = gain + i * c.plane;
-            ca.norm[i]   = norm[i];
+            ci.x[i]       = x[i];
+            ci.message[i] = message[i];
         }
-        ci.count = ca.count = count;
-        ci.tokens = ca.tokens = t;
-        ci.hidden = ca.hidden = hidden;
-        ci.concat = concat;
+        ci.count  = count;
+        ci.tokens = t;
+        ci.hidden = hidden;
+        ci.concat = nullptr;
         ci.scales = scales;
         kernels::control_inputs(ci, stream);
-        // Every input's down product in one launch, then their forget and gain products in one.
-        kernels::GemvBatch down, up;
+        kernels::GemvBatch down;
         for (int i = 0; i < count; ++i) {
             const int w = which[i];
             float* h    = state + std::int64_t(i) * t * r;
             down.w[i]   = lp.control_down[w];
-            down.x[i]   = tiled ? nullptr : concat + std::int64_t(i) * t * 2 * hidden;
+            down.x[i]   = nullptr;
             down.out[i] = h;
+        }
+        down.count = count;
+        kernels::control_down(r, down, ci, c.product_split, stream);
+        if (fused_up) {
+            auto* gated = static_cast<float*>(
+                workspace->alloc_bytes(std::size_t(count) * c.plane * 4).data);
+            kernels::ControlUpApply ua;
+            for (int i = 0; i < count; ++i) {
+                const int w    = which[i];
+                ua.x[i]        = x[i];
+                ua.message[i]  = message[i];
+                ua.state[i]    = state + std::int64_t(i) * t * r;
+                ua.w_forget[i] = lp.control_forget[w];
+                ua.w_gain[i]   = lp.control_gain[w];
+                ua.norm[i]     = norm[i];
+                ua.y[i]        = gated + i * c.plane;
+            }
+            ua.count        = count;
+            ua.tokens       = t;
+            ua.hidden       = hidden;
+            ua.rank         = r;
+            ua.eps          = eps;
+            ua.query_stride = c.plane;
+            set_outputs(c, ua.out, ua.out_q, ua.f32, ua.q8_stride, out_bf16, out_q, q_stride,
+                        out_f32);
+            kernels::control_up_apply(ua, stream);
+            return;
+        }
+        auto* forget = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(count) * c.plane * 4).data);
+        auto* gain   = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(count) * c.plane * 4).data);
+        kernels::GemvBatch up;
+        kernels::ControlApply ca;
+        for (int i = 0; i < count; ++i) {
+            const int w       = which[i];
+            float* h          = state + std::int64_t(i) * t * r;
             up.w[2 * i]       = lp.control_forget[w];
             up.x[2 * i]       = h;
             up.out[2 * i]     = forget + i * c.plane;
             up.w[2 * i + 1]   = lp.control_gain[w];
             up.x[2 * i + 1]   = h;
             up.out[2 * i + 1] = gain + i * c.plane;
+            ca.x[i]           = x[i];
+            ca.message[i]     = message[i];
+            ca.forget[i]      = forget + i * c.plane;
+            ca.gain[i]        = gain + i * c.plane;
+            ca.norm[i]        = norm[i];
         }
-        down.count = count;
-        up.count   = 2 * count;
-        if (tiled) {
-            kernels::control_down(r, down, ci, c.product_split, stream);
-        } else {
-            kernels::gemm_f32_batch(r, t, 2 * hidden, down, c.product_split, stream);
-        }
+        up.count        = 2 * count;
+        ca.count        = count;
+        ca.tokens       = t;
+        ca.hidden       = hidden;
         kernels::gemm_f32_batch(hidden, t, r, up, c.product_split, stream);
         ca.eps          = eps;
         ca.query_stride = c.plane;
@@ -3010,7 +3034,8 @@ struct Executor::Impl {
                 }
                 aa.far = far;
             }
-            if (!part.chunk && lp.full && ka.ring == 0 && part.row_group > 1) {
+            if (!part.chunk && part.row_group > 1 &&
+                (ka.ring == 0 || ka.ring >= window + part.row_group - 1)) {
                 // The groups: at most ceil(t / row_group), one more for each further sequence.
                 aa.row_group  = part.row_group;
                 aa.row_groups = std::min(pt, (pt + part.row_group - 1) / part.row_group +
