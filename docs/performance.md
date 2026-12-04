@@ -24,7 +24,7 @@ drafts with the tokens committed per verify round in brackets.
 
 | Card | Memory | Build | Power limit | Measured on |
 |---|---:|---|---|---|
-| RTX PRO 6000 Blackwell Workstation Edition | 96 GB | `120a` | 600 W | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [DeepSeek](deepseek-v41.md#measurements), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
+| RTX PRO 6000 Blackwell Workstation Edition | 96 GB | `120a` | 600 W | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [DeepSeek](deepseek-v41.md#measurements), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md), [Qwen4-35B-A3B](qwen4-35b-a3b.md#prompt-length) |
 | RTX PRO 6000 Blackwell Server Edition | 96 GB | `120a` | 600 W | [GGUF across cards](performance/gguf-cards-2026-11.md) |
 | RTX 5090 | 32 GB | `120a` | 575 W; 450 W for IQ3_S; 600 W boards for Flash-Next | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements), [Flint](flint.md#measurements), [DeepSeek](deepseek-v41.md#measurements), [GGUF across cards](performance/gguf-cards-2026-11.md), [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
 | RTX 5070 Ti | 16 GB | `120a` | 300 W | [field report](performance/field-reports.md#rtx-5070-ti-windows-11) |

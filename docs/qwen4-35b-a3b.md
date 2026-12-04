@@ -355,6 +355,34 @@ The DFlash2 drafter sees the last 2,048 positions: on these prose prompts it kep
 round at 1,009 tokens and 2.18 at 65,130, and drafted slower than MTP from 3,965 tokens on. Every run
 wrote the tokens of the same prompt without drafts.
 
+Up to the native context of 1,048,576 positions, on an RTX PRO 6000 Blackwell Workstation Edition
+(96 GB, 600 W, its default limit; driver 595.91.07, the same build) with INT8 KV throughout: a
+context of 66,560 up to 65,130 tokens, then 262,144, 524,288 and 1,048,576 for prompts that fill
+them, made of the `wikitext`, `pg19`, `ninfer` and `zhwiki` texts of `eval/corpora/perplexity-1m`
+and then `eval/corpora/perplexity-heldout-2026-09`, one after another, with the same request. The
+Prompt column is the run without drafts:
+
+| Prompt tokens | Prompt | Decode without drafts | Automatic MTP | DFlash2 |
+|---:|---:|---:|---:|---:|
+| 133 (code) | 3.77k | 288.7 | 442.9 (2.30) | 500.5 (3.00) |
+| 1,009 | 15.1k | 287.0 | 445.6 (2.31) | 510.9 (2.97) |
+| 3,965 | 16.5k | 280.9 | 441.3 (2.34) | 393.9 (2.29) |
+| 17,254 | 16.4k | 273.4 | 440.6 (2.40) | 403.6 (2.34) |
+| 33,225 | 16.3k | 271.8 | 390.4 (2.15) | 381.4 (2.21) |
+| 65,130 | 16.0k | 268.7 | 391.0 (2.14) | 362.6 (2.11) |
+| 261,666 | 14.4k | 242.2 | 352.0 (2.17) | 317.0 (2.01) |
+| 523,810 | 12.3k | 215.0 | 296.5 (2.08) | 259.5 (1.81) |
+| 1,048,098 | 9.62k | 177.4 | 238.5 (2.09) | 255.4 (2.19) |
+
+Decoding without drafts slows by 6.9% to 65,130 tokens, 16% at 261,666, 26% at 523,810 and 39% at
+1,048,098: the indexer's scan of the pooled keys grows with the context, and it takes a larger
+share of this card's shorter step than of the RTX 3090's. The prompt runs at 16.0-16.5k tok/s from
+four to 65 thousand tokens and slows to 9.62k at a million (109 seconds); with the MTP block it ran
+8-12.5% slower from 33,225 tokens on, with DFlash2 within 2.1% from 1,009 tokens on. DFlash2
+drafted faster than MTP up to 1,009 tokens and at 1,048,098, slower in between. The engine planned
+23.9-24.9 GiB on the device at the context of 262,144, 26.8-28.1 GiB at 524,288 and 33.1-33.7 GiB
+at 1,048,576 (10.3 GiB of INT8 KV). Every run wrote the tokens of the same prompt without drafts.
+
 ## DFlash2 drafting
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
