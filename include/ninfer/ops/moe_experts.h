@@ -159,9 +159,9 @@ struct GgufMoeSide {
 };
 
 /**
- * The decode form, up to eight tokens over Flash-Next banks (hidden 2560) whose gate and up share
- * a block type: the same
- * sum in a few launches instead of a sort, memsets, activation passes and a store per bank, with
+ * The decode form, up to eight tokens over banks of hidden 2560 (Qwen3.8-Flash-Next: experts 640
+ * wide, ten a token) or 2048 (Qwen4-35B-A3B: 512 wide, eight a token) whose gate and up share a
+ * block type and whose down rows split into whole blocks: the same sum in a few launches instead of a sort, memsets, activation passes and a store per bank, with
  * every row's arithmetic unchanged (moe_experts_gguf takes it whenever it applies). begin runs the
  * pairs whose `ids` entry is non-negative and the shared expert; decode_missing adds the up rows of
  * the pairs `ids` of a second stage lists, through `banks` (missing experts staged elsewhere);
@@ -171,9 +171,10 @@ struct GgufMoeSide {
  */
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
-    void* middle              = nullptr; // BF16 [tokens * 10][640]
-    void* shared_middle       = nullptr; // BF16 [tokens][640]
-    unsigned long long* fixed = nullptr; // [tokens][2560] and a completion counter
+    std::int32_t hidden = 0, width = 0, top = 0; // the banks' geometry, from begin
+    void* middle              = nullptr; // BF16 [tokens * top][width]
+    void* shared_middle       = nullptr; // BF16 [tokens][width]
+    unsigned long long* fixed = nullptr; // [tokens][hidden], a completion counter, group counts
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
     // quantized once for all blocks.
     void* records = nullptr;

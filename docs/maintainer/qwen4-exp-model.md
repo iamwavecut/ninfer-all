@@ -40,8 +40,8 @@ Qwen4-35B-A3B runs the MoE text path at `H` = 2048, `LR` = 256, 16 query heads, 
 value heads, `K` = 8 of 256 experts, `I` = 512 and a PLE embedding of 2048, 16 n-gram heads of 128
 ([guide](../qwen4-35b-a3b.md)); `ngram_embed_rows` takes the row width from the embedding. The Ops
 that hold Flash-Next's widths as compile-time geometry (the router, the native and GGUF experts, the
-CPU expert, the hyper-connections, PLE injection, the sparse attention's groups) carry a second
-geometry selected by the hidden width; the GGUF experts' decode form and Edge0's latent experts
+CPU expert, the hyper-connections, PLE injection, the sparse attention's groups, the GGUF
+experts' decode form) carry a second geometry selected by the hidden width; Edge0's latent experts
 stay at 2560. Its Gated DeltaNet a and b projections have 32 rows, so their GGUF products take the
 vector kernel or a BF16 dequantization instead of the 128-row matrix kernel. The Ops were qualified
 on a synthetic checkpoint of the geometry before the release; the release's GGUF conversions are
@@ -65,10 +65,16 @@ Built and kept experimental, not published:
   FP8 n-gram table, rejected for its 80% larger rows.
 
 DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](dflash.md#qwen38-flash-next)).
+The MTP block drafts through the text component's indexed `proposal` (`proposal/head`, rows by
+hidden, on the head's rank, and `proposal/token_ids`) when the load takes it
+(`LoadOptions::proposal`): the block's mixed state projects into those rows, the arg-max (or the
+sampled draw over the rows expanded to the public vocabulary, -inf elsewhere) maps back to a public
+token id, and the draft's probability is taken over the rows
+([MTP](../qwen3-8-flash-next.md#mtp-speculative-decoding)).
 A loop adapter, the `loop` component or an overlay that `--loop-adapter` attaches, runs the core
 layers again ([§1.12](#112-loop-adapter-loop-looped-qwen38-flash-next)).
 Not supported: DFlash (PixelML's NVFP4 DFlash drafter is a research artifact for vLLM), n-gram copy
-proposals (`--ngram-draft-tokens`), `--lm-head-draft`, a nonzero `--mtp-attention-window`, disk residency of
+proposals (`--ngram-draft-tokens`), a nonzero `--mtp-attention-window`, disk residency of
 native banks. The Windows paths have not been run.
 
 ---

@@ -486,6 +486,7 @@ void moe_decode_up_route_case(int chunk, bool prepared) {
         checked(cudaMemcpy(ids_device, ids, sizeof(ids), cudaMemcpyHostToDevice));
         ninfer::ops::gguf::MoeDecodePrepArgs prep{};
         prep.m = input_device;
+        prep.k = k;
         prep.tokens = slots;
         prep.ids = ids_device;
         prep.slots = slots;

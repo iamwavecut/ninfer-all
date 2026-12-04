@@ -182,13 +182,23 @@ struct TensorShare {
     std::uint32_t ffn_begin = 0, ffn_end = 0;
 };
 
+// The proposal head (the text component's `proposal`, --lm-head-draft): `rows` rows of the head,
+// those of the public tokens `token_ids` lists (the most frequent), which the MTP block's drafts
+// project through in place of the whole head.
+struct ProposalWeights {
+    WeightId head, token_ids;
+    std::uint32_t rows = 0;
+};
+
 // The MTP block (vLLM Qwen4ExpMultiTokenPredictor): the two input norms and projections, one
 // sparse-attention layer with its own MoE (dense Qwen4: its own SwiGLU MLP), and its final mixer.
-// The token embedding and the head are the text model's.
+// The token embedding and the head are the text model's; `proposal` is present when its drafts
+// take the proposal head (LoadOptions::proposal).
 struct MtpWeights {
     WeightId embedding_norm, hidden_norm, fc_embedding, fc_hidden;
     LayerWeights layer;
     HyperConnectionWeights final_mixer;
+    std::optional<ProposalWeights> proposal;
 };
 
 // The DFlash2 drafter (docs/maintainer/dflash.md): the feature projection with its context norm,
@@ -225,6 +235,9 @@ struct LoadOptions {
     // Loads the MTP block the artifact carries (its `mtp` component) onto the last stage's device,
     // beside the head it shares; its experts take the text layers' residency.
     bool mtp = false;
+    // The MTP block's drafts project through the artifact's proposal head (its text component's
+    // indexed `proposal`) instead of the whole head; requires `mtp`.
+    bool proposal = false;
     // Loads the DFlash2 drafter the artifact carries (its `dflash2` component) onto the device of
     // the head, which it reads, as it reads the token embedding.
     bool dflash2 = false;

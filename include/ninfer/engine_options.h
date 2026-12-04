@@ -104,18 +104,20 @@ struct SpeculativeOptions {
     // with its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
     // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
-    // device experts at max_concurrency 1; Gemma 4 with host or disk experts with its assistant,
-    // kAutomaticDraftTokens a round; Inkling 2 at max_concurrency 1, also over tensor parallelism,
-    // with its DSpark drafter, kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the
-    // first draft at or below kAutomaticDSparkMinP; others run without drafts. options() report
-    // the backend.
+    // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
+    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round; Gemma 4 with host or
+    // disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
+    // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
+    // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
     bool automatic = false;
-    static constexpr std::uint32_t kAutomaticDraftTokens   = 3;
-    static constexpr float kAutomaticDraftMinP             = 0.5F;
-    static constexpr std::uint32_t kAutomaticDFlash2Tokens = 4;
-    static constexpr float kAutomaticDFlash2MinP           = 0.7F;
-    static constexpr std::uint32_t kAutomaticDSparkTokens  = 3;
-    static constexpr float kAutomaticDSparkMinP            = 0.5F;
+    static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
+    static constexpr std::uint32_t kAutomaticDeviceDraftTokens = 2;
+    static constexpr float kAutomaticDraftMinP                 = 0.5F;
+    static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
+    static constexpr float kAutomaticDFlash2MinP               = 0.7F;
+    static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
+    static constexpr float kAutomaticDSparkMinP                = 0.5F;
 };
 
 enum class DiagnosticLevel : std::uint8_t {

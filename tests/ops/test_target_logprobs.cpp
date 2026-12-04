@@ -122,6 +122,30 @@ std::vector<float> make_fine_logits(std::int32_t physical_rows, std::int32_t val
     return logits;
 }
 
+// A proposal head's logits spread over the vocabulary: the shortlisted tokens (every third row,
+// and each column's target) finite, every other token -inf, as proposal_expand_logits writes them.
+template <typename Logit>
+std::vector<Logit> with_excluded_tokens(std::vector<Logit> logits, std::int32_t physical_rows,
+                                        std::int32_t valid_rows, std::int32_t columns,
+                                        std::int32_t stride = 3) {
+    const auto targets = make_targets(valid_rows, columns);
+    Logit excluded;
+    if constexpr (std::is_same_v<Logit, float>) {
+        excluded = -std::numeric_limits<float>::infinity();
+    } else {
+        excluded = 0xff80; // BF16 -inf
+    }
+    for (std::int32_t column = 0; column < columns; ++column) {
+        const std::size_t base = static_cast<std::size_t>(column) * physical_rows;
+        for (std::int32_t row = 0; row < valid_rows; ++row) {
+            if ((row + column) % stride != 0 && row != targets[static_cast<std::size_t>(column)]) {
+                logits[base + static_cast<std::size_t>(row)] = excluded;
+            }
+        }
+    }
+    return logits;
+}
+
 // The value a stored logit represents: BF16 bits or an FP32 value.
 double represented(std::uint16_t bits) { return static_cast<double>(bf16_to_f32(bits)); }
 
@@ -267,6 +291,24 @@ int main() {
                          make_fine_logits(248320, 248077, 3));
     failures += run_case("target_logprobs FP32 non-aligned rows C=1025", 523, 509, 1025,
                          make_fine_logits(523, 509, 1025));
+    failures += run_case("target_logprobs FP32 excluded tokens C=3", 248320, 248077, 3,
+                         with_excluded_tokens(make_fine_logits(248320, 248077, 3), 248320,
+                                              248077, 3));
+    failures += run_case("target_logprobs excluded tokens C=1025", 523, 509, 1025,
+                         with_excluded_tokens(make_random_logits(523, 509, 1025), 523, 509, 1025));
+    // The draft shapes: one column of a proposal head's rows, and few columns over the wide block
+    // whose rows start off a 16-byte boundary, with whole loaded groups of excluded tokens.
+    failures += run_case("target_logprobs proposal head C=1", 131072, 131072, 1,
+                         make_random_logits(131072, 131072, 1));
+    failures += run_case("target_logprobs non-aligned rows C=5", 523, 509, 5,
+                         make_random_logits(523, 509, 5));
+    failures += run_case("target_logprobs FP32 non-aligned rows C=5", 523, 509, 5,
+                         make_fine_logits(523, 509, 5));
+    failures += run_case("target_logprobs FP32 sparse tokens C=2", 248320, 248077, 2,
+                         with_excluded_tokens(make_fine_logits(248320, 248077, 2), 248320,
+                                              248077, 2, 97));
+    failures += run_case("target_logprobs sparse tokens C=5", 523, 509, 5,
+                         with_excluded_tokens(make_random_logits(523, 509, 5), 523, 509, 5, 61));
     failures += run_validation_cases();
 
     std::cout << (failures ? "FAIL" : "OK") << " target_logprobs\n";
