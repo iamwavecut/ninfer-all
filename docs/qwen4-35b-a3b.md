@@ -327,6 +327,34 @@ and on disk alike.
   103.1-103.5 against 103.0-103.9 on prose). The n-gram table held in RAM (`--ngram-residency ram`)
   still drafts 2.5% faster (247.3-247.5 and 207.1-207.2).
 
+### Prompt length
+
+The same card and artifact, 256 greedy tokens without thinking after the code prompt and after the
+first 4, 17, 69, 138 and 276 KB of `eval/corpora/perplexity-1m/data/wikitext/00.txt` and `01.txt`
+with a request to summarize them; a context of 36,864 with BF16 KV, 66,560 with INT8 KV; prompt
+chunks of 1,024 tokens; one run per cell. Tok/s, with the tokens a round kept; the last column is
+[RadixArk's drafter](#dflash2-drafting) with Q8_0 projections, four drafts and the floor 0.7:
+
+| Prompt tokens | KV | Prompt | Decode without drafts | Automatic MTP | DFlash2 |
+|---:|---|---:|---:|---:|---:|
+| 133 (code) | BF16 | 2.03k | 163.5 | 239.8 (2.33) | 261.5 (3.02) |
+| 1,009 | BF16 | 5.41k | 161.6 | 232.5 (2.24) | 247.3 (2.74) |
+| 3,965 | BF16 | 6.17k | 159.6 | 233.6 (2.33) | 219.5 (2.44) |
+| 17,254 | BF16 | 6.19k | 156.4 | 219.9 (2.27) | 208.8 (2.31) |
+| 33,225 | BF16 | 6.12k | 151.6 | 230.9 (2.37) | 214.7 (2.42) |
+| 33,225 | INT8 | 5.21k | 151.7 | 233.5 (2.38) | 217.3 (2.37) |
+| 65,130 | INT8 | 5.11k | 149.0 | 213.5 (2.24) | 197.8 (2.18) |
+
+Decoding without drafts slows by 7.3% from 133 to 33,225 tokens and by 8.9% at 65,130: the Gated
+DeltaNet layers keep a fixed state and each QSA layer attends at most 2,048 selected positions, so
+only the indexer's scan of the pooled keys grows with the context. The prompt runs at 6.1-6.2k tok/s
+from four to 33 thousand tokens; INT8 KV costs it 15% and decoding nothing. With the MTP block the
+prompt ran 3-11% slower from 3,965 tokens on (the block runs over the prompt too), with DFlash2
+within 3% of the run without drafts.
+The DFlash2 drafter sees the last 2,048 positions: on these prose prompts it kept 2.74 tokens a
+round at 1,009 tokens and 2.18 at 65,130, and drafted slower than MTP from 3,965 tokens on. Every run
+wrote the tokens of the same prompt without drafts.
+
 ## DFlash2 drafting
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an

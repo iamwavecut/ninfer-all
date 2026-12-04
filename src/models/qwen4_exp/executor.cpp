@@ -6860,9 +6860,9 @@ struct Executor::Impl {
         }
         const SpanChunk& recorded = chunks[calls.back().last - 1];
         // DFlash2: each following sequence's positions within its drafter window before its next
-        // kept state (state_at, or the end of its chunks), chunk by chunk; their features take
-        // consecutive columns, sequence after sequence. A cut's sequence first takes its last
-        // window positions before the cut, which the ring holds there.
+        // kept state (state_at) or the end of its chunks, whichever is later, chunk by chunk; their
+        // features take consecutive columns, sequence after sequence. A cut's sequence first takes
+        // its last window positions before the cut, which the ring holds there.
         std::vector<Capture> span_capture(chunks.size());
         std::vector<ContextRun> span_runs;
         std::size_t cut_runs = 0; // the runs that end at the cut
@@ -6882,8 +6882,10 @@ struct Executor::Impl {
                     last      = chunks[k].first + std::uint32_t(chunks[k].count);
                     target_at = chunks[k].state_at;
                 }
+                // A kept state before the segment's end leaves the ring nothing to hold there:
+                // nothing copies it before the end (a cut splits the segment).
                 const std::int64_t end_at =
-                    target_at == 0 ? std::int64_t(last) : std::int64_t(target_at);
+                    std::max<std::int64_t>(std::int64_t(last), std::int64_t(target_at));
                 const std::int64_t keep_from =
                     std::max<std::int64_t>(end_at - window, std::int64_t(last) - total);
                 const std::int32_t keep = static_cast<std::int32_t>(
@@ -7174,11 +7176,11 @@ struct Executor::Impl {
         const std::uint32_t position = sequence.position;
         const Part part{
             .sequence = &sequence, .column = 0, .count = static_cast<std::int32_t>(tokens.size())};
-        // DFlash2: the chunk's positions within the drafter window before `state_at` (or the
-        // chunk's end). A one-token pass runs the decode graphs, which capture its column whether
-        // or not the drafter follows.
+        // DFlash2: the chunk's positions within the drafter window before `state_at` or the
+        // chunk's end, whichever is later. A one-token pass runs the decode graphs, which capture
+        // its column whether or not the drafter follows.
         const std::int64_t end_at =
-            state_at == 0 ? std::int64_t(position) + part.count : std::int64_t(state_at);
+            std::max<std::int64_t>(std::int64_t(position) + part.count, std::int64_t(state_at));
         const std::int32_t skip =
             !drafter ? part.count
                      : static_cast<std::int32_t>(std::clamp<std::int64_t>(

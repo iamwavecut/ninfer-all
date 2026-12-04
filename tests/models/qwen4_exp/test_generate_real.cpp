@@ -14,10 +14,11 @@
 // proposing the drafts from its ring of committed target features. Prompts of several sequences
 // packed in one span (host or disk experts on one device) must leave each piece the logits it gets
 // alone, bit for bit, and a span that keeps the state at a cut inside it the logits and the state
-// of two calls split there (plain, with MTP and with DFlash2). A prompt fed in steps that leave no
-// logits, whose last layer then runs its appends alone, must leave the state and logits of steps
-// that leave them, byte for byte. The context cache's sequence images (live and at a snapshot) must
-// continue as the sequence they were taken from.
+// of two calls split there (plain, with MTP and with DFlash2); with DFlash2, a step whose kept
+// state lies before its end the logits and the state of one that keeps it at its end. A prompt fed
+// in steps that leave no logits, whose last layer then runs its appends alone, must leave the state
+// and logits of steps that leave them, byte for byte. The context cache's sequence images (live
+// and at a snapshot) must continue as the sequence they were taken from.
 //
 //   NINFER_QWEN4_EXP_ARTIFACT  the model's .ninfer (required; skips without it)
 //   NINFER_QWEN4_EXP_FACTS     0: weights that know no facts (a synthetic checkpoint); every
@@ -522,6 +523,61 @@ int check_prompt_cut(const Model& model, DeviceContext& device, ExecutorOptions 
     continues("an image of the cut's state, saved after the step");
     executor.restore(0, at);
     continues("the cut's state");
+    return failures;
+}
+
+// A prompt step whose kept state lies before its end (Executor::forward's state_at, the prompt's
+// anchor, as the Engine passes it without the context cache), more than a drafter window long:
+// its logits and its state, the drafter's ring among it, must equal those of the step that keeps
+// the state at its end, byte for byte, and the sequence must decode on the same.
+int check_state_before_end(const Model& model, DeviceContext& device, ExecutorOptions options,
+                           const char* label) {
+    options.sequences = 1;
+    Executor executor(model, device, options);
+    const std::uint32_t window = *model.dflash2_config()->sliding_window;
+    const std::size_t total    = std::size_t(window) + 3 * std::size_t(options.prefill_chunk) / 2;
+    if (!executor.packs_prompts() || total > executor.prompt_step()) {
+        std::cout << "state before the step's end: not checked (no span of " << total
+                  << " tokens)\n";
+        return 0;
+    }
+    std::string text = "<|im_start|>user\nThe readings below come from one building.\n";
+    for (std::size_t i = 0; i < total / 8 + 16; ++i) {
+        text += "Reading " + std::to_string(i) + ": room " + std::to_string((i * 5) % 29) +
+                " stood at " + std::to_string((i * 31) % 43) + " degrees.\n";
+    }
+    const auto ids = model.resources().tokenizer->encode(text, {.parse_added_tokens = true});
+    if (ids.size() < total) { throw std::runtime_error("state before end: short fixture"); }
+    const std::vector<std::int32_t> prompt(ids.begin(), ids.begin() + std::ptrdiff_t(total));
+    constexpr int kSteps       = 8;
+    const std::size_t vocab    = model.config().vocab_size;
+    const std::size_t domain   = model.resources().public_token_count;
+    const std::uint32_t anchor = std::uint32_t(total) - 300;
+    std::vector<__nv_bfloat16> logits(vocab), end_logits(vocab);
+    int failures = 0;
+    const auto report = [&](bool pass, const std::string& what) {
+        std::cout << (pass ? "OK   " : "FAIL ") << "state before the step's end (" << label
+                  << "): " << what << '\n';
+        failures += pass ? 0 : 1;
+    };
+    SequenceSnapshot at_end, before_end;
+    executor.reset(0);
+    executor.forward(0, prompt, 1);
+    read_logits(executor, end_logits);
+    executor.snapshot(0, at_end);
+    const std::vector<std::byte> end_state = snapshot_bytes(at_end);
+    const auto end_tokens =
+        decode_alone(executor, model, 0, argmax(end_logits, domain), kSteps, logits);
+    executor.reset(0);
+    executor.forward(0, prompt, 1, {}, {}, anchor);
+    read_logits(executor, logits);
+    const bool same = std::memcmp(logits.data(), end_logits.data(), vocab * 2) == 0;
+    report(same, "logits equal the step that keeps its end" +
+                     (same ? std::string() : difference(logits, end_logits)));
+    executor.snapshot(0, before_end);
+    report(snapshot_bytes(before_end) == end_state, "the state equals the step that keeps its end");
+    report(decode_alone(executor, model, 0, argmax(logits, domain), kSteps, logits) == end_tokens,
+           "the sequence decodes on the same");
     return failures;
 }
 
@@ -1111,6 +1167,7 @@ int run(const char* artifact_path) {
         speculative.draft_tokens    = dflash2_drafts;
         speculative.dflash2         = true;
         failures += check_prompt_cut(*model, device, speculative, "DFlash2");
+        failures += check_state_before_end(*model, device, speculative, "DFlash2");
         failures += check_kv_only(*model, device, speculative, "DFlash2");
         failures += check_speculative(*model, device, speculative, prompts, replayed);
     } else {
