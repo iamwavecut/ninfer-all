@@ -118,6 +118,9 @@ struct PromptPiece {
     // Whether the piece leaves its last token's logits; a piece that does not end its prompt
     // need not (Executor::forward_pieces).
     bool logits = true;
+    // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end);
+    // 0 keeps the piece's own last window.
+    std::uint32_t state_at = 0;
 };
 
 struct SequenceSnapshot;
@@ -252,7 +255,7 @@ public:
     // step runs on in one span.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::int32_t> next = {},
-                 PromptCut cut = {});
+                 PromptCut cut = {}, std::uint32_t state_at = 0);
     // Whether forward_pieces() runs: prompt steps are layer-major spans.
     [[nodiscard]] bool packs_prompts() const noexcept;
     // Called on the calling thread of forward() and forward_pieces() as a layer-major span has

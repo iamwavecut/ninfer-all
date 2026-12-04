@@ -833,6 +833,7 @@ struct Executor::Impl {
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
                            {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows)) +
                        kAlign;
+        o.cuda_graphs = options.cuda_graphs;
         return o;
     }
 

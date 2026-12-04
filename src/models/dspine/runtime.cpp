@@ -18,8 +18,9 @@
 namespace ninfer::models::dspine {
 namespace {
 
-constexpr std::size_t kAlign   = 256;
-constexpr std::size_t kMaxRows = 8;
+constexpr std::size_t kAlign            = 256;
+constexpr std::size_t kMaxRows          = 8;
+constexpr std::uint32_t kCommitGraphMax = 16;
 
 std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
 
@@ -27,28 +28,54 @@ void require(bool condition, const std::string& message) {
     if (!condition) { throw std::invalid_argument("DSpine runtime: " + message); }
 }
 
+template <class Slot, class Body>
+void replay_graph(Slot& slot, bool enabled, cudaStream_t stream, const Body& body) {
+    if (!enabled) {
+        body();
+        return;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        body();
+        return;
+    }
+    if (!slot.exec.ready() && !slot.warmed) {
+        slot.warmed = true;
+        body();
+        return;
+    }
+    if (!slot.exec.ready()) {
+        DecodeGraphDefinition definition;
+        definition.capture(stream, body);
+        slot.exec.instantiate(definition);
+    }
+    slot.exec.launch(stream);
+}
+
 // Operand regions, each 256-aligned: a proposal's inputs (anchors, frontiers, live columns,
-// lanes; kMaxRows each), a commit's count and lane, kMaxRows ones (commit_rows' counts); drafts
-// [K, B], candidates and their probabilities [16, K, B], confidences [K, B]; B greedy sampling
-// configs.
+// lanes; kMaxRows each), a commit's count, lane and small-commit positions (up to
+// kCommitGraphMax), kMaxRows ones (commit_rows' counts); drafts [K, B], candidates and their
+// probabilities [16, K, B], confidences [K, B]; B greedy sampling configs.
 struct OperandLayout {
-    std::size_t inputs = 0, count = 0, lane = 0, ones = 0, drafts = 0, candidates = 0, q = 0,
-                confidence = 0, configs = 0, bytes = 0;
+    std::size_t inputs = 0, count = 0, lane = 0, ones = 0, commit_positions = 0, drafts = 0,
+                candidates = 0, q = 0, confidence = 0, configs = 0, bytes = 0;
 };
 
 OperandLayout operand_layout(std::uint32_t k, std::uint32_t rows) {
     const std::size_t cells = std::size_t(k) * rows;
     OperandLayout o;
-    o.inputs     = 0;
-    o.count      = kAlign;
-    o.lane       = 2 * kAlign;
-    o.ones       = 3 * kAlign;
-    o.drafts     = 4 * kAlign;
-    o.candidates = o.drafts + aligned(cells * 4);
-    o.q          = o.candidates + aligned(16 * cells * 4);
-    o.confidence = o.q + aligned(16 * cells * 4);
-    o.configs    = o.confidence + aligned(cells * 4);
-    o.bytes      = o.configs + aligned(rows * sizeof(ops::SamplingConfig));
+    o.inputs           = 0;
+    o.count            = kAlign;
+    o.lane             = 2 * kAlign;
+    o.ones             = 3 * kAlign;
+    o.commit_positions = 4 * kAlign;
+    o.drafts           = 5 * kAlign;
+    o.candidates       = o.drafts + aligned(cells * 4);
+    o.q                = o.candidates + aligned(16 * cells * 4);
+    o.confidence       = o.q + aligned(16 * cells * 4);
+    o.configs          = o.confidence + aligned(cells * 4);
+    o.bytes            = o.configs + aligned(rows * sizeof(ops::SamplingConfig));
     return o;
 }
 
@@ -385,6 +412,25 @@ void Runtime::commit(std::uint32_t lane, std::uint32_t position, std::uint32_t c
     Tensor lanes(operands + o.lane, DType::I32, {1});
     ops::set_i32_scalar(lanes, static_cast<std::int32_t>(lane), stream);
     const std::uint32_t piece = std::min(options_.piece_columns, window_);
+    if (options_.cuda_graphs && column == 0 && count <= kCommitGraphMax && count <= piece) {
+        const auto n = static_cast<std::int32_t>(count);
+        Tensor positions(operands + o.commit_positions, DType::I32, {n});
+        ops::fill_i32_positions(positions, static_cast<std::int32_t>(position), stream);
+        ops::set_i32_scalar(counts, n, stream);
+        const Tensor features(features_.p, DType::BF16, {rows, n, 1});
+        const ContextCall call{.features  = features,
+                               .positions = positions.view({n, 1}),
+                               .counts    = counts,
+                               .lanes     = lanes,
+                               .min_count = count,
+                               .max_count = count};
+        replay_graph(commit_graphs_[count], true, stream, [&] {
+            work_->reset();
+            materialize(call, stream);
+            work_->reset();
+        });
+        return;
+    }
     for (std::uint32_t done = 0; done < count; done += piece) {
         const std::uint32_t m = std::min(piece, count - done);
         const auto n          = static_cast<std::int32_t>(m);
@@ -477,7 +523,6 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     Tensor candidates(operands + o.candidates, DType::I32, {16, steps, rows});
     Tensor q(operands + o.q, DType::FP32, {16, steps, rows});
     Tensor out_confidence(operands + o.confidence, DType::FP32, {steps, rows});
-    work_->reset();
     const ProposalCall call{.anchors       = anchor_ids,
                        .frontiers     = frontiers,
                        .valid_columns = valid,
@@ -489,14 +534,19 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                        .candidates = candidates,
                        .proposal_q = q,
                        .confidence = out_confidence};
-    if (dflash2_) {
-        dflash2_->propose(call, views_, *work_, stream);
-    } else if (dflash_) {
-        dflash_->propose(call, views_, *work_, stream);
-    } else {
-        drafter_->propose(call, views_, *work_, stream);
-    }
-    work_->reset();
+    const std::uint32_t key =
+        (static_cast<std::uint32_t>(rows) << 8) | static_cast<std::uint32_t>(steps);
+    replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, [&] {
+        work_->reset();
+        if (dflash2_) {
+            dflash2_->propose(call, views_, *work_, stream);
+        } else if (dflash_) {
+            dflash_->propose(call, views_, *work_, stream);
+        } else {
+            drafter_->propose(call, views_, *work_, stream);
+        }
+        work_->reset();
+    });
     auto* back = host + 4 * kMaxRows;
     CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(back + b * k, out_confidence.data, b * k * 4,

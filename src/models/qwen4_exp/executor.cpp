@@ -6145,9 +6145,9 @@ struct Executor::Impl {
     // Whether a prompt pass that leaves no logits may run its last layer K/V-only: the layer is a
     // sparse-attention one, no DFlash2 tap reads it, and no MTP block follows the prompt over the
     // final stacks (mtp_catch_up reads every chunk's).
-    [[nodiscard]] bool kv_only_allowed() const noexcept {
+    [[nodiscard]] bool kv_only_allowed(bool taps_kept = true) const noexcept {
         return !mtp && !layers.empty() && layers.back().qsa &&
-               (!drafter || tap_of[layers.size() - 1] < 0);
+               (!drafter || !taps_kept || tap_of[layers.size() - 1] < 0);
     }
 
     // `none`: the call may leave no logits (a prompt step's).
@@ -6466,6 +6466,7 @@ struct Executor::Impl {
         std::size_t at          = 0;
         std::int32_t count      = 0;
         std::uint32_t first     = 0;
+        std::uint32_t state_at  = 0;
         std::span<const std::int32_t> tokens;
     };
 
@@ -6579,7 +6580,7 @@ struct Executor::Impl {
     // a cut, its chunks restart there and cut.state takes the state there (Executor::forward).
     void forward_span(std::uint32_t s, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const std::int32_t> next,
-                      PromptCut cut) {
+                      PromptCut cut, std::uint32_t state_at = 0) {
         const std::size_t c = options.prefill_chunk;
         if (span_tokens == 0 || tokens.size() > span_tokens) {
             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
@@ -6589,13 +6590,14 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
         }
         std::vector<SpanChunk> chunks;
-        const auto chunk_up = [&](std::size_t begin, std::size_t end) {
+        const auto chunk_up = [&](std::size_t begin, std::size_t end, std::uint32_t until) {
             for (std::size_t at = begin; at < end; at += c) {
                 const auto t = static_cast<std::int32_t>(std::min(c, end - at));
                 chunks.push_back({.sequence = &sequence,
                                   .at       = at,
                                   .count    = t,
                                   .first    = sequence.position + std::uint32_t(at),
+                                  .state_at = until,
                                   .tokens   = tokens.subspan(at, std::size_t(t))});
                 check_tokens(chunks.back().tokens,
                              at + std::size_t(t) == tokens.size() ? logit_rows : 1, true);
@@ -6603,11 +6605,11 @@ struct Executor::Impl {
         };
         SpanCut span_cut;
         if (cut.state != nullptr) {
-            chunk_up(0, cut.tokens);
+            chunk_up(0, cut.tokens, sequence.position + cut.tokens);
             span_cut = {.chunk = chunks.size(), .state = cut.state};
-            chunk_up(cut.tokens, tokens.size());
+            chunk_up(cut.tokens, tokens.size(), state_at);
         } else {
-            chunk_up(0, tokens.size());
+            chunk_up(0, tokens.size(), state_at);
         }
         const std::size_t last = chunks.size() - 1;
         const char wanted      = logit_rows > 0 ? 1 : 0;
@@ -6650,6 +6652,7 @@ struct Executor::Impl {
                                   .at       = total + at,
                                   .count    = t,
                                   .first    = sequence.position + std::uint32_t(at),
+                                  .state_at = piece.state_at,
                                   .tokens   = piece.tokens.subspan(at, std::size_t(t))});
                 check_tokens(chunks.back().tokens, 1);
             }
@@ -6766,46 +6769,37 @@ struct Executor::Impl {
             if (narrow_chunk(chunks[k].count)) { calls.push_back({k, k + 1}); }
         }
         const SpanChunk& recorded = chunks[calls.back().last - 1];
-        // The last layer's calls that run, and the chunks that run the whole layer: all, or with a
-        // K/V-only last layer those that share a call with a chunk whose logits are wanted.
-        std::vector<char> last_runs(calls.size(), 1), last_whole(chunks.size(), 1);
-        if (kv_only_allowed()) {
-            std::vector<char> read(chunks.size(), 0);
-            for (std::size_t p = 0; p < lasts.size(); ++p) {
-                if (wanted[p] != 0 && logit_rows > 0) { read[lasts[p]] = 1; }
-            }
-            for (std::size_t c = 0; c < calls.size(); ++c) {
-                const auto first = read.begin() + std::ptrdiff_t(calls[c].first);
-                const auto end   = read.begin() + std::ptrdiff_t(calls[c].last);
-                last_runs[c]     = std::find(first, end, 1) != end ? 1 : 0;
-                std::fill(last_whole.begin() + std::ptrdiff_t(calls[c].first),
-                          last_whole.begin() + std::ptrdiff_t(calls[c].last), last_runs[c]);
-            }
-        }
-        const std::size_t span_pooled_end =
-            layers.size() -
-            (std::find(last_runs.begin(), last_runs.end(), 1) == last_runs.end() ? 1 : 0);
-        // DFlash2: each following sequence's last window positions of the span, chunk by chunk;
-        // their features take consecutive columns, sequence after sequence. A cut's sequence
-        // first takes its last window positions before the cut, which the ring holds there.
+        // DFlash2: each following sequence's positions within its drafter window before its next
+        // kept state (state_at, or the end of its chunks), chunk by chunk; their features take
+        // consecutive columns, sequence after sequence. A cut's sequence first takes its last
+        // window positions before the cut, which the ring holds there.
         std::vector<Capture> span_capture(chunks.size());
         std::vector<ContextRun> span_runs;
         std::size_t cut_runs = 0; // the runs that end at the cut
         if (drafter) {
-            const auto window = static_cast<std::int32_t>(drafter_window());
+            const auto window   = static_cast<std::int64_t>(drafter_window());
             std::int32_t column = 0;
-            // The last window positions of the sequence's chunks among chunks[begin, end).
+            // The positions of the sequence's chunks among chunks[begin, end) that stay within the
+            // drafter window before `target_at` (or the segment's end when 0).
             const auto keep_last = [&](SequenceState* sequence, std::size_t begin,
                                        std::size_t end) {
-                std::int32_t total = 0;
-                std::uint32_t last = 0;
+                std::int32_t total      = 0;
+                std::uint32_t last      = 0;
+                std::uint32_t target_at = 0;
                 for (std::size_t k = begin; k < end; ++k) {
                     if (chunks[k].sequence != sequence) { continue; }
                     total += chunks[k].count;
-                    last = chunks[k].first + std::uint32_t(chunks[k].count);
+                    last      = chunks[k].first + std::uint32_t(chunks[k].count);
+                    target_at = chunks[k].state_at;
                 }
-                const std::int32_t keep = std::min(total, window);
-                std::int32_t skip       = total - keep;
+                const std::int64_t end_at =
+                    target_at == 0 ? std::int64_t(last) : std::int64_t(target_at);
+                const std::int64_t keep_from =
+                    std::max<std::int64_t>(end_at - window, std::int64_t(last) - total);
+                const std::int32_t keep = static_cast<std::int32_t>(
+                    std::max<std::int64_t>(0, std::int64_t(last) - keep_from));
+                if (keep == 0) { return; }
+                std::int32_t skip = total - keep;
                 span_runs.push_back({sequence, column, keep, last - std::uint32_t(keep)});
                 for (std::size_t k = begin; k < end; ++k) {
                     if (chunks[k].sequence != sequence) { continue; }
@@ -6838,6 +6832,31 @@ struct Executor::Impl {
                 throw std::logic_error("qwen4_exp: a span's DFlash2 features exceed their columns");
             }
         }
+        // The last layer's calls that run, and the chunks that run the whole layer: all, or with a
+        // K/V-only last layer those that share a call with a chunk whose logits or last-layer tap
+        // are wanted.
+        std::vector<char> last_runs(calls.size(), 1), last_whole(chunks.size(), 1);
+        if (kv_only_allowed(false)) {
+            std::vector<char> read(chunks.size(), 0);
+            for (std::size_t p = 0; p < lasts.size(); ++p) {
+                if (wanted[p] != 0 && logit_rows > 0) { read[lasts[p]] = 1; }
+            }
+            if (drafter && tap_of[layers.size() - 1] >= 0) {
+                for (std::size_t k = 0; k < chunks.size(); ++k) {
+                    if (span_capture[k].count > 0) { read[k] = 1; }
+                }
+            }
+            for (std::size_t c = 0; c < calls.size(); ++c) {
+                const auto first = read.begin() + std::ptrdiff_t(calls[c].first);
+                const auto end   = read.begin() + std::ptrdiff_t(calls[c].last);
+                last_runs[c]     = std::find(first, end, 1) != end ? 1 : 0;
+                std::fill(last_whole.begin() + std::ptrdiff_t(calls[c].first),
+                          last_whole.begin() + std::ptrdiff_t(calls[c].last), last_runs[c]);
+            }
+        }
+        const std::size_t span_pooled_end =
+            layers.size() -
+            (std::find(last_runs.begin(), last_runs.end(), 1) == last_runs.end() ? 1 : 0);
         void* const own_mixed   = rank.mixed;
         float* const own_inject = rank.inject;
         // Chunk k's MoE input and injection, kept between a layer's two phases.
@@ -7046,7 +7065,8 @@ struct Executor::Impl {
     }
 
     void forward(std::uint32_t s, std::span<const std::int32_t> tokens, std::uint32_t logit_rows,
-                 std::span<const std::int32_t> next, PromptCut cut = {}) {
+                 std::span<const std::int32_t> next, PromptCut cut = {},
+                 std::uint32_t state_at = 0) {
         if (next.size() > prompt_step()) {
             throw std::invalid_argument("qwen4_exp forward: more next tokens than a prompt step");
         }
@@ -7056,7 +7076,7 @@ struct Executor::Impl {
                 "qwen4_exp forward: a cut needs prompt spans and tokens on both of its sides");
         }
         if (tokens.size() > options.prefill_chunk || cut.state != nullptr) {
-            forward_span(s, tokens, logit_rows, next, cut);
+            forward_span(s, tokens, logit_rows, next, cut, state_at);
             return;
         }
         check_tokens(tokens, logit_rows, true);
@@ -7064,13 +7084,20 @@ struct Executor::Impl {
         const std::uint32_t position = sequence.position;
         const Part part{
             .sequence = &sequence, .column = 0, .count = static_cast<std::int32_t>(tokens.size())};
-        // DFlash2: the chunk's last window positions, which the ring keeps. A one-token pass
-        // runs the decode graphs, which capture its column whether or not the drafter follows.
-        const std::int32_t kept =
-            drafter ? std::min(part.count, static_cast<std::int32_t>(drafter_window())) : 0;
-        capture             = {.first = part.count - kept, .count = kept, .column = 0};
-        prompt_pass         = true;
-        kv_only_pass        = logit_rows == 0 && kv_only_allowed();
+        // DFlash2: the chunk's positions within the drafter window before `state_at` (or the
+        // chunk's end). A one-token pass runs the decode graphs, which capture its column whether
+        // or not the drafter follows.
+        const std::int64_t end_at =
+            state_at == 0 ? std::int64_t(position) + part.count : std::int64_t(state_at);
+        const std::int32_t skip =
+            !drafter ? part.count
+                     : static_cast<std::int32_t>(std::clamp<std::int64_t>(
+                           end_at - std::int64_t(drafter_window()) - std::int64_t(position), 0,
+                           part.count));
+        const std::int32_t kept = part.count - skip;
+        capture                 = {.first = skip, .count = kept, .column = 0};
+        prompt_pass             = true;
+        kv_only_pass            = logit_rows == 0 && kv_only_allowed(kept > 0);
         pooled_end          = layers.size() - (kv_only_pass ? 1 : 0);
         const auto end_pass = [&] {
             capture      = {};
@@ -7603,8 +7630,8 @@ struct Executor::Impl {
         RankBinding bind(device, model.head_rank());
         RankState& rank        = ranks[model.head_rank()];
         const std::size_t b    = drafting.size();
-        const std::size_t kk   = options.draft_tokens;
-        const auto w           = static_cast<std::int32_t>(verify_width);
+        const std::size_t kk   = k;
+        const auto w           = static_cast<std::int32_t>(k + 1);
         const std::size_t r    = io_region(options.sequences) / 4;
         std::int32_t* host     = dflash2_stage();
         for (std::size_t j = 0; j < b; ++j) {
@@ -8832,8 +8859,8 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const std::int32_t> next,
-                       PromptCut cut) {
-    impl_->forward(sequence, tokens, logit_rows, next, cut);
+                       PromptCut cut, std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, next, cut, state_at);
 }
 
 bool Executor::packs_prompts() const noexcept { return impl_->span_tokens != 0; }

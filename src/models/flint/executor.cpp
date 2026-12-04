@@ -626,6 +626,7 @@ struct Executor::Impl {
         const ops::detail::GgufShape shape{head.qtype, head.n, head.k};
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
             {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows));
+        o.cuda_graphs = options.cuda_graphs;
         return o;
     }
 
@@ -1883,11 +1884,12 @@ struct Executor::Impl {
         int logit_rows         = 0;
         int full_slots         = 0;
         std::size_t mask_at    = 0;
+        std::uint32_t state_at = 0;
     };
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
-                 std::uint32_t shared = 0) {
+                 std::uint32_t shared = 0, std::uint32_t state_at = 0) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && branches.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -1908,7 +1910,8 @@ struct Executor::Impl {
         std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
                                                 .first      = positions[sequence],
                                                 .t          = t,
-                                                .logit_rows = int(logit_rows)}};
+                                                .logit_rows = int(logit_rows),
+                                                .state_at   = state_at}};
         pass(pieces, tokens, branches, shared);
     }
 
@@ -2241,7 +2244,6 @@ struct Executor::Impl {
                                          [](const PassPiece& pc) { return pc.logit_rows == 0; });
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
-        const bool last_tap  = spine && spine->tap_of(std::uint32_t(layers.size() - 1)) >= 0;
         for (const PassPiece& pc : pieces) {
             if (pc.first + std::uint32_t(pc.t) > options.max_context) {
                 throw std::invalid_argument("flint forward: context capacity exceeded");
@@ -2303,11 +2305,23 @@ struct Executor::Impl {
         if (q8) { xq = alloc_q8(hidden, t); }
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps,
                           q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), stream, xq.rows);
-        // The drafter's taps of the rows the sequence keeps (a branch pass's shared rows), the
-        // last window of them: no earlier one is visible past the chunk.
+        // The drafter's taps of the rows the sequence keeps (a branch pass's shared rows), those
+        // within its window before `state_at` (or the end of the kept rows): earlier positions
+        // leave the ring before any checkpoint or draft reads them.
         const int kept_rows = branching ? int(shared) : t;
-        const int tap_rows  = spine ? std::min(kept_rows, int(spine->window())) : 0;
-        const int tap_first = kept_rows - tap_rows;
+        const std::int64_t tap_end =
+            pieces.front().state_at == 0
+                ? std::int64_t(pieces.front().first) + kept_rows
+                : std::int64_t(pieces.front().state_at);
+        const int tap_first =
+            !spine
+                ? kept_rows
+                : int(std::clamp<std::int64_t>(
+                      tap_end - std::int64_t(spine->window()) - std::int64_t(pieces.front().first),
+                      0, kept_rows));
+        const int tap_rows  = kept_rows - tap_first;
+        const bool last_tap =
+            spine && tap_rows > 0 && spine->tap_of(std::uint32_t(layers.size() - 1)) >= 0;
         for (std::size_t li = 0; li < layers.size(); ++li) {
             if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest, d_pos,
                            kv_only, last_tap, branching, several, shared, tap_first, tap_rows)) {
@@ -2906,8 +2920,8 @@ std::string Executor::expert_cpu_description() const {
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows) {
-    impl_->forward(sequence, tokens, logit_rows);
+                       std::uint32_t logit_rows, std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, state_at);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,

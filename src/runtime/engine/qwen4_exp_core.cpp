@@ -251,8 +251,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
-    if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !mtp) {
-        throw std::invalid_argument("--adaptive-mtp requires --spec mtp");
+    if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
+        throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
     if (options.context_cache.disk_kv_directstorage) {
         throw std::invalid_argument(family +
@@ -2263,6 +2263,20 @@ struct Qwen4ExpCore::Impl {
         if (step) { feed_prompt(request, *step); }
     }
 
+    // The next position after `from` whose state is kept (anchor, shared prefix checkpoint, or
+    // prompt end).
+    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r, std::uint32_t from) {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        std::uint32_t until = from < r.anchor_at ? r.anchor_at : prompt_n;
+        for (const std::uint32_t frontier : r.shared_at) {
+            if (frontier > from) {
+                until = std::min(until, frontier);
+                break;
+            }
+        }
+        return until;
+    }
+
     // Runs the request's prompt step alone.
     void feed_prompt(const std::shared_ptr<Request>& request, PromptStep step) {
         Request& r          = *request;
@@ -2281,11 +2295,13 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media.clear();
             cut = {.tokens = step.cut - r.prefilled, .state = &slot.snapshot};
         }
+        const std::uint32_t state_at =
+            prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
         // Only the prompt's last step leaves logits (end_prefill samples them).
         {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
             executor.forward(r.slot, prompt.subspan(r.prefilled, n),
-                             r.prefilled + n < prompt_n ? 0 : 1, next, cut);
+                             r.prefilled + n < prompt_n ? 0 : 1, next, cut, state_at);
         }
         end_prefill(request, n, 0, 1, step.cut);
     }
@@ -2370,7 +2386,8 @@ struct Qwen4ExpCore::Impl {
                 {.sequence = p.request->slot,
                  .tokens   = std::span<const TokenId>(p.request->prompt_tokens)
                                  .subspan(p.request->prefilled, p.tokens),
-                 .logits   = p.request->prefilled + p.tokens >= p.request->prompt_tokens.size()});
+                 .logits   = p.request->prefilled + p.tokens >= p.request->prompt_tokens.size(),
+                 .state_at = prefill_state_at(*p.request, p.request->prefilled)});
         }
         // The last piece's next step's table rows are read while this one runs.
         const Request& last  = *packed.back().request;

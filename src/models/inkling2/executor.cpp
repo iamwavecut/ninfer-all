@@ -910,6 +910,7 @@ struct Executor::Impl {
             o.head_bytes = ops::detail::gguf_project_workspace_bytes({&shape, 1}, 1, columns) +
                            round_up(std::size_t(columns) * head_tiles.n * 4, 256);
         }
+        o.cuda_graphs = options.cuda_graphs;
         return o;
     }
 
@@ -3510,7 +3511,8 @@ struct Executor::Impl {
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
-                 std::uint32_t shared = 0, std::span<const ImageRows> images = {}) {
+                 std::uint32_t shared = 0, std::span<const ImageRows> images = {},
+                 std::uint32_t state_at = 0) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && branches.empty() && images.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -3566,9 +3568,17 @@ struct Executor::Impl {
         c.rows.first     = int(first);
         c.rows.shared    = int(shared);
         c.rows.starts    = branching ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
-        // The drafter's taps of the rows the sequence keeps, the last window of them.
-        const int tap_rows  = spine ? std::min(c.kept, int(spine->window())) : 0;
-        const int tap_first = c.kept - tap_rows;
+        // The drafter's taps of the rows the sequence keeps that lie within its window before
+        // `state_at` (or the end of the kept rows): earlier positions leave the ring before any
+        // checkpoint or draft reads them.
+        const std::int64_t tap_end =
+            state_at == 0 ? std::int64_t(first) + c.kept : std::int64_t(state_at);
+        const int tap_first =
+            !spine
+                ? c.kept
+                : int(std::clamp<std::int64_t>(
+                      tap_end - std::int64_t(spine->window()) - std::int64_t(first), 0, c.kept));
+        const int tap_rows = c.kept - tap_first;
         c.plane = std::int64_t(t) * hidden;
         c.spark_rows = c.kept;
         run_with_taps(c, images, tap_first, tap_rows);
@@ -4353,8 +4363,9 @@ std::string Executor::expert_cpu_description() const {
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows, std::span<const ImageRows> images) {
-    impl_->forward(sequence, tokens, logit_rows, {}, 0, images);
+                       std::uint32_t logit_rows, std::span<const ImageRows> images,
+                       std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, images, state_at);
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
