@@ -12,6 +12,7 @@
 // at construction (the target's head device).
 
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/tensor.h"
@@ -26,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::models::dspine {
@@ -48,6 +50,8 @@ struct RuntimeOptions {
     std::uint32_t piece_columns = 2048;
     // The head's own workspace at up to draft_tokens * draft_rows columns.
     std::size_t head_bytes = 0;
+    // Capture and replay CUDA graphs for draft() and small column-0 commit() calls.
+    bool cuda_graphs = true;
 };
 
 class Runtime {
@@ -188,6 +192,12 @@ private:
     std::unique_ptr<Drafter> drafter_;
     std::unique_ptr<dflash2::Drafter> dflash2_;
     std::unique_ptr<dflash::Drafter> dflash_;
+    struct GraphSlot {
+        DecodeGraphExecutable exec;
+        bool warmed = false;
+    };
+    std::unordered_map<std::uint32_t, GraphSlot> draft_graphs_;
+    std::unordered_map<std::uint32_t, GraphSlot> commit_graphs_;
 };
 
 } // namespace ninfer::models::dspine

@@ -158,8 +158,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dspine, dflash or "
                                     "dspark");
     }
-    if (!mtp && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
-        throw std::invalid_argument("--adaptive-mtp requires --spec mtp");
+    if (!mtp && !block && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
+        throw std::invalid_argument(
+            "--adaptive-mtp requires --spec mtp, dflash, dspark or dspine");
     }
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
@@ -1595,13 +1596,7 @@ struct Gemma4Core::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
-        std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
-        for (const std::uint32_t frontier : r.shared_at) {
-            if (frontier > r.prefilled) {
-                until = std::min(until, frontier);
-                break;
-            }
-        }
+        std::uint32_t until = prefill_state_at(r);
         const std::uint32_t chunk = instance.executor->options().prefill_chunk;
         std::uint32_t step        = instance.executor->prompt_step();
         if (step > chunk && std::any_of(r.media.begin(), r.media.end(), [&](const MediaMark& mark) {
@@ -1994,6 +1989,19 @@ struct Gemma4Core::Impl {
         if (n) { feed_prompt(request, *n); }
     }
 
+    // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
+    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r) {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
+        for (const std::uint32_t frontier : r.shared_at) {
+            if (frontier > r.prefilled) {
+                until = std::min(until, frontier);
+                break;
+            }
+        }
+        return until;
+    }
+
     // Runs the request's next `n` prompt tokens alone, then ends the step.
     void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
         Request& r          = *request;
@@ -2004,7 +2012,8 @@ struct Gemma4Core::Impl {
         const auto media = chunk_media(r, r.prefilled, r.prefilled + n, host_embeddings);
         // A chunk before the prompt's end leaves no logits: its last block only writes its keys
         // and values.
-        executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, media);
+        executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, media,
+                         prefill_state_at(r));
         if (!media.empty() && !instance.cpu_vision) {
             r.vision_seconds += executor.last_media_seconds();
         }

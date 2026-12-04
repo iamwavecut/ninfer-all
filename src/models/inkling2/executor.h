@@ -202,7 +202,8 @@ public:
     // span) carries no images, its logit rows lie in its last chunk, and each of its chunks
     // computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows, std::span<const ImageRows> images = {});
+                 std::uint32_t logit_rows, std::span<const ImageRows> images = {},
+                 std::uint32_t state_at = 0);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order) at the positions after the sequence's,
     // seeing the sequence's keys and its own. Leaves the logits of each branch's last token in

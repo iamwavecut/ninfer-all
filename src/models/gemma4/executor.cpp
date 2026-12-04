@@ -1254,6 +1254,7 @@ struct Executor::Impl {
         const ops::detail::GgufShape shape{head.qtype, head.n, head.k};
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
             {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows));
+        o.cuda_graphs = options.cuda_graphs;
         return o;
     }
 
@@ -2234,11 +2235,12 @@ struct Executor::Impl {
         int logit_rows         = 0;
         int full_slots         = 0;
         std::size_t mask_at    = 0;
+        std::uint32_t state_at = 0;
     };
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
-                 std::span<const std::uint32_t> branches = {}) {
+                 std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && media.empty() && branches.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -2262,7 +2264,8 @@ struct Executor::Impl {
         std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
                                                 .first      = positions[sequence],
                                                 .t          = t,
-                                                .logit_rows = int(logit_rows)}};
+                                                .logit_rows = int(logit_rows),
+                                                .state_at   = state_at}};
         pass(pieces, tokens, media, branches);
     }
 
@@ -2459,7 +2462,7 @@ struct Executor::Impl {
         // A quantized full block's chunk values land in F16 first (full_values, linear).
         __half* full_v = quantized ? static_cast<__half*>(full_values.p) : static_cast<__half*>(p.v.p);
         const bool kv_only_block =
-            kv_only && p.full && li + 1 == layers.size() && !spine_taps_last();
+            kv_only && p.full && li + 1 == layers.size() && !(spine_taps_last() && spine_row < t);
         float* attn       = nullptr;
         void* fa_space    = nullptr;
         std::size_t fa_bytes = 0;
@@ -2740,9 +2743,19 @@ struct Executor::Impl {
         if (q8) { xq = alloc_q8(hidden, t); }
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps,
                           q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), stream, xq.rows);
-        // A DSpine drafter keeps the chunk's last window of rows; a branch pass's rows, none.
+        // A DSpine/DFlash drafter keeps only the rows within its window before `state_at` (or the
+        // chunk's end); a branch pass's rows, none.
+        const std::int64_t spine_end =
+            pieces.front().state_at == 0
+                ? std::int64_t(pieces.front().first) + t
+                : std::int64_t(pieces.front().state_at);
         const int spine_row =
-            !spine || branching ? t : t - std::min(t, int(spine->window()));
+            !spine || branching
+                ? t
+                : int(std::clamp<std::int64_t>(
+                      spine_end - std::int64_t(spine->window()) -
+                          std::int64_t(pieces.front().first),
+                      0, t));
         for (std::size_t li = 0; li < layers.size(); ++li) {
             if (!run_block(li, pieces, t, h, x, xq, q8, mask_ring, mask_full, windows, widest, d_pos,
                            kv_only, branching, several, spine_row)) {
@@ -3751,8 +3764,9 @@ std::string Executor::expert_cpu_description() const {
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows, std::span<const ChunkMedia> media) {
-    impl_->forward(sequence, tokens, logit_rows, media);
+                       std::uint32_t logit_rows, std::span<const ChunkMedia> media,
+                       std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,

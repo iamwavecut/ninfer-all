@@ -1554,8 +1554,37 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     }
                     in_pass_count = 0;
                 };
-                const bool drafter     = drafter_at(staged.cursor);
-                schedule_state.drafter = drafter;
+                const bool drafter = drafter_at(staged.cursor);
+                // When every masked drafter layer uses a bounded sliding window and this entire
+                // chunk expires before the next checkpoint or prompt end, skip capturing and
+                // projecting its context K/V (the logical frontier still advances below).
+                bool skip_expired_dflash = false;
+                if (drafter && is_masked_draft_backend(speculative_backend) && dflash &&
+                    in_pass_count == 0) {
+                    const auto& draft = parameters.model.config().draft;
+                    if (draft && draft->sliding_window &&
+                        draft->local_layer_count() == draft->num_hidden_layers) {
+                        const std::uint32_t chunk_end = std::min(
+                            staged.cursor + std::min(remaining, prefill_chunk),
+                            split_frontier.value_or(std::numeric_limits<std::uint32_t>::max()));
+                        std::uint32_t next_use = split_frontier.value_or(staged.prompt_tokens);
+                        if (hybrid_lane != nullptr && hybrid_lane->active && hybrid_lane->publish &&
+                            hybrid_lane->next_tap < hybrid_lane->taps.size()) {
+                            const auto& next_tap = hybrid_lane->taps[hybrid_lane->next_tap];
+                            next_use = std::min(next_use, next_tap.position);
+                            if (next_tap.placement !=
+                                    runtime::prefix_cache::TapPlacement::Exact &&
+                                staged.prompt_tokens - chunk_end <= prefill_chunk) {
+                                next_use = std::min(next_use, chunk_end);
+                            }
+                        }
+                        if (std::uint64_t(chunk_end) + std::uint64_t(*draft->sliding_window) <=
+                            std::uint64_t(next_use)) {
+                            skip_expired_dflash = true;
+                        }
+                    }
+                }
+                schedule_state.drafter = drafter && !skip_expired_dflash;
                 execution::PrefillChunkResult result;
                 timing.pause();
                 try {

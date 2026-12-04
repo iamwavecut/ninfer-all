@@ -1688,13 +1688,7 @@ struct Inkling2Core::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
-        std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
-        for (const std::uint32_t frontier : r.shared_at) {
-            if (frontier > r.prefilled) {
-                until = std::min(until, frontier);
-                break;
-            }
-        }
+        std::uint32_t until = prefill_state_at(r);
         const std::uint32_t chunk = instance.executor->options().prefill_chunk;
         std::uint32_t step        = instance.executor->prompt_step();
         if (step > chunk && std::any_of(r.media.begin(), r.media.end(), [&](const MediaMark& mark) {
@@ -2027,6 +2021,19 @@ struct Inkling2Core::Impl {
         if (n) { feed_prompt(request, *n); }
     }
 
+    // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
+    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r) {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
+        for (const std::uint32_t frontier : r.shared_at) {
+            if (frontier > r.prefilled) {
+                until = std::min(until, frontier);
+                break;
+            }
+        }
+        return until;
+    }
+
     // Runs the request's next `n` prompt tokens alone, then ends the step.
     void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
         Request& r          = *request;
@@ -2044,7 +2051,7 @@ struct Inkling2Core::Impl {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
             executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
-                             chunk_images(r, r.prefilled, r.prefilled + n));
+                             chunk_images(r, r.prefilled, r.prefilled + n), prefill_state_at(r));
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }

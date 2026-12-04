@@ -955,8 +955,9 @@ likeliest tokens of each position. The model verifies them as it verifies MTP's 
 same acceptance, so every committed token is the model's own draw. `--draft-min-p P` verifies up
 to the first draft whose selector confidence (its weight among the 16) is at or below P. A single
 request's proposal and its commits run from CUDA Graphs captured at startup. `--lookup-ngram N`
-proposes from the context in place of the drafter as it does under MTP; `--adaptive-mtp` needs
-`--spec mtp`, and pipeline stages are refused. The drafter's mathematics is in
+proposes from the context in place of the drafter as it does under MTP; `--adaptive-mtp` picks
+a lone request's draft width up to `--draft-tokens` from measured survival and round time, and
+pipeline stages are refused. The drafter's mathematics is in
 [DFlash and DFlash2](maintainer/dflash.md#qwen38-flash-next).
 
 `--spec dspine --draft-model PATH --draft-tokens N` drafts instead with a
