@@ -484,6 +484,100 @@ void hyper_connections(int tokens, int iterations, std::mt19937& rng) {
            "hc_split " + rows + ", " + std::to_string(iterations) + " iterations: pre " +
                num(worst_pre) + " post " + num(worst_post) + " comb " + num(worst_comb));
 
+    // hc_mix_split: fused split-K projection + norm-squared + Sinkhorn against FP64 oracle.
+    {
+        std::mt19937 mix_rng(0xD541u ^ std::uint32_t(tokens) ^ (std::uint32_t(iterations) << 8));
+        std::vector<float> fn(std::size_t(M) * width);
+        for (auto& v : fn) { v = 0.01f * normal(mix_rng); }
+        DeviceBuffer dfn = upload(fn);
+        DeviceBuffer dscratch(k::hc_mix_scratch_floats(tokens, M) * 4);
+        DeviceBuffer mpre(std::size_t(tokens) * S * 4), mpost(std::size_t(tokens) * S * 4),
+            mcomb(std::size_t(tokens) * S * S * 4);
+        k::HcMixSplitArgs ma;
+        ma.h          = as<float>(dh);
+        ma.fn         = as<float>(dfn);
+        ma.scratch    = as<float>(dscratch);
+        ma.tokens     = tokens;
+        ma.streams    = S;
+        ma.hidden     = H;
+        ma.scale      = as<float>(ds);
+        ma.base       = as<float>(db);
+        ma.norm_eps   = kEps;
+        ma.hc_eps     = kHcEps;
+        ma.iterations = iterations;
+        ma.pre        = as<float>(mpre);
+        ma.post       = as<float>(mpost);
+        ma.comb       = as<float>(mcomb);
+        k::hc_mix_split(ma, nullptr);
+        sync("hc_mix_split");
+        const auto m_pre  = download<float>(mpre, std::size_t(tokens) * S);
+        const auto m_post = download<float>(mpost, std::size_t(tokens) * S);
+        const auto m_comb = download<float>(mcomb, std::size_t(tokens) * S * S);
+        double wp = 0.0, wq = 0.0, wc = 0.0;
+        for (int t = 0; t < tokens; ++t) {
+            std::vector<double> mv(std::size_t(M), 0.0);
+            for (int r = 0; r < M; ++r) {
+                double dot = 0.0;
+                for (std::size_t i = 0; i < width; ++i) {
+                    dot += double(fn[std::size_t(r) * width + i]) *
+                           double(h[std::size_t(t) * width + i]);
+                }
+                mv[std::size_t(r)] = dot * rstd[std::size_t(t)];
+            }
+            for (int s = 0; s < S; ++s) {
+                const double ep =
+                    1.0 / (1.0 + std::exp(-(mv[std::size_t(s)] * double(scale[0]) +
+                                            double(base[std::size_t(s)])))) +
+                    double(kHcEps);
+                const double eq =
+                    2.0 / (1.0 + std::exp(-(mv[std::size_t(S + s)] * double(scale[1]) +
+                                            double(base[std::size_t(S + s)]))));
+                worse(wp, std::fabs(double(m_pre[std::size_t(t) * S + s]) - ep) / ep);
+                worse(wq, std::fabs(double(m_post[std::size_t(t) * S + s]) - eq) / eq);
+            }
+            double c[kStreams][kStreams];
+            for (int j = 0; j < S; ++j) {
+                double mx = -INFINITY;
+                for (int q = 0; q < S; ++q) {
+                    const std::size_t idx = std::size_t(2 * S + j * S + q);
+                    c[j][q]               = mv[idx] * double(scale[2]) + double(base[idx]);
+                    mx                    = std::max(mx, c[j][q]);
+                }
+                double sum = 0.0;
+                for (int q = 0; q < S; ++q) {
+                    c[j][q] = std::exp(c[j][q] - mx);
+                    sum += c[j][q];
+                }
+                for (int q = 0; q < S; ++q) { c[j][q] = c[j][q] / sum + double(kHcEps); }
+            }
+            const auto norm_cols = [&] {
+                for (int q = 0; q < S; ++q) {
+                    double col = 0.0;
+                    for (int j = 0; j < S; ++j) { col += c[j][q]; }
+                    for (int j = 0; j < S; ++j) { c[j][q] /= (col + double(kHcEps)); }
+                }
+            };
+            norm_cols();
+            for (int it = 1; it < iterations; ++it) {
+                for (int j = 0; j < S; ++j) {
+                    double row = 0.0;
+                    for (int q = 0; q < S; ++q) { row += c[j][q]; }
+                    for (int q = 0; q < S; ++q) { c[j][q] /= (row + double(kHcEps)); }
+                }
+                norm_cols();
+            }
+            for (int j = 0; j < S; ++j) {
+                for (int q = 0; q < S; ++q) {
+                    const double got = double(m_comb[(std::size_t(t) * S + j) * S + q]);
+                    worse(wc, std::fabs(got - c[j][q]) / c[j][q]);
+                }
+            }
+        }
+        report(wp <= 2e-5 && wq <= 2e-5 && wc <= 5e-5,
+               "hc_mix_split " + rows + ", " + std::to_string(iterations) + " iterations: pre " +
+                   num(wp) + " post " + num(wq) + " comb " + num(wc));
+    }
+
     // hc_pre_norm: the streams mixed (or stream 0), rounded to BF16, normalized.
     std::vector<float> mix(std::size_t(tokens) * S), w(H);
     for (auto& v : mix) { v = 0.1f + uniform(rng); }
@@ -518,6 +612,42 @@ void hyper_connections(int tokens, int iterations, std::mt19937& rng) {
         report(tally.within(1e-3, 1.0) && split == 0,
                std::string("hc_pre_norm ") + (mixed ? "mixed" : "stream 0") + ", " + rows + ": " +
                    tally.str() + ", " + std::to_string(split) + " FP32 rows unequal");
+    }
+
+    // Fused guarded hc_pre_norm: matches unfused hc_pre_norm + guard_columns bit for bit, both
+    // when scale == 1 and when large weights force scale > 1.
+    for (const float gain : {1.0f, 3000.0f}) {
+        std::vector<float> wg(H);
+        for (int i = 0; i < H; ++i) { wg[std::size_t(i)] = gain * (1.0f + 0.1f * normal(rng)); }
+        DeviceBuffer dwg = upload(wg);
+        DeviceBuffer ref_out(std::size_t(tokens) * H * 2), ref_32(std::size_t(tokens) * H * 4),
+            ref_scale(std::size_t(tokens) * 4);
+        DeviceBuffer fused_out(std::size_t(tokens) * H * 2), fused_32(std::size_t(tokens) * H * 4),
+            fused_scale(std::size_t(tokens) * 4);
+        k::hc_pre_norm(as<float>(dh), as<float>(dmix), as<float>(dwg), tokens, S, H, kEps,
+                       as<bf16>(ref_out), as<float>(ref_32), nullptr);
+        k::guard_columns(as<bf16>(ref_out), H, tokens, as<float>(ref_scale), nullptr);
+        k::hc_pre_norm(as<float>(dh), as<float>(dmix), as<float>(dwg), tokens, S, H, kEps,
+                       as<bf16>(fused_out), as<float>(fused_32), nullptr, as<float>(fused_scale));
+        sync("hc_pre_norm guarded");
+        const auto r_out   = download<bf16>(ref_out, std::size_t(tokens) * H);
+        const auto f_out   = download<bf16>(fused_out, std::size_t(tokens) * H);
+        const auto r_32    = download<float>(ref_32, std::size_t(tokens) * H);
+        const auto f_32    = download<float>(fused_32, std::size_t(tokens) * H);
+        const auto r_scale = download<float>(ref_scale, std::size_t(tokens));
+        const auto f_scale = download<float>(fused_scale, std::size_t(tokens));
+        std::size_t bad_out = 0, bad_32 = 0, bad_scale = 0;
+        for (std::size_t i = 0; i < r_out.size(); ++i) {
+            bad_out += bits(r_out[i]) != bits(f_out[i]) ? 1 : 0;
+            bad_32 += r_32[i] != f_32[i] ? 1 : 0;
+        }
+        for (std::size_t i = 0; i < r_scale.size(); ++i) {
+            bad_scale += r_scale[i] != f_scale[i] ? 1 : 0;
+        }
+        report(bad_out == 0 && bad_32 == 0 && bad_scale == 0,
+               "hc_pre_norm guarded gain=" + num(gain) + " " + rows + ": out=" +
+                   std::to_string(bad_out) + " f32=" + std::to_string(bad_32) +
+                   " scale=" + std::to_string(bad_scale));
     }
 
     // hc_post: h[k] = post[k] y + sum_j comb[j][k] h[j].
