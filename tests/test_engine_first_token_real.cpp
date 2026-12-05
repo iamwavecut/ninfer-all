@@ -14,10 +14,14 @@
 
 // Requests that end their prompts in the same prompt pass each take their own first token (#625),
 // on a real model through the public Engine without structured output, as a server runs by
-// default. Eight raw prompts, each one word repeated, so that the first token a model writes
-// after each is that word's and differs from the other seven: every prompt alone, then all eight
-// released together (three rounds), then all eight released while a longer prompt prefills, so
-// that they wait and enter one pass.
+// default. Eight raw prompts, each one word on twelve lines, so that the first token a model
+// writes after each is that word's and differs from the other seven (after a word repeated with
+// spaces or commas Inkling 2 wrote one token first, the same for all eight): every prompt
+// alone, then all eight released together (three rounds), then all eight released while a longer
+// prompt prefills, so that they wait and enter one pass. No request may write the first token
+// another writes alone, and the eight differ (#625 gave all eight one request's). Eight sequences
+// in one pass round their sums otherwise than one alone, so a request may write another token of
+// its own: Inkling 2 wrote "Vi" for "Violin" in two of four rounds of each of two runs.
 //   NINFER_FIRST_TOKEN_ARTIFACT     the artifact (skipped without one)
 //   NINFER_FIRST_TOKEN_NGRAM_TABLE  a Qwen3.8-Flash-Next table artifact, or off: without the table
 //   NINFER_FIRST_TOKEN_EXPERTS      host | disk: where the routed experts stay (default: the device)
@@ -82,8 +86,8 @@ ninfer::RequestOptions request() {
 std::string repeated(std::string_view word, std::uint32_t count) {
     std::string text;
     for (std::uint32_t i = 0; i < count; ++i) {
-        if (i != 0) { text += ' '; }
         text += word;
+        text += '\n';
     }
     return text;
 }
@@ -105,7 +109,7 @@ int run() {
                                               "Violin", "Desert", "Rocket", "Pencil"};
     std::vector<std::vector<ninfer::TokenId>> prompts;
     for (const auto word : words) { prompts.push_back(engine.tokenize_text(repeated(word, 12))); }
-    // The longer prompt: other words, about 1,500 tokens.
+    // The longer prompt: other words, about 2,000 tokens.
     const auto blocker = engine.tokenize_text(repeated("Harbor lantern meadow", 500));
 
     std::vector<ninfer::TokenId> alone;
@@ -135,14 +139,23 @@ int run() {
         go.store(true, std::memory_order_release);
         for (auto& thread : threads) { thread.join(); }
         if (long_prompt.joinable()) { long_prompt.join(); }
-        std::uint32_t wrong = 0;
+        std::uint32_t differ = 0, others = 0;
         std::cout << "first token: " << what;
         for (std::size_t i = 0; i < got.size(); ++i) {
             std::cout << ' ' << got[i];
-            wrong += got[i] != alone[i] ? 1 : 0;
+            differ += got[i] != alone[i] ? 1 : 0;
+            for (std::size_t j = 0; j < alone.size(); ++j) {
+                if (j != i && got[i] == alone[j]) {
+                    ++others;
+                    break;
+                }
+            }
         }
-        std::cout << " (" << wrong << " of " << got.size() << " differ from alone)\n";
-        check(wrong == 0, std::string(what) + ": every request writes the first token it writes alone");
+        std::cout << " (" << differ << " of " << got.size() << " differ from alone)\n";
+        check(others == 0, std::string(what) +
+                               ": no request writes the first token another request writes alone");
+        check(std::set<ninfer::TokenId>(got.begin(), got.end()).size() == got.size(),
+              std::string(what) + ": the requests' first tokens differ from one another");
     };
     for (int round = 1; round <= 3; ++round) {
         together("together, round " + std::to_string(round), false);
