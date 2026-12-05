@@ -340,6 +340,30 @@ and on disk alike.
   and 119.1 and 113.6 with automatic drafting instead of 118.2 and 112.1. Every run wrote the
   tokens of the build before. The same sort with its passes and rounds unrolled made the launch
   9.2 µs and UD-IQ4_XS 168.0-168.7 tok/s without drafts.
+- At three columns, the width of a verification of two drafts, a launch of several GGUF vector
+  products gives a warp four rows instead of two where that takes in products that two rows a warp
+  would leave out and so saves a launch: products that share a launch ran faster than apart, four
+  rows a little slower than two. On another RTX 3090 (350 W, its default limit, driver 610.57.04,
+  2026-12-05; two passes each) the Q5_K query, key and value products then share a launch with z,
+  and UD-IQ4_XS's automatic drafting decoded 248.9-249.1 tok/s on code instead of 243.7-244.0 and
+  207.1-207.2 on greedy prose instead of 204.0-204.1, and three requests at once without drafts
+  (`ninfer-serve`, 256-token chat requests) 263.7 tok/s in aggregate instead of 257.5.
+  Qwen3.8-Flash-Next's Coder IQ1_M, whose products mostly fill a launch at two rows, gives four rows
+  to 30 launches of a 256-token run with three MTP drafts (in a node trace 34 fewer launches and
+  0.15 ms less of 1,378 ms of kernels); with host experts it decoded 112.0-112.5 and 99.0-99.3
+  tok/s with three MTP drafts on code and prose against 111.8-113.3 and 99.0-99.3, and 120.2-120.6
+  and 111.0-111.4 with automatic drafting against 120.0-120.2 and 111.5-111.6. The rule without its
+  launch count, which chose the same launches on these models, gave four DFlash2 drafts 263.3-263.7
+  tok/s on code instead of 262.7-262.8 and 181.9-182.2 on prose instead of 181.2, and on an RTX
+  5090 (575 W, driver 595.112.07), whose 170 SMs already took A3B's products in one launch, left
+  the automatic drafting, DFlash2 and Qwen3.8-27B IQ3_S's two MTP drafts within 0.2% of the build
+  before and three requests without drafts at 485.3 tok/s in aggregate against 479.7. Four rows in
+  every launch of three columns had made the RTX 5090's automatic drafting 2.1% slower; from four
+  columns four rows took 1.3-2.3 times the registers and half the resident blocks, and Flash-Next's
+  Coder IQ1_M with host experts decoded 1.8% slower with three MTP drafts. Four rows for the down
+  products from two to eight columns made automatic drafting 3.1% slower, and loading the weights
+  with the streaming cache hint (`ld.global.cs`) changed the speed by -0.8% to +1.2%; none of these
+  is used. Every run wrote the tokens of the build before.
 
 ### Prompt length
 

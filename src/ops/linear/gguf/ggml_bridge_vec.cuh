@@ -1,10 +1,11 @@
 #pragma once
 
 // The vector kernel: products of a GGUF matrix with one to eight q8 activation columns. A warp owns
-// two rows; lane l takes the 32-value slices l, l + 32, ... of each. Every slice of a row is decoded
-// once into eight int8x4 words in value order (word i holds values 4i..4i+3) plus the factors of its
-// type, then dotted with that slice of every column. The activation is planar: int8 values
-// [columns][K] and one (d, sum of x) half2 per 32 values [columns][K / 32], ggml's q8_1 numbers.
+// two rows (four in some launches of several products at three columns, jobs_launch); lane l takes
+// the 32-value slices l, l + 32, ... of each. Every slice of a row is decoded once into eight
+// int8x4 words in value order (word i holds values 4i..4i+3) plus the factors of its type, then
+// dotted with that slice of every column. The activation is planar: int8 values [columns][K] and
+// one (d, sum of x) half2 per 32 values [columns][K / 32], ggml's q8_1 numbers.
 //
 // The decoders follow ggml-quants.c's dequantize_row_* exactly, with float slice factors where
 // llama.cpp's vector kernels round integer scales (the 2- and 3-bit i-quants).
@@ -824,12 +825,12 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // slice 32 full + i % rem, which lane i % 32 computes and hands to lane i % rem, the lane that
 // reads that slice in the plain loop, after its whole 32s. A lane's sum adds the same products in
 // the same order, so every row's sum keeps its bits.
-template <ggml_type type, int T, bool Fused, int KS, bool Cooperative>
+template <ggml_type type, int T, bool Fused, int KS, bool Cooperative, int Rows = 2>
 __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks,
                                          const std::uint32_t* table) {
     using D                 = Decoder<type>;
     constexpr int kPerBlock = D::kBlockElems / 32;
-    constexpr int kRows     = 2;
+    constexpr int kRows     = Fused ? 2 : Rows;
     const int warp   = threadIdx.x >> 5;
     const int lane   = threadIdx.x & 31;
     const int k      = KS != 0 ? KS : p.k;
@@ -890,7 +891,7 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
         } else if constexpr (kSpreadForm<type>) {
             const int full = slices / 32, rem = slices % 32, items = kRows * rem;
             for (int it = 0; it < full; ++it) { slice(it); }
-            // At most two rounds: kRows * rem < 64.
+            // At most kRows rounds: kRows * rem < 32 kRows.
             for (int round = 0; 32 * round < items; ++round) {
                 const int item = lane + 32 * round;
                 float tail[T];
@@ -903,8 +904,12 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                     activations(s, a, d, sum);
                     // Lanes decode different rows here, so no lane shares a load with another.
                     Slice sl;
-                    decode_words<D, false>((item < rem ? rowb[0] : rowb[1]) +
-                                               std::int64_t(s / kPerBlock) * D::kBlockBytes,
+                    const std::uint8_t* tail_row = rowb[0];
+#pragma unroll
+                    for (int r = 1; r < kRows; ++r) {
+                        if (item >= r * rem) { tail_row = rowb[r]; }
+                    }
+                    decode_words<D, false>(tail_row + std::int64_t(s / kPerBlock) * D::kBlockBytes,
                                            s % kPerBlock, table, sl);
 #pragma unroll
                     for (int j = 0; j < T; ++j) { tail[j] = D::dot(sl, a[j], d[j], sum[j]); }
@@ -956,14 +961,14 @@ inline bool prefetch_dependent(cudaStream_t stream) { return ninfer::pdl::arch_d
 
 // A dependent launch's weight lines before it waits (sm_90+): the rows the warp takes first, read
 // into L2 while the kernel before it finishes. The weight is immutable; the reads change nothing.
-template <bool Fused>
+template <bool Fused, int Rows>
 __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (block * kVecWarps + warp) * (Fused ? 1 : 2);
+    const int row0 = (block * kVecWarps + warp) * (Fused ? 1 : Rows);
     if (row0 >= p.rows) { return; }
 #    pragma unroll
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < (Fused ? 2 : Rows); ++r) {
         const int row = Fused ? (r == 0 ? row0 : p.rows + row0) : min(row0 + r, p.rows - 1);
         const std::uint8_t* base = p.weight + std::int64_t(row) * p.row_bytes;
         for (std::int64_t o = std::int64_t(lane) * 128; o < p.row_bytes; o += 32 * 128) {
@@ -975,7 +980,7 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false>
 __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
-    if (p.prefetch) { prefetch_first_rows<Fused>(p, int(blockIdx.x)); }
+    if (p.prefetch) { prefetch_first_rows<Fused, 2>(p, int(blockIdx.x)); }
     ninfer::pdl::arch_enter();
     using D              = Decoder<type>;
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -990,7 +995,7 @@ __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
 
 // Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
 // [p.first[j], p.first[j + 1]) take product j's rows as kernel() takes a product's.
-template <ggml_type type, int T, int KS, bool Cooperative>
+template <ggml_type type, int T, int KS, bool Cooperative, int Rows>
 __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     using D              = Decoder<type>;
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1016,9 +1021,9 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
             last  = p.first[i + 1];
         }
     }
-    if (job.prefetch) { prefetch_first_rows<false>(job, b - first); }
+    if (job.prefetch) { prefetch_first_rows<false, Rows>(job, b - first); }
     ninfer::pdl::arch_enter();
-    vec_rows<type, T, false, KS, Cooperative>(job, b - first, last - first, table);
+    vec_rows<type, T, false, KS, Cooperative, Rows>(job, b - first, last - first, table);
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false>
@@ -1093,18 +1098,18 @@ void launch_columns(const VecArgs& args, int columns, cudaStream_t stream) {
 // faster than apart on both cards.
 inline constexpr int kVecJobsBlocksPerSm = 10;
 
-// One launch of products [begin, end) of `args`: past the resident blocks each keeps its share of
-// them, at least one block.
-template <ggml_type type, int T, int KS, bool Cooperative>
+// One launch of products [begin, end) of `args`, each warp `Rows` rows: past the resident blocks
+// each keeps its share of them, at least one block.
+template <ggml_type type, int T, int KS, bool Cooperative, int Rows>
 void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, jobs_kernel<type, T, KS, Cooperative>,
-                                                            kVecWarps * 32, 0),
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                  &blocks, jobs_kernel<type, T, KS, Cooperative, Rows>, kVecWarps * 32, 0),
               "vector occupancy");
         return std::max(blocks, 1);
     }();
-    constexpr int per_block = kVecWarps * 2;
+    constexpr int per_block = kVecWarps * Rows;
     const int cap           = resident * device_facts().sm_count;
     VecJobs part{};
     part.count = end - begin;
@@ -1123,29 +1128,52 @@ void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t str
         part.first[i + 1] = part.first[i] + blocks;
     }
     ninfer::pdl::launch_arch(part.first[part.count], kVecWarps * 32, 0, stream,
-                             jobs_kernel<type, T, KS, Cooperative>, part);
+                             jobs_kernel<type, T, KS, Cooperative, Rows>, part);
     check(cudaGetLastError(), "vector products launch");
 }
 
 // Consecutive products share a launch while their blocks fit kVecJobsBlocksPerSm per SM; a
-// product left alone takes the one-product kernel.
+// product left alone takes the one-product kernel. At three columns a launch takes four rows a warp
+// where that takes in products that two rows would leave out and the products then need fewer
+// launches: products that share a launch ran faster than apart, and four rows a little slower than
+// two (Qwen4-35B-A3B's automatic MTP, Q5_K q/k/v beside z: on an RTX 3090 grouped, on an RTX 5090
+// grouped already). Every row's sum keeps its bits at any count.
 template <ggml_type type, int T, int KS, bool Cooperative>
 void jobs_launch(const VecJobs& args, cudaStream_t stream) {
-    constexpr int per_block = kVecWarps * 2;
-    const int budget        = kVecJobsBlocksPerSm * device_facts().sm_count;
-    for (int begin = 0; begin < args.count;) {
-        int end    = begin + 1;
-        int blocks = (args.job[begin].rows + per_block - 1) / per_block;
+    const int budget = kVecJobsBlocksPerSm * device_facts().sm_count;
+    // The end of the launch from `begin` at `rows` rows a warp.
+    const auto group_end = [&](int begin, int rows) {
+        const int per_block = kVecWarps * rows;
+        int end             = begin + 1;
+        int blocks          = (args.job[begin].rows + per_block - 1) / per_block;
         while (end < args.count) {
             const int more = (args.job[end].rows + per_block - 1) / per_block;
             if (blocks + more > budget) { break; }
             blocks += more;
             ++end;
         }
+        return end;
+    };
+    // The launches of two rows a warp from `begin` on.
+    const auto launches = [&](int begin) {
+        int count = 0;
+        for (; begin < args.count; begin = group_end(begin, 2)) { ++count; }
+        return count;
+    };
+    for (int begin = 0; begin < args.count;) {
+        const int end = group_end(begin, 2);
+        if constexpr (T == 3) {
+            const int wide = end < args.count ? group_end(begin, 4) : end;
+            if (wide > end && launches(wide) < launches(end)) {
+                jobs_launch_range<type, T, KS, Cooperative, 4>(args, begin, wide, stream);
+                begin = wide;
+                continue;
+            }
+        }
         if (end - begin == 1) {
             launch<type, T, false, KS, Cooperative>(args.job[begin], stream);
         } else {
-            jobs_launch_range<type, T, KS, Cooperative>(args, begin, end, stream);
+            jobs_launch_range<type, T, KS, Cooperative, 2>(args, begin, end, stream);
         }
         begin = end;
     }
