@@ -160,7 +160,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(speculative, 7, "Gemma 4");
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Gemma 4");
     if (!mtp && !block && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
         throw std::invalid_argument(
             "--adaptive-mtp requires --spec mtp, dflash, dspark or dspine");

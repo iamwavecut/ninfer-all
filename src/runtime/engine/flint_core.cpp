@@ -110,7 +110,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(speculative, 7, "Flint");
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Flint");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Flint verifies 1 to 7 drafts a round (--draft-tokens)");
     }

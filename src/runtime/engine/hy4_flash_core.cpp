@@ -109,8 +109,10 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("Hy4-Flash drafts by context lookup (--lookup-ngram)");
     }
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
-    // seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(speculative, 7, "Hy4-Flash");
+    // seven drafts; three by default, as on the other families with experts in many layers whose
+    // wider default is unmeasured.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
     if (speculative.draft_tokens != 0) {
         throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
                                     "lookup's rounds take --lookup-draft-tokens");
