@@ -541,10 +541,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
-    if (const auto& overlay = model->vision_overlay()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: Vision tower in pinned host memory (overlay, %.0f MiB staging)",
-                           family.c_str(), double(overlay->staging_bytes) / 1048576.0);
+    if (model->vision_overlay()) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "%s: Vision tower in pinned host memory, streamed through a %.0f MiB window of the "
+            "first device's workspace (items up to %u merged tokens)",
+            family.c_str(), double(instance->executor->memory().vision_window_bytes) / 1048576.0,
+            static_cast<unsigned>(options.vision_max_merged_tokens));
     }
     if (const auto& loop = model->config().loop) {
         std::string contrast;
