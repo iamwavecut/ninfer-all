@@ -449,7 +449,8 @@ grammars included), keeping drafts while they equal the draw; the first differen
 after the last draft, is the target's own draw. The output is therefore the one plain decoding
 gives. `--adaptive-mtp` lets the round width follow each request's draft survival, and
 `--lookup-ngram N` proposes what followed the last N tokens' earlier occurrence instead of the
-assistant's guess when there is one.
+assistant's guess when there is one, up to `--lookup-draft-tokens` drafts (7 by default and at most)
+whatever the assistant's rounds draft.
 
 A [DSpine](maintainer/dspine.md) drafter trained for this model can take the assistant's place:
 `--spec dspine --draft-model PATH --draft-tokens N` (1 to 7) loads it, and the assistant stays

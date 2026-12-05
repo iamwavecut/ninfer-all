@@ -184,8 +184,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](serving.md#adaptive-mtp)). The target keeps a draft only while it equals the token
-  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, 1 to 7
-  drafts, 3 by default) also drafts, and so does a [DSpine](maintainer/dspine.md) drafter trained
+  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, up to
+  `--lookup-draft-tokens` drafts, 7 by default and at most) also drafts, and so does a [DSpine](maintainer/dspine.md) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and
   sampled. incoai's [DFlash2 drafter](maintainer/dflash.md#inkling-2) (an artifact's optional
