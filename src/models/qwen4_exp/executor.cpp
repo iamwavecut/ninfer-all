@@ -2830,8 +2830,11 @@ struct Executor::Impl {
         const DeviceSpan window       = arena.alloc_bytes(bytes);
         auto* const base              = static_cast<std::byte*>(window.data);
         const std::size_t staging     = bytes - plan.capacity_bytes;
-        // The uploads and the encode end before the window returns to the workspace, an
+        // The window's first uploads go out on the transfer stream at once: a pass still queued
+        // on the compute stream, another prompt's chunk among them, finishes with the workspace
+        // first. The uploads and the encode end before the window returns to the workspace, an
         // exception's included; the weight stream's events go after them.
+        CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
         std::optional<qwen3_5::execution::VisionWeightStream> weights;
         struct Drain {
             cudaStream_t compute, transfer;
