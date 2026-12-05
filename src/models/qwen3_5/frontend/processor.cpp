@@ -1267,8 +1267,9 @@ void enforce_media_resource_limits(const PreprocessStats& stats, const Processor
     if (bytes > options.max_patch_bytes) {
         throw ProcessorError(
             ProcessorErrorKind::BudgetExceeded,
-            "the prompt's prepared media (" + std::to_string((bytes + (1ULL << 20) - 1) >> 20) +
-                " MiB) exceed the media live-byte capacity (--media-live-mib " +
+            "the prompt's prepared media reach " +
+                std::to_string((bytes + (1ULL << 20) - 1) >> 20) +
+                " MiB, past the media live-byte capacity (--media-live-mib " +
                 std::to_string(options.max_patch_bytes >> 20) + ")");
     }
 }

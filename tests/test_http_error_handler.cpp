@@ -25,7 +25,7 @@ int main() {
 
     const ninfer::serve::ApiError media_budget = ninfer::serve::request_error_to_api_error(
         ninfer::RequestError(ninfer::RequestErrorKind::MediaBudgetExceeded,
-                             "the prompt's prepared media (2100 MiB) exceed the media "
+                             "the prompt's prepared media reach 2100 MiB, past the media "
                              "live-byte capacity (--media-live-mib 2048)"));
     failures += check(media_budget.status == 400 && media_budget.code == "media_budget_exceeded",
                       "media resource rejection did not map to HTTP 400");
