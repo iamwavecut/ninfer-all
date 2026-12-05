@@ -88,37 +88,47 @@ struct MediaCacheFlight {
     bool done         = false;
 };
 
+// Requests preparing media hold the most patch bytes each may reference at once, together at most
+// the live-byte capacity, so that every one of them can finish however the others fill the account.
+// They take their bytes in arrival order: a request that needs more waits at the head, not behind
+// a stream of smaller ones.
 struct MediaPreparationGate {
-    explicit MediaPreparationGate(std::size_t maximum_) : maximum(maximum_) {}
+    explicit MediaPreparationGate(std::size_t capacity_) : capacity(capacity_) {}
 
     std::mutex mutex;
     std::condition_variable changed;
-    const std::size_t maximum;
-    std::size_t active = 0;
+    const std::size_t capacity;
+    std::size_t held = 0;
+    std::list<std::uint64_t> waiting;
+    std::uint64_t next_ticket = 0;
 };
 
-MediaPreparationPermit::MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate) noexcept
-    : gate_(std::move(gate)) {}
+MediaPreparationPermit::MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate,
+                                               std::size_t bytes) noexcept
+    : gate_(std::move(gate)), bytes_(bytes) {}
 
 void MediaPreparationPermit::release() noexcept {
     if (!gate_) { return; }
     {
         std::lock_guard lock(gate_->mutex);
-        if (gate_->active == 0) { std::terminate(); }
-        --gate_->active;
+        if (gate_->held < bytes_) { std::terminate(); }
+        gate_->held -= bytes_;
     }
-    gate_->changed.notify_one();
+    gate_->changed.notify_all();
     gate_.reset();
+    bytes_ = 0;
 }
 
 MediaPreparationPermit::~MediaPreparationPermit() { release(); }
 
-MediaPreparationPermit::MediaPreparationPermit(MediaPreparationPermit&&) noexcept = default;
+MediaPreparationPermit::MediaPreparationPermit(MediaPreparationPermit&& other) noexcept
+    : gate_(std::move(other.gate_)), bytes_(std::exchange(other.bytes_, 0)) {}
 
 MediaPreparationPermit& MediaPreparationPermit::operator=(MediaPreparationPermit&& other) noexcept {
     if (this == &other) { return *this; }
     release();
-    gate_ = std::move(other.gate_);
+    gate_  = std::move(other.gate_);
+    bytes_ = std::exchange(other.bytes_, 0);
     return *this;
 }
 
@@ -172,13 +182,10 @@ struct MediaPreprocessCache::Impl {
     };
 
     Impl(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
-         std::uint32_t requested_threads, std::size_t maximum_request_bytes)
+         std::uint32_t requested_threads)
         : threads(resolve_threads(requested_threads)),
           state(std::make_shared<State>(capacity_bytes, live_capacity_bytes)),
-          request_gate(std::make_shared<MediaPreparationGate>(
-              maximum_request_bytes == 0
-                  ? 1
-                  : std::max<std::size_t>(1, live_capacity_bytes / maximum_request_bytes))),
+          request_gate(std::make_shared<MediaPreparationGate>(live_capacity_bytes)),
           workers(std::make_shared<HostWorkerPool>(threads,
                                                    std::max<std::size_t>(64, threads * 8ULL))) {
         if (live_capacity_bytes == 0) {
@@ -186,10 +193,6 @@ struct MediaPreprocessCache::Impl {
         }
         if (threads == 0 || threads > 64) {
             throw std::invalid_argument("media preprocessing threads must be in [1,64]");
-        }
-        if (maximum_request_bytes > live_capacity_bytes) {
-            throw std::invalid_argument(
-                "maximum request media payload exceeds media live-byte capacity");
         }
     }
 
@@ -246,10 +249,8 @@ struct MediaPreprocessCache::Impl {
 
 MediaPreprocessCache::MediaPreprocessCache(std::size_t capacity_bytes,
                                            std::size_t live_capacity_bytes,
-                                           std::uint32_t preprocess_threads,
-                                           std::size_t maximum_request_bytes)
-    : impl_(std::make_unique<Impl>(capacity_bytes, live_capacity_bytes, preprocess_threads,
-                                   maximum_request_bytes)) {}
+                                           std::uint32_t preprocess_threads)
+    : impl_(std::make_unique<Impl>(capacity_bytes, live_capacity_bytes, preprocess_threads)) {}
 
 MediaPreprocessCache::~MediaPreprocessCache() = default;
 
@@ -258,16 +259,33 @@ MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationCo
     return impl_->allocate_payload(elements, control);
 }
 
-MediaPreparationPermit
-MediaPreprocessCache::acquire_request(const PreparationControl& control) const {
+MediaPreparationPermit MediaPreprocessCache::acquire_request(const PreparationControl& control,
+                                                             std::size_t bytes) const {
+    check_preparation_control(control);
+    MediaPreparationGate& gate = *impl_->request_gate;
+    bytes                      = std::min(bytes, gate.capacity);
+    std::unique_lock lock(gate.mutex);
+    const auto turn = gate.waiting.insert(gate.waiting.end(), gate.next_ticket++);
     for (;;) {
-        check_preparation_control(control);
-        std::unique_lock lock(impl_->request_gate->mutex);
-        if (impl_->request_gate->active < impl_->request_gate->maximum) {
-            ++impl_->request_gate->active;
-            return MediaPreparationPermit(impl_->request_gate);
+        if (gate.waiting.begin() == turn && gate.held + bytes <= gate.capacity) {
+            gate.waiting.erase(turn);
+            gate.held += bytes;
+            lock.unlock();
+            gate.changed.notify_all();
+            return MediaPreparationPermit(impl_->request_gate, bytes);
         }
-        impl_->request_gate->changed.wait_for(lock, std::chrono::milliseconds(10));
+        gate.changed.wait_for(lock, std::chrono::milliseconds(10));
+        lock.unlock();
+        try {
+            check_preparation_control(control);
+        } catch (...) {
+            lock.lock();
+            gate.waiting.erase(turn);
+            lock.unlock();
+            gate.changed.notify_all();
+            throw;
+        }
+        lock.lock();
     }
 }
 

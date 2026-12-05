@@ -2536,6 +2536,101 @@ int test_multimodal_prompt_over_removed_32k_cap(const Frontend& frontend) {
     return failures;
 }
 
+ninfer::PromptInput repeated_image_input(const std::vector<std::uint8_t>& bytes, std::size_t count) {
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    for (std::size_t index = 0; index < count; ++index) {
+        ninfer::OwnedMedia media;
+        media.kind        = ninfer::MediaKind::Image;
+        media.bytes       = bytes;
+        media.media_type  = "image/x-portable-pixmap";
+        media.source_name = "repeated-" + std::to_string(index) + ".ppm";
+        message.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Media, .text = {}, .media = std::move(media)});
+    }
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    return input;
+}
+
+template <typename Callable>
+bool throws_media_budget(Callable&& callable) {
+    try {
+        callable();
+    } catch (const ninfer::RequestError& error) {
+        return error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded;
+    }
+    return false;
+}
+
+// A prompt's media are bounded by its context and the media live-byte capacity, not by a fixed
+// merged-token envelope (#639): eleven images of 3,072 merged tokens (33,792 in all, 36 MiB of
+// patches each) prepare, and past --media-live-mib the same images are a media budget refusal.
+int test_prompt_media_past_32k_merged_tokens() {
+    const std::vector<std::uint8_t> bytes = block_ppm(2048, 1536, 113);
+    const Frontend frontend               = make_frontend(resources());
+    const auto prepared                   = frontend.prepare(repeated_image_input(bytes, 11));
+    const auto& data                      = FrontendFactory::inspect(prepared);
+    int failures = check(data.prepare.vision_tokens == 11 * 3'072 && data.vision_items.size() == 11,
+                         "a prompt over 32,768 merged media tokens was refused");
+
+    FrontendOptions tight;
+    tight.vision_enabled   = true;
+    tight.max_context      = std::numeric_limits<std::uint32_t>::max();
+    tight.media_live_bytes = 240ULL << 20;
+    const Frontend tight_frontend = make_frontend(resources(), tight);
+    failures += check(FrontendFactory::inspect(tight_frontend.prepare(repeated_image_input(bytes, 6)))
+                              .vision_items.size() == 6,
+                      "six images (216 MiB of patches) did not fit a 240 MiB live-byte capacity");
+    failures += check(throws_media_budget(
+                          [&] { (void)tight_frontend.prepare(repeated_image_input(bytes, 7)); }),
+                      "seven images (252 MiB of patches) were not refused at 240 MiB");
+
+    FrontendOptions below = tight;
+    below.media_live_bytes = 128ULL << 20;
+    bool refused           = false;
+    try {
+        (void)make_frontend(resources(), below);
+    } catch (const std::invalid_argument&) { refused = true; }
+    failures += check(refused, "a live-byte capacity below one 16,384-token item was accepted");
+    return failures;
+}
+
+// Requests preparing media hold their bytes of the live-byte capacity in arrival order: one that
+// does not fit beside the held bytes waits until they are released, and one larger than the
+// capacity takes all of it.
+template <typename Callable>
+bool expires_waiting(Callable&& callable) {
+    try {
+        callable();
+    } catch (const ninfer::RequestError& error) {
+        return error.kind() == ninfer::RequestErrorKind::QueueTimeout;
+    }
+    return false;
+}
+
+int test_media_preparation_gate_holds_bytes() {
+    const fi::MediaPreprocessCache cache(0, 4ULL << 20, 1);
+    const auto soon = [] {
+        return ninfer::PreparationControl{.deadline = std::chrono::steady_clock::now() +
+                                                      std::chrono::milliseconds(50)};
+    };
+    auto first   = cache.acquire_request(soon(), 3ULL << 20);
+    auto beside  = cache.acquire_request(soon(), 1ULL << 20);
+    int failures = check(expires_waiting([&] { (void)cache.acquire_request(soon(), 2ULL << 20); }),
+                         "a request was admitted past the held media bytes");
+    first.reset();
+    auto second = cache.acquire_request(soon(), 2ULL << 20);
+    beside.reset();
+    second.reset();
+    auto whole = cache.acquire_request(soon(), 64ULL << 20);
+    failures += check(expires_waiting([&] { (void)cache.acquire_request(soon(), 1); }),
+                      "a request was admitted beside one holding the whole capacity");
+    whole.reset();
+    auto last = cache.acquire_request(soon(), 1);
+    return failures;
+}
+
 int test_attention_pairs_are_diagnostic(const Frontend& frontend) {
     constexpr std::uint64_t kRemovedAttentionPairLimit = 128ULL * 1024ULL * 1024ULL;
     const auto prepared =
@@ -5150,6 +5245,8 @@ int main() {
     failures += test_progress_anchors();
     failures += test_media_admission_uses_aggregate_resources(frontend);
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
+    failures += test_prompt_media_past_32k_merged_tokens();
+    failures += test_media_preparation_gate_holds_bytes();
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_low_image_detail(frontend);
     failures += test_read_continuation(frontend);

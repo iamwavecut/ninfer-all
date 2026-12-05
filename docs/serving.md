@@ -1739,10 +1739,12 @@ in Matroska and TIFF. The Windows archives decode through the FFmpeg DLLs they s
 vcpkg and have a different set of formats; PNG images decode without FFmpeg there.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
-media-token expansion, the result must fit Engine `--max-context`. The current Vision runtime also
-has a 32,768 merged-token envelope (131,072 raw patches); the effective Vision limit is therefore
-`min(--max-context, 32768)`. There is no fixed image/video item-count limit: item count is admitted
-through aggregate source-byte, decoded-pixel, raw-patch, Vision-token, and live-memory budgets.
+media-token expansion, the result must fit Engine `--max-context`. The Vision tower encodes a
+prompt's items one at a time, so their merged tokens together are bounded only by the context;
+`--vision-max-merged` bounds one item. A prompt's prepared patches all stay referenced until its
+tower has run, so together they take at most `--media-live-mib` (2 GiB holds about 170,000 merged
+Qwen tokens). There is no fixed image/video item-count limit: item count is admitted through
+aggregate source-byte, decoded-pixel, context and live-memory budgets.
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
 pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media
@@ -1750,12 +1752,13 @@ in later requests reuses the exact immutable BF16 patch input; concurrent identi
 single-flight build. `--media-cache-mib` bounds LRU-retained payloads, while
 `--media-live-mib` bounds every cache-, request-, or runtime-referenced payload. Cache eviction does
 not invalidate a request reference, and live bytes are returned only when the final reference is
-released. A request-level preparation gate derived from the live limit prevents concurrent partial
-builds from deadlocking the memory account.
+released. Requests preparing media hold, in arrival order, the most patch bytes their parts may take
+(each image at its resize bound, each video at one item's), together at most `--media-live-mib`, so
+concurrent partial builds cannot deadlock the memory account.
 
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
-the prepared token count and configured context ceiling. A media preprocessing resource rejection
-returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
+the prepared token count and configured context ceiling. A media preprocessing resource rejection,
+such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
 body that exceeds `--max-request-mib` before JSON parsing; it is not used for model-context or media
 resource errors.
 
@@ -2777,7 +2780,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
 | `--media-cache-mib N` | LRU-retained prepared BF16 media payloads; `0` disables retention | `1024` |
 | `--media-urls SIZE` | fetch the HTTP(S) image and video URLs of requests, each up to SIZE (`512K`, `20M`, at most `256M`; [Media URLs](#media-urls)); `0` refuses them | `0` |
-| `--media-live-mib N` | all live prepared BF16 media payloads | `2048` |
+| `--media-live-mib N` | all live prepared BF16 media payloads, and so those of one request; holds at least one item of 16,384 merged tokens | `2048` |
 | `--media-preprocess-threads N` | bounded media preprocessing workers; `0` selects at most 16 from host concurrency | `0` |
 | `--request-log-jsonl FILE` | append full-precision server/request records | disabled |
 | `--request-log-max-mib N` | rotate the request log once it reaches N MiB: the file is renamed to `FILE.1`, older copies move up to `FILE.<keep>` and the oldest is dropped, and the new file starts with the `server_start` record; requires `--request-log-jsonl` | `0` (one unbounded file) |

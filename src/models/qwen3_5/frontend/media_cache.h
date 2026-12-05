@@ -39,9 +39,10 @@ public:
     void reset() noexcept { release(); }
 
 private:
-    explicit MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate) noexcept;
+    MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate, std::size_t bytes) noexcept;
     void release() noexcept;
     std::shared_ptr<MediaPreparationGate> gate_;
+    std::size_t bytes_ = 0;
 
     friend class MediaPreprocessCache;
 };
@@ -89,8 +90,7 @@ public:
     using Builder = std::function<PreparedMedia()>;
 
     MediaPreprocessCache(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
-                         std::uint32_t preprocess_threads  = 0,
-                         std::size_t maximum_request_bytes = 0);
+                         std::uint32_t preprocess_threads = 0);
     ~MediaPreprocessCache();
 
     MediaPreprocessCache(const MediaPreprocessCache&)            = delete;
@@ -99,7 +99,10 @@ public:
     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control);
 
-    [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control) const;
+    // Waits, in arrival order, until a request may hold `bytes` of prepared patches (at most the
+    // live-byte capacity) beside the requests already preparing.
+    [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control,
+                                                         std::size_t bytes) const;
 
     [[nodiscard]] PendingMedia begin_prepare(const MediaCacheKey& key,
                                              const PreparationControl& control, Builder builder);

@@ -120,6 +120,13 @@ struct MediaItem {
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 
+// One round of a prompt's media (Executor::set_media): the items it encoded, and the prompt
+// position up to which their embeddings let the prompt prefill.
+struct MediaRound {
+    std::size_t encoded = 0;
+    std::uint32_t ready = 0;
+};
+
 // One sequence's prompt tokens in a packed prompt span (Executor::forward_pieces).
 struct PromptPiece {
     std::uint32_t sequence = 0;
@@ -327,13 +334,16 @@ public:
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'
     // merged embeddings in place of the token embedding; items wholly inside that prefix are not
-    // encoded again, and the merged-token limit counts the others. `rope_positions` holds the
-    // prompt's three RoPE position axes, axis-major [3, tokens]; every later position rotates at
-    // its index plus `rope_delta`. The embeddings are kept until another sequence's media replace
-    // them, so the prompt must be prefilled before that. Returns the items encoded, once the tower
-    // has run.
-    std::size_t set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+    // encoded again. One round encodes the next items in order as far as the merged-token limit
+    // holds them; `ready` is the prompt's end once no item is left, else the token before the
+    // first one left (its vision start, so that no pass or draft reads its embeddings), and the
+    // prompt prefills to `ready` before the next round encodes from there. `rope_positions` holds
+    // the prompt's three RoPE position axes, axis-major [3, tokens]; every later position rotates
+    // at its index plus `rope_delta`. The embeddings are kept until another round or sequence's
+    // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
+    // tower has run.
+    MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an

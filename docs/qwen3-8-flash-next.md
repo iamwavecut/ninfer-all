@@ -822,8 +822,10 @@ chunk, and their merged embeddings replace those tokens' embeddings. A media pro
 positions on the three RoPE axes the frontend computes (text positions on all three, then each
 later token at its index plus the prompt's offset); it prefills in a pass of its own. The context
 cache keeps media prompts as it keeps text ones: the next turn of a conversation with images
-resumes past them, and the tower encodes only the media after the resumed prefix, whose merged
-tokens are what `--vision-max-merged` limits. The MTP block follows media prompts too, so their
+resumes past them, and the tower encodes only the media after the resumed prefix. It encodes them
+in rounds of as many items as `--vision-max-merged` merged tokens hold (one item at least): the
+prompt prefills to the vision start of the first item left, then the next round encodes from
+there, so a prompt's media are bounded by the context, not by that limit. The MTP block follows media prompts too, so their
 requests draft: the cell before a media token takes that token's merged embedding, and the cells
 rotate at the target's positions, on the three axes over media.
 
