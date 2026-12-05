@@ -1016,8 +1016,9 @@ not.
 - A layer's projections of one input run together: the GGUF ones quantize the input to q8_1 once,
   and the BF16 ones that a call of up to eight tokens runs as vector products (a Gated DeltaNet
   layer's `a` and `b`) share one launch. The router's top-10 selection for up to eight tokens runs
-  in its logits launch, in the CTA that finishes last. Each product and selection keeps the bits of
-  its own launch.
+  in its logits launch, in the CTA that finishes last: each lane sorts its logits once (sixteen of
+  512 experts, eight of 256) and the ten rounds take the lanes' sorted heads ([measurements](qwen4-35b-a3b.md#speed-on-an-rtx-3090)).
+  Each product and selection keeps the bits of its own launch.
 - The 512-expert MoE groups each layer's (token, expert) pairs by expert on the GPU and runs one
   pass over each selected expert's rows for all of its tokens, through device tables of expert base
   pointers: an expert is read wherever the table points, in device memory, a cache slot or the

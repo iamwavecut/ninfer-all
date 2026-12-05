@@ -2,8 +2,8 @@
 // Two steps: the E + 1 logits (the experts and the shared gate) as a GEMV with one warp per row
 // and the router streamed in 16-byte vectors by every CTA of the device (or, for a BF16 input of
 // more than eight tokens, as cuBLAS tensor-core GEMMs with FP32 accumulation), then one warp per
-// token taking top-k rounds of an arg-max over its logits that prefers the lower index on ties
-// (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
+// token whose lanes sort their logits once and take top-k rounds of the lanes' best heads,
+// preferring the lower index on ties (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
 // second step in the GEMV's last CTA instead of a launch of its own, with the same code. On
 // Blackwell code a call of up to four tokens stages its inputs in shared memory. A low-rank logit
 // update joins each expert logit as the GEMV stores it, or in a launch of its own after the GEMMs.
@@ -51,9 +51,8 @@ using MoeA3B    = Geometry<2048, 8>;
 // RTX 5090 staging took 1.2 us off the GEMV's 5.5 at one token and added 0.5 us at eight. Ampere
 // code reads them from L2 at every width: on an RTX 3090 staging added 0.45-1.1 us at one to four.
 constexpr int kStagedTokens = 4;
-// The selection: one warp per token, sixteen logits per lane.
-constexpr int kSelectWarps   = 4;
-constexpr int kLogitsPerLane = kMaxExperts / 32;
+// The selection: one warp per token, eight logits per lane up to 256 experts, else sixteen.
+constexpr int kSelectWarps = 4;
 
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
@@ -85,118 +84,174 @@ __device__ __forceinline__ void load_input(const Input* p, float (&out)[8]) {
     }
 }
 
-// The better of two (logit, expert) candidates: the larger logit, the lower expert on a tie.
-__device__ __forceinline__ bool better(float value, int index, float other, int other_index) {
-    return value > other || (value == other && index < other_index);
-}
-
 // A logit as an unsigned key in the logits' order, both zeros one key (they tie in `better`).
 __device__ __forceinline__ unsigned int order_key(float value) {
     const unsigned int u = __float_as_uint(value == 0.0f ? 0.0f : value);
     return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
 }
 
-// Token t's selection from its logits `row` (the E experts, then the shared gate), by one warp.
-// The loads bypass L1: in the GEMV's last CTA, other CTAs wrote the row.
+// The logit of an ordered key: order_key's inverse, both zeros coming back as +0.
+__device__ __forceinline__ float key_value(unsigned int key) {
+    return __uint_as_float((key & 0x80000000u) != 0 ? (key & 0x7fffffffu) : ~key);
+}
+
+// The warp's best of the lanes' (key, expert) heads: the largest key, then the lowest expert
+// holding it.
+__device__ __forceinline__ void warp_best(unsigned int key, int index, unsigned int& top,
+                                          int& win) {
+#if __CUDA_ARCH__ >= 800
+    top = __reduce_max_sync(0xffffffffu, key);
+    win = int(__reduce_min_sync(0xffffffffu, key == top ? unsigned(index) : 0xffffffffu));
+#else
+    top = key;
+    win = index;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const unsigned int other = __shfl_xor_sync(0xffffffffu, top, offset);
+        const int other_index    = __shfl_xor_sync(0xffffffffu, win, offset);
+        if (other > top || (other == top && other_index < win)) {
+            top = other;
+            win = other_index;
+        }
+    }
+#endif
+}
+
+// One pass of the lane's odd-even transposition sort: pairs (First, First + 1), (First + 2, ...),
+// the strictly larger key moved forward.
+template <int First, int PerLane>
+__device__ __forceinline__ void exchange_pairs(unsigned int (&key)[PerLane], int (&index)[PerLane]) {
+#pragma unroll
+    for (int i = First; i + 1 < PerLane; i += 2) {
+        if (key[i + 1] > key[i]) {
+            const unsigned int k = key[i];
+            const int j          = index[i];
+            key[i]               = key[i + 1];
+            index[i]             = index[i + 1];
+            key[i + 1]           = k;
+            index[i + 1]         = j;
+        }
+    }
+}
+
+// Token t's selection from its logits `row` (the E experts, then the shared gate), by one warp
+// whose lanes hold PerLane logits each (32 * PerLane >= E). The loads bypass L1: in the GEMV's
+// last CTA, other CTAs wrote the row.
 // With `held` (the route bias), the selection ranks p = softmax(logits) plus held.bias for each
 // held expert, and `chosen` takes the chosen experts' logits back for their weights.
-template <class G>
+template <class G, int PerLane>
 __device__ __forceinline__ void select_token(const float* __restrict__ row, int experts, int t,
                                              int lane, int* __restrict__ ids,
                                              float* __restrict__ weights,
                                              float* __restrict__ shared,
                                              const ExpertRouteBias& held) {
     // Lane l holds experts l, l + 32, ...: ascending within a lane.
-    float values[kLogitsPerLane];
+    float values[PerLane];
 #pragma unroll
-    for (int i = 0; i < kLogitsPerLane; ++i) {
+    for (int i = 0; i < PerLane; ++i) {
         const int e = lane + 32 * i;
         values[i]   = e < experts ? route_order(__ldcg(row + e)) : -INFINITY;
     }
     if (held.enabled()) {
         float top = -INFINITY;
 #pragma unroll
-        for (int i = 0; i < kLogitsPerLane; ++i) { top = fmaxf(top, values[i]); }
+        for (int i = 0; i < PerLane; ++i) { top = fmaxf(top, values[i]); }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
         }
         float sum = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kLogitsPerLane; ++i) {
+        for (int i = 0; i < PerLane; ++i) {
             if (lane + 32 * i < experts) { sum += __expf(values[i] - top); }
         }
         sum = warp_sum(sum);
 #pragma unroll
-        for (int i = 0; i < kLogitsPerLane; ++i) {
+        for (int i = 0; i < PerLane; ++i) {
             const int e = lane + 32 * i;
             if (e < experts) {
                 values[i] = __expf(values[i] - top) / sum + expert_route_bonus(held, e);
             }
         }
     }
-    float chosen[G::kTopK];
-    int chosen_index[G::kTopK];
+    // The lane's (key, expert) pairs, sorted once: an odd-even transposition sort that moves only
+    // a strictly larger key forward, so equal keys keep the lower expert first. Past the experts,
+    // key 0 sorts below every score and an index past every expert marks the lane.
+    unsigned int key[PerLane];
+    int index[PerLane];
 #pragma unroll
+    for (int i = 0; i < PerLane; ++i) {
+        const int e = lane + 32 * i;
+        key[i]      = e < experts ? order_key(values[i]) : 0u;
+        index[i]    = e < experts ? e : kMaxExperts + lane;
+    }
+#pragma unroll 1
+    for (int pass = 0; pass < PerLane; pass += 2) {
+        exchange_pairs<0>(key, index);
+        exchange_pairs<1>(key, index);
+    }
+    // Lane k keeps the k-th choice. Each round takes the warp's best head and its lane drops it; a
+    // lane wins at most top-k rounds, so only its first top-k pairs ever reach the head. The sort's
+    // passes and the rounds stay loops: in a Qwen4-35B-A3B decode step on an RTX 3090 the fused
+    // launch took 7.8 us with them, 9.2 with both unrolled and 11.9 with unrolled rounds of an
+    // arg-max over sixteen logits a lane, while the loops and the unrolled sort ran equally fast
+    // in launches measured alone.
+    constexpr int kHeads = PerLane < G::kTopK ? PerLane : G::kTopK;
+    unsigned int mine = 0u;
+    int mine_index    = 0;
+#pragma unroll 1
     for (int k = 0; k < G::kTopK; ++k) {
-        float best = -INFINITY;
-        int slot   = 0;
-#pragma unroll
-        for (int i = 0; i < kLogitsPerLane; ++i) {
-            if (values[i] > best) {
-                best = values[i];
-                slot = i;
-            }
+        unsigned int top;
+        int win;
+        warp_best(key[0], index[0], top, win);
+        if (lane == k) {
+            mine       = top;
+            mine_index = win;
         }
-        // A lane with nothing left offers an index past every expert.
-        int index = best == -INFINITY ? kMaxExperts + lane : lane + 32 * slot;
-#if __CUDA_ARCH__ >= 800
-        // The warp's best by two reductions: the largest key, then the lowest index holding it;
-        // the value comes from the lane that offered it (index % 32), as the butterfly carries it.
-        const unsigned int top = __reduce_max_sync(0xffffffffu, order_key(best));
-        index = int(__reduce_min_sync(0xffffffffu, order_key(best) == top ? unsigned(index)
-                                                                           : 0xffffffffu));
-        best  = __shfl_sync(0xffffffffu, best, index & 31);
-#else
+        if (index[0] == win) {
+#pragma unroll
+            for (int i = 0; i + 1 < kHeads; ++i) {
+                key[i]   = key[i + 1];
+                index[i] = index[i + 1];
+            }
+            key[kHeads - 1]   = 0u;
+            index[kHeads - 1] = kMaxExperts + lane;
+        }
+    }
+    if (lane == 0) { shared[t] = 1.0f / (1.0f + __expf(-__ldcg(row + experts))); }
+    // Renormalised softmax over the chosen experts: the full softmax's denominator cancels. Under a
+    // route bias, the chosen logits come back, relative to the largest of them. The sum adds the
+    // choices in order.
+    float chosen = key_value(mine);
+    float top    = __shfl_sync(0xffffffffu, chosen, 0);
+    if (held.enabled()) {
+        chosen = lane < G::kTopK ? route_order(__ldcg(row + mine_index)) : -INFINITY;
+        top    = chosen;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            const float other     = __shfl_xor_sync(0xffffffffu, best, offset);
-            const int other_index = __shfl_xor_sync(0xffffffffu, index, offset);
-            if (better(other, other_index, best, index)) {
-                best  = other;
-                index = other_index;
-            }
-        }
-#endif
-        chosen[k]       = best;
-        chosen_index[k] = index;
-        if (index == lane + 32 * slot) {
-#pragma unroll
-            for (int i = 0; i < kLogitsPerLane; ++i) {
-                if (i == slot) { values[i] = -INFINITY; }
-            }
+            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, offset));
         }
     }
-    if (lane != 0) { return; }
-    shared[t] = 1.0f / (1.0f + __expf(-__ldcg(row + experts)));
-    // Renormalised softmax over the chosen ten: the full softmax's denominator cancels. Under a
-    // route bias, relative to the largest chosen logit.
-    float top = chosen[0];
-    if (held.enabled()) {
+    const float e = __expf(chosen - top);
+    float sum     = 0.0f;
 #pragma unroll
-        for (int k = 0; k < G::kTopK; ++k) { chosen[k] = route_order(__ldcg(row + chosen_index[k])); }
-        top = chosen[0];
-#pragma unroll
-        for (int k = 1; k < G::kTopK; ++k) { top = fmaxf(top, chosen[k]); }
+    for (int k = 0; k < G::kTopK; ++k) { sum += __shfl_sync(0xffffffffu, e, k); }
+    if (lane < G::kTopK) {
+        ids[t * G::kTopK + lane]     = mine_index;
+        weights[t * G::kTopK + lane] = e / sum;
     }
-    float sum = 0.0f;
-    float e[G::kTopK];
-#pragma unroll
-    for (int k = 0; k < G::kTopK; ++k) { sum += (e[k] = __expf(chosen[k] - top)); }
-#pragma unroll
-    for (int k = 0; k < G::kTopK; ++k) {
-        ids[t * G::kTopK + k]     = chosen_index[k];
-        weights[t * G::kTopK + k] = e[k] / sum;
+}
+
+// select_token with eight logits a lane up to 256 experts, else sixteen.
+template <class G>
+__device__ __forceinline__ void select_any(const float* __restrict__ row, int experts, int t,
+                                           int lane, int* __restrict__ ids,
+                                           float* __restrict__ weights, float* __restrict__ shared,
+                                           const ExpertRouteBias& held) {
+    if (experts <= 256) {
+        select_token<G, 8>(row, experts, t, lane, ids, weights, shared, held);
+    } else {
+        select_token<G, kMaxExperts / 32>(row, experts, t, lane, ids, weights, shared, held);
     }
 }
 
@@ -242,8 +297,8 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
     const int t    = blockIdx.x * kSelectWarps + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (t >= tokens) { return; }
-    select_token<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane, ids,
-                    weights, shared, held);
+    select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t, lane, ids,
+                  weights, shared, held);
 }
 
 // logits[t, row] for rows 0..E (row E the shared gate), FP32 [E + 1, tokens]. With Select (one
@@ -335,8 +390,8 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         __syncthreads();
         if (!last) { return; }
         for (int t = threadIdx.x >> 5; t < count; t += kRowWarps) {
-            select_token<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
-                            lane, ids, weights, shared, held);
+            select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
+                          lane, ids, weights, shared, held);
         }
         if (threadIdx.x == 0) { *done = 0; }
     }
