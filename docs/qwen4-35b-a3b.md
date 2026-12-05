@@ -281,8 +281,9 @@ With host experts the engine drafts three tokens a round and keeps 2.67 GiB (UD-
 at 126.6 and 109.5 tok/s, so drafting gained 20% and 3.6% on prose, 41% and 20% on code. Every run
 with drafts wrote the tokens of the same run without them. The host-expert rows and the five prompts
 below were measured before the narrower unrolling of the experts' gate and up rows (the second item
-below), which made UD-IQ4_XS's automatic drafting 3.8% faster on code, and UD-IQ1_S's row before the
-last item below. The first build decoded
+below), which made UD-IQ4_XS's automatic drafting 3.8% faster on code, UD-IQ1_S's row before the
+side-stream preparation (the fifth item below), and every row before the router's sorted selection
+(the last item below). The first build decoded
 UD-IQ4_XS at 147.1 tok/s without drafts and 192.7 with three drafts through the whole head
 (`--spec mtp --draft-tokens 3`), UD-IQ1_S at 161.8 and 211.6, on the same card and code prompt.
 Five more of the repository's prompts (`scenario_translation_markdown`, `text_code_review`,
@@ -326,6 +327,18 @@ and on disk alike.
   drafting kept its speed (109.4-111.3 against 109.6-112.1 on code in five alternating passes,
   103.1-103.5 against 103.0-103.9 on prose). The n-gram table held in RAM (`--ngram-residency ram`)
   still drafts 2.5% faster (247.3-247.5 and 207.1-207.2).
+- The router's selection, which a decode call runs in the last CTA of its logits launch, sorts each
+  lane's logits once (eight a lane here, sixteen for Qwen3.8-Flash-Next's 512 experts) and takes
+  its rounds from the lanes' sorted heads, with the sort's passes and the rounds as loops. On
+  another RTX 3090 (its default limit of 420 W, driver 620.70.06, 2026-12-05) a decode step's
+  router launch took 7.8 µs instead of 11.9, and UD-IQ4_XS (two passes each) decoded 169.9-170.1
+  tok/s without drafts instead of 165.8-166.3, with automatic drafting 251.8-252.5 instead of
+  247.1-247.7 on code and 210.7-211.5 instead of 206.2-207.3 on greedy prose. Qwen3.8-Flash-Next's
+  Coder IQ1_M with host experts (one pass) decoded 80.4 and 85.5 tok/s without drafts on code and
+  prose instead of 78.4 and 83.9, 106.8 and 99.2 with three MTP drafts instead of 105.6 and 97.5,
+  and 119.1 and 113.6 with automatic drafting instead of 118.2 and 112.1. Every run wrote the
+  tokens of the build before. The same sort with its passes and rounds unrolled made the launch
+  9.2 µs and UD-IQ4_XS 168.0-168.7 tok/s without drafts.
 
 ### Prompt length
 
