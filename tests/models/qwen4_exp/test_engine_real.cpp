@@ -1174,7 +1174,11 @@ void vision_residency_test(const char* artifact) {
         divided && std::string_view(divided) == "1") {
         o.tensor_parallel = true;
     }
-    auto r = request(24);
+    std::uint32_t count = 24;
+    if (const char* tokens = std::getenv("NINFER_FLASH_NEXT_VISION_TOKENS")) {
+        count = static_cast<std::uint32_t>(std::stoul(tokens));
+    }
+    auto r = request(count);
     r.execution.logprobs = true;
     const std::vector<ninfer::PromptInput> prompts{
         images_prompt({gradient_ppm(512, 384, 0)},
@@ -1204,7 +1208,7 @@ void vision_residency_test(const char* artifact) {
                       << double(result.timings.overlay_staged_bytes) / 1048576.0
                       << " accepted=" << result.speculative.accepted_tokens << '/'
                       << result.speculative.drafted_tokens << '\n';
-            check(result.prompt.has_media && result.generated_token_ids.size() == 24,
+            check(result.prompt.has_media && result.generated_token_ids.size() == count,
                   "a media request completes");
             check((result.timings.overlay_windows > 0) == streamed,
                   "a request reports the items the streamed tower encoded");
