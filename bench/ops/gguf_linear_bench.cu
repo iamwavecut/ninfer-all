@@ -6,8 +6,8 @@
 // verification call does, and starts cold: a read of 256 MiB evicts L2 before each sample, as a
 // decode step reads each layer's weights from DRAM. Bytes are the weight's, read once.
 //
-// usage: ninfer_benches ninfer_gguf_linear_bench [--format ptq1_0|q4_0|...] [--tokens 1,2,4,8,16,32]
-//        [--shapes swiglu:17408x5120,linear:5120x17408,...]
+// usage: ninfer_benches ninfer_gguf_linear_bench [--format ptq1_0|q4_k|iq4_xs|...]
+//        [--tokens 1,2,4,8] [--shapes swiglu:17408x5120,linear:5120x17408,...]
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
@@ -41,11 +41,19 @@ using namespace ninfer;
 struct Format {
     const char* name;
     QType qtype;
-    int half_offset; // byte offset of the block's binary16 multiplier
+    int half_offset; // byte offset of the block's binary16 multiplier; -1: random bytes throughout
 };
 constexpr Format kFormats[] = {
-    {"ptq1_0", QType::GGUF_PTQ1_0, 26}, {"q2_0", QType::GGUF_Q2_0, 0},
-    {"q4_0", QType::GGUF_Q4_0, 0},      {"q8_0", QType::GGUF_Q8_0, 0},
+    {"ptq1_0", QType::GGUF_PTQ1_0, 26},  {"q2_0", QType::GGUF_Q2_0, 0},
+    {"q4_0", QType::GGUF_Q4_0, 0},       {"q5_0", QType::GGUF_Q5_0, 0},
+    {"q8_0", QType::GGUF_Q8_0, 0},       {"q2_k", QType::GGUF_Q2_K, 80},
+    {"q3_k", QType::GGUF_Q3_K, 108},     {"q4_k", QType::GGUF_Q4_K, 0},
+    {"q5_k", QType::GGUF_Q5_K, 0},       {"q6_k", QType::GGUF_Q6_K, 208},
+    {"iq1_s", QType::GGUF_IQ1_S, 0},     {"iq1_m", QType::GGUF_IQ1_M, -1},
+    {"iq2_xxs", QType::GGUF_IQ2_XXS, 0}, {"iq2_xs", QType::GGUF_IQ2_XS, 0},
+    {"iq2_s", QType::GGUF_IQ2_S, 0},     {"iq3_xxs", QType::GGUF_IQ3_XXS, 0},
+    {"iq3_s", QType::GGUF_IQ3_S, 0},     {"iq4_nl", QType::GGUF_IQ4_NL, 0},
+    {"iq4_xs", QType::GGUF_IQ4_XS, 0},   {"mxfp4", QType::GGUF_MXFP4, -1},
 };
 
 struct Shape {
@@ -80,7 +88,7 @@ DeviceBuffer random_blocks(const Format& f, std::int64_t rows, int k, std::mt199
         std::memcpy(host.data() + i, &w, 4);
     }
     std::uniform_real_distribution<float> scale(0.002f, 0.02f);
-    for (std::size_t at = 0; at + block.bytes <= bytes; at += block.bytes) {
+    for (std::size_t at = 0; f.half_offset >= 0 && at + block.bytes <= bytes; at += block.bytes) {
         const __half h = __float2half(scale(rng));
         std::memcpy(host.data() + at + f.half_offset, &h, 2);
     }

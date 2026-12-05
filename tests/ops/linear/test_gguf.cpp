@@ -468,7 +468,9 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
 // One launch over several products (vector_products): three weights of `first`, 71 and 25 rows (no
 // whole number of a warp's rows) times two activations, against the same products launched one by
 // one, bit for bit. 9,000 rows ask for more blocks than the device holds at once, which the
-// products then share; K = 5120 is a static K of the 27B text matrices for some types.
+// products then share; at three columns 9,000 rows (on 57 to 113 SMs) or 20,000 (on 126 to 250)
+// leave the small products out of a launch of two rows a warp and let them into one of four.
+// K = 5120 is a static K of the 27B text matrices for some types.
 int run_jobs(const TypeCase& c, std::uint32_t seed, std::int32_t kK, std::int32_t first) {
     if (kK % gguf_block_shape(c.qtype).elements != 0) { return 0; }
     const std::int32_t rows[] = {first, 71, 25};
@@ -1052,8 +1054,9 @@ int main() {
             }
         }
         for (const auto& c : cases()) {
-            for (const auto [k, first] : {std::pair{2304, 201}, std::pair{2304, 9000},
-                                          std::pair{5120, 201}, std::pair{5120, 9000}}) {
+            for (const auto [k, first] :
+                 {std::pair{2304, 201}, std::pair{2304, 9000}, std::pair{2304, 20000},
+                  std::pair{5120, 201}, std::pair{5120, 9000}}) {
                 if (k % gguf_block_shape(c.qtype).elements != 0) { continue; }
                 const int f = run_jobs(c, seed++, k, first);
                 std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " vector_products K="
