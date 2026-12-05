@@ -6406,6 +6406,16 @@ struct Executor::Impl {
         return t <= kVectorTokens || std::uint32_t(t) <= prompt_miss_tokens;
     }
 
+    // Whether a span runs the experts of a chunk of `t` tokens in a call of its own (group_end).
+    // ops::moe_experts_gguf and ops::moe_latent_gguf choose a call's kernels by its width up to
+    // ops::kGgufMoeSplitTokens tokens, in every placement: a chunk that narrow has its rows'
+    // arithmetic only in a call of its own width, as forward() runs it, whether or not the staged
+    // misses take it (narrow_chunk). A wider chunk's rows take the matrix kernel in a call of any
+    // width.
+    [[nodiscard]] bool lone_chunk(std::int32_t t) const {
+        return narrow_chunk(t) || t <= ops::kGgufMoeSplitTokens;
+    }
+
     // A graph replays after the work of the stream it is launched on, not after that of the other
     // ranks' streams, whose work in it hangs off that stream's fork: the inputs each other rank's
     // stream uploaded for the pass (ids, positions, RoPE positions, PLE rows) must be fenced in
@@ -6495,7 +6505,8 @@ struct Executor::Impl {
     }
 
     // Whether a span's expert groups run over device banks: any run of consecutive chunks wider
-    // than the decode form, up to the whole span, takes one expert call (group_end).
+    // than ops::kGgufMoeSplitTokens tokens, up to the whole span, takes one expert call
+    // (group_end).
     [[nodiscard]] bool device_groups() const {
         return model.options().experts == ExpertResidency::Device;
     }
@@ -6622,14 +6633,16 @@ struct Executor::Impl {
 
     // The chunk after the expert group that starts at chunk `first` of a span. A group needs the
     // full pool and kPrefetchTokens or more, so that it runs from the layer's prefetched pool copy;
-    // a narrow chunk (narrow_chunk) runs alone, as forward() runs it.
+    // a chunk of up to ops::kGgufMoeSplitTokens tokens, or one the staged misses take (lone_chunk),
+    // runs alone, as forward() runs it.
     [[nodiscard]] std::size_t group_end(std::span<const SpanChunk> chunks, std::size_t first) const {
-        if (narrow_chunk(chunks[first].count)) { return first + 1; }
+        if (lone_chunk(chunks[first].count)) { return first + 1; }
         if (device_groups()) {
-            // Over device banks every row's products and fixed-point sums are those of its chunk
-            // alone, so a group takes any run of wider chunks the span holds.
+            // Over device banks the rows of a chunk wider than ops::kGgufMoeSplitTokens tokens have
+            // the products and fixed-point sums of the chunk alone in a call of any width, so a
+            // group takes any run of such chunks the span holds.
             std::size_t last = first + 1;
-            while (last < chunks.size() && !narrow_chunk(chunks[last].count)) { ++last; }
+            while (last < chunks.size() && !lone_chunk(chunks[last].count)) { ++last; }
             return last;
         }
         if (span_group == 1 || slot_pools.empty() || slot_pools[0].slots < config.num_experts) {
@@ -6637,7 +6650,7 @@ struct Executor::Impl {
         }
         std::size_t last = std::min<std::size_t>(chunks.size(), first + span_group);
         for (std::size_t j = first + 1; j < last; ++j) {
-            if (narrow_chunk(chunks[j].count)) {
+            if (lone_chunk(chunks[j].count)) {
                 last = j;
                 break;
             }
