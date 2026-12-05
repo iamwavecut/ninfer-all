@@ -120,11 +120,13 @@ struct MediaItem {
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 
-// One round of a prompt's media (Executor::set_media): the items it encoded, and the prompt
-// position up to which their embeddings let the prompt prefill.
+// One round of a prompt's media (Executor::set_media): the items it encoded, the prompt position
+// up to which their embeddings let the prompt prefill, and with a streamed tower the bytes of its
+// blocks the items uploaded.
 struct MediaRound {
     std::size_t encoded = 0;
     std::uint32_t ready = 0;
+    std::uint64_t streamed_bytes = 0;
 };
 
 // One sequence's prompt tokens in a packed prompt span (Executor::forward_pieces).

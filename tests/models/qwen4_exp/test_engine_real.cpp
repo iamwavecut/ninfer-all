@@ -327,7 +327,8 @@ ninfer::PromptInput media_conversation(const std::vector<std::vector<std::uint8_
 // Media prompts in the context cache: a follow-up turn resumes past the image without encoding it
 // again, a new image is encoded alone after the reused prefix, a changed image is not reused, a
 // restarted Engine restores a media prefix from disk as the live one ran, and media requests draft
-// with MTP. NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+// with MTP. NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts and
+// NINFER_FLASH_NEXT_VISION_RESIDENCY=overlay streams the tower.
 void media_cache_test(const char* artifact) {
     const auto directory = std::filesystem::temp_directory_path() /
         ("ninfer-flash-media-" + std::to_string(
@@ -341,6 +342,10 @@ void media_cache_test(const char* artifact) {
     o.context_cache.host_cache_budget_bytes = 192ULL << 20;
     o.context_cache.disk_kv_path = directory;
     o.context_cache.disk_kv_restore = true;
+    if (const char* residency = std::getenv("NINFER_FLASH_NEXT_VISION_RESIDENCY");
+        residency && std::string_view(residency) == "overlay") {
+        o.vision_residency = ninfer::VisionResidency::Overlay;
+    }
     if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
         const std::string_view place(experts);
         if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
@@ -1194,10 +1199,15 @@ void vision_residency_test(const char* artifact) {
                       << " prompt=" << result.prompt.prompt_tokens
                       << " vision_s=" << result.timings.vision_seconds
                       << " prefill_s=" << result.timings.prefill_seconds
-                      << " wall_s=" << wall << " accepted=" << result.speculative.accepted_tokens
-                      << '/' << result.speculative.drafted_tokens << '\n';
+                      << " decode_s=" << result.timings.decode_seconds << " wall_s=" << wall
+                      << " windows=" << result.timings.overlay_windows << " staged_mib="
+                      << double(result.timings.overlay_staged_bytes) / 1048576.0
+                      << " accepted=" << result.speculative.accepted_tokens << '/'
+                      << result.speculative.drafted_tokens << '\n';
             check(result.prompt.has_media && result.generated_token_ids.size() == 24,
                   "a media request completes");
+            check((result.timings.overlay_windows > 0) == streamed,
+                  "a request reports the items the streamed tower encoded");
             results[streamed ? 1 : 0].push_back(std::move(result));
         }
     }

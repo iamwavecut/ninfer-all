@@ -707,6 +707,10 @@ struct Qwen4ExpCore::Request {
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
     double vision_seconds  = 0.0; // the Vision tower's run over the prompt's media
+    // A streamed tower (--vision-residency overlay): the items it encoded and the bytes of its
+    // blocks they uploaded.
+    std::uint32_t streamed_items  = 0;
+    std::uint64_t streamed_bytes  = 0;
     // Where the media the executor holds let the prompt prefill to; at it, the next round of
     // media is encoded (Executor::set_media).
     std::uint32_t media_ready = 0;
@@ -2184,6 +2188,12 @@ struct Qwen4ExpCore::Impl {
         if (drafts > 0) { result.speculative = r.speculative; }
         result.timings.prepare_seconds         = r.prepare_seconds;
         result.timings.vision_seconds          = r.vision_seconds;
+        // A streamed tower's items hold the first device while they encode, as an exclusive
+        // overlay window does; they borrow no text weights.
+        result.timings.overlay_windows           = r.streamed_items;
+        result.timings.overlay_exclusive_windows = r.streamed_items;
+        result.timings.overlay_window_seconds    = r.streamed_items > 0 ? r.vision_seconds : 0.0;
+        result.timings.overlay_staged_bytes      = r.streamed_bytes;
         result.timings.prefill_seconds = seconds(r.prefill_start, r.prefill_end) - r.vision_seconds;
         result.timings.decode_seconds          = seconds(r.prefill_end, r.last_token);
         result.timings.first_token_seconds = r.prepare_seconds + seconds(r.submitted, r.first_token);
@@ -2264,6 +2274,10 @@ struct Qwen4ExpCore::Impl {
             const auto vision_start = Clock::now();
             const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta);
             if (round.encoded > 0) { r.vision_seconds += seconds(vision_start, Clock::now()); }
+            if (round.streamed_bytes > 0) {
+                r.streamed_items += static_cast<std::uint32_t>(round.encoded);
+                r.streamed_bytes += round.streamed_bytes;
+            }
             r.media_ready = round.ready;
         }
         const PromptStep step = prompt_step(r, cuts);

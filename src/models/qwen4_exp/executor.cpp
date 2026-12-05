@@ -2807,8 +2807,9 @@ struct Executor::Impl {
     // One media item through the streamed tower into `into` (BF16 [hidden, merged] on rank 0):
     // its blocks upload from the pinned host block into the window at the start of rank 0's
     // workspace, two layer slots taking turns ahead of the encode. A window that reaches the
-    // workspace the expert cache borrows takes it back first, as a wide pass does.
-    void encode_streamed(const MediaItem& item, void* into) {
+    // workspace the expert cache borrows takes it back first, as a wide pass does. Returns the
+    // bytes of the tower it uploaded.
+    std::uint64_t encode_streamed(const MediaItem& item, void* into) {
         const auto& control = *item.control;
         const auto& vision  = *model.vision_config();
         const auto& layout  = *model.vision_overlay();
@@ -2856,6 +2857,7 @@ struct Executor::Impl {
                                    ranks[0].stream));
         CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
         CUDA_CHECK(ninfer::wait_for_stream(device.transfer_stream));
+        return weights->uploaded_bytes();
     }
 
     MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
@@ -2901,7 +2903,7 @@ struct Executor::Impl {
                 CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(),
                                            cudaMemcpyDeviceToDevice, ranks[0].stream));
             } else {
-                encode_streamed(item, into);
+                round.streamed_bytes += encode_streamed(item, into);
             }
             for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
                 const std::int32_t at = control.scatter_indices[j];
