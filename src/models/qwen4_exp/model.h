@@ -238,6 +238,9 @@ struct LoadOptions {
     // Loads the Vision tower the artifact carries (its `vision` component, the Qwen3.5 tower) onto
     // the first stage's device, beside the token embedding its output joins.
     bool vision = false;
+    // Keeps the Vision tower's weights in pinned host memory and streams each block through a
+    // temporary device window on demand (--vision-residency overlay); requires `vision`.
+    bool vision_overlay = false;
     // Loads the MTP block the artifact carries (its `mtp` component) onto the last stage's device,
     // beside the head it shares; its experts take the text layers' residency.
     bool mtp = false;
@@ -345,6 +348,12 @@ public:
     [[nodiscard]] const std::optional<qwen3_5::VisionWeights>& vision_weights() const noexcept {
         return vision_weights_;
     }
+    [[nodiscard]] const std::optional<qwen3_5::VisionOverlayLayout>& vision_overlay() const noexcept {
+        return vision_overlay_;
+    }
+    [[nodiscard]] std::span<const std::byte> pinned_weights() const noexcept {
+        return backing_.pinned_block();
+    }
 
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
@@ -370,6 +379,7 @@ private:
     qwen3_5::AuxiliaryReplicas replicas_;
     std::optional<qwen3_5::VisionConfig> vision_config_;
     std::optional<qwen3_5::VisionWeights> vision_weights_;
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay_;
     std::optional<MtpConfig> mtp_config_;
     std::optional<MtpWeights> mtp_weights_;
     std::optional<DFlash2Config> dflash2_config_;

@@ -1393,11 +1393,18 @@ struct Executor::Impl {
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
     // workspace, whose handoff region receives one item at a time, and the merged embeddings of
-    // the media of the prompt a sequence prefills, item after item.
+    // the media of the prompt a sequence prefills, item after item. In overlay mode
+    // (`vision_overlay`), the tower stays in pinned host memory and each item is encoded through a
+    // temporary device window borrowed from rank 0's idle workspace (or a short-lived allocation).
     std::optional<qwen3_5::execution::VisionParameters> vision_parameters;
     std::unique_ptr<qwen3_5::execution::VisionContext> vision_context;
     qwen3_5::execution::VisionWorkspacePlan vision_plan;
     DeviceBuffer vision_backing, vision_embeddings;
+    bool vision_overlay = false;
+
+    [[nodiscard]] bool has_vision() const noexcept {
+        return vision_context != nullptr || vision_overlay;
+    }
 
     Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
         : model(m), device(d), options(std::move(o)), config(m.config()),
@@ -2755,6 +2762,10 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp: the Vision merger's width differs from the "
                                         "text model's");
         }
+        if (model.vision_overlay()) {
+            vision_overlay = true;
+            return;
+        }
         vision_backing    = DeviceBuffer(vision_plan.capacity_bytes);
         vision_embeddings = DeviceBuffer(std::size_t(config.hidden_size) *
                                          options.vision_max_merged_tokens * 2);
@@ -2775,7 +2786,7 @@ struct Executor::Impl {
 
     MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
-        if (!vision_context) {
+        if (!has_vision()) {
             throw std::invalid_argument("the model was loaded without its Vision tower");
         }
         SequenceState& sequence = sequences.at(s);
@@ -2788,42 +2799,194 @@ struct Executor::Impl {
         }
         std::vector<std::int32_t> columns(tokens, -1);
         RankBinding bind(device, 0);
-        const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
         const std::size_t h = config.hidden_size;
         std::size_t column  = 0;
         MediaRound round{.ready = static_cast<std::uint32_t>(tokens)};
-        for (const MediaItem& item : items) {
-            const auto& control = *item.control;
-            // An item wholly inside the prefix the sequence holds is in its state already.
-            const auto& scatter = control.scatter_indices;
-            if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
-            if (column + control.merged_count > options.vision_max_merged_tokens) {
-                if (round.encoded == 0) {
-                    throw std::invalid_argument("a media item exceeds the Vision merged-token "
-                                                "limit (--vision-max-merged)");
+
+        if (vision_overlay) {
+            std::size_t total_merged = 0, round_items = 0;
+            for (const MediaItem& item : items) {
+                const auto& control = *item.control;
+                const auto& scatter = control.scatter_indices;
+                if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) {
+                    continue;
                 }
-                // A vision start precedes the item, past the items encoded, so the prompt
-                // prefills past them and the next round goes on from there.
-                round.ready = static_cast<std::uint32_t>(scatter.front()) - 1;
-                break;
-            }
-            Tensor output = qwen3_5::execution::VisionContext::bind_output(backing, vision_plan,
-                                                                           control.merged_count);
-            vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
-                                   output, backing, vision_plan);
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(vision_embeddings.p) +
-                                           column * h * 2,
-                                       output.data, output.bytes(), cudaMemcpyDeviceToDevice,
-                                       ranks[0].stream));
-            for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
-                const std::int32_t at = control.scatter_indices[j];
-                if (at < 0 || std::size_t(at) >= tokens) {
-                    throw std::invalid_argument("qwen4_exp: a media token lies outside the prompt");
+                if (total_merged + control.merged_count > options.vision_max_merged_tokens) {
+                    if (round_items == 0) {
+                        throw std::invalid_argument("a media item exceeds the Vision merged-token "
+                                                    "limit (--vision-max-merged)");
+                    }
+                    round.ready = static_cast<std::uint32_t>(scatter.front()) - 1;
+                    break;
                 }
-                columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
+                total_merged += control.merged_count;
+                ++round_items;
             }
-            column += control.merged_count;
-            ++round.encoded;
+            if (total_merged > 0) {
+                const auto try_device_buffer = [](std::size_t bytes,
+                                                  const char* what) -> DeviceBuffer {
+                    void* ptr             = nullptr;
+                    const cudaError_t err = cudaMalloc(&ptr, bytes);
+                    if (err == cudaErrorMemoryAllocation) {
+                        (void)cudaGetLastError();
+                        throw std::invalid_argument(
+                            std::string("qwen4_exp: insufficient device memory for ") + what +
+                            " (" + std::to_string((bytes + (1ULL << 20) - 1) >> 20) +
+                            " MiB); lower --vision-max-merged or send smaller media");
+                    }
+                    CUDA_CHECK(err);
+                    DeviceBuffer buf;
+                    buf.p     = ptr;
+                    buf.bytes = bytes;
+                    return buf;
+                };
+
+                const std::size_t embed_bytes = total_merged * h * 2;
+                DeviceBuffer new_embeddings =
+                    try_device_buffer(embed_bytes, "Vision overlay embeddings");
+                std::vector<DeviceBuffer> new_rank_embeddings;
+                if (tensor()) {
+                    new_rank_embeddings.reserve(device.size() - 1);
+                    for (std::size_t r = 1; r < device.size(); ++r) {
+                        RankBinding peer(device, r);
+                        new_rank_embeddings.push_back(
+                            try_device_buffer(embed_bytes, "Vision overlay peer embeddings"));
+                    }
+                }
+                vision_embeddings = std::move(new_embeddings);
+                if (tensor()) { rank_vision_embeddings = std::move(new_rank_embeddings); }
+
+                const auto& vision              = *model.vision_config();
+                const auto& layout              = *model.vision_overlay();
+                const std::size_t staging_bytes = (layout.staging_bytes + 255) / 256 * 256;
+
+                struct PoolBorrowGuard {
+                    Impl& self;
+                    bool borrowed = false;
+                    ~PoolBorrowGuard() {
+                        if (borrowed) {
+                            (void)ninfer::wait_for_stream(self.ranks[0].stream);
+                            (void)ninfer::wait_for_stream(self.device.transfer_stream);
+                            try {
+                                self.cache->give_back(0, self.device.rank(0).transfer_stream);
+                            } catch (...) {}
+                        }
+                    }
+                } pool_guard{*this};
+
+                for (const MediaItem& item : items) {
+                    const auto& control = *item.control;
+                    const auto& scatter = control.scatter_indices;
+                    if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) {
+                        continue;
+                    }
+                    if (round.encoded == round_items) { break; }
+                    const auto merged_u32 = static_cast<std::uint32_t>(control.merged_count);
+                    const auto compact    = qwen3_5::execution::VisionContext::plan_workspace(
+                        vision, *vision_parameters, merged_u32, 1);
+                    const std::size_t encode_bytes =
+                        qwen3_5::execution::VisionContext::workspace_bytes(
+                            vision, *vision_parameters,
+                            static_cast<std::size_t>(control.merged_count) *
+                                vision.spatial_merge_size * vision.spatial_merge_size,
+                            control.merged_count, compact);
+                    const auto item_plan = qwen3_5::execution::VisionContext::plan_workspace(
+                        vision, *vision_parameters, merged_u32, encode_bytes);
+                    const std::size_t window_bytes = staging_bytes + item_plan.capacity_bytes;
+
+                    DeviceBuffer temp_window;
+                    std::byte* window_base = nullptr;
+                    if (ranks[0].workspace && ranks[0].workspace->capacity() >= window_bytes) {
+                        const bool overlaps_lent =
+                            pools_lent && !lent_ranks.empty() && lent_ranks[0] &&
+                            group_workspace_from > 0 && window_bytes > group_workspace_from;
+                        if (overlaps_lent && !pool_guard.borrowed) {
+                            cache->reclaim(0, device.rank(0).transfer_stream);
+                            CUDA_CHECK(ninfer::wait_for_stream(device.rank(0).transfer_stream));
+                            pool_guard.borrowed = true;
+                        }
+                        window_base = static_cast<std::byte*>(ranks[0].workspace->base());
+                    } else {
+                        temp_window = try_device_buffer(window_bytes, "Vision overlay window");
+                        window_base = static_cast<std::byte*>(temp_window.p);
+                    }
+
+                    struct StreamDrain {
+                        cudaStream_t compute, transfer;
+                        ~StreamDrain() {
+                            (void)ninfer::wait_for_stream(compute);
+                            (void)ninfer::wait_for_stream(transfer);
+                        }
+                    } drain{ranks[0].stream, device.transfer_stream};
+
+                    qwen3_5::execution::VisionWeightStream weight_stream(
+                        device, layout, model.pinned_weights(), window_base);
+                    const auto window_params = weight_stream.window_parameters(*vision_parameters);
+                    weight_stream.reset(ranks[0].stream);
+                    const qwen3_5::execution::VisionContext ctx(device, vision, window_params,
+                                                                ranks[0].stream);
+                    const DeviceSpan backing{window_base + staging_bytes,
+                                             window_bytes - staging_bytes};
+                    Tensor output = qwen3_5::execution::VisionContext::bind_output(
+                        backing, item_plan, control.merged_count);
+                    ctx.encode(qwen3_5::execution::VisionItemView{item.patches, &control}, output,
+                               backing, item_plan, &weight_stream);
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(vision_embeddings.p) +
+                                                   column * h * 2,
+                                               output.data, output.bytes(),
+                                               cudaMemcpyDeviceToDevice, ranks[0].stream));
+                    CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+                    CUDA_CHECK(ninfer::wait_for_stream(device.transfer_stream));
+                    for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
+                        const std::int32_t at = control.scatter_indices[j];
+                        if (at < 0 || std::size_t(at) >= tokens) {
+                            throw std::invalid_argument(
+                                "qwen4_exp: a media token lies outside the prompt");
+                        }
+                        columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
+                    }
+                    column += control.merged_count;
+                    ++round.encoded;
+                }
+            }
+        } else {
+            const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
+            for (const MediaItem& item : items) {
+                const auto& control = *item.control;
+                // An item wholly inside the prefix the sequence holds is in its state already.
+                const auto& scatter = control.scatter_indices;
+                if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) {
+                    continue;
+                }
+                if (column + control.merged_count > options.vision_max_merged_tokens) {
+                    if (round.encoded == 0) {
+                        throw std::invalid_argument("a media item exceeds the Vision merged-token "
+                                                    "limit (--vision-max-merged)");
+                    }
+                    // A vision start precedes the item, past the items encoded, so the prompt
+                    // prefills past them and the next round goes on from there.
+                    round.ready = static_cast<std::uint32_t>(scatter.front()) - 1;
+                    break;
+                }
+                Tensor output = qwen3_5::execution::VisionContext::bind_output(
+                    backing, vision_plan, control.merged_count);
+                vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
+                                       output, backing, vision_plan);
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(vision_embeddings.p) +
+                                               column * h * 2,
+                                           output.data, output.bytes(), cudaMemcpyDeviceToDevice,
+                                           ranks[0].stream));
+                for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
+                    const std::int32_t at = control.scatter_indices[j];
+                    if (at < 0 || std::size_t(at) >= tokens) {
+                        throw std::invalid_argument(
+                            "qwen4_exp: a media token lies outside the prompt");
+                    }
+                    columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
+                }
+                column += control.merged_count;
+                ++round.encoded;
+            }
         }
         // A draft's first cell rotates at the last prompt token's position on one axis, which a
         // media token does not have: a prompt that ends in media does not draft with MTP.
@@ -2833,12 +2996,14 @@ struct Executor::Impl {
         sequence.rope_delta    = rope_delta;
         CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
         // Under tensor parallelism every rank embeds the prompt itself, from its own copy.
-        for (std::size_t r = 1; r <= rank_vision_embeddings.size(); ++r) {
-            RankBinding peer(device, r);
-            CUDA_CHECK(cudaMemcpyPeerAsync(rank_vision_embeddings[r - 1].p, device.rank(r).device,
-                                           vision_embeddings.p, device.rank(0).device,
-                                           column * h * 2, ranks[r].stream));
-            CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+        if (column > 0) {
+            for (std::size_t r = 1; r <= rank_vision_embeddings.size(); ++r) {
+                RankBinding peer(device, r);
+                CUDA_CHECK(cudaMemcpyPeerAsync(rank_vision_embeddings[r - 1].p, device.rank(r).device,
+                                               vision_embeddings.p, device.rank(0).device,
+                                               column * h * 2, ranks[r].stream));
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+            }
         }
         return round;
     }
@@ -6619,7 +6784,7 @@ struct Executor::Impl {
         const std::uint64_t t = tokens;
         std::uint64_t bytes   = t * (std::uint64_t(config.hc_count) * config.hidden_size * 4 + 4 +
                                    4 + std::uint64_t(config.hidden_size) * 2 + config.hc_count * 4);
-        if (vision_context) { bytes += t * 3 * 4; }
+        if (has_vision()) { bytes += t * 3 * 4; }
         if (table) {
             bytes += t * config.ngram_heads() * options.ngram->layout.row_bytes;
         }
@@ -6641,7 +6806,7 @@ struct Executor::Impl {
         span_inject    = DeviceBuffer(std::size_t(tokens) * config.hc_count * 4);
         std::uint64_t bytes = span_stack.bytes + span_positions.bytes + span_rope.bytes +
                               span_mixed.bytes + span_inject.bytes;
-        if (vision_context) {
+        if (has_vision()) {
             span_mrope = DeviceBuffer(std::size_t(tokens) * 3 * 4);
             bytes += span_mrope.bytes;
         }
@@ -9193,7 +9358,7 @@ MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem
     return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta);
 }
 
-bool Executor::vision() const noexcept { return impl_->vision_context != nullptr; }
+bool Executor::vision() const noexcept { return impl_->has_vision(); }
 
 std::uint32_t Executor::draft_tokens() const noexcept {
     return impl_->mtp || impl_->drafter ? impl_->options.draft_tokens : 0;
