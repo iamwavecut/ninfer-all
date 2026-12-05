@@ -2626,6 +2626,19 @@ int test_media_preparation_gate_holds_bytes() {
     auto whole = cache.acquire_request(soon(), 64ULL << 20);
     failures += check(expires_waiting([&] { (void)cache.acquire_request(soon(), 1); }),
                       "a request was admitted beside one holding the whole capacity");
+    // A prompt without media does not wait behind a request that waits for media bytes.
+    std::thread waiting([&] {
+        (void)expires_waiting([&] {
+            (void)cache.acquire_request(
+                ninfer::PreparationControl{.deadline = std::chrono::steady_clock::now() +
+                                                       std::chrono::milliseconds(400)},
+                1ULL << 20);
+        });
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    failures += check(!expires_waiting([&] { (void)cache.acquire_request(soon(), 0); }),
+                      "a prompt without media waited behind a request for media bytes");
+    waiting.join();
     whole.reset();
     auto last = cache.acquire_request(soon(), 1);
     return failures;

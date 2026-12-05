@@ -262,6 +262,8 @@ MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationCo
 MediaPreparationPermit MediaPreprocessCache::acquire_request(const PreparationControl& control,
                                                              std::size_t bytes) const {
     check_preparation_control(control);
+    // A prompt without media prepares no patches: it does not wait behind requests that do.
+    if (bytes == 0) { return MediaPreparationPermit(impl_->request_gate, 0); }
     MediaPreparationGate& gate = *impl_->request_gate;
     bytes                      = std::min(bytes, gate.capacity);
     std::unique_lock lock(gate.mutex);
