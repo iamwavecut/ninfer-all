@@ -132,8 +132,10 @@ for several chunks are off for it, and one MLP call over a span's chunks is not 
 measured.
 
 `--vision` runs the artifact's `vision` component: the checkpoint's Qwen3.5 Vision tower, whose
-merger writes the text model's hidden width, resident on the device through the Flash-Next Vision
-path, with images and video in the context cache.
+merger writes the text model's hidden width, resident on the device or streamed from pinned host
+memory (`--vision-residency overlay`) through the Flash-Next Vision path
+([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)), with images and
+video in the context cache.
 
 ## Checks on a synthetic checkpoint
 
