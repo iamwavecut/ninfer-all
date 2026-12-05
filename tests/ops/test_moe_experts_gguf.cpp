@@ -19,7 +19,10 @@
 // up to kGgufMoeSplitTokens tokens, also come from CPU products (gguf_expert_cpu, its
 // automatically selected backend), as a miss service with a CPU share supplies them, and the sum
 // must equal the GPU's bit for bit; so must a wide call whose experts two stages divide (as
-// staged misses run them).
+// staged misses run them). A call wider than kGgufMoeSplitTokens tokens gives its tokens the bits
+// of a call of any other such width, so a prompt span's chunks that wide equal their own calls in
+// one call (the executor's device groups); a narrower chunk's experts take other kernels there, as
+// does a chunk of IQ1_M experts too narrow for their matrix kernel alone.
 // Expert-parallel parts over tables that hold only their own experts
 // (the others null) combine to the whole call's y bit for bit; parts that also hold a run of the
 // shared expert's width each combine close to it and within the oracle's bounds.
@@ -830,8 +833,14 @@ int run_case(const Case& c, std::uint32_t seed) {
 // A call of more pairs than a grid has rows (6,600 tokens of ten, 8,250 of eight) equals the same
 // tokens in two calls bit for bit: Flash-Next's IQ3_XXS gate and up with IQ4_NL down on the matrix kernel, and
 // MXFP4, which only the vector kernel takes, its down products' input quantized over every pair.
-int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t seed) {
-    const int kTokens = 66000 / kTopK, kHalf = kTokens / 2;
+// Given `tokens` and `first`, the two calls are the first `first` tokens and the rest: the chunks
+// of a prompt span on either side of a boundary, which device experts run in one call where both
+// are wider than kGgufMoeSplitTokens tokens (every expert then takes the kernel in each that it
+// takes in the whole call).
+int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t seed,
+              int tokens = 0, int first = 0) {
+    const int kTokens = tokens > 0 ? tokens : 66000 / kTopK;
+    const int kHalf   = first > 0 ? first : kTokens / 2;
     std::mt19937 rng(seed);
     using Q = QType;
     const Bank gate(gate_up, kWidth, kHidden, 4, kExperts, rng);
@@ -890,7 +899,7 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
     for (const float v : whole) { finite = finite && std::isfinite(v); }
     const bool same = finite && std::memcmp(whole.data(), halves.data(), whole.size() * 4) == 0;
     std::cout << (same ? "OK   " : "FAIL ") << name << " wide call T=" << kTokens
-              << ": equals two calls of " << kHalf << '\n';
+              << ": equals two calls of " << kHalf << " and " << kTokens - kHalf << '\n';
     return same ? 0 : 1;
 }
 
@@ -1181,6 +1190,21 @@ int main() {
         for (const auto& c : a3b) { failures += run_case(c, seed++); }
         failures +=
             wide_call("a3b iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
+        // A prompt span's chunks in one call, as device experts run them: chunks of 512, 512 and
+        // 200 tokens, then the least chunk that may join them (one token wider than the calls
+        // whose experts the two kernels divide) or a longer one.
+        for (const int tail : {ops::kGgufMoeSplitTokens + 1, 119}) {
+            failures += wide_call("a3b q4_k/q6_k span", QType::GGUF_Q4_K, QType::GGUF_Q6_K, seed++,
+                                  1224 + tail, 1224);
+        }
+        use_geometry(2560);
+        failures += wide_call("iq3_xxs/iq4_nl span", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL,
+                              seed++, 1024 + ops::kGgufMoeSplitTokens + 1, 1024);
+        // IQ1_M gate and up products take the matrix kernel only in calls that route more than 16
+        // rows to each expert: a span's chunk of 820 tokens of ten over 512 experts, the least
+        // that takes it alone, equals its own call beside a 1,024-token chunk.
+        failures += wide_call("iq1_m/iq4_nl span", QType::GGUF_IQ1_M, QType::GGUF_IQ4_NL, seed++,
+                              1024 + 820, 1024);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " MoE experts GGUF\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
