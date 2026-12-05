@@ -40,7 +40,8 @@ once the batch holds more than one request, so a verify width above 15 is admitt
 `--max-concurrency 1`. This caps the ngram width the same way for every backend.
 
 `--lookup-ngram N` is a different, older source: it replaces an MTP round's neural drafts with
-what followed the last `N` tokens earlier in the sequence, inside the neural window. Copy
+what followed the last `N` tokens earlier in the sequence, inside the neural window (on the other
+families a lookup round takes its own width, `--lookup-draft-tokens`). Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on
 tool results and retained sessions as well; the two can be combined.
 

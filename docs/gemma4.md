@@ -449,7 +449,8 @@ grammars included), keeping drafts while they equal the draw; the first differen
 after the last draft, is the target's own draw. The output is therefore the one plain decoding
 gives. `--adaptive-mtp` lets the round width follow each request's draft survival, and
 `--lookup-ngram N` proposes what followed the last N tokens' earlier occurrence instead of the
-assistant's guess when there is one.
+assistant's guess when there is one, up to `--lookup-draft-tokens` drafts (7 by default and at most)
+whatever the assistant's rounds draft.
 
 A [DSpine](maintainer/dspine.md) drafter trained for this model can take the assistant's place:
 `--spec dspine --draft-model PATH --draft-tokens N` (1 to 7) loads it, and the assistant stays
@@ -542,9 +543,18 @@ with two and 195.2 with three (acceptance 0.79, 0.70, 0.61).
 
 Two drafts are the best default: within 1% of three on short prompts, ahead after long ones and
 when sampling. `--adaptive-mtp` with three drafts kept all three on this set (293.7), and
-`--lookup-ngram 8` found little to copy (292.9). On the corpus continuation of `ninfer_bench`
-(`-pg 10000,256;40000,256`), where the source text repeats, two drafts decode at 236.1 tok/s after
-10,000 tokens and 210.1 after 40,000 (plain: 190.4 and 162.2).
+`--lookup-ngram 8` at three drafts a round found little to copy (292.9). On the corpus
+continuation of `ninfer_bench` (`-pg 10000,256;40000,256`), where the source text repeats, two
+drafts decode at 236.1 tok/s after 10,000 tokens and 210.1 after 40,000 (plain: 190.4 and 162.2).
+
+A context lookup drafts seven tokens a round by default (`--lookup-draft-tokens`), whatever the
+assistant drafts. Beside two drafts, `--lookup-ngram 8` decoded a request to repeat a 2,000-token
+text word for word at 466.3-474.9 tok/s against 298.7-304.8 with the assistant alone (RTX 3090 at
+350 W, device experts, greedy, thinking off, two server starts each, December 5, 2026); a story, a
+Python function and a summary of a 2,000-token text decoded within 0.3% of the assistant alone, the
+same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram 4` cost 7% on the
+Python function (287.0 against 308.5). Gemma 4 drafts without `--spec` only with host or disk
+experts, where the lookup was not measured, so the default adds none.
 
 A round of three drafts costs about two decode steps of GPU time (an `nsys` trace at 512 tokens of
 context: the verification pass 8.0 ms against 4.7 ms for one token, the three draft steps 1.3 ms).
