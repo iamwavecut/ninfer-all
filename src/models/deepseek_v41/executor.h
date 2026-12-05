@@ -9,9 +9,9 @@
 // replayed from a CUDA graph per batch size. The Engram rows a pass addresses are read before it
 // from the table's files (or RAM) and copied to the device.
 //
-// With draft_tokens, verify() runs a sequence's next token (its anchor) and up to draft_tokens
-// proposed tokens after it (a context lookup's or the drafter's) as decode rows, and commit() keeps
-// the first ones. Branches (forward_branches) run one after another from a copy of the sequence's
+// With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
+// the wider of them proposed tokens after it (the drafter's or a context lookup's) as decode rows,
+// and commit() keeps the first ones. Branches (forward_branches) run one after another from a copy of the sequence's
 // state.
 //
 // With the model's DSpark drafter, every pass taps the streams entering the drafter's target
@@ -86,10 +86,12 @@ struct ExecutorOptions {
     bool iq1m_matrix = true;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
-    // Proposed tokens a verification may carry per sequence after its anchor (0: no
-    // verification); a verification's rows, the anchors and drafts of all its sequences, are at
-    // most 8.
+    // Drafts a drafter (DSpine or DSpark) proposes per sequence a round (0: no drafter); a
+    // verification's rows, the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
+    // no lookup). A verification takes the wider of the two.
+    std::uint32_t lookup_tokens = 0;
     // One checkpoint of every sequence's rings and tails (snapshot/restore) and one held state
     // (hold/restore_hold), allocated with the caches.
     bool checkpoints = true;
@@ -298,6 +300,8 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: draft_tokens or lookup_tokens, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // The DSpark drafter's block, the drafts a draft() proposes; 0 without the drafter.
     [[nodiscard]] std::uint32_t dspark_block() const noexcept;
     // The drafter's greedy drafts of the dspark_block() positions after the sequence's next token

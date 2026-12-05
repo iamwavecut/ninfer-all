@@ -264,6 +264,8 @@ struct Executor::Impl {
     int hidden = 0, query_heads = 0, kv_heads = 0, vocab = 0, window = 0, ring = 0,
         global_slots = 0, prefill_ring = 0;
     int kvd = 0, slot_floats = 0; // K's (and V's) width, a history slot's floats
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     float eps = 1e-6f;
     KvFormat kvfmt; // the caches' storage: F16, or the quantized full-attention visits of rk8v4/rk4v4
     DeviceBuffer staging_k, staging_v;
@@ -365,9 +367,11 @@ struct Executor::Impl {
             throw std::invalid_argument("Inkling 2 runs on one device, or divides its experts over "
                                         "several");
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("inkling2 executor: at most 7 drafts a round");
         }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         if (options.dspark &&
             (!model.dspark() || options.dspine || options.dflash2 || options.draft_tokens == 0 ||
              options.draft_tokens + 1 > model.dspark_config()->block_size)) {
@@ -409,7 +413,7 @@ struct Executor::Impl {
         if (int(config.head_dim) != kD || int(config.conv_taps) != kTaps) {
             throw std::invalid_argument("inkling2 executor: heads of 128 values and 4 taps");
         }
-        if (options.draft_tokens + 3 >= std::uint32_t(kR)) {
+        if (verify_drafts + 3 >= std::uint32_t(kR)) {
             throw std::invalid_argument("inkling2 executor: drafts beyond the histories");
         }
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
@@ -1861,7 +1865,7 @@ struct Executor::Impl {
     // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>(std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
-                             std::min<int>(gguf::kMaxVectorColumns, int(options.draft_tokens) + 1));
+                             std::min<int>(gguf::kMaxVectorColumns, int(verify_drafts) + 1));
     }
 
     // Proposals of a block drafter for up to eight sequences at once; a decode step of more rows
@@ -3950,7 +3954,7 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         const int n = int(sequences.size());
-        if (options.draft_tokens == 0 || n <= 0 ||
+        if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
             throw std::invalid_argument("inkling2 verify: invalid call");
@@ -3959,7 +3963,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("inkling2 verify: invalid width");
             }
             rows += int(w);
@@ -4081,9 +4085,9 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
-        if (options.draft_tokens > 0) {
+        if (verify_drafts > 0) {
             const std::uint32_t s = 0;
-            std::vector<std::int32_t> row(options.draft_tokens + 1, 2);
+            std::vector<std::int32_t> row(verify_drafts + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
                 const std::uint32_t one = 1;
@@ -4276,7 +4280,7 @@ struct Executor::Impl {
     // hold beyond the convolutions' three earlier inputs and a round's drafts.
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
         if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
-        const std::int64_t drafts = std::int64_t(options.draft_tokens);
+        const std::int64_t drafts = std::int64_t(verify_drafts);
         const std::int64_t slack  = std::min<std::int64_t>(std::int64_t(ring) - window - drafts,
                                                            kR - (kTaps - 1) - drafts);
         return slack > 0 ? std::uint32_t(slack) : 0;
@@ -4284,7 +4288,7 @@ struct Executor::Impl {
 
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
-        const std::int64_t drafts = std::int64_t(options.draft_tokens);
+        const std::int64_t drafts = std::int64_t(verify_drafts);
         const std::int64_t slack  = std::min<std::int64_t>(std::int64_t(ring) - window - drafts,
                                                            kR - (kTaps - 1) - drafts);
         if (tokens > at || at - tokens < ring_floor[sequence] || std::int64_t(tokens) > slack) {
@@ -4406,6 +4410,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {

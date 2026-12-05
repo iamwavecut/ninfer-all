@@ -80,6 +80,12 @@ struct SpeculativeOptions {
     // head is weakest -- output that repeats the input. Used as a draft source alongside the
     // configured backend, preferred whenever it finds a match.
     std::uint32_t lookup_ngram = 0;
+    // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
+    // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
+    // to this width and a drafter's up to its own. 0 leaves it to the Engine:
+    // kAutomaticLookupDraftTokens within the family's widest verification. Qwen3.5-core models
+    // propose copies past the drafter's window with ngram_draft_tokens instead.
+    std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
@@ -119,6 +125,7 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
     static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr std::uint32_t kAutomaticLookupDraftTokens = 15;
 };
 
 enum class DiagnosticLevel : std::uint8_t {

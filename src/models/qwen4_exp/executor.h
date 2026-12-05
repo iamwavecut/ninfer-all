@@ -91,6 +91,10 @@ struct ExecutorOptions {
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
+    // The most drafts a context lookup proposes a round (0..15, with draft_tokens): a
+    // verification checks up to the wider of the two, while the drafter's rounds keep
+    // draft_tokens.
+    std::uint32_t lookup_tokens = 0;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;
@@ -335,6 +339,9 @@ public:
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
     // executor with drafts.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification checks: the wider of draft_tokens() and the options'
+    // lookup_tokens; 0 without drafts.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     // Whether the sequence's drafter follows its tokens (the MTP block's state, which a prompt
     // that ends in media breaks until the sequence is reset, or the DFlash2 context ring); a
     // sequence drafts only from a position past its first.
@@ -363,7 +370,7 @@ public:
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
                         std::span<const ops::SamplingConfig> configs = {},
                         std::span<const std::int32_t> lengths       = {});
-    // Runs 1..draft_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
+    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
     // positions without committing them, and leaves the logits of every token in logits(), one
     // column per token, sequence after sequence. The sequences' positions and states stay where
     // they were until commit(). `widths` gives each sequence's token count; without it every

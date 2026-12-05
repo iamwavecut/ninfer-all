@@ -58,6 +58,10 @@ struct ExecutorOptions {
     // Drafts a speculative round may propose per sequence (0: no assistant); a verification's rows,
     // the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Drafts of a context lookup a round may verify per sequence (--lookup-draft-tokens), beside
+    // the drafter's: the verification and the rings take the wider of the two, the drafter keeps
+    // draft_tokens. 0: no lookup.
+    std::uint32_t lookup_tokens = 0;
     // Prompt chunks may carry media (a model loaded with its vision tower): the most patches one
     // media unit (an image or a video frame) has, which also bounds a batch of units the device
     // tower encodes at once. 0: text only.
@@ -219,6 +223,8 @@ public:
     // a commit has left the target's hidden state after its last fed token; with a DSpine drafter,
     // once it holds a position.
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: the drafter's or a lookup's, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
     // `steps` (1..draft_tokens) drafts after each sequence's anchor, the token its next position
     // takes: drafts[j * steps + i] is sequence j's i-th draft, the assistant's argmax. With
@@ -237,9 +243,9 @@ public:
     // the host.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
-    // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
-    // sequences.size() each) at its next positions, as decode rows: logits one column each,
-    // sequence by sequence. The positions advance only with commit().
+    // widths[j] (1..verify_tokens() + 1) tokens of sequence j (its anchor, then its drafts; without
+    // widths, tokens.size() / sequences.size() each) at its next positions, as decode rows: logits
+    // one column each, sequence by sequence. The positions advance only with commit().
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.

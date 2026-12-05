@@ -196,6 +196,8 @@ struct Executor::Impl {
     // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
     // (staging_k/v), while each sequence keeps only its last `ring` (the window) positions.
     int prefill_ring = 0;
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     DeviceBuffer staging_k, staging_v;
     KvArea derived_keys; // a prompt chunk's full-attention keys: [kv heads][slots][D]
     // A quantized cache: the format; a prompt chunk's full-attention values in F16 (as derived_keys);
@@ -361,9 +363,14 @@ struct Executor::Impl {
                 options.max_context, std::uint64_t(kSpanChunks) * options.prefill_chunk));
             if (span_capacity <= options.prefill_chunk) { span_capacity = 0; }
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("gemma4 executor: at most 7 drafts a round");
         }
+        if (options.lookup_tokens != 0 && options.draft_tokens == 0) {
+            throw std::invalid_argument("gemma4 executor: a context lookup drafts beside a drafter");
+        }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         if (options.draft_tokens > 0 && !options.dspine && !model.assistant()) {
             throw std::invalid_argument("gemma4 executor: drafting needs the model's assistant");
         }
@@ -376,7 +383,7 @@ struct Executor::Impl {
         }
         // A verification writes a round's drafts past the window before keeping only some: the
         // ring holds them without overwriting a key the window still needs.
-        ring         = int(round_up(config.sliding_window + options.draft_tokens, 256));
+        ring         = int(round_up(config.sliding_window + verify_drafts, 256));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
@@ -3118,7 +3125,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("gemma4 verify: invalid width");
             }
             rows += int(w);
@@ -3441,7 +3448,7 @@ struct Executor::Impl {
             const std::int32_t length = std::int32_t(positions[s]);
             draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {&sampler, 1},
                   {&length, 1});
-            std::vector<std::int32_t> tokens(options.draft_tokens + 1, 2);
+            std::vector<std::int32_t> tokens(verify_drafts + 1, 2);
             verify({&s, 1}, tokens);
             const std::uint32_t one = 1;
             commit({&s, 1}, {&one, 1});
@@ -3456,7 +3463,7 @@ struct Executor::Impl {
                 std::vector<float> confidence(k);
                 draft({&s, 1}, {&anchor, 1}, k, drafts, confidence);
             }
-            std::vector<std::int32_t> tokens(options.draft_tokens + 1, 2);
+            std::vector<std::int32_t> tokens(verify_drafts + 1, 2);
             verify({&s, 1}, tokens);
             const std::uint32_t one = 1;
             commit({&s, 1}, {&one, 1});
@@ -3652,7 +3659,7 @@ struct Executor::Impl {
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
         const std::int64_t slack = std::int64_t(ring) - std::int64_t(config.sliding_window) -
-                                   std::int64_t(options.draft_tokens);
+                                   std::int64_t(verify_drafts);
         if (tokens > at || at - tokens < ring_floor[sequence]) { return false; }
         if (std::int64_t(tokens) > slack) {
             const std::uint32_t base = hold_base[sequence];
@@ -3670,7 +3677,7 @@ struct Executor::Impl {
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position, bool held) const {
         if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
         const std::int64_t slack = std::int64_t(ring) - std::int64_t(config.sliding_window) -
-                                   std::int64_t(options.draft_tokens);
+                                   std::int64_t(verify_drafts);
         std::uint32_t reach = slack > 0 ? std::uint32_t(slack) : 0;
         const std::uint32_t base = held ? position : hold_base[sequence];
         if (hold_rows != 0 && base != kNoHold && position >= base &&
@@ -3807,6 +3814,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 bool Executor::can_draft(std::uint32_t sequence) const {
     if (impl_->spine) { return impl_->positions.at(sequence) > 0; }

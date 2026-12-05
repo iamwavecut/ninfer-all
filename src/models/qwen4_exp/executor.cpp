@@ -1424,6 +1424,9 @@ struct Executor::Impl {
         if (masked && options.draft_tokens == 0) {
             throw std::invalid_argument("qwen4_exp: the masked drafter needs draft_tokens");
         }
+        if (options.lookup_tokens != 0 && options.draft_tokens == 0) {
+            throw std::invalid_argument("qwen4_exp: a context lookup drafts beside a drafter");
+        }
         if (options.draft_tokens > 0) {
             if (options.dflash2 && !model.dflash2_weights()) {
                 throw std::invalid_argument("qwen4_exp: DFlash2 drafts need a model loaded with "
@@ -1437,7 +1440,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: drafts need a model loaded with its MTP "
                                             "block");
             }
-            if (options.draft_tokens > 15) {
+            if (options.draft_tokens > 15 || options.lookup_tokens > 15) {
                 throw std::invalid_argument("qwen4_exp: a speculative round drafts 1 to 15 tokens");
             }
             if (options.dspine &&
@@ -1450,7 +1453,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: the masked drafter runs on one device or "
                                             "under tensor parallelism, not over pipeline stages");
             }
-            verify_width = options.draft_tokens + 1;
+            verify_width = std::max(options.draft_tokens, options.lookup_tokens) + 1;
             if (verify_width * speculative_rows() > options.prefill_chunk) {
                 throw std::invalid_argument(
                     "qwen4_exp: the prefill chunk must hold a verification of every speculative "
@@ -3122,7 +3125,7 @@ struct Executor::Impl {
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
                 device.rank(head), *table, ngram, config.eos_token_id, config.vocab_size,
-                options.sequences, options.draft_tokens);
+                options.sequences, verify_width - 1);
             ngram_prefetch_tokens = DeviceBuffer(2 * std::uint64_t(options.sequences) *
                                                   verify_width * sizeof(std::int32_t));
         }
@@ -8365,7 +8368,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp draft: the sequence's drafter does not "
                                             "follow its tokens");
             }
-            if (sequence->position + verify_width > options.max_context) {
+            if (sequence->position + options.draft_tokens + 1 > options.max_context) {
                 throw std::invalid_argument("qwen4_exp draft: the round passes max_context");
             }
             if (anchors[j] < 0 || std::uint32_t(anchors[j]) >= config.vocab_size) {
@@ -9175,6 +9178,10 @@ bool Executor::vision() const noexcept { return impl_->vision_context != nullptr
 
 std::uint32_t Executor::draft_tokens() const noexcept {
     return impl_->mtp || impl_->drafter ? impl_->options.draft_tokens : 0;
+}
+
+std::uint32_t Executor::verify_tokens() const noexcept {
+    return impl_->verify_width > 0 ? impl_->verify_width - 1 : 0;
 }
 
 bool Executor::can_draft(std::uint32_t sequence) const { return impl_->can_draft(sequence); }
