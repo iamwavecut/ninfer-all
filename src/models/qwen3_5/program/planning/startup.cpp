@@ -1582,6 +1582,14 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                                     " requests at once; max_concurrency is " +
                                     std::to_string(options.max_concurrency));
     }
+    // A context lookup proposes within the drafter's window here; copies past it are n-gram
+    // proposals with a width of their own.
+    if (options.speculative.lookup_draft_tokens != 0) {
+        throw std::invalid_argument("Qwen3.5-family models look up the context within the "
+                                    "drafter's window (--draft-tokens) and copy past it with "
+                                    "--ngram-draft-tokens; --lookup-draft-tokens is for the other "
+                                    "families");
+    }
     // Decode and verify rounds run the target's projections with the prefill's Linear policies, one
     // call over every lane's verify columns. The cuBLAS prefill route has to stay out of them -- it
     // would put a weight-sized scratch into every round workspace and change decode numerics -- so

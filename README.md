@@ -690,7 +690,8 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   1.86 times as fast as plain decoding on an RTX 5090, where DFlash2 reaches 3.29 and 2.05
   ([measurements](docs/performance.md#dspine-on-qwen38-27b)).
 - Flint, which has no drafter, DeepSeek-V4.1-Flash without `--spec` and Inkling 2 draft by context lookup
-  (`--lookup-ngram N`, 1 to 7 drafts): what followed the last N tokens' earlier occurrence (the one
+  (`--lookup-ngram N`, up to `--lookup-draft-tokens` drafts, 7 by default), as Flash-Next and Gemma 4
+  do beside their drafter at a width of its own (15 and 7): what followed the last N tokens' earlier occurrence (the one
   the sequence was already copying while it still matches, else the newest), verified in one pass of
   decode rows.
 - `--adaptive-mtp` picks each round's width from measured draft survival and round cost: an MTP

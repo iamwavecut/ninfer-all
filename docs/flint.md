@@ -85,7 +85,7 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **Sampling defaults.** The release's: temperature 1.0, top-p 0.95, top-k 20.
 - **Speculative decoding by context lookup.** Recursive publishes no draft model. `--lookup-ngram
   N` proposes what followed the last N tokens' earlier occurrence in the sequence (up to
-  `--draft-tokens`, 3 by default, at most 7): the occurrence the sequence was already copying while
+  `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already copying while
   it still matches, else the newest, and the target verifies the proposal in one pass of
   decode rows; the output is the one plain decoding gives. A [DSpine](maintainer/dspine.md)
   drafter trained for Flint drafts with `--spec dspine --draft-model PATH --draft-tokens N` (1 to

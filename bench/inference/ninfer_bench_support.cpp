@@ -353,6 +353,8 @@ std::string usage_text(std::string_view program) {
            "route\n"
         << "  --lookup-ngram <n>          context-lookup drafting from the last n tokens (0 = "
            "off)\n"
+        << "  --lookup-draft-tokens <n>   drafts a context lookup proposes a round, 1..15 "
+           "(default 7, 3 on Inkling 2, DeepSeek-V4.1, Hy4-Flash)\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
         << "  --output-file <path>        write report to a file\n"
@@ -462,6 +464,9 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
         } else if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
         } else if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
+        } else if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens =
+                parse_u32(value("--lookup-draft-tokens"), "lookup-draft-tokens");
         } else if (product::switch_option(arg, "prefill-cublas", [&](bool on) { options.prefill_cublas = on; })) {
         } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) { options.prefill_cublas_projections = on; })) {
         } else if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {

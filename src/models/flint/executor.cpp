@@ -171,6 +171,8 @@ struct Executor::Impl {
     // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
     // (staging_k/v), while each sequence keeps only its last `ring` (the window) positions.
     int prefill_ring = 0;
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     DeviceBuffer staging_k, staging_v;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
@@ -276,9 +278,11 @@ struct Executor::Impl {
             throw std::invalid_argument("Flint runs on one device, or divides its experts over "
                                         "several");
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("flint executor: at most 7 drafts a round");
         }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         stream = device.stream;
         kv     = kv_format(options.kv_cache);
         // Beside an automatic cache of host or disk experts, the full-attention caches grow with
@@ -302,7 +306,7 @@ struct Executor::Impl {
         }
         // A verification writes a round's drafts past the window before keeping only some: the
         // ring holds them without overwriting a key the window still needs.
-        ring         = int(round_up(config.sliding_window + options.draft_tokens, 256));
+        ring         = int(round_up(config.sliding_window + verify_drafts, 256));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
@@ -1077,7 +1081,7 @@ struct Executor::Impl {
     // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>(std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
-                             std::min<int>(gguf::kMaxVectorColumns, int(options.draft_tokens) + 1));
+                             std::min<int>(gguf::kMaxVectorColumns, int(verify_drafts) + 1));
     }
 
     std::size_t plan_workspace() const {
@@ -2599,7 +2603,7 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         const int n = int(sequences.size());
-        if (options.draft_tokens == 0 || n <= 0 ||
+        if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
             throw std::invalid_argument("flint verify: invalid call");
@@ -2608,7 +2612,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("flint verify: invalid width");
             }
             rows += int(w);
@@ -2703,9 +2707,9 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
-        if (options.draft_tokens > 0) {
+        if (verify_drafts > 0) {
             const std::uint32_t s = 0;
-            std::vector<std::int32_t> row(options.draft_tokens + 1, 2);
+            std::vector<std::int32_t> row(verify_drafts + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
                 const std::uint32_t one = 1;
@@ -2843,13 +2847,13 @@ struct Executor::Impl {
     // window before it when they last came whole. The full-attention rows are kept by position.
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
         if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
-        const std::int64_t slack = std::int64_t(ring) - window - std::int64_t(options.draft_tokens);
+        const std::int64_t slack = std::int64_t(ring) - window - std::int64_t(verify_drafts);
         return slack > 0 ? std::uint32_t(slack) : 0;
     }
 
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
-        const std::int64_t slack = std::int64_t(ring) - window - std::int64_t(options.draft_tokens);
+        const std::int64_t slack = std::int64_t(ring) - window - std::int64_t(verify_drafts);
         if (tokens > at || at - tokens < ring_floor[sequence] || std::int64_t(tokens) > slack) {
             return false;
         }
@@ -2962,6 +2966,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {

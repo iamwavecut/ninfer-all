@@ -899,8 +899,9 @@ the proposal head only with `--lm-head-draft`.
 Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
-earlier in its sequence proposes what followed them then, up to the round's width (`--draft-tokens`,
-or with `--adaptive-mtp` the width the controller chose), in place of the MTP block's drafts; the MTP block drafts the other requests of the round, and none when every
+earlier in its sequence proposes what followed them then, up to its own width
+(`--lookup-draft-tokens`, 15 by default) whatever the MTP round drafts (`--draft-tokens`, or with
+`--adaptive-mtp` the width the controller chose), in place of the MTP block's drafts; the MTP block drafts the other requests of the round, and none when every
 request has such a proposal. The proposal is verified like any draft, so a wrong one costs speed,
 not tokens. Its rounds are reported with the n-gram proposals (`ngram_rounds`).
 

@@ -1,10 +1,14 @@
 #pragma once
 
 #include "ninfer/base.h"
+#include "ninfer/engine_options.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <string>
 
 namespace ninfer::runtime {
 
@@ -104,6 +108,27 @@ namespace ninfer::runtime {
     }
     lag = 0;
     return 0;
+}
+
+// The most drafts a context lookup proposes a round: 0 without --lookup-ngram, else
+// --lookup-draft-tokens within `widest`, the family's widest verification, or the family's
+// `automatic` width. The width is the lookup's own: a drafter's rounds keep --draft-tokens, and a
+// round verifies as many drafts as its rows propose.
+[[nodiscard]] inline std::uint32_t lookup_round_width(const SpeculativeOptions& speculative,
+                                                      std::uint32_t widest, std::uint32_t automatic,
+                                                      const std::string& family) {
+    if (speculative.lookup_ngram == 0) {
+        if (speculative.lookup_draft_tokens != 0) {
+            throw std::invalid_argument("--lookup-draft-tokens requires --lookup-ngram");
+        }
+        return 0;
+    }
+    if (speculative.lookup_draft_tokens > widest) {
+        throw std::invalid_argument(family + " verifies 1 to " + std::to_string(widest) +
+                                    " drafts of a context lookup a round (--lookup-draft-tokens)");
+    }
+    return speculative.lookup_draft_tokens != 0 ? speculative.lookup_draft_tokens
+                                                : std::min(automatic, widest);
 }
 
 } // namespace ninfer::runtime
