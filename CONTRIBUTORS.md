@@ -30,6 +30,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [hksdpc255](https://github.com/hksdpc255) | The built-in device profiles and the tensor-parallel stage runtime compiled by Clang with libstdc++, and LLD links of builds of several architectures | [#474](https://github.com/iamwavecut/ninfer-all/pull/474), [#481](https://github.com/iamwavecut/ninfer-all/pull/481), [#589](https://github.com/iamwavecut/ninfer-all/pull/589) |
 | [volkermauel](https://github.com/volkermauel) (Volker Mauel) | Inkling 2's int8 and rk8v4 key and value plane stores in one launch, and its key and value taps in one batch | [#473](https://github.com/iamwavecut/ninfer-all/pull/473) |
 | [hshamilt](https://github.com/hshamilt) (Howard S. Hamilton) | Flash-Next and Edge0 host experts read by kernels at the pinned block's device address under WDDM, which ended their startup fault on Windows | [#478](https://github.com/iamwavecut/ninfer-all/pull/478) |
+| [Lanzyu369](https://github.com/Lanzyu369) (Lanz Yu) | Qwen3.8-Flash-Next's and Qwen4's Vision tower kept in pinned host memory and streamed a block at a time through a device window (`--vision-residency overlay`) | [#642](https://github.com/iamwavecut/ninfer-all/pull/642) |
 
 ## Work carried from other forks
 

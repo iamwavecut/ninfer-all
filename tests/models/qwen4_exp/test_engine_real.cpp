@@ -32,6 +32,11 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
     if (const char* table = std::getenv("NINFER_FLASH_NEXT_NGRAM_TABLE")) {
         o.ngram_table.path = table;
     }
+    // A check that compares two runs of the same model needs no table: its experiment mode.
+    if (const char* none = std::getenv("NINFER_FLASH_NEXT_NO_NGRAM_TABLE");
+        none && std::string_view(none) == "1") {
+        o.ngram_table.disabled = true;
+    }
     const char* devices = std::getenv("NINFER_FLASH_NEXT_DEVICES");
     std::string list = devices ? devices : "0,1";
     for (std::size_t begin = 0; begin < list.size();) {
@@ -322,7 +327,8 @@ ninfer::PromptInput media_conversation(const std::vector<std::vector<std::uint8_
 // Media prompts in the context cache: a follow-up turn resumes past the image without encoding it
 // again, a new image is encoded alone after the reused prefix, a changed image is not reused, a
 // restarted Engine restores a media prefix from disk as the live one ran, and media requests draft
-// with MTP. NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+// with MTP. NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts and
+// NINFER_FLASH_NEXT_VISION_RESIDENCY=overlay streams the tower.
 void media_cache_test(const char* artifact) {
     const auto directory = std::filesystem::temp_directory_path() /
         ("ninfer-flash-media-" + std::to_string(
@@ -336,6 +342,10 @@ void media_cache_test(const char* artifact) {
     o.context_cache.host_cache_budget_bytes = 192ULL << 20;
     o.context_cache.disk_kv_path = directory;
     o.context_cache.disk_kv_restore = true;
+    if (const char* residency = std::getenv("NINFER_FLASH_NEXT_VISION_RESIDENCY");
+        residency && std::string_view(residency) == "overlay") {
+        o.vision_residency = ninfer::VisionResidency::Overlay;
+    }
     if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
         const std::string_view place(experts);
         if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
@@ -1118,6 +1128,129 @@ void loop_test(const char* artifact) {
     }
 }
 
+// A user turn that shows `images` and then asks `question`.
+ninfer::PromptInput images_prompt(const std::vector<std::vector<std::uint8_t>>& images,
+                                  const char* question) {
+    ninfer::ChatMessage user;
+    user.role = ninfer::ChatRole::User;
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        ninfer::MessagePart image;
+        image.kind              = ninfer::MessagePartKind::Media;
+        image.media.kind        = ninfer::MediaKind::Image;
+        image.media.bytes       = images[i];
+        image.media.media_type  = "image/x-portable-pixmap";
+        image.media.source_name = "image" + std::to_string(i) + ".ppm";
+        user.parts.push_back(std::move(image));
+    }
+    user.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = question, .media = {}});
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(user));
+    input.options.enable_thinking = false;
+    return input;
+}
+
+// The streamed Vision tower (--vision-residency overlay) against the resident one: each item's
+// blocks pass through a window of the first device's workspace, so the merged embeddings, and
+// every greedy token and logprob after them, are the resident tower's. One image, then three
+// whose merged tokens exceed NINFER_FLASH_NEXT_VISION_MAX_MERGED (default 640) together, so the
+// prompt prefills between rounds of media; MTP follows both. NINFER_FLASH_NEXT_EXPERTS=host|disk
+// places the experts, NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1 divides the model over the
+// listed devices, which otherwise run as pipeline stages.
+void vision_residency_test(const char* artifact) {
+    auto o = options(artifact, 4);
+    o.enable_vision   = true;
+    o.max_concurrency = 1;
+    o.vision_max_merged_tokens = 640;
+    if (const char* merged = std::getenv("NINFER_FLASH_NEXT_VISION_MAX_MERGED")) {
+        o.vision_max_merged_tokens = static_cast<std::uint32_t>(std::stoul(merged));
+    }
+    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
+        const std::string_view place(experts);
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
+    }
+    if (const char* divided = std::getenv("NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL");
+        divided && std::string_view(divided) == "1") {
+        o.tensor_parallel = true;
+    }
+    std::uint32_t count = 24;
+    if (const char* tokens = std::getenv("NINFER_FLASH_NEXT_VISION_TOKENS")) {
+        count = static_cast<std::uint32_t>(std::stoul(tokens));
+    }
+    auto r = request(count);
+    r.execution.logprobs = true;
+    const std::vector<ninfer::PromptInput> prompts{
+        images_prompt({gradient_ppm(512, 384, 0)},
+                      "Describe the colours and the pattern of this image in two sentences."),
+        images_prompt({gradient_ppm(640, 480, 17), gradient_ppm(384, 256, 91),
+                       gradient_ppm(576, 448, 45)},
+                      "Compare the three images."),
+    };
+    std::array<std::vector<ninfer::GenerationResult>, 2> results;
+    for (const auto residency :
+         {ninfer::VisionResidency::Resident, ninfer::VisionResidency::Overlay}) {
+        auto placed             = o;
+        placed.vision_residency = residency;
+        const bool streamed     = residency == ninfer::VisionResidency::Overlay;
+        ninfer::Engine engine(placed);
+        for (const auto& input : prompts) {
+            const auto start  = std::chrono::steady_clock::now();
+            auto result       = engine.generate(engine.prepare(input), r);
+            const double wall = std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - start).count();
+            std::cout << "VISION " << (streamed ? "overlay" : "resident")
+                      << " prompt=" << result.prompt.prompt_tokens
+                      << " vision_s=" << result.timings.vision_seconds
+                      << " prefill_s=" << result.timings.prefill_seconds
+                      << " decode_s=" << result.timings.decode_seconds << " wall_s=" << wall
+                      << " windows=" << result.timings.overlay_windows << " staged_mib="
+                      << double(result.timings.overlay_staged_bytes) / 1048576.0
+                      << " accepted=" << result.speculative.accepted_tokens << '/'
+                      << result.speculative.drafted_tokens << '\n';
+            check(result.prompt.has_media && result.generated_token_ids.size() == count,
+                  "a media request completes");
+            check((result.timings.overlay_windows > 0) == streamed,
+                  "a request reports the items the streamed tower encoded");
+            results[streamed ? 1 : 0].push_back(std::move(result));
+        }
+    }
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        check(same_logprobs(results[0][i], results[1][i]),
+              "the streamed tower's tokens and logprobs are the resident tower's (prompt " +
+                  std::to_string(i) + ")");
+    }
+    // A text prompt of four chunks and the three images admitted together: the items stream while
+    // the other prompt's chunks take turns with them on the device. The images' answer starts as
+    // it does alone wherever its lead there exceeds 0.1.
+    {
+        auto together                 = o;
+        together.vision_residency     = ninfer::VisionResidency::Overlay;
+        together.max_concurrency      = 2;
+        together.max_pending_requests = 2;
+        ninfer::Engine engine(together);
+        auto text         = engine.submit(engine.prepare_tokens(tokens(2000, 11)), request(8));
+        auto images       = engine.submit(engine.prepare(prompts[1]), r);
+        const auto first  = text.wait();
+        const auto second = images.wait();
+        check(first.generated_token_ids.size() == 8 && second.generated_token_ids.size() == count,
+              "a text prompt and a streamed media prompt complete together");
+        const auto& alone = results[1][1];
+        if (!alone.content_logprobs.empty() && !second.generated_token_ids.empty()) {
+            const auto& top  = alone.content_logprobs.front();
+            const float lead = top.top_values[0] - top.top_values[1];
+            std::cout << "VISION_TOGETHER first=" << second.generated_token_ids.front()
+                      << " alone=" << alone.generated_token_ids.front() << " lead=" << lead
+                      << " windows=" << second.timings.overlay_windows << '\n';
+            if (lead > 0.1F) {
+                check(second.generated_token_ids.front() == alone.generated_token_ids.front(),
+                      "the streamed images beside a text prompt start as they do alone");
+            }
+        }
+    }
+    std::cout << "VISION_RESIDENCY failures=" << failures << '\n';
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
@@ -1156,6 +1289,11 @@ int run_test() {
         media_only && std::string_view(media_only) == "1") {
         media_cache_test(artifact);
         media_rounds_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* vision_only = std::getenv("NINFER_FLASH_NEXT_VISION_ONLY");
+        vision_only && std::string_view(vision_only) == "1") {
+        vision_residency_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");

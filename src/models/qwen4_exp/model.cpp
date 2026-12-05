@@ -1623,11 +1623,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
         }
     }
-    // The tower stays on rank 0, with the token embedding its output joins.
+    // The tower stays on rank 0, with the token embedding its output joins, or in pinned host
+    // memory when streamed through an overlay window (--vision-residency overlay).
     std::optional<qwen3_5::VisionWeights> vision_weights;
     if (vision_config) {
+        const auto vision_residency =
+            options.vision_overlay ? artifact::Residency::Pinned : artifact::Residency::Device;
         vision_weights = qwen3_5::loading::bind_vision(b, *vision_config, config.hidden_size,
-                                                       artifact::Residency::Device);
+                                                       vision_residency);
     }
 
     // The stage split: what was asked, or the even split of the bytes each device would hold.
@@ -1711,6 +1714,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
          .device_shortage_hint =
              qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
+    if (vision_weights && options.vision_overlay) {
+        vision_overlay = qwen3_5::loading::vision_overlay_layout(*vision_weights, bound,
+                                                                 backing.pinned_block());
+    }
     LoadOptions settled = options;
     settle_host_experts(weights, mtp_weights, bound, settled, backing);
     auto model           = std::unique_ptr<Model>(
@@ -1720,6 +1728,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
+    model->vision_overlay_ = std::move(vision_overlay);
     model->mtp_config_     = std::move(mtp_config);
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);

@@ -106,9 +106,11 @@ direction. Refused directions stage through pinned host memory and are reported 
   and the scatter of the image's embeddings into the prompt stay on rank 0 with the embedding, before
   the layers run; the only thing later stages need is the multimodal RoPE positions, three rows per
   column, which travel in the control block (sized for them: eight int32 per boundary column). The
-  default split counts a resident tower on the head stage. Overlay residency stays refused at load,
-  before the weights: it borrows its encode window from the evict-ranked weights, and a later stage
-  holds whole layers that nothing could lend.
+  default split counts a resident tower on the head stage. On the Qwen3.5 family overlay residency
+  stays refused at load, before the weights: it borrows its encode window from the evict-ranked
+  weights, and a later stage holds whole layers that nothing could lend. Qwen3.8-Flash-Next and
+  Qwen4 stream their tower through a window of rank 0's own workspace, across stages and with
+  `--tensor-parallel` too ([Qwen3.8-Flash-Next](../qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)).
 - **MTP works** across stages: the replay records and their fold are per state shard, on the shard's
   own device, and the draft layer and head stay on rank 0. **DFlash and DFlash2 work** too; see
   below. **The context cache works**: its transactions copy each rank's planes and state shards on

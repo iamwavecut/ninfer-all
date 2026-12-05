@@ -829,6 +829,20 @@ there, so a prompt's media are bounded by the context, not by that limit. The MT
 requests draft: the cell before a media token takes that token's merged embedding, and the cells
 rotate at the target's positions, on the three axes over media.
 
+`--vision-residency overlay` keeps the tower in pinned host memory instead. Each item's blocks
+upload into a window at the start of the first device's workspace, two layer slots taking turns a
+layer ahead of the encode, and the item encodes there with the same kernels on the same weights:
+tokens and log probabilities are the resident tower's. The window is sized at startup for the
+largest item `--vision-max-merged` allows (1,036 MiB at the default 16,384 merged tokens, 165 MiB
+at 640) and replaces the resident tower's encode workspace; with host experts under the automatic
+expert cache, its part beyond what the text calls use is an expert cache slot between prompts,
+which an item that reaches it takes back as a wide prompt pass does. Every item uploads the whole
+tower (856 MiB): on an RTX 3090 (PCIe 4.0 x16) an image of about 190 merged tokens took 44 ms
+against 21 ms resident, three images over two rounds 184 ms against 128 ms. On that card the Coder
+IQ1_M with host experts kept 17,403 MiB of experts on the device against 15,785 MiB with the tower
+resident. The request log's `overlay=` field counts the items and the bytes they uploaded. `cpu` is
+refused.
+
 ### MTP speculative decoding
 
 `--spec mtp --draft-tokens N` (1 to 15) decodes with the MTP block of an artifact converted with it

@@ -287,8 +287,19 @@ encoded alone after the reused prefix, a changed image is not reused, a restarte
 the media prefix from disk and continues as the live one did, and media requests draft with MTP.
 It then runs three images under a `--vision-max-merged` of 256 tokens: they are encoded one a
 round, the prompt steps stop where each next round starts, and the answer equals the one with all
-three images encoded at once. `NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts. On two 24 GB GPUs the Vision tower does
-not fit beside every expert at the test's options; place the experts on the host there.
+three images encoded at once. `NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts and
+`NINFER_FLASH_NEXT_VISION_RESIDENCY=overlay` streams the tower. On two 24 GB GPUs the Vision tower
+does not fit beside every expert at the test's options; place the experts on the host there.
+`NINFER_FLASH_NEXT_VISION_ONLY=1` compares the streamed Vision tower (`--vision-residency overlay`)
+with the resident one: the same greedy tokens and log probabilities for one image and for three
+whose merged tokens exceed `NINFER_FLASH_NEXT_VISION_MAX_MERGED` (default 640) together, so the
+prompt prefills between rounds of media, each request reporting the items the streamed tower
+encoded, and the three again beside a text prompt of four chunks;
+`NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
+places the experts and
+`NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
+(stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
+for checks that compare two runs of one model.
 `NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
 last but one): a second conversation with the first one's 1,100-token system message resumes from
 the state kept at its end and decodes as on a fresh Engine, and with host or disk experts on one
