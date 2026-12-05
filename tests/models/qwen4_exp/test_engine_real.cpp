@@ -1220,6 +1220,34 @@ void vision_residency_test(const char* artifact) {
               "the streamed tower's tokens and logprobs are the resident tower's (prompt " +
                   std::to_string(i) + ")");
     }
+    // A text prompt of four chunks and the three images admitted together: the items stream while
+    // the other prompt's chunks take turns with them on the device. The images' answer starts as
+    // it does alone wherever its lead there exceeds 0.1.
+    {
+        auto together                 = o;
+        together.vision_residency     = ninfer::VisionResidency::Overlay;
+        together.max_concurrency      = 2;
+        together.max_pending_requests = 2;
+        ninfer::Engine engine(together);
+        auto text         = engine.submit(engine.prepare_tokens(tokens(2000, 11)), request(8));
+        auto images       = engine.submit(engine.prepare(prompts[1]), r);
+        const auto first  = text.wait();
+        const auto second = images.wait();
+        check(first.generated_token_ids.size() == 8 && second.generated_token_ids.size() == count,
+              "a text prompt and a streamed media prompt complete together");
+        const auto& alone = results[1][1];
+        if (!alone.content_logprobs.empty() && !second.generated_token_ids.empty()) {
+            const auto& top  = alone.content_logprobs.front();
+            const float lead = top.top_values[0] - top.top_values[1];
+            std::cout << "VISION_TOGETHER first=" << second.generated_token_ids.front()
+                      << " alone=" << alone.generated_token_ids.front() << " lead=" << lead
+                      << " windows=" << second.timings.overlay_windows << '\n';
+            if (lead > 0.1F) {
+                check(second.generated_token_ids.front() == alone.generated_token_ids.front(),
+                      "the streamed images beside a text prompt start as they do alone");
+            }
+        }
+    }
     std::cout << "VISION_RESIDENCY failures=" << failures << '\n';
 }
 
