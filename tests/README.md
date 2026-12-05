@@ -411,6 +411,21 @@ NINFER_DEPARTURE_ARTIFACT=$PWD/out/inkling2.ninfer NINFER_DEPARTURE_EXPERTS=host
   ctest --test-dir build -R ninfer_engine_departure_real_test --output-on-failure
 ```
 
+`ninfer_engine_first_token_real_test` checks, on a real model of any family without structured
+output, that requests which end their prompts in the same prompt pass each write their own first
+token: eight raw prompts whose first tokens differ, each alone, then released together in three
+rounds, then released while a longer prompt prefills so that they enter one pass.
+`NINFER_FIRST_TOKEN_ARTIFACT` names the artifact, and the test is skipped without it;
+`NINFER_FIRST_TOKEN_NGRAM_TABLE` names a table artifact (`off` runs the model without its table),
+`NINFER_FIRST_TOKEN_EXPERTS=host` or `disk` places the routed experts,
+`NINFER_FIRST_TOKEN_DEVICES` lists the CUDA devices and `NINFER_FIRST_TOKEN_STRUCTURED=1` turns
+structured output on:
+
+```bash
+NINFER_FIRST_TOKEN_ARTIFACT=$PWD/out/inkling2.ninfer \
+  ctest --test-dir build -R ninfer_engine_first_token_real_test --output-on-failure
+```
+
 `ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two
 equal greedy replies, the second (which resumes the prompt from the same cached state as the next
 request) is asked again with a string of it banned; the banned reply agrees with it up to the token
