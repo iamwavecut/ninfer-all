@@ -86,8 +86,8 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   (0.5 by default), verified by the target in one pass of decode rows. Its tokens and log
   probabilities are plain decoding's.
 - **Speculative decoding by context lookup.** Without `--spec`, `--lookup-ngram N` proposes what
-  followed the last N tokens' earlier occurrence in the sequence (up to `--draft-tokens`, 3 by
-  default, at most 7): the occurrence the sequence was already copying while it still matches, else
+  followed the last N tokens' earlier occurrence in the sequence (up to `--lookup-draft-tokens`, 3
+  by default, at most 7): the occurrence the sequence was already copying while it still matches, else
   the newest, and the target verifies the proposal in one pass of decode rows; the output
   is the one plain decoding gives.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the

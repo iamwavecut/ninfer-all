@@ -119,8 +119,9 @@ def translate(config, artifact, *, has_mtp, model_index=0, expert_bytes=None,
     out["ngram-draft-tokens"] = 0
     out["lookup-ngram"] = suffix if window > 1 else 0
     if out["lookup-ngram"]:
-        notes.append("Prompt lookup keeps the suffix-match threshold. NInfer shares the MTP draft width; "
-                     "Basalt can verify a longer lookup window and gates it with its draft policy.")
+        notes.append("Prompt lookup keeps the suffix-match threshold. NInfer verifies a lookup's drafts at "
+                     "their own width (--lookup-draft-tokens, the Engine's default unless set), apart "
+                     "from the MTP draft width; Basalt gates its lookup window with its draft policy.")
     relaxed = take("relaxed-drafting", 0)
     if relaxed not in (0, False):
         issue("relaxed-drafting", relaxed, "Lossy relaxed acceptance has no equivalent; exact acceptance is retained.")

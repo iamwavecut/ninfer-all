@@ -105,6 +105,36 @@ void a_stale_source_falls_back_to_the_scan() {
     require(lookup_draft(unique, 2, 4, out, lag) == 0 && lag == 0, "a miss must forget the source");
 }
 
+// A lookup's width a round: its own option within the family's widest verification, else the
+// family's automatic width within it, nothing without a lookup.
+void a_lookup_round_has_its_own_width() {
+    SpeculativeOptions speculative;
+    require(lookup_round_width(speculative, 7, 3, "test") == 0, "no lookup, no width");
+    speculative.lookup_ngram = 4;
+    require(lookup_round_width(speculative, 15, 7, "test") == 7, "the family's automatic width");
+    require(lookup_round_width(speculative, 7, 3, "test") == 3,
+            "another family's automatic width");
+    require(lookup_round_width(speculative, 4, 7, "test") == 4,
+            "the automatic width within the family's widest");
+    speculative.draft_tokens        = 2;
+    speculative.lookup_draft_tokens = 5;
+    require(lookup_round_width(speculative, 7, 3, "test") == 5,
+            "the lookup's own width, apart from the drafter's");
+    speculative.lookup_draft_tokens = 8;
+    bool refused = false;
+    try {
+        (void)lookup_round_width(speculative, 7, 3, "test");
+    } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a width past the family's widest must be refused");
+    speculative.lookup_ngram        = 0;
+    speculative.lookup_draft_tokens = 3;
+    refused                         = false;
+    try {
+        (void)lookup_round_width(speculative, 15, 7, "test");
+    } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a width without a lookup must be refused");
+}
+
 } // namespace
 
 int main() {
@@ -116,6 +146,7 @@ int main() {
         degenerate_arguments_are_refused();
         a_copy_keeps_its_source();
         a_stale_source_falls_back_to_the_scan();
+        a_lookup_round_has_its_own_width();
         std::printf("lookup draft checks passed\n");
         return 0;
     } catch (const std::exception& error) {

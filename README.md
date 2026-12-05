@@ -29,7 +29,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-12-05:** [Looped Qwen4-35B-A3B](docs/looped-qwen.md#looped-qwen4-35b-a3b), [published](#looped-qwen4-35b-a3b); faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090) and [DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting); Qwen4-35B-A3B [long contexts with device experts](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts); Flash-Next's [host token embedding](docs/qwen3-8-flash-next.md#run).
+- **2026-12-05:** [Looped Qwen4-35B-A3B](docs/looped-qwen.md#looped-qwen4-35b-a3b), [published](#looped-qwen4-35b-a3b); faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090) and [DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting); Qwen4-35B-A3B [long contexts with device experts](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts); Flash-Next's [host token embedding](docs/qwen3-8-flash-next.md#run); a [context lookup width](docs/cli.md#common-options) of its own; [context lookup by default](docs/qwen4-35b-a3b.md#context-lookup) for Qwen4-35B-A3B and Flint.
 - **2026-12-04:** [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [published](#qwen4-35b-a3b); [dense Qwen4](docs/qwen4-dense.md); [Tencent Hy4-Flash](docs/hy4-flash.md); [faster Qwen4-35B-A3B decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090); [Qwen4-35B-A3B DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting).
 - **2026-12-03:** [Looped DeepSeek-V4.1-Flash](docs/looped-qwen.md#looped-deepseek-v41), [published](#looped-deepseek-v41-flash).
 - **2026-12-02:** [Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next), [published](#looped-qwen38-flash-next).
@@ -701,10 +701,14 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   Tencent's drafter for Qwen3.8-27B, converted, decodes a code answer 3.08 times and a prose answer
   1.86 times as fast as plain decoding on an RTX 5090, where DFlash2 reaches 3.29 and 2.05
   ([measurements](docs/performance.md#dspine-on-qwen38-27b)).
-- Flint, which has no drafter, DeepSeek-V4.1-Flash without `--spec` and Inkling 2 draft by context lookup
-  (`--lookup-ngram N`, 1 to 7 drafts): what followed the last N tokens' earlier occurrence (the one
-  the sequence was already copying while it still matches, else the newest), verified in one pass of
-  decode rows.
+- Context lookup (`--lookup-ngram N`) proposes what followed the last N tokens' earlier occurrence
+  (the one the sequence was already copying while it still matches, else the newest), up to
+  `--lookup-draft-tokens` drafts a round apart from the drafter's (7, or 3 on Inkling 2,
+  DeepSeek-V4.1-Flash and Hy4-Flash), verified in one pass of decode rows: beside the drafter of
+  Flash-Next and Gemma 4, and alone on Flint, which has no drafter, DeepSeek-V4.1-Flash without
+  `--spec` and Inkling 2. Without `--spec`, Flint and Qwen4-35B-A3B's MTP serving one request match
+  8 tokens; a verbatim copy then decodes 1.85-1.86 times as fast on Qwen4-35B-A3B
+  ([context lookup](docs/qwen4-35b-a3b.md#context-lookup)).
 - `--adaptive-mtp` picks each round's width from measured draft survival and round cost: an MTP
   round's, and on Qwen3.5-core models a DFlash, DFlash2 or DSpine round's (`--draft-tokens` or half).
 - N-gram copy drafting beside the neural drafter (on with `--spec`) verifies up to 15 tokens copied

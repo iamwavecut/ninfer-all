@@ -104,16 +104,17 @@ ninfer::EngineOptions engine_options(const char* artifact) {
         const std::uint32_t count =
             drafts.empty() ? 4U : static_cast<std::uint32_t>(std::stoul(std::string(drafts)));
         if (backend == "lookup") {
-            options.speculative.lookup_ngram = 3;
+            options.speculative.lookup_ngram        = 3;
+            options.speculative.lookup_draft_tokens = count;
         } else {
             options.speculative.backend = backend == "mtp"       ? ninfer::SpeculativeBackend::Mtp
                                           : backend == "dflash"  ? ninfer::SpeculativeBackend::DFlash
                                           : backend == "dflash2" ? ninfer::SpeculativeBackend::DFlash2
                                           : backend == "dspine"  ? ninfer::SpeculativeBackend::DSpine
                                                                  : ninfer::SpeculativeBackend::DSpark;
-            options.speculative.draft_model = std::string(variable("NINFER_STOP_DRAFT_MODEL"));
+            options.speculative.draft_model  = std::string(variable("NINFER_STOP_DRAFT_MODEL"));
+            options.speculative.draft_tokens = count;
         }
-        options.speculative.draft_tokens = count;
     }
     return options;
 }

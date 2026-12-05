@@ -201,7 +201,9 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
 ```
 
 Serving one request at a time on one GPU with every expert, the engine drafts with the MTP block,
-two tokens a round, each round ending at the first draft at or below probability 0.5; with host
+two tokens a round, each round ending at the first draft at or below probability 0.5, and where
+the last eight tokens appeared earlier in the sequence it verifies up to seven tokens of what
+followed them instead ([Context lookup](#context-lookup)); with host
 experts it drafts three tokens a round, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The MTP
@@ -282,7 +284,9 @@ cell, two where a range is given:
 With host experts the engine drafts three tokens a round and keeps 2.67 GiB (UD-Q4_K_M) or
 2.83 GiB (Q8_0) of weights on the GPU beside the expert cache; greedy prose without drafts decoded
 at 126.6 and 109.5 tok/s, so drafting gained 20% and 3.6% on prose, 41% and 20% on code. Every run
-with drafts wrote the tokens of the same run without them. The host-expert rows and the five prompts
+with drafts wrote the tokens of the same run without them. The automatic rows predate the
+[context lookup](#context-lookup) beside the MTP block, which proposes nothing on these two
+prompts. The host-expert rows and the five prompts
 below were measured before the narrower unrolling of the experts' gate and up rows (the second item
 below), which made UD-IQ4_XS's automatic drafting 3.8% faster on code, UD-IQ1_S's row before the
 side-stream preparation (the fifth item below), and every row before the router's sorted selection
@@ -366,6 +370,54 @@ and on disk alike.
   products from two to eight columns made automatic drafting 3.1% slower, and loading the weights
   with the streaming cache hint (`ld.global.cs`) changed the speed by -0.8% to +1.2%; none of these
   is used. Every run wrote the tokens of the build before.
+
+### Context lookup
+
+Without `--spec`, a request served alone on one device (`--max-concurrency 1`) drafts with the MTP
+block and a context lookup (`--lookup-ngram 8`), with device or host experts: where its last eight
+tokens appeared earlier in the sequence, the round verifies up to seven tokens of what followed
+them (`--lookup-draft-tokens 7`) in place of the MTP block's drafts (two with device experts,
+three with host experts). Copying text from the prompt then commits several tokens a round;
+elsewhere the lookup rarely proposes. `--spec mtp` drafts without the lookup unless
+`--lookup-ngram` is given.
+
+Another RTX 3090 (350 W, its default limit, PCIe 4.0 x16, driver 595.91.07, EPYC 7502, CUDA 13.4.3,
+the build for `75;80;86;89;120a`, 2026-12-05), UD-IQ4_XS with the IQ4_NL table held in RAM
+(`--ngram-residency ram`: read from this host's disk a row at a time, the table made decode speeds
+vary by up to 40%), a context of 16,384, greedy, thinking off, one request at a time: the
+repository's prose and code prompts (256 tokens), summaries of 2K and 8K tokens of WikiText (400),
+the 2K text with "Repeat the text above word for word" (400), and six short prompts of
+512 tokens each past the end of turn (the mean). Decode tok/s; two runs where a range is given:
+
+| Drafting | Prose | Code | Summary 2K | Summary 8K | Copy 2K | Six prompts |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 166.4 | 166.7 | 163.6 | 161.8 | 163.3 | 165.1 |
+| MTP, 2 drafts | 198.5-199.6 | 245.2-246.8 | 231.0-231.8 | 237.7-238.6 | 266.5-267.5 | 238.9-239.8 |
+| MTP and lookup 8, 7 drafts (automatic) | 199.0 | 245.3-245.5 | 230.1-230.3 | 237.7-237.8 | 497.2 | 246.6-246.8 |
+| MTP and lookup 12, 7 drafts | 198.9 | 245.4 | 228.5 | 237.9 | 493.7 | 246.5 |
+| MTP and lookup 6, 7 drafts | 199.0 | 245.5 | 231.6 | 234.0 | 502.5 | 246.3 |
+| MTP and lookup 4, 7 drafts | 199.2 | 238.9 | 224.3 | 225.7 | 502.6 | 244.5 |
+| MTP and lookup 3, 7 drafts | 197.7 | 232.2 | 211.7 | 208.0 | 500.9 | 239.5 |
+| MTP and lookup 4, 4 drafts | 199.0 | 239.9 | 225.3 | 229.9 | 411.7 | 243.1 |
+| MTP and lookup 4, 15 drafts | 199.2 | 243.5 | 205.6 | 217.1 | 501.5 | 216.9 |
+
+The lookup of eight tokens copied 1.86 times as fast as MTP alone and decoded the other prompts
+within 0.8% of it (MTP alone varied by up to 0.7% between its two runs). Shorter matches proposed
+more text the answer did not repeat, which cost up to 13% on the 8K summary. Every text with seven
+lookup drafts or fewer equals decoding without drafts. A verification of more than eight tokens
+runs other GGUF kernels than plain decoding's (the decode kernels take at most eight columns),
+whose sums can round differently: fifteen lookup drafts changed the text on 9 of 11 prompts and
+decoded no faster, as MTP chains of eight and fifteen drafts without a floor changed the text
+where seven did not. `--lookup-draft-tokens` takes up to 15 on this family.
+
+With host experts (`--expert-residency host`, the CPU computing a share of the cache's misses) on
+the same card and prompts, the automatic three-draft MTP decoded the copy at 243.3-245.4 tok/s and
+with the lookup at 452.7-453.3 (1.85x); the other prompts stayed within the spread of MTP alone,
+which the CPU share widens to 3.3% (prose 170.3-176.0 against 171.2-171.7 with the lookup, the six
+prompts 220.6-222.5 against 224.7-224.9). Without drafts the prompts decode at 136.6-146.5. Every
+text equals decoding without drafts; the lookup's verify graphs take 56 MiB more. A lookup with
+several requests at once, over several devices or with disk experts (which run without drafts by
+default) is not measured, so the default adds none there.
 
 ### Prompt length
 
@@ -553,7 +605,7 @@ at the release's settings. Tok/s, with the tokens a round kept:
 | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
 |---|---:|---:|---:|---:|---:|---:|
 | none | 165.1 | 165.2 | 164.4 | 162.7 | 162.3 | 161.6 |
-| MTP, 2, floor 0.5 (automatic) | 271.0 (2.66) | 241.8 (2.33) | 198.7 (1.81) | 235.3 (2.19) | 209.9 (1.92) | 193.8 (1.76) |
+| MTP, 2, floor 0.5 | 271.0 (2.66) | 241.8 (2.33) | 198.7 (1.81) | 235.3 (2.19) | 209.9 (1.92) | 193.8 (1.76) |
 | DFlash2 BF16, 4, floor 0.7 | 326.8 (4.09) | 257.3 (3.00) | 175.2 (1.75) | 217.2 (2.33) | 199.1 (2.08) | 178.4 (1.80) |
 | DFlash2 Q8_0, 4, floor 0.7 | 332.7 (4.12) | 258.6 (3.02) | 176.7 (1.72) | 225.0 (2.38) | 205.9 (2.09) | 182.6 (1.80) |
 | DFlash2 Q8_0, 6, floor 0.6 | 372.2 (5.21) | 254.3 (3.30) | 171.0 (1.73) | 226.0 (2.57) | 210.7 (2.29) | 179.2 (1.83) |
@@ -572,8 +624,9 @@ With the experts in host memory (`--expert-residency host`; the AIME and greedy 
 Every greedy run wrote the tokens of the same prompt without drafts. Drafting one token less, five
 drafts at floors 0.5 and 0.6 decoded AIME at 353.9-356.1 tok/s, code at 246.4-252.3 and prose at
 171.7-174.5. Seven drafts without a floor were slower than with the floor 0.5 on every prompt
-(greedy prose 113.2-116.1 tok/s). The n-gram lookup (`--lookup-ngram 3`) beside the MTP block or
-four DFlash2 drafts was 2-11% slower on AIME and code and within 1.6% on prose.
+(greedy prose 113.2-116.1 tok/s). The n-gram lookup (`--lookup-ngram 3`, proposing as many tokens as
+the drafter: `--lookup-draft-tokens 2` or `4`) beside the MTP block or four DFlash2 drafts was
+2-11% slower on AIME and code and within 1.6% on prose.
 
 A drafter layer's projections that read the same input run as one call, the GGUF ones in shared
 launches of the vector kernel, and the candidate selector keeps each column's best tokens in

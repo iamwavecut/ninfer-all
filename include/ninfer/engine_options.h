@@ -80,6 +80,15 @@ struct SpeculativeOptions {
     // head is weakest -- output that repeats the input. Used as a draft source alongside the
     // configured backend, preferred whenever it finds a match.
     std::uint32_t lookup_ngram = 0;
+    // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
+    // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
+    // to this width and a drafter's up to its own. 0 leaves it to the Engine:
+    // kAutomaticLookupDraftTokens on Qwen3.8-Flash-Next's family, Gemma 4 and Flint,
+    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash. A verification wider
+    // than eight tokens runs other kernels, whose sums can round differently from plain
+    // decoding's. Qwen3.5-core models propose copies past the drafter's window with
+    // ngram_draft_tokens instead.
+    std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
@@ -106,8 +115,11 @@ struct SpeculativeOptions {
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
     // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round, with its MTP block
-    // also where the artifact carries a DFlash2 drafter; Gemma 4 with host or
-    // disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
+    // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
+    // them unless lookup_ngram is set; Flint at max_concurrency
+    // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
+    // with host or disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
@@ -119,6 +131,9 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
     static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
+    static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
+    static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
 };
 
 enum class DiagnosticLevel : std::uint8_t {

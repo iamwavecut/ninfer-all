@@ -245,13 +245,16 @@ int test_cli_contract() {
                        "cuBLAS prefill or context lookup on by default");
     const qb::BenchOptions route =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "mtp",
-                        "--draft-tokens", "3", "--lookup-ngram", "5", "--prefill-cublas",
-                        "--no-prefill-cublas-projections"});
+                        "--draft-tokens", "3", "--lookup-ngram", "5", "--lookup-draft-tokens",
+                        "12", "--prefill-cublas", "--no-prefill-cublas-projections"});
     failures += expect(route.prefill_cublas && !route.prefill_cublas_projections &&
                            route.speculative.lookup_ngram == 5 &&
+                           route.speculative.lookup_draft_tokens == 12 &&
+                           route.speculative.draft_tokens == 3 &&
                            route.speculative.backend == ninfer::SpeculativeBackend::Mtp,
                        "benchmark cuBLAS prefill and context-lookup controls");
-    for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
+    for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram",
+                             "--lookup-draft-tokens"}) {
         failures += expect(qb::usage_text("ninfer_bench").find(flag) != std::string::npos,
                            std::string("benchmark help omits ") + flag);
     }

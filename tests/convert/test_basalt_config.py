@@ -41,7 +41,7 @@ def test_flash_next_lookup_uses_the_working_backend_and_match_threshold():
     out, report = translated({"spec": 7, "suffix-draft": 3})
     assert out["draft-tokens"] == 6 and out["draft-min-p"] == 0
     assert out["lookup-ngram"] == 3 and out["ngram-draft-tokens"] == 0
-    assert any("longer lookup window" in item for item in report["notes"])
+    assert any("--lookup-draft-tokens" in item for item in report["notes"])
     capped, _ = translated({"spec": 6, "mtp-max-t": 4, "suffix-draft": 5})
     assert capped["draft-tokens"] == 3 and capped["lookup-ngram"] == 5
     off, _ = translated({"spec": 0})

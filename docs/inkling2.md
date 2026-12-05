@@ -184,8 +184,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](serving.md#adaptive-mtp)). The target keeps a draft only while it equals the token
-  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, 1 to 7
-  drafts, 3 by default) also drafts, and so does a [DSpine](maintainer/dspine.md) drafter trained
+  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, up to
+  `--lookup-draft-tokens` drafts, 3 by default, at most 7) also drafts, and so does a [DSpine](maintainer/dspine.md) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and
   sampled. incoai's [DFlash2 drafter](maintainer/dflash.md#inkling-2) (an artifact's optional
@@ -585,7 +585,14 @@ the batched controllers and the sorted route ([what runs](#what-runs)) NInfer-al
   the same floor. The floor 0.5 beside the adaptive width added 0.9-5.3% on five of six requests
   and cost 0.6% on the sixth.
 - **Context lookup.** `--lookup-ngram 3` decoded the greedy essay at 111.6 tok/s and the Python
-  task at 117.9, against 109.7 and 109.9 without drafts, with the same text.
+  task at 117.9, against 109.7 and 109.9 without drafts, with the same text. Three drafts a round
+  are the default: on another RTX 3090 (350 W, CUDA 13.4.3, 2026-12-05; greedy, thinking off, two
+  runs) `--lookup-ngram 4` with three decoded the repository's prose and code prompts, a summary of
+  2K tokens of WikiText and that text repeated word for word at 123.5-124.3, 119.8-120.7,
+  122.3-123.1 and 132.9-133.7 tok/s (without drafts 119.8-120.4, 119.6-120.3, 115.7-116.4 and
+  115.6-116.1), with seven at 114.9-115.1, 116.9-117.2, 110.0-110.3 and 132.5, slower than without
+  drafts on the first three: every visit verifies each row, and seven drafts proposed more text the
+  answer did not repeat. All texts equal decoding without drafts.
 - **Concurrency.** `ninfer-serve --max-concurrency 4`, four greedy chat requests of up to 256 tokens
   at once: 970 tokens in 4.9 s, 198.1 tok/s together (53.4-56.5 each); the first request's text
   equals its text alone, which decoded at 111.0 tok/s.

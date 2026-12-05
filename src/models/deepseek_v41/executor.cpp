@@ -343,6 +343,8 @@ struct Executor::Impl {
     // A prompt chunk attends over a staging ring of the window before it and the chunk itself,
     // which every block and sequence shares in turn.
     int prefill_ring = 0;
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     DeviceBuffer staging;
     // Beside an elastic expert cache, the compressed caches grow as far as the sequences reach.
     bool growing = false;
@@ -532,9 +534,11 @@ struct Executor::Impl {
             set_expert_ranges(split_by_room ? std::vector<double>(device.size(), 1.0)
                                             : options.expert_split);
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("deepseek_v41 executor: at most 7 drafts a round");
         }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
@@ -2011,7 +2015,7 @@ struct Executor::Impl {
         return std::max<int>(
             std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
             std::min<int>(gguf::kMaxVectorColumns,
-                          int(options.sequences) * (int(options.draft_tokens) + 1)));
+                          int(options.sequences) * (int(verify_drafts) + 1)));
     }
 
     // Proposals of a DSpine drafter for up to eight sequences at once; a decode step of more rows
@@ -4269,7 +4273,7 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         const int n = int(sequences.size());
-        if (options.draft_tokens == 0 || n <= 0 ||
+        if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
             throw std::invalid_argument("deepseek_v41 verify: invalid call");
@@ -4278,7 +4282,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("deepseek_v41 verify: invalid width");
             }
             rows += int(w);
@@ -4499,8 +4503,8 @@ struct Executor::Impl {
         const std::uint32_t batches = std::min<std::uint32_t>(options.sequences, 8);
         // A verification's graph is keyed by its rows: one (sequences, width) shape for each.
         std::vector<std::pair<std::uint32_t, std::uint32_t>> rounds;
-        for (std::uint32_t rows = 1; options.draft_tokens > 0 && rows <= 8; ++rows) {
-            for (std::uint32_t w = std::min(options.draft_tokens + 1, rows); w >= 1; --w) {
+        for (std::uint32_t rows = 1; verify_drafts > 0 && rows <= 8; ++rows) {
+            for (std::uint32_t w = std::min(verify_drafts + 1, rows); w >= 1; --w) {
                 if (rows % w == 0 && rows / w <= batches) {
                     rounds.emplace_back(rows / w, w);
                     break;
@@ -4827,6 +4831,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 std::uint32_t Executor::dspark_block() const noexcept {
     return impl_->drafter ? std::uint32_t(impl_->drafter->block) : 0;

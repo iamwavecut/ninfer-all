@@ -708,6 +708,7 @@ int run_tests() {
                                         "--lm-head-q6",
                                         "--log-colours",
                                         "--log-level",
+                                        "--lookup-draft-tokens",
                                         "--lookup-ngram",
                                         "--max-context",
                                         "--max-new",
@@ -776,18 +777,35 @@ int run_tests() {
                           route.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route.speculative.draft_tokens == 3,
                       "CLI did not parse the cuBLAS prefill and context-lookup controls");
-    // Without --spec, --draft-tokens sizes a context lookup (Flint, DeepSeek-V4.1); alone it is refused.
-    const ninfer::cli::Options lookup_only = parse(
-        {"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4", "--draft-tokens", "5"});
+    // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
+    const ninfer::cli::Options lookup_only =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4",
+               "--lookup-draft-tokens", "12"});
     failures += check(lookup_only.speculative.backend == ninfer::SpeculativeBackend::None &&
                           lookup_only.speculative.lookup_ngram == 4 &&
-                          lookup_only.speculative.draft_tokens == 5,
-                      "CLI refused or lost a context lookup's --draft-tokens");
-    failures += check(rejects([] {
-                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
-                                       "--draft-tokens", "5"});
-                      }),
-                      "CLI accepted --draft-tokens without --spec or --lookup-ngram");
+                          lookup_only.speculative.lookup_draft_tokens == 12 &&
+                          lookup_only.speculative.draft_tokens == 0,
+                      "CLI refused or lost a context lookup's --lookup-draft-tokens");
+    const ninfer::cli::Options lookup_beside =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "mtp", "--draft-tokens",
+               "2", "--lookup-ngram", "8", "--lookup-draft-tokens", "15"});
+    failures += check(lookup_beside.speculative.draft_tokens == 2 &&
+                          lookup_beside.speculative.lookup_draft_tokens == 15,
+                      "CLI did not keep the drafter's and the lookup's widths apart");
+    for (const std::vector<std::string>& refused :
+         {std::vector<std::string>{"--draft-tokens", "5"},
+          std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
+          std::vector<std::string>{"--lookup-draft-tokens", "5"},
+          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+        failures += check(rejects([&] {
+                              std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
+                                                            "hello"};
+                              args.insert(args.end(), refused.begin(), refused.end());
+                              (void)parse(args);
+                          }),
+                          "CLI accepted --draft-tokens without --spec, --lookup-draft-tokens "
+                          "without --lookup-ngram or a lookup width past 15");
+    }
     for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
         failures += check(help.find(flag) != std::string::npos,
                           "CLI help omits an accepted prefill or drafting control");

@@ -158,6 +158,10 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dspine, dflash or "
                                     "dspark");
     }
+    // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
+    // eight rows, the anchor and seven drafts.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Gemma 4");
     if (!mtp && !block && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
         throw std::invalid_argument(
             "--adaptive-mtp requires --spec mtp, dflash, dspark or dspine");
@@ -254,6 +258,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
+    executor.lookup_tokens = lookup_drafts;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
     executor.expert_cache_bytes = options.expert_cache_bytes;
@@ -399,6 +404,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            drafter.config.num_attention_heads, executor.draft_tokens,
                            speculative.lookup_ngram != 0 ? " where no context lookup matches" : "",
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
+    }
+    if (lookup_drafts != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Gemma 4: context lookup, %u-token match, up to %u drafts a round",
+                           speculative.lookup_ngram, lookup_drafts);
     }
     if ((mtp || block) && speculative.ngram_draft_tokens != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -625,6 +635,10 @@ struct Gemma4Core::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // the drafter's drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t lookup_drafts; // a context lookup's drafts a round (--lookup-draft-tokens)
+    // The most drafts a verification takes per row, the drafter's or a lookup's: the width of the
+    // sampling planes and of the per-position statistics.
+    const std::uint32_t verify_drafts;
     // --spec dspine, dflash or dspark: a masked block drafter in the assistant's place.
     const bool dspine;
     const SpeculativeBackend backend;
@@ -709,6 +723,8 @@ struct Gemma4Core::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          lookup_drafts(i.executor->options().lookup_tokens),
+          verify_drafts(i.executor->verify_tokens()),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine ||
                  options.speculative.backend == SpeculativeBackend::DFlash ||
                  options.speculative.backend == SpeculativeBackend::DSpark),
@@ -756,7 +772,7 @@ struct Gemma4Core::Impl {
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
-        const std::size_t width = std::size_t(drafts) + 1;
+        const std::size_t width = std::size_t(verify_drafts) + 1;
         if (structured_output) {
             token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
@@ -806,12 +822,12 @@ struct Gemma4Core::Impl {
             workspace =
                 std::max(workspace, ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
                                         static_cast<std::int32_t>(domain), 1,
-                                        static_cast<std::int32_t>(drafts), 1,
+                                        static_cast<std::int32_t>(verify_drafts), 1,
                                         static_cast<std::int32_t>(rows)));
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(drafts);
+            spec_drafts   = plane(verify_drafts);
             spec_targets  = plane(width);
             spec_licensed = plane(width);
             spec_extents  = plane(1);
@@ -821,7 +837,7 @@ struct Gemma4Core::Impl {
             spec_anchors  = plane(1);
             spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 5) *
+            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (verify_drafts + width + 5) *
                                                                sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
@@ -881,7 +897,7 @@ struct Gemma4Core::Impl {
                 CUDA_CHECK(ninfer::fill_and_wait(plane->p, 0, plane->bytes));
             }
             // A round's width is its drafts and the bonus column, one draft to all of them.
-            for (std::uint32_t k = 1; k <= drafts; ++k) {
+            for (std::uint32_t k = 1; k <= verify_drafts; ++k) {
                 const auto columns  = static_cast<std::int32_t>(k + 1);
                 const Tensor logits = instance.executor->logits(k + 1);
                 const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), 1});
@@ -930,7 +946,7 @@ struct Gemma4Core::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            verify_drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
         bool can = false;
         if (r.words_fed) {
             const auto from = static_cast<std::uint32_t>(*r.words_fed);
@@ -1523,11 +1539,11 @@ struct Gemma4Core::Impl {
         if (drafts > 0) {
             r.speculative.backend      = backend;
             r.speculative.enabled      = true;
-            r.speculative.draft_window = drafts;
-            r.speculative.accepted_per_position.assign(drafts, 0);
+            r.speculative.draft_window = verify_drafts;
+            r.speculative.accepted_per_position.assign(verify_drafts, 0);
             if (mtp_controller) {
                 r.speculative.adaptive = true;
-                r.speculative.rounds_per_window.assign(drafts, 0);
+                r.speculative.rounds_per_window.assign(verify_drafts, 0);
                 r.mtp_signal.reset();
             }
         }
@@ -2598,13 +2614,15 @@ struct Gemma4Core::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join: measured on an RTX 3090
-    // over 384-token chat answers, two requests gain with one draft each (370.0 tok/s together
-    // against 310.1 plain) and lose most of it with three (330.0), three gain a little with one
-    // (365.7 against 354.7) and four lose with one (387.6 against 397.2).
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
+    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
+    // more as requests join: measured on an RTX 3090 over 384-token chat answers, two requests gain
+    // with one draft each (370.0 tok/s together against 310.1 plain) and lose most of it with
+    // three (330.0), three gain a little with one (365.7 against 354.7) and four lose with one
+    // (387.6 against 397.2).
+    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
+                                                    std::uint32_t widest) noexcept {
+        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
     // One step of every decoding request. Those that speculate run one round together, the rest one
@@ -2615,7 +2633,8 @@ struct Gemma4Core::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        const std::uint32_t steps        = round_drafts(decoding, drafts);
+        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2665,7 +2684,7 @@ struct Gemma4Core::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, steps); }
+        if (!speculative.empty()) { speculative_round(speculative, steps, lookup_steps); }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
         stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
@@ -2782,7 +2801,7 @@ struct Gemma4Core::Impl {
     // own keyed draw, so the output is what plain decoding samples), the output policy takes what
     // it accepts of the run, and the executor commits the tokens fed up to the last of them.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
-                           std::uint32_t max_steps) {
+                           std::uint32_t max_steps, std::uint32_t lookup_steps) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2814,20 +2833,23 @@ struct Gemma4Core::Impl {
             steps = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, limit);
         }
-        std::vector<TokenId> all_drafts(b * drafts);
+        std::vector<TokenId> all_drafts(b * verify_drafts);
         std::vector<std::uint32_t> draft_extents(b, steps);
         // Context lookup (--lookup-ngram N): a row whose last N tokens, its anchor last, appeared
-        // earlier in its sequence proposes what followed then, in place of the assistant's guess,
-        // which is weakest where the output repeats its input; verification keeps it exact.
+        // earlier in its sequence proposes what followed then, up to lookup_steps drafts that the
+        // context has room for, in place of the assistant's guess, which is weakest where the
+        // output repeats its input; verification keeps it exact.
         std::vector<char> looked_up(b, 0);
         std::size_t lookups = 0;
-        if (lookup_ngram != 0) {
+        if (lookup_steps != 0) {
             for (std::size_t j = 0; j < b; ++j) {
                 std::vector<TokenId>& ledger = slots[batch[j]->slot].fed;
                 ledger.push_back(anchors[j]);
-                const std::uint32_t found =
-                    runtime::lookup_draft(ledger, lookup_ngram, steps, all_drafts.data() + j * drafts,
-                                          slots[batch[j]->slot].lookup_lag);
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    lookup_steps, max_context - batch[j]->position - 1);
+                const std::uint32_t found = runtime::lookup_draft(
+                    ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
+                    slots[batch[j]->slot].lookup_lag);
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;
@@ -2875,7 +2897,7 @@ struct Gemma4Core::Impl {
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * steps), steps,
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts));
+                            all_drafts.begin() + std::ptrdiff_t(j * verify_drafts));
                 draft_extents[j] = lengths[m];
                 ++m;
             }
@@ -2903,8 +2925,8 @@ struct Gemma4Core::Impl {
         std::vector<TokenId> proposed;
         proposed.reserve(b * k);
         for (std::size_t j = 0; j < b; ++j) {
-            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * drafts),
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts + k));
+            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * verify_drafts),
+                            all_drafts.begin() + std::ptrdiff_t(j * verify_drafts + k));
         }
         // The rows are packed at their own widths, no row verifying columns it cannot take; a row
         // that gathers logprobs keeps every row at the round's width, the layout their gather reads.
@@ -3019,7 +3041,7 @@ struct Gemma4Core::Impl {
         const std::size_t top = b * w * kMaximumTokenLogprobs;
         auto* host_ids        = static_cast<std::int32_t*>(host_logprobs->data());
         auto* host_values     = reinterpret_cast<float*>(
-            host_ids + slots.size() * (std::size_t(drafts) + 1) * kMaximumTokenLogprobs);
+            host_ids + slots.size() * (std::size_t(verify_drafts) + 1) * kMaximumTokenLogprobs);
         if (gather) {
             Tensor ids(logprob_ids.p, DType::I32, {ops::kLogprobTopK, columns, rows_n});
             Tensor values(logprob_values.p, DType::FP32, {ops::kLogprobTopK, columns, rows_n});

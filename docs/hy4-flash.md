@@ -99,6 +99,7 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 ## Limitations
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
-- Context-lookup speculative decoding (`--lookup-ngram`) is supported; no standalone draft model or
+- Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
+  round, 3 by default, at most 7) is supported; no standalone draft model or
   vision tower is part of the release.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

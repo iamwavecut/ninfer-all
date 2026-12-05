@@ -85,9 +85,11 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **Sampling defaults.** The release's: temperature 1.0, top-p 0.95, top-k 20.
 - **Speculative decoding by context lookup.** Recursive publishes no draft model. `--lookup-ngram
   N` proposes what followed the last N tokens' earlier occurrence in the sequence (up to
-  `--draft-tokens`, 3 by default, at most 7): the occurrence the sequence was already copying while
+  `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already copying while
   it still matches, else the newest, and the target verifies the proposal in one pass of
-  decode rows; the output is the one plain decoding gives. A [DSpine](maintainer/dspine.md)
+  decode rows; the output is the one plain decoding gives. Serving one request at a time
+  (`--max-concurrency 1`) without `--spec`, Flint drafts with `--lookup-ngram 8`; `--spec none` turns
+  it off. A [DSpine](maintainer/dspine.md)
   drafter trained for Flint drafts with `--spec dspine --draft-model PATH --draft-tokens N` (1 to
   7); none is published yet.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
@@ -283,16 +285,22 @@ repetitions, the first having spread ±22%.
 | RTX 4090 | 500 W | Ryzen 9 7950X | 13.4 | `89` |
 | RTX 3090 | 370 W | Threadripper PRO 3955WX | 12.8 | `86` |
 
-- **Context lookup.** `--lookup-ngram 4` through `ninfer-serve` on the RTX 5090, a greedy rewrite
-  of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
+- **Context lookup.** `--lookup-ngram 4` at three drafts a round through `ninfer-serve` on the RTX
+  5090, a greedy rewrite of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
   335.0 → 377.7 tok/s (1.13x), 164 of 255 proposed tokens accepted. The output equals plain
   decoding's.
-- **A lookup keeps its copy.** RTX PRO 6000 Blackwell Server, ninfer-serve, `--lookup-ngram 4`,
-  greedy, 400 tokens, two server starts each, November 10, 2026: six prompts that show a source
+- **A lookup keeps its copy.** RTX PRO 6000 Blackwell Server, ninfer-serve, `--lookup-ngram 4` at
+  three drafts a round, greedy, 400 tokens, two server starts each, November 10, 2026: six prompts that show a source
   file as two versions (three identifiers renamed, small numbers changed) and ask for the first
   again decoded at 573.5-657.4 tok/s when the newest occurrence was always proposed and at
   648.5-701.2 tok/s keeping the occurrence being copied (1.055-1.156x); a code and a prose request
   decoded within 0.1%. The answers were the same bytes.
+- **Lookup width.** RTX 3090 (350 W), ninfer-serve, host experts, greedy, thinking off, two server
+  starts each, December 5, 2026: `--lookup-ngram 8` at seven drafts a round decoded a request to
+  repeat a 2,000-token text word for word at 432.0-432.7 tok/s against 155.1 plain (2.79x); a story,
+  a Python function and a summary of a 2,000-token text decoded within 1% of plain (151.9-156.1).
+  `--lookup-ngram 4` copied at 443.9 and decoded the story at 150.9; three drafts a round copied at
+  351.4. The answers were the same bytes as plain decoding's.
 - **Typed decisions.** On an NVIDIA A40 (48 GB, `sm_86`, 300 W), `scripts/pods/decision_bench.py`
   (four sequences): about a 340-token state, 1, 4 and 16 questions answer in 118, 135 and 236 ms
   cold and 59, 95 and 203 ms once the state is kept; about an 11,660-token state in 2.20, 2.22 and
