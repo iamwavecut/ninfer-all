@@ -13,11 +13,13 @@
 // for each missing expert, either copies it into a device staging region (or, when the cache's
 // expert tier admits it, straight into a slot) by the copy engine, reads it across the bus when
 // the staging is full, or has the CPU compute its pairs from the bytes in RAM (host experts) or
-// from the file (disk experts); an expert the CPU computes crosses no bus and takes no slot. The
-// second stage of the layer waits for the request on the GPU, then runs the staged experts and adds
-// the CPU's products. The staged experts are reached through a second table that only the second
-// stage reads, so the resident stage needs no host at all. A narrow call takes the vector
-// products, which the CPU's equal bit for bit.
+// from the file (disk experts); an expert the CPU computes crosses no bus and takes no slot. Under
+// WDDM the host lists the copies instead, and a kernel on the call's stream, after the cached
+// stage, runs them once they are listed (MissOptions::copy_kernel). The second stage of the layer
+// waits for the request on the GPU, then runs the staged experts and adds the CPU's products. The
+// staged experts are reached through a second table that only the second stage reads, so the
+// resident stage needs no host at all. A narrow call takes the vector products, which the CPU's
+// equal bit for bit.
 //
 // A wide call runs as over device banks (ops::moe_experts_gguf): its experts with at most
 // ops::kGgufMoeVectorPairs pairs on the vector products, the others on the matrix kernel. The
@@ -112,12 +114,16 @@ struct MissOptions {
     std::uint32_t tail_skip_rank = 0;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
-    // Whether a narrow call's copies (staged and admitted experts, its missing pairs) run as a
-    // kernel on the copy stream that reads the source in place, instead of the copy engine. Where
-    // a device's copies queue behind one another (serialized_copy_queue), the service's copy-engine
-    // copies would wait behind the copies a graph queued after a replayed layer's wait for them.
-    // Unset: NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue().
-    // Wide calls copy with the copy engine.
+    // Whether a narrow call's copies (staged and admitted experts, their table entries, its
+    // missing pairs) run as a kernel on the call's stream between its cached and second stages,
+    // which reads the sources in place once the service has listed them
+    // (SegmentCopies::publish), instead of copy-engine copies the service issues on the rank's
+    // copy stream. The service then submits no device work and waits for none. Where a device's
+    // copies queue behind one another (serialized_copy_queue), the service's copy-engine copies
+    // would wait behind the copies a graph queued after a replayed layer's wait for them, and under
+    // WDDM a copy kernel the service launched beside that wait never ran either (#357). Unset:
+    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue(). Wide
+    // calls copy with the copy engine.
     std::optional<bool> copy_kernel;
 };
 
@@ -160,9 +166,10 @@ public:
     [[nodiscard]] Call begin(std::size_t layer, const Tensor& ids, const Tensor& m,
                              std::int32_t tokens, const ops::GgufMoeWeights& banks,
                              cudaStream_t stream);
-    // Narrow calls, enqueued: waits until the request's experts are staged and its CPU products
-    // written. Eager (the stream not capturing), it waits on the host and wakes the service first:
-    // the device may post the request long after begin() was enqueued.
+    // Narrow calls, enqueued after the cached stage: waits until the request's experts are staged
+    // (with the copy kernel, copies them) and its CPU products written. Eager (the stream not
+    // capturing), it waits on the host and wakes the service first: the device may post the
+    // request long after begin() was enqueued.
     void await(std::size_t layer, cudaStream_t stream);
     // Wide calls, eager, after begin(): waits on the host for the split, then brings the missing
     // experts the GPU runs into device memory, straight into a cache slot when the tier admits it,

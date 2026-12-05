@@ -8,6 +8,7 @@
 
 namespace ninfer {
 
+class DeviceBuffer;
 class PinnedHostBuffer;
 
 // Whether the driver model queues a device's memory copies behind one another whatever their
@@ -90,12 +91,35 @@ public:
     // The segment list's pinned bytes.
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 
+    // Published lists: the host queues a request's segments and publishes them, and a launch that
+    // the consumer enqueued earlier (launch_published, capturable) copies them once the request is
+    // published, so the host submits no device work and waits for none. Under WDDM a copy the host
+    // launched while a replayed graph waited on the device for that host never ran (#357).
+    //
+    // Publishes the segments queued since the last restart as request `request` (nonzero). The
+    // list must hold them all (queue() past the capacity drains it with an ordinary launch), and
+    // it stays the launch's until that launch has ended: restart only after the consumer waited
+    // for it.
+    void publish(std::uint32_t request) noexcept;
+    // Enqueues on `stream` a wait of one thread, which reads the request `*request` when it runs
+    // (pinned or device memory written before it), and a copy of 32 blocks: nothing when the
+    // request is 0, else the wait ends once the request is published and the copy copies its
+    // segments.
+    void launch_published(cudaStream_t stream, const std::uint32_t* request) const;
+    // The device time of the last published launch that copied, in microseconds, once every
+    // block of it ended; negative before.
+    [[nodiscard]] double published_microseconds() const noexcept;
+
 private:
     cudaStream_t stream_ = nullptr;
     std::size_t capacity_ = 0, count_ = 0, launched_ = 0;
     std::uint64_t widest_ = 0;
     std::uint32_t wide_blocks_ = 4;
     std::unique_ptr<PinnedHostBuffer> segments_;
+    // A published list's words: the host's (request, count, widest) and the device's times.
+    std::unique_ptr<PinnedHostBuffer> published_;
+    // The published request the wait hands its copy (device memory).
+    std::unique_ptr<DeviceBuffer> header_;
 };
 
 } // namespace ninfer
