@@ -397,7 +397,10 @@ waited for the host reach the device through mapped host memory and a copy kerne
 there would hold back the expert copies that end the wait. The bytes are the same either way. For
 the same reason the staged misses of GGUF host experts reach the device there by a copy kernel
 that reads them in place, not by the copy engine: a decode or verification call's misses and
-admissions, while a replayed layer waits for them; prompt chunks keep the copy engine.
+admissions, while a replayed layer waits for them; prompt chunks keep the copy engine. The service
+only lists such a call's copies: after the call's cached experts a kernel waits on the device until
+the list is published, then copies it, and the call's second stage follows, so the service submits
+no device work there.
 
 ### The CPU share
 

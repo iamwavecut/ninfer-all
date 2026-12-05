@@ -113,8 +113,11 @@ experts, which put a host-to-device copy behind a device-side wait for the host,
 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
 ([native host banks](qwen3-8-flash-next.md#the-expert-cache)). GGUF host experts with staged
 misses, whose service copies the missing experts while a replayed layer waits for them on the
-device, hung while the warm-up prepared the CUDA Graphs on Windows; on Windows and under WSL2 the
-service copies a decode or verification call's experts with a kernel that reads them in place
+device, hung while the warm-up prepared the CUDA Graphs on Windows, and so did a copy kernel the
+service launched beside that wait on some drivers (591.59 on an RTX 3060). On Windows and under
+WSL2 the service only lists a decode or verification call's copies in pinned memory: a kernel that
+the call runs after its cached experts waits on the device for the list and copies the experts
+from where they are, so the service submits no device work
 (`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the kernel on any driver). The pinned
 expert block is registered as mapped, and kernels read it at the device address CUDA gives each
 registered part: under WDDM that address may differ from the host's, and an RTX 4090 D faulted

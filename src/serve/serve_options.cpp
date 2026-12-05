@@ -277,6 +277,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
            "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
            "                                Windows and WSL2, which decode eagerly by default\n"
+           "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
