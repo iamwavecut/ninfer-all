@@ -21,7 +21,8 @@
 // must equal the GPU's bit for bit; so must a wide call whose experts two stages divide (as
 // staged misses run them). A call wider than kGgufMoeSplitTokens tokens gives its tokens the bits
 // of a call of any other such width, so a prompt span's chunks that wide equal their own calls in
-// one call (the executor's device groups); a narrower chunk's experts take other kernels there.
+// one call (the executor's device groups); a narrower chunk's experts take other kernels there, as
+// does a chunk of IQ1_M experts too narrow for their matrix kernel alone.
 // Expert-parallel parts over tables that hold only their own experts
 // (the others null) combine to the whole call's y bit for bit; parts that also hold a run of the
 // shared expert's width each combine close to it and within the oracle's bounds.
@@ -1199,6 +1200,11 @@ int main() {
         use_geometry(2560);
         failures += wide_call("iq3_xxs/iq4_nl span", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL,
                               seed++, 1024 + ops::kGgufMoeSplitTokens + 1, 1024);
+        // IQ1_M gate and up products take the matrix kernel only in calls that route more than 16
+        // rows to each expert: a span's chunk of 820 tokens of ten over 512 experts, the least
+        // that takes it alone, equals its own call beside a 1,024-token chunk.
+        failures += wide_call("iq1_m/iq4_nl span", QType::GGUF_IQ1_M, QType::GGUF_IQ4_NL, seed++,
+                              1024 + 820, 1024);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " MoE experts GGUF\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

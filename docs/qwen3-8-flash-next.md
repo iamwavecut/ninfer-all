@@ -735,9 +735,9 @@ hold a prompt back no longer.
 On one GPU, a step of a prompt without media or branched reads also takes the next chunks of the
 other such prompts that are prefilling, in the same order, while they fit the span: their chunks
 reach each layer together, so the layer's uncached experts cross the bus once for all of them, and
-with device experts the chunks wider than 64 tokens run in one expert call, which reads each
-routed expert's weights once for all of them. A step that does not end its prompt takes whole
-chunks, so each prompt runs the chunks it would run alone and computes the same bits. A prompt that would resume from a
+with device experts the chunks wider than 64 tokens (with IQ1_M experts, wider than their matrix
+kernel's least call: [Execution](#execution)) run in one expert call, which reads each routed
+expert's weights once for all of them. A step that does not end its prompt takes whole chunks, so each prompt runs the chunks it would run alone and computes the same bits. A prompt that would resume from a
 prefix another prompt of the step is about to keep waits for it, and a step that passes a shared
 prefix (below) runs alone. On the RTX 3090 above (host
 experts), eight requests got their last first token after 6.2-6.7 s instead of 19.3-20.9 s
@@ -1091,8 +1091,11 @@ not.
   chunks wider than 64 tokens. A chunk of up to 64 tokens runs alone: an expert call chooses its
   kernels by its width up to there (the decode form up to eight tokens, then the vector products
   for the experts with at most eight pairs), while the rows of a wider chunk take the matrix kernel
-  in a call of any width. Every row's products and fixed-point sums are then those of its chunk
-  alone, so a span computes the bits its chunks would one by one; several prompts' chunks read each
+  in a call of any width. IQ1_M routed experts take the matrix kernel only in a call that routes
+  more than 16 rows to each expert to their gate and up products and 6 or more to their down
+  products, so with them a chunk runs alone up to that width: 819 tokens with 512 experts and ten a
+  token (the IQ1_M Coder), 512 with 256 and eight. Every row's products and fixed-point sums are
+  then those of its chunk alone, so a span computes the bits its chunks would one by one; several prompts' chunks read each
   routed expert's weights once. The span and its call's workspace take memory of their own (1.6 GiB
   for eight 1,024-token chunks on the IQ1_M Coder): at startup, once the caches and the drafter are
   in, the span is the widest of eight, four and two chunks whose planes and workspace fit the

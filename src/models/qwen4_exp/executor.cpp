@@ -1352,6 +1352,8 @@ struct Executor::Impl {
     static constexpr std::uint64_t kLoneSpanShare  = 24;
     std::uint32_t span_chunks = kSpanChunks;
     std::uint32_t span_tokens = 0;
+    // The widest chunk a span runs in an expert call of its own (widest_lone_chunk).
+    std::int32_t lone_tokens = ops::kGgufMoeSplitTokens;
     DeviceBuffer span_stack, span_positions, span_rope, span_rows;
     // With the Vision tower: a media prompt's three-axis positions, [3, chunk] per chunk.
     DeviceBuffer span_mrope;
@@ -1470,6 +1472,7 @@ struct Executor::Impl {
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
+        lone_tokens = widest_lone_chunk();
         if (verify_width > 0 && options.dflash2) {
             plan_dflash2();
         } else if (verify_width > 0 && options.dspine) {
@@ -6406,14 +6409,39 @@ struct Executor::Impl {
         return t <= kVectorTokens || std::uint32_t(t) <= prompt_miss_tokens;
     }
 
-    // Whether a span runs the experts of a chunk of `t` tokens in a call of its own (group_end).
-    // ops::moe_experts_gguf and ops::moe_latent_gguf choose a call's kernels by its width up to
-    // ops::kGgufMoeSplitTokens tokens, in every placement: a chunk that narrow has its rows'
-    // arithmetic only in a call of its own width, as forward() runs it, whether or not the staged
-    // misses take it (narrow_chunk). A wider chunk's rows take the matrix kernel in a call of any
-    // width.
+    // Whether a span runs the experts of a chunk of `t` tokens in a call of its own (group_end):
+    // a chunk the staged misses take (narrow_chunk), or one of up to lone_tokens.
     [[nodiscard]] bool lone_chunk(std::int32_t t) const {
-        return narrow_chunk(t) || t <= ops::kGgufMoeSplitTokens;
+        return narrow_chunk(t) || t <= lone_tokens;
+    }
+
+    // The widest chunk whose rows' arithmetic depends on the width of its expert call, in every
+    // placement. ops::moe_experts_gguf and ops::moe_latent_gguf choose a call's kernels by its
+    // width up to ops::kGgufMoeSplitTokens tokens, and GGUF IQ1_M routed experts take the matrix
+    // kernel only once a call routes enough rows to each expert (gguf::iq1m_moe_matrix_pays): a
+    // chunk that narrow has its rows' arithmetic only in a call of its own width, as forward()
+    // runs it, while a wider chunk's rows take the kernels they take in a call of any width.
+    [[nodiscard]] std::int32_t widest_lone_chunk() const {
+        std::int32_t widest = ops::kGgufMoeSplitTokens;
+        if (!options.iq1m_matrix) { return widest; }
+        const std::int64_t per_token = config.num_experts_per_tok;
+        const std::int64_t experts   = config.num_experts;
+        const auto iq1m = [](const ExpertTable& table) { return table.format == QType::GGUF_IQ1_M; };
+        for (const LayerPlan& plan : layers) {
+            if (plan.dense || plan.moe.native || plan.moe.latent) { continue; }
+            for (const bool gate_up : {true, false}) {
+                const bool stored = gate_up ? iq1m(plan.moe.gate) || iq1m(plan.moe.up)
+                                            : iq1m(plan.moe.down);
+                if (!stored) { continue; }
+                std::int32_t t = widest;
+                while (t < std::int32_t(options.prefill_chunk) &&
+                       !ops::gguf::iq1m_moe_matrix_pays(gate_up, (t + 1) * per_token, experts)) {
+                    ++t;
+                }
+                widest = t;
+            }
+        }
+        return widest;
     }
 
     // A graph replays after the work of the stream it is launched on, not after that of the other
@@ -6505,8 +6533,7 @@ struct Executor::Impl {
     }
 
     // Whether a span's expert groups run over device banks: any run of consecutive chunks wider
-    // than ops::kGgufMoeSplitTokens tokens, up to the whole span, takes one expert call
-    // (group_end).
+    // than lone_tokens, up to the whole span, takes one expert call (group_end).
     [[nodiscard]] bool device_groups() const {
         return model.options().experts == ExpertResidency::Device;
     }
@@ -6633,14 +6660,14 @@ struct Executor::Impl {
 
     // The chunk after the expert group that starts at chunk `first` of a span. A group needs the
     // full pool and kPrefetchTokens or more, so that it runs from the layer's prefetched pool copy;
-    // a chunk of up to ops::kGgufMoeSplitTokens tokens, or one the staged misses take (lone_chunk),
-    // runs alone, as forward() runs it.
+    // a chunk of up to lone_tokens, or one the staged misses take (lone_chunk), runs alone, as
+    // forward() runs it.
     [[nodiscard]] std::size_t group_end(std::span<const SpanChunk> chunks, std::size_t first) const {
         if (lone_chunk(chunks[first].count)) { return first + 1; }
         if (device_groups()) {
-            // Over device banks the rows of a chunk wider than ops::kGgufMoeSplitTokens tokens have
-            // the products and fixed-point sums of the chunk alone in a call of any width, so a
-            // group takes any run of such chunks the span holds.
+            // Over device banks the rows of a chunk wider than lone_tokens have the products and
+            // fixed-point sums of the chunk alone in a call of any width, so a group takes any
+            // run of such chunks the span holds.
             std::size_t last = first + 1;
             while (last < chunks.size() && !lone_chunk(chunks[last].count)) { ++last; }
             return last;
