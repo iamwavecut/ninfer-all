@@ -589,7 +589,8 @@ struct Inkling2Core::Request {
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
     // The prompt's images in prompt order, and each image's span rows (BF16 [span][hidden], by
-    // vision item), encoded once when a prompt chunk first reaches the image.
+    // vision item), encoded once when a prompt chunk first reaches the image and dropped once a
+    // chunk begins past it.
     std::vector<MediaMark> media;
     std::vector<std::vector<std::uint16_t>> image_rows;
     double vision_seconds = 0.0;
@@ -2255,8 +2256,10 @@ struct Inkling2Core::Impl {
             const auto& span        = item.token_spans.front();
             const std::size_t first = std::max<std::size_t>(span.begin, begin);
             const std::size_t last  = std::min<std::size_t>(span.begin + span.count, end);
-            if (first >= last) { continue; }
             std::vector<std::uint16_t>& rows = r.image_rows[i];
+            // The rows of an image the prompt has passed are not read again.
+            if (span.begin + span.count <= begin) { std::vector<std::uint16_t>().swap(rows); }
+            if (first >= last) { continue; }
             if (rows.empty()) {
                 const auto start = Clock::now();
                 rows.resize(span.count * hidden);

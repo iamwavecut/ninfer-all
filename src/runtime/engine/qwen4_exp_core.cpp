@@ -696,6 +696,9 @@ struct Qwen4ExpCore::Request {
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
     double vision_seconds  = 0.0; // the Vision tower's run over the prompt's media
+    // Where the media the executor holds let the prompt prefill to; at it, the next round of
+    // media is encoded (Executor::set_media).
+    std::uint32_t media_ready = 0;
     ResolvedRequestOptions options;
     OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
@@ -1912,6 +1915,11 @@ struct Qwen4ExpCore::Impl {
                 }
             }
         }
+        // A media prompt prefills no further than its encoded media reach.
+        if (!r.media.empty() && r.media_ready > r.prefilled) {
+            until = std::min(until, r.media_ready);
+            after = std::min(after, until);
+        }
         const std::uint32_t chunk_tokens = executor.options().prefill_chunk;
         std::uint32_t step               = executor.prompt_step();
         const bool peers_decoding =
@@ -2227,10 +2235,12 @@ struct Qwen4ExpCore::Impl {
             branch_step(request);
             return std::nullopt;
         }
-        if (!r.media.empty() && r.prefilled == r.reused) {
-            // The tower encodes the media past the prefix the prompt resumes from. Its embeddings
-            // stay until another prompt's media replace them; prompts with media prefill one at a
-            // time, so this one is done first.
+        if (!r.media.empty() && r.prefilled < prompt_n &&
+            (r.prefilled == r.reused || r.prefilled == r.media_ready)) {
+            // The tower encodes the media past the prefix the prompt resumes from, a round at a
+            // time as far as the executor's merged-token limit holds them. Their embeddings stay
+            // until another round or prompt's media replace them; prompts with media prefill one
+            // at a time, so this one is done first.
             const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             const auto& vision = *instance.model->vision_config();
             const auto control = models::qwen3_5::build_vision_control(
@@ -2241,9 +2251,9 @@ struct Qwen4ExpCore::Impl {
                                  .control = &control.items[i]});
             }
             const auto vision_start = Clock::now();
-            if (executor.set_media(r.slot, items, data.positions, data.rope_delta) > 0) {
-                r.vision_seconds = seconds(vision_start, Clock::now());
-            }
+            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta);
+            if (round.encoded > 0) { r.vision_seconds += seconds(vision_start, Clock::now()); }
+            r.media_ready = round.ready;
         }
         const PromptStep step = prompt_step(r, cuts);
         if (opens_branches(r, step.tokens)) {

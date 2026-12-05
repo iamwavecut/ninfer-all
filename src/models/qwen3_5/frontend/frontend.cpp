@@ -1090,8 +1090,10 @@ public:
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
-        const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
+        // A prompt's media count against its context and the live-byte account only: their merged
+        // tokens are prompt tokens, and their prepared patches, all referenced until the request's
+        // tower has run, take at most the live-byte capacity, which holds at least one item.
+        const std::uint64_t vision_tokens = options.max_context;
         // Raw patches per soft token and values per patch: Gemma 4 pools 3 x 3 patches of
         // 3 x 16 x 16, DeepSeek-V4.1 merges 3 x 3 of 3 x 14 x 14, Inkling 2 2 x 2 of 3 x 20 x 20,
         // Qwen 2 x 2 of 2 x 3 x 16 x 16.
@@ -1108,15 +1110,21 @@ public:
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches   = vision_tokens * patches_per_token;
         if (vision_enabled) {
-            const std::uint64_t minimum_live =
-                processor.max_raw_patches * patch_features * sizeof(std::uint16_t);
-            if (minimum_live > options.media_live_bytes) {
+            processor.max_patch_bytes = options.media_live_bytes;
+            const std::uint64_t token_bytes =
+                patches_per_token * patch_features * sizeof(std::uint16_t);
+            const std::uint64_t item_tokens =
+                std::min<std::uint64_t>(vision_tokens, kMaximumVisionItemTokens);
+            if (item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
-                    "media live-byte capacity cannot hold the maximum supported Vision prompt");
+                    "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
+                    "of " + std::to_string(item_tokens) + " merged tokens (" +
+                    std::to_string((item_tokens * token_bytes + (1ULL << 20) - 1) >> 20) +
+                    " MiB)");
             }
             media_cache = std::make_shared<fi::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
-                options.media_preprocess_threads, static_cast<std::size_t>(minimum_live));
+                options.media_preprocess_threads);
         }
         if (!tokenizer || resources.public_token_count != tokenizer->vocab_size()) {
             throw std::invalid_argument(

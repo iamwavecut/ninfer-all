@@ -186,8 +186,12 @@ struct ProcessorOptions {
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
-    std::uint64_t max_raw_patches          = kMaximumPromptVisionRawPatches;
-    std::uint64_t max_vision_tokens        = kMaximumPromptVisionTokens;
+    // A prompt's media: at most the merged tokens and raw patches its context holds (the frontend
+    // sets them from max_context), and prepared patches of at most max_patch_bytes (the media
+    // live-byte capacity), since all of them stay referenced until the request's tower has run.
+    std::uint64_t max_raw_patches          = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t max_vision_tokens        = std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t max_patch_bytes          = kDefaultMediaLiveBytes;
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;

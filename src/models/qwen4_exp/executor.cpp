@@ -2773,8 +2773,8 @@ struct Executor::Impl {
         return vision_parameters_for(model, w);
     }
 
-    std::size_t set_media(std::uint32_t s, std::span<const MediaItem> items,
-                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
+    MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
         if (!vision_context) {
             throw std::invalid_argument("the model was loaded without its Vision tower");
         }
@@ -2790,15 +2790,22 @@ struct Executor::Impl {
         RankBinding bind(device, 0);
         const DeviceSpan backing{vision_backing.p, vision_backing.bytes};
         const std::size_t h = config.hidden_size;
-        std::size_t column  = 0, encoded = 0;
+        std::size_t column  = 0;
+        MediaRound round{.ready = static_cast<std::uint32_t>(tokens)};
         for (const MediaItem& item : items) {
             const auto& control = *item.control;
             // An item wholly inside the prefix the sequence holds is in its state already.
             const auto& scatter = control.scatter_indices;
             if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
             if (column + control.merged_count > options.vision_max_merged_tokens) {
-                throw std::invalid_argument("the prompt's media exceed the Vision merged-token "
-                                            "limit (--vision-max-merged)");
+                if (round.encoded == 0) {
+                    throw std::invalid_argument("a media item exceeds the Vision merged-token "
+                                                "limit (--vision-max-merged)");
+                }
+                // A vision start precedes the item, past the items encoded, so the prompt
+                // prefills past them and the next round goes on from there.
+                round.ready = static_cast<std::uint32_t>(scatter.front()) - 1;
+                break;
             }
             Tensor output = qwen3_5::execution::VisionContext::bind_output(backing, vision_plan,
                                                                            control.merged_count);
@@ -2816,7 +2823,7 @@ struct Executor::Impl {
                 columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
             }
             column += control.merged_count;
-            ++encoded;
+            ++round.encoded;
         }
         // A draft's first cell rotates at the last prompt token's position on one axis, which a
         // media token does not have: a prompt that ends in media does not draft with MTP.
@@ -2833,7 +2840,7 @@ struct Executor::Impl {
                                            column * h * 2, ranks[r].stream));
             CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
         }
-        return encoded;
+        return round;
     }
 
     // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
@@ -9180,9 +9187,9 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 
-std::size_t Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                                std::vector<std::int32_t> rope_positions,
-                                std::int32_t rope_delta) {
+MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
+                               std::vector<std::int32_t> rope_positions,
+                               std::int32_t rope_delta) {
     return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta);
 }
 
