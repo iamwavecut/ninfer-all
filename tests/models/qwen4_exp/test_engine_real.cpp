@@ -507,6 +507,68 @@ void shared_prefix_test(const char* artifact) {
     std::cout << " failures=" << failures << '\n';
 }
 
+// A prompt whose media pass --vision-max-merged is encoded in rounds: three images of 192 merged
+// tokens under a limit of 256 go one a round, the prompt steps stop where each next round starts,
+// and the answer is the one the Engine gives when it encodes all three at once.
+// NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+void media_rounds_test(const char* artifact) {
+    auto o = options(artifact, 4);
+    o.enable_vision   = true;
+    o.max_concurrency = 1;
+    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
+        const std::string_view place(experts);
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
+    }
+    ninfer::ChatMessage user;
+    user.role = ninfer::ChatRole::User;
+    for (int i = 0; i < 3; ++i) {
+        ninfer::MessagePart image;
+        image.kind              = ninfer::MessagePartKind::Media;
+        image.media.kind        = ninfer::MediaKind::Image;
+        image.media.bytes       = gradient_ppm(512, 384, 61 * i);
+        image.media.media_type  = "image/x-portable-pixmap";
+        image.media.source_name = "round" + std::to_string(i) + ".ppm";
+        user.parts.push_back(std::move(image));
+    }
+    user.parts.push_back(ninfer::MessagePart{
+        .kind  = ninfer::MessagePartKind::Text,
+        .text  = "Describe how these three images differ, in two sentences.",
+        .media = {}});
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(user));
+    input.options.enable_thinking = false;
+    const auto r                  = request(32);
+    const auto run = [&](std::uint32_t merged_limit, PromptSteps& steps) {
+        auto limited                     = o;
+        limited.vision_max_merged_tokens = merged_limit;
+        ninfer::Engine engine(limited);
+        auto handle = engine.submit(engine.prepare(input), r,
+                                    ninfer::OutputConsumerMode::Streaming,
+                                    {.prompt_progress = true});
+        return handle.wait(&steps);
+    };
+    PromptSteps whole_steps, round_steps;
+    const auto whole  = run(16384, whole_steps);
+    const auto rounds = run(256, round_steps);
+    check(whole.prompt.has_media && whole.generated_token_ids.size() == 32 &&
+              rounds.generated_token_ids.size() == 32,
+          "media prompts complete with and without rounds");
+    check(rounds.prompt.prompt_tokens == whole.prompt.prompt_tokens,
+          "the merged-token limit leaves the 192-token images whole");
+    check(round_steps.processed.size() > whole_steps.processed.size(),
+          "the prompt steps stop where each next media round starts");
+    check(rounds.generated_token_ids == whole.generated_token_ids,
+          "a prompt encoded in media rounds answers as one encoded at once");
+    std::cout << "MEDIA_ROUNDS prompt=" << rounds.prompt.prompt_tokens << " whole_steps=";
+    for (const auto processed : whole_steps.processed) { std::cout << processed << ','; }
+    std::cout << " round_steps=";
+    for (const auto processed : round_steps.processed) { std::cout << processed << ','; }
+    std::cout << " drafted=" << rounds.speculative.drafted_tokens
+              << " accepted=" << rounds.speculative.accepted_tokens << " failures=" << failures
+              << '\n';
+}
+
 void ngram_cache_test(const char* artifact) {
     const auto input = tokens(700, 19); // two prefill chunks; identical shape in every mode
     for (const auto drafts : {0U, 4U}) {
@@ -1093,6 +1155,7 @@ int run_test() {
     if (const char* media_only = std::getenv("NINFER_FLASH_NEXT_MEDIA_ONLY");
         media_only && std::string_view(media_only) == "1") {
         media_cache_test(artifact);
+        media_rounds_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");

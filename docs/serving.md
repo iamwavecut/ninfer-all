@@ -1754,7 +1754,8 @@ single-flight build. `--media-cache-mib` bounds LRU-retained payloads, while
 not invalidate a request reference, and live bytes are returned only when the final reference is
 released. Requests preparing media hold, in arrival order, the most patch bytes their parts may take
 (each image at its resize bound, each video at one item's), together at most `--media-live-mib`, so
-concurrent partial builds cannot deadlock the memory account.
+concurrent partial builds cannot deadlock the memory account. A prompt without media does not wait
+for them.
 
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
 the prepared token count and configured context ceiling. A media preprocessing resource rejection,
