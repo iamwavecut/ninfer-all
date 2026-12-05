@@ -402,9 +402,11 @@ The same runs went on an RTX 5090 (32 GB, 575 W), an RTX 4090 (24 GB, 450 W) and
 build. A context that leaves no room beside the experts on the device ran with them in host memory
 (`--expert-residency host`, "host" in the Experts column), which also keeps the sparse-attention KV
 in pinned host memory with 330 MiB of its blocks on the device; the 65,130-token prompt ran both
-ways. On the device the RTX 5090 held the contexts up to 524,288 and ran out of memory at startup
-at 1,048,576; the RTX 4090 and the RTX 3090 held 262,144 without drafts only, with the workspace
-shrunk to 928 and 925 MiB (the MTP block's weights then ran out of memory at startup).
+ways. Device experts kept every position's KV on the device (`--kv-resident all`; by default it
+streams where it would crowd the device, [below](#long-contexts-with-device-experts)): the RTX 5090
+held the contexts up to 524,288 and ran out of memory at startup at 1,048,576; the RTX 4090 and the
+RTX 3090 held 262,144 without drafts only, with the workspace shrunk to 928 and 925 MiB (the MTP
+block's weights then ran out of memory at startup).
 
 On the RTX 5090 (EPYC 9B14, PCIe 5.0):
 
@@ -464,6 +466,34 @@ tokens a round with host experts (two with device experts), gained 31%, 11% and 
 tokens after the same prompt and kept different numbers of tokens a round. On every card each run
 with drafts wrote the tokens of the same run without them, and host experts wrote the tokens of
 device experts at 65,130.
+
+### Long contexts with device experts
+
+With device experts on one GPU, the sparse-attention KV streams from pinned host memory, as with
+host experts, where every position's KV would take more than half the device memory free after the
+weights (`--kv-resident auto`, the default): 32,768 positions' blocks stay on the device. The
+longer contexts then run with every expert on the device. Another RTX 3090 (350 W; Ryzen 9 7945HX,
+PCIe 4.0 x16, driver 610.57.04) and another RTX 5090 (575 W; Ryzen 9 9950X3D, PCIe 5.0 x16, driver
+595.112.07) ran the prompts above, at 1,048,098 tokens also with host experts on the same host:
+
+| Card | Prompt tokens | Experts | Prompt | Decode without drafts | Automatic MTP | DFlash2 |
+|---|---:|---|---:|---:|---:|---:|
+| RTX 3090 | 261,666 | GPU | 4.64k | 135.9 | 179.6 (2.18) | 164.7 (2.06) |
+| RTX 3090 | 523,810 | GPU | 3.79k | 123.6 | 153.2 (2.12) | 135.4 (1.87) |
+| RTX 3090 | 1,048,098 | GPU | 1.97k | 107.6 | out of memory | out of memory |
+| RTX 3090 | 1,048,098 | host | 3.35k | 95.5 | not run | not run |
+| RTX 5090 | 1,048,098 | GPU | 8.16k | 174.0 | 229.0 (2.35) | not run |
+| RTX 5090 | 1,048,098 | host | 8.59k | 160.9 | not run | not run |
+
+At 261,666 and 523,810 tokens the RTX 3090 drafts with every expert on the device, with MTP 18% and
+19.5% faster than host experts on the RTX 3090 above (EPYC 7502; 151.7 and 128.2 tok/s). At
+1,048,098 tokens device experts decoded 12.7% faster than host experts on the RTX 3090 and 8.1% on
+the RTX 5090, but ran the prompt slower: 1.97k tok/s instead of 3.35k on the RTX 3090 (532 seconds
+instead of 313, with the same prompt chunks and KV blocks on the device and 2.5 GiB of workspace
+instead of 2.9; not profiled) and 8.16k instead of 8.59k on the RTX 5090. For a prompt that long the
+RTX 3090 finishes sooner with host experts; its MTP block and DFlash2 drafter ran out of memory at
+startup with device experts. Every run wrote the tokens of the run without drafts, and device
+experts wrote those of host experts.
 
 ## DFlash2 drafting
 
@@ -533,6 +563,30 @@ head. On the same card (four passes) that was 2.6% slower on code, 2.82 tokens a
 faster on greedy and sampled prose, so DFlash2 drafts through the whole head unless
 `--lm-head-draft` asks for the proposal head. A drafter attached without that Use refuses
 `--lm-head-draft` until it is attached again.
+
+With device experts a round of two to four DFlash2 requests verifies at most eight tokens, the
+widest call of the GGUF vector kernels: three drafts a request for two requests, one for three or
+four. Five or more requests verify every draft, and host or disk experts keep every draft at any
+count. `ninfer-serve` with `--max-concurrency 4`, four drafts at the floor 0.7 and bursts of
+256-token chat requests, one run a cell, in aggregate tok/s (a lone request's runs of the same code
+differed by up to 8.5%, its prompts carrying a nonce of their own each run):
+
+| Card | Requests | Every draft | At most eight tokens a round |
+|---|---:|---:|---:|
+| RTX 3090 | 2 | 246.0 | 250.9 |
+| RTX 3090 | 3 | 263.3 | 282.9 |
+| RTX 3090 | 4 | 270.5 | 315.5 |
+| RTX 5090 | 2 | 453.7 | 487.6 |
+| RTX 5090 | 3 | 469.5 | 538.8 |
+| RTX 5090 | 4 | 539.8 | 580.4 |
+
+At six and eight requests on the RTX 5090 (`--max-concurrency 8`) no drafts decoded 590.0-600.0
+and 648.4-662.5 tok/s in aggregate against every draft's 590.9 and 606.6, but slower in the steady
+part of the burst (618.3-632.7 and 679.8-694.3 against 683.9 and 697.5), so five or more requests
+keep every draft. On the RTX 3090 the drafter ran out of memory at `--max-concurrency 8`, before
+this limit too. Qwen3.8-Flash-Next's Coder IQ1_M release with host experts (`--spec dflash2`,
+RTX 3090) decoded slower within eight tokens, 122.0 and 124.0 tok/s at two and four requests
+against 127.4 and 156.5.
 
 ## Checks on a synthetic checkpoint
 

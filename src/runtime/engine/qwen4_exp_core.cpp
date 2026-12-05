@@ -358,6 +358,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
     load.proposal     = proposal;
@@ -440,9 +441,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
-    // Host and disk experts trade device KV for expert slots by default.
+    // Host and disk experts trade device KV for expert slots by default; device experts stream it
+    // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
+    // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = options.kv_resident_positions.value_or(
         options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    executor.kv_resident_when_short =
+        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -836,6 +841,10 @@ struct Qwen4ExpCore::Impl {
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
+    // The verification columns a round of two to four DFlash2 requests with device experts keeps
+    // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
+    // host or disk experts) for no limit.
+    const std::uint32_t round_columns;
     const DiagnosticObserver diagnostics;
     // With --adaptive-mtp, the steps a round drafts and verifies: from one draft, since each draft
     // is a step of the MTP block of its own here, up to `drafts`.
@@ -925,6 +934,10 @@ struct Qwen4ExpCore::Impl {
           reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
+          round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                                options.expert_residency == ExpertResidency::Device
+                            ? 8
+                            : 0),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -2980,13 +2993,20 @@ struct Qwen4ExpCore::Impl {
     // The drafts each request of a round of `b` may verify: every draft, or with round_tokens as
     // many as keep the round's verification within it (with 64 tokens, seven each for eight
     // requests); 0 past that, where the requests decode without drafts. A wider verification
-    // copies every missing expert to the GPU, and its drafts cost more than they keep. More than
-    // kMaximumSpeculativeRows requests decode without drafts.
+    // copies every missing expert to the GPU, and its drafts cost more than they keep. Two to four
+    // DFlash2 requests with device experts keep their round within round_columns (three drafts each
+    // for two, one for three or four); five or more, for whom it leaves no draft, verify every
+    // draft, which decoded faster than none. With host experts that limit decoded slower. More
+    // than kMaximumSpeculativeRows requests decode without drafts.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t b) const {
         if (b > kMaximumSpeculativeRows) { return 0; }
-        if (round_tokens == 0 || b == 0) { return drafts; }
-        const auto width = round_tokens / static_cast<std::uint32_t>(b);
-        return width > 1 ? std::min(drafts, width - 1) : 0;
+        if (b == 0) { return drafts; }
+        if (round_tokens != 0) {
+            const auto width = round_tokens / static_cast<std::uint32_t>(b);
+            return width > 1 ? std::min(drafts, width - 1) : 0;
+        }
+        const auto width = b > 1 ? round_columns / static_cast<std::uint32_t>(b) : 0;
+        return width > 1 ? std::min(drafts, width - 1) : drafts;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, one token

@@ -83,6 +83,11 @@ struct ExecutorOptions {
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
+    // With kv_resident 0 on one device: the layers stream as with kDefaultKvResidentPositions when
+    // every position's KV would take more than half the device memory free after the weights
+    // (--kv-resident auto with device experts), so a long context leaves room for the drafter
+    // and the workspace.
+    bool kv_resident_when_short = false;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
