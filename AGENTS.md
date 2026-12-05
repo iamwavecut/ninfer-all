@@ -70,7 +70,7 @@ CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads
 (`--tensor-parallel`).
 Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
 heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
-the family's placements, CPU share, MTP, Vision and tensor parallelism. Qwen released it on
+the family's placements, CPU share, MTP, Vision, loop adapter and tensor parallelism. Qwen released it on
 2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
 Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
 safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,

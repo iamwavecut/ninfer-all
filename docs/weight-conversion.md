@@ -246,7 +246,8 @@ looped Qwen3.8-27B adapter ([a loop adapter](#a-loop-adapter)).
 
 ### A loop adapter
 
-A Qwen3.5-core dense model takes a recurrent-depth loop adapter as an overlay, an artifact of its
+A Qwen3.5-core dense model, Qwen3.8-Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1 take a
+recurrent-depth loop adapter ([loop adapters](looped-qwen.md)) as an overlay, an artifact of its
 own that the engine attaches to the model's artifact (`--loop-adapter`): `--recipe loop_adapter
 --components loop --source loop=ADAPTER.safetensors` stores the adapter's tensors as published
 (FP32), with its metadata from the `.json` of the same name beside it; `--model` names the base

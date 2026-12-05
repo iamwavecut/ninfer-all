@@ -520,8 +520,17 @@ run order; the stored layers stay the model's.
   (`ops::moe_route` with a logit delta). A visit with shared-expert updates leaves the shared
   expert out of the routed call and adds its own run of it, gate and up with their updates in FP32,
   times the expert's sigmoid score (`ops::moe_experts_add_scaled`).
+- **Delta scale.** `delta_scale: rms_match` in the loop config
+  ([Looped Qwen4-35B-A3B](../looped-qwen.md#looped-qwen4-35b-a3b); without the key the scale is
+  `raw`) makes the entry and the mixers add `tanh(g) d rms(v) / rms(d)` for each stream, `d` the
+  low-rank delta and `v` the anchor or the mixer's stack, where the raw form adds `g d`
+  (`ops::LoopDeltaScale`). The matched form takes two launches: the product `d` in the summation
+  order of the raw kernels, then one block for each column and stream, which sums both squares,
+  scales and adds. The entry keeps `d` in its output; a mixer keeps it in an FP32 workspace plane
+  of at most 256 columns and takes a wider call 256 columns at a time. A config with `lora_rank` 0
+  has no projection, router or shared-expert updates, and its visits run the base plans.
 - **Pass planes.** A call keeps its columns' anchor, previous exit and pass-0 exit (FP32 `[W, columns]`,
-  `W` = 10,240) and its mixers' products; spans keep them per token. LoopCD's weight is a device
+  `W` = 10,240, or 8,192 at hidden 2048) and its mixers' products; spans keep them per token. LoopCD's weight is a device
   value per sequence, zero for a request with thinking off (`Executor::set_loop_cd`); the sequence
   records the choice in its snapshots and images, and the Engine core reuses a context only with
   the same choice.

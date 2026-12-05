@@ -313,7 +313,8 @@ stay within the 384 MiB the cache leaves free.
 `NINFER_FLASH_NEXT_SAMPLING_ONLY=1` repeats the seeded K=1 request over three sequence slots,
 with and without CUDA graphs, and reports the first differing token's top-logprob records.
 `NINFER_FLASH_NEXT_LOOP_ADAPTER=PATH` runs every mode with a loop adapter overlay
-([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next));
+([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next), or
+[Looped Qwen4-35B-A3B](../docs/looped-qwen.md#looped-qwen4-35b-a3b) with a Qwen4-35B-A3B artifact);
 `NINFER_FLASH_NEXT_LOOP_PASSES` and `NINFER_FLASH_NEXT_LOOP_CD_OMEGA` set its passes and LoopCD
 weight. `NINFER_FLASH_NEXT_LOOP_ONLY=1` runs the loop checks alone, comparing tokens and log
 probabilities exactly: one pass against the base model, CUDA Graphs against eager execution, and
