@@ -294,8 +294,9 @@ does not fit beside every expert at the test's options; place the experts on the
 with the resident one: the same greedy tokens and log probabilities for one image and for three
 whose merged tokens exceed `NINFER_FLASH_NEXT_VISION_MAX_MERGED` (default 640) together, so the
 prompt prefills between rounds of media, each request reporting the items the streamed tower
-encoded, and the three again beside a text prompt of four chunks; `NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24),
-`NINFER_FLASH_NEXT_EXPERTS` places the experts and
+encoded, and the three again beside a text prompt of four chunks;
+`NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
+places the experts and
 `NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
 (stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
 for checks that compare two runs of one model.
