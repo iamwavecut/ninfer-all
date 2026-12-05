@@ -1707,6 +1707,11 @@ struct Executor::Impl {
         }
     }
 
+    [[nodiscard]] ops::LoopDeltaScale loop_delta_scale() const noexcept {
+        return config.loop->delta_rms_match ? ops::LoopDeltaScale::RmsMatch
+                                            : ops::LoopDeltaScale::Raw;
+    }
+
     // Whether the adapter works on the stack before visit `plan` reads it, or after its experts.
     [[nodiscard]] static bool loop_enters(const LayerPlan& plan) noexcept {
         return plan.loop && (plan.loop->anchor || plan.loop->entry || plan.loop->mixer);
@@ -1736,7 +1741,7 @@ struct Executor::Impl {
                                   e.state_gate, e.mix_gate,
                                   config.loop->entry_rms_match ? ops::LoopEntryScale::RmsMatch
                                                                : ops::LoopEntryScale::ReferenceRms,
-                                  x, *rank.workspace, s);
+                                  loop_delta_scale(), x, *rank.workspace, s);
             if (!e.mixers.empty()) {
                 Tensor u(planes.u, DType::FP32, {e.mixer_rank, count});
                 Tensor stats = rank.workspace->alloc(DType::FP32, {streams * count});
@@ -1746,7 +1751,8 @@ struct Executor::Impl {
         if (visit.mixer) {
             const VisitPlan::Mixer& m = *visit.mixer;
             const Tensor u(planes.u, DType::FP32, {m.u_rows, count});
-            ops::loop_stack_mix_apply(x, u, m.rank_offset, m.up, m.kappa, m.gamma, s);
+            ops::loop_stack_mix_apply(x, streams, u, m.rank_offset, m.up, m.kappa, m.gamma,
+                                      loop_delta_scale(), *rank.workspace, s);
         }
     }
 
@@ -2570,6 +2576,12 @@ struct Executor::Impl {
                 bytes, ops::loop_stack_entry_workspace_bytes(
                            streams, static_cast<std::int32_t>(config.loop->entry_rank), 1, t) +
                            round_up(std::uint64_t(streams) * t * 4));
+        }
+        if (visit.mixer) {
+            bytes = std::max<std::size_t>(
+                bytes, ops::loop_stack_mix_apply_workspace_bytes(
+                           static_cast<std::int32_t>(config.hc_count * config.hidden_size), 1, t,
+                           loop_delta_scale()));
         }
         if (plan.own_shared()) {
             const SharedExpertPlan& p   = *plan.shared_expert;
