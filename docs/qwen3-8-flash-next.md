@@ -890,7 +890,9 @@ its own blocks, for the tokens that the repository's frequency ranking lists fir
 ([Speculative decoding](cli.md#speculative-decoding)). The MTP block's drafts then project through
 those rows instead of the whole head, and a draft's probability for `--draft-min-p` is taken over
 them; `--full-draft-head` keeps the whole head and `--lm-head-draft` requires the proposal head.
-[Qwen4-35B-A3B](qwen4-35b-a3b.md#speed-on-an-rtx-3090) measures it; the published Flash-Next and
+A DFlash2 drafter that `attach_dflash2.py` attached to such an artifact projects its drafts through
+the proposal head only with `--lm-head-draft`.
+[Qwen4-35B-A3B](qwen4-35b-a3b.md#speed-on-an-rtx-3090) measures both; the published Flash-Next and
 Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared

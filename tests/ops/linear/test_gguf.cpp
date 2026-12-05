@@ -632,6 +632,93 @@ int run_grouped_project(std::uint32_t seed) {
     return failures;
 }
 
+// ops::linear_together over GGUF problems writes into every output the bytes of its own
+// ops::linear call, in a workspace sized for the largest problem alone: Q8_0 (a DFlash2 drafter's
+// projections) with 128-row tiles and without, BF16 and FP32 outputs, beside Q4_K and Q6_K
+// problems that group by type, at widths of the vector kernels (1 to 8) and the matrix kernels.
+int run_linear_together(std::uint32_t seed) {
+    constexpr std::int32_t kK = 2048;
+    const auto all = cases();
+    const auto find = [&](QType qtype) -> const TypeCase& {
+        for (const auto& c : all) {
+            if (c.qtype == qtype) { return c; }
+        }
+        throw std::logic_error("linear_together: missing case");
+    };
+    struct Problem {
+        QType qtype;
+        std::int32_t rows;
+        bool fp32;
+    };
+    const Problem problems[] = {
+        {QType::GGUF_Q8_0, 512, false}, {QType::GGUF_Q8_0, 256, false},
+        {QType::GGUF_Q8_0, 256, true},  {QType::GGUF_Q8_0, 96, false},
+        {QType::GGUF_Q4_K, 384, true},  {QType::GGUF_Q8_0, 33, true},
+        {QType::GGUF_Q6_K, 128, false}, {QType::GGUF_Q4_K, 70, false}};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    for (const Problem& p : problems) {
+        const auto host = random_blocks(find(p.qtype), p.rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        weights.push_back(gguf_weight(p.qtype, blocks.back().p, p.rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3, 5, 8, 9, 17, 40}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x_buffer(x_host.size() * sizeof(__nv_bfloat16));
+        x_buffer.copy_from_host(x_host.data(), x_buffer.bytes);
+        const Tensor x(x_buffer.p, DType::BF16, {kK, t});
+        std::size_t capacity = 0;
+        for (const Problem& p : problems) {
+            capacity = std::max(capacity,
+                                ops::linear_workspace_capacity_bytes(
+                                    p.qtype, p.rows, kK, ops::LinearPolicy::A16Only, t, t));
+        }
+        WorkspaceArena workspace(capacity);
+        std::vector<DeviceBuffer> own, together;
+        std::vector<Tensor> own_out, together_out;
+        for (const Problem& p : problems) {
+            const std::size_t bytes = std::size_t(p.rows) * t * (p.fp32 ? 4 : 2);
+            own.emplace_back(bytes);
+            together.emplace_back(bytes);
+            check(cudaMemset(own.back().p, 0xff, bytes), "own fill");
+            check(cudaMemset(together.back().p, 0xff, bytes), "together fill");
+        }
+        for (std::size_t i = 0; i < std::size(problems); ++i) {
+            const DType dtype = problems[i].fp32 ? DType::FP32 : DType::BF16;
+            own_out.push_back(Tensor(own[i].p, dtype, {problems[i].rows, t}));
+            together_out.push_back(Tensor(together[i].p, dtype, {problems[i].rows, t}));
+        }
+        std::vector<ops::LinearInto> list;
+        for (std::size_t i = 0; i < std::size(problems); ++i) {
+            ops::linear(x, weights[i], own_out[i], ops::LinearPolicy::A16Only, workspace, nullptr);
+            list.push_back({.weight = &weights[i], .out = &together_out[i]});
+        }
+        ops::linear_together(x, list, workspace, nullptr);
+        check(cudaDeviceSynchronize(), "linear_together");
+        if (workspace.used() != 0 || workspace.peak_used() > capacity) {
+            std::cerr << "FAIL linear_together T=" << t << ": workspace " << workspace.peak_used()
+                      << " of " << capacity << '\n';
+            ++failures;
+        }
+        for (std::size_t i = 0; i < std::size(problems); ++i) {
+            std::vector<std::uint8_t> want(own[i].bytes), got(together[i].bytes);
+            own[i].copy_to_host(want.data(), want.size());
+            together[i].copy_to_host(got.data(), got.size());
+            if (want != got) {
+                std::cerr << "FAIL linear_together T=" << t << " problem " << i
+                          << " differs from its own linear call\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 // The graph edges between kernel and memset nodes, as (from, to) pairs of node indices in
 // cudaGraphGetNodes order.
 std::vector<std::pair<std::size_t, std::size_t>> graph_edges(cudaGraph_t graph,
@@ -982,6 +1069,11 @@ int main() {
         {
             const int f = run_branched_project(seed++);
             std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project on a graph branch\n";
+            failures += f;
+        }
+        {
+            const int f = run_linear_together(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "linear_together over GGUF problems\n";
             failures += f;
         }
         // The latent widths of Edge0's routed experts: gate and up K = 1792 (145B) or 1280 (120B) in

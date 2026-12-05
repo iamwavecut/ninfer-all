@@ -1157,6 +1157,9 @@ struct Executor::Impl {
     std::optional<DFlash2Operands> dflash2_operands;
     MaskedDrafter drafter;
     Projection dflash2_head;
+    // The rows of the head DFlash2's drafts take and, for the proposal head, the token of each.
+    std::int32_t dflash2_head_rows       = 0;
+    const std::int32_t* dflash2_head_ids = nullptr;
     DeviceBuffer dspine_table;
     std::vector<std::int32_t> tap_of;
     // Whether the drafter's features are the next visit's attention read of a tapped layer's
@@ -2091,8 +2094,18 @@ struct Executor::Impl {
             layer.mlp_projection       = linear(lw.mlp_projection);
             p.layers.push_back(std::move(layer));
         }
-        dflash2_head = make_projection(
-            std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+        if (w.proposal) {
+            // --lm-head-draft: the artifact's proposal head, its rows the tokens it lists.
+            dflash2_head_rows = static_cast<std::int32_t>(w.proposal->rows);
+            dflash2_head      = make_projection(
+                std::vector{model.input(w.proposal->head, "dflash2/final_hidden")});
+            dflash2_head_ids = static_cast<const std::int32_t*>(
+                direct(model, w.proposal->token_ids, {dflash2_head_rows}, DType::I32).data);
+        } else {
+            dflash2_head_rows = static_cast<std::int32_t>(config.vocab_size);
+            dflash2_head      = make_projection(
+                std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+        }
         assign_taps(c.target_layer_ids);
         tap_reads        = c.dflash2->feature == qwen3_5::DFlash2Config::Feature::AttentionRead;
         dflash2_operands = std::move(p);
@@ -2508,7 +2521,8 @@ struct Executor::Impl {
             const auto masks = static_cast<std::int32_t>(options.draft_tokens * options.sequences);
             bytes = std::max(bytes, DFlash2Drafter::workspace_bytes(
                                         *dflash2_operands, *model.dflash2_config(),
-                                        config.hidden_size, config.vocab_size,
+                                        config.hidden_size,
+                                        static_cast<std::uint32_t>(dflash2_head_rows),
                                         static_cast<std::int32_t>(options.sequences),
                                         static_cast<std::int32_t>(verify_width),
                                         static_cast<std::int32_t>(planned_feature_columns()),
@@ -3199,7 +3213,9 @@ struct Executor::Impl {
             drafter = MaskedDrafter(std::make_unique<DFlash2Drafter>(
                 std::move(*dflash2_operands), *model.dflash2_config(), config.hidden_size,
                 config.vocab_size, domain, std::move(views), options.max_context,
-                head_projection));
+                DFlash2Head{.project = head_projection,
+                            .rows    = dflash2_head_rows,
+                            .ids     = dflash2_head_ids}));
             dflash2_operands.reset();
         }
         memory.ranks[head].state_bytes += ring_backing.bytes;

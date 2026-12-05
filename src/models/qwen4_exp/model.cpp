@@ -1024,8 +1024,10 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     return out;
 }
 
-// The artifact's indexed proposal head over the public tokens, for the MTP block's drafts.
-ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens) {
+// The artifact's indexed proposal head over the public tokens, for the drafts of the MTP block or
+// the DFlash2 drafter, whose final hidden (`input`) it reads.
+ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
+                              const std::string& input) {
     const auto& proposal = b.binder.reader().directory().component("text").proposal;
     if (!proposal) {
         throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
@@ -1037,8 +1039,7 @@ ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t pu
     }
     ProposalWeights out;
     out.rows      = static_cast<std::uint32_t>(proposal->rows);
-    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size},
-                                {"mtp/final_hidden"});
+    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
     out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
     std::set<std::int32_t> unique;
     for (const auto id :
@@ -1154,6 +1155,7 @@ std::vector<WeightId> dflash2_parameters(const DFlash2Weights& d) {
                     l.context_value, l.query_norm, l.key_norm, l.output, l.gate, l.up, l.down,
                     l.attention_base, l.attention_projection, l.mlp_base, l.mlp_projection});
     }
+    if (d.proposal) { out.insert(out.end(), {d.proposal->head, d.proposal->token_ids}); }
     return out;
 }
 
@@ -1456,8 +1458,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         vision_config = qwen3_5::parse_vision_config(reader.directory());
     }
-    if (options.proposal && !options.mtp) {
-        throw std::invalid_argument("--lm-head-draft drafts with the MTP block (--spec mtp)");
+    if (options.proposal && !options.mtp && !options.dflash2) {
+        throw std::invalid_argument("--lm-head-draft drafts with the MTP block or the DFlash2 "
+                                    "drafter (--spec mtp|dflash2)");
     }
     std::optional<MtpConfig> mtp_config;
     if (options.mtp) {
@@ -1603,11 +1606,18 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (mtp_config) {
         mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
         if (options.proposal) {
-            mtp_weights->proposal = bind_proposal(b, config, resources.public_token_count);
+            mtp_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
         }
     }
     std::optional<DFlash2Weights> dflash2_weights;
-    if (dflash2_config) { dflash2_weights = bind_dflash2(b, config, *dflash2_config); }
+    if (dflash2_config) {
+        dflash2_weights = bind_dflash2(b, config, *dflash2_config);
+        if (options.proposal) {
+            dflash2_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
+        }
+    }
     // The tower stays on rank 0, with the token embedding its output joins.
     std::optional<qwen3_5::VisionWeights> vision_weights;
     if (vision_config) {

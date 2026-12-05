@@ -41,9 +41,16 @@ struct DFlash2Operands {
     std::vector<DFlash2LayerOperands> layers;
 };
 
-// The target's head over `hidden` (BF16 [H, U]) into `logits` (BF16 [vocab, U]).
-using DFlash2Head =
-    std::function<void(const Tensor& hidden, Tensor& logits, WorkspaceArena&, cudaStream_t)>;
+// The head the drafts take: `project` writes `hidden` (BF16 [H, U]) through it into `logits` (BF16
+// [rows, U]). The target's whole head (`ids` null, rows the vocabulary, row v token v), or the
+// artifact's proposal head (--lm-head-draft), whose row i is the public token ids[i] (device I32
+// [rows]).
+struct DFlash2Head {
+    std::function<void(const Tensor& hidden, Tensor& logits, WorkspaceArena&, cudaStream_t)>
+        project;
+    std::int32_t rows       = 0;
+    const std::int32_t* ids = nullptr;
+};
 
 // Committed target features into the ring: row b's first counts[b] columns (positions[i, b], a
 // sequential run) are stored in lane lanes[b]; its other columns are inert.
@@ -87,10 +94,10 @@ public:
 
     // Workspace of materialize over up to `context_columns` columns in rows of up to max_batch and
     // of propose at widths [2, max_width] over up to max_batch rows, beside `head_bytes` (the
-    // head's own workspace at (max_width - 1) * max_batch columns).
+    // head's own workspace at (max_width - 1) * max_batch columns); `head_rows` the head's rows.
     [[nodiscard]] static std::size_t workspace_bytes(const DFlash2Operands& operands,
                                                      const DFlash2Config& config,
-                                                     std::uint32_t hidden, std::uint32_t vocab,
+                                                     std::uint32_t hidden, std::uint32_t head_rows,
                                                      std::int32_t max_batch, std::int32_t max_width,
                                                      std::int32_t context_columns,
                                                      std::uint32_t max_context,

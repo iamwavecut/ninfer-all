@@ -202,9 +202,10 @@ Serving one request at a time on one GPU with every expert, the engine drafts wi
 two tokens a round, each round ending at the first draft at or below probability 0.5; with host
 experts it drafts three tokens a round, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
-DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
-go through the artifact's proposal head when it stores one; `--spec mtp --full-draft-head` drafts
-through the whole head, and `--spec none` decodes without drafts. [Speed on an RTX
+DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The MTP
+block's drafts go through the artifact's proposal head when it stores one; `--spec mtp
+--full-draft-head` drafts through the whole head, as DFlash2's drafts do unless `--lm-head-draft`
+asks for the proposal head, and `--spec none` decodes without drafts. [Speed on an RTX
 3090](#speed-on-an-rtx-3090) compares them.
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
@@ -517,6 +518,21 @@ drafts at floors 0.5 and 0.6 decoded AIME at 353.9-356.1 tok/s, code at 246.4-25
 171.7-174.5. Seven drafts without a floor were slower than with the floor 0.5 on every prompt
 (greedy prose 113.2-116.1 tok/s). The n-gram lookup (`--lookup-ngram 3`) beside the MTP block or
 four DFlash2 drafts was 2-11% slower on AIME and code and within 1.6% on prose.
+
+A drafter layer's projections that read the same input run as one call, the GGUF ones in shared
+launches of the vector kernel, and the candidate selector keeps each column's best tokens in
+registers. With four drafts at the floor 0.7 (Q8_0 projections, device experts; another RTX 3090 at
+350 W, its default limit, driver 610.57.04, Ryzen 9 7945HX, PCIe 4.0 x16, 2026-12-05; two
+alternating passes) DFlash2 decoded 270.7-271.3 tok/s on code instead of 262.6-263.1 and 188.1 on
+greedy prose instead of 181.1-181.4, and each run wrote the tokens of the build before.
+
+`attach_dflash2.py` also gives the drafter a Use of the base artifact's proposal head, and `--spec
+dflash2 --lm-head-draft` then projects the drafts through its 131,072 rows instead of the whole
+head. On the same card (four passes) that was 2.6% slower on code, 2.82 tokens a round instead of
+3.02 (three runs; the first ran 18% slower, 222.9 tok/s, for no cause found), and 2.2% and 1.7%
+faster on greedy and sampled prose, so DFlash2 drafts through the whole head unless
+`--lm-head-draft` asks for the proposal head. A drafter attached without that Use refuses
+`--lm-head-draft` until it is attached again.
 
 ## Checks on a synthetic checkpoint
 

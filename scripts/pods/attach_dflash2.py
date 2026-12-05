@@ -293,10 +293,19 @@ def plan(base, encoded, raw_config, target_feature=None):
         raise ValueError("target output head has no unambiguous activation contract")
     head_use = json.loads(json.dumps(head[0]))
     head_use["input"] = "dflash2/final_hidden"
+    head_uses = [head_use]
+    # A stored proposal head (--proposal) serves the drafter's drafts as it serves the MTP block's,
+    # under the same activation contract.
+    proposal = [u for u in base.uses if u["parameter"] == "proposal/head"
+                and u["input"] == "mtp/final_hidden"]
+    if len(proposal) == 1:
+        proposal_use = json.loads(json.dumps(proposal[0]))
+        proposal_use["input"] = "dflash2/final_hidden"
+        head_uses.append(proposal_use)
     components = {**json.loads(json.dumps(base.components)),
                   "dflash2": {"config": config, "target": "text"}}
     all_bindings = {**json.loads(json.dumps(base.bindings)), **bindings}
-    all_uses = [*json.loads(json.dumps(list(base.uses))), *uses, head_use]
+    all_uses = [*json.loads(json.dumps(list(base.uses))), *uses, *head_uses]
     return specs, components, all_bindings, all_uses
 
 
