@@ -109,16 +109,17 @@ ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurr
     }
     if (const auto backend = variable("NINFER_BAD_WORDS_SPECULATIVE"); !backend.empty()) {
         if (backend == "lookup") {
-            options.speculative.lookup_ngram = 3;
+            options.speculative.lookup_ngram        = 3;
+            options.speculative.lookup_draft_tokens = number("NINFER_BAD_WORDS_DRAFTS", 2);
         } else {
             options.speculative.backend = backend == "mtp"       ? ninfer::SpeculativeBackend::Mtp
                                           : backend == "dflash"  ? ninfer::SpeculativeBackend::DFlash
                                           : backend == "dflash2" ? ninfer::SpeculativeBackend::DFlash2
                                           : backend == "dspine"  ? ninfer::SpeculativeBackend::DSpine
                                                                  : ninfer::SpeculativeBackend::DSpark;
-            options.speculative.draft_model = std::string(variable("NINFER_BAD_WORDS_DRAFT_MODEL"));
+            options.speculative.draft_model  = std::string(variable("NINFER_BAD_WORDS_DRAFT_MODEL"));
+            options.speculative.draft_tokens = number("NINFER_BAD_WORDS_DRAFTS", 2);
         }
-        options.speculative.draft_tokens = number("NINFER_BAD_WORDS_DRAFTS", 2);
     }
     return options;
 }
