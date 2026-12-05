@@ -849,9 +849,9 @@ are given:
 | Configuration | Base | Overlay, `T = 1` | `T = 3` | `T = 3` / base |
 |---|---:|---:|---:|---:|
 | Device experts, no drafts | 168.8 | 169.4 | 95.1 | 0.56 |
-| Device experts, MTP, 2 drafts (automatic) | 236.1 | 236.3 | 154.8 | 0.66 |
+| Device experts, MTP, 2 drafts (`--spec mtp`) | 236.1 | 236.3 | 154.8 | 0.66 |
 | Device experts, RadixArk's DFlash2, 4 drafts, floor 0.7 | 246.5, 282.5 | | 181.3, 193.4 | 0.68 to 0.74 |
-| Host experts, MTP, 3 drafts (automatic) | 161.4, 167.8 | | 120.6 | 0.72 to 0.75 |
+| Host experts, MTP, 3 drafts (`--spec mtp`) | 161.4, 167.8 | | 120.6 | 0.72 to 0.75 |
 | Host experts, no drafts | 125.8 | 125.7 | 77.9 | 0.62 |
 | Host experts, MTP, 3 drafts, `--expert-dma-share 0.5` | 170.1 | | 123.5 | 0.73 |
 
@@ -864,6 +864,23 @@ checks, measured 135.3 (`T = 1`), 87.8 (`T = 3`), 171.4 and 140.7 tok/s (MTP); t
 found, and the two later passes in the table repeat each other. Speed over two devices was not
 measured: the second card's link is PCIe 3.0 x4.
 
+**Context lookup.** The MTP rows predate the [context lookup](qwen4-35b-a3b.md#context-lookup)
+that a request without `--spec` now adds beside the MTP block; `--spec mtp` drafts as they did. On
+that section's card (another RTX 3090 at 350 W, its default limit; EPYC 7502) and copy prompt (400
+tokens that repeat a 1,959-token prompt word for word; `ninfer-serve`, a context of 16,384, the
+table in RAM, greedy, thinking off), one run each at `T = 3`, decode tok/s:
+
+| Experts | No drafts | Without `--spec` (MTP, lookup 8, 7 drafts) | Drafts accepted | CUDA Graphs, MiB |
+|---|---:|---:|---:|---:|
+| Device | 92.7 | 288.7 | 343 of 353 | 14 and 168 |
+| Host | 83.0 | 259.3 | 343 of 358 | 22 and 238 |
+
+The four answers are one text; the lookup proposed 339 of the drafts and 334 of them were
+accepted. Against the base model's runs there (163.3 tok/s without drafts and 497.2 without
+`--spec` on device experts, 452.7-453.3 on host experts) three passes decode the copy at 0.57 of
+its speed without drafts and at 0.57 to 0.58 with them. With device experts `nvidia-smi` showed
+23,386 and 23,350 MiB in use of the card's 24,576 at this context.
+
 **Memory** at a context of 4,096, one request, BF16 KV: with device experts and no drafts the
 sequence state grows from 147 to 264 MiB (its keys and values from 80 to 144 MiB), the workspace
 from 1,681 to 2,011 MiB and the CUDA Graphs from 10 to 20 MiB, and the planned device total from
@@ -872,8 +889,8 @@ the state grows from 155 to 272 MiB, the workspace from 2,153 to 2,486 MiB and t
 from 82 to 152 MiB, and the expert cache gives up 50 MiB (17,227 to 17,177 MiB).
 
 Not run with the adapter: answer quality (AIME and the like), speed over two devices, images and
-video, context lookup, rounds of more than a few requests, the UD-IQ1_S, UD-Q4_K_M and Q8_0
-artifacts, and cards other than the RTX 3090 (`sm_86`).
+video, a context lookup past that one prompt, rounds of more than a few requests, the UD-IQ1_S,
+UD-Q4_K_M and Q8_0 artifacts, and cards other than the RTX 3090 (`sm_86`).
 
 ## Looped DeepSeek-V4.1
 
