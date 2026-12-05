@@ -183,8 +183,8 @@ struct TensorShare {
 };
 
 // The proposal head (the text component's `proposal`, --lm-head-draft): `rows` rows of the head,
-// those of the public tokens `token_ids` lists (the most frequent), which the MTP block's drafts
-// project through in place of the whole head.
+// those of the public tokens `token_ids` lists (the most frequent), which the MTP block's or the
+// DFlash2 drafter's drafts project through in place of the whole head.
 struct ProposalWeights {
     WeightId head, token_ids;
     std::uint32_t rows = 0;
@@ -216,6 +216,8 @@ struct DFlash2Weights {
     WeightId feature_projection, context_norm, final_norm;
     WeightId selector_projection, predecessor_codebook, successor_codebook;
     std::vector<DFlash2LayerWeights> layers;
+    // Present when the drafts take the proposal head (LoadOptions::proposal).
+    std::optional<ProposalWeights> proposal;
 };
 
 struct LoadOptions {
@@ -235,8 +237,9 @@ struct LoadOptions {
     // Loads the MTP block the artifact carries (its `mtp` component) onto the last stage's device,
     // beside the head it shares; its experts take the text layers' residency.
     bool mtp = false;
-    // The MTP block's drafts project through the artifact's proposal head (its text component's
-    // indexed `proposal`) instead of the whole head; requires `mtp`.
+    // The MTP block's or the DFlash2 drafter's drafts project through the artifact's proposal head
+    // (its text component's indexed `proposal`) instead of the whole head; requires `mtp` or
+    // `dflash2`.
     bool proposal = false;
     // Loads the DFlash2 drafter the artifact carries (its `dflash2` component) onto the device of
     // the head, which it reads, as it reads the token embedding.

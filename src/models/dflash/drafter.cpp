@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models::dflash {
 namespace {
@@ -36,6 +38,21 @@ std::size_t plane(std::uint64_t rows, std::uint64_t columns, std::size_t element
 void project(const ops::SingleProjectionWeight& w, const Tensor& x, Tensor& out,
              WorkspaceArena& work, cudaStream_t stream) {
     ops::linear(x, w.weight, out, w.policy, work, stream);
+}
+
+// A projection of project_together and its output.
+using ProjectionInto = std::pair<const ops::SingleProjectionWeight*, Tensor*>;
+
+// Several projections of one input x, each as project() runs it: GGUF ones quantize x once
+// together, BF16 GEMVs share launches (ops::linear_together).
+void project_together(std::initializer_list<ProjectionInto> list, const Tensor& x,
+                      WorkspaceArena& work, cudaStream_t stream) {
+    std::vector<ops::LinearInto> into;
+    into.reserve(list.size());
+    for (const auto& [w, out] : list) {
+        into.push_back({.weight = &w->weight, .out = out, .policy = w->policy});
+    }
+    ops::linear_together(x, into, work, stream);
 }
 
 std::size_t linear_bytes(const ops::SingleProjectionWeight& w, std::int32_t columns) {
@@ -143,8 +160,8 @@ void Drafter::materialize(const ContextCall& call, std::span<const CyclicKVCache
         Tensor value      = work.alloc(DType::BF16, {d, kv, width, b});
         Tensor value_flat = value.view({d * kv, columns});
         Tensor key        = work.alloc(DType::BF16, {d, kv, width, b});
-        project(layer.key, context, key_raw, work, stream);
-        project(layer.value, context, value_flat, work, stream);
+        project_together({{&layer.key, &key_raw}, {&layer.value, &value_flat}}, context, work,
+                         stream);
         Tensor key_rows = key.view({d, kv * columns});
         ops::rmsnorm(key_raw.view({d, kv * columns}), layer.key_norm, c.rms_norm_eps, false,
                      key_rows, stream);
@@ -244,9 +261,9 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
             Tensor k_raw  = work.alloc(DType::BF16, {d * kv, columns});
             Tensor v      = work.alloc(DType::BF16, {d, kv, w, b});
             Tensor v_flat = v.view({d * kv, columns});
-            project(layer.query, x, q_raw, work, stream);
-            project(layer.key, x, k_raw, work, stream);
-            project(layer.value, x, v_flat, work, stream);
+            project_together(
+                {{&layer.query, &q_raw}, {&layer.key, &k_raw}, {&layer.value, &v_flat}}, x, work,
+                stream);
             Tensor q      = work.alloc(DType::BF16, {d, hq, w, b});
             Tensor key    = work.alloc(DType::BF16, {d, kv, w, b});
             Tensor q_rows = q.view({d, hq * columns});
@@ -270,8 +287,7 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
             ops::rmsnorm(residual_flat, layer.post_attention_norm, eps, false, x, stream);
             Tensor gate    = work.alloc(DType::FP32, {inner, columns});
             Tensor up      = work.alloc(DType::FP32, {inner, columns});
-            project(layer.gate, x, gate, work, stream);
-            project(layer.up, x, up, work, stream);
+            project_together({{&layer.gate, &gate}, {&layer.up, &up}}, x, work, stream);
             Tensor product = work.alloc(DType::BF16, {inner, columns});
             ops::silu_mul(gate, up, product, stream);
             Tensor down = work.alloc(DType::BF16, {h, columns});
@@ -279,18 +295,22 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
             ops::residual_add(down, residual_flat, stream);
         }
     }
-    // The mask columns' final hidden, packed row after row: their head candidates.
-    Tensor normed = work.alloc(DType::BF16, {h, w, b});
-    {
-        Tensor flat = normed.view({h, columns});
-        ops::rmsnorm(residual_flat, p_.final_norm, eps, false, flat, stream);
-    }
+    // The mask columns' final hidden, packed row after row: their head candidates. One block's
+    // mask columns are contiguous after its anchor.
     Tensor hidden         = work.alloc(DType::BF16, {h, masks});
     const std::size_t row = std::size_t(h) * dtype_size(DType::BF16);
-    CUDA_CHECK(cudaMemcpy2DAsync(hidden.data, std::size_t(k) * row,
-                                 static_cast<const std::byte*>(normed.data) + row,
-                                 std::size_t(w) * row, std::size_t(k) * row, std::size_t(b),
-                                 cudaMemcpyDeviceToDevice, stream));
+    if (b == 1) {
+        const Tensor masked(static_cast<std::byte*>(residual.data) + row, DType::BF16, {h, masks});
+        ops::rmsnorm(masked, p_.final_norm, eps, false, hidden, stream);
+    } else {
+        Tensor normed = work.alloc(DType::BF16, {h, w, b});
+        Tensor flat   = normed.view({h, columns});
+        ops::rmsnorm(residual_flat, p_.final_norm, eps, false, flat, stream);
+        CUDA_CHECK(cudaMemcpy2DAsync(hidden.data, std::size_t(k) * row,
+                                     static_cast<const std::byte*>(normed.data) + row,
+                                     std::size_t(w) * row, std::size_t(k) * row, std::size_t(b),
+                                     cudaMemcpyDeviceToDevice, stream));
+    }
     Tensor scores     = work.alloc(DType::FP32, {kCandidates, k, b});
     Tensor candidates = call.candidates;
     if (target_.head_topk) {

@@ -65,18 +65,41 @@ def tensors(norm=1.5, extra=False):
     return out
 
 
-def inputs(root, **kwargs):
+def inputs(root, proposal=False, **kwargs):
     gguf_path, base_path = root / "drafter.gguf", root / "base.ninfer"
     write_gguf(gguf_path, {"general.architecture": "dflash2"}, tensors(**kwargs))
     config = {"architectures": ["Qwen4ExpForCausalLM"], "hidden_size": H, "vocab_size": VOCAB,
               "num_hidden_layers": 4, "hc_count": 4}
-    with ArtifactWriter(base_path, [TensorSpec("head", (VOCAB, H), "bf16", "contiguous_le_v1")],
-                        components={"text": {"config": config}},
-                        bindings={"text/output_head": {"object": "head"}},
-                        uses=[{"parameter": "text/output_head", "input": "text/final_hidden",
-                               "activation_policy": "AllowA8"}]) as w:
+    specs = [TensorSpec("head", (VOCAB, H), "bf16", "contiguous_le_v1")]
+    bindings = {"text/output_head": {"object": "head"}}
+    uses = [{"parameter": "text/output_head", "input": "text/final_hidden",
+             "activation_policy": "AllowA8"}]
+    if proposal:
+        # The rows of a proposal head (--proposal) and the MTP block's Use of it.
+        specs.append(TensorSpec("proposal", (VOCAB // 2, H), "bf16", "contiguous_le_v1"))
+        bindings["proposal/head"] = {"object": "proposal"}
+        uses.append({"parameter": "proposal/head", "input": "mtp/final_hidden",
+                     "activation_policy": "A16Only"})
+    with ArtifactWriter(base_path, specs, components={"text": {"config": config}},
+                        bindings=bindings, uses=uses) as w:
         w.write_object("head", bytes(range(256)) * (VOCAB * H * 2 // 256))
+        if proposal:
+            w.write_object("proposal", bytes(range(256)) * (VOCAB * H // 256))
     return gguf_path, base_path
+
+
+@pytest.mark.parametrize("proposal", [False, True])
+def test_proposal_head_use(tmp_path, proposal):
+    # A target's proposal head serves the drafter's final hidden under the MTP block's contract.
+    gguf_path, base_path = inputs(tmp_path, proposal=proposal)
+    with Artifact(base_path) as base, GGUFFile(gguf_path) as gguf:
+        _, _, _, uses = plan(base.directory, Encoded(gguf), RAW)
+    found = {(u["parameter"], u["input"]): u.get("activation_policy") for u in uses}
+    if proposal:
+        assert found[("proposal/head", "dflash2/final_hidden")] == "A16Only"
+        assert found[("proposal/head", "mtp/final_hidden")] == "A16Only"
+    else:
+        assert not any(p == "proposal/head" for p, _ in found)
 
 
 def test_attachment_keeps_blocks_and_target_bytes(tmp_path):

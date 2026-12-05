@@ -240,16 +240,41 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream) {
     std::vector<detail::Bf16VectorProduct> vector;
+    // The GGUF problems without an input gather, grouped by block type and by whether their rows
+    // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
+    // which quantizes x once for all of its products and needs no more workspace than the group's
+    // largest problem alone.
+    std::vector<std::vector<detail::GgufProduct>> gguf;
+    const bool sm70_gguf = detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
-        validate_linear_semantics(x, *into.weight, *into.out, into.policy);
-        if (into.weight->qtype == QType::BF16 &&
-            !sm70_route(x, *into.weight, into.policy, &workspace) &&
-            detail::bf16_dispatch_vector(x, *into.weight, *into.out, into.policy)) {
+        const Weight& w = *into.weight;
+        validate_linear_semantics(x, w, *into.out, into.policy);
+        if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
             vector.push_back({.weight = into.weight, .out = into.out});
             continue;
         }
-        dispatch_linear(x, *into.weight, *into.out, into.policy, &workspace, stream);
+        if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
+            !sm70_route(x, w, into.policy, &workspace)) {
+            detail::GgufProduct product{.weight = &w, .out = into.out};
+            if (into.out->dtype == DType::FP32) {
+                product.f32      = static_cast<float*>(into.out->data);
+                product.f32_rows = into.out->ne[0];
+            }
+            const auto group = std::find_if(gguf.begin(), gguf.end(), [&](const auto& g) {
+                const Weight& first = *g.front().weight;
+                return first.qtype == w.qtype && (first.n % 128 == 0) == (w.n % 128 == 0);
+            });
+            if (group == gguf.end()) {
+                gguf.push_back({product});
+            } else {
+                group->push_back(product);
+            }
+            continue;
+        }
+        dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
     }
+    for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
     if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
 }
 

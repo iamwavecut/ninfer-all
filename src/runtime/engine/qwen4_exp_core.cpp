@@ -247,17 +247,29 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window or "
                                     "n-gram archive");
     }
-    // The MTP block's drafts project through the artifact's proposal head when it stores one
-    // (--lm-head-draft requires it), unless --full-draft-head asks for the whole head.
-    const bool stored_proposal = reader.directory().component("text").proposal.has_value();
-    if (speculative.proposal_head == ProposalHead::Optimized && (!mtp || !stored_proposal)) {
+    // The MTP block's drafts project through the artifact's proposal head when it stores one,
+    // unless --full-draft-head asks for the whole head; the DFlash2 drafter's with --lm-head-draft
+    // (on Qwen4-35B-A3B 2.5% slower on code, 1.7-2.4% faster on prose than the whole head), where
+    // its attachment gave it a Use of the head (scripts/pods/attach_dflash2.py).
+    const auto& directory      = reader.directory();
+    const bool head_drafts     = mtp || dflash2;
+    const bool stored_proposal = directory.component("text").proposal.has_value() &&
+                                 (!dflash2 || directory.uses.contains(
+                                                  {"proposal/head", "dflash2/final_hidden"}));
+    if (speculative.proposal_head == ProposalHead::Optimized &&
+        (!head_drafts || !stored_proposal)) {
         throw std::invalid_argument(
-            mtp ? "--lm-head-draft: the artifact stores no proposal head (convert it with "
-                  "--proposal)"
-                : family + " drafts through a proposal head with its MTP block only (--spec mtp)");
+            !head_drafts ? family + " drafts through a proposal head with its MTP block or DFlash2 "
+                                    "drafter only (--spec mtp|dflash2)"
+            : dflash2 && directory.component("text").proposal
+                ? "--lm-head-draft: the artifact's DFlash2 drafter has no Use of its proposal head "
+                  "(attach the drafter again with scripts/pods/attach_dflash2.py)"
+                : "--lm-head-draft: the artifact stores no proposal head (convert it with "
+                  "--proposal)");
     }
     const bool proposal =
-        mtp && stored_proposal && speculative.proposal_head != ProposalHead::Full;
+        stored_proposal && (mtp ? speculative.proposal_head != ProposalHead::Full
+                                : dflash2 && speculative.proposal_head == ProposalHead::Optimized);
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
