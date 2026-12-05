@@ -21,6 +21,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
+| Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -652,6 +653,33 @@ At 4,096 tokens the three DFlash2 decode samples ranged from 304.77 to 305.92 to
 4,096 tokens both drafters measured 11.4-11.8% less prefill than no speculation; at 512 the three
 are within 0.7%. One workload of synthetic text at one sampling setting; the
 [Inkling 2 guide](../inkling2.md#dflash2) has where each drafter leads.
+
+## Tesla T4: grouped BF16 GEMV
+
+Reported by @uos1231234 in
+[iamwavecut/ninfer-all#565](https://github.com/iamwavecut/ninfer-all/issues/565), 3 December 2026.
+
+- Tesla T4 (`sm_75`), nvcc 13.0.88.
+- The grouped BF16 GEMV kernel built from the merge of
+  [#602](https://github.com/iamwavecut/ninfer-all/pull/602) (`5c1762c`) and from its first parent
+  (`4b98b2e`).
+
+Six product layouts, K of 1,024, 2,560 and 5,120, widths 1 to 16 and BF16 and FP32 outputs: all
+576 cases matched byte for byte between the two builds and matched a CPU FP64 dot product rounded
+to the output type. The inputs were synthetic BF16 values, exact multiples of 1/32 (seed 565602).
+All 32 instantiations went from a 104-byte stack frame to none.
+
+Median kernel times at K 2,560 for products of 32, 32, 640 and 50 rows, CUDA events over 4,000
+launches an arm after a warm-up, four alternating rounds:
+
+| Width | Before (µs) | After (µs) |
+|---:|---:|---:|
+| 1 | 29.305 | 10.206 |
+| 4 | 31.738 | 21.026 |
+| 16 | 84.778 | 74.493 |
+
+At width 16 the smaller layouts, products of 7 and 33 rows and of 64 and 64, took 1.84% and 2.67%
+longer. One card; end-to-end decode was not measured.
 
 ## Send a report
 
