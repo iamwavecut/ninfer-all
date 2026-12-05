@@ -185,8 +185,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + " sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (options.enable_vision && options.vision_residency != VisionResidency::Resident) {
-        throw std::invalid_argument(family + " runs its Vision tower resident on the device only");
+    if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
+        throw std::invalid_argument(family + " runs its Vision tower on the GPU "
+                                    "(--vision-residency resident|overlay)");
     }
     if (text.dense() && options.expert_residency != ExpertResidency::Device) {
         throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
@@ -359,7 +360,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
-    load.vision       = options.enable_vision;
+    load.vision            = options.enable_vision;
+    load.vision_overlay    = options.enable_vision &&
+                             options.vision_residency == VisionResidency::Overlay;
     load.mtp          = mtp;
     load.proposal     = proposal;
     load.dflash2      = dflash2;
@@ -533,6 +536,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);
+    if (const auto& overlay = model->vision_overlay()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: Vision tower in pinned host memory (overlay, %.0f MiB staging)",
+                           family.c_str(), double(overlay->staging_bytes) / 1048576.0);
+    }
     if (const auto& loop = model->config().loop) {
         std::string contrast;
         if (loop->looping() && loop->cd_omega != 0) {
