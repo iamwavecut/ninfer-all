@@ -231,6 +231,10 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // The token embedding in pinned host memory mapped into the device (--embedding-residency
+    // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
+    // cache and the experts. One device: tensor parallelism keeps a replica on each.
+    bool host_embedding = false;
     // Loads the Vision tower the artifact carries (its `vision` component, the Qwen3.5 tower) onto
     // the first stage's device, beside the token embedding its output joins.
     bool vision = false;

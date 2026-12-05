@@ -29,7 +29,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-12-05:** Faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090).
+- **2026-12-05:** Faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090) and [DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting); Qwen4-35B-A3B [long contexts with device experts](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts); Flash-Next's [host token embedding](docs/qwen3-8-flash-next.md#run).
 - **2026-12-04:** [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [published](#qwen4-35b-a3b); [dense Qwen4](docs/qwen4-dense.md); [Tencent Hy4-Flash](docs/hy4-flash.md); [faster Qwen4-35B-A3B decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090); [Qwen4-35B-A3B DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting).
 - **2026-12-03:** [Looped DeepSeek-V4.1-Flash](docs/looped-qwen.md#looped-deepseek-v41), [published](#looped-deepseek-v41-flash).
 - **2026-12-02:** [Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next), [published](#looped-qwen38-flash-next).
@@ -724,7 +724,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 - A token embedding kept in mapped host memory, which frees its VRAM for context with no change to
   the output: the server's default for Qwen3.5-family models on Linux whose KV pool takes free
   memory and that run without drafting or with more than eight requests
-  (`--embedding-residency auto`), or `host` explicitly.
+  (`--embedding-residency auto`), or `host` explicitly, also for Qwen3.8-Flash-Next's family.
 
 </details>
 

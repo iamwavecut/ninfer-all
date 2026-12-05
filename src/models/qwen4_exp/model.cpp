@@ -1497,8 +1497,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     Bindings b(binder);
 
     TextWeights weights;
-    weights.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+    if (options.host_embedding && tensor_parallel) {
+        throw std::invalid_argument(family + ": --embedding-residency host runs on one device or "
+                                             "pipeline stages, not with --tensor-parallel");
+    }
+    weights.token_embedding = b.parameter(
+        "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
+        options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
     if (tensor_parallel) {

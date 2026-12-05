@@ -1462,17 +1462,7 @@ struct Executor::Impl {
         pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
-        if (options.kv_resident != 0) {
-            // A decode, verification or MTP call reads at most this many queries' blocks at once.
-            const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
-            const std::uint32_t slots = std::max<std::uint32_t>(
-                (options.kv_resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
-                std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
-            if (std::uint64_t(slots) * ops::kKvStreamPageTokens < options.max_context) {
-                stream_slots = slots;
-                stream_width = width;
-            }
-        }
+        if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
         if (model.tensor_parallel() && stream_slots != 0) {
             throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
                                         "the devices (no --kv-resident)");
@@ -1534,6 +1524,26 @@ struct Executor::Impl {
                 "and tensor-parallel devices would each route by their own cache)");
         }
         plan_segments();
+        if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
+            !model.tensor_parallel()) {
+            std::uint64_t whole = 0;
+            for (const LayerPlan& plan : layers) {
+                if (!plan.qsa) { continue; }
+                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
+                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages,
+                                            static_cast<std::uint64_t>(plan.qsa->kv_heads));
+                }
+            }
+            if (mtp) {
+                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
+                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages);
+                }
+            }
+            RankBinding bind(device, 0);
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (whole * options.sequences > free / 2) { stream_kv(kDefaultKvResidentPositions); }
+        }
         allocate_ranks();
         allocate_loop();
         allocate_exchange();
@@ -2806,6 +2816,19 @@ struct Executor::Impl {
             CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
         }
         return encoded;
+    }
+
+    // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
+    // at least what one decode, verification or MTP call reads at once, stay below max_context.
+    void stream_kv(std::uint32_t resident) {
+        const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
+        const std::uint32_t slots = std::max<std::uint32_t>(
+            (resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
+            std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
+        if (std::uint64_t(slots) * ops::kKvStreamPageTokens < options.max_context) {
+            stream_slots = slots;
+            stream_width = width;
+        }
     }
 
     // The planes of the sparse-attention layers' KV storage, in LayerState::kv's order (K, V,
@@ -4323,8 +4346,19 @@ struct Executor::Impl {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const GdnPlanes p    = gdn_planes(g, rank, t);
-        project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts,
-                        ws, s);
+        if (side_gate_inputs(g, t)) {
+            // a and b, one BF16 GEMV launch without workspace, on the side stream while q/k/v and
+            // z project on this one.
+            CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
+            project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
+            CUDA_CHECK(cudaEventRecord(rank.side.join, rank.side.stream));
+            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}}, rank.mixed, parts, ws, s);
+            CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
+        } else {
+            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, rank.mixed,
+                            parts, ws, s);
+        }
         const auto nv        = g.value_heads;
         const ColumnRun span = covered(parts);
         const std::size_t at = std::size_t(nv) * std::size_t(span.column);
@@ -4374,6 +4408,16 @@ struct Executor::Impl {
         };
         ops::lowrank_gdn_gating(ga, gb, u, control(2), control(3), g.a_log, g.dt_bias, gate, beta,
                                 s);
+    }
+
+    // Whether a pass's gate inputs a and b project on the side stream: BF16 matrices of one piece
+    // each, which linear_together runs as one GEMV launch without workspace up to 16 columns.
+    static bool side_gate_inputs(const GdnPlan& g, std::int32_t t) {
+        const auto bf16 = [](const Projection& p) {
+            return p.pieces.size() == 1 && p.pieces.front().weight.weight.qtype == QType::BF16 &&
+                   p.k % 8 == 0;
+        };
+        return t <= kVectorTokens && bf16(g.a) && bf16(g.b);
     }
 
     // Whether a pass's plain gates (no loop update of q/k/v, z, a or b) are computed by each part's

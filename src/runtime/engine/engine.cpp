@@ -81,17 +81,19 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     return options;
 }
 
-// The host token embedding is a Qwen3.5 load placement; the other families bind their own tables.
-// The other families keep their tables on the device, which `auto` selects for them.
+// The host token embedding is a load placement of Qwen3.5 and of Flash-Next's family; the other
+// families bind their own tables on the device, which `auto` selects for them and for Flash-Next.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
         return options;
     }
+    const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
+        if (flash_next) { return options; }
         throw std::invalid_argument(
-            "--embedding-residency host applies to Qwen3_5ForCausalLM and "
-            "Qwen3_5MoeForCausalLM artifacts");
+            "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM "
+            "and Qwen3.8-Flash-Next's family");
     }
     options.embedding_residency = EmbeddingResidency::Device;
     return options;
