@@ -144,8 +144,11 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                     "dspine --draft-model) or by context lookup (--lookup-ngram)");
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
-    // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts = runtime::lookup_round_width(speculative, 7, "Inkling 2");
+    // eight rows, the anchor and seven drafts. Three by default: a round's every visit
+    // verifies each row, and seven drafts decoded slower than three where a match proposed text
+    // the output did not repeat.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Inkling 2");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Inkling 2 verifies 1 to 7 drafts a round (--draft-tokens)");
     }

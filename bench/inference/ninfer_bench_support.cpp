@@ -354,7 +354,7 @@ std::string usage_text(std::string_view program) {
         << "  --lookup-ngram <n>          context-lookup drafting from the last n tokens (0 = "
            "off)\n"
         << "  --lookup-draft-tokens <n>   drafts a context lookup proposes a round, 1..15 "
-           "(default 15, capped by the family)\n"
+           "(default 7, 3 on Inkling 2, DeepSeek-V4.1, Hy4-Flash)\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
         << "  --output-file <path>        write report to a file\n"

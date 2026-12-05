@@ -144,9 +144,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         throw std::invalid_argument("DeepSeek-V4.1: --spec dspark and --lookup-ngram exclude each other");
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
-    // eight rows, the anchor and seven drafts.
-    const std::uint32_t lookup_drafts =
-        runtime::lookup_round_width(speculative, 7, "DeepSeek-V4.1");
+    // eight rows, the anchor and seven drafts. Three by default, the width measured on it.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "DeepSeek-V4.1");
     if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("DeepSeek-V4.1 verifies 1 to 7 drafts a round (--draft-tokens)");
     }
