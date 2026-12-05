@@ -18,7 +18,7 @@ spelling and defaults.
 | [Performance](performance.md) | every measured result card by card: largest context, decode and prompt rates by model, KV format, depth and drafter, several requests at once, Flash-Next's expert placements, quality; the measurement pages and users' field reports |
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [GGUF block formats](gguf.md) | GGUF releases with a ggml type per tensor: the twenty block formats, their products, serving and measurements |
-| [Looped Qwen3.8](looped-qwen.md) | Jason Titus's loop adapters over Qwen3.8-27B, Ternary Bonsai 2 and 2.5, Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash: their mathematics, converting, the published adapter overlays, `--loop-adapter`, `--loop-passes` and LoopCD, several GPUs, drafting and measurements |
+| [Looped Qwen3.8](looped-qwen.md) | Jason Titus's loop adapters over Qwen3.8-27B, Ternary Bonsai 2 and 2.5, Qwen3.8-Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1-Flash: their mathematics, converting, the published adapter overlays, `--loop-adapter`, `--loop-passes` and LoopCD, several GPUs, drafting and measurements |
 | [Qwen3.8-Flash-Next](qwen3-8-flash-next.md) | converting the GSQ-RCO GGUF releases and their n-gram table; experts on one or several GPUs, in host memory or on disk; measurements |
 | [Native Flash-Next with DFlash2](flash-next-native-dflash2.md) | GGUF text and NVIDIA FP8 PLE sources, explicit operand-preservation choices, Q8PLE and DFlash2 attachment |
 | [Edge0](edge0.md) | Edge0-145B and Edge0-120B, latent-MoE models on the Flash-Next skeleton: converting the release folders, placements, tensor parallelism by groups, what differs from Flash-Next |
@@ -38,7 +38,7 @@ spelling and defaults.
 
 ## Model artifacts
 
-The artifacts converted for this engine (Ternary Bonsai 2 and 2.5, the Qwen3.8-27B, Flash-Next and DeepSeek-V4.1 loop adapters, the GSQ-RCO and Flash-Next conversions,
+The artifacts converted for this engine (Ternary Bonsai 2 and 2.5, the Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1 loop adapters, the GSQ-RCO and Flash-Next conversions,
 the Qwen3.8-27B fine-tunes, Qwen3.6-35B-A3B NVFP4 and the Qwen3.8-27B DSpine drafter) are in the
 README's [Supported Models](../README.md#supported-models); their cards live on Hugging Face. The official NInfer
 artifacts load as well; their cards on Hugging Face give upstream's requirements and its

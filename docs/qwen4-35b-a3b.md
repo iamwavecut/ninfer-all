@@ -7,7 +7,9 @@ four-stream hyper-connection residual, a hashed n-gram embedding (PLE), a routed
 expert in every block and an MTP block, at hidden 2048 instead of 2560, with the release's Vision
 tower. It uses the family's load, executor, Engine core, frontend, n-gram table, context cache,
 expert placements, CPU share, MTP drafting, pipeline stages and tensor parallelism, and drafts
-with RadixArk's DFlash2 drafter too ([DFlash2 drafting](#dflash2-drafting)).
+with RadixArk's DFlash2 drafter too ([DFlash2 drafting](#dflash2-drafting)). `--loop-adapter`
+attaches Jason Titus's loop adapter, which runs layers 12-27 three times a token
+([Looped Qwen4-35B-A3B](looped-qwen.md#looped-qwen4-35b-a3b)).
 
 ## Published artifacts
 

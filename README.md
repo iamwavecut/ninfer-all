@@ -2,8 +2,8 @@
 
 A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,
 their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's adapter),
-Qwen3.8-Flash-Next (also looped by his adapter) with dense Qwen4, Qwen4-35B-A3B and Edge0's latent-MoE
-models built on it,
+Qwen3.8-Flash-Next (also looped by his adapter) with dense Qwen4, Qwen4-35B-A3B (also looped by his
+adapter) and Edge0's latent-MoE models built on it,
 Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash (also looped by his adapter),
 Tencent's Hy4-Flash and Thinking Machines' looped Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of
 memory. It serves the
@@ -29,7 +29,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-12-05:** Faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090) and [DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting); Qwen4-35B-A3B [long contexts with device experts](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts); Flash-Next's [host token embedding](docs/qwen3-8-flash-next.md#run).
+- **2026-12-05:** [Looped Qwen4-35B-A3B](docs/looped-qwen.md#looped-qwen4-35b-a3b), [published](#looped-qwen4-35b-a3b); faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090) and [DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting); Qwen4-35B-A3B [long contexts with device experts](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts); Flash-Next's [host token embedding](docs/qwen3-8-flash-next.md#run).
 - **2026-12-04:** [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [published](#qwen4-35b-a3b); [dense Qwen4](docs/qwen4-dense.md); [Tencent Hy4-Flash](docs/hy4-flash.md); [faster Qwen4-35B-A3B decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090); [Qwen4-35B-A3B DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting).
 - **2026-12-03:** [Looped DeepSeek-V4.1-Flash](docs/looped-qwen.md#looped-deepseek-v41), [published](#looped-deepseek-v41-flash).
 - **2026-12-02:** [Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next), [published](#looped-qwen38-flash-next).
@@ -280,6 +280,16 @@ its drafters, and without `--loop-adapter` it runs as before
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | GGUF blocks, IQ4_XS and Q4_K experts | ✓ | MTP | Unsloth's UD-IQ4_XS GGUF byte for byte, its Q6_K and Q5_K hyper-connection matrices in Q8_0; requires an n-gram table ([IQ4_NL or Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | GGUF blocks, IQ4_XS to Q6_K experts | ✓ | MTP | Unsloth's UD-Q4_K_M GGUF byte for byte, its MTP block's Q5_K hyper-connection matrices in Q8_0; requires an n-gram table ([IQ4_NL or Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | GGUF Q8_0 blocks | ✓ | MTP | Unsloth's Q8_0 GGUF byte for byte; requires an n-gram table ([Q8_0 or IQ4_NL](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
+
+### Looped Qwen4-35B-A3B
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [Loop adapter](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3) | 0.05 | FP32, as published | — | — | An overlay: `--loop-adapter` attaches it to any Qwen4-35B-A3B artifact above |
+
+The loop adapter (`ckpt_best`) runs three passes over layers 12-27; the base artifact keeps its
+MTP block and Vision tower, and without `--loop-adapter` it runs as before
+([Looped Qwen4-35B-A3B](docs/looped-qwen.md#looped-qwen4-35b-a3b)).
 
 ### Edge0
 
@@ -592,7 +602,9 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   `--loop-cd-omega` and `--loop-cd-ref` change the depth and LoopCD at startup. His
   [Looped Qwen3.8-Flash-Next](docs/looped-qwen.md#looped-qwen38-flash-next) adapter runs layers
   16-31 of Flash-Next twice a token the same way, its router and shared expert updated too, with
-  the experts on the GPUs, in host memory or on disk, and his
+  the experts on the GPUs, in host memory or on disk; his
+  [Looped Qwen4-35B-A3B](docs/looped-qwen.md#looped-qwen4-35b-a3b) adapter runs layers 12-27 of
+  Qwen4-35B-A3B three times through an entry and four cross-pass mixers alone, and his
   [Looped DeepSeek-V4.1-Flash](docs/looped-qwen.md#looped-deepseek-v41) adapter runs blocks 24-35
   of DeepSeek-V4.1-Flash twice, each pass entering its four hyper-connection streams anew.
 - **Qwen3.8-Flash-Next.** The 125B-parameter MoE (512 experts, about 6B active) from the GSQ-RCO
