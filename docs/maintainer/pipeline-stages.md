@@ -47,7 +47,10 @@ IOMMU group that translates its DMA (`/sys/bus/pci/devices/<address>/iommu_group
 `identity`; boot with `iommu=pt`) or is a GeForce card whose BAR1 is smaller than its memory (the
 GeForce P2P driver patches need a resizable-BAR VBIOS, and without one they hand out mailbox
 mappings that drop stores, return garbage loads and can reset the host when probed;
-`core/peer_preflight.h`). A pair that passes is probed once: a kernel stores into and loads from the
+`core/peer_preflight.h`). A pair joined directly by NVLink (NVML reports one card's active link
+ending at the other, `core/nvlink.h`) is exempt from the BAR1 rule — that mailbox fallback is a
+PCIe mechanism an NVLink transfer does not use — and is probed like any other passing pair; the
+IOMMU rule still refuses it. A pair that passes is probed once: a kernel stores into and loads from the
 peer's memory and the copy engine copies into it, and any wrong value disables peer access for that
 direction. Refused directions stage through pinned host memory and are reported at startup as
 `peer access:` warnings with the reason.

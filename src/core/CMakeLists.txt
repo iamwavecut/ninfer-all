@@ -6,6 +6,8 @@ add_library(ninfer_core_device STATIC
   device.cu
   device_launch.cpp
   device_wait.cu
+  nvlink.cpp
+  nvml_library.cpp
   peer_preflight.cpp
   tensor_parallel.cu
 )
@@ -27,6 +29,9 @@ if(MSVC)
   target_link_libraries(ninfer_core_device PUBLIC delayimp)
   target_link_options(ninfer_core_device INTERFACE "$<HOST_LINK:/DELAYLOAD:nvcuda.dll>")
 endif()
+# nvml_library.cpp (the peer preflight's NVLink query and the core's telemetry) loads NVML at run
+# time.
+target_link_libraries(ninfer_core_device PRIVATE ${CMAKE_DL_LIBS})
 
 add_library(ninfer_core STATIC
   arena.cu
@@ -37,7 +42,6 @@ add_library(ninfer_core STATIC
   dtype.cpp
   gpu_clock_floor.cpp
   gpu_telemetry.cpp
-  nvml_library.cpp
   host_memory.cpp
   io_priority.cpp
   host_pages.cpp
@@ -76,7 +80,8 @@ ninfer_cuda_archive(ninfer_core)
 # The virtual-memory and evictable pools call the driver API as well.
 target_link_libraries(ninfer_core PUBLIC
   ninfer_core_device ${NINFER_CUDART_TARGET} CUDA::nvtx3 Threads::Threads CUDA::cuda_driver)
-# nvml_library.cpp loads NVML at run time.
+# host_memory.cpp and direct_storage_reader.cpp open shared libraries at run time; the NVML
+# loader now lives in ninfer_core_device, which links dl here too.
 target_link_libraries(ninfer_core PRIVATE ${CMAKE_DL_LIBS})
 if(WIN32 AND NINFER_DIRECTSTORAGE)
   target_link_libraries(ninfer_core PUBLIC ninfer_directstorage)
