@@ -136,6 +136,8 @@ class LinuxPackageTest(unittest.TestCase):
             '#define NINFER_BUILD_ID "aaaaaaaaa"\n#define NINFER_VERSION "2026-10-23.2"\n')
         shutil.copy2(ROOT / 'docker/entrypoint.sh', self.repo / 'docker/entrypoint.sh')
         shutil.copy2(ROOT / 'docker/release.Dockerfile', self.repo / 'docker/release.Dockerfile')
+        shutil.copy2(ROOT / 'scripts/nvidia-application-profile.json',
+                     self.repo / 'scripts/nvidia-application-profile.json')
         # The release archives cmake/NinferFFmpeg.cmake records for the linked media libraries.
         media = {}
         for library, version, licence in (('dav1d', '1.5.4', 'COPYING'), ('ffmpeg', '9.0.2', 'COPYING.LGPLv2.1')):
@@ -214,6 +216,8 @@ class LinuxPackageTest(unittest.TestCase):
             self.assertTrue(archive.getmember(prefix + '/backends/cuda13/libninfer-runtime.so').isfile())
             self.assertIn(prefix + '/Dockerfile', names)
             self.assertIn(prefix + '/configs/model.ini', names)
+            # The runtime Dockerfile installs it as the driver's application profile.
+            self.assertIn(prefix + '/nvidia-application-profile.json', names)
             info = json.load(archive.extractfile(prefix + '/BUILD-INFO.json'))
             self.assertEqual(info['architectures'], ['75', '120a'])
             self.assertEqual(info['version'], '2026-10-23.2')
