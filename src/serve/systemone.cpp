@@ -194,17 +194,21 @@ DecisionType parse_type(const Json& question, const std::string& param, Decision
                 field);
 }
 
-void require_option_count(std::size_t count, DecisionType type, const std::string& field) {
+void require_option_count(std::size_t count, DecisionType type, DecisionDialect dialect,
+                          const std::string& field) {
     if (type == DecisionType::Choice &&
         (count < 2 || count > kMaximumDecisionOptions)) {
         bad_request(field + " must list 2 to " + std::to_string(kMaximumDecisionOptions) +
                         " options",
                     field);
     }
-    if (type == DecisionType::Score && (count < 2 || count > kMaximumDecisionLevels)) {
-        bad_request(field + " must list 2 to " + std::to_string(kMaximumDecisionLevels) +
-                        " levels",
-                    field);
+    if (type == DecisionType::Score) {
+        const std::size_t minimum = dialect == DecisionDialect::SystemOne ? 1 : 2;
+        if (count < minimum || count > kMaximumDecisionLevels) {
+            bad_request(field + " must list " + std::to_string(minimum) + " to " +
+                            std::to_string(kMaximumDecisionLevels) + " levels",
+                        field);
+        }
     }
 }
 
@@ -222,7 +226,7 @@ std::vector<DecisionOption> parse_criteria(const Json& question, DecisionType ty
             bad_request(field + " must map each option to its description or null", field);
         }
         const Json& criteria = question.at("criteria");
-        require_option_count(criteria.size(), type, field);
+        require_option_count(criteria.size(), type, DecisionDialect::SystemOne, field);
         for (const auto& [name, description] : criteria.items()) {
             if (name.empty()) { bad_request(field + " has an empty option name", field); }
             options.push_back({.value       = Json(name),
@@ -236,7 +240,7 @@ std::vector<DecisionOption> parse_criteria(const Json& question, DecisionType ty
             bad_request(field + " must be an array of level descriptions, lowest first", field);
         }
         const Json& criteria = question.at("criteria");
-        require_option_count(criteria.size(), type, field);
+        require_option_count(criteria.size(), type, DecisionDialect::SystemOne, field);
         for (const Json& level : criteria) {
             if (!level.is_string() || level.get_ref<const std::string&>().empty()) {
                 bad_request(field + " levels must be non-empty strings", field);
@@ -295,7 +299,7 @@ std::vector<DecisionOption> parse_openai_options(const Json& question, DecisionT
         bad_request(field + " must be an array", field);
     }
     const Json& entries = question.at(choice ? "choices" : "levels");
-    require_option_count(entries.size(), type, field);
+    require_option_count(entries.size(), type, DecisionDialect::OpenAI, field);
     for (const Json& entry : entries) {
         const std::string scope = field + "[" + std::to_string(options.size()) + "]";
         if (!entry.is_object()) { bad_request(scope + " must be an object", scope); }
@@ -523,6 +527,20 @@ std::vector<std::string> shown_labels(const DecisionQuestion& question) {
 
 double finite_probability(double value) {
     return std::isfinite(value) && value > 0.0 ? value : 0.0;
+}
+
+// A missing runner-up contributes zero, so a one-level score has margin one.
+double probability_margin(std::span<const double> probabilities) {
+    double first = 0.0, second = 0.0;
+    for (const double value : probabilities) {
+        if (value > first) {
+            second = first;
+            first  = value;
+        } else if (value > second) {
+            second = value;
+        }
+    }
+    return first - second;
 }
 
 } // namespace
@@ -1057,9 +1075,7 @@ DecisionAnswer read_decision(std::span<const ninfer::TokenLogprob* const> record
     const DecisionReadNode& root = nodes.front();
     answer.argmax_is_label       = std::find(root.readout.begin(), root.readout.end(),
                                              records.front()->top_ids[0]) != root.readout.end();
-    std::vector<double> ranked   = answer.probabilities;
-    std::partial_sort(ranked.begin(), ranked.begin() + 2, ranked.end(), std::greater<>());
-    answer.margin = ranked[0] - ranked[1];
+    answer.margin = probability_margin(answer.probabilities);
     return answer;
 }
 
@@ -1107,9 +1123,7 @@ DecisionAnswer read_decision(const ninfer::TokenLogprob& first, const DecisionLa
     }
     answer.argmax_is_label =
         std::find(label_tokens.begin(), label_tokens.end(), first.top_ids[0]) != label_tokens.end();
-    std::vector<double> ranked = answer.probabilities;
-    std::partial_sort(ranked.begin(), ranked.begin() + 2, ranked.end(), std::greater<>());
-    answer.margin = ranked[0] - ranked[1];
+    answer.margin = probability_margin(answer.probabilities);
     return answer;
 }
 
@@ -1231,9 +1245,7 @@ DecisionAnswer runoff_choose(const DecisionQuestion& question, const RunoffCandi
         answer.probabilities[candidates.ranking[k]] = set_mass * mean[k] / total;
     }
     (void)question;
-    std::vector<double> ranked = answer.probabilities;
-    std::partial_sort(ranked.begin(), ranked.begin() + 2, ranked.end(), std::greater<>());
-    answer.margin = ranked[0] - ranked[1];
+    answer.margin = probability_margin(answer.probabilities);
     return answer;
 }
 

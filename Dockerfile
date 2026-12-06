@@ -37,6 +37,7 @@ RUN apt-get update \
         python3 \
         python3-jinja2 \
         rsync \
+        libzstd-dev \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 

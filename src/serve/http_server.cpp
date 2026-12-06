@@ -1,4 +1,5 @@
 #include "serve/http_server.h"
+#include "serve/systemone_transport.h"
 #include "serve/slot_files.h"
 
 #include "core/gpu_telemetry.h"
@@ -66,9 +67,8 @@ void ensure_openai_request_id(const httplib::Request& request, httplib::Response
 // which rejects any application/x-www-form-urlencoded body larger than 8 KiB (httplib's
 // CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH) with a 413 that ignores --max-request-mib --
 // and `curl -d` sends JSON with that content type. The check runs before any handler, so no route
-// can correct it. The content-reader route form reads through read_content_core, which enforces
-// only the configured payload limit; buffering the body here keeps a 413 meaning exactly "the raw
-// request body exceeds --max-request-mib".
+// can correct it. The content-reader route uses the HTTP body limit for both wire and decoded
+// bytes, independently of the media type.
 void buffer_request_body(const httplib::Request& request, httplib::Response& response,
                          const httplib::ContentReader& content_reader,
                          const httplib::Server::Handler& handler) {
@@ -296,7 +296,11 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
         error.type    = "invalid_request_error";
         error.code    = "request_too_large";
         error.message = "request body exceeds the configured payload limit of " +
-                        std::to_string(options.max_request_bytes) + " bytes";
+                        std::to_string(canonical_api_path(request.path) == "/v1/systemone" &&
+                                               (options.max_request_bytes == 0 ||
+                                                options.max_request_bytes > kSystemOneMaxBodyBytes)
+                                           ? kSystemOneMaxBodyBytes : options.max_request_bytes) +
+                        " bytes";
     } else if (response.status == 404 && is_anthropic_path(request.path)) {
         error.status  = 404;
         error.code    = "not_found";
@@ -379,6 +383,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
     server_.set_tcp_nodelay(true);
     server_.set_socket_options(configure_http_server_socket);
     server_.set_payload_max_length(options_.max_request_bytes);
+    server_.set_payload_max_length_for_path("/v1/systemone", kSystemOneMaxBodyBytes);
+    server_.set_payload_max_length_for_path("/v1/v1/systemone", kSystemOneMaxBodyBytes);
     register_routes();
     if (options_.stats_port != 0) { register_stats_routes(); }
 }
@@ -611,7 +617,10 @@ void HttpServer::register_routes() {
     }
 
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
-        return pre_route(req, res);
+        const auto auth = pre_route(req, res);
+        return auth == httplib::Server::HandlerResponse::Unhandled
+                   ? systemone_content_coding(canonical_api_path(req.path), req, res)
+                   : auth;
     });
 
     server_.set_exception_handler(
