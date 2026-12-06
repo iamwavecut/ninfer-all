@@ -690,7 +690,7 @@ it does not override individual CUDA event creation flags.
 
 A device that stops finishing work raises no CUDA error, so the CLI, the HTTP server and the tools
 end the process instead: when a wait of any thread for the device, or a probe the process submits
-to every device it uses every 5 s, lasts 120 s while no host service answers the device ([Stop the
+every 5 s to each device in use, lasts 120 s while no host service answers the device ([Stop the
 server](serving.md#stop-the-server) shows the messages). `NINFER_DEVICE_STALL_SECONDS` sets that
 limit in whole seconds, and `0` turns the waits' watch and the probes off. Below its first line the
 message lists every wait in progress (the thread, its seconds, the device and the kind of wait),

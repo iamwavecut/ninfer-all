@@ -65,6 +65,9 @@ constexpr std::int64_t kStandstillNs = 2'000'000'000;
 // A finished probe is followed by the next one this much later, or after a quarter of the limit
 // when that is shorter.
 constexpr std::int64_t kProbeIntervalNs = 5'000'000'000;
+// A device is probed until this long after its last use, or the limit after it when that is
+// shorter: longer than a thread launches work between two waits (one prompt step).
+constexpr std::int64_t kUseWindowNs = 30'000'000'000;
 // CUDA device ordinals whose host-service answers are counted and that are probed.
 constexpr std::size_t kTrackedDevices = 64;
 
@@ -135,6 +138,8 @@ struct HostService {
 struct Registry {
     // When a host service last answered each device; 0 before its first answer.
     std::array<std::atomic<std::int64_t>, kTrackedDevices> answered{};
+    // When a wait for each device last ended or a request for it arrived (note_device_use).
+    std::array<std::atomic<std::int64_t>, kTrackedDevices> used{};
     // Guards states, services and monitoring.
     std::mutex mutex;
     std::vector<const DeviceWaitState*> states;
@@ -429,6 +434,8 @@ void probe_devices(Registry& watched, int first) {
     (void)cudaThreadExchangeStreamCaptureMode(&mode);
     const std::int64_t interval =
         std::min(kProbeIntervalNs, watched.probe_limit_ns.load(std::memory_order_relaxed) / 4);
+    const std::int64_t window =
+        std::min(kUseWindowNs, watched.probe_limit_ns.load(std::memory_order_relaxed));
     for (;;) {
         std::this_thread::sleep_for(kPoll);
         const std::lock_guard lock(watched.probe_mutex);
@@ -437,7 +444,13 @@ void probe_devices(Registry& watched, int first) {
             Probe& probe = watched.probes[device];
             if (!probe.ready || probe.failed) { continue; }
             const bool pending = probe.pending_since.load(std::memory_order_relaxed) != 0;
-            if (!pending && (probe.holders == 0 || now_ns() < probe.next_ns)) { continue; }
+            if (!pending) {
+                const std::int64_t now = now_ns();
+                if (probe.holders == 0 || now < probe.next_ns ||
+                    now - watched.used[device].load(std::memory_order_relaxed) > window) {
+                    continue;
+                }
+            }
             if (cudaSetDevice(int(device)) != cudaSuccess) {
                 fail(probe);
                 continue;
@@ -494,6 +507,10 @@ DeviceWaitScope::DeviceWaitScope(const char* kind) noexcept : state_(watched_sta
 DeviceWaitScope::~DeviceWaitScope() {
     if (state_ != nullptr && --state_->depth == 0) {
         state_->waiting_since.store(0, std::memory_order_release);
+        if (state_->devices.empty()) {
+            note_device_use(state_->current_device.load(std::memory_order_relaxed));
+        }
+        for (const int device : state_->devices) { note_device_use(device); }
     }
 }
 
@@ -567,6 +584,11 @@ void note_host_service_progress(int device) noexcept {
     registry().answered[device].store(now_ns(), std::memory_order_release);
 }
 
+void note_device_use(int device) noexcept {
+    if (device < 0 || std::size_t(device) >= kTrackedDevices) { return; }
+    registry().used[device].store(now_ns(), std::memory_order_relaxed);
+}
+
 void watch_host_service(int device, const void* key, std::function<std::string()> describe) {
     Registry& watched = registry();
     const std::lock_guard lock(watched.mutex);
@@ -590,6 +612,7 @@ void hold_device_probe(int device, const void* holder) {
         probe.ready = true;
     }
     watched.holds.emplace_back(holder, device);
+    note_device_use(device);
     ++probe.holders;
     if (!watched.probing) {
         watched.probe_limit_ns.store(to_ns(limit), std::memory_order_release);
