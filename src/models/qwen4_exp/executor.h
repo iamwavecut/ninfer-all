@@ -59,6 +59,10 @@ struct ExecutorOptions {
     // GGUF NVFP4 routed experts of a wide call take NVFP4 activations on a device that runs the
     // 120a code (gguf::moe_matrix_fp4); false keeps them on q8_1 (--nvfp4-w4a16, --nvfp4-w4a8-int).
     bool nvfp4_a4 = true;
+    // GGUF NVFP4 routed experts in device banks run a decode call's projections on the BF16 tensor
+    // cores (ops::GgufMoeWeights::tensor_core); false keeps the q8_1 integer products
+    // (--nvfp4-w4a8-int).
+    bool nvfp4_tc = true;
     // Host- or disk-resident experts: device memory lent to the expert cache, split evenly over
     // the ranks; kAutoExpertCache starts at half of what each device has free less a margin,
     // which grow_expert_cache completes once startup has allocated the rest; 0 none (host

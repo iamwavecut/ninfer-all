@@ -597,6 +597,9 @@ struct MoePlan {
     std::uint32_t group_begin = 0, group_end = 0;
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
     bool nvfp4_a4       = false; // ExecutorOptions::nvfp4_a4
+    // ExecutorOptions::nvfp4_tc for experts that are all in the layer's device banks: a host or
+    // disk placement keeps the integer products its CPU share reproduces.
+    bool nvfp4_tc       = false;
     std::int32_t hidden = 2560;  // TextConfig::hidden_size: 2560 or 2048
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
@@ -618,6 +621,7 @@ struct MoePlan {
              {&out.gate, &out.up, &out.down, &out.shared_gate, &out.shared_up, &out.shared_down}) {
             table->a4 = nvfp4_a4;
         }
+        out.tensor_core = nvfp4_tc;
         return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
@@ -2321,6 +2325,8 @@ struct Executor::Impl {
             plan.moe.down = make_table(model, lw.moe.down, pinned_experts);
         }
         plan.moe.device_resident   = model.options().experts != ExpertResidency::Host;
+        plan.moe.nvfp4_tc =
+            options.nvfp4_tc && model.options().experts == ExpertResidency::Device;
         plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
         plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
         plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));

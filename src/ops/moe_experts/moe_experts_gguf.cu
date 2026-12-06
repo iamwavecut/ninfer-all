@@ -16,6 +16,7 @@
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/moe_experts/moe_experts_nvfp4_tc.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -688,6 +689,16 @@ Prepared prepared_at(void* base, std::int32_t k, std::int32_t columns) {
     auto* sum = reinterpret_cast<int*>(ds + std::size_t(columns) * (k / 32));
     return {qs, ds, sum};
 }
+
+// Whether a decode call's routed experts take the tensor-core form (moe_experts_nvfp4_tc.h): NVFP4
+// device banks at 16-byte boundaries, the owner's permission and BF16 tensor cores.
+bool tensor_core(const GgufMoeWeights& banks) {
+    const auto whole = [](const GgufExpertTable& table) {
+        return table.format == QType::GGUF_NVFP4 && table.aligned16;
+    };
+    return banks.tensor_core && banks.device_resident && whole(banks.gate) && whole(banks.up) &&
+           whole(banks.down) && detail::nvfp4_tc_device();
+}
 } // namespace
 
 bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks, std::int32_t tokens) {
@@ -706,6 +717,7 @@ std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens) {
                                    tokens * kTopK});
     (void)layout.alloc(DType::U8, {prepared_bytes(kHidden, tokens)});
     (void)layout.alloc(DType::U8, {prepared_bytes(kWidth, tokens * kTopK)});
+    // The tensor-core form's inputs take less than the two prepared planes it leaves out.
     // A shared expert on the generic path: its activation, ids and the bank pass's workspace.
     (void)layout.alloc(DType::U8,
                        {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
@@ -776,7 +788,8 @@ void run_shared(const Tensor& m, const Tensor& shared, const GgufMoeWeights& ban
 namespace {
 
 // A decode call's buffers, from the workspace scope the caller keeps open to finish.
-GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, WorkspaceArena& workspace) {
+GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, const GgufMoeWeights& banks,
+                             WorkspaceArena& workspace) {
     GgufMoeDecode out;
     out.tokens = tokens;
     out.hidden = g.hidden;
@@ -789,17 +802,34 @@ GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, WorkspaceArena
     out.fixed = static_cast<unsigned long long*>(workspace.alloc(DType::I64, {words}).data);
     out.records = workspace.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(gguf::MoeDecodeRecord)) *
                                               pairs}).data;
+    out.tensor_core = tensor_core(banks);
+    if (out.tensor_core) {
+        out.permuted = workspace.alloc(DType::BF16, {g.hidden, tokens}).data;
+        return out;
+    }
     out.inputs  = workspace.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)}).data;
     out.middles = workspace.alloc(DType::U8, {prepared_bytes(g.width, pairs)}).data;
     return out;
 }
 
 // The preparation of a call: the tokens' inputs quantized once for all blocks and the sum zeroed,
-// with every slot's pairs listed when `ids` is given (else the up blocks scan the ids).
+// with every slot's pairs listed when `ids` is given (else the up blocks scan the ids). The
+// tensor-core form reorders the inputs instead, and its up blocks always list the pairs.
 void prepare(const Tensor& m, const std::int32_t* ids, const GgufMoeWeights& banks,
              const GgufMoeDecode& out, cudaStream_t stream) {
     const Shape g            = shape_of(banks.hidden);
     const std::int32_t pairs = out.tokens * g.top;
+    if (out.tensor_core) {
+        detail::Nvfp4TcPrepArgs prep;
+        prep.m          = static_cast<const __nv_bfloat16*>(m.data);
+        prep.k          = g.hidden;
+        prep.tokens     = out.tokens;
+        prep.permuted   = static_cast<std::uint32_t*>(out.permuted);
+        prep.zero       = out.fixed;
+        prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens);
+        detail::nvfp4_tc_prep(prep, stream);
+        return;
+    }
     const Prepared inputs    = prepared_at(out.inputs, g.hidden, out.tokens);
     gguf::MoeDecodePrepArgs prep;
     prep.m          = static_cast<const __nv_bfloat16*>(m.data);
@@ -834,10 +864,11 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     require(opened == nullptr || (opened->tokens == tokens && opened->hidden == g.hidden &&
                                   opened->prepared != nullptr),
             "decode form: the opened state must be the call's");
-    GgufMoeDecode out        = opened != nullptr ? *opened : decode_buffers(tokens, g, workspace);
+    GgufMoeDecode out =
+        opened != nullptr ? *opened : decode_buffers(tokens, g, banks, workspace);
+    require(out.tensor_core == tensor_core(banks), "decode form: the opened state's banks differ");
     const std::int32_t pairs = tokens * g.top;
     const int chunk          = decode_chunk(tokens);
-    const Prepared inputs    = prepared_at(out.inputs, g.hidden, tokens);
     if (opened != nullptr) {
         // The inputs and the zeroed sum come from the side stream; the up blocks list the pairs.
         CUDA_CHECK(cudaStreamWaitEvent(stream, opened->prepared, 0));
@@ -845,6 +876,39 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     } else {
         prepare(m, static_cast<const std::int32_t*>(ids.data), banks, out, stream);
     }
+    // The shared expert after the preparation has zeroed the sum, on the side stream when given:
+    // it reads only the inputs and adds into the sum, whose integer additions commute.
+    const auto run_shared_expert = [&] {
+        if (shared == nullptr) { return; }
+        cudaStream_t shared_stream = stream;
+        if (side != nullptr) {
+            CUDA_CHECK(cudaEventRecord(side->fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(side->stream, side->fork, 0));
+            shared_stream = side->stream;
+            out.join      = side->join;
+        }
+        run_shared(m, *shared, banks, workspace, out, chunk, shared_stream);
+        if (side != nullptr) { CUDA_CHECK(cudaEventRecord(side->join, side->stream)); }
+    };
+    if (out.tensor_core) {
+        run_shared_expert();
+        detail::Nvfp4TcUpArgs up;
+        up.permuted  = static_cast<const std::uint32_t*>(out.permuted);
+        up.k         = g.hidden;
+        up.rows      = g.width;
+        up.ids       = static_cast<const std::int32_t*>(ids.data);
+        up.slots     = pairs;
+        up.per_token = g.top;
+        up.gate      = table_of(banks.gate);
+        up.up        = table_of(banks.up);
+        up.row_bytes = banks.gate.row_bytes;
+        up.scales    = banks.expert_scales;
+        up.middle    = static_cast<__nv_bfloat16*>(out.middle);
+        up.records   = static_cast<gguf::MoeDecodeRecord*>(out.records);
+        detail::nvfp4_tc_up(up, stream);
+        return out;
+    }
+    const Prepared inputs  = prepared_at(out.inputs, g.hidden, tokens);
     const Prepared middles = prepared_at(out.middles, g.width, pairs);
     gguf::MoeDecodeUpArgs up;
     up.m          = static_cast<const __nv_bfloat16*>(m.data);
@@ -872,19 +936,7 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
     up.group_done        = group_counts(out.fixed, g.hidden, tokens);
     up.scales            = banks.expert_scales;
-    // The shared expert after the preparation has zeroed the sum, on the side stream when given:
-    // it reads only the inputs and adds into the sum, whose integer additions commute.
-    if (shared != nullptr) {
-        cudaStream_t shared_stream = stream;
-        if (side != nullptr) {
-            CUDA_CHECK(cudaEventRecord(side->fork, stream));
-            CUDA_CHECK(cudaStreamWaitEvent(side->stream, side->fork, 0));
-            shared_stream = side->stream;
-            out.join      = side->join;
-        }
-        run_shared(m, *shared, banks, workspace, out, chunk, shared_stream);
-        if (side != nullptr) { CUDA_CHECK(cudaEventRecord(side->join, side->stream)); }
-    }
+    run_shared_expert();
     gguf::moe_decode_up(detail::gguf_type(banks.gate.format), up, chunk, stream);
     return out;
 }
@@ -898,7 +950,7 @@ GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights
     require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
     const Shape g = shape_of(banks.hidden);
     require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
-    GgufMoeDecode out = decode_buffers(tokens, g, workspace);
+    GgufMoeDecode out = decode_buffers(tokens, g, banks, workspace);
     // The preparation reads only m: it runs on the side stream while the caller routes the call.
     CUDA_CHECK(cudaEventRecord(side.fork, stream));
     CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.fork, 0));
@@ -1011,6 +1063,7 @@ void moe_experts_gguf_decode_missing(const GgufMoeDecode& state, const Tensor& m
     require(state.fixed != nullptr && state.hidden == banks.hidden &&
                 shaped(ids, DType::I32, state.top, state.tokens),
             "decode form: missing ids must be I32 [top, tokens] of the begun call");
+    require(!state.tensor_core, "decode form: the tensor-core form has no second stage");
     const Prepared inputs = prepared_at(state.inputs, state.hidden, state.tokens);
     gguf::MoeDecodeUpArgs up;
     up.m         = static_cast<const __nv_bfloat16*>(m.data);
@@ -1047,6 +1100,26 @@ void decode_down(const GgufMoeDecode& state, const Tensor& ids, const Tensor* mi
     require(state.fixed != nullptr, "the decode form has not begun");
     require(shaped(weights, DType::FP32, state.top, state.tokens), "weights must be FP32 [top, tokens]");
     require((missing_ids == nullptr) == (missing_banks == nullptr), "missing ids need their banks");
+    if (state.tensor_core) {
+        require(missing_ids == nullptr && tensor_core(banks),
+                "decode form: the tensor-core form has no second stage");
+        detail::Nvfp4TcDownArgs down;
+        down.rows      = state.hidden;
+        down.k         = state.width;
+        down.records   = static_cast<const gguf::MoeDecodeRecord*>(state.records);
+        down.slots     = state.tokens * state.top;
+        down.per_token = state.top;
+        down.tokens    = state.tokens;
+        down.table     = table_of(banks.down);
+        down.row_bytes = banks.down.row_bytes;
+        down.scales    = banks.expert_scales;
+        down.middle    = static_cast<const __nv_bfloat16*>(state.middle);
+        down.weights   = static_cast<const float*>(weights.data);
+        down.fixed     = state.fixed;
+        detail::nvfp4_tc_down(down, stream);
+        if (state.join != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, state.join, 0)); }
+        return;
+    }
     // The up launches listed every slot and quantized its pairs' middles.
     const Prepared middles = prepared_at(state.middles, state.width, state.tokens * state.top);
     gguf::MoeDecodeDownArgs down;
@@ -1086,6 +1159,8 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
                                     cudaStream_t stream) {
     require(state.fixed != nullptr && shaped(y, DType::FP32, state.hidden, state.tokens),
             "y must be FP32 [hidden, tokens]");
+    require(!state.tensor_core || products == nullptr,
+            "decode form: the tensor-core form takes no external products");
     decode_down(state, ids, missing_ids, weights, banks, missing_banks, stream);
     const std::int64_t count = std::int64_t(state.hidden) * state.tokens;
     decode_store_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(

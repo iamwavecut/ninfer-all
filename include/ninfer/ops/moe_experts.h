@@ -107,6 +107,9 @@ struct GgufMoeWeights {
     // The geometry: 2560 (Qwen3.8-Flash-Next) or 2048 (Qwen4-35B-A3B), the experts' width and
     // top-k following from it. The decode form implements 2560 only.
     std::int32_t hidden = 2560;
+    // NVFP4 routed banks of a decode call may run on the BF16 tensor cores (see the decode form):
+    // the engine's permission, given to device banks only and withdrawn by --nvfp4-w4a8-int.
+    bool tensor_core = false;
 };
 
 // `scaled` is true when any call using the arena has a non-null expert scale table.
@@ -172,6 +175,16 @@ struct GgufMoeSide {
  * takes the call's buffers and prepares its inputs and sum on the side stream (they read only m),
  * beside the router; begin given the opened state waits for them and lets the up blocks list the
  * pairs. The sum is the same.
+ *
+ * The tensor-core form: device-resident routed banks whose gate, up and down are NVFP4, permitted
+ * by GgufMoeWeights::tensor_core, on a device with BF16 tensor cores (sm_80 or newer). An NVFP4
+ * weight (an E2M1 code times its E4M3 block scale) is a BF16 value exactly, so the routed
+ * projections run as BF16 tensor-core products of the stored weights with m, and with the BF16
+ * middles, as they are: no activation is quantized (W4A16), and a row's sum is the tensor cores'
+ * FP32 sum of exact products instead of the q8_1 integer sum. The multipliers, SiLU, the BF16
+ * middle store and the per-pair rounding into the fixed-point sum are the integer form's; the
+ * shared expert keeps its banks' arithmetic. CPU threads do not reproduce these sums, so the form
+ * has no second stage and no external products: decode_missing refuses it.
  */
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
@@ -186,6 +199,10 @@ struct GgufMoeDecode {
     void* middles = nullptr;
     cudaEvent_t join = nullptr; // the shared expert's side stream, when it ran on one
     cudaEvent_t prepared = nullptr; // open's preparation on the side stream, until begin
+    // The tensor-core form: the tokens' inputs in the order its kernels read them, BF16 pairs
+    // [tokens][hidden / 2]; `inputs` and `middles` are then unused.
+    void* permuted   = nullptr;
+    bool tensor_core = false;
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);

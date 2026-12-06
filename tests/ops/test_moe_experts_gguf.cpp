@@ -94,6 +94,18 @@ float exact_nvfp4(const std::uint8_t* block, int element) {
     return float(multiplier * values[code & 7U] * (code & 8U ? -1 : 1));
 }
 
+// The tensor-core form's bounds against the FP64 oracle of the routed experts: its only casts
+// are the middles' BF16 store (2^-9 relative at most) and FP32 sums.
+constexpr double kTensorCoreRms = 4e-3, kTensorCoreMax = 2e-2;
+
+bool bf16_tensor_cores() {
+    int device = 0, major = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+               cudaSuccess &&
+           major >= 8;
+}
+
 void check(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
@@ -392,6 +404,7 @@ int run_case(const Case& c, std::uint32_t seed) {
         }
         // The FP64 oracle of every output, and a y's relative L2 and gross error against it.
         std::vector<double> oracle(std::size_t(kHidden) * tokens, 0.0);
+        std::vector<double> routed_oracle(oracle.size(), 0.0); // without the shared expert
         for (int t = 0; t < tokens; ++t) {
             std::vector<float> x(kHidden);
             for (int i = 0; i < kHidden; ++i) {
@@ -409,6 +422,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 }
                 for (int r = 0; r < kHidden; ++r) { want[r] += weights[t * kTopK + j] * o[r]; }
             }
+            std::copy(want, want + kHidden, routed_oracle.begin() + std::ptrdiff_t(t) * kHidden);
             const auto s = expert_output(sgate.rows_of(0), sup.rows_of(0), sdown.rows_of(0), x);
             for (int r = 0; r < kHidden; ++r) { want[r] += shared[t] * s[r]; }
         }
@@ -430,6 +444,44 @@ int run_case(const Case& c, std::uint32_t seed) {
                       << " rms=" << rms << " max=" << max << '\n';
             return ok ? 0 : 1;
         };
+        if (c.gate == QType::GGUF_NVFP4 && c.up == QType::GGUF_NVFP4 &&
+            c.down == QType::GGUF_NVFP4 && tokens <= 8 && bf16_tensor_cores()) {
+            // The tensor-core form: BF16 tensor-core products of the stored weights with the BF16
+            // inputs and middles, no q8_1 activation. The routed sum differs from the FP64 oracle
+            // by the BF16 middle store, the FP32 sums and the per-pair FP32 rounding only.
+            ops::GgufMoeWeights tc = banks;
+            tc.tensor_core         = true;
+            tc.gate.aligned16      = true;
+            tc.up.aligned16        = true;
+            tc.down.aligned16      = true;
+            const auto run_tc = [&](const Tensor* gate) {
+                ops::moe_experts_gguf(t_m, t_ids, t_w, gate, tc, workspace, t_y, nullptr);
+                check(cudaDeviceSynchronize(), "the tensor-core form");
+                std::vector<float> out(got.size());
+                d_y.copy_to_host(out.data(), out.size() * 4);
+                return out;
+            };
+            const std::vector<float> routed = run_tc(nullptr), repeat = run_tc(nullptr),
+                                     whole = run_tc(&t_s);
+            double num = 0, den = 0, worst = 0, scale = 0;
+            for (std::size_t i = 0; i < routed.size(); ++i) {
+                const double d = double(routed[i]) - routed_oracle[i];
+                num += d * d;
+                den += routed_oracle[i] * routed_oracle[i];
+                worst = std::max(worst, std::abs(d));
+                scale = std::max(scale, std::abs(routed_oracle[i]));
+            }
+            const double rms = std::sqrt(num / std::max(den, 1e-30)),
+                         max = worst / std::max(scale, 1e-30);
+            const bool same = std::memcmp(routed.data(), repeat.data(), routed.size() * 4) == 0;
+            const bool ok   = std::isfinite(rms) && rms < kTensorCoreRms && max < kTensorCoreMax && same;
+            std::cout << (ok ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                      << ", tensor cores, routed experts rms=" << rms << " max=" << max
+                      << (same ? "" : ", a repeat differs") << '\n';
+            failures += ok ? 0 : 1;
+            failures += against_oracle(whole, ", tensor cores,");
+            d_y.copy_from_host(got.data(), got.size() * 4);
+        }
         {
             // Expert parallelism: parts over range tables, the shared expert in the first, or in
             // a later one, combine to the whole call's y bit for bit.
