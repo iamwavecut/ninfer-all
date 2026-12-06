@@ -24,8 +24,8 @@ published once, in two row formats:
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
 | [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
-| [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.44 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K | Q8_0 |
-| [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.48 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K | Q8_0 |
+| [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
+| [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
@@ -281,9 +281,9 @@ speed with disk experts and on cards other than the RTX A6000 and the RTX 3090.
 
 ### The GSQ-RCO builds
 
-On one RTX 3090 (24 GB) that its host capped at 310 W of its 350 W default (RunPod, driver
-580.65.06), with release 2026-12-06.2 (its CUDA 13.4 package), the Q8_0 table and every expert on the
-GPU, 2026-12-06, one run per figure:
+Release 2026-12-06.2 (its CUDA 13.4 package), the Q8_0 table, every expert on the GPU, 2026-12-06,
+one run per cell. The quality checks ran on an RTX 3090 that its host capped at 310 W of its 350 W
+default (RunPod, driver 580.65.06); they do not depend on the power:
 
 | Check | GSQ-RCO IQ2_S | GSQ-RCO IQ3_S |
 |---|---|---|
@@ -291,13 +291,93 @@ GPU, 2026-12-06, one run per figure:
 | `ninfer-perplexity`, the first 40 KB of `wikitext/00.txt` (context 4,096, stride 2,048, BF16 KV) | 6.920090 | 6.636515 |
 | Mean NLL of NInfer's third window against llama.cpp's second chunk (`llama-perplexity -c 4096`, 2ed8d09, the same GGUF and the Q8_0 table) | +0.39% | +0.56% |
 | INT8 KV with experts in host memory and on disk | 6.928994 both | not run |
-| Greedy, 256 tokens, thinking off: code and prose prompts without drafts, tok/s | 175.1, 175.5 | 168.4, 168.3 |
-| The same with the automatic MTP drafts, tok/s (tokens a round) | 252.9 (2.36), 190.1 (1.65) | 244.1 (2.41), 183.6 (1.67) |
 | Chat at effort `low`, the train from 9:40 to 13:05 | "The trip takes 3 hours and 25 minutes." | the same |
 | Vision, `image_chart.json` | `NIFER VISION 731；三；左侧` | `NIFER VISION 731；3；左侧` |
 
-Every run with drafts wrote the tokens of the same run without them. The power cap makes the speeds
-a floor for a card at its default limit.
+Both artifacts carry [RadixArk's drafter](#dflash2-drafting) with Q8_0 projections (0.5 GiB more
+in the file). Speed at each card's default power limit: an RTX 3090 (350 W, driver 620.70.10, EPYC
+7R32, PCIe 4.0 x16) and an RTX 5090 (575 W, driver 610.57.04, PCIe 5.0 x16), BF16 KV and a context
+of 8,192; 512 tokens with thinking after AIME 2026 problem 1, 256 without thinking after the code
+and prose prompts, 512 with thinking after the same two, greedy except sampled prose at the
+release's settings. Tok/s, with the tokens a round kept.
+
+RTX 3090:
+
+| Artifact | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---|---:|---:|---:|---:|---:|---:|
+| IQ2_S | none | 178.0 | 180.9 | 179.9 | 181.6 | 181.2 | 180.9 |
+|  | automatic: MTP, 2 drafts, floor 0.5 | 291.3 (2.62) | 264.2 (2.36) | 196.6 (1.65) | 259.2 (2.28) | 227.5 (1.93) | 204.1 (1.68) |
+|  | DFlash2, 4 drafts, floor 0.7 | 376.1 (4.06) | 296.3 (3.04) | 189.4 (1.67) | 282.0 (2.78) | 233.1 (2.10) | 198.5 (1.72) |
+|  | DFlash2, 6 drafts, floor 0.6 | 410.0 (5.06) | 303.4 (3.40) | 184.7 (1.68) | 283.3 (3.07) | 237.2 (2.24) | 195.2 (1.75) |
+| IQ3_S | none | 173.8 | 174.1 | 174.2 | 174.0 | 174.3 | 173.6 |
+|  | automatic: MTP, 2 drafts, floor 0.5 | 271.3 (2.61) | 254.3 (2.41) | 190.9 (1.67) | 241.6 (2.24) | 210.7 (1.92) | 197.5 (1.74) |
+|  | DFlash2, 4 drafts, floor 0.7 | 348.0 (4.06) | 299.8 (3.36) | 179.6 (1.65) | 261.0 (2.71) | 212.4 (2.00) | 183.1 (1.72) |
+|  | DFlash2, 6 drafts, floor 0.6 | 390.3 (5.11) | 309.0 (3.92) | 175.9 (1.69) | 259.1 (2.90) | 209.2 (2.09) | 178.8 (1.75) |
+
+RTX 5090:
+
+| Artifact | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---|---:|---:|---:|---:|---:|---:|
+| IQ2_S | none | 298.5 | 294.7 | 295.3 | 298.2 | 298.2 | 299.7 |
+|  | automatic: MTP, 2 drafts, floor 0.5 | 511.2 (2.62) | 463.6 (2.32) | 350.3 (1.64) | 445.3 (2.17) | 405.7 (1.96) | 341.4 (1.61) |
+|  | DFlash2, 4 drafts, floor 0.7 | 690.5 (4.15) | 525.3 (3.06) | 316.0 (1.59) | 491.8 (2.66) | 415.5 (2.12) | 320.8 (1.61) |
+|  | DFlash2, 6 drafts, floor 0.6 | 804.6 (5.49) | 512.8 (3.22) | 310.6 (1.60) | 504.3 (2.89) | 423.7 (2.29) | 313.3 (1.63) |
+| IQ3_S | none | 289.5 | 289.1 | 288.1 | 289.0 | 288.2 | 287.3 |
+|  | automatic: MTP, 2 drafts, floor 0.5 | 504.1 (2.64) | 431.1 (2.27) | 355.4 (1.72) | 404.9 (2.07) | 380.5 (1.89) | 359.2 (1.74) |
+|  | DFlash2, 4 drafts, floor 0.7 | 664.9 (4.06) | 500.2 (2.95) | 343.3 (1.78) | 440.9 (2.39) | 386.5 (2.02) | 327.3 (1.67) |
+|  | DFlash2, 6 drafts, floor 0.6 | 778.6 (5.21) | 495.4 (3.14) | 343.5 (1.80) | 456.2 (2.58) | 392.9 (2.15) | 318.4 (1.68) |
+
+Every greedy run with drafts wrote the tokens of the same run without them. As on UD-IQ4_XS,
+six DFlash2 drafts against the automatic MTP, over both artifacts and cards: AIME 1.41-1.57 times
+as fast, code 1.11-1.22, code with thinking 1.07-1.13, prose with thinking 0.99-1.04, greedy prose
+0.89-0.97 and sampled prose 0.89-0.96, so the block keeps the default. With the [loop adapter](looped-qwen.md#looped-qwen4-35b-a3b) the code prompt decoded
+at 100.6 and 97.4 tok/s without drafts and 155.2 and 146.0 with automatic MTP on the RTX 3090
+(IQ2_S, IQ3_S), 168.8 and 161.9, 270.5 and 275.1 on the RTX 5090.
+
+Against [prompt length](#prompt-length) on the RTX 3090: 256 greedy tokens without thinking, INT8
+KV, a context of 66,560 up to 65,130 tokens with device experts, then the 261,666- and
+1,048,098-token prompts at contexts of 262,144 and 1,048,576 with host experts. The Prompt column
+is the run without drafts; every run with drafts wrote its tokens:
+
+| Artifact | Prompt tokens | Experts | Prompt, tok/s | Decode without drafts | Automatic MTP | DFlash2, 4 drafts |
+|---|---:|---|---:|---:|---:|---:|
+| IQ2_S | 133 (code) | GPU | 2.11k | 183.9 | 259.0 (2.31) | 286.7 (2.92) |
+|  | 1,009 | GPU | 5.30k | 181.1 | 258.7 (2.26) | 263.3 (2.52) |
+|  | 3,965 | GPU | 5.02k | 178.6 | 255.3 (2.30) | 246.9 (2.47) |
+|  | 17,254 | GPU | 5.01k | 174.9 | 244.4 (2.23) | 231.8 (2.28) |
+|  | 33,225 | GPU | 4.96k | 174.8 | 248.2 (2.30) | 228.1 (2.30) |
+|  | 65,130 | GPU | 4.89k | 171.6 | 230.0 (2.19) | 223.8 (2.23) |
+|  | 261,666 | host | 4.38k | 136.4 | 170.7 (2.16) | 186.2 (2.22) |
+|  | 1,048,098 | host | 3.04k | 104.3 | 116.4 (2.36) | 120.3 (2.08) |
+| IQ3_S | 133 (code) | GPU | 1.98k | 174.9 | 256.3 (2.42) | 309.3 (3.49) |
+|  | 1,009 | GPU | 5.18k | 175.0 | 251.2 (2.36) | 268.8 (2.83) |
+|  | 3,965 | GPU | 4.99k | 171.4 | 234.3 (2.27) | 229.4 (2.41) |
+|  | 17,254 | GPU | 5.00k | 166.7 | 220.6 (2.11) | 213.2 (2.21) |
+|  | 33,225 | GPU | 4.95k | 168.1 | 216.3 (2.14) | 202.4 (2.04) |
+|  | 65,130 | GPU | 4.88k | 165.4 | 215.8 (2.17) | 197.2 (2.02) |
+|  | 261,666 | host | 4.24k | 131.4 | 165.3 (2.29) | 198.6 (2.59) |
+|  | 1,048,098 | host | 3.02k | 102.2 | 97.5 (1.93) | 110.5 (1.82) |
+
+Decoding without drafts slows by 6.7% (IQ2_S) and 5.4% (IQ3_S) from 133 to 65,130 tokens, and by 43%
+and 42% at 1,048,098 with host experts. DFlash2 drafts faster than MTP up to 1,009 tokens and at
+261,666 and 1,048,098, slower in between. On IQ3_S at 1,048,098 tokens MTP decoded slower than no
+drafts (97.5 against 102.2 tok/s, 1.93 tokens a round).
+
+Through `ninfer-serve --max-concurrency 64 --max-context 2048 --kv-dtype int8` on the RTX 5090,
+bursts of N chat requests of 256 tokens (`tools/bench/serve_load.py --profile chat`, EOS ignored),
+tok/s while all N decode (`steady_tps`). Started without `--spec`, this server drafted nothing even
+for one request (308.7 tok/s against 308.3 with `--spec none`):
+
+| Artifact | 1 | 8 | 16 | 32 | 48 | 64 |
+|---|---:|---:|---:|---:|---:|---:|
+| IQ2_S | 308.3 | 780.7 | 816.5 | 935.8 | 1,023.0 | 1,118.5 |
+| IQ3_S | 293.5 | 746.8 | 783.3 | 892.7 | 978.8 | 1,073.2 |
+
+At 64 requests FP8 and NVFP4 KV decoded 1,096-1,112 tok/s, RK8V4 and RK4V4 1,070-1,094, BF16
+987-1,024, and `--ngram-residency ram` changed nothing (1,094-1,114). The round grows from 3.2 ms for
+one request to 57.2 ms for 64: an Nsight Systems trace of a 64-request burst puts 8% of the GPU time
+in the Gated DeltaNet recurrence and 8% in sparse attention, both launched once per request and
+layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the routed experts.
 
 ## Speed on an RTX 3090
 
