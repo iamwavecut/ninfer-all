@@ -112,8 +112,11 @@ struct GgufMoeWeights {
     bool tensor_core = false;
 };
 
-// `scaled` is true when any call using the arena has a non-null expert scale table.
-[[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens,
+// `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
+// its banks hold. `scaled` is true when any call using the arena has a non-null expert scale table.
+[[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden,
+                                                           std::int32_t experts,
+                                                           std::int32_t tokens,
                                                            bool scaled = false);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
@@ -208,7 +211,8 @@ struct GgufMoeDecode {
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
-[[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden,
+                                                                  std::int32_t tokens);
 [[nodiscard]] GgufMoeDecode
 moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
                              WorkspaceArena& workspace, cudaStream_t stream,
@@ -242,7 +246,9 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
  * its run on its own, so the combined y is close to the whole call's, not identical. `parts` of
  * combine are device memory of the stream's device.
  */
-[[nodiscard]] std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t tokens,
+[[nodiscard]] std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden,
+                                                                std::int32_t experts,
+                                                                std::int32_t tokens,
                                                                 bool scaled = false);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,

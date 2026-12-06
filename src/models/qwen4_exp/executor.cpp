@@ -2431,15 +2431,19 @@ struct Executor::Impl {
             static_cast<std::int32_t>(config.hc_count),
             static_cast<std::int32_t>(config.hidden_size),
             static_cast<std::int32_t>(config.hc_lowrank), t);
+        const auto hidden    = static_cast<std::int32_t>(config.hidden_size);
+        const auto experts   = static_cast<std::int32_t>(config.num_experts);
         if (!config.dense()) {
-            bytes = std::max(
-                {bytes, ops::moe_experts_gguf_workspace_bytes(t, config.expert_output_scales),
-                 ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts))});
+            bytes = std::max({bytes,
+                              ops::moe_experts_gguf_workspace_bytes(hidden, experts, t,
+                                                                    config.expert_output_scales),
+                              ops::moe_route_workspace_bytes(t, experts)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
-                bytes, ops::moe_experts_gguf_part_workspace_bytes(t, config.expert_output_scales) +
+                bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
+                                                                  config.expert_output_scales) +
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -2454,12 +2458,11 @@ struct Executor::Impl {
         if (mtp && rank == model.head_rank()) {
             planned.push_back(&mtp->layer);
             if (!config.dense()) {
+                const auto drafted = static_cast<std::int32_t>(model.mtp_config()->num_experts);
                 bytes = std::max(
-                    {bytes,
-                     ops::moe_route_workspace_bytes(
-                         t, static_cast<std::int32_t>(model.mtp_config()->num_experts)),
+                    {bytes, ops::moe_route_workspace_bytes(t, drafted),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
-                     ops::moe_experts_gguf_workspace_bytes(t) +
+                     ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
                               256)});
             }
@@ -6806,6 +6809,8 @@ struct Executor::Impl {
     // for latent experts, whose calls run in slices.
     [[nodiscard]] std::size_t group_workspace(std::uint32_t tokens) const {
         return gguf_experts() ? ops::moe_experts_gguf_workspace_bytes(
+                                    static_cast<std::int32_t>(config.hidden_size),
+                                    static_cast<std::int32_t>(config.num_experts),
                                     static_cast<std::int32_t>(tokens), config.expert_output_scales)
                               : 0;
     }
