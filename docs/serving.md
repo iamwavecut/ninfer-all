@@ -1765,9 +1765,10 @@ for them.
 
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
 the prepared token count and configured context ceiling. A media preprocessing resource rejection,
-such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
-body that exceeds `--max-request-mib` before JSON parsing; it is not used for model-context or media
-resource errors.
+such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`.
+HTTP 413 `request_too_large` means the encoded or decoded body exceeded its HTTP size limit before
+JSON parsing (`--max-request-mib`, capped at 32 MiB for System One); it is not used for model-context
+or media resource errors.
 
 ## Raw-prompt completion and the tokenizer
 
@@ -1881,6 +1882,10 @@ reply token's exact log probabilities of
 those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
 startup option is needed; every model family reads the labels exactly.
 
+The System One route (including its `/v1/v1/systemone` alias) accepts plain JSON or a single
+`Content-Encoding`: `gzip`, `x-gzip`, `zstd`, or `deflate`. Both the encoded and decoded
+body must fit the smaller of 32 MiB and `--max-request-mib`; exceeding either limit returns 413.
+
 ```bash
 curl http://127.0.0.1:8080/v1/systemone -d '{
   "state": {"ticket": "My card was charged twice for one order."},
@@ -1896,7 +1901,7 @@ The request takes `state` (a string, or JSON that the prompt shows as its compac
 `questions` (an object of 1 to 200 question ids, each `{type, instructions, criteria}`, asked in
 request order) and optionally `instructions` (context placed ahead of the state) and
 `chat_template_kwargs` (accepted for compatibility; thinking stays off). A `choice` lists 2 to 255
-options as `{name: description or null}`, a `score` 2 to 10 level descriptions lowest first, and a
+options as `{name: description or null}`, a `score` 1 to 10 level descriptions lowest first, and a
 `noul` takes no criteria or `{"true": ..., "false": ...}` descriptions. A choice of up to 26 options
 is labeled `A`..`Z`; a wider one `00`..`99`, or `000`.. past 100 options, and each label is read a
 digit at a time: one read for the first digit, one for the next digit after each first digit, its
@@ -1993,7 +1998,9 @@ The response holds `answers` by question id: a `choice` with the most likely opt
 yes) and the same `probabilities` and `confidence`; a `score` with `score` (the expected level index,
 weighted by probability), the `legend` and `probabilities` by level index, and `confidence`. Every
 choice/noul/score answer also carries `margin`, its most likely option's probability less the
-second's, by which `reasoning_margin` or a client sends a near tie on to reasoning. Probabilities are the softmax over
+second's, by which `reasoning_margin` or a client sends a near tie on to reasoning. With one score
+level, the score is 0, its probability and margin are 1, and confidence is the model's probability
+of the label `0`. Probabilities are the softmax over
 the labels; `confidence` is the chosen label's probability over
 the whole vocabulary, its share of the labels times `diagnostics.<id>.label_mass`, the probability
 the model put on the labels at all. `diagnostics.<id>.argmax_is_label` says whether the model's most
@@ -2011,7 +2018,7 @@ is refused with 400.
 `POST /v1/decisions` takes OpenAI's request -- `input` as a string or user messages with string
 content or `input_text` parts, `questions` as an array of `{type, name, instructions}` with
 `choices: [{value, description}]` (string or boolean values, echoed with their type) for a `choice`
-and `levels: [{label, description}]` for a `score`; a `predicate` is a noul -- within the same
+and `levels: [{label, description}]` for a `score` (2 to 10 levels); a `predicate` is a noul -- within the same
 limits, and answers with `answers` in question order: a `predicate` with its `probability`, a
 `choice` with `choice`, `probabilities: [{value, probability}]` and `confidence`, a `score` with
 `score`, `probabilities: [{value, label, probability}]` and `confidence`, and every answer with its
