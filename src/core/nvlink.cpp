@@ -27,7 +27,7 @@ struct NvmlPciInfo {
     char bus_id[32];
 };
 
-constexpr unsigned int kMaxLinks = 12; // NVML_NVLINK_MAX_LINKS
+constexpr unsigned int kMaxLinks = 18; // NVML_NVLINK_MAX_LINKS; a link past a card's count fails
 constexpr NvmlReturn kSuccess    = 0;
 
 using InitFn      = NvmlReturn (*)();
@@ -101,8 +101,7 @@ bool remote_address(const RemotePciFn& query, NvmlDevice handle, unsigned int li
     if (query(handle, link, &info) != kSuccess) { return false; }
     // A GPU on its own bus; its function is always 0.
     if (info.domain != 0U || info.bus != 0U || info.device != 0U) {
-        std::snprintf(out, 32, "%04x:%02x:%02x.0", info.domain & 0xFFFFU, info.bus, info.device,
-                      0U);
+        std::snprintf(out, 32, "%04x:%02x:%02x.0", info.domain & 0xFFFFU, info.bus, info.device);
         return true;
     }
     return canonical_address(info.bus_id_legacy, out);

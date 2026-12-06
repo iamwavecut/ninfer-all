@@ -1,7 +1,7 @@
 # The device layer: device selection and binding, launch helpers, the device-wait watch, the peer
-# preflight and the tensor-parallel exchange. It needs nothing else from the core, so it is an
-# archive of its own: the standalone tools in tools/ link it, with the requirements declared here,
-# instead of compiling copies of these units.
+# preflight with its NVLink query, the NVML loader and the tensor-parallel exchange. It needs
+# nothing else from the core, so it is an archive of its own: the standalone tools in tools/ link
+# it, with the requirements declared here, instead of compiling copies of these units.
 add_library(ninfer_core_device STATIC
   device.cu
   device_launch.cpp
@@ -29,8 +29,7 @@ if(MSVC)
   target_link_libraries(ninfer_core_device PUBLIC delayimp)
   target_link_options(ninfer_core_device INTERFACE "$<HOST_LINK:/DELAYLOAD:nvcuda.dll>")
 endif()
-# nvml_library.cpp (the peer preflight's NVLink query and the core's telemetry) loads NVML at run
-# time.
+# nvml_library.cpp loads NVML at run time for the NVLink query, the telemetry and the clock floor.
 target_link_libraries(ninfer_core_device PRIVATE ${CMAKE_DL_LIBS})
 
 add_library(ninfer_core STATIC
@@ -80,9 +79,6 @@ ninfer_cuda_archive(ninfer_core)
 # The virtual-memory and evictable pools call the driver API as well.
 target_link_libraries(ninfer_core PUBLIC
   ninfer_core_device ${NINFER_CUDART_TARGET} CUDA::nvtx3 Threads::Threads CUDA::cuda_driver)
-# host_memory.cpp and direct_storage_reader.cpp open shared libraries at run time; the NVML
-# loader now lives in ninfer_core_device, which links dl here too.
-target_link_libraries(ninfer_core PRIVATE ${CMAKE_DL_LIBS})
 if(WIN32 AND NINFER_DIRECTSTORAGE)
   target_link_libraries(ninfer_core PUBLIC ninfer_directstorage)
 endif()

@@ -72,7 +72,8 @@ void cases(const fs::path& root) {
     check(!tesla.iommu_type.has_value(), "no group directory: no IOMMU");
     check(!absent.iommu_type && !absent.bar1_bytes, "a missing device reports no facts");
 
-    check(ninfer::peer_preflight_refusal(rebar, rebar, false).empty(), "full BAR1, identity: probed");
+    check(ninfer::peer_preflight_refusal(rebar, rebar, false).empty(),
+          "full BAR1, identity: probed");
     check(ninfer::peer_preflight_refusal(absent, rebar, false).empty(), "unknown facts: probed");
     check(ninfer::peer_preflight_refusal(tesla, tesla, false).empty(),
           "a small BAR1 outside GeForce: probed (mailbox mappings work there)");
