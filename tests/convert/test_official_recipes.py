@@ -249,7 +249,8 @@ def test_flash_next_nvfp4_recipe_keeps_modelopt_expert_words_and_multipliers(tmp
     dense = {}
     for index, name in enumerate(("text/layers/0/moe/shared/gate", "text/layers/0/moe/shared/down",
                                   "mtp/layer/moe/experts/0/up", "mtp/layer/moe/shared/up",
-                                  "text/layers/0/attention/query", "text/layers/0/moe/router")):
+                                  "text/layers/0/attention/query", "text/layers/0/moe/router",
+                                  "text/layers/0/attn_hc/down", "mtp/layer/mlp_hc/up")):
         dense[name] = (torch.arange(256).float() * .13 + index).sin().reshape(2, 128).bfloat16()
         model.add(Parameter(name, (2, 128), array_source(dense[name], name),
                             inputs=(name + "/input",)))
@@ -257,12 +258,23 @@ def test_flash_next_nvfp4_recipe_keeps_modelopt_expert_words_and_multipliers(tmp
         "text/layers/0/moe/shared/gate": "gguf_q8_0", "text/layers/0/moe/shared/down": "gguf_q8_0",
         "mtp/layer/moe/experts/0/up": "gguf_q8_0", "mtp/layer/moe/shared/up": "gguf_q8_0",
         "text/layers/0/attention/query": Q8, "text/layers/0/moe/router": "bf16",
+        "text/layers/0/attn_hc/down": "bf16", "mtp/layer/mlp_hc/up": "bf16",
         "text/layers/0/moe/expert_scales": "fp32"}
+    hc8 = tmp_path / "nvfp4-hc8.ninfer"
     output = tmp_path / "nvfp4.ninfer"
     with SafetensorsSource(root) as store:
+        # The HC8 form differs in the hyper-connection matrices alone.
+        recipe = Recipe(model)
+        RECIPES["qwen3_8_flash_next_nvfp4_hc8"](model, recipe, {"base": store})
+        convert(model, recipe, hc8, device="cpu", rows_per_chunk=32)
         recipe = Recipe(model)
         RECIPES["qwen3_8_flash_next_nvfp4"](model, recipe, {"base": store})
         convert(model, recipe, output, device="cpu", rows_per_chunk=32)
+    with Artifact(hc8) as artifact:
+        for name, format in expected.items():
+            (parent, _, _), = binding_parts(artifact.directory.bindings[name], artifact.by_id)
+            stored = "gguf_q8_0" if "_hc/" in name else format
+            assert artifact.object(parent).format == stored, name
     with Artifact(output) as artifact:
         parents = {}
         for name, format in expected.items():

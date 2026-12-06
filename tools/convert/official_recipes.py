@@ -300,6 +300,26 @@ def qwen3_8_flash_next_nvfp4(model, recipe, sources):
                           source=expert_scales_source(store, layer, parameter.shape[0]))
 
 
+def qwen3_8_flash_next_nvfp4_hc8(model, recipe, sources):
+    """qwen3_8_flash_next_nvfp4 with the hyper-connection matrices as Q8_0 rows (HC8, as the
+    model's GGUF conversions hold them) in place of the checkpoint's BF16: half the bytes a token
+    reads, at the cost of their rounding."""
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if _hyper_connection_matrix(name, parameter):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter))
+
+
+def _hyper_connection_matrix(name, parameter):
+    """Whether `name` is a matrix of a hyper-connection or of the final mixer."""
+    if not name.startswith(("text/", "mtp/")) or not parameter.projection:
+        return False
+    role = name.rsplit("/", 2)
+    return role[-2] in ("attn_hc", "mlp_hc", "final_mixer") and role[-1] in ("down", "up",
+                                                                             "inject")
+
+
 def _q8_0_source(parameter, source=None):
     """A matrix (the parameter's source, or `source` with its values) as GGUF Q8_0 blocks, HC8's
     rounding (qwen4_exp_preserve.hc8_source): an FP16 scale absmax / 127 for each 32 values,
@@ -359,9 +379,7 @@ def qwen4_dense(model, recipe, sources):
         if not parameter.projection:
             continue
         mtp = name.startswith("mtp/")
-        role = name.rsplit("/", 2)
-        if role[-2] in ("attn_hc", "mlp_hc", "final_mixer") and role[-1] in ("down", "up",
-                                                                             "inject"):
+        if _hyper_connection_matrix(name, parameter):
             recipe.assign(name, format="gguf_q8_0", method=import_encoded,
                           source=_q8_0_source(parameter))
             continue
@@ -605,6 +623,7 @@ RECIPES = {
     "qwen3_8_flash_next": qwen3_8_flash_next,
     "qwen3_8_flash_next_q8": qwen3_8_flash_next_q8,
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
+    "qwen3_8_flash_next_nvfp4_hc8": qwen3_8_flash_next_nvfp4_hc8,
     "qwen4_dense": qwen4_dense,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
