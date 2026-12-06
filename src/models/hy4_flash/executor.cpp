@@ -291,6 +291,10 @@ struct Executor::Impl {
     DeviceBuffer d_logits_tmp;  // [kLogitTmpChunk][vocab] F32 (only for wide non-BF16 output_head)
     // Pinned host staging for async token/position/sequence copies (3 * max_t * i32)
     std::unique_ptr<PinnedHostBuffer> h_meta;
+    // Recorded after a call's copies out of h_meta and the Engram buffers: the next call rewrites
+    // them only once those copies have run (a prompt chunk that keeps no logits is not
+    // synchronized).
+    std::unique_ptr<CudaCompletionEvent> staged;
 
     // CUDA graphs for single-GPU device-resident decode (keyed by T in 1..8)
     struct GraphEntry {
@@ -647,6 +651,7 @@ struct Executor::Impl {
             d_logits_tmp = alloc(std::size_t(kLogitTmpChunk) * cfg.vocab_size * 4);
         }
         h_meta = std::make_unique<PinnedHostBuffer>(std::size_t(max_t) * 3 * sizeof(std::int32_t));
+        staged = std::make_unique<CudaCompletionEvent>(device);
 
         // Expert-parallel per-rank scratch (zero dynamic allocations during execution)
         if (model.expert_parallel()) {
@@ -1319,6 +1324,7 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
         const int T = int(tokens.size());
+        staged->synchronize();
         auto* h_tok = static_cast<std::int32_t*>(h_meta->data());
         auto* h_pos = h_tok + max_t;
         std::memcpy(h_tok, tokens.data(), std::size_t(T) * 4);
@@ -1331,6 +1337,7 @@ struct Executor::Impl {
                    "forward pos");
         std::uint32_t seq_arr[1] = {sequence};
         prepare_engram(seq_arr, tokens, true);
+        staged->record(stream);
         execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row);
         positions[sequence]     = pos0 + std::uint32_t(T);
         rewind_floors[sequence] = positions[sequence];
@@ -1514,6 +1521,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     }
     impl_->device.activate_rank(0);
     const int T = int(sequences.size());
+    impl_->staged->synchronize();
     auto* h_tok = static_cast<std::int32_t*>(impl_->h_meta->data());
     auto* h_pos = h_tok + impl_->max_t;
     auto* h_seq = h_pos + impl_->max_t;
@@ -1537,6 +1545,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
                                cudaMemcpyHostToDevice, impl_->stream),
                "decode seqs");
     impl_->prepare_engram(sequences, tokens, true);
+    impl_->staged->record(impl_->stream);
 
     const bool can_graph = impl_->options.cuda_graphs && impl_->delivery == nullptr &&
                            !impl_->model.expert_parallel() && T <= kMaxDecodeGraphT;
@@ -1586,6 +1595,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     impl_->verify_histories.clear();
     for (std::uint32_t s : sequences) { impl_->verify_histories.push_back(impl_->histories.at(s)); }
 
+    impl_->staged->synchronize();
     auto* h_tok = static_cast<std::int32_t*>(impl_->h_meta->data());
     auto* h_pos = h_tok + impl_->max_t;
     auto* h_seq = h_pos + impl_->max_t;
@@ -1618,6 +1628,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
         ledger_sizes[j] = impl_->compressed_ledger[sequences[j]].size();
     }
     impl_->prepare_engram(seqs_u32, tokens, true);
+    impl_->staged->record(impl_->stream);
     impl_->execute_body(T, 0, true, T, nullptr, false);
     // Restore histories & ledgers to pre-verify; commit() will finalize.
     for (std::size_t j = 0; j < sequences.size(); ++j) {
