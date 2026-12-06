@@ -14,25 +14,32 @@ attaches Jason Titus's loop adapter, which runs layers 12-27 three times a token
 ## Published artifacts
 
 Four of Unsloth's GGUFs ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))
-are converted with the Vision tower, the MTP block and a proposal head: 131,072 rows of the output
-head in its own blocks, through which the MTP block drafts ([Running](#running)). The models are
-stored without the n-gram table, which is published once, in two row formats:
+and the smallest and the largest of IST Austria DASLab's GSQ-RCO GGUFs
+([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
+one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
+block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
+block drafts ([Running](#running)). The models are stored without the n-gram table, which is
+published once, in two row formats:
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
 | [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
+| [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.44 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K | Q8_0 |
+| [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.48 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K | Q8_0 |
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
-| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte | — |
+| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
 Every matrix keeps its GGUF blocks byte for byte except the hyper-connection matrices, which the
 engine reads as Q8_0 rows. Where Unsloth stores one in another format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
-Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K), the converter decodes it
+Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
+mixers, Q4_K), the converter decodes it
 and quantizes the values to Q8_0 by ggml's reference rounding. The GGUFs' F32 matrices (the routers
 and the Gated DeltaNet convolutions, 22,478,848 values) hold BF16 values exactly and are stored as
-BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`, kept in BF16. Each repository's `NOTICE`
+BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`
+(ISTA-DASLab publishes none), kept in BF16. Each repository's `NOTICE`
 lists the sources and these changes.
 
 The IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0
@@ -145,6 +152,12 @@ python3 -m tools.convert --model models/Qwen4-35B-A3B \
 `--proposal` adds the proposal head: the rows of the output head for the tokens that the
 repository's frequency ranking lists first ([Speculative decoding](cli.md#speculative-decoding)),
 in the GGUF's blocks. Unsloth's other sizes were not converted.
+
+ISTA-DASLab's GSQ-RCO GGUFs convert with the same command: `--source gguf=` names the build's
+`Qwen4-35B-A3B-GSQ-RCO-<ID>-00001-of-00002.gguf`, `--source ngram=` the repository's
+`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` and `--source vision=` Unsloth's `mmproj-BF16.gguf`. The
+repository's BF16 table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`) is not read: the GGUF table recipe
+takes IQ4_NL or Q8_0 rows. The Q2_K_XL and IQ3_XXS builds were not converted.
 
 ### From the safetensors checkpoint
 
@@ -265,6 +278,26 @@ Not checked on the release: video; the FP8 release
 output; pipeline stages, tensor parallelism, the CPU share, the context cache and the KV formats
 other than BF16 and INT8 (the [synthetic checks](#checks-on-a-synthetic-checkpoint) cover them);
 speed with disk experts and on cards other than the RTX A6000 and the RTX 3090.
+
+### The GSQ-RCO builds
+
+On one RTX 3090 (24 GB) that its host capped at 310 W of its 350 W default (RunPod, driver
+580.65.06), with release 2026-12-06.2 (its CUDA 13.4 package), the Q8_0 table and every expert on the
+GPU, 2026-12-06, one run per figure:
+
+| Check | GSQ-RCO IQ2_S | GSQ-RCO IQ3_S |
+|---|---|---|
+| Weights on the GPU, GiB | 12.0 (12.6 with MTP) | 15.0 (15.6) |
+| `ninfer-perplexity`, the first 40 KB of `wikitext/00.txt` (context 4,096, stride 2,048, BF16 KV) | 6.920090 | 6.636515 |
+| Mean NLL of NInfer's third window against llama.cpp's second chunk (`llama-perplexity -c 4096`, 2ed8d09, the same GGUF and the Q8_0 table) | +0.39% | +0.56% |
+| INT8 KV with experts in host memory and on disk | 6.928994 both | not run |
+| Greedy, 256 tokens, thinking off: code and prose prompts without drafts, tok/s | 175.1, 175.5 | 168.4, 168.3 |
+| The same with the automatic MTP drafts, tok/s (tokens a round) | 252.9 (2.36), 190.1 (1.65) | 244.1 (2.41), 183.6 (1.67) |
+| Chat at effort `low`, the train from 9:40 to 13:05 | "The trip takes 3 hours and 25 minutes." | the same |
+| Vision, `image_chart.json` | `NIFER VISION 731；三；左侧` | `NIFER VISION 731；3；左侧` |
+
+Every run with drafts wrote the tokens of the same run without them. The power cap makes the speeds
+a floor for a card at its default limit.
 
 ## Speed on an RTX 3090
 
