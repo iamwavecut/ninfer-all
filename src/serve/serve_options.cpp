@@ -2170,9 +2170,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (!options.max_pending_requests_given) {
         options.max_pending_requests = std::max(16U, options.max_concurrency);
     }
-    if (options.max_pending_requests == 0) {
-        throw std::invalid_argument("--max-pending-requests must be positive");
-    }
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");
     }
