@@ -83,6 +83,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/dense_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_bf16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_gguf.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_nvfp4_tc.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_latent_gguf.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_expert_prefetch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_native.cu"

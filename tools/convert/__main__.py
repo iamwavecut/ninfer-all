@@ -610,6 +610,11 @@ def main(argv=None):
         if build_model is build_qwen4_exp and "gguf" in paths:
             # An expert-pruned release takes the model's config with its own expert count.
             base.config = with_gguf_expert_count(base.config, paths["gguf"])
+        if args.recipe in ("qwen3_8_flash_next_nvfp4", "qwen3_8_flash_next_nvfp4_hc8"):
+            if not flash_next or qwen4_is_dense(base.config):
+                raise ValueError(f"{args.recipe} converts a Qwen4 MoE checkpoint")
+            from .qwen4_exp_nvfp4 import with_expert_scales
+            base.config = with_expert_scales(base.config)
         if args.recipe == "qwen3_8_flash_next_gguf_preserve":
             if not flash_next or ("text" in components and "gguf" not in paths):
                 raise ValueError("the preservation recipe requires Flash-Next and --source gguf for text")

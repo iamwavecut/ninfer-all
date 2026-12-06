@@ -79,6 +79,8 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_flash_next_gguf_preserve` | [Native-source preservation](flash-next-native-dflash2.md): encoded expert grids, FP32 norm gamma and decay, Basalt HC8 rounding and BF16 prefill injection; explicit `--compat-bf16` for the source recipe's compatibility casts | `gguf`, `ngram` (GGUF or NVIDIA FP8 PLE safetensors), optional `vision` and `mtp` |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md) from its safetensors checkpoint: routed experts' gate and up Q4 and down Q5, the shared expert, attention and Gated DeltaNet Q8, embedding Q8, head Q6, the MTP block's routed experts Q4 and its other projections BF16; the n-gram table as FP8 rows or IQ4_NL rows | `ngram` (the checkpoint's BF16 table shards or an IQ4_NL table GGUF), `mtp` (safetensors) |
 | `qwen3_8_flash_next_q8` | The same with every routed and shared expert, the MTP block's too, as GGUF Q8_0 banks, which disk residency and tensor parallelism need | as `qwen3_8_flash_next` |
+| `qwen3_8_flash_next_nvfp4` | A ModelOpt NVFP4 checkpoint of [Qwen4-35B-A3B](qwen4-35b-a3b.md#from-a-modelopt-nvfp4-checkpoint): every routed expert's E2M1 codes and E4M3 block scales as ggml NVFP4 banks, its three matrix multipliers as FP32 expert scales, the shared experts and the MTP block's experts (per-block FP8 in the checkpoint) as GGUF Q8_0 banks, the rest as `qwen3_8_flash_next`; the n-gram table as a stock table GGUF holds it, or the checkpoint's FP8 table as Q8_0 rows | `ngram` (a Q8_0 or IQ4_NL table GGUF, or the checkpoint) |
+| `qwen3_8_flash_next_nvfp4_hc8` | The same with the hyper-connection matrices as HC8 (`gguf_q8_0`) instead of the checkpoint's BF16 | as `qwen3_8_flash_next_nvfp4` |
 | `edge0_pack`, `edge0_pack_q8`, `edge0_pack_q4` | Edge0-145B and Edge0-120B from an Edge0 release folder: the Flash-Next skeleton GGUF as `qwen3_8_flash_next_gguf` reads it, every latent expert row (NVFP4, Q3_K, IQ4_NL) and encoder and decoder row (Q8_0 or Q4_0: the release's choice, or the one the recipe names) byte for byte, the labels, the NVFP4 experts' FP32 multipliers or the reciprocals of the Q3_K builds' column scales; the FP8 n-gram table's codes in the artifact or in a table artifact of their own; the release's MTP block | `pack` (the release folder); `gguf`, `ngram`, `mtp` override its files |
 | `qwen4_dense` | [Dense Qwen4](qwen4-dense.md) from its safetensors checkpoint: Q4 MLP gate and up and mixer query and key, Q5 MLP down and the other mixer projections, HC8 (`gguf_q8_0`) hyper-connection matrices, Q8 embedding and MTP block, Q6 head | none |
 | `gemma4_gguf` | Gemma 4 26B-A4B or the dense 31B from Google's QAT GGUF (or a mixed-format GGUF of it): every matrix in its block format (Q4_0, the tied token table Q6_K), byte for byte, a block's Q, K and V grouped into one parent when they share a format and the [gate; up] MLP projections always, the vectors and expert scales as FP32; with `--components text,mtp` the assistant from its own GGUF the same way, with `vision` the tower from the release's mmproj | `gguf`, `mtp`, `vision` (mmproj GGUF) |
@@ -442,8 +444,12 @@ through the Flash-Next converter, which takes its config's hidden width of 2048 
 width 512. The second writes the experts as GGUF Q8_0 banks, so its artifact takes disk residency
 and tensor parallelism. A checkpoint whose regular tokenizer files are in `tokenizer-compat/` (the
 root holding a tiktoken vocabulary, as in the release) is read from there. Both recipes bind every
-parameter of the release from its safetensors headers; neither has converted its weights. Commands,
-the accepted geometry and the checks:
+parameter of the release from its safetensors headers; neither has converted its weights.
+`qwen3_8_flash_next_nvfp4` and `qwen3_8_flash_next_nvfp4_hc8` read a ModelOpt NVFP4 checkpoint of
+the model ([`qwen4_exp_nvfp4.py`](../tools/convert/qwen4_exp_nvfp4.py)): a routed expert's E2M1 codes and E4M3
+block scales go into a ggml NVFP4 bank without requantization, its matrices' multipliers into the
+layer's FP32 expert scales, and `--source ngram` names a table GGUF of the stock model or the
+checkpoint's own FP8 table. Commands, the accepted geometry and the checks:
 [Qwen4-35B-A3B](qwen4-35b-a3b.md).
 
 ### Gemma 4 GGUF releases

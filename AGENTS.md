@@ -74,7 +74,8 @@ the family's placements, CPU share, MTP, Vision, loop adapter and tensor paralle
 2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
 Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
 safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
-`qwen3_8_flash_next_q8`.
+`qwen3_8_flash_next_q8`; a ModelOpt NVFP4 checkpoint of it converts with
+`qwen3_8_flash_next_nvfp4`, its routed experts kept as stored.
 Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash and Inkling 2 also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
