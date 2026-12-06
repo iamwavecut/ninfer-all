@@ -86,13 +86,8 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
-    // A Hy4-Flash image's shared pages can differ from the state they stand for.
-    const bool shares = !runtime::is_hy4_flash_artifact(options.artifact_path);
-    if (!shares && options.context_cache.host_cache_sharing.value_or(false)) {
-        throw std::invalid_argument("--host-cache-sharing does not support Hy4-Flash");
-    }
     if (!options.context_cache.host_cache_sharing) {
-        options.context_cache.host_cache_sharing = shares;
+        options.context_cache.host_cache_sharing = true;
     }
     return options;
 }
