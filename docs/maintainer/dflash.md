@@ -346,7 +346,9 @@ and 2.27 on prose with the mean, 2.50 and 1.81 with the read.
 [RadixArk's Qwen4-35B-A3B drafter](#qwen4-35b-a3b) reads the read. The published drafter, nazeshinjite's Q4_0 GGUF of incoai's release, keeps every matrix in its stored
 Q4_0 blocks, which Linear runs as stored; its norms and convolution bases are BF16 (the GGUF's F32
 words are BF16 values) and its codebooks are Q4_0 rows the selector gathers
-([`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h)). Each layer's context
+([`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h)). The selector reads no
+other block type: beside the matrices of nazeshinjite's Q8_0 GGUF, `--codebooks-gguf` takes the
+codebooks from the Q4_0 GGUF ([measured](../qwen3-8-flash-next.md#convert)). Each layer's context
 K/V projections bind the layer's own K/V objects. `scripts/pods/attach_dflash2.py` appends the
 component to a converted artifact without changing its other bytes. The config accepts one to eight
 local layers over a window of 2048 or 4096 with the heads, convolution and selector listed.

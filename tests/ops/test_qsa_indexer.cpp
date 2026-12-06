@@ -256,7 +256,7 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
 }
 
 int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
-                   int workspace_tokens = 0) {
+                   int workspace_tokens = 0, std::size_t key_bytes = 0) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
                  std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, 9100 + tokens, -2.0f, 2.0f);
@@ -286,14 +286,14 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     Tensor counts(d_counts.data(), DType::I32, {tokens});
     const ops::QsaIndexerWeights weights{&norm, nullptr};
     WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(
-        workspace_tokens > 0 ? workspace_tokens : tokens, capacity));
+        workspace_tokens > 0 ? workspace_tokens : tokens, capacity, key_bytes));
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     int failures = 0;
     {
         const auto step = [&] {
             ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(), pool, workspace,
-                                   selected, counts, stream);
+                                   selected, counts, stream, key_bytes);
         };
         cudaGraphExec_t graph = nullptr;
         for (int replay = 0; replay < 2; ++replay) {
@@ -391,6 +391,25 @@ int main() {
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
+    // Within a key budget (the executor's, short of memory: the scores of 1,024 queries over 65,537
+    // blocks) a call selects at once if its scores fit, else span by span: 768 + 256 queries one
+    // block past the budget; 256 + 256 + 88 and 256 + 1 (a span of one query that selects split)
+    // over a 1,048,576-token context's blocks.
+    const std::size_t budget = std::size_t(1024) * 65537 * 4;
+    failures += selection_case(1024, 16385, 61000, true, {}, 0, budget);
+    failures += selection_case(1024, 65538, 0, false, {}, 0, budget);
+    failures += selection_case(600, 262145, 2050, false, {}, 0, budget);
+    failures += selection_case(257, 262145, 32700, false, {}, 0, budget);
+    if (ops::qsa_indexer_select_workspace_bytes(1024, 65537, budget) < budget ||
+        ops::qsa_indexer_select_workspace_bytes(1024, 262145) < std::size_t(1024) * 262145 * 4) {
+        std::cout << "FAIL: a call within its key budget, or without one, selects span by span\n";
+        ++failures;
+    }
+    if (ops::qsa_indexer_select_workspace_bytes(1024, 262145, budget) >
+        ops::qsa_indexer_select_workspace_bytes(256, 262145) + 4096) {
+        std::cout << "FAIL: a 1,024-query call takes more workspace than its spans\n";
+        ++failures;
+    }
     // YaRN at the factor of Flash-Next's 589,824-token window: the whole prefill / decode / verify
     // flow, the scalar and tiled scoring routes, and queries near that window's end.
     const Yarn yarn{2.25, 262144.0};
