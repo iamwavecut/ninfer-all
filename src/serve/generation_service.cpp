@@ -422,9 +422,9 @@ GenerationService::GenerationService(
 }
 
 void GenerationService::refuse_family_options() const {
-    // Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next (also dense Qwen4) keep context
-    // caches of their own, with a prefix cache file and session slots but not the hybrid prefix
-    // cache. Those options would start and do nothing.
+    // Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next (also dense Qwen4) keep
+    // context caches of their own, with a prefix cache file and session slots but not the hybrid
+    // prefix cache. Those options would start and do nothing.
     const std::string architecture = engine_->load_summary().architecture;
     const bool own_cache =
         architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
