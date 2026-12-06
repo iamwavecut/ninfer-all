@@ -47,6 +47,9 @@ struct InsufficientMemory : std::runtime_error {
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
     // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
     // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
     // --nvfp4-w4a8-int).
@@ -276,8 +279,14 @@ public:
     // Snapshots, restores and image copies are enqueued on the executor's stream, ordered with
     // the work around them, and the host does not wait for them: device work enqueued later sees
     // them done, and pages are only to be rewritten by later image copies.
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

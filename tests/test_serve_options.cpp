@@ -1036,6 +1036,19 @@ int main() {
             {"ninfer-serve", "model.ninfer", "--host-cache-mib", "64", "--host-kv-mib", "64"});
     } catch (const std::invalid_argument&) { budget_with_host_kv_rejected = true; }
     failures += check(budget_with_host_kv_rejected, "host cache budget accepted --host-kv-mib");
+    failures += check(
+        !host_cache_budget.context_cache.host_cache_sharing &&
+            parse({"ninfer-serve", "model.ninfer", "--host-cache-sharing"})
+                .context_cache.host_cache_sharing &&
+            !parse({"ninfer-serve", "model.ninfer", "--host-cache-sharing",
+                    "--no-host-cache-sharing"})
+                 .context_cache.host_cache_sharing,
+        "--host-cache-sharing did not reach serving options");
+    bool disabled_sharing_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--host-cache-sharing"});
+    } catch (const std::invalid_argument&) { disabled_sharing_rejected = true; }
+    failures += check(disabled_sharing_rejected, "--no-prefix-reuse accepted --host-cache-sharing");
     const ServeOptions automatic_host_cache =
         parse({"ninfer-serve", "model.ninfer", "--host-cache-mib", "auto",
                "--host-cache-reserve-mib", "4096", "--host-cache-max-mib", "16384",
@@ -1675,6 +1688,7 @@ int main() {
                                         "--gumbel-sampling",
                                         "--host",
                                         "--host-cache-mib",
+                                        "--host-cache-sharing",
                                         "--host-kv-mib",
                                         "--host-state-slots",
                                         "--kv-capacity",

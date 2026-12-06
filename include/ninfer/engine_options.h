@@ -290,6 +290,10 @@ struct ContextCacheOptions {
     std::size_t host_cache_reserve_bytes  = std::size_t{3} << 30;
     std::optional<std::size_t> host_cache_max_bytes;
     std::optional<std::uint32_t> host_cache_percent;
+    // The families that keep whole state images (every one but the Qwen3.5 core, whose cache
+    // shares its KV blocks already): a later image of one conversation takes the host pages of the
+    // prefix an earlier one saved and copies only the rest.
+    bool host_cache_sharing = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;

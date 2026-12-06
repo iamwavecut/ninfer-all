@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -60,11 +62,18 @@ std::byte pattern(std::uint32_t seed, std::uint64_t at) {
     return static_cast<std::byte>((at * 2654435761ULL + seed) >> 7);
 }
 
+// The lineage of a sequence that has saved and loaded nothing before.
+Store::Lineage& own() {
+    static Store::Lineage lineage;
+    lineage.pages.clear();
+    return lineage;
+}
+
 // The fake executor's save of a sequence at `position`: its bytes follow `seed`.
 auto save(std::uint32_t position, std::uint32_t seed) {
-    return [=](std::span<std::byte* const> pages, std::size_t page_bytes) {
+    return [=](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
         const std::uint64_t bytes = image_bytes(position);
-        for (std::uint64_t at = 0; at < bytes; ++at) {
+        for (std::uint64_t at = first * page_bytes; at < bytes; ++at) {
             pages[at / page_bytes][at % page_bytes] = pattern(seed, at);
         }
         return Header{.position = position};
@@ -76,7 +85,8 @@ bool loads(Store& store, const std::vector<TokenId>& tokens, std::uint32_t posit
            std::uint32_t seed) {
     bool same        = true;
     const auto bytes = store.load(
-        tokens, {}, [&](const Header& header, std::span<std::byte* const> pages, std::size_t pb) {
+        tokens, {}, own(),
+        [&](const Header& header, std::span<std::byte* const> pages, std::size_t pb) {
             same = header.position == position;
             for (std::uint64_t at = 0; same && at < image_bytes(position); ++at) {
                 same = pages[at / pb][at % pb] == pattern(seed, at);
@@ -94,7 +104,7 @@ std::filesystem::path scratch() {
 }
 
 void configure(Store& store, std::uint64_t pages, const std::filesystem::path& disk,
-               bool restore, const std::string& profile = "test-image2-profile") {
+               bool restore, const std::string& profile = "test-image3-profile") {
     ContextImageStoreOptions options;
     options.host_budget  = pages * kPage;
     options.host_reserve = 4 * kPage;
@@ -118,14 +128,14 @@ void check_host_budget() {
     Store store;
     configure(store, 8, {}, false);
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
-    check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1)).has_value(),
+    check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),
           "first image stored");
-    check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 2)).has_value(),
+    check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2)).has_value(),
           "second image stored");
-    check(!store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 9)).has_value(),
+    check(!store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 9)).has_value(),
           "an image of a held prefix is not stored twice");
     check(loads(store, a, 100, 1), "first image reads back");
-    check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, save(300, 3)).has_value(),
+    check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)).has_value(),
           "third image stored");
     check(store.host_used() == 8 * kPage, "the images fill the budget");
     check(!store.index(b, {}).has_value(), "the least recently used image is dropped");
@@ -145,8 +155,8 @@ void check_pin_ahead() {
     }
     check(chunks == 3 && store.host_pinned() == 21 * kPage, "idle pinning fills the budget");
     const auto a = prompt(100), b = prompt(200);
-    (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1));
-    (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 2));
+    (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+    (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
     check(store.host_used() == 8 * kPage && store.host_pinned() == 21 * kPage &&
               !store.pins_ahead(),
           "stored images take the pinned pages");
@@ -166,7 +176,7 @@ void check_pinnable_room() {
         options.pinnable     = [&segment, held = &store] {
             return std::optional<std::uint64_t>(segment - held->host_pinned());
         };
-        store.configure(options, "test-image2-profile", image_bytes, {});
+        store.configure(options, "test-image3-profile", image_bytes, {});
         return store.pin_reserve();
     };
     {
@@ -183,8 +193,9 @@ void check_pinnable_room() {
         check(cut == 15 * kPage && store.host_budget() == 6 * kPage,
               "the budget keeps what shared GPU memory has room for");
         check(chunks == 1 && store.host_pinned() == 6 * kPage, "idle pinning stops at the room");
-        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1));
-        check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 2)).has_value() &&
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(),
+                        save(200, 2)).has_value() &&
                   !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
                   store.host_pinned() == 6 * kPage,
               "images share the pages that pinned");
@@ -201,7 +212,8 @@ void check_pinnable_room() {
         check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
                   !store.pins_ahead(),
               "idle pinning without room shrinks the budget to the pinned pages");
-        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1)).has_value() &&
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
+                        save(100, 1)).has_value() &&
                   loads(store, a, 100, 1),
               "an image takes the pinned pages");
     }
@@ -212,7 +224,8 @@ void check_pinnable_room() {
         check(configure_with_room(store, 21) == 18 * kPage && store.host_budget() == 3 * kPage &&
                   store.host_pinned() == 3 * kPage,
               "the reserve pins what has room");
-        check(!store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1)).has_value(),
+        check(!store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
+                         save(100, 1)).has_value(),
               "an image larger than the pinned pages is not stored");
     }
 }
@@ -223,9 +236,9 @@ void check_disk_tier(const std::filesystem::path& root) {
     {
         Store store;
         configure(store, 8, dir, false);
-        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1));
-        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 2));
-        (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, save(300, 3));
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3));
         check(on_disk(dir) == 1 && store.disk_used() > image_bytes(100),
               "the least recently used image spills to the disk tier");
         check(store.images().size() == 3, "a spilled image stays in the store");
@@ -254,7 +267,7 @@ void check_disk_tier(const std::filesystem::path& root) {
     {
         // Another profile's store reads none of those files.
         Store store;
-        configure(store, 8, dir, true, "test-image2-other");
+        configure(store, 8, dir, true, "test-image3-other");
         check(store.images().empty(), "another profile's files are not indexed");
     }
 }
@@ -266,7 +279,7 @@ void check_records(const std::filesystem::path& root) {
     {
         Store store;
         configure(store, 8, {}, false);
-        (void)store.put(a, media, PrefixReusePath::PrivateEndpoint, 150, save(150, 5));
+        (void)store.put(a, media, PrefixReusePath::PrivateEndpoint, 150, own(), save(150, 5));
         record = store.record(a, media);
         bool threw = false;
         try {
@@ -281,7 +294,8 @@ void check_records(const std::filesystem::path& root) {
         check(store.images()[at].tokens == a && store.images()[at].media == media,
               "an adopted record keeps its tokens and media");
         bool same        = false;
-        const auto bytes = store.load(a, media, [&](const Header& h, auto pages, std::size_t pb) {
+        const auto bytes = store.load(a, media, own(),
+                                      [&](const Header& h, auto pages, std::size_t pb) {
             same = h.position == 150;
             for (std::uint64_t i = 0; same && i < image_bytes(150); ++i) {
                 same = pages[i / pb][i % pb] == pattern(5, i);
@@ -297,7 +311,8 @@ void check_records(const std::filesystem::path& root) {
         {
             Store store;
             configure(store, 8, {}, false);
-            (void)store.put(shorter, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 6));
+            (void)store.put(shorter, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
+                            save(100, 6));
             both = store.record(shorter, {});
         }
         both.insert(both.end(), record.begin(), record.end());
@@ -315,7 +330,7 @@ void check_records(const std::filesystem::path& root) {
           {"not a record", std::vector<std::uint8_t>(64, 0x5a)}}) {
         Store store;
         configure(store, 8, {}, false,
-                  name == "another profile" ? "test-image2-other" : "test-image2-profile");
+                  name == "another profile" ? "test-image3-other" : "test-image3-profile");
         bool threw = false;
         try {
             (void)store.adopt(refused);
@@ -332,8 +347,8 @@ void check_cache_file(const std::filesystem::path& root) {
     {
         Store store;
         configure(store, 8, {}, false);
-        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1));
-        (void)store.put(b, {}, PrefixReusePath::PrivateLongAnchor, 200, save(200, 2));
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateLongAnchor, 200, own(), save(200, 2));
         (void)loads(store, a, 100, 1); // a is now the most recently used
         PrefixCacheSaveControl control;
         check(store.save_file(file, "build-1", control) == 2U, "both images saved");
@@ -360,7 +375,8 @@ void check_cache_file(const std::filesystem::path& root) {
         (void)control.abandon(std::chrono::milliseconds(0));
         Store store;
         configure(store, 8, {}, false);
-        (void)store.put(prompt(300), {}, PrefixReusePath::PrivateEndpoint, 300, save(300, 3));
+        (void)store.put(prompt(300), {}, PrefixReusePath::PrivateEndpoint, 300, own(),
+                        save(300, 3));
         check(!store.save_file(file, "build-1", control).has_value(),
               "an abandoned save writes nothing");
         Store again;
@@ -374,8 +390,8 @@ void check_cache_file(const std::filesystem::path& root) {
         {
             Store store;
             configure(store, 8, dir, false);
-            (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1));
-            (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 2));
+            (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+            (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
             PrefixCacheSaveControl control;
             (void)store.save_file(file, "build-1", control);
             (void)store.spill_to_disk();
@@ -389,6 +405,140 @@ void check_cache_file(const std::filesystem::path& root) {
         check(!store.images()[0].file.empty() && !store.images()[1].file.empty(),
               "the scanned images keep their files");
         check(loads(store, a, 100, 1) && loads(store, b, 200, 2), "both images read back");
+    }
+}
+
+// Sequences whose images start with a stable page per 100 positions, then half a page of their
+// own. `pages` seeds each stable page's bytes: the state the sequence holds there.
+struct Chat {
+    std::vector<std::uint32_t> pages;
+    Store::Lineage lineage;
+
+    static std::uint64_t stable(std::uint32_t position) { return position / 100 * kPage; }
+    static std::uint64_t bytes(std::uint32_t position) { return stable(position) + kPage / 2; }
+
+    [[nodiscard]] std::byte at(std::uint32_t position, std::uint64_t byte) const {
+        return pattern(byte < stable(position) ? pages[byte / kPage] : 1000 + position, byte);
+    }
+
+    // The bytes the store copied for an image at `position`.
+    std::uint64_t save(Store& store, const std::vector<TokenId>& tokens, std::uint32_t position) {
+        return store
+            .put(tokens, {}, PrefixReusePath::PrivateEndpoint, position, lineage,
+                 [&](std::span<std::byte* const> host, std::size_t page, std::size_t first) {
+                     for (std::uint64_t i = first * page; i < bytes(position); ++i) {
+                         host[i / page][i % page] = at(position, i);
+                     }
+                     return Header{.position = position};
+                 })
+            .value_or(0);
+    }
+
+    // Loads the image of `tokens` into the sequence and compares it with the state of `saved`.
+    bool load(Store& store, const std::vector<TokenId>& tokens, std::uint32_t position,
+              const Chat& saved) {
+        bool same        = true;
+        const auto found = store.load(
+            tokens, {}, lineage,
+            [&](const Header& header, std::span<std::byte* const> host, std::size_t page) {
+                same = header.position == position;
+                for (std::uint64_t i = 0; same && i < bytes(position); ++i) {
+                    same = host[i / page][i % page] == saved.at(position, i);
+                }
+            });
+        return found && same;
+    }
+};
+
+void check_sharing(const std::filesystem::path& root) {
+    const auto configure_sharing = [](Store& store, std::uint64_t pages,
+                                      const std::filesystem::path& disk = {}) {
+        ContextImageStoreOptions options;
+        options.host_budget  = pages * kPage;
+        options.disk_dir     = disk;
+        options.disk_budget  = disk.empty() ? 0 : 64 * kPage;
+        options.stable_bytes = Chat::stable;
+        store.configure(options, "test-image3-shared", Chat::bytes, {});
+    };
+    const auto a = prompt(200), b = prompt(400), c = prompt(410, 9), d = prompt(300, 5);
+    const auto file = root / "shared.cache";
+    Chat chat{.pages = {1, 2, 3, 4}, .lineage = {}};
+    Chat fork = chat;
+    fork.pages = {1, 2, 13, 14};
+    {
+        Store store;
+        configure_sharing(store, 16);
+        check(chat.save(store, a, 200) == 2 * kPage + kPage / 2 && store.host_used() == 3 * kPage,
+              "a first image copies all of itself");
+        check(chat.save(store, b, 400) == 2 * kPage + kPage / 2 && store.host_used() == 6 * kPage,
+              "a later image of the state copies only what the earlier one lacks");
+        check(Chat{}.load(store, a, 200, chat) && Chat{}.load(store, b, 400, chat),
+              "images that share pages read back");
+
+        // The sequence moves back to 250 and writes other tokens from there.
+        fork.lineage = chat.lineage;
+        store.trim(fork.lineage, 250);
+        check(fork.save(store, c, 410) == 2 * kPage + kPage / 2 && store.host_used() == 9 * kPage,
+              "a branch shares only the pages before it");
+        check(Chat{}.load(store, b, 400, chat) && Chat{}.load(store, c, 410, fork),
+              "the branches read back apart");
+
+        // An image of an earlier position keeps the pages past it for the next one.
+        Chat other = chat;
+        check(other.save(store, d, 300) == kPage / 2, "an earlier state copies only its own bytes");
+        check(other.lineage.pages.size() == 4, "and leaves the sequence its later pages");
+
+        // A sequence that loads an image shares its pages from then on.
+        Chat loaded = fork;
+        loaded.lineage.pages.clear();
+        check(loaded.load(store, c, 410, fork) &&
+                  loaded.save(store, prompt(450, 9), 450) == kPage / 2,
+              "a loaded image's pages serve the sequence's next image");
+
+        PrefixCacheSaveControl control;
+        check(store.save_file(file, "build-1", control) == 5U, "the images saved");
+        check(std::filesystem::file_size(file) < 10 * kPage,
+              "the prefix cache file holds a shared page once");
+    }
+    check(std::ranges::all_of(chat.lineage.pages, [](const auto& page) { return page.expired(); }),
+          "a lineage keeps no page alive");
+    {
+        Store store;
+        configure_sharing(store, 16);
+        check(store.load_file(file, "build-1") == 5 && store.host_used() == 11 * kPage,
+              "the file's images share their pages again");
+        check(Chat{}.load(store, a, 200, chat) && Chat{}.load(store, b, 400, chat) &&
+                  Chat{}.load(store, c, 410, fork) && Chat{}.load(store, d, 300, chat),
+              "and read back");
+    }
+    {
+        // Room for five pages: the image that shares pages with the new one goes, and leaves
+        // them to it.
+        Store store;
+        configure_sharing(store, 5);
+        Chat tight{.pages = {1, 2, 3, 4}, .lineage = {}};
+        (void)tight.save(store, a, 200);
+        check(tight.save(store, b, 400) == 2 * kPage + kPage / 2 &&
+                  !store.index(a, {}).has_value() && store.host_used() == 5 * kPage &&
+                  Chat{}.load(store, b, 400, tight),
+              "making room leaves the pages the new image shares");
+        // With every image gone the sequence starts over.
+        store.drop_if([](const Store::Image&) { return true; });
+        check(store.host_used() == 0 && tight.save(store, b, 400) == Chat::bytes(400),
+              "a sequence whose pages went copies a whole image");
+    }
+    {
+        // The disk tier's files hold whole images, at a clean stop as many as the budget would
+        // hold apart: of these two, eight pages together, the later one.
+        const auto dir = root / "disk-shared";
+        Store store;
+        configure_sharing(store, 7, dir);
+        Chat spilled{.pages = {1, 2, 3, 4}, .lineage = {}};
+        (void)spilled.save(store, a, 200);
+        (void)spilled.save(store, b, 400);
+        const auto [written, bytes] = store.spill_to_disk();
+        check(written == 1 && bytes > Chat::bytes(400) && on_disk(dir) == 1,
+              "a clean stop writes the most recent of the images that share pages, whole");
     }
 }
 
@@ -491,6 +641,7 @@ int main() {
         check_disk_tier(root);
         check_records(root);
         check_cache_file(root);
+        check_sharing(root);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

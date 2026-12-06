@@ -35,6 +35,9 @@ struct InsufficientMemory : std::runtime_error {
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
     bool nvfp4_a4               = true;
     std::uint32_t max_context   = 32768;
     std::uint32_t prefill_chunk = 2048;
@@ -123,8 +126,14 @@ public:
     [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const;
 
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
 

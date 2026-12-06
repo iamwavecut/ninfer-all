@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -336,6 +337,7 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came whole from a prompt, a checkpoint or
     // an image (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    ImageFloors image_floors;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_starts;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
@@ -425,6 +427,7 @@ struct Executor::Impl {
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         const auto& w  = model.weights();
         embedding      = native_weight(model.weight(w.token_embedding).view);
         head           = matrix(model, {w.output_head});
@@ -4165,26 +4168,40 @@ struct Executor::Impl {
                                    cudaMemcpyDeviceToDevice, stream));
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
-        std::uint64_t bytes = sequence_history_bytes();
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The full-attention visits' rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
+        std::uint64_t bytes = 0;
         for (const VisitPlan* p : cache_plans()) {
             if (p->full && p->k_codes.p != nullptr) {
-                // A quantized visit's planes: per head, `position` slots of codes and scales.
+                // A quantized visit's planes: per head, `tokens` slots of codes and scales.
                 for (const KvArea* area : {&p->k_codes, &p->k_scales, &p->v_codes, &p->v_scales}) {
-                    bytes += std::uint64_t(kv_heads) * position * area->position_bytes;
+                    bytes += std::uint64_t(kv_heads) * tokens * area->position_bytes;
                 }
             } else if (p->full) {
-                bytes += 2 * std::uint64_t(kv_heads) * position * kD * sizeof(__half);
-            } else {
-                for (const auto& r : ring_buffers(*p, 0)) { bytes += r.second; }
+                bytes += 2 * std::uint64_t(kv_heads) * tokens * kD * sizeof(__half);
             }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = sequence_history_bytes() + full_bytes(position);
+        for (const VisitPlan* p : cache_plans()) {
+            if (p->full) { continue; }
+            for (const auto& r : ring_buffers(*p, 0)) { bytes += r.second; }
         }
         if (spark) { bytes += spark_context_bytes(); }
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
     void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save, bool checkpoint) {
+                    std::size_t page_bytes, bool save, bool checkpoint,
+                    std::size_t first_page = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("inkling2 image: pages do not hold the image");
         }
@@ -4193,7 +4210,9 @@ struct Executor::Impl {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                if (save) {
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
                     CUDA_CHECK(cudaMemcpyAsync(host, device, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(device, host, in_page, cudaMemcpyHostToDevice, stream));
@@ -4204,26 +4223,37 @@ struct Executor::Impl {
             }
         };
         const std::size_t head_bytes = std::size_t(global_slots) * kD * sizeof(__half);
+        // Each head's positions [begin, end) of a full-attention visit.
+        const auto full = [&](const VisitPlan& p, std::size_t begin, std::size_t end) {
+            if (p.k_codes.p != nullptr) {
+                for (const KvArea* area : {&p.k_codes, &p.k_scales, &p.v_codes, &p.v_scales}) {
+                    auto* base = static_cast<std::uint8_t*>(area->p) +
+                                 sequence * area->row_bytes * kv_heads +
+                                 begin * area->position_bytes;
+                    for (int h = 0; h < kv_heads; ++h) {
+                        copy(base + h * area->row_bytes, (end - begin) * area->position_bytes);
+                    }
+                }
+                return;
+            }
+            const std::size_t row = kD * sizeof(__half);
+            for (const KvArea* area : {&p.k, &p.v}) {
+                auto* base = static_cast<std::uint8_t*>(area->p) +
+                             sequence * head_bytes * kv_heads + begin * row;
+                for (int h = 0; h < kv_heads; ++h) {
+                    copy(base + h * head_bytes, (end - begin) * row);
+                }
+            }
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (const VisitPlan* p : cache_plans()) {
+                if (p->full) { full(*p, begin, begin + kImageBlockTokens); }
+            }
+        }
         for (const VisitPlan* p : cache_plans()) {
             if (p->full) {
-                if (p->k_codes.p != nullptr) {
-                    for (const KvArea* area :
-                         {&p->k_codes, &p->k_scales, &p->v_codes, &p->v_scales}) {
-                        auto* base = static_cast<std::uint8_t*>(area->p) +
-                                     sequence * area->row_bytes * kv_heads;
-                        for (int h = 0; h < kv_heads; ++h) {
-                            copy(base + h * area->row_bytes,
-                                 std::size_t(position) * area->position_bytes);
-                        }
-                    }
-                    continue;
-                }
-                for (const KvArea* area : {&p->k, &p->v}) {
-                    auto* base = static_cast<std::uint8_t*>(area->p) + sequence * head_bytes * kv_heads;
-                    for (int h = 0; h < kv_heads; ++h) {
-                        copy(base + h * head_bytes, std::size_t(position) * kD * sizeof(__half));
-                    }
-                }
+                full(*p, whole, position);
                 continue;
             }
             const auto rings = ring_buffers(*p, sequence);
@@ -4247,9 +4277,10 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
-        copy_image(sequence, position, pages, page_bytes, true, at != nullptr);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
         return {position};
     }
 
@@ -4261,6 +4292,7 @@ struct Executor::Impl {
         back(sequence, image.position);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence)  = image.position;
+        image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
     }
 
@@ -4272,6 +4304,7 @@ struct Executor::Impl {
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
         positions[sequence]  = from.position;
+        image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
     }
 
@@ -4295,6 +4328,7 @@ struct Executor::Impl {
             return false;
         }
         positions[sequence] = at - tokens;
+        image_floors.lower(sequence, at - tokens);
         return true;
     }
 };
@@ -4327,8 +4361,17 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
 }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -4338,6 +4381,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 
 void Executor::reset(std::uint32_t sequence) {
     impl_->positions.at(sequence)  = 0;
+    impl_->image_floors.lower(sequence, 0);
     impl_->ring_floor.at(sequence) = 0;
     impl_->release(sequence);
 }

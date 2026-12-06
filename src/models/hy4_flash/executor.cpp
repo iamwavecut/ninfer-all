@@ -4,6 +4,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/image_blocks.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/weight_view.h"
@@ -195,6 +196,7 @@ struct Executor::Impl {
     // Sequence states
     std::vector<std::uint32_t> positions;
     std::vector<std::uint32_t> rewind_floors;
+    ImageFloors image_floors;
     std::vector<EngramHasher::History> histories;
     std::vector<std::vector<std::int32_t>> compressed_ledger;
     std::vector<std::uint32_t> verify_widths;
@@ -526,6 +528,7 @@ struct Executor::Impl {
 
         positions.assign(S, 0);
         rewind_floors.assign(S, 0);
+        image_floors.assign(S);
         histories.resize(S);
         compressed_ledger.resize(S);
 
@@ -1333,35 +1336,71 @@ struct Executor::Impl {
         rewind_floors[sequence] = positions[sequence];
     }
 
-    static void copy_d2h_paged(const std::byte* src, std::size_t bytes,
-                               std::span<std::byte* const> pages, std::size_t page_bytes,
-                               std::size_t& cursor, cudaStream_t st) {
-        std::size_t done = 0;
-        while (done < bytes) {
-            const std::size_t p_idx = cursor / page_bytes;
-            const std::size_t p_off = cursor % page_bytes;
-            const std::size_t chunk = std::min(bytes - done, page_bytes - p_off);
-            check_cuda(cudaMemcpyAsync(pages[p_idx] + p_off, src + done, chunk,
-                                       cudaMemcpyDeviceToHost, st),
-                       "save_image d2h");
-            done += chunk;
-            cursor += chunk;
-        }
+    // The blocks an image at `position` starts with: none where a block would end inside a pool.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks && kImageBlockTokens % cfg.index_kpool == 0
+                   ? whole_image_blocks(position)
+                   : 0;
     }
 
-    static void copy_h2d_paged(std::byte* dst, std::size_t bytes,
-                               std::span<std::byte* const> pages, std::size_t page_bytes,
-                               std::size_t& cursor, cudaStream_t st) {
-        std::size_t done = 0;
-        while (done < bytes) {
-            const std::size_t p_idx = cursor / page_bytes;
-            const std::size_t p_off = cursor % page_bytes;
-            const std::size_t chunk = std::min(bytes - done, page_bytes - p_off);
-            check_cuda(cudaMemcpyAsync(dst + done, pages[p_idx] + p_off, chunk,
-                                       cudaMemcpyHostToDevice, st),
-                       "load_image h2d");
-            done += chunk;
-            cursor += chunk;
+    // The sparse layers' latent and pool rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t sparse_row_bytes(std::uint32_t tokens) const {
+        return std::uint64_t(sparse_caches.size()) *
+               (std::uint64_t(tokens) * lat_dim * sizeof(__half) +
+                std::uint64_t(tokens / cfg.index_kpool) * cfg.index_dim * sizeof(__half));
+    }
+
+    // Copies a sequence's image between the device and the host pages from page `first_page` on:
+    // its blocks, the windowed layers' rings, then each sparse layer's rows past the blocks below
+    // `position` and its tails (rings and tails from its checkpoint with `checkpoint`).
+    void copy_image(std::uint32_t sequence, std::uint32_t position,
+                    std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
+                    bool checkpoint, std::size_t first_page = 0) {
+        std::size_t at  = 0;
+        const auto copy = [&](const DeviceBuffer& buffer, std::size_t offset, std::size_t bytes) {
+            auto* state = static_cast<std::byte*>(buffer.p) + offset;
+            while (bytes > 0) {
+                const std::size_t piece = std::min(bytes, page_bytes - at % page_bytes);
+                std::byte* host         = pages[at / page_bytes] + at % page_bytes;
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
+                    check_cuda(cudaMemcpyAsync(host, state, piece, cudaMemcpyDeviceToHost, stream),
+                               "save_image d2h");
+                } else {
+                    check_cuda(cudaMemcpyAsync(state, host, piece, cudaMemcpyHostToDevice, stream),
+                               "load_image h2d");
+                }
+                state += piece;
+                at += piece;
+                bytes -= piece;
+            }
+        };
+        const std::size_t row_b  = lat_dim * sizeof(__half);
+        const std::size_t pool_b = cfg.index_dim * sizeof(__half);
+        // Sparse layer i's latent and pool rows of positions [begin, end).
+        const auto rows = [&](std::size_t i, std::size_t begin, std::size_t end) {
+            copy(sparse_caches[i], (sequence * std::size_t(options.max_context) + begin) * row_b,
+                 (end - begin) * row_b);
+            const std::size_t first = begin / cfg.index_kpool;
+            copy(pool_caches[i], (sequence * std::size_t(max_pools) + first) * pool_b,
+                 (end / cfg.index_kpool - first) * pool_b);
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+                rows(i, begin, begin + kImageBlockTokens);
+            }
+        }
+        const std::size_t swa_b  = std::size_t(swa_ring) * row_b;
+        const std::size_t tail_b = std::size_t(tail_ring) * cfg.index_dim * 4;
+        for (const auto& ring : checkpoint ? swa_checkpoints : swa_caches) {
+            copy(ring, sequence * swa_b, swa_b);
+        }
+        for (std::size_t i = 0; i < sparse_caches.size(); ++i) {
+            rows(i, whole, position);
+            copy((checkpoint ? cp_tail_iv : tail_iv)[i], sequence * tail_b, tail_b);
+            copy((checkpoint ? cp_tail_ig : tail_ig)[i], sequence * tail_b, tail_b);
         }
     }
 };
@@ -1385,6 +1424,7 @@ ExecutorMemory Executor::memory() const noexcept {
 void Executor::reset(std::uint32_t sequence) {
     impl_->positions.at(sequence)     = 0;
     impl_->rewind_floors.at(sequence) = 0;
+    impl_->image_floors.lower(sequence, 0);
     impl_->histories.at(sequence)     = {};
     impl_->compressed_ledger.at(sequence).clear();
 }
@@ -1673,6 +1713,7 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
     }
     impl_->positions.at(sequence)     = snap.position;
     impl_->rewind_floors.at(sequence) = snap.position;
+    impl_->image_floors.lower(sequence, snap.position);
     impl_->histories.at(sequence)     = snap.history;
     if (impl_->compressed_ledger[sequence].size() > snap.position) {
         impl_->compressed_ledger[sequence].resize(snap.position);
@@ -1712,63 +1753,35 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
         impl_->histories.at(sequence) = h;
     }
     impl_->positions.at(sequence) = target;
+    impl_->image_floors.lower(sequence, target);
     return true;
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t position) const {
-    const std::uint64_t swa_b    = std::uint64_t(impl_->swa_caches.size()) *
-                                   std::uint64_t(impl_->swa_ring) * impl_->lat_dim * sizeof(__half);
-    const std::uint64_t n_pools  = position / impl_->cfg.index_kpool;
-    const std::uint64_t sparse_b = std::uint64_t(impl_->sparse_caches.size()) *
-                                   (std::uint64_t(position) * impl_->lat_dim * sizeof(__half) +
-                                    n_pools * impl_->cfg.index_dim * sizeof(__half) +
-                                    2 * std::uint64_t(impl_->tail_ring) * impl_->cfg.index_dim * 4);
-    return swa_b + sparse_b;
+    const std::uint64_t swa_b  = std::uint64_t(impl_->swa_caches.size()) *
+                                 std::uint64_t(impl_->swa_ring) * impl_->lat_dim * sizeof(__half);
+    const std::uint64_t tail_b = std::uint64_t(impl_->sparse_caches.size()) * 2 *
+                                 std::uint64_t(impl_->tail_ring) * impl_->cfg.index_dim * 4;
+    return swa_b + tail_b + impl_->sparse_row_bytes(position);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->sparse_row_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
     const std::uint32_t pos = at != nullptr ? at->position : impl_->positions.at(sequence);
-    const std::uint64_t need = image_bytes(pos);
-    if (page_bytes == 0 || std::uint64_t(pages.size()) * page_bytes < need) {
+    if (page_bytes == 0 || std::uint64_t(pages.size()) * page_bytes < image_bytes(pos)) {
         throw std::invalid_argument("Hy4-Flash save_image: insufficient page storage");
     }
     impl_->device.activate_rank(0);
-    std::size_t cursor         = 0;
-    const std::size_t swa_b    = std::size_t(impl_->swa_ring) * impl_->lat_dim * sizeof(__half);
-    const std::size_t sp_row_b = std::size_t(pos) * impl_->lat_dim * sizeof(__half);
-    const std::size_t sp_cap_b =
-        std::size_t(impl_->options.max_context) * impl_->lat_dim * sizeof(__half);
-    const std::size_t n_pools  = pos / impl_->cfg.index_kpool;
-    const std::size_t pl_b     = n_pools * impl_->cfg.index_dim * sizeof(__half);
-    const std::size_t pl_cap_b =
-        std::size_t(impl_->max_pools) * impl_->cfg.index_dim * sizeof(__half);
-    const std::size_t tail_b   = std::size_t(impl_->tail_ring) * impl_->cfg.index_dim * 4;
-
-    const auto& swa_src = at != nullptr ? impl_->swa_checkpoints : impl_->swa_caches;
-    const auto& tiv_src = at != nullptr ? impl_->cp_tail_iv : impl_->tail_iv;
-    const auto& tig_src = at != nullptr ? impl_->cp_tail_ig : impl_->tail_ig;
-
-    for (const auto& buf : swa_src) {
-        Impl::copy_d2h_paged(static_cast<const std::byte*>(buf.p) + sequence * swa_b, swa_b, pages,
-                             page_bytes, cursor, impl_->stream);
-    }
-    for (std::size_t i = 0; i < impl_->sparse_caches.size(); ++i) {
-        if (sp_row_b > 0) {
-            Impl::copy_d2h_paged(static_cast<const std::byte*>(impl_->sparse_caches[i].p) +
-                                     sequence * sp_cap_b,
-                                 sp_row_b, pages, page_bytes, cursor, impl_->stream);
-        }
-        if (pl_b > 0) {
-            Impl::copy_d2h_paged(static_cast<const std::byte*>(impl_->pool_caches[i].p) +
-                                     sequence * pl_cap_b,
-                                 pl_b, pages, page_bytes, cursor, impl_->stream);
-        }
-        Impl::copy_d2h_paged(static_cast<const std::byte*>(tiv_src[i].p) + sequence * tail_b,
-                             tail_b, pages, page_bytes, cursor, impl_->stream);
-        Impl::copy_d2h_paged(static_cast<const std::byte*>(tig_src[i].p) + sequence * tail_b,
-                             tail_b, pages, page_bytes, cursor, impl_->stream);
-    }
+    impl_->copy_image(sequence, pos, pages, page_bytes, true, at != nullptr, first_page);
     return {pos, at != nullptr ? at->history : impl_->histories.at(sequence)};
 }
 
@@ -1779,40 +1792,11 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
         throw std::invalid_argument("Hy4-Flash load_image: truncated page storage");
     }
     impl_->device.activate_rank(0);
-    std::size_t cursor         = 0;
-    const std::size_t swa_b    = std::size_t(impl_->swa_ring) * impl_->lat_dim * sizeof(__half);
-    const std::size_t sp_row_b = std::size_t(pos) * impl_->lat_dim * sizeof(__half);
-    const std::size_t sp_cap_b =
-        std::size_t(impl_->options.max_context) * impl_->lat_dim * sizeof(__half);
-    const std::size_t n_pools  = pos / impl_->cfg.index_kpool;
-    const std::size_t pl_b     = n_pools * impl_->cfg.index_dim * sizeof(__half);
-    const std::size_t pl_cap_b =
-        std::size_t(impl_->max_pools) * impl_->cfg.index_dim * sizeof(__half);
-    const std::size_t tail_b   = std::size_t(impl_->tail_ring) * impl_->cfg.index_dim * 4;
-
-    for (auto& buf : impl_->swa_caches) {
-        Impl::copy_h2d_paged(static_cast<std::byte*>(buf.p) + sequence * swa_b, swa_b, pages,
-                             page_bytes, cursor, impl_->stream);
-    }
-    for (std::size_t i = 0; i < impl_->sparse_caches.size(); ++i) {
-        if (sp_row_b > 0) {
-            Impl::copy_h2d_paged(static_cast<std::byte*>(impl_->sparse_caches[i].p) +
-                                     sequence * sp_cap_b,
-                                 sp_row_b, pages, page_bytes, cursor, impl_->stream);
-        }
-        if (pl_b > 0) {
-            Impl::copy_h2d_paged(static_cast<std::byte*>(impl_->pool_caches[i].p) +
-                                     sequence * pl_cap_b,
-                                 pl_b, pages, page_bytes, cursor, impl_->stream);
-        }
-        Impl::copy_h2d_paged(static_cast<std::byte*>(impl_->tail_iv[i].p) + sequence * tail_b,
-                             tail_b, pages, page_bytes, cursor, impl_->stream);
-        Impl::copy_h2d_paged(static_cast<std::byte*>(impl_->tail_ig[i].p) + sequence * tail_b,
-                             tail_b, pages, page_bytes, cursor, impl_->stream);
-    }
+    impl_->copy_image(sequence, pos, pages, page_bytes, false, false);
     impl_->positions.at(sequence)     = pos;
     impl_->rewind_floors.at(sequence) = pos;
-    impl_->histories.at(sequence)     = image.history;
+    impl_->image_floors.loaded(sequence);
+    impl_->histories.at(sequence) = image.history;
     impl_->compressed_ledger.at(sequence).clear();
 }
 

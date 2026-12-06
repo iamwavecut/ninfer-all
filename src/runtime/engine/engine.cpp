@@ -63,7 +63,14 @@ bool own_family_artifact(const std::filesystem::path& path) {
 // (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
 // Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
-    if (!own_family_artifact(options.artifact_path)) { return options; }
+    if (!own_family_artifact(options.artifact_path)) {
+        if (options.context_cache.host_cache_sharing) {
+            throw std::invalid_argument(
+                "--host-cache-sharing applies to the families that keep whole state images; "
+                "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
+        }
+        return options;
+    }
     const char* option = nullptr;
     if (!options.grafts.empty()) {
         option = "--graft";

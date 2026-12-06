@@ -218,10 +218,13 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
     // The session's images in the store: its checkpoint (the anchor) and its end.
     impl.retire(slot);
     const std::vector<ContextMediaMark> media = session_slots::media_of(held);
-    (void)impl.store.put(held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
-                         [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                             return executor.save_image(slot, nullptr, pages, page_bytes);
-                         });
+    impl.store.trim(impl.lineages[slot], executor.take_image_floor(slot));
+    (void)impl.store.put(
+        held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
+        impl.lineages[slot],
+        [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+            return executor.save_image(slot, nullptr, pages, page_bytes, first);
+        });
     SessionSlotRecord out;
     const auto& anchor = held.anchor;
     if (!anchor.empty() && anchor.size() < held.fed.size() &&
