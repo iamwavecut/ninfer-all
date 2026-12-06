@@ -1,6 +1,7 @@
 // The host checks that keep a card pair off peer transfers before a probe touches its mappings
 // (core/peer_preflight.h), read from a fabricated sysfs tree: the IOMMU group type, the BAR1 size
-// of the second resource line, and the GeForce-only BAR1 rule.
+// of the second resource line, the GeForce-only BAR1 rule, and its exemption for a pair joined by
+// NVLink.
 
 #include "core/peer_preflight.h"
 
@@ -71,18 +72,26 @@ void cases(const fs::path& root) {
     check(!tesla.iommu_type.has_value(), "no group directory: no IOMMU");
     check(!absent.iommu_type && !absent.bar1_bytes, "a missing device reports no facts");
 
-    check(ninfer::peer_preflight_refusal(rebar, rebar).empty(), "full BAR1, identity: probed");
-    check(ninfer::peer_preflight_refusal(absent, rebar).empty(), "unknown facts: probed");
-    check(ninfer::peer_preflight_refusal(tesla, tesla).empty(),
+    check(ninfer::peer_preflight_refusal(rebar, rebar, false).empty(),
+          "full BAR1, identity: probed");
+    check(ninfer::peer_preflight_refusal(absent, rebar, false).empty(), "unknown facts: probed");
+    check(ninfer::peer_preflight_refusal(tesla, tesla, false).empty(),
           "a small BAR1 outside GeForce: probed (mailbox mappings work there)");
-    const std::string translated = ninfer::peer_preflight_refusal(rebar, dma);
+    const std::string translated = ninfer::peer_preflight_refusal(rebar, dma, false);
     check(translated.find("DMA-FQ") != std::string::npos &&
               translated.find("iommu=pt") != std::string::npos,
           "a translating IOMMU on either card: refused, naming the fix");
-    const std::string mailbox = ninfer::peer_preflight_refusal(small, rebar);
+    const std::string mailbox = ninfer::peer_preflight_refusal(small, rebar, false);
     check(mailbox.find("256 MiB") != std::string::npos &&
               mailbox.find("24,576 MiB") != std::string::npos,
           "a GeForce BAR1 below its memory: refused, with both sizes");
+    check(ninfer::peer_preflight_refusal(small, rebar, true).empty() &&
+              ninfer::peer_preflight_refusal(rebar, small, true).empty(),
+          "a GeForce BAR1 pair joined by NVLink: probed in both directions (the BAR1 rule is "
+          "PCIe-only)");
+    const std::string translated_nvlink = ninfer::peer_preflight_refusal(rebar, dma, true);
+    check(translated_nvlink.find("DMA-FQ") != std::string::npos,
+          "a translating IOMMU refuses even an NVLink-joined pair");
 }
 
 } // namespace
