@@ -2513,11 +2513,9 @@ struct Executor::Impl {
                                                          &plan.gdn->a, &plan.gdn->b},
                                                         t),
                                   projection_workspace(plan.gdn->output, t)});
-                bytes =
-                    std::max(bytes, ops::gated_delta_net_workspace_capacity_bytes(
-                                        static_cast<std::int32_t>(config.linear_num_key_heads),
-                                        static_cast<std::int32_t>(config.linear_num_value_heads),
-                                        true, 1, t));
+                // The rank's own heads: a tensor-parallel rank runs only its share of them.
+                bytes = std::max(bytes, ops::gated_delta_net_workspace_capacity_bytes(
+                                            plan.gdn->key_heads, plan.gdn->value_heads, true, 1, t));
             }
             if (plan.qsa) {
                 std::array<const Projection*, 2> fp32_outputs{};
