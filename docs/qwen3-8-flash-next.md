@@ -232,6 +232,14 @@ python3.11 scripts/pods/attach_dflash2.py --base models/flash-next-q2_0.ninfer \
   --output models/flash-next-q2_0-dflash2.ninfer
 ```
 
+nazeshinjite's Q8_0 GGUF of the same drafter stores its two selector codebooks as Q8_0 too, which
+the selector does not read (it takes Q4_0 rows or BF16); `--codebooks-gguf` takes them from the
+Q4_0 GGUF beside the Q8_0 matrices, and the drafter adds 605 MB. On an RTX 3090 with the Coder
+IQ1_M release and host experts (256 greedy tokens, two runs of each form, alternating) the Q8_0
+matrices kept 2.84 tokens a round on the code prompt instead of 2.62 and decoded 124.4 tok/s
+instead of 119.2, but 109.5 instead of 113.3 on the prose prompt, where both kept 2.12-2.13 tokens
+a round. Every answer matched. The published artifacts keep the Q4_0 drafter.
+
 Every matrix keeps the block type the release chose (see [GGUF block formats](gguf.md)); the expert
 banks keep the exporter's expert-major layout, so one expert is one contiguous range of bytes. The
 recipe undoes llama.cpp's exporter conventions as the Qwen3.8-27B GGUF recipe does (grouped GDN
