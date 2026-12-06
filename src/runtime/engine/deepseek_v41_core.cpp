@@ -864,7 +864,7 @@ struct DeepSeekV41Core::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::deepseek_v41::SequenceImage, DeepSeekImageHeader>;
     Store store;
-    // The host images' budget bytes the host refused to pin at startup (pin_reserve).
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
@@ -933,7 +933,7 @@ struct DeepSeekV41Core::Impl {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U);
+            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -953,7 +953,7 @@ struct DeepSeekV41Core::Impl {
                 (spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string()) +
                     loop);
             store.configure(
-                context_image_store_options(cache, budget, budget, profile), profile,
+                context_image_store_options(cache, budget, budget, profile, device), profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
             host_refused   = store.pin_reserve();

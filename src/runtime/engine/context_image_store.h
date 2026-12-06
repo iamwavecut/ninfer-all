@@ -1,11 +1,11 @@
 #pragma once
 
 // The context cache of the families with an Engine core of their own (Gemma 4, Flint,
-// DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next) past their sequences: images of the prefixes
-// the sequences give up and of the prompt frontiers worth keeping, in pinned host pages within a
-// budget. With a disk tier (--disk-kv-path) the least recently used images go to files there,
-// where a restart finds them (--disk-kv-restore); without one they are dropped. The executor
-// copies a sequence's state into an image's pages and back (image_bytes, save_image,
+// DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) past their sequences: images of
+// the prefixes the sequences give up and of the prompt frontiers worth keeping, in pinned host
+// pages within a budget. With a disk tier (--disk-kv-path) the least recently used images go to
+// files there, where a restart finds them (--disk-kv-restore); without one they are dropped. The
+// executor copies a sequence's state into an image's pages and back (image_bytes, save_image,
 // load_image); the core decides what to keep and which image serves a prompt; the store owns the
 // pages, the files and the order of use.
 //
@@ -15,6 +15,7 @@
 // its layout and meaning), the family's header fields past the position, the prompt's tokens and
 // media units, then the image's bytes.
 
+#include "core/host_memory.h"
 #include "core/host_pages.h"
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
@@ -167,6 +168,10 @@ struct ContextImageStoreOptions {
     // Of those, the pages pin_reserve() pins at startup; the store pins the rest as images need
     // them, and pin_ahead() while the worker idles, up to the budget.
     std::uint64_t host_reserve = 0;
+    // What shared GPU memory can still lock for the engine's devices (pinnable_host_memory_bytes),
+    // read before each pin: the store pins only what leaves kPinnedRoomBytes of it for what the
+    // process pins later. Without a function or a value, it pins until the host refuses.
+    std::function<std::optional<std::uint64_t>()> pinnable;
     // The disk tier's directory for this profile; empty: none.
     std::filesystem::path disk_dir;
     std::uint64_t disk_budget = 0;
@@ -198,14 +203,16 @@ struct ContextImageFileHeader {
 };
 static_assert(sizeof(ContextImageFileHeader) == 16);
 
-// The store's options for a family's cache: the disk tier, when --disk-kv-path names one, in the
-// directory of `profile` beneath it.
+// The store's options for a family's cache on `device`, which outlives the store: the disk tier,
+// when --disk-kv-path names one, in the directory of `profile` beneath it.
 [[nodiscard]] inline ContextImageStoreOptions
 context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host_budget,
-                            std::uint64_t host_reserve, const std::string& profile) {
+                            std::uint64_t host_reserve, const std::string& profile,
+                            const DeviceContext& device) {
     ContextImageStoreOptions out;
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
+    out.pinnable     = [held = &device] { return pinnable_host_memory_bytes(*held); };
     if (!cache.disk_kv_path.empty()) {
         out.disk_dir     = cache.disk_kv_path / profile;
         out.disk_budget  = cache.disk_kv_capacity_bytes != 0 ? cache.disk_kv_capacity_bytes
@@ -259,6 +266,7 @@ public:
                    std::function<void()> sync) {
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
+        pinnable_     = options.pinnable;
         profile_      = std::move(profile);
         image_bytes_  = std::move(image_bytes);
         sync_         = std::move(sync);
@@ -285,45 +293,31 @@ public:
         return (bytes + kPageBytes - 1) / kPageBytes * kPageBytes;
     }
 
-    // Pins the reserve now, in parts of up to kReservePartPages pages. When the host refuses a
-    // part (Windows and WSL2 charge page-locked memory to the GPU's shared segment, about half of
-    // Windows' memory), the last part this call pinned goes back for what the process pins later,
-    // and the budget shrinks to the pages still pinned, which the images then share; no later pin
-    // is tried. Returns the budget's bytes the host refused, 0 when it pinned the whole reserve.
+    // Pins the reserve now, in parts of up to kReservePartPages pages (pin_within_room: Windows
+    // and WSL2 charge page-locked memory to every GPU's shared memory segment, about half of
+    // Windows' memory), and keeps of the budget past the reserve only what shared GPU memory has
+    // room for. Returns the budget's bytes that went: 0 when the reserve pinned whole and the rest
+    // has room.
     std::uint64_t pin_reserve() {
         const std::uint64_t asked = host_budget_;
-        std::size_t part          = 0; // the pages of the last part this call pinned
         while (host_reserve_ > host_pinned()) {
             const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
                 kReservePartPages, (host_reserve_ - host_pinned()) / kPageBytes));
-            try {
-                pin_pages(count);
-            } catch (const std::exception&) {
-                if (part != 0) {
-                    free_pages_.resize(free_pages_.size() - part);
-                    chunks_.pop_back();
-                }
-                host_budget_ = host_reserve_ = host_pinned();
-                pin_ahead_failed_            = true;
-                return asked - host_budget_;
-            }
-            part = count;
+            if (!pin_within_room(count)) { break; }
         }
-        return 0;
+        const auto rest = static_cast<std::size_t>((host_budget_ - host_pinned()) / kPageBytes);
+        if (const std::size_t room = pinnable_pages(rest); room < rest) {
+            host_budget_ = host_pinned() + room * kPageBytes;
+        }
+        return asked - host_budget_;
     }
 
     // Whether the idle worker pins another chunk: the pinned pages hold less than the budget, so
     // an image stored later takes pinned pages instead of pinning its own while its request
-    // waits. A failed pin ends idle pinning; take_pages still pins.
+    // waits. A pin that fails or finds no room ends idle pinning (pin_within_room).
     [[nodiscard]] bool pins_ahead() const noexcept { return pages_ahead() != 0; }
 
-    void pin_ahead() {
-        try {
-            pin_pages(pages_ahead());
-        } catch (const std::exception&) { pin_ahead_failed_ = true; }
-    }
-
-    void stop_pinning_ahead() noexcept { pin_ahead_failed_ = true; }
+    void pin_ahead() { (void)pin_within_room(pages_ahead()); }
 
     // The image of exactly these tokens and media.
     [[nodiscard]] std::optional<std::size_t>
@@ -621,13 +615,68 @@ private:
     static constexpr std::size_t kPinAheadPages = 8;
     // 1 GiB.
     static constexpr std::size_t kReservePartPages = 128;
+    // Of what shared GPU memory can still lock, what the store's pins leave for the process's
+    // later ones; also what a refused pin gives back at least.
+    static constexpr std::uint64_t kPinnedRoomBytes = std::uint64_t(kReservePartPages) * kPageBytes;
 
     // The pages pin_ahead() pins: a chunk, or what is left of the budget.
     [[nodiscard]] std::size_t pages_ahead() const noexcept {
         const std::uint64_t pinned = host_pinned();
-        if (pin_ahead_failed_ || pinned >= host_budget_) { return 0; }
+        if (pinning_stopped_ || pinned >= host_budget_) { return 0; }
         return static_cast<std::size_t>(
             std::min<std::uint64_t>(kPinAheadPages, (host_budget_ - pinned) / kPageBytes));
+    }
+
+    // Of `count` more pages, those the store may pin now: all of them, or those that leave
+    // kPinnedRoomBytes of what shared GPU memory can still lock where the platform reports it.
+    [[nodiscard]] std::size_t pinnable_pages(std::size_t count) const {
+        const std::optional<std::uint64_t> room = pinnable_ ? pinnable_() : std::nullopt;
+        if (!room) { return count; }
+        const std::uint64_t spare = *room > kPinnedRoomBytes ? *room - kPinnedRoomBytes : 0;
+        return static_cast<std::size_t>(std::min<std::uint64_t>(count, spare / kPageBytes));
+    }
+
+    // Pins `count` more free pages, or those pinnable_pages allows. When fewer pin, the budget
+    // shrinks to the pages pinned, which the images then share, and the store pins no more ahead
+    // of need. When the host refused them, pinned chunks no image holds a page of go back first,
+    // the most recent first, until at least kReservePartPages pages went back or none is left, so
+    // what the process pins later finds memory the host still locks. Returns whether all pinned.
+    bool pin_within_room(std::size_t count) {
+        const std::size_t allowed = pinnable_pages(count);
+        bool refused              = false;
+        try {
+            pin_pages(allowed);
+        } catch (const std::exception&) { refused = true; }
+        if (!refused && allowed == count) { return true; }
+        if (refused) { give_back_free_chunks(); }
+        host_budget_     = std::min(host_budget_, host_pinned());
+        host_reserve_    = std::min(host_reserve_, host_budget_);
+        pinning_stopped_ = true;
+        return false;
+    }
+
+    void give_back_free_chunks() {
+        std::vector<std::uintptr_t> free(free_pages_.size());
+        std::ranges::transform(free_pages_, free.begin(), [](const std::byte* page) {
+            return reinterpret_cast<std::uintptr_t>(page);
+        });
+        std::ranges::sort(free);
+        std::size_t returned = 0;
+        for (std::size_t c = chunks_.size(); c-- > 0 && returned < kReservePartPages;) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(chunks_[c]->data());
+            const auto end   = begin + chunks_[c]->size();
+            const std::size_t pages = chunks_[c]->size() / kPageBytes;
+            const auto first = std::ranges::lower_bound(free, begin);
+            if (std::size_t(std::lower_bound(first, free.end(), end) - first) != pages) {
+                continue;
+            }
+            std::erase_if(free_pages_, [&](const std::byte* page) {
+                const auto at = reinterpret_cast<std::uintptr_t>(page);
+                return at >= begin && at < end;
+            });
+            chunks_.erase(chunks_.begin() + std::ptrdiff_t(c));
+            returned += pages;
+        }
     }
 
     // Pins `count` more free pages in one allocation.
@@ -642,13 +691,11 @@ private:
 
     // Pages for an image of `bytes`, pinning more when the free ones fall short; the caller has
     // made room for them (make_room), so the pages stay within the budget. Empty when more pages
-    // cannot be pinned.
+    // cannot be pinned (pin_within_room).
     std::vector<std::byte*> take_pages(std::uint64_t bytes) {
         const auto count = static_cast<std::size_t>(page_rounded(bytes) / kPageBytes);
-        if (free_pages_.size() < count) {
-            try {
-                pin_pages(count - free_pages_.size());
-            } catch (const std::exception&) { return {}; }
+        if (free_pages_.size() < count && !pin_within_room(count - free_pages_.size())) {
+            return {};
         }
         std::vector<std::byte*> pages(free_pages_.end() - std::ptrdiff_t(count), free_pages_.end());
         free_pages_.resize(free_pages_.size() - count);
@@ -866,12 +913,13 @@ private:
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
-    bool pin_ahead_failed_  = false;
+    bool pinning_stopped_   = false;
     std::uint64_t clock_    = 0;
     std::string profile_;
     std::filesystem::path disk_dir_;
     std::function<std::uint64_t(std::uint32_t)> image_bytes_;
     std::function<void()> sync_;
+    std::function<std::optional<std::uint64_t>()> pinnable_;
     std::vector<std::unique_ptr<HostPages>> chunks_;
     std::vector<std::byte*> free_pages_;
     std::vector<Image> images_;
