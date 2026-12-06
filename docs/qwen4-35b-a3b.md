@@ -200,6 +200,58 @@ file; leave `ngram` out to write the model without it. The Vision tower is the r
 `--components vision` passes the converter's check, and Flash-Next's 2560-wide mmproj is not
 needed.
 
+### From a ModelOpt NVFP4 checkpoint
+
+`qwen3_8_flash_next_nvfp4` reads a checkpoint that NVIDIA ModelOpt quantized to NVFP4, in the
+layout of [satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated),
+the checkpoint it was checked on: each routed expert matrix as packed E2M1 codes (`weight`), an
+E4M3 scale for each 16 values (`weight_scale`) and one FP32 multiplier (`weight_scale_2`), the MTP
+block's experts as per-block FP8, the n-gram table as FP8 codes with one scale, and the rest BF16.
+The recipe keeps the routed experts as stored:
+
+| Part | Stored as |
+|---|---|
+| Routed experts of the 40 layers | ggml NVFP4 banks: the checkpoint's codes and block scales, in ggml's block order; an expert's three multipliers as FP32 in its layer's `moe/expert_scales`, which the expert kernels apply in FP32 (gate and up before SwiGLU, down after its product) |
+| Shared experts and the MTP block's experts | GGUF Q8_0 banks, as `qwen3_8_flash_next_q8` writes them |
+| The rest of the model | as `qwen3_8_flash_next`: attention, Gated DeltaNet and embedding Q8, the head Q6, routers, norms and hyper-connection matrices BF16 |
+| n-gram table | a stock table GGUF's rows byte for byte, or the checkpoint's FP8 table: its values (code times scale) as Q8_0 rows, 136 bytes a row, by ggml's reference rounding |
+
+The checkpoint's `input_scale` values, the calibrated multipliers of NVFP4 activations, are not
+stored: the expert kernels take BF16 activations or choose their scales from each call's values
+([Running](#running)). `qwen3_8_flash_next_nvfp4_hc8` writes the same model with the
+hyper-connection matrices as Q8_0 rows (HC8), as the GGUF conversions hold them: a token then reads
+half the bytes of those matrices, at the cost of their rounding
+([measurements](#an-nvfp4-checkpoint)).
+
+`--source ngram=` names the table whose digest the model records. It is a table GGUF of the stock
+model (Q8_0 or IQ4_NL rows), or the checkpoint, whose own table is ModelOpt's FP8 rounding of the
+release's table: codes under one scale, which the recipe stores as Q8_0 rows. Over 65,304 targets
+the two score within 0.1% of each other ([measurements](#an-nvfp4-checkpoint)), and a model runs
+with either (`--ngram-table`). The commands below name the stock Q8_0 table, which is
+[published](#published-artifacts):
+
+```bash
+hf download satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated \
+  --local-dir models/Qwen4-35B-A3B-NVFP4-Abliterated
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --local-dir models/Qwen4-35B-A3B-GSQ-RCO-GGUF
+
+# The model without its table, with the Vision tower, the MTP block and the proposal head.
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B-NVFP4-Abliterated \
+  --recipe qwen3_8_flash_next_nvfp4 --components text,vision,mtp \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --device cpu --rows-per-chunk 65536 --name qwen4-35b-a3b-nvfp4-abliterated --proposal \
+  --out models/Qwen4-35B-A3B-NVFP4-Abliterated-ninfer-v3.ninfer
+```
+
+On 32 CPU threads (`torch 2.15.0+cpu`) this takes 2 minutes 15 seconds, about 15 seconds of it the
+hash of the table: 1,218 objects and 21.77 GiB, or 21.46 GiB with HC8. With
+`--source ngram=models/Qwen4-35B-A3B-NVFP4-Abliterated` the model names the checkpoint's table
+instead (four minutes, two of them the table's rounding and hash), and `--components ngram` with
+the same source writes that table as an artifact of its own, 20.27 GiB in two minutes. The NVFP4
+banks run on the device, in pinned host memory and from the artifact's files, with the CPU share
+and tensor parallelism of the other GGUF banks.
+
 ## Running
 
 ```bash
@@ -236,6 +288,14 @@ host memory as [Flash-Next's](qwen3-8-flash-next.md#sequences-kv-and-the-context
 refused for this family; video is not checked on this model). Disk residency and
 tensor parallelism need GGUF expert banks: the published artifacts, or the
 `qwen3_8_flash_next_q8` recipe.
+
+The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device run a
+decode or verification call of up to eight tokens on the BF16 tensor cores of sm_80 and newer
+cards: the stored weights times the BF16 inputs, no activation quantized
+([GGUF products](gguf.md#products)). `--nvfp4-w4a8-int` runs those calls on the integer vector
+kernels with `q8_1` activations, as host and disk experts always run them, since CPU threads
+reproduce the integer products and not the tensor cores' sums. Prompts take the matrix kernel:
+NVFP4 activations on the RTX 50 series, `q8_1` elsewhere and with `--nvfp4-w4a8-int`.
 
 What differs at hidden 2048:
 
@@ -378,6 +438,102 @@ At 64 requests FP8 and NVFP4 KV decoded 1,096-1,112 tok/s, RK8V4 and RK4V4 1,070
 one request to 57.2 ms for 64: an Nsight Systems trace of a 64-request burst puts 8% of the GPU time
 in the Gated DeltaNet recurrence and 8% in sparse attention, both launched once per request and
 layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the routed experts.
+
+### An NVFP4 checkpoint
+
+[satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated)
+(revision `8e30b0d5`) is Integral-Inference's ModelOpt NVFP4 quantization of the release with seven
+BF16 attention output matrices edited; its card states that the routed experts, the MTP block and
+the table are that quantization's byte for byte. Both [recipes](#from-a-modelopt-nvfp4-checkpoint)
+converted it against the stock Q8_0 table with the Vision tower, the MTP block and the proposal
+head, on one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0
+x16, CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-06). Perplexity is `ninfer-perplexity
+--kv-dtype int8` at its default window (context 4,096, stride 2,048) with the published Q8_0 table.
+It scores through prompt calls, so it does not cover the tensor-core decode form; the Op test and
+the decoded text do:
+
+| Check | BF16 hyper-connection matrices | HC8 |
+|---|---|---|
+| Artifact; weights on the GPU, GiB | 21.77; 20.9, 21.7 with the Vision tower | 21.46; 20.6, 21.4 |
+| Perplexity, the first 40,000 bytes of `wikitext/00.txt` (9,234 targets) | 6.578590 | 6.648882 (+1.07%), also with the experts in host memory and on disk, and in master's build |
+| The same with `--nvfp4-w4a8-int` (`q8_1` activations in prompt calls) | 6.580136 | 6.594924 (+0.22%) |
+| All of `wikitext/00.txt` (277,332 bytes, 65,304 targets) | 6.628523 | 6.638649 (+0.15%) |
+| The same with `--nvfp4-w4a8-int` | 6.597911 | 6.597019 (−0.01%) |
+| The first 40,000 bytes of `wikitext/01.txt` (9,282 targets) | 5.165528 | 5.147554 (−0.35%) |
+| Chat at effort `low` and with thinking off, a train from 9:40 to 13:05 | "3 hours and 25 minutes" | the same |
+| Vision, `examples/cli/messages/image_chart.json`, thinking off | `NIFER VISION 731；3；左侧` | the same |
+
+`ninfer_moe_experts_gguf_test` passes on this card and on an RTX A6000: the tensor-core products of
+routed NVFP4 experts with multipliers against the FP64 oracle of the stored values (rms 1.69e-3 at
+one token and at three), and CPU threads' products equal to the integer kernels' in every output.
+
+Over 65,304 targets HC8 costs 0.15% of perplexity under the RTX 50 series' NVFP4 activations and
+nothing under `q8_1` activations; samples of 9,000 targets move by −0.35% to +1.07%, more than the
+difference they would measure. HC8 is a rounding of the checkpoint's matrices, so the recipe that
+keeps BF16 is the default, and HC8 is the faster one (the table below). NVFP4 activations in prompt
+calls, the [default](gguf.md#products) of that series, cost this model 0.46% with BF16 matrices and
+0.63% with HC8 (6.628523 against 6.597911, 6.638649 against 6.597019) and scored 12% faster in this
+run (4,821.1 against 4,300.8 tok/s; 3.4% in an earlier one, 4,870.8 against 4,709.0). The stock
+model's UD-IQ4_XS scores 6.504584 on the 40,000 bytes with its IQ4_NL table, the experts on the
+device, in host memory and on disk.
+
+Converted against the checkpoint's own table (`--source ngram=` the checkpoint) and run with it, the
+conversions score 6.612010 and 6.638036 on the 40,000 bytes, 6.634631 and 6.644440 on all of
+`00.txt` (6.593321 and 6.594853 with `--nvfp4-w4a8-int`) and 5.153834 and 5.188980 on `01.txt`:
+within 0.1% of the stock Q8_0 table over 65,304 targets, and up to 0.8% from it in either direction
+over 9,000. HC8 with the stock IQ4_NL table scored 6.600222 on the 40,000 bytes. In the vision
+check HC8 with the checkpoint's table placed the blue square on the right (`右侧`), the one wrong
+answer of these checks; the BF16 conversion with that table, and both with the stock table, place it
+on the left.
+
+The [two-turn coding chat](#speed-on-an-rtx-5090) on the same card with the Q8_0 table, tok/s of
+its first and second turn. "Before" is master on the same artifacts, which runs these banks on the
+integer kernels one bank pass at a time:
+
+| Conversion | Experts | Drafts | Before | Now |
+|---|---|---|---:|---:|
+| BF16 hyper-connection matrices | on the GPU | none | 204.5 / 204.2 | 319.2 / 318.4 |
+|  |  | automatic MTP | 359.7 / 324.8 | 509.0 / 449.0 |
+| HC8 | on the GPU | none | 210.5 / 210.1 | 337.9 / 336.7 |
+|  |  | automatic MTP | 361.8 / 314.4 | 524.4 / 503.0 |
+|  | on the GPU, `--nvfp4-w4a8-int` | none | as above | 312.0 / 311.9 |
+|  |  | automatic MTP | as above | 496.8 / 480.0 |
+|  | in host memory | none | not run | 260.0 / 262.8 |
+|  |  | automatic MTP | not run | 430.0 / 414.3 |
+|  | on disk | none | not run | 235.9 / 235.0 |
+
+The drafted rounds with device experts kept 151-154 of 202-206 drafts in the first turn and 138-147
+of 219-224 in the second (master: 151-153 of 203-205, 133-141 of 223-226); with host experts, which
+draft three tokens a round, 155 of 253 and 148 of 271. In an earlier series against the
+checkpoint's table an HC8 conversion with a proposal head of 32,768 rows (`--proposal-rows`)
+drafted at 532.5 and 493.8 tok/s against 513.4 and 478.7 with the default 131,072 rows, the one
+[measured on the RTX 3090](#speed-on-an-rtx-3090), and the BF16 conversion without a proposal head
+at 472.7 and 401.4 against 509.6 and 450.5 with it.
+
+On an RTX A6000 (48 GB, 300 W of 300 W, driver 595.99.02, `--no-ngram-table`; HC8 with the
+32,768-row head) the chat decoded at 135.1 and 134.9 tok/s without drafts against 117.4 and 117.2
+before (+15%). With automatic MTP it decoded at 166.5 and 174.8 against 153.4 and 158.5, and at
+176.2 and 181.2 with `--nvfp4-w4a8-int`: the tensor-core round is shorter there (10.32 and 10.61 ms
+against 10.84 and 10.70), but the text it wrote kept fewer drafts in the first turn (107 of 272
+against 122 of 293).
+
+On these conversions a run's text depends on its form: with drafts or without, on tensor cores or
+on the integer kernels, with device or host experts. Host and disk experts wrote the same text in
+both turns; the other forms agreed in some turns and parted in others. The tensor cores' sums
+differ from the integer kernels', and the Q8 projections' sums differ with a call's width
+([Speculative decoding](cli.md#speculative-decoding)); where host experts and the device's integer
+kernels part at one token was not traced. Master does the same on these artifacts. The GGUF
+conversions wrote the same tokens in every form.
+
+Not checked: the refusal rate and the KL divergence that the checkpoint's card reports (four
+borderline prompts with thinking off were answered where the stock UD-IQ4_XS refused all four,
+which shows that the edit survives the Q8 rounding of its seven matrices and measures no rate);
+perplexity or token agreement against the checkpoint in another engine; video; pipeline stages and
+tensor parallelism; a 24 GB card (at a context of 8,192 the engine plans 23.2 GiB of device memory
+for the BF16 conversion and 22.9 GiB for HC8, 24.9 and 24.6 with the Vision tower); other ModelOpt
+NVFP4 checkpoints of the model
+([Integral-Inference/Qwen4-35B-A3B-NVFP4](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4),
+which this one edits, has the same layout); cards other than these two.
 
 ## Speed on an RTX 3090
 
@@ -707,6 +863,102 @@ experts still finish a 1,048,098-token prompt with 256 tokens sooner (368 second
 649). At 917,504 positions the 32,768-position pool also fits beside MTP and decoded 120.8 tok/s
 with the same tokens; at 786,432 positions MTP starts without either measure, and runs without
 drafts take neither. Every run at 1,048,098 tokens wrote the tokens of the run without drafts.
+
+## Speed on an RTX 5090
+
+One RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0 x16,
+CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-06), `ninfer-serve --max-context 16384`, a
+two-turn coding chat over streamed `/v1/chat/completions`: a C function that reverses a singly
+linked list with an explanation and tests, then its doubly linked form; the template's defaults
+(thinking on), greedy, 256 tokens a turn, the second turn after the first's reasoning and answer.
+One measured pass after a warm-up pass, tok/s of the first and the second turn by the client's
+clock from the first streamed token. UD-IQ4_XS with the IQ4_NL table, against master before the
+changes below:
+
+| Experts | Drafts | Before | Now |
+|---|---|---:|---:|
+| on the GPU | none | 288.2 / 287.5 | 319.0 / 318.2 |
+|  | automatic MTP | 460.3 / 461.2 | 487.4 / 487.9 |
+| in host memory | none | 247.6 / 248.9 | 264.5 / 265.9 |
+|  | automatic MTP | 418.4 / 404.9 | 439.5 / 425.7 |
+| on disk | none | 235.3 / 236.5 | 239.8 / 238.9 |
+
+Every run wrote the tokens of the build before and kept the same drafts (148 of 209 and 147 of 206
+with device experts, 156 of 249 and 149 of 251 with host experts). A server started without `--spec`
+drafted nothing with disk experts in either build (236.6 / 235.4 before, 239.8 / 239.0 now).
+[An NVFP4 conversion](#an-nvfp4-checkpoint) decoded the same chat at 319.2 tok/s without drafts and
+509.0 with them, or 337.9 and 524.4 with HC8. What changed, each measured on this card and chat:
+
+- **Dependent launches.** The Flash-Next executor captures its decode graphs inside a
+  `pdl::ArchScope`, so on an sm_90+ card a kernel of the step starts under the kernel before it and
+  loads its first weights while that one computes
+  ([kernel facilities](maintainer/op-development.md#43-kernel-and-common-facilities)); other cards
+  compile nothing of it. UD-IQ4_XS went from 292.9 to 315.9 tok/s without drafts and from 471.9 to
+  487.5 with automatic MTP, UD-Q4_K_M from 272.1 to 288.5, an NVFP4 conversion from 267.8 to 293.3.
+  The router and the hyper-connection normalisation take the dependency by the call: always in a
+  call of several tokens; at one token the router only before the fused GGUF expert kernels (314.6
+  against 311.0 tok/s there, 334.3 against 338.3 before the tensor-core kernels) and the
+  normalisation only before Q8_0 down rows.
+- **Side-stream chains.** Where a layer's projections are Q8 or BF16 matrices of one piece (the
+  safetensors and NVFP4 conversions, not the GGUF ones), a decode column's convolution and
+  recurrence run on the side stream beside the z projection, and the attention's key, value and
+  output-gate projections beside the query's. The NVFP4 conversions decode 3.7% (BF16
+  hyper-connection matrices) and 3.5% (HC8) faster with them, 2.2% on an RTX A6000. Cards that run
+  the sm_80 to sm_89 and the 120a code take them without tensor parallelism; Turing and Volta
+  cards, where they were not measured, keep the stream's order.
+- **Q8 blocks of eight rows.** A Q8 projection without a route of its own takes blocks of eight
+  rows up to four tokens on Blackwell cards, whose grid then fits the card at once: 0.6% a token
+  at one column on an NVFP4 conversion (299.0 to 300.8 tok/s, 302.1 to 304.0 beside the side
+  chains) and 0.9-1.5% of a drafted round; outside a dependent chain the two routes measured
+  equal. The sums' order differs from the four-row blocks'.
+- **Attention tiles.** The sparse attention's BF16 tile staging loads a tile's pieces into
+  registers before it stores them (the same shared layout and outputs): its kernel takes 10.2 µs a
+  step instead of 20.0 at a short context, 2.8% of a token (267.8 to 275.2 tok/s). The INT8 and
+  RK8V4 stagings gained nothing from the same change (306.6 and 306.2, 306.0 and 306.0) and BF16P
+  lost 0.6%, so they keep their order.
+- **NVFP4 experts on tensor cores** ([Running](#running)): 266.6 tok/s against 255.3 on the integer
+  kernels before the chain, 337.9 against 312.0 now (HC8).
+- **RMSNorm's release.** The RMSNorm kernels let the kernel after them become resident before they
+  wait: 320.0 against 317.4-317.7 tok/s on an NVFP4 conversion.
+
+Tried and not used: an `ArchScope` around the Qwen3.5-core decode capture (Qwen3.8-27B in IQ3_S
+decoded at 107.4 tok/s instead of 112.5); the routed down kernel resident early in narrow blocks
+(-2.1%); a kernel of its own for the Q8_0 shared expert (the whole expert is 0.8% of a token); the
+weights before the wait through the read-only path (`ld.global.nc`, 2.4% slower under the chain
+than `ld.global.cg`).
+
+On an RTX A6000 (48 GB, 300 W of 300 W, driver 595.99.02, `--no-ngram-table`, two passes) UD-IQ4_XS
+decoded the chat at 150.7-151.1 and 150.0-151.0 tok/s without drafts against 148.6 and 148.0-148.5
+before, and at 281.2-282.3 and 173.1-173.7 with automatic MTP against 278.2-279.1 and 170.9-171.1,
+the same tokens and drafts (167 of 226, 99 of 259). The multipliers of an NVFP4 bank compile only
+into the NVFP4 instances of the decode kernels: compiled into every instance they had cost this
+card 1.6% with drafts (274.6-275.3 against 278.7-280.6).
+
+Other models on the RTX 5090, the same chat, before and now, the same tokens and drafts in every
+pair:
+
+| Model | Experts | Drafts | Before | Now |
+|---|---|---|---:|---:|
+| Qwen3.8-Flash-Next GSQ-RCO Coder IQ1_M, `--no-ngram-table` | in host memory | none | 159.9 / 161.4 | 164.8 / 166.5 |
+|  |  | automatic MTP | 281.0 / 250.6 | 288.3 / 257.8 |
+| Edge0-120B with Q3_K experts, `--no-ngram-table` | in host memory | none | 111.9 / 111.7 | 115.7 / 115.6 |
+|  |  | automatic MTP | 176.5 / 179.9 | 179.5 / 183.0 |
+| Dense Qwen4, 64 layers of 5120, seeded random weights | — | none | 74.1 / 74.0 | 77.6 / 77.4 |
+|  |  | `--spec mtp --draft-tokens 2`, no draft accepted | 55.2 / 55.2 | 57.3 / 57.2 |
+| Gemma 4 26B-A4B | on the GPU | automatic | 448.8 / 439.3 | 449.0 / 439.4 |
+| Qwen3.8-27B in GSQ-RCO IQ3_S | — | automatic | 112.5 / 112.4 | 112.5 / 112.4 |
+
+Dense Qwen4 has no public checkpoint: its rows are the synthetic checkpoint of the 27B geometry
+([checks](qwen4-dense.md#checks-on-a-synthetic-checkpoint)), whose random weights accept no draft,
+so they time the step and the round and say nothing of a trained model's drafts. Gemma 4, Flint and
+Inkling 2 call none of the changed kernels (their executors run their own and the GGUF products);
+the Qwen3.5-core executor runs the RMSNorm, convolution and recurrence kernels outside a scope,
+where their launches are as before.
+
+Not measured: the eight-row Q8 blocks on shapes other than this model's; an `ArchScope` for
+DeepSeek-V4.1 and Hy4-Flash; the tensor-core form for the NVFP4 experts of Inkling 2 and Edge0;
+side-stream chains on an RTX 40 series card; tensor parallelism and pipeline stages with these
+defaults.
 
 ## DFlash2 drafting
 

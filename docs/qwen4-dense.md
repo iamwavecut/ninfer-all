@@ -88,10 +88,11 @@ The `qwen4_dense` recipe sizes the 27B geometry for one 24 GB card:
 
 At the 27B geometry with 64 layers this artifact measured 19.4 GB (17.6 GiB of device weights)
 and 20.3 GB with the Vision tower, with the synthetic checkpoint's PLE layer and its 10.7 MB table
-of that time; a model without PLE is about 0.14 GB smaller (computed from their shapes, not
-measured). A recipe file that assigns nothing keeps every weight in
-BF16, the representation the FP64 reference compares. `--layers A..B` writes a qualification slice
-of source layers A to B-1 with the embedding, the final mixer and the head, as for Flash-Next.
+of that time; the 64-layer checkpoint without PLE measured 19.27 GB (17.4 GiB of device weights,
+1,185 objects, 3 minutes 39 seconds on 32 CPU threads). A recipe file that assigns nothing keeps
+every weight in BF16, the representation the FP64 reference compares. `--layers A..B` writes a
+qualification slice of source layers A to B-1 with the embedding, the final mixer and the head, as
+for Flash-Next.
 
 ## Running
 
@@ -172,6 +173,12 @@ model without PLE.
 |---|---:|---:|
 | one RTX 3090 | 853 tok/s | 35.9 tok/s |
 | two, `--tensor-parallel` | 1,150 tok/s | 45.4 tok/s |
+
+On one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, CUDA 13.4.3, 2026-12-06) the
+64-layer checkpoint without PLE decoded [Qwen4-35B-A3B's two-turn chat](qwen4-35b-a3b.md#speed-on-an-rtx-5090)
+at 77.6 and 77.4 tok/s without drafts, against 74.1 and 74.0 before the Flash-Next executor's
+dependent launches, and at 57.3 and 57.2 against 55.2 and 55.2 with `--spec mtp --draft-tokens 2`
+(0 of 508 drafts accepted), the same tokens in each pair.
 
 Random weights do not check what a trained model does. The MTP block's drafts are not accepted (0
 of 762), so `--spec mtp` decodes slower here (21.4 tok/s). The model emits no end-of-sequence token,
