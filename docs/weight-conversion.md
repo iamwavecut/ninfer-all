@@ -603,7 +603,9 @@ does not cover (the embedding, the output head, MTP and draft components) are se
 channel weights. The search runs on `--device`; a CUDA device is much faster than the CPU.
 
 `fp8_row_maxabs` first rounds input values to BF16, then produces E4M3FN codes and one BF16
-multiplier per row.
+multiplier per row. Rows quantize independently, so it reads at least 2,097,152 values a chunk
+whatever `--rows-per-chunk` says (16,384 rows of an n-gram table of width 128); the bytes do not
+depend on the chunk.
 `import_encoded` preserves compatible code and scale words, including NVFP4's matrix weight divisor.
 It does not dequantize and requantize them.
 
