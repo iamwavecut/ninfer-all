@@ -394,12 +394,69 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
 // rows a whole number of row tiles; k a whole number of the kernel's K steps, or of blocks over a
 // 256-value step when zeros follow the bank, or over the FP4 kernel's 512-value step, which reads
 // up to 252 bytes past a row) or the device.
+inline bool sm89_moe_tune_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_SM89_MOE_TUNE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+
+template <ggml_type type>
+int sm89_measured_moe_tile(int rows, int k, int columns) {
+    // Measured with 256 experts, top-8, uniform and hot-quarter routing.
+    if (!((rows == 512 && k == 2048) || (rows == 2048 && k == 512))) return 0;
+    if constexpr (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q8_0) {
+        if (columns == 16 || columns == 64) return 32;
+    }
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        if (columns == 16) return 32;
+    }
+    if constexpr (type == GGML_TYPE_IQ3_S) {
+        if (columns == 64) return 32;
+    }
+    return 0;
+}
+
 template <ggml_type type, ggml_prec prec = GGML_PREC_Q8>
-MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy = 0) {
+MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy = 0,
+                               bool measured_geometry = false) {
     const DeviceFacts& device = device_facts();
     constexpr int qk          = ggml_cuda_type_traits<type>::qk;
     MatrixLaunch best;
+    int forced_tile = 0;
+    if (device.cc == 890 && prec == GGML_PREC_Q8) {
+        const char* key = nullptr;
+        if constexpr (type == GGML_TYPE_IQ3_S) key = "gguf_moe_tile/iq3_s";
+        if constexpr (type == GGML_TYPE_IQ4_XS) key = "gguf_moe_tile/iq4_xs";
+        if constexpr (type == GGML_TYPE_Q8_0) key = "gguf_moe_tile/q8_0";
+        if constexpr (type == GGML_TYPE_NVFP4) key = "gguf_moe_tile/nvfp4";
+        if (key) {
+            const auto route = device_route_schedule(key, columns);
+            if (route == "16") forced_tile = 16;
+            if (route == "32") forced_tile = 32;
+            if (route == "64") forced_tile = 64;
+            if (route == "128") forced_tile = 128;
+            if (route.empty() && measured_geometry && device.sm_count == 128 &&
+                sm89_moe_tune_enabled()) {
+                // Both the unprofiled and RTX 4090 async-profile tile sweeps qualified
+                // these shapes. The existing per-tile loader eligibility checks below
+                // still choose the actual synchronous/async variant.
+                forced_tile = sm89_measured_moe_tile<type>(rows, k, columns);
+            }
+            if (forced_tile) {
+                const auto config = ggml_cuda_mmq_get_config(type, forced_tile, false, device.cc, prec);
+                if (config.type == GGML_TYPE_COUNT || config.I == 0 || config.K_vram == 0 ||
+                    rows % config.I != 0 ||
+                    (k % config.K_vram != 0 &&
+                     !(tail && config.K_vram == MMQ_ITER_K && k % qk == 0 && k % 32 == 0)) ||
+                    mmq_get_nbytes_shared(config, device.cc) > device.shared_per_block_optin)
+                    forced_tile = 0;
+            }
+        }
+    }
     for (const int J : kMatrixColumnTiles) {
+        if (forced_tile && J != forced_tile) continue;
         const ggml_cuda_mmq_config config =
             ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
         const bool tail_step = config.K_vram == MMQ_ITER_K || prec == GGML_PREC_Q4;
@@ -483,7 +540,8 @@ void moe_matrix_product_impl(const void* const* experts, std::int64_t row_bytes,
     // `aligned`: every expert's base pointer is 16-byte aligned; the row stride sets the copy.
     const MatrixLaunch launch =
         select_moe_launch<type, prec>(rows, k, (pairs + max_active - 1) / max_active, tail,
-                                      aligned ? async_copy_width<type>(row_bytes, 0) : 0);
+                                      aligned ? async_copy_width<type>(row_bytes, 0) : 0,
+                                       max_active == 256 && (pairs == 4096 || pairs == 16384));
     if (launch.J == 0) {
         throw std::invalid_argument("gguf moe matrix product: no tile fits this geometry");
     }
