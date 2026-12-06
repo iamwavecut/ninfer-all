@@ -679,7 +679,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                     if (second[p] < 0) { continue; }
                     const auto* x = reinterpret_cast<const std::uint16_t*>(m.data()) +
                                     (p / kTopK) * std::size_t(kHidden);
-                    const auto y = cpu_expert(gate, up, down, second[p], x);
+                    const auto y = cpu_expert(gate, up, down, second[p], x,
+                                              c.scaled ? scales.data() + 3 * second[p] : nullptr);
                     products.insert(products.end(), y.begin(), y.end());
                     pairs.push_back(std::int32_t(p));
                 }

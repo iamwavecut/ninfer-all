@@ -691,7 +691,7 @@ Prepared prepared_at(void* base, std::int32_t k, std::int32_t columns) {
 } // namespace
 
 bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks, std::int32_t tokens) {
-    return known(banks.hidden) && banks.expert_scales == nullptr && tokens > 0 &&
+    return known(banks.hidden) && tokens > 0 &&
            tokens <= kVectorTokens && fusable(banks.gate, banks.up) &&
            down_fits(banks.down, shape_of(banks.hidden).width);
 }
@@ -871,6 +871,7 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     up.middle_qsum       = middles.qsum;
     up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
     up.group_done        = group_counts(out.fixed, g.hidden, tokens);
+    up.scales            = banks.expert_scales;
     // The shared expert after the preparation has zeroed the sum, on the side stream when given:
     // it reads only the inputs and adds into the sum, whose integer additions commute.
     if (shared != nullptr) {
@@ -1033,6 +1034,7 @@ void moe_experts_gguf_decode_missing(const GgufMoeDecode& state, const Tensor& m
     up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
     up.group_done        = group_counts(state.fixed, state.hidden, state.tokens);
     up.write_records     = static_cast<gguf::MoeDecodeRecord*>(state.records);
+    up.scales            = banks.expert_scales;
     gguf::moe_decode_up(detail::gguf_type(banks.gate.format), up, decode_chunk(state.tokens), stream);
 }
 
@@ -1065,6 +1067,7 @@ void decode_down(const GgufMoeDecode& state, const Tensor& ids, const Tensor* mi
     down.weights   = static_cast<const float*>(weights.data);
     down.fixed     = state.fixed;
     down.tokens    = state.tokens;
+    down.scales    = banks.expert_scales;
     // The store runs as its own launch: one block finishing it serially was the call's tail.
     down.y         = nullptr;
     gguf::moe_decode_down(detail::gguf_type(banks.down.format), down, decode_chunk(state.tokens),
