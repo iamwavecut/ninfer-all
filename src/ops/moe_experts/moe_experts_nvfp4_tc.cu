@@ -24,13 +24,12 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::ops::detail {
 namespace {
-
-using gguf::MoeDecodeRecord;
 
 constexpr int kTokens     = 8;  // a decode call's
 constexpr int kSlots      = 80; // its slots: eight tokens of ten routes
@@ -55,47 +54,66 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::u
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// One half block of a thread's two rows and of its column's inputs. A dead half (past the row's
-// blocks) has zero scales and zero inputs.
-struct Frag {
+// One half block of a thread's two rows. A dead half (past the row's blocks) has zero scales.
+struct FragW {
     std::uint32_t wa[4], wb[4]; // code words of the lane's first and second row
     std::uint32_t sa, sb;       // their two scale bytes
-    std::uint32_t x[16];        // the column's 32 inputs, pairs in code-byte order
 };
+
+// Loads of stored weights, issued where they are written: a kernel reads its first weights ahead
+// of its grid dependency wait (core/pdl_arch.cuh).
+__device__ __forceinline__ std::uint32_t weight_u32(const void* p) {
+    std::uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ std::uint32_t weight_u16(const void* p) {
+    std::uint16_t v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
 
 // Half q of lane-in-group t: half q % 2 of block t + 4 (q / 2).
 template <int K>
-__device__ __forceinline__ void load_frag(Frag& f, const std::uint8_t* row_a,
-                                          const std::uint8_t* row_b, const std::uint32_t* x, int t,
-                                          int q) {
+__device__ __forceinline__ void load_weights(FragW& f, const std::uint8_t* row_a,
+                                             const std::uint8_t* row_b, int t, int q) {
     constexpr int kBlocks = K / 64;
     const int b = t + 4 * (q >> 1), h = q & 1;
     const bool live = q < kHalves<K> && b < kBlocks;
     const int at    = live ? b : kBlocks - 1;
     const std::uint8_t* pa = row_a + kBlockBytes * at;
     const std::uint8_t* pb = row_b + kBlockBytes * at;
-    const std::uint32_t sa = *reinterpret_cast<const std::uint16_t*>(pa + 2 * h);
-    const std::uint32_t sb = *reinterpret_cast<const std::uint16_t*>(pb + 2 * h);
+    const std::uint32_t sa = weight_u16(pa + 2 * h);
+    const std::uint32_t sb = weight_u16(pb + 2 * h);
     f.sa           = live ? sa : 0u;
     f.sb           = live ? sb : 0u;
-    const auto* ca = reinterpret_cast<const std::uint32_t*>(pa + 4 + 16 * h);
-    const auto* cb = reinterpret_cast<const std::uint32_t*>(pb + 4 + 16 * h);
-#pragma unroll
+    const std::uint8_t* ca = pa + 4 + 16 * h;
+    const std::uint8_t* cb = pb + 4 + 16 * h;
+#    pragma unroll
     for (int i = 0; i < 4; ++i) {
-        f.wa[i] = ca[i];
-        f.wb[i] = cb[i];
+        f.wa[i] = weight_u32(ca + 4 * i);
+        f.wb[i] = weight_u32(cb + 4 * i);
     }
-    if (x != nullptr && live) {
-        const auto* xp = reinterpret_cast<const uint4*>(x + 32 * at + 16 * h);
-#pragma unroll
+}
+
+// The same half of a column's inputs: 32 values, pairs in code-byte order; zeros without a column.
+template <int K>
+__device__ __forceinline__ void load_inputs(std::uint32_t (&out)[16], const std::uint32_t* x, int t,
+                                            int q) {
+    constexpr int kBlocks = K / 64;
+    const int b = t + 4 * (q >> 1), h = q & 1;
+    if (x != nullptr && q < kHalves<K> && b < kBlocks) {
+        const auto* xp = reinterpret_cast<const uint4*>(x + 32 * b + 16 * h);
+#    pragma unroll
         for (int v = 0; v < 4; ++v) {
             const uint4 quad = xp[v];
-            f.x[4 * v] = quad.x, f.x[4 * v + 1] = quad.y, f.x[4 * v + 2] = quad.z,
-                    f.x[4 * v + 3] = quad.w;
+            out[4 * v] = quad.x, out[4 * v + 1] = quad.y, out[4 * v + 2] = quad.z,
+                    out[4 * v + 3] = quad.w;
         }
     } else {
 #pragma unroll
-        for (int v = 0; v < 16; ++v) { f.x[v] = 0u; }
+        for (int v = 0; v < 16; ++v) { out[v] = 0u; }
     }
 }
 
@@ -152,13 +170,14 @@ __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std
 
 // A half block's eight products: lane (g, t) holds rows g and g + 8 and column g; product i takes
 // its code bytes 2 i and 2 i + 1 and the inputs' same pairs.
-__device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
+__device__ __forceinline__ void mma_frag(const FragW& f, const std::uint32_t (&x)[16],
+                                         float (&d)[4]) {
     std::uint32_t a[16], b[16];
     decode_half(f.wa, f.sa, a);
     decode_half(f.wb, f.sb, b);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
+        mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], x[2 * i], x[2 * i + 1]);
     }
 }
 
@@ -187,7 +206,9 @@ __device__ __forceinline__ int permuted_row(int r) {
 
 template <int K>
 __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUpArgs p) {
-    ninfer::pdl::arch_enter();
+    // The router's ids are whole behind the wait; the down kernel may then become resident and
+    // read its weights (it waits for this grid before it reads the middles).
+    ninfer::pdl::arch_wait_release();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int kIters = (kHalves<K> + kUpWarps - 1) / kUpWarps;
     __shared__ float sums[kUpWarps][32][4];
@@ -217,21 +238,6 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
         }
     }
     __syncthreads();
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        MoeDecodeRecord& record = p.records[slot];
-        int n                   = 0;
-        if (owner != 0) {
-            for (int token = 0; token < tokens; ++token) {
-                if (pair_of[token] < 0) { continue; }
-                record.pairs[n]   = pair_of[token];
-                record.columns[n] = token;
-                ++n;
-            }
-        }
-        record.expert = expert_shared;
-        record.n      = n;
-        record.source = 0;
-    }
     if (owner == 0) { return; }
     const int expert = expert_shared;
     const int row    = blockIdx.x * kUpRows + g;
@@ -239,16 +245,22 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
     const std::uint8_t* up_row   = p.up[expert] + std::int64_t(row) * p.row_bytes;
     const std::uint32_t* x =
         g < tokens && pair_of[g] >= 0 ? p.permuted + std::int64_t(g) * (K / 2) : nullptr;
-    Frag next;
-    load_frag<K>(next, gate_row, up_row, x, t, warp);
+    // Every half of the thread's rows is in flight before the first product.
+    FragW w[kIters];
+#    pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+        load_weights<K>(w[it], gate_row, up_row, t, warp + kUpWarps * it);
+    }
+    std::uint32_t next[16];
+    load_inputs<K>(next, x, t, warp);
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int it = 0; it < kIters; ++it) {
-        const Frag current = next;
-        if (it + 1 < kIters) {
-            load_frag<K>(next, gate_row, up_row, x, t, warp + kUpWarps * (it + 1));
-        }
-        mma_frag(current, d);
+        std::uint32_t current[16];
+#    pragma unroll
+        for (int v = 0; v < 16; ++v) { current[v] = next[v]; }
+        if (it + 1 < kIters) { load_inputs<K>(next, x, t, warp + kUpWarps * (it + 1)); }
+        mma_frag(w[it], current, d);
     }
 #pragma unroll
     for (int v = 0; v < 4; ++v) { sums[warp][lane][v] = d[v]; }
@@ -279,26 +291,46 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
 
 template <int K>
 __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcDownArgs p) {
-    ninfer::pdl::arch_enter();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int Q = kHalves<K>;
-    __shared__ unsigned long long totals[kDownWarps][32][4];
-    __shared__ int experts[kSlots], pair_of[kSlots][kTokens], unique;
+    constexpr int Q      = kHalves<K>;
+    constexpr int kWarps = kDownWarps;
+    __shared__ unsigned long long totals[kWarps][32][4];
+    __shared__ int routed[kSlots], experts[kSlots], pair_of[kSlots][kTokens], unique;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
     if (warp == 0) {
-        // The slots that serve an expert, in order, each with its tokens' pairs.
+        // The slots that serve an expert, in order, each with its tokens' pairs, as the up kernel
+        // takes them. The ids are the router's: the up kernel released this grid behind its own
+        // wait for them, so they are whole before this grid's wait.
+        for (int y = lane; y < p.slots; y += 32) {
+            int e;
+            asm volatile("ld.global.s32 %0, [%1];" : "=r"(e) : "l"(p.ids + y));
+            routed[y] = e;
+        }
+        __syncwarp();
         int count = 0;
         for (int base = 0; base < p.slots; base += 32) {
-            const int y        = base + lane;
-            const bool live    = y < p.slots && p.records[min(y, p.slots - 1)].n > 0;
-            const unsigned set = __ballot_sync(0xFFFFFFFFu, live);
-            if (live) {
-                const MoeDecodeRecord& record = p.records[y];
+            const int y = base + lane;
+            const int e = y < p.slots ? routed[y] : -1;
+            bool first  = e >= 0;
+            for (int q = 0; q < y && first; ++q) {
+                if (routed[q] == e) { first = false; }
+            }
+            const unsigned set = __ballot_sync(0xFFFFFFFFu, first);
+            if (first) {
                 const int at = count + __popc(set & ((1u << lane) - 1u));
-                experts[at]  = record.expert;
-                for (int i = 0; i < kTokens; ++i) { pair_of[at][i] = -1; }
-                for (int i = 0; i < record.n; ++i) { pair_of[at][record.columns[i]] = record.pairs[i]; }
+                experts[at]  = e;
+                for (int token = 0; token < kTokens; ++token) {
+                    int pair = -1;
+                    if (token < p.tokens) {
+                        for (int j = 0; j < p.per_token; ++j) {
+                            if (routed[token * p.per_token + j] == e) {
+                                pair = token * p.per_token + j;
+                            }
+                        }
+                    }
+                    pair_of[at][token] = pair;
+                }
             }
             count += __popc(set);
         }
@@ -307,44 +339,54 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
     __syncthreads();
     const int count = unique;
     const int row0  = blockIdx.x * kDownRows;
-    // Warp w takes experts w, w + kDownWarps, ... one after another, the next half block's loads
-    // in flight behind the current one's products.
-    const int mine  = count > warp ? (count - warp + kDownWarps - 1) / kDownWarps : 0;
-    const int steps = mine * Q;
-    const auto load = [&](int step, Frag& f) {
-        const int u = warp + kDownWarps * (step / Q);
+    // Warp w takes experts w, w + kDownWarps, ... one after another: every half of an expert's
+    // rows in flight together, the next expert's behind the current one's products.
+    const int first = warp;
+    const int mine  = count > warp ? (count - warp + kWarps - 1) / kWarps : 0;
+    const auto load = [&](int n, FragW(&w)[Q]) {
         const std::uint8_t* base =
-            p.table[experts[u]] + std::int64_t(row0 + g) * p.row_bytes;
-        const int pair = g < p.tokens ? pair_of[u][g] : -1;
-        const std::uint32_t* x =
-            pair >= 0 ? reinterpret_cast<const std::uint32_t*>(p.middle) + std::int64_t(pair) * (K / 2)
-                      : nullptr;
-        load_frag<K>(f, base, base + 8 * p.row_bytes, x, t, step % Q);
+            p.table[experts[first + kWarps * n]] + std::int64_t(row0 + g) * p.row_bytes;
+#    pragma unroll
+        for (int q = 0; q < Q; ++q) { load_weights<K>(w[q], base, base + 8 * p.row_bytes, t, q); }
     };
+    FragW next[Q];
+    if (mine > 0) { load(0, next); }
+    // The first expert's weights are stored data; the middles are the up grid's.
+    ninfer::pdl::arch_wait_release();
+    const auto* const middle =
+        reinterpret_cast<const std::uint32_t*>(ninfer::pdl::arch_coherent(p.middle));
+    const float* const weights  = ninfer::pdl::arch_coherent(p.weights);
     unsigned long long total[4] = {0, 0, 0, 0};
-    float d[4]                  = {0.0f, 0.0f, 0.0f, 0.0f};
-    Frag next;
-    if (steps > 0) { load(0, next); }
-#pragma unroll 1
-    for (int step = 0; step < steps; ++step) {
-        const Frag current = next;
-        if (step + 1 < steps) { load(step + 1, next); }
-        mma_frag(current, d);
-        if (step % Q != Q - 1) { continue; }
+    const auto products         = [&](int u, const FragW(&w)[Q]) {
+        const int pair         = g < p.tokens ? pair_of[u][g] : -1;
+        const std::uint32_t* x = pair >= 0 ? middle + std::int64_t(pair) * (K / 2) : nullptr;
+        float d[4]             = {0.0f, 0.0f, 0.0f, 0.0f};
+#    pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            std::uint32_t inputs[16];
+            load_inputs<K>(inputs, x, t, q);
+            mma_frag(w[q], inputs, d);
+        }
         // The expert's rows are whole: lane (g, t) holds rows g and g + 8 of tokens 2 t, 2 t + 1.
-        const int u       = warp + kDownWarps * (step / Q);
         const bool scaled = p.scales != nullptr;
         const float scale = scaled ? p.scales[3 * experts[u] + 2] : 1.0f;
-#pragma unroll
+#    pragma unroll
         for (int v = 0; v < 4; ++v) {
             const int token = 2 * t + (v & 1);
-            const int pair  = token < p.tokens ? pair_of[u][token] : -1;
-            if (pair >= 0) {
+            const int pv    = token < p.tokens ? pair_of[u][token] : -1;
+            if (pv >= 0) {
                 total[v] += static_cast<unsigned long long>(
-                    fixed_product(scaled ? d[v] * scale : d[v], p.weights[pair]));
+                    fixed_product(scaled ? d[v] * scale : d[v], weights[pv]));
             }
-            d[v] = 0.0f;
         }
+    };
+#    pragma unroll 1
+    for (int n = 0; n < mine; ++n) {
+        FragW current[Q];
+#    pragma unroll
+        for (int q = 0; q < Q; ++q) { current[q] = next[q]; }
+        if (n + 1 < mine) { load(n + 1, next); }
+        products(first + kWarps * n, current);
     }
 #pragma unroll
     for (int v = 0; v < 4; ++v) { totals[warp][lane][v] = total[v]; }
@@ -357,7 +399,7 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
         if (token >= p.tokens || row >= p.rows) { continue; }
         unsigned long long sum = 0;
 #pragma unroll
-        for (int w = 0; w < kDownWarps; ++w) { sum += totals[w][lane][v]; }
+        for (int w = 0; w < kWarps; ++w) { sum += totals[w][lane][v]; }
         atomicAdd(p.fixed + std::int64_t(token) * p.rows + row, sum);
     }
 #endif
@@ -412,13 +454,10 @@ void nvfp4_tc_up(const Nvfp4TcUpArgs& args, cudaStream_t stream) {
                 args.slots % args.per_token == 0 && args.slots / args.per_token <= kTokens,
             "a decode call has up to eight tokens");
     const dim3 grid(unsigned(args.rows / kUpRows), unsigned(args.slots));
-    if (args.k == 2048) {
-        ninfer::pdl::launch_arch(grid, dim3(kUpWarps * 32), 0, stream, nvfp4_tc_up_kernel<2048>,
-                                 args);
-    } else {
-        ninfer::pdl::launch_arch(grid, dim3(kUpWarps * 32), 0, stream, nvfp4_tc_up_kernel<2560>,
-                                 args);
-    }
+    const auto launch = [&](auto kernel) {
+        ninfer::pdl::launch_arch(grid, dim3(kUpWarps * 32), 0, stream, kernel, args);
+    };
+    args.k == 2048 ? launch(nvfp4_tc_up_kernel<2048>) : launch(nvfp4_tc_up_kernel<2560>);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -429,13 +468,10 @@ void nvfp4_tc_down(const Nvfp4TcDownArgs& args, cudaStream_t stream) {
     require(args.slots > 0 && args.slots <= kSlots && args.tokens > 0 && args.tokens <= kTokens,
             "a decode call has up to eight tokens");
     const dim3 grid(unsigned(args.rows / kDownRows));
-    if (args.k == 512) {
-        ninfer::pdl::launch_arch(grid, dim3(kDownWarps * 32), 0, stream, nvfp4_tc_down_kernel<512>,
-                                 args);
-    } else {
-        ninfer::pdl::launch_arch(grid, dim3(kDownWarps * 32), 0, stream, nvfp4_tc_down_kernel<640>,
-                                 args);
-    }
+    const auto launch = [&](auto kernel) {
+        ninfer::pdl::launch_arch(grid, dim3(kDownWarps * 32), 0, stream, kernel, args);
+    };
+    args.k == 512 ? launch(nvfp4_tc_down_kernel<512>) : launch(nvfp4_tc_down_kernel<640>);
     CUDA_CHECK(cudaGetLastError());
 }
 

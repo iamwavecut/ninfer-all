@@ -4,8 +4,6 @@
 // every weight a BF16 operand, exactly, of the BF16 tensor-core product, the inputs BF16 as they
 // are (W4A16). Contract in include/ninfer/ops/moe_experts.h.
 
-#include "ops/linear/gguf/ggml_bridge_args.h"
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -30,7 +28,7 @@ struct Nvfp4TcPrepArgs {
 // The gate and up rows of every slot's expert over the tokens that route to it: block (x, y) takes
 // rows [8 x, 8 x + 8) of slot y's expert when no earlier slot holds it, and stores the middles
 // silu(gate) * up of its pairs as BF16 in the permuted order above, so the down kernel reads them
-// as its inputs. Block (0, y) lists the slot in `records`.
+// as its inputs.
 struct Nvfp4TcUpArgs {
     const std::uint32_t* permuted = nullptr; // [tokens][k / 2]
     int k = 0, rows = 0;                     // hidden and the experts' width
@@ -41,14 +39,14 @@ struct Nvfp4TcUpArgs {
     std::int64_t row_bytes          = 0;
     const float* scales             = nullptr; // [experts][3] by expert id, or null
     __nv_bfloat16* middle           = nullptr; // [slots][rows], permuted
-    gguf::MoeDecodeRecord* records  = nullptr; // [slots]
 };
 
-// The down rows of every listed expert: block x takes rows [16 x, 16 x + 16) of all of them and
-// adds each token's weighted pairs into the 2^-32 fixed-point sum once.
+// The down rows of every expert the up kernel served (the same reading of `ids`): block x takes
+// rows [16 x, 16 x + 16) of all of them and adds each token's weighted pairs into the 2^-32
+// fixed-point sum once. It reads `ids` and its first weights before the up grid is done.
 struct Nvfp4TcDownArgs {
     int rows = 0, k = 0; // hidden and the experts' width
-    const gguf::MoeDecodeRecord* records = nullptr; // [slots]
+    const std::int32_t* ids = nullptr; // [slots], the up kernel's
     int slots = 0, per_token = 0, tokens = 0;
     const std::uint8_t* const* table = nullptr;
     std::int64_t row_bytes           = 0;

@@ -203,15 +203,16 @@ struct GgufMoeDecode {
     // [tokens][hidden / 2]; `inputs` and `middles` are then unused.
     void* permuted   = nullptr;
     bool tensor_core = false;
+    // Open ran the shared expert's gate and up on the side stream; begin runs its down rows.
+    bool shared_begun = false;
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens);
-[[nodiscard]] GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m,
-                                                         const GgufMoeWeights& banks,
-                                                         WorkspaceArena& workspace,
-                                                         cudaStream_t stream,
-                                                         const GgufMoeSide& side);
+[[nodiscard]] GgufMoeDecode
+moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
+                             WorkspaceArena& workspace, cudaStream_t stream,
+                             const GgufMoeSide& side, bool shared = false);
 [[nodiscard]] GgufMoeDecode
 moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids, const Tensor* shared,
                               const GgufMoeWeights& banks, WorkspaceArena& workspace,

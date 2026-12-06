@@ -126,6 +126,20 @@ sums](flint.md#f16-activation-sums)).
   `--nvfp4-w4a16` and `--nvfp4-w4a8-int` keep `q8_1`. On an RTX 5090 it prefilled a 12K-token
   prompt of Inkling 2 UD-IQ4_XS at 11.3k instead of 9.96-9.97k tokens/s
   ([Inkling 2](inkling2.md#what-runs), [Edge0](edge0.md#perplexity)).
+- **NVFP4 device banks in decode calls.** A decode or verification call of up to eight tokens over
+  device banks whose gate, up and down are NVFP4 (Qwen4-35B-A3B's
+  [NVFP4 conversions](qwen4-35b-a3b.md#from-a-modelopt-nvfp4-checkpoint)) multiplies on the BF16
+  tensor cores of sm_80 and newer cards (`src/ops/moe_experts/moe_experts_nvfp4_tc.cu`). An NVFP4
+  weight, its E2M1 code times its block's E4M3 scale, is a BF16 value exactly, so the kernels form
+  the stored weights as BF16 operands and multiply them by the BF16 inputs and middles as they
+  are: no activation is quantized, and a row's sum is the tensor cores' FP32 sum of exact
+  products. An expert's multipliers, SiLU and the per-pair rounding into the fixed-point sum are
+  the integer kernels'. The RTX 50 series converts the codes and multiplies BF16 pairs in one
+  instruction each; sm_80 to sm_89 form the same operands through FP32. CPU threads do not
+  reproduce these sums, so host and disk banks keep the vector kernels and `q8_1`, which
+  `--nvfp4-w4a8-int` selects for device banks too. This form belongs to the Flash-Next expert
+  kernels; Inkling 2's NVFP4 experts and Edge0's latent ones keep their vector kernels
+  ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).
 - **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and
   Gemma 4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving
   more than eight requests or verifying more than eight draft rows) take the vector kernel in groups
