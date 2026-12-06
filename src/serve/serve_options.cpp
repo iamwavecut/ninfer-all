@@ -421,9 +421,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
-           "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
-           "                                later host images take the pages an earlier one\n"
-           "                                saved and copy only the rest (default off)\n"
+           "  --host-cache-sharing          every family but Qwen3.5's core and Hy4-Flash: a\n"
+           "                                conversation's later host images take the pages an\n"
+           "                                earlier one saved and copy only the rest (default\n"
+           "                                on; --no-host-cache-sharing keeps whole copies)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -2065,7 +2066,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 std::move(settings),
                 "--no-prefix-reuse cannot be combined with context-cache capacity options");
         }
-        if (options.context_cache.host_cache_sharing) {
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
             throw product::OptionConflict(
                 {"prefix-reuse", "host-cache-sharing"},
                 "--no-prefix-reuse cannot be combined with --host-cache-sharing");

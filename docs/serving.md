@@ -2872,7 +2872,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--host-cache-reserve-mib N` | with `--host-cache-mib auto`: host memory left free for what grows after startup (request buffers, the response store, graph instantiation) | `3072` |
 | `--host-cache-max-mib N` | with `--host-cache-mib auto`: the largest budget it may choose, for a host whose memory other processes share | none |
 | `--host-cache-percent N` | with `--host-cache-mib auto`: the largest budget as a percentage (1..100) of the machine's memory (physical, or the lower cgroup limit) | none |
-| `--host-cache-sharing` | every family but Qwen3.5's core: later host images of a conversation share the pages of the prefix an earlier one saved ([Shared pages](#shared-pages)); a Qwen3.5-core model refuses it, since its cache shares KV blocks already | off |
+| `--host-cache-sharing` | every family but Qwen3.5's core and Hy4-Flash: later host images of a conversation share the pages of the prefix an earlier one saved ([Shared pages](#shared-pages)); a Qwen3.5-core model refuses it, since its cache shares KV blocks already, and so does Hy4-Flash, whose images are whole copies; `--no-host-cache-sharing` keeps whole copies everywhere | on for those families |
 | `--max-private-continuations N` | private continuation descriptor capacity | `2 * max-concurrency` |
 | `--max-shared-prefixes N` | Engine-wide shared stable-prefix descriptor capacity | `max(max-concurrency, 7)` |
 | `--max-long-anchors-per-continuation N` | private long-anchor limit per continuation; with `--auto-long-anchors`, `--host-cache-mib` raises it within the state inventory it funds and never lowers it | `2`, `4` with `--auto-long-anchors` |
@@ -3334,19 +3334,19 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
 
 #### Shared pages
 
-Without `--host-cache-sharing` every image is a whole copy, so a conversation whose sequence other
-requests take between its turns keeps its first tokens' KV once a turn. With it an image starts
-with the append-only KV of its whole 1,024-token blocks, block after block, and a later image of
-the same conversation takes the 8 MiB pages that such blocks fill from the earlier image and copies
-only what follows: the new blocks, the part of the last page, and the state that every token
-changes (recurrent state, sliding-window rings, the drafter's). A page goes back to the pool with
-the last image that holds it.
+An image starts with the append-only KV of its whole 1,024-token blocks, block after block, and a
+later image of the same conversation takes the 8 MiB pages that such blocks fill from the earlier
+image and copies only what follows: the new blocks, the part of the last page, and the state that
+every token changes (recurrent state, sliding-window rings, the drafter's). A page goes back to the
+pool with the last image that holds it. With `--no-host-cache-sharing` every image is a whole copy,
+so a conversation whose sequence other requests take between its turns keeps its first tokens' KV
+once a turn.
 
 Two images share a page only where one sequence wrote it, or loaded it from the other image:
 conversations that only start with the same tokens keep their own copies, and after an edited or
 regenerated turn the images share the pages before it. The prefix cache file holds a shared page
 once and shares it again when it is read back; the disk tier's and the slots' files hold whole
-images. Images written with and without the option do not load into each other. A resumed prompt
+images. Images written with and without sharing do not load into each other. A resumed prompt
 continues from the same bytes either way.
 
 Two chats that took turns on one sequence, with a 12 GiB budget on an RTX 3090 (DeepSeek-V4.1
@@ -3361,13 +3361,27 @@ cache file after 18 requests, the later ones also on a branch of one chat.
 | Inkling 2 Mini UD-IQ4_XS | 11.5K | 9.42 GiB | 6.73 GiB | 12.37 GB | 12.59 GB |
 | DeepSeek-V4.1-Flash Coder IQ2_XXS, host experts | 10.8K | 0.25 GiB | 0.24 GiB | 0.49 GB | 0.37 GB |
 
-By the 18th request Gemma 4 and Inkling 2 had dropped images for the budget without the option and
+By the 18th request Gemma 4 and Inkling 2 had dropped images for the budget without sharing and
 none with it. They gain less because their sliding-window rings are not shared, and DeepSeek-V4.1
 because its images are a few pages long. Answers and cached tokens were the same with and without
-the option in every request, also after a restart through the file. The 18 requests took 19.4 s
+sharing in every request, also after a restart through the file. The 18 requests took 19.4 s
 without it and 15.7 s with it on Qwen4-35B-A3B, 12.2 and 11.9 s on Gemma 4, 18.1 and 17.8 s on
 Inkling 2, 100.0 and 100.1 s on DeepSeek-V4.1 (one run each), and 13.1 and 12.7 to 12.8 s on Flint
 (two runs).
+
+Restoring a state block by block takes longer, and saving one that shares its pages far less. Two
+Qwen4-35B-A3B UD-IQ1_S chats of 119K and 228K tokens that took turns on one sequence of an RTX 3090
+(`int8` KV, a 40 GiB budget, one run each way), in each chat's four later turns:
+
+| | 119K tokens, whole copies | 119K, shared | 228K, whole copies | 228K, shared |
+|---|---:|---:|---:|---:|
+| Restore | 60-61 ms | 69-70 ms | 113-114 ms | 130-131 ms |
+| Save | 62 ms | 2.8-3.6 ms | 115-116 ms | 3.2-3.6 ms |
+| Time to first token | 1.36-1.58 s | 0.22 s | 0.42-0.93 s | 0.29-0.30 s |
+
+A chat's first image is a whole copy either way: at 226,560 tokens it took 115 ms as it was and
+144 ms in blocks. Without sharing the time to first token includes pinning host pages for the whole
+copies.
 
 A prompt resumed from an image read back from the disk tier, the prefix cache file or a slot file
 gets the same greedy tokens and log probabilities as one resumed from the image the live server

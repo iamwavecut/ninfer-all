@@ -269,7 +269,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::inkling2::ExecutorOptions executor;
-    executor.image_blocks = options.context_cache.host_cache_sharing;
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
@@ -859,7 +859,7 @@ struct Inkling2Core::Impl {
                                     ? "-logits"
                                     : std::string())
                          : std::string()),
-                cache.host_cache_sharing);
+                cache.host_cache_sharing.value());
             store.configure(
                 context_image_store_options(cache, budget, budget, profile, device,
                                             [executor](std::uint32_t position) {
