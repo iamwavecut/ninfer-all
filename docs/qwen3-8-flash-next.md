@@ -803,8 +803,8 @@ there as it passes, so the experts cross the bus once for both sides
 on any sequence, also when they arrive together, since a prompt that has not started prefilling
 looks for images again at its first step. An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
-BF16 KV; `--host-cache-sharing` keeps the pages of a conversation's earlier tokens once for its
-images ([Shared pages](serving.md#shared-pages)).
+BF16 KV; a conversation's images keep the pages of its earlier tokens once
+([Shared pages](serving.md#shared-pages)).
 The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
 pages of two images of a whole context (within a quarter of the budget) are pinned at startup.
 Once the Engine has had nothing to run for 50 ms, it pins more pages in 64 MiB chunks until the

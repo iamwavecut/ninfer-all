@@ -450,7 +450,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
-    executor.image_blocks             = options.context_cache.host_cache_sharing;
+    executor.image_blocks             = options.context_cache.host_cache_sharing.value();
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
@@ -1562,7 +1562,8 @@ struct Qwen4ExpCore::Impl {
                    (run->cd_reference_first ? "f" : "p");
         }
         return std::string("qwen4_exp-image3-") +
-               (options.context_cache.host_cache_sharing ? "blocks-" : "") + id + loop + "-kv" +
+               (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
+               "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dspine() != nullptr

@@ -64,11 +64,12 @@ bool own_family_artifact(const std::filesystem::path& path) {
 // Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
     if (!own_family_artifact(options.artifact_path)) {
-        if (options.context_cache.host_cache_sharing) {
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
             throw std::invalid_argument(
                 "--host-cache-sharing applies to the families that keep whole state images; "
                 "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
         }
+        options.context_cache.host_cache_sharing = false;
         return options;
     }
     const char* option = nullptr;
@@ -85,6 +86,14 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
+    // A Hy4-Flash image's shared pages can differ from the state they stand for.
+    const bool shares = !runtime::is_hy4_flash_artifact(options.artifact_path);
+    if (!shares && options.context_cache.host_cache_sharing.value_or(false)) {
+        throw std::invalid_argument("--host-cache-sharing does not support Hy4-Flash");
+    }
+    if (!options.context_cache.host_cache_sharing) {
+        options.context_cache.host_cache_sharing = shares;
+    }
     return options;
 }
 

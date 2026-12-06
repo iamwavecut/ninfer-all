@@ -238,7 +238,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::hy4_flash::ExecutorOptions executor;
-    executor.image_blocks = options.context_cache.host_cache_sharing;
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
@@ -629,7 +629,7 @@ struct Hy4FlashCore::Impl {
             auto* executor            = i.executor.get();
             const std::string profile = context_image_profile(
                 "hy4-flash", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
-                executor->image_bytes(1), std::string(), cache.host_cache_sharing);
+                executor->image_bytes(1), std::string(), cache.host_cache_sharing.value());
             store.configure(
                 context_image_store_options(cache, budget, budget, profile, device,
                                             [executor](std::uint32_t position) {

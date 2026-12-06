@@ -254,7 +254,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::gemma4::ExecutorOptions executor;
     // One more position than the Engine admits: scoring puts <bos> in front of a window.
-    executor.image_blocks = options.context_cache.host_cache_sharing;
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context + 1;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
@@ -769,7 +769,7 @@ struct Gemma4Core::Impl {
                 spine_model != nullptr    ? "-dspine" + spine_model->artifact_hex()
                 : dflash_model != nullptr ? "-" + dflash_model->component
                                           : std::string(),
-                cache.host_cache_sharing);
+                cache.host_cache_sharing.value());
             store.configure(
                 context_image_store_options(cache, budget, budget, profile, device,
                                             [executor](std::uint32_t position) {

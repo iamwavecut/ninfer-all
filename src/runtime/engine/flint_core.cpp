@@ -202,7 +202,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::flint::ExecutorOptions executor;
-    executor.image_blocks = options.context_cache.host_cache_sharing;
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
@@ -631,7 +631,7 @@ struct FlintCore::Impl {
                 "flint", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1),
                 spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string(),
-                cache.host_cache_sharing);
+                cache.host_cache_sharing.value());
             store.configure(
                 context_image_store_options(cache, budget, budget, profile, device,
                                             [executor](std::uint32_t position) {
