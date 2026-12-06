@@ -615,8 +615,10 @@ python3.11 -m scripts.pods.attach_dflash2 \
 The drafter keeps its BF16 words; `--matrix-format q8_0` stores its projections as Q8_0 blocks,
 251 MB less in the artifact and on the GPU (0.5 GiB of weights instead of 0.8). Without `--spec`
 the engine still drafts with the MTP block; `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
-drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code without
-thinking and loses on prose.
+drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code; on greedy
+prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prompt, the card and the
+artifact, and it loses on sampled prose and, with device experts, on prompts of 3,965 to 65,130
+tokens ([prompt length](#prompt-length)), so the block keeps the default.
 
 One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a
 context of 8,192, one run per cell: AIME 2026 problem 1
@@ -649,6 +651,34 @@ drafts at floors 0.5 and 0.6 decoded AIME at 353.9-356.1 tok/s, code at 246.4-25
 (greedy prose 113.2-116.1 tok/s). The n-gram lookup (`--lookup-ngram 3`, proposing as many tokens as
 the drafter: `--lookup-draft-tokens 2` or `4`) beside the MTP block or four DFlash2 drafts was
 2-11% slower on AIME and code and within 1.6% on prose.
+
+The release of 2026-12-05 on an RTX 5090 (575 W) and an RTX 3090 (390 W, PCIe 3.0 x16), driver
+615.71.09 with the [P0 memory profile](gpus.md#geforce-memory-clocks), Q8_0 projections, BF16 KV and
+a context of 16,384, `ninfer-serve` with one request at a time, one run per cell, 2026-12-06: the
+code and prose prompts of `scripts/pods/serve_ab.py` without and with thinking, an AIME 2006 problem
+(ordered pairs summing to 1,000 without a zero digit) with thinking, greedy, and the prose prompt at
+the release's sampling (seed 7), up to 512 tokens. Prose ended at 340, 323 and 302 tokens, sampled
+prose at 317, 364 and 254. Automatic drafting is the MTP block's two drafts at the floor 0.5 beside
+the context lookup. Tok/s:
+
+| Card, artifact | Drafts | Code | Prose | Code, thinking | Prose, thinking | AIME, thinking | Sampled prose |
+|---|---|---:|---:|---:|---:|---:|---:|
+| RTX 5090, UD-Q4_K_M | automatic (MTP) | 414.9 | 358.2 | 384.0 | 369.1 | 419.9 | 355.7 |
+| | DFlash2, 4, floor 0.7 | 511.9 | 373.1 | 426.6 | 397.2 | 531.6 | 350.9 |
+| | DFlash2, 6, floor 0.6 | 557.1 | 371.0 | 436.2 | 394.5 | 573.2 | 351.4 |
+| | DFlash2, 7, floor 0.5 | 532.8 | 362.3 | 435.2 | 386.9 | 589.3 | 343.8 |
+| RTX 3090, UD-IQ4_XS | automatic (MTP) | 261.0 | 227.1 | 243.6 | 225.3 | 255.1 | 230.4 |
+| | DFlash2, 4, floor 0.7 | 291.0 | 228.6 | 276.6 | 231.6 | 301.5 | 220.4 |
+| | DFlash2, 6, floor 0.6 | 301.7 | 226.8 | 272.7 | 228.2 | 307.0 | 213.5 |
+| RTX 3090, UD-IQ1_S | automatic (MTP) | 244.0 | 228.4 | 246.2 | 227.4 | 250.7 | 219.1 |
+| | DFlash2, 4, floor 0.7 | 293.6 | 242.7 | 293.0 | 248.5 | 309.2 | 226.1 |
+| | DFlash2, 6, floor 0.6 | 322.8 | 248.5 | 298.4 | 243.9 | 323.1 | 220.3 |
+
+On these short prompts six drafts at the floor 0.6 decoded the greedy workloads 1.04-1.37 times as
+fast as the block on the RTX 5090 and 0.999-1.20 times on the RTX 3090 with UD-IQ4_XS, sampled prose
+0.99 and 0.93 times. The [prompt-length](#prompt-length) runs put four DFlash2 drafts behind the
+block from 3,965 to 65,130 tokens with device experts on all four cards, so the engine keeps the
+block without `--spec`.
 
 A drafter layer's projections that read the same input run as one call, the GGUF ones in shared
 launches of the vector kernel, and the candidate selector keeps each column's best tokens in
