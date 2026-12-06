@@ -5194,6 +5194,13 @@ struct Executor::Impl {
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = rank.workspace->scope();
         run_gguf(m, mixed, ids, weights, shared, banks, *rank.workspace, y, s);
+        // The copier's next copies into the first buffer, which run on the transfer stream, wait
+        // for this call: otherwise they can land before this call's copies, which the compute
+        // stream has not reached yet, and the prefetched call then reads this call's table, whose
+        // unrouted experts have no entry.
+        if (!prefetches.empty()) {
+            CUDA_CHECK(cudaEventRecord(prefetches[rank.rank].buffers[0].free, s));
+        }
         return true;
     }
 
