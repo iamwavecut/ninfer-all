@@ -69,7 +69,10 @@ The release pipeline packages Debian 13 images from prebuilt Linux binaries:
 - `ghcr.io/iamwavecut/ninfer-all:cuda13.4`: CUDA 13.4.3 with `75;80;86;89;120a`, including Blackwell.
 
 Each image carries all listed architectures in one executable. Both support mixed-GPU pipelines
-within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver.
+within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver. The
+images carry the driver application profile that runs NInfer on a GeForce card at its P0 memory
+clock ([GeForce memory clocks](gpus.md#geforce-memory-clocks)); a native build installs it from
+`scripts/nvidia-application-profile.json`.
 The host also needs NVIDIA Container Toolkit. For a CUDA 13 host, first check GPU access:
 
 ```bash

@@ -232,6 +232,7 @@ def main():
         (repo / 'LICENSE', 'LICENSE'),
         (repo / 'docs/release-archive-linux.md', 'README.md'),
         (repo / 'scripts/run.sh', 'run.sh'), (repo / 'scripts/download-model.sh', 'download-model.sh'),
+        (repo / 'scripts/nvidia-application-profile.json', 'nvidia-application-profile.json'),
     ):
         shutil.copy2(source, package / destination)
     # Launch configurations for the published models (docs/recipes.md).
