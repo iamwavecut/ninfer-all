@@ -766,6 +766,10 @@ struct DeepSeekV41Core::Request {
     bool hold_wanted = false;
     bool stop_rewind = false;
     std::optional<std::uint32_t> hold_after;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
     // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
     // token where a banned word's hold begins, and the purpose of the draw that took that token,
     // whose logits the slot's hold_logits keep. The hold takes the slot's held state before a
@@ -2099,6 +2103,17 @@ struct DeepSeekV41Core::Impl {
         finish(request, reason);
     }
 
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
+    }
+
     // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
     // prefix another request stored while it waited (the shared system prompt of requests that
     // arrived together) and starts there. Returns the step's tokens, or nothing when the request
@@ -2727,7 +2742,8 @@ struct DeepSeekV41Core::Impl {
     // of them the policy accepted. The next step feeds the last accepted one (the first when none
     // was, as a single sampled token is fed whatever the policy decides).
     // `committed`: the sequence already holds the state the tokens leave; a speculative round
-    // commits after the policy has decided.
+    // commits after the policy has decided, and a request the policy ends there finishes
+    // after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
                          const Draws& draws) {
@@ -2801,7 +2817,7 @@ struct DeepSeekV41Core::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.hold_wanted = committed && hold.has_value() && !r.words_fed;
@@ -2821,7 +2837,9 @@ struct DeepSeekV41Core::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
@@ -3435,6 +3453,10 @@ struct DeepSeekV41Core::Impl {
             r.position += kept[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
                 if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
             } catch (...) {
