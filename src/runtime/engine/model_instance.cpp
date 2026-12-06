@@ -949,7 +949,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 options.enable_vision
                     ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
                     : 0U;
-            options.context_cache = resolve_auto_host_cache_now(options.context_cache, media_bytes);
+            options.context_cache =
+                resolve_auto_host_cache_now(options.context_cache, media_bytes, device);
             // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no
             // memory to spare has none.
             if (options.context_cache.mode == ContextCacheMode::Legacy &&

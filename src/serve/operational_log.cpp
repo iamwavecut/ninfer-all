@@ -647,9 +647,9 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                       product::format_pretty_bytes(memory.host_kv_capacity_bytes), disk,
                       file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
         if (memory.host_cache_refused_bytes != 0) {
-            logger_->warn("context cache | the host refused to pin {} of the host images' budget, "
+            logger_->warn("context cache | {} of the host images' budget could not be pinned, "
                           "which keeps {}: Windows and WSL2 charge page-locked memory, experts "
-                          "in host memory included, to the GPU's shared memory segment",
+                          "in host memory included, to every GPU's shared memory segment",
                           product::format_pretty_bytes(memory.host_cache_refused_bytes),
                           product::format_pretty_bytes(memory.host_kv_capacity_bytes));
         }
