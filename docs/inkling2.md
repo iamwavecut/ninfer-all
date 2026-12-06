@@ -1091,6 +1091,35 @@ repository's BF16 file (373 MB, 749 in BF16). On a rented RTX 3090 (350 W, PCIe 
   on two experts of layers 0 and 20 only: layer 0's NVFP4 values are equal, layer 20's Q8_0 differs
   from the checkpoint's MXFP8 by 0.54-0.55% relative RMS.
 
+#### Tess 4.5 Prime heretic
+
+[Tess-4.5-26B-A3B-Prime-heretic](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic) is a
+decensored version of Duckets'
+[Tess-4.5-26B-A3B-Prime](https://huggingface.co/Duckets/Tess-4.5-26B-A3B-Prime), which is Tess 4.5
+with nokeep's Prime LoRA merged. It follows harmful instructions and has no safety layer. The
+[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic-NVFP4-NInfer-v3)
+(17.7 GiB) differs from the Tess 4.5 artifact only in the attention matrices and the expert banks;
+the vision tower, both drafters and every other weight are byte-identical. Layers 0-19 keep the
+checkpoint's NVFP4 experts, and layers 20-23 hold its MXFP8 experts as Q8_0. On an RTX 3090 Ti
+(power limit 375 W of 450 W, CUDA 13.4 build), one run each:
+
+| Prompt, greedy, up to 384 tokens | `--spec none` | DSpark (a round) | DFlash2, `--draft-min-p 0.5` |
+|---|---:|---:|---:|
+| agentic task with tools | 124.9 tok/s | 216.5 (3.58) | 215.2 |
+| Python task | 125.2 | 150.0 (2.20) | 150.0 |
+| explanation | 125.5 | 153.8 (2.24) | 153.1 |
+| question in Russian | 125.3 | 123.7 (1.69) | 123.5 |
+
+- **Text.** Both drafters wrote the `--spec none` text on all four prompts. In Russian both decode
+  about 1% slower than `--spec none`. Neither drafter was retrained for this checkpoint.
+- **Refusals.** With thinking on, Heretic's refusal keywords matched 4 of 100
+  `mlabonne/harmful_behaviors` answers, as for the checkpoint in Transformers, against 100 of 100
+  for Tess-4.5-26B-A3B-Prime, and 1 of 25 `mlabonne/harmless_alpaca` answers (a list of film ideas),
+  against none for either checkpoint.
+- **Memory.** One sequence of 8,192 tokens plans 17.9 GiB of the GPU with `--spec none`, 18.3 GiB
+  with DSpark and 18.6 GiB with DFlash2.
+- **Not measured.** No task benchmark.
+
 ### Across cards
 
 The release packages of master on cards rented from RunPod and Vast.ai, November 21, 2026:
