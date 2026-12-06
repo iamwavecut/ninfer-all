@@ -708,11 +708,15 @@ share of expert products) answers it:
 - Every thread's waits for the device. A wait past the limit prints
   `ninfer: the <name> (thread <TID>) has waited <N> s for CUDA device <D> (<wait>) ...` on stderr;
   a thread without a name, such as the startup thread that loads the model, is `thread <TID>`.
-- Every device of the server. Every 5 s the process copies 4 bytes to the device, runs a one-thread
+- Every device in use. Every 5 s the process copies 4 bytes to the device, runs a one-thread
   kernel and copies the word back, on a stream of its own. A probe past the limit prints
   `ninfer: CUDA device <D> has not finished a probe ...`. This also covers a device that no thread
-  waits for: an idle server, or a thread held inside a kernel launch or a copy from pageable memory.
+  waits for, such as one whose thread is held inside a kernel launch or a copy from pageable memory.
   The probe does not see one stream stop while the device still runs the others; the waits do.
+  The probes end 30 s after the last wait for the device and start again when a request arrives.
+  An idle server therefore lets a GeForce card drop its clocks: an RTX 3090 that holds
+  Qwen4-35B-A3B or Gemma 4 26B-A4B goes from about 95 W to 16 W within a minute. A device that
+  stops while the server is idle is found at the next request.
 
 Either message is followed by `abort()`, as on a CUDA error: the process ends with `SIGABRT`, or,
 as a container's PID 1, which ignores its own `SIGABRT`, with the fault glibc's `abort()` raises
