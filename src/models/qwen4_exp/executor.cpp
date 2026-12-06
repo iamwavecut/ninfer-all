@@ -1215,6 +1215,9 @@ struct Executor::Impl {
     // stream_slots pages of 4 positions on the device, from which calls of at most stream_width
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident.
     std::uint32_t stream_slots = 0, stream_width = 0;
+    // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
+    // scores every query of a call at once.
+    std::size_t select_key_bytes = 0;
     std::uint32_t max_logit_rows = 0;
     // A verification takes at most kMaximumSpeculativeRows sequences; more decode in plain steps.
     [[nodiscard]] std::uint32_t speculative_rows() const noexcept {
@@ -1558,7 +1561,26 @@ struct Executor::Impl {
             RankBinding bind(device, 0);
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (whole * options.sequences > free / 2) { stream_kv(kDefaultKvResidentPositions); }
+            // The indexer's device memory that grows with the context: every attention state's
+            // pooled keys and a prompt chunk's scores of every pooled block. Where it would take
+            // more than half the free memory and a drafter runs (A3B's 917,504 positions on a 24 GB
+            // card; 786,432 fit as they are), half as many positions, and the indexer's scores at
+            // most those of a 1,024-token prompt chunk at 262,144 positions, leave room for the
+            // drafter beside the workspace.
+            std::uint64_t states = mtp ? 1 : 0;
+            for (const LayerPlan& plan : layers) { states += plan.qsa ? 1 : 0; }
+            const std::uint64_t indexer =
+                states * options.sequences * config.indexer_head_dim * pooled_slots * 4 +
+                ops::qsa_indexer_select_workspace_bytes(
+                    static_cast<std::int32_t>(options.prefill_chunk),
+                    static_cast<std::int32_t>(pooled_slots));
+            const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
+            const std::uint64_t kv = whole * options.sequences;
+            if (kv > free / 2) {
+                stream_kv(short_of_memory ? kDefaultKvResidentPositions / 2
+                                          : kDefaultKvResidentPositions);
+            }
+            if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
         }
         plan_vision();
         allocate_ranks();
@@ -2500,7 +2522,7 @@ struct Executor::Impl {
                      projection_workspace(plan.qsa->output, t)});
                 bytes = std::max({bytes,
                                   ops::qsa_indexer_select_workspace_bytes(
-                                      t, static_cast<std::int32_t>(pooled_slots)),
+                                      t, static_cast<std::int32_t>(pooled_slots), select_key_bytes),
                                   ops::sparse_softmax_attention_workspace_bytes(t)});
             }
             if (plan.ple) {
@@ -4950,7 +4972,7 @@ struct Executor::Impl {
         {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, yarn, pooled, ws,
-                                    selected, counts, s);
+                                    selected, counts, s, select_key_bytes);
         }
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);

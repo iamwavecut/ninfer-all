@@ -58,15 +58,20 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         Tensor& pooled, Tensor& tail, cudaStream_t stream);
 
-// The workspace of any qsa_indexer_select call of at most `tokens` queries over `capacity` blocks.
+// The workspace of any qsa_indexer_select call of at most `tokens` queries over `capacity` blocks
+// with the same `key_bytes`.
 [[nodiscard]] std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens,
-                                                             std::int32_t capacity);
+                                                             std::int32_t capacity,
+                                                             std::size_t key_bytes = 0);
 
 // Writes each query's selected blocks in increasing order into `selected` I32 [512, tokens] and
-// their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens.
+// their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. Each
+// query's block scores take four bytes a block of the workspace; a call whose scores would take
+// more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256)
+// within it, with the same selections.
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream);
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0);
 
 } // namespace ninfer::ops
