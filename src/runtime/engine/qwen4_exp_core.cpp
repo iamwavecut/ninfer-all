@@ -789,6 +789,10 @@ struct Qwen4ExpCore::Request {
     bool hold_wanted = false;
     bool stop_rewind = false;
     std::optional<std::uint32_t> commit_tokens;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
     // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
     // token where a banned word's hold begins, and the purpose of the draw that took that token,
     // whose logits the slot's hold_logits keep. The hold takes the slot's hold snapshot before a
@@ -2221,6 +2225,17 @@ struct Qwen4ExpCore::Impl {
         finish(request, reason);
     }
 
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
+    }
+
     // Readies the request's next prompt step: a cancelled request finishes; a prompt admitted with
     // nothing to resume may find a prefix another request stored while it waited (the shared state
     // of reads that arrived together) and starts there; a branched read past its prompt runs its
@@ -2938,7 +2953,8 @@ struct Qwen4ExpCore::Impl {
     // was, as a single sampled token is fed whatever the policy decides), or the accepted ones
     // from the token that begins a stop string's match.
     // `committed`: the sequence already holds the state the tokens leave; a speculative round
-    // commits after the policy has decided, the tokens Request::commit_tokens names when set.
+    // commits after the policy has decided, the tokens Request::commit_tokens names when set;
+    // a request the policy ends there finishes after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
                          const Draws& draws) {
@@ -3017,7 +3033,7 @@ struct Qwen4ExpCore::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.hold_wanted = hold.has_value() && !r.words_fed;
@@ -3039,7 +3055,9 @@ struct Qwen4ExpCore::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
@@ -3680,6 +3698,10 @@ struct Qwen4ExpCore::Impl {
             r.position += committed[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
                 if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
             } catch (...) {
