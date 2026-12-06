@@ -2733,7 +2733,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--kv-headroom-mib N` | device memory in MiB that `--kv-capacity auto` leaves free after sizing the KV pool; requires `auto`. `--vram-headroom-mib` is accepted as an alias | `1024` |
 | `--kv-host-mib N\|auto` | Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pinned host memory that the GPU reads in place, exact but slower for the part of a context there ([KV host tier](cli.md#kv-host-tier)); `auto` sizes it for every request to reach `--max-context` | `0` (off) |
 | `--max-concurrency N\|auto` | maximum admitted requests, `1..64`; `auto` admits as many as fit once the weights are loaded, each with its recurrent state and one `--max-context` KV window (with an explicit `--kv-capacity`, as many as its pages hold whole windows), and logs the count with each request's state and KV. With `--spec mtp` up to 64: a round of more than 8 requests decodes without drafts (a Qwen3.5-core model runs MTP over each request's new token, so it keeps pace) and drafting resumes once 8 or fewer remain; with a block drafter (`dflash`, `dflash2`, `dspark`, `dspine`), at most 8 (`auto` stops there); Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next refuse `auto` | `1` |
-| `--max-pending-requests N` | additional requests allowed to wait for admission | `max(16, --max-concurrency)` |
+| `--max-pending-requests N` | additional requests allowed to wait for admission; `0` allows no extra admissions beyond `--max-concurrency` (the capacity becomes exactly `max_concurrency`, so the next eligible request is rejected at once with 429 / `server_overloaded` when full) | `max(16, --max-concurrency)` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` |
 | `--recover-invariant-failures` | a broken internal invariant in the Engine worker fails the active and materializing requests and leaves the waiting ones queued, as recovery from out of memory does, instead of failing the Engine; eight consecutive recoveries without a completed unit still fail it | off |
 | `--prefill-chunk N` | text-prefill chunk; with an `int8` or `rk*` KV cache a Qwen3.5-core model runs the nearby multiple of 128 that best fills the GPU's prompt-attention waves, up to 256 tokens more (see [device profiles](device-profiles.md)) | `1024`; `4096` for native MoE experts in host memory or files; `2048` for Qwen3.8-Flash-Next with `--tensor-parallel` when every device has room ([prompt pieces](maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next)); `2048` for DeepSeek-V4.1, which takes at most `4096` and a narrower chunk where the card lacks room ([its prompt chunks](deepseek-v41.md#prompt-spans)) |
@@ -3386,7 +3386,17 @@ CPU/media preparation and completed model results whose response has not yet bee
 capacity returns HTTP 429 with code `server_overloaded`. Token-count requests (Anthropic
 `count_tokens`, Responses `input_tokens`) run the same preparation without generating; a separate
 capacity of the same size bounds how many run at once, and beyond it they are rejected as
-overloaded, as generation requests are. The absolute
+overloaded, as generation requests are. The absolute `--pending-timeout-ms` deadline starts before
+preparation, covers media acquisition and Engine FIFO waiting, and returns HTTP 503 with code
+`request_queue_timeout` if admission does not occur in time. Setting `--max-pending-requests 0`
+collapses both capacities to exactly `--max-concurrency`: it admits that many and immediately
+rejects the next eligible request with 429 / `server_overloaded`, so a saturated engine never
+accepts a request that would wait in its queue. An omitted flag is unchanged (the
+`max(16, --max-concurrency)` default) and a positive value is unchanged. There is no admission ETA
+or unbounded overflow queue. Because there is no preemption, a queued request waits out the
+generations ahead of it, so the deadline has to be scaled to the longest response the deployment
+allows rather than to a connection timeout: at C1 on an RTX 3090 a single 6,500-token response
+occupies the engine for about 106 seconds. The 600,000 ms default admits a
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
 waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
 There is no admission ETA or unbounded overflow queue. Because there is no preemption, a queued
