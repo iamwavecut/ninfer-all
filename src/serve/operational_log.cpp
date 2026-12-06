@@ -642,9 +642,10 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                                                        : (std::uint64_t(64) << 30)) +
                       (cache.disk_kv_restore ? ", restores)" : ", write-only)");
         const auto& file = cache.hybrid.persistent_file;
-        logger_->info("context cache | host images {} | disk tier {} | prefix cache file {} | "
+        logger_->info("context cache | host images {}{} | disk tier {} | prefix cache file {} | "
                       "slots {}",
-                      product::format_pretty_bytes(memory.host_kv_capacity_bytes), disk,
+                      product::format_pretty_bytes(memory.host_kv_capacity_bytes),
+                      cache.host_cache_sharing ? ", shared pages" : "", disk,
                       file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
         if (memory.host_cache_refused_bytes != 0) {
             logger_->warn("context cache | {} of the host images' budget could not be pinned, "

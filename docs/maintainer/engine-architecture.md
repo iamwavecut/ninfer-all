@@ -62,8 +62,10 @@ Engine core（`runtime/engine/gemma4_core`、`flint_core`、`deepseek_v41_core`�
 以各自的方言共享 Qwen3.5 的 Frontend，只在一个 GPU 上运行。
 这五个 Engine core 的上下文缓存共用 `runtime/engine/context_image_store.h`：序列整体状态在 pinned
 host 内存中的 image、磁盘层、prefix cache 文件和长消息内的 checkpoint，executor 只提供
-`image_bytes`、`save_image`、`load_image`；会话 slot 的保存、恢复与清除在
-`runtime/engine/session_slots.h`，由 worker 在两步之间执行。
+`image_bytes`、`save_image`、`load_image`，以及 `--host-cache-sharing` 下的 `image_stable_bytes` 与
+`take_image_floor`：image 以整块（1024 个位置）的只追加缓存开头，同一序列状态的后续 image 共用这些
+host 页，共用依据状态的来源（`ContextImageStore::Lineage`），从不依据相同的 token；会话 slot 的保存、恢复与
+清除在 `runtime/engine/session_slots.h`，由 worker 在两步之间执行。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定

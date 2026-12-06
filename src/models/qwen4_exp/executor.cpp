@@ -7,6 +7,7 @@
 #include "core/device_wait.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_worker_pool.h"
+#include "core/image_blocks.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_view.h"
@@ -1105,6 +1106,7 @@ struct Executor::Impl {
     std::vector<Segment> segments;
     std::vector<RankState> ranks;
     std::vector<SequenceState> sequences;
+    ImageFloors image_floors;
     // A layer's index in its rank's Gated DeltaNet pool, and in its rank's indexer records.
     std::vector<std::uint32_t> gdn_local, qsa_local;
     // MTP speculative decoding (options.draft_tokens > 0). The MTP layer's index in the per-layer
@@ -3138,6 +3140,7 @@ struct Executor::Impl {
     void allocate_sequences() {
         const std::uint64_t width = std::uint64_t(config.hc_count) * config.hidden_size;
         allocate_gdn_pools();
+        image_floors.assign(options.sequences);
         // One rank's state of layer i for sequence s.
         const auto layer_state = [&](const LayerPlan& plan, std::size_t i, std::uint32_t s) {
             RankBinding bind(device, plan.rank);
@@ -4017,6 +4020,7 @@ struct Executor::Impl {
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
         sequence.position = 0;
+        image_floors.lower(s, 0);
         sequence.context  = ngram.order != 0
                                 ? NgramContext::sequence_start(ngram, config.eos_token_id)
                                 : NgramContext{};
@@ -9075,6 +9079,7 @@ struct Executor::Impl {
         copy_state(sequence, const_cast<SequenceSnapshot&>(from), false);
         sequence.position = from.position;
         sequence.context  = from.context;
+        image_floors.lower(s, from.position);
         // A snapshot taken before the drafter followed the sequence leaves it behind.
         sequence.drafter_follows =
             ((mtp && !from.mtp.empty()) || (drafter && from.ring.bytes != 0)) &&
@@ -9094,24 +9099,61 @@ struct Executor::Impl {
         std::size_t rank  = 0;
     };
 
-    // A sequence image's regions at `position`, in the image's byte order: each layer's recurrent
-    // state (taken from `at` when given), its KV pages and pooled keys of the positions before
-    // `position`, then the MTP block's. Positions past `position` in its last page and pooled
-    // block come along; the sequence rewrites them before it reads them.
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        static_assert(kImageBlockTokens % kPagedKVPageSize == 0);
+        if (!options.image_blocks || kImageBlockTokens % config.indexer_compress_ratio != 0) {
+            return 0;
+        }
+        return whole_image_blocks(position);
+    }
+
+    // A sparse-attention state's KV pages and pooled keys of the positions [begin, end), `begin`
+    // the start of a block.
+    void attention_regions(const LayerState& state, std::size_t rank, std::uint32_t begin,
+                           std::uint32_t end, std::vector<ImageRegion>& out) const {
+        const std::uint64_t page = begin / kPagedKVPageSize;
+        const std::uint64_t used =
+            (std::uint64_t(end) + kPagedKVPageSize - 1) / kPagedKVPageSize - page;
+        for (const KvPlane& plane : state.kv) {
+            if (plane.p == nullptr) { continue; }
+            const std::uint64_t page_bytes = plane.bytes / pages;
+            out.push_back({static_cast<std::byte*>(plane.p) + page_bytes * page,
+                           std::size_t(page_bytes * used), rank});
+        }
+        const std::uint32_t ratio = config.indexer_compress_ratio;
+        const std::size_t key     = std::size_t(config.indexer_head_dim) * 4;
+        out.push_back({static_cast<std::byte*>(state.pooled.p) + key * (begin / ratio),
+                       key * (end / ratio - begin / ratio), rank});
+    }
+
+    // One block of every sparse-attention layer's and the MTP block's.
+    void block_regions(const SequenceState& sequence, std::uint32_t block,
+                       std::vector<ImageRegion>& out) const {
+        const std::uint32_t begin = block * kImageBlockTokens, end = begin + kImageBlockTokens;
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i,
+                      [&](std::size_t r, const LayerPlan& plan, const LayerState& state) {
+                          if (plan.qsa) { attention_regions(state, r, begin, end, out); }
+                      });
+        }
+        if (mtp) { attention_regions(sequence.mtp, model.head_rank(), begin, end, out); }
+    }
+
+    // A sequence image's regions at `position`, in the image's byte order: its first `blocks`
+    // blocks, then each layer's recurrent state (taken from `at` when given) and the KV pages and
+    // pooled keys of its positions past them, then the MTP block's. Positions past `position` in
+    // its last page and pooled block come along; the sequence rewrites them before it reads them.
     [[nodiscard]] std::vector<ImageRegion> image_regions(const SequenceState& sequence,
                                                          const SequenceSnapshot* at,
-                                                         std::uint32_t position) const {
+                                                         std::uint32_t position,
+                                                         std::uint32_t blocks) const {
         std::vector<ImageRegion> out;
-        const std::uint64_t used =
-            (std::uint64_t(position) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        const std::uint64_t blocks = position / config.indexer_compress_ratio;
-        const auto attention       = [&](const LayerState& state, std::size_t rank) {
-            for (const KvPlane& plane : state.kv) {
-                if (plane.p == nullptr) { continue; }
-                out.push_back({plane.p, std::size_t(plane.bytes / pages * used), rank});
-            }
-            out.push_back(
-                {state.pooled.p, std::size_t(config.indexer_head_dim) * 4 * blocks, rank});
+        for (std::uint32_t block = 0; block < blocks; ++block) {
+            block_regions(sequence, block, out);
+        }
+        const auto attention = [&](const LayerState& state, std::size_t rank) {
+            attention_regions(state, rank, blocks * kImageBlockTokens, position, out);
         };
         std::size_t kept = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -9170,28 +9212,42 @@ struct Executor::Impl {
     }
 
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        return region_bytes(image_regions(sequences.front(), nullptr, position, 0));
+    }
+
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const {
+        const std::uint32_t blocks = image_blocks(position);
+        if (blocks == 0) { return 0; }
+        std::vector<ImageRegion> block;
+        block_regions(sequences.front(), 0, block);
+        return region_bytes(block) * blocks;
+    }
+
+    [[nodiscard]] static std::uint64_t region_bytes(const std::vector<ImageRegion>& regions) {
         std::uint64_t bytes = 0;
-        for (const ImageRegion& region : image_regions(sequences.front(), nullptr, position)) {
-            bytes += region.bytes;
-        }
+        for (const ImageRegion& region : regions) { bytes += region.bytes; }
         return bytes;
     }
 
-    // Copies between a sequence image's regions and host pages (to the host when `save`) on the
-    // regions' streams, and waits for the copies. The image runs through the pages in order, each
-    // holding `page_bytes` of it.
+    // Copies between a sequence image's regions and host pages (to the host when `save`), from
+    // page `first_page` on, on the regions' streams, and waits for the copies. The image runs
+    // through the pages in order, each holding `page_bytes` of it.
     void copy_image(const std::vector<ImageRegion>& regions, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save) {
-        std::uint64_t total = 0;
-        for (const ImageRegion& region : regions) { total += region.bytes; }
+                    std::size_t page_bytes, bool save, std::size_t first_page = 0) {
+        const std::uint64_t total = region_bytes(regions);
         if (page_bytes == 0 || pages.size() < (total + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("qwen4_exp image: the pages do not hold the image");
         }
-        std::uint64_t at = 0;
+        const std::uint64_t begin = std::uint64_t(first_page) * page_bytes;
+        std::uint64_t at          = 0;
         for (const ImageRegion& region : regions) {
+            const auto held = static_cast<std::size_t>(
+                std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
+            at += held;
+            if (held == region.bytes) { continue; }
             RankBinding bind(device, region.rank);
-            auto* device_bytes = static_cast<std::byte*>(region.device);
-            for (std::size_t left = region.bytes; left > 0;) {
+            auto* device_bytes = static_cast<std::byte*>(region.device) + held;
+            for (std::size_t left = region.bytes - held; left > 0;) {
                 const std::size_t in_page = std::min<std::size_t>(left, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
                 CUDA_CHECK(cudaMemcpyAsync(save ? static_cast<void*>(host) : device_bytes,
@@ -9209,14 +9265,16 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t s, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const SequenceState& sequence = sequences.at(s);
         if (at != nullptr && (at->layers.size() != state_count() || (mtp && at->mtp.size() != 2) ||
                               (drafter && at->ring.bytes == 0))) {
             throw std::invalid_argument("qwen4_exp image: the snapshot holds no state");
         }
         const std::uint32_t position = at != nullptr ? at->position : sequence.position;
-        copy_image(image_regions(sequence, at, position), pages, page_bytes, true);
+        copy_image(image_regions(sequence, at, position, image_blocks(position)), pages,
+                   page_bytes, true, first_page);
         return SequenceImage{.position = position,
                              .context  = at != nullptr ? at->context : sequence.context,
                              .drafter_follows = (mtp || drafter) &&
@@ -9231,9 +9289,11 @@ struct Executor::Impl {
         if (image.position > options.max_context) {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
         }
-        copy_image(image_regions(sequence, nullptr, image.position), pages, page_bytes, false);
+        copy_image(image_regions(sequence, nullptr, image.position, image_blocks(image.position)),
+                   pages, page_bytes, false);
         forget_streamed_kv(sequence);
         sequence.position    = image.position;
+        image_floors.loaded(s);
         sequence.context     = image.context;
         sequence.drafter_follows = (mtp || drafter) && image.drafter_follows;
         set_loop_cd(s, !image.loop_cd_off);
@@ -9418,9 +9478,18 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
     return impl_->image_bytes(position);
 }
 
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->image_stable_bytes(position);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
+}
+
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,

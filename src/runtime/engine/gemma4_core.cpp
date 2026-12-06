@@ -254,6 +254,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::gemma4::ExecutorOptions executor;
     // One more position than the Engine admits: scoring puts <bos> in front of a window.
+    executor.image_blocks = options.context_cache.host_cache_sharing;
     executor.max_context   = options.max_context + 1;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
@@ -676,6 +677,8 @@ struct Gemma4Core::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::gemma4::SequenceImage>;
     Store store;
+    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
     // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
@@ -765,11 +768,17 @@ struct Gemma4Core::Impl {
                 executor->image_bytes(1),
                 spine_model != nullptr    ? "-dspine" + spine_model->artifact_hex()
                 : dflash_model != nullptr ? "-" + dflash_model->component
-                                          : std::string());
+                                          : std::string(),
+                cache.host_cache_sharing);
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device), profile,
+                context_image_store_options(cache, budget, budget, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
+            lineages.resize(slots.size());
             host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
@@ -1345,10 +1354,11 @@ struct Gemma4Core::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, media, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, media, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1378,7 +1388,7 @@ struct Gemma4Core::Impl {
                         const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, media,
+            tokens, media, lineages[s],
             [&](const models::gemma4::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }

@@ -238,6 +238,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::hy4_flash::ExecutorOptions executor;
+    executor.image_blocks = options.context_cache.host_cache_sharing;
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
@@ -557,6 +558,8 @@ struct Hy4FlashCore::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::hy4_flash::SequenceImage>;
     Store store;
+    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
     // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
@@ -626,11 +629,16 @@ struct Hy4FlashCore::Impl {
             auto* executor            = i.executor.get();
             const std::string profile = context_image_profile(
                 "hy4-flash", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
-                executor->image_bytes(1), std::string());
+                executor->image_bytes(1), std::string(), cache.host_cache_sharing);
             store.configure(
-                context_image_store_options(cache, budget, budget, profile, device), profile,
+                context_image_store_options(cache, budget, budget, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
+            lineages.resize(slots.size());
             host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
@@ -1170,10 +1178,11 @@ struct Hy4FlashCore::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, std::vector<ContextMediaMark>{}, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, std::vector<ContextMediaMark>{}, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1201,7 +1210,7 @@ struct Hy4FlashCore::Impl {
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, std::span<const ContextMediaMark>{},
+            tokens, std::span<const ContextMediaMark>{}, lineages[s],
             [&](const models::hy4_flash::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
