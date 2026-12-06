@@ -9,6 +9,7 @@
 
 #include "../../common/device_tier.h"
 #include "../../common/fixed_point.cuh"
+#include "../../common/sm89_unlock_lt.h"
 
 #include "ggml-cuda/dequantize.cuh"
 
@@ -1846,6 +1847,9 @@ void dequantized_product(GgmlType type, const void* weight, std::int64_t row_byt
         const int count = std::min(pass, rows - first);
         dequantize_rows(type, static_cast<const char*>(weight) + first * row_bytes, row_bytes, k,
                         nullptr, count, rows_bf16, k, stream);
+        if (ninfer::ops::detail::sm89_unlock::try_projection(
+                x, rows_bf16, out + first, columns, count, k,
+                static_cast<int>(out_column_stride), CUDA_R_32F, stream)) { continue; }
         const cublasStatus_t status = cublasGemmEx(
             blas, CUBLAS_OP_T, CUBLAS_OP_N, count, columns, k, &alpha, rows_bf16, CUDA_R_16BF, k,
             x, CUDA_R_16BF, k, &beta, out + first, CUDA_R_32F,
