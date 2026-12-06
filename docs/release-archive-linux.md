@@ -54,6 +54,14 @@ images. Keep `backends/` and `help/` beside the executables when moving the inst
 `--help` and `--version` work without a driver. NVIDIA libraries remain subject to the
 `NVIDIA-CUDA-EULA.txt` in their backend directory, separately from NInfer's Apache-2.0 licence.
 
+On a GeForce card, `nvidia-application-profile.json` lets NInfer's processes run at the card's P0
+memory clock instead of P2
+([GeForce memory clocks](https://github.com/iamwavecut/ninfer-all/blob/master/docs/gpus.md#geforce-memory-clocks)):
+
+```bash
+sudo install -D -m 644 nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
+```
+
 ## Media libraries
 
 The runtime contains FFmpeg and dav1d, built from their release archives with only the decoders of

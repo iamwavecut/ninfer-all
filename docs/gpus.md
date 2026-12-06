@@ -53,6 +53,27 @@ Measured, one request; context in tokens is the largest `--max-context` the serv
 Gemma 4 26B-A4B does not fit 12 GB, the 31B does not fit 16 GB, and IQ3_S does not fit 11 GB: their
 weights alone are larger.
 
+## GeForce memory clocks
+
+The Linux driver keeps a CUDA process on a GeForce card at its P2 memory clock unless an
+application profile sets `0x166c5e` (CudaNoStablePerfLimit) to 0 for it. The Docker images install
+that profile for NInfer's executables as `/etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer`;
+the driver reads it from the container's file system. For a native installation, copy
+`nvidia-application-profile.json` (`scripts/` in the source tree, the top directory of a release
+archive) to the same place, or for one user to `~/.nv/nvidia-application-profiles-rc.d/50-ninfer`.
+The driver reads the file when a process starts; nothing else changes.
+
+```bash
+sudo install -D -m 644 nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
+```
+
+With driver 615.71.09 the profile moved an RTX 5090 (575 W) from 13,801 to 14,001 MHz (P0) and an
+RTX 3090 (390 W) from 9,501 to 9,751 MHz. Decoding Qwen4-35B-A3B UD-Q4_K_M on the RTX 5090, one run
+each with and without: 264.3 instead of 262.1 tok/s without drafts, 408.9 instead of 407.7 with
+MTP, 545.7 instead of 538.8 with DFlash2 (+0.3% to +1.7% over six runs of a two-turn chat). On the
+RTX 3090, UD-IQ1_S without drafts, 2,048 tokens, three alternating pairs: 185.5 instead of
+184.1 tok/s on average, from -0.6% to +1.6% a pair. The written tokens do not change.
+
 ## Cards
 
 Desktop, workstation and data-center cards with 8 GB or more; a laptop GPU is listed only when the
