@@ -240,10 +240,6 @@ def interop_main(binary):
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(interop_main(sys.argv[1]))
-
-
 def test_narrow_fp8_rows_are_written_in_large_chunks():
     """Rows of the n-gram table's width quantize 16384 at a time whatever --rows-per-chunk says,
     and give the same bytes as one call over every row."""
@@ -278,3 +274,7 @@ def test_narrow_fp8_rows_are_written_in_large_chunks():
     whole = quantize_bf16_rows(data, scale_dtype=torch.float16)
     assert torch.equal(torch.cat(codes), whole.codes)
     assert torch.equal(torch.cat(scales).view(torch.int16), whole.scales.view(torch.int16))
+
+
+if __name__ == "__main__":
+    raise SystemExit(interop_main(sys.argv[1]))
