@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -149,6 +150,71 @@ void check_pin_ahead() {
     check(store.host_used() == 8 * kPage && store.host_pinned() == 21 * kPage &&
               !store.pins_ahead(),
           "stored images take the pinned pages");
+}
+
+// Where the platform reports what shared GPU memory can still lock (Windows and WSL2), the store
+// pins only what leaves 1 GiB of it for the process's later pins, and its budget keeps only what
+// it could pin.
+void check_pinnable_room() {
+    constexpr std::uint64_t kKept = std::uint64_t(1) << 30;
+    const auto a = prompt(100), b = prompt(200);
+    std::uint64_t segment = 0; // what shared GPU memory can lock beside the store's pins
+    const auto configure_with_room = [&](Store& store, std::uint64_t budget_pages) {
+        ContextImageStoreOptions options;
+        options.host_budget  = budget_pages * kPage;
+        options.host_reserve = 4 * kPage;
+        options.pinnable     = [&segment, held = &store] {
+            return std::optional<std::uint64_t>(segment - held->host_pinned());
+        };
+        store.configure(options, "test-image2-profile", image_bytes, {});
+        return store.pin_reserve();
+    };
+    {
+        // Room for six pages: the reserve pins, the budget keeps two pages past it, idle pinning
+        // stops there, and two images share six pages.
+        Store store;
+        segment                 = kKept + 6 * kPage;
+        const std::uint64_t cut = configure_with_room(store, 21);
+        int chunks              = 0;
+        while (store.pins_ahead() && chunks < 10) {
+            store.pin_ahead();
+            ++chunks;
+        }
+        check(cut == 15 * kPage && store.host_budget() == 6 * kPage,
+              "the budget keeps what shared GPU memory has room for");
+        check(chunks == 1 && store.host_pinned() == 6 * kPage, "idle pinning stops at the room");
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1));
+        check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, save(200, 2)).has_value() &&
+                  !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
+                  store.host_pinned() == 6 * kPage,
+              "images share the pages that pinned");
+    }
+    {
+        // The room goes after startup: idle pinning pins nothing more, and the budget shrinks to
+        // the reserve, which an image then takes.
+        Store store;
+        segment = kKept + 64 * kPage;
+        check(configure_with_room(store, 21) == 0 && store.host_budget() == 21 * kPage,
+              "a budget with room keeps all of it");
+        segment = kKept + 4 * kPage;
+        store.pin_ahead();
+        check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
+                  !store.pins_ahead(),
+              "idle pinning without room shrinks the budget to the pinned pages");
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1)).has_value() &&
+                  loads(store, a, 100, 1),
+              "an image takes the pinned pages");
+    }
+    {
+        // Room for three pages: the reserve pins three, and a four-page image does not fit.
+        Store store;
+        segment = kKept + 3 * kPage;
+        check(configure_with_room(store, 21) == 18 * kPage && store.host_budget() == 3 * kPage &&
+                  store.host_pinned() == 3 * kPage,
+              "the reserve pins what has room");
+        check(!store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, save(100, 1)).has_value(),
+              "an image larger than the pinned pages is not stored");
+    }
 }
 
 void check_disk_tier(const std::filesystem::path& root) {
@@ -421,6 +487,7 @@ int main() {
         check_steps();
         check_host_budget();
         check_pin_ahead();
+        check_pinnable_room();
         check_disk_tier(root);
         check_records(root);
         check_cache_file(root);

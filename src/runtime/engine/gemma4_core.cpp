@@ -672,6 +672,8 @@ struct Gemma4Core::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::gemma4::SequenceImage>;
     Store store;
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
+    std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
     // --prefix-cache-file: the store written at a clean stop and read at startup.
@@ -747,7 +749,8 @@ struct Gemma4Core::Impl {
             const ContextCacheOptions sized  = resolve_auto_host_cache_now(
                 cache, options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                    options.media_live_bytes
-                                             : 0U);
+                                             : 0U,
+                device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -760,10 +763,10 @@ struct Gemma4Core::Impl {
                 : dflash_model != nullptr ? "-" + dflash_model->component
                                           : std::string());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile), profile,
+                context_image_store_options(cache, budget, budget, profile, device), profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
-            store.pin_reserve();
+            host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
             cache_save     = cache.hybrid.persistent_save;
@@ -3635,7 +3638,8 @@ MemorySummary Gemma4Core::memory_summary() const {
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
     out.kv_cache    = impl_->instance.executor->options().kv_cache;
-    out.host_kv_capacity_bytes = impl_->store.host_budget();
+    out.host_kv_capacity_bytes   = impl_->store.host_budget();
+    out.host_cache_refused_bytes = impl_->host_refused;
     {
         std::lock_guard lock(impl_->stats_mutex);
         out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;
