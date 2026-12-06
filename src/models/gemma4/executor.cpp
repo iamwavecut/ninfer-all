@@ -73,7 +73,7 @@ Weight matrix(const Model& model, std::initializer_list<WeightId> ids) {
 }
 
 // The matrices of `ids`: one when they are rows of one stored parent, else each on its own (a
-// mixed-format GGUF stores a block's Q, K and V in different formats).
+// mixed-format GGUF stores a block's Q, K and V, or its MLP's gate and up, in different formats).
 std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId> ids) {
     std::vector<ops::WeightInput> inputs;
     for (const WeightId id : ids) { inputs.push_back(model.input(id)); }
@@ -122,7 +122,8 @@ struct LayerPlan {
     bool full    = false;
     int head_dim = 0, kv_heads = 0, qkv_rows = 0;
     std::vector<Weight> qkv; // one [Q; K (; V)] parent, or the parts of a mixed-format block
-    Weight output, gate_up, down;
+    std::vector<Weight> gate_up; // one [gate; up] parent, or gate and up of different formats
+    Weight output, down;
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr, *layer_scalar = nullptr, *q_norm = nullptr,
                 *k_norm = nullptr;
@@ -171,7 +172,8 @@ std::size_t plane_row_bytes(KvPlane plane, int head_dim) {
 struct DraftLayer {
     bool full = false;
     int head_dim = 0, target = 0;
-    Weight query, output, gate_up, down;
+    Weight query, output, down;
+    std::vector<Weight> gate_up; // as LayerPlan's
     const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
                 *post_ffn_norm = nullptr, *layer_scalar = nullptr, *q_norm = nullptr;
 };
@@ -489,7 +491,7 @@ struct Executor::Impl {
             p.qkv_rows = 0;
             for (const Weight& part : p.qkv) { p.qkv_rows += part.n; }
             p.output   = matrix(model, {lw.attention.output});
-            p.gate_up  = matrix(model, {lw.mlp_gate, lw.mlp_up});
+            p.gate_up  = matrices(model, {lw.mlp_gate, lw.mlp_up});
             p.down     = matrix(model, {lw.mlp_down});
             p.input_norm          = fp32(model, lw.input_norm, hidden);
             p.post_attention_norm = fp32(model, lw.post_attention_norm, hidden);
@@ -498,13 +500,11 @@ struct Executor::Impl {
             p.layer_scalar        = fp32(model, lw.layer_scalar, 1);
             p.q_norm              = fp32(model, lw.attention.query_norm, p.head_dim);
             p.k_norm              = fp32(model, lw.attention.key_norm, p.head_dim);
-            for (const Weight* m : {&p.output, &p.gate_up, &p.down}) {
+            std::vector<const Weight*> block{&p.output, &p.down};
+            for (const Weight& m : p.qkv) { block.push_back(&m); }
+            for (const Weight& m : p.gate_up) { block.push_back(&m); }
+            for (const Weight* m : block) {
                 if (!is_gguf(m->qtype)) {
-                    throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
-                }
-            }
-            for (const Weight& m : p.qkv) {
-                if (!is_gguf(m.qtype)) {
                     throw std::invalid_argument("Gemma 4 runs GGUF block matrices");
                 }
             }
@@ -1184,7 +1184,7 @@ struct Executor::Impl {
             d.target   = d.full ? last_full : last_sliding;
             d.query    = matrix(model, {lw.query});
             d.output   = matrix(model, {lw.output});
-            d.gate_up  = matrix(model, {lw.mlp_gate, lw.mlp_up});
+            d.gate_up  = matrices(model, {lw.mlp_gate, lw.mlp_up});
             d.down     = matrix(model, {lw.mlp_down});
             d.input_norm          = fp32(model, lw.input_norm, draft_hidden);
             d.post_attention_norm = fp32(model, lw.post_attention_norm, draft_hidden);
@@ -1192,7 +1192,9 @@ struct Executor::Impl {
             d.post_ffn_norm       = fp32(model, lw.post_ffn_norm, draft_hidden);
             d.layer_scalar        = fp32(model, lw.layer_scalar, 1);
             d.q_norm              = fp32(model, lw.query_norm, d.head_dim);
-            for (const Weight* m : {&d.query, &d.output, &d.gate_up, &d.down}) {
+            std::vector<const Weight*> block{&d.query, &d.output, &d.down};
+            for (const Weight& m : d.gate_up) { block.push_back(&m); }
+            for (const Weight* m : block) {
                 if (!is_gguf(m->qtype)) {
                     throw std::invalid_argument("the Gemma 4 assistant runs GGUF block matrices");
                 }
@@ -1364,11 +1366,15 @@ struct Executor::Impl {
                 gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
                                                           {&shape, 1}, 1, int(t)));
             }
-            const ops::detail::GgufShape gu{p.gate_up.qtype, p.gate_up.n, p.gate_up.k};
+            // The MLP's [gate; up] plane: its parent's rows, or gate's and up's in one call.
+            std::vector<ops::detail::GgufShape> gu;
+            for (const Weight& part : p.gate_up) { gu.push_back({part.qtype, part.n, part.k}); }
+            if (gu.size() == 1) {
+                gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_swiglu_workspace_bytes(
+                                                          gu.front(), nullptr, 1, 8));
+            }
             gguf_scratch = std::max(gguf_scratch,
-                                    ops::detail::gguf_swiglu_workspace_bytes(gu, nullptr, 1, 8));
-            gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
-                                                      {&gu, 1}, 1, int(t)));
+                                    ops::detail::gguf_project_workspace_bytes(gu, 1, int(t)));
         }
         const ops::detail::GgufShape hs{head.qtype, std::min<int>(head.n, vocab), head.k};
         gguf_scratch = std::max(gguf_scratch,
@@ -1718,6 +1724,54 @@ struct Executor::Impl {
         ops::detail::gguf_project(x, parts, *workspace, stream);
     }
 
+    // An MLP's middles [width][T], gelu(gate x) * (up x), from q8_1 inputs: the [gate; up] parent's
+    // fused kernel, or, gate and up apart, gate's rows into an FP32 plane and up's rows times their
+    // GELU, each by its format's vector kernel.
+    void geglu_q8(const Q8Act& x, const std::vector<Weight>& gate_up, int t, Tensor& middle) {
+        const int width = int(middle.ne[0]);
+        auto* out       = static_cast<__nv_bfloat16*>(middle.data);
+        if (gate_up.size() == 1) {
+            const Weight& w = gate_up.front();
+            gguf::vector_swiglu(ops::detail::gguf_type(w.qtype), w.qdata, row_bytes(w), width, w.k,
+                                x.base, t, out, width, stream, gguf::GateActivation::GeluTanh);
+            return;
+        }
+        auto* gate = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * width * sizeof(float)).data);
+        ops::detail::GgufVectorProduct parts[2];
+        parts[0].weight                 = &gate_up[0];
+        parts[0].activation             = x.base;
+        parts[0].out.f32                = gate;
+        parts[0].out.column_stride      = width;
+        parts[1].weight                 = &gate_up[1];
+        parts[1].activation             = x.base;
+        parts[1].out.bf16               = out;
+        parts[1].out.column_stride      = width;
+        parts[1].out.epilogue           = gguf::Epilogue::GateProduct;
+        parts[1].out.gate               = gate;
+        parts[1].out.gate_column_stride = width;
+        parts[1].out.activation         = gguf::GateActivation::GeluTanh;
+        ops::detail::gguf_vector_project(parts, t, stream);
+    }
+
+    // The same middles from BF16 inputs x [H][T]. The integer matrix kernel takes whole 128-row
+    // tiles: the [gate; up] parent at once (2 x 2112 rows), or gate and up each into its rows of
+    // the plane, then GeGLU over the FP32 rows.
+    void geglu(const Tensor& x, const std::vector<Weight>& gate_up, Tensor& middle) {
+        const int width = int(middle.ne[0]), t = int(middle.ne[1]);
+        auto* plane     = static_cast<float*>(
+            workspace->alloc_bytes(std::size_t(t) * 2 * width * sizeof(float)).data);
+        std::vector<ops::detail::GgufProduct> parts(gate_up.size());
+        for (std::size_t i = 0, row = 0; i < parts.size(); row += gate_up[i].n, ++i) {
+            parts[i].weight   = &gate_up[i];
+            parts[i].f32      = plane;
+            parts[i].f32_rows = 2 * width;
+            parts[i].row      = std::int32_t(row);
+        }
+        ops::detail::gguf_project(x, parts, *workspace, stream);
+        kernels::geglu_rows(plane, t, width, static_cast<__nv_bfloat16*>(middle.data), stream);
+    }
+
     static constexpr std::size_t kStagingRegions = 8;
 
     // Tokens, positions, and when given sequences, key positions, a chunk's media unit per row and
@@ -1880,22 +1934,9 @@ struct Executor::Impl {
         // run their experts or missing experts are copied in (experts()).
         const auto mlp = [&] {
             if (q8) {
-                gguf::vector_swiglu(ops::detail::gguf_type(p.gate_up.qtype), p.gate_up.qdata,
-                                    row_bytes(p.gate_up), width, hidden, mlp_q.base, t,
-                                    static_cast<__nv_bfloat16*>(middle.data), width, stream,
-                                    gguf::GateActivation::GeluTanh);
+                geglu_q8(mlp_q, p.gate_up, t, middle);
             } else {
-                // The integer matrix kernel takes whole 128-row tiles: the [gate; up] parent at
-                // once (2 x 2112 rows), then GeGLU over its FP32 rows.
-                auto* plane = static_cast<float*>(
-                    workspace->alloc_bytes(std::size_t(t) * 2 * width * 4).data);
-                ops::detail::GgufProduct product;
-                product.weight   = &p.gate_up;
-                product.f32      = plane;
-                product.f32_rows = 2 * width;
-                ops::detail::gguf_project(mlp_in, {&product, 1}, *workspace, stream);
-                kernels::geglu_rows(plane, t, width, static_cast<__nv_bfloat16*>(middle.data),
-                                    stream);
+                geglu(mlp_in, p.gate_up, middle);
             }
             project(middle, p.down, dense);
         };
@@ -3395,10 +3436,7 @@ struct Executor::Impl {
         residual.mlp_q    = mlp_q.rows;
         kernels::attn_residual(residual, stream);
         Tensor middle = workspace->alloc(DType::BF16, {draft_width, n});
-        gguf::vector_swiglu(ops::detail::gguf_type(d.gate_up.qtype), d.gate_up.qdata,
-                            row_bytes(d.gate_up), draft_width, a, mlp_q.base, n,
-                            static_cast<__nv_bfloat16*>(middle.data), draft_width, stream,
-                            gguf::GateActivation::GeluTanh);
+        geglu_q8(mlp_q, d.gate_up, n, middle);
         Tensor dense = workspace->alloc(DType::BF16, {a, n});
         project(middle, d.down, dense);
         kernels::FfnCombineArgs combine;
