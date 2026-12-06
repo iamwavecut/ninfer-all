@@ -18,12 +18,17 @@ a state, each option with its probability, through TypeSafe's System One and Ope
 NInfer-all continues [NInfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line and
 carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits each of them.
 
+> [!IMPORTANT]
+> ### Looking for long-term sponsors
+> I pay for this project's GPU rentals out of my own pocket: several hundred dollars a month
+> for prototyping, checks, tests, fixes, and everything else. I can't keep that up indefinitely.
+> If you or your company can provide steady funding or compute,
+> [get in touch](https://selit.ski/#contact) and we'll work out individual terms.
+
 > [!NOTE]
-> **Support GPU testing.** Choose a custom amount on [GitHub Sponsors](https://github.com/sponsors/iamwavecut)
-> to help cover GPU rentals for correctness checks, kernel tuning, and benchmarks.
-> This is a voluntary contribution without sponsor benefits.
-> For compute credits, GPU access, or individual sponsorship terms,
-> [contact the maintainer](https://selit.ski/#contact) directly.
+> **Chip in for compute.** Any amount helps: through [GitHub Sponsors](https://github.com/sponsors/iamwavecut),
+> in crypto, or as GPU cloud credits. For crypto and credits, [message me](https://selit.ski/#contact).
+> This is voluntary support without sponsor benefits.
 
 ## What's New
 
