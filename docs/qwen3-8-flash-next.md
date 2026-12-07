@@ -1202,6 +1202,11 @@ not.
   for eight 1,024-token chunks on the IQ1_M Coder): at startup, once the caches and the drafter are
   in, the span is the widest of eight, four and two chunks whose planes and workspace fit the
   memory then free less 1 GiB or a quarter of it, and with none, every prompt step is one chunk.
+  Streamed KV copies each layer's history to the device once per span
+  ([streamed KV](#streamed-sparse-attention-kv)), so there the span with that workspace is eight
+  chunks or none. With none, the rest of startup runs first, and the span is then the widest of
+  eight, four and two chunks whose planes alone (38 KiB a token for Qwen4-35B-A3B) leave 128 MiB
+  free; each of its chunks runs its experts in a call of its own.
 - A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
   call's chunks before its first scored position) runs the last layer, a sparse attention layer,
   only up to its key/value and indexer-key appends. In a span, the last layer's expert calls run
