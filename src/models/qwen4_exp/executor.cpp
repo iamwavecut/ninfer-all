@@ -66,9 +66,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -84,6 +86,8 @@ namespace {
 constexpr std::int32_t kAlign = 256;
 // Calls wider than this run their experts through the matrix kernel, from device memory.
 constexpr std::int32_t kVectorTokens = 8;
+// The most sequences whose verifications run from graphs together (plan_batch_widths).
+constexpr std::size_t kBatchGraphRows = kMaximumSpeculativeRows;
 // Tensor parallelism: a prompt chunk wider than this runs in pieces of this many columns from its
 // first, the last one the rest, so that one piece's exchanges cross while the next piece computes
 // (run_tensor_pieces) and the chunk computes what chunks of this width do. Pieces of 512 lost more
@@ -823,18 +827,21 @@ struct SequenceState {
     std::int32_t rope_delta = 0;
 };
 
-// The CUDA Graphs of one pass shape of a single sequence, which every sequence shares: a graph per
-// segment (a decode step, a verification at one width) or one (a draft chain on one device with
-// every expert there, a draft step). The first run of the shape is eager, so every lazy
-// initialization of the ops it reaches happens outside a capture; the next run captures the graphs
-// for its sequence, and a run of another sequence captures that one's pass and updates them in
-// place: its nodes are the same kernels and copies over the other sequence's state. They read the
+// The CUDA Graphs of one pass shape of a single sequence, or of a batch of several, which every
+// sequence or batch of that size shares: a graph per segment (a decode step, a verification at one
+// width) or one (a draft chain on one device with every expert there, a draft step). The first run
+// of the shape is eager, so every lazy initialization of the ops it reaches happens outside a
+// capture; the next run captures the graphs for its sequences, and a run of others captures their
+// pass and updates them in place: its nodes are the same kernels and copies over the other
+// sequences' states. They read the
 // tokens, their positions and n-gram rows from the ranks' staged planes, so they stay valid across
 // positions and resets.
 struct PassGraphs {
+    bool eager = false; // never captured: the device had no room
     std::vector<DecodeGraphExecutable> graphs;
-    const SequenceState* sequence = nullptr; // the sequence the graphs run
-    std::uint32_t runs            = 0;
+    const SequenceState* sequence = nullptr; // the sequence a chain's graph runs
+    std::vector<const SequenceState*> batch; // the sequences a pass's graphs run, by row
+    std::uint32_t runs = 0;
 };
 
 // Consecutive layers on one rank, in pass order. The first segment also embeds the tokens, the
@@ -1130,6 +1137,10 @@ struct Executor::Impl {
     // on the rank that gave the most.
     PassGraphs decode_graphs;
     std::array<PassGraphs, 17> verify_graphs;
+    // Verifications of several sequences at one width, by the sequences and the width.
+    std::map<std::pair<std::size_t, std::int32_t>, PassGraphs> batch_verify_graphs;
+    // Executor::batch_widths by batch size (plan_batch_widths).
+    std::array<std::vector<BatchWidth>, kBatchGraphRows + 1> batch_widths;
     std::array<PassGraphs, 16> draft_graphs;
     std::array<PassGraphs, 15> step_graphs;
     // The same shapes of chains whose rows draw their drafts (draft() with a sampling row).
@@ -1293,6 +1304,9 @@ struct Executor::Impl {
     // The CUDA Graphs of one sequence's DFlash2 calls (dflash2_replay): a proposal per block
     // width, a context call per run length.
     std::array<PassGraphs, 17> dflash2_proposals, dflash2_contexts;
+    // The proposals of several sequences, by the sequences and the block width.
+    std::map<std::pair<std::size_t, std::int32_t>, PassGraphs> batch_proposals;
+    std::vector<float> draft_probabilities;
     std::uint32_t pages          = 0; // KV pages per sequence and attention layer
     PagedKVStorageLayout kv_layout;   // the planes of every sparse-attention layer's KV
     std::uint32_t pooled_slots   = 0; // indexer blocks per sequence and attention layer
@@ -1717,6 +1731,7 @@ struct Executor::Impl {
         };
         reset_segments(decode_graphs);
         for (auto& shape : verify_graphs) { reset_segments(shape); }
+        for (auto& [key, shape] : batch_verify_graphs) { reset_segments(shape); }
         const auto reset_chains = [&](auto& shapes) {
             for (auto& shape : shapes) {
                 for (auto& graph : shape.graphs) {
@@ -1733,6 +1748,10 @@ struct Executor::Impl {
         reset_chains(sampled_follow_graphs);
         reset_chains(dflash2_proposals);
         reset_chains(dflash2_contexts);
+        for (auto& [key, shape] : batch_proposals) {
+            std::span<PassGraphs> one(&shape, 1);
+            reset_chains(one);
+        }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             if (rank.staged != nullptr) { cudaEventDestroy(rank.staged); }
@@ -6218,6 +6237,32 @@ struct Executor::Impl {
                                                 nullptr, nullptr, nullptr, y, s);
             return;
         }
+        // A verification past kVectorTokens keeps the fused decode kernels, in calls of up to that
+        // many columns: on an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns took
+        // 17.4 ms so and 20.7 ms through one wide call.
+        if (verifying && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
+            m.banks().device_resident &&
+            ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
+            const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
+            for (std::int32_t g = 0, first = 0; g < groups; ++g) {
+                const std::int32_t n = (t - first + groups - g - 1) / (groups - g);
+                auto group_scope     = ws.scope();
+                const Tensor group_mixed(columns(rank.mixed, h, first, 2), DType::BF16, {h, n});
+                const Tensor group_ids(columns(ids.data, top, first, 4), DType::I32, {top, n});
+                const Tensor group_weights(columns(weights.data, top, first, 4), DType::FP32,
+                                           {top, n});
+                const Tensor group_shared(columns(shared.data, 1, first, 4), DType::FP32, {n});
+                Tensor group_y(columns(rank.y, h, first, 4), DType::FP32, {h, n});
+                const auto state = ops::moe_experts_gguf_decode_begin(
+                    group_mixed, group_ids, with_shared != nullptr ? &group_shared : nullptr,
+                    m.banks(), ws, s, &rank.side, nullptr);
+                ops::moe_experts_gguf_decode_finish(state, group_ids, nullptr, group_weights,
+                                                    m.banks(), nullptr, nullptr, nullptr, nullptr,
+                                                    group_y, s);
+                first += n;
+            }
+            return;
+        }
         ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
     }
 
@@ -7224,21 +7269,26 @@ struct Executor::Impl {
         if (plan.own_shared()) { add_shared_expert(plan, rank, mixed, shared, y); }
     }
 
-    // Whether a pass over one part of `t` tokens of `sequence` (a decode step, or a verification
-    // while `verifying`) runs from the graphs of `shape`, a graph per segment: false at the
-    // shape's first run, else they are captured, or updated, for the sequence (PassGraphs).
-    bool bind_segments(PassGraphs& shape, SequenceState& sequence, std::int32_t t) {
-        if (shape.graphs.empty() && shape.runs++ == 0) { return false; }
-        if (!shape.graphs.empty() && shape.sequence == &sequence) { return true; }
+    // Whether a pass over `parts`, `t` tokens in all (a decode step, or a verification while
+    // `verifying`), runs from the graphs of `shape`, a graph per segment: false at the shape's
+    // first run, else they are captured, or updated, for the parts' sequences (PassGraphs).
+    bool bind_segments(PassGraphs& shape, std::span<const Part> parts, std::int32_t t) {
+        if (shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) { return false; }
+        const auto runs = [](const SequenceState* sequence, const Part& part) {
+            return sequence == part.sequence;
+        };
+        if (!shape.graphs.empty() && std::equal(shape.batch.begin(), shape.batch.end(),
+                                                parts.begin(), parts.end(), runs)) {
+            return true;
+        }
         shape.graphs.resize(segments.size());
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
             RankBinding bind(device, segment.rank);
             DecodeGraphDefinition definition;
-            const Part part{.sequence = &sequence, .column = 0, .count = t};
             definition.capture(ranks[segment.rank].stream, [&] {
                 const pdl::ArchScope dependents;
-                run_segment(std::span(&part, 1), segment, t, std::uint32_t(t));
+                run_segment(parts, segment, t, std::uint32_t(t));
             });
             if (shape.graphs[i].ready()) {
                 shape.graphs[i].update(definition);
@@ -7246,7 +7296,8 @@ struct Executor::Impl {
                 shape.graphs[i].instantiate(definition);
             }
         }
-        shape.sequence = &sequence;
+        shape.batch.clear();
+        for (const Part& part : parts) { shape.batch.push_back(part.sequence); }
         return true;
     }
 
@@ -7276,7 +7327,8 @@ struct Executor::Impl {
     }
 
     // One pass over `parts`, whose tokens are `tokens` in column order. A pass of one part, a
-    // decode step or a verification of up to kVectorTokens tokens, runs from its shape's graphs.
+    // decode step or a verification of up to kVectorTokens tokens, runs from its shape's graphs,
+    // and so does a verification of several at a width of plan_batch_widths().
     void pass(std::span<const Part> parts, std::span<const std::int32_t> tokens,
               std::uint32_t logit_rows) {
         const auto t = static_cast<std::int32_t>(tokens.size());
@@ -7306,10 +7358,9 @@ struct Executor::Impl {
         }
         stage_inputs(parts, tokens);
         // Disk-resident experts need the host between a layer's routing and its experts, so their
-        // passes stay eager, and so does a batch of several sequences. A verification of one
+        // passes stay eager, and so does a plain step of several sequences. A verification of one
         // sequence replays its graphs while its experts take the vector products. Native host
         // experts coordinate with their supervisor through captured handshakes.
-        SequenceState& first = *parts.front().sequence;
         // Staged misses keep disk experts' decode and verification free of host synchronization.
         const bool host_free = !stream || misses;
         // A K/V-only pass runs eagerly: the decode graphs end in the head.
@@ -7318,14 +7369,24 @@ struct Executor::Impl {
                                   !(config.hc_prefill_inject && prompt_pass);
         const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
                                   host_free && t <= kVectorTokens && branch_origin == nullptr;
+        // Several sequences verified at one width replay the graphs of the widths that
+        // plan_batch_widths() captured.
+        const auto batched = options.cuda_graphs && verifying && parts.size() > 1 &&
+                                     std::all_of(parts.begin(), parts.end(),
+                                                 [&](const Part& part) {
+                                                     return part.count == parts.front().count;
+                                                 })
+                                 ? batch_verify_graphs.find({parts.size(), parts.front().count})
+                                 : batch_verify_graphs.end();
         if (misses) { misses->keep_alive(); }
         // Every segment of a tensor-parallel pass makes an even number of exchanges, so each one,
         // captured or not, starts in slot 0.
         exchange_next     = 0;
         PassGraphs* shape = decode_graph   ? &decode_graphs
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
-                                           : nullptr;
-        const bool replay = shape != nullptr && bind_segments(*shape, first, t);
+                            : batched != batch_verify_graphs.end() ? &batched->second
+                                                                   : nullptr;
+        const bool replay = shape != nullptr && bind_segments(*shape, parts, t);
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
             if (i > 0 && segments[i - 1].rank != segment.rank) {
@@ -8600,9 +8661,10 @@ struct Executor::Impl {
                 graph_bytes               = std::max(graph_bytes, taken);
             }
         }
-        // Batches of several sequences run eagerly: their first passes load the kernels of their
-        // widths now, a plain step of every batch size, then a verification of the widest round
-        // (at most kMaximumSpeculativeRows sequences) at the full width with the drafts before it.
+        // Batches of several sequences run eagerly but for the rounds of plan_batch_widths():
+        // their first passes load the kernels of their widths now, a plain step of every batch
+        // size, then a verification of the widest round (at most kMaximumSpeculativeRows
+        // sequences) at the full width with the drafts before it.
         std::vector<std::uint32_t> batch{sequence};
         for (std::uint32_t s = 1; s < options.sequences; ++s) {
             reset(s);
@@ -8626,12 +8688,92 @@ struct Executor::Impl {
             verify(verified_batch, std::vector<std::int32_t>(rows * verify_width, kToken));
             commit(verified_batch, std::vector<std::uint32_t>(rows, 1));
         }
+        {
+            const auto before = free_bytes();
+            plan_batch_widths(batch);
+            const auto after = free_bytes();
+            std::uint64_t most = 0;
+            for (std::size_t r = 0; r < ranks.size(); ++r) {
+                const std::uint64_t taken = before[r] > after[r] ? before[r] - after[r] : 0;
+                most                      = std::max(most, taken);
+            }
+            graph_bytes += most;
+        }
         for (const std::uint32_t s : batch) { reset(s); }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
         }
         warming = false;
+    }
+
+    // The widths at which rounds of two to kBatchGraphRows block-drafted sequences verify
+    // (Executor::batch_widths), each captured and timed over `batch`, which the warm-up fed: one
+    // draft a sequence, as many tokens as fill one and two expert calls of kVectorTokens columns,
+    // and every draft. A shape whose capture could leave the device less than kGraphReserve stays
+    // eager.
+    void plan_batch_widths(std::span<const std::uint32_t> batch) {
+        constexpr std::size_t kGraphReserve = std::size_t(128) << 20U;
+        if (!drafter || options.draft_tokens == 0 || tensor() || stream_width != 0 ||
+            model.options().experts != ExpertResidency::Device) {
+            return;
+        }
+        const std::uint32_t full = options.draft_tokens + 1;
+        const auto room          = [&] {
+            for (std::size_t r = 0; r < ranks.size(); ++r) {
+                RankBinding bind(device, r);
+                std::size_t free = 0, total = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                if (free < kGraphReserve) { return false; }
+            }
+            return true;
+        };
+        for (std::size_t b = 2; b <= std::min<std::size_t>(batch.size(), kBatchGraphRows); ++b) {
+            const auto rows = batch.first(b);
+            if (!std::all_of(rows.begin(), rows.end(), [&](std::uint32_t s) {
+                    return can_draft(s) && sequences.at(s).position + full <= options.max_context;
+                })) {
+                return;
+            }
+            const auto rows_n = static_cast<std::uint32_t>(b);
+            std::vector<std::uint32_t> widths{2, std::uint32_t(kVectorTokens) / rows_n,
+                                              2 * std::uint32_t(kVectorTokens) / rows_n, full};
+            for (std::uint32_t& width : widths) { width = std::clamp(width, 2U, full); }
+            std::sort(widths.begin(), widths.end());
+            widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+            // Tokens of their own in every column, whose routes spread over the experts as text's.
+            std::vector<std::int32_t> tokens(b * full);
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                tokens[i] = static_cast<std::int32_t>((1009 + 7919 * i) % domain);
+            }
+            const auto timed = [&](const auto& run) {
+                double least = 0;
+                for (int i = 0; i < 4; ++i) { // the eager run, the capture, then two replays
+                    const auto start = std::chrono::steady_clock::now();
+                    run();
+                    synchronize_ranks();
+                    const double taken =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+                            .count();
+                    if (i == 2 || (i == 3 && taken < least)) { least = taken; }
+                }
+                return least;
+            };
+            std::vector<std::int32_t> drafts(b * options.draft_tokens);
+            if (options.cuda_graphs) {
+                batch_proposals[{b, std::int32_t(full)}].eager = !room();
+            }
+            const double proposal = timed([&] { draft(rows, std::span(tokens).first(b), drafts); });
+            for (const std::uint32_t width : widths) {
+                if (options.cuda_graphs) {
+                    batch_verify_graphs[{b, std::int32_t(width)}].eager = !room();
+                }
+                batch_widths[b].push_back(
+                    {width, proposal + timed([&] {
+                         verify(rows, std::span(tokens).first(b * width));
+                     })});
+            }
+        }
     }
 
     void grow_expert_cache(std::uint64_t keep) {
@@ -8733,7 +8875,7 @@ struct Executor::Impl {
     // so one graph serves every sequence.
     template <class Body> void dflash2_replay(PassGraphs& shape, const Body& body) {
         RankState& rank = ranks[model.head_rank()];
-        if (!options.cuda_graphs || (shape.graphs.empty() && shape.runs++ == 0)) {
+        if (!options.cuda_graphs || shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) {
             body();
             return;
         }
@@ -8866,6 +9008,9 @@ struct Executor::Impl {
         const auto body = [&] { drafter->propose(call, *rank.workspace, rank.stream); };
         if (b == 1) {
             dflash2_replay(dflash2_proposals.at(std::size_t(w)), body);
+        } else if (const auto batched = batch_proposals.find({b, w});
+                   batched != batch_proposals.end()) {
+            dflash2_replay(batched->second, body);
         } else {
             body();
         }
@@ -8878,6 +9023,7 @@ struct Executor::Impl {
         // The expert cache takes the last verification's routes while the device drafts.
         settle_routes();
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        draft_probabilities.assign(confidences, confidences + kk * b);
         const std::size_t stride = options.draft_tokens;
         for (std::size_t j = 0; j < b; ++j) {
             std::uint32_t length = static_cast<std::uint32_t>(k);
@@ -10724,6 +10870,15 @@ std::uint32_t Executor::draft_tokens() const noexcept {
 
 std::uint32_t Executor::verify_tokens() const noexcept {
     return impl_->verify_width > 0 ? impl_->verify_width - 1 : 0;
+}
+
+std::span<const float> Executor::draft_probabilities() const noexcept {
+    return impl_->draft_probabilities;
+}
+
+std::span<const Executor::BatchWidth> Executor::batch_widths(std::size_t batch) const noexcept {
+    if (batch >= impl_->batch_widths.size()) { return {}; }
+    return impl_->batch_widths[batch];
 }
 
 bool Executor::can_draft(std::uint32_t sequence) const { return impl_->can_draft(sequence); }
