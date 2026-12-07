@@ -43,6 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       native: ${{ steps.compare.outputs.native }}
+      objects: ${{ steps.compare.outputs.objects }}
       release_tools: ${{ steps.compare.outputs.release_tools }}
     steps:
       - uses: actions/checkout@v7
@@ -114,9 +115,11 @@ jobs:
             --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
+  # A change that reaches no CUDA unit and few host units needs no object jobs: the package jobs
+  # compile it over the last build's cache (change-scopes.py, needs_object_jobs).
   windows-objects:
-    needs: validate
-    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package'
+    needs: [changes, validate]
+    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -141,11 +144,12 @@ jobs:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
   windows:
-    needs: [validate, windows-objects]
+    needs: [changes, validate, windows-objects]
     if: >-
       ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'linux' &&
           (needs.windows-objects.result == 'success' ||
-           (inputs.windows_phase == 'package' && needs.windows-objects.result == 'skipped')) }}
+           ((inputs.windows_phase == 'package' || needs.changes.outputs.objects != 'true') &&
+            needs.windows-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -162,6 +166,7 @@ jobs:
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
       phase: package
+      shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
@@ -169,8 +174,10 @@ jobs:
   # Hosted runners compile the objects in eight shards per Toolkit, as Windows does; a rented
   # runner (the validate job's linux_runner) compiles, links and packages in one job.
   linux-objects:
-    needs: validate
-    if: inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13'
+    needs: [changes, validate]
+    if: >-
+      inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13' &&
+      needs.changes.outputs.objects == 'true'
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -191,11 +198,12 @@ jobs:
     secrets: inherit
 
   linux:
-    needs: [validate, linux-objects]
+    needs: [changes, validate, linux-objects]
     if: >-
       ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'windows' &&
           (needs.linux-objects.result == 'success' ||
-           (needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.linux-objects.result == 'skipped')) }}
+           ((needs.validate.outputs.linux_runner == 'ninfer-native-debian13' || needs.changes.outputs.objects != 'true') &&
+            needs.linux-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -212,6 +220,7 @@ jobs:
       runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
       jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
       phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'full' || 'package' }}
+      shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets: inherit
 

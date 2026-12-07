@@ -547,5 +547,13 @@ can rebuild native packages without repeating the independent CI CUDA build. Mis
 metadata fails the decision job without admitting builds. Manual dispatch explicitly enables every
 scope and supports an initial build before a published comparison revision exists.
 
+The native release skips its object jobs when the change since the published release needs none of
+them (`needs_object_jobs` in `change-scopes.py`): no changed file is a CUDA source, a CMake file or
+another compiler input, no CUDA source includes a changed header, directly or through others, and at
+most 40 host units do. The package jobs then restore only the aggregate cache, which holds every
+object of the last finished build, and compile those host units themselves. Of the last 300 merges
+to master before December 7, 2026, 248 published a release, and 77 of those changes meet these
+conditions. A manual dispatch always runs the object jobs.
+
 CI still has a separate CUDA compilation/CTest matrix when its compiled inputs change. Moving CTest
 into the native build tree to compile once is a separate, unimplemented change.
