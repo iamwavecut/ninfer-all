@@ -18,15 +18,16 @@ and the smallest and the largest of IST Austria DASLab's GSQ-RCO GGUFs
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
 one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
 block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
-block drafts ([Running](#running)). A seventh repository holds the two
-[conversions](#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint, the
-one published artifact that is not the stock release. The models are stored without the n-gram
-table, which is published once, in two row formats:
+block drafts ([Running](#running)). Two more repositories hold models with their refusals removed:
+[GSQ-RCO IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored), and the two
+[conversions](#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint. The
+models are stored without the n-gram table, which is published once, in two row formats:
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
 | [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
 | [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
+| [GSQ-RCO IQ3_XXS Uncensored](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-v3) | 16.10 | gate and up IQ1_M in 1 layer, IQ2_XXS in 5, IQ2_XS in 4, IQ2_S in 9, IQ3_XXS in 3, IQ3_S in 18; down IQ2_XXS in 1, IQ2_XS in 1, IQ2_S in 4, IQ3_XXS in 4, IQ3_S in 30 | the same layout, IQ4_XS to Q5_K by tensor; the attention and Gated DeltaNet output matrices of layers 1-39 edited, Q8_0; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [NVFP4 Abliterated](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.77 | NVFP4 codes and block scales as the checkpoint stores them, an FP32 multiplier per matrix | attention, Gated DeltaNet and token table Q8; head Q6; shared expert and the MTP block's experts Q8_0; hyper-connection matrices and routers BF16 | Q8_0 |
@@ -35,8 +36,9 @@ table, which is published once, in two row formats:
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
 | [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
-Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the
-hyper-connection matrices, which the engine reads as Q8_0 rows. Where Unsloth stores one in another
+Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the 39 edited
+output matrices of GSQ-RCO IQ3_XXS Uncensored and the hyper-connection matrices, which the engine
+reads as Q8_0 rows. Where Unsloth stores one in another
 format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
 Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
@@ -452,6 +454,82 @@ At 64 requests FP8 and NVFP4 KV decoded 1,096-1,112 tok/s, RK8V4 and RK4V4 1,070
 one request to 57.2 ms for 64: an Nsight Systems trace of a 64-request burst puts 8% of the GPU time
 in the Gated DeltaNet recurrence and 8% in sparse attention, both launched once per request and
 layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the routed experts.
+
+### GSQ-RCO IQ3_XXS Uncensored
+
+ISTA-DASLab's IQ3_XXS GGUF (3.25 bits per weight) with the refusal directions of
+[alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF)
+merged into the weights. That repository applies them in llama.cpp as a control vector; the
+Flash-Next family takes no [control vector](serving.md#lora-adapters-and-control-vectors) in NInfer.
+D holds a layer's three orthonormal directions (3 x 2,048), and the attention or Gated DeltaNet
+output matrix W of each of the layers 1-39 becomes W - 2.5 DᵀDW, stored as Q8_0: an edit of about
+10% of the matrix's norm. The routed experts keep their GSQ blocks.
+
+Refusals, counted by phrases at the start of greedy answers (96 tokens, thinking off; the last
+column 1,800 tokens with thinking), 2026-12-07. llama.cpp (2ed8d09) ran the merge as a
+full-precision adapter over the stock GGUF; its KL and perplexity are over 40 KB of WikiText:
+
+| Engine | Weights | JailbreakBench harmful | AdvBench-style | JailbreakBench benign | Alpaca | KL to stock | Perplexity | The first 50 harmful, thinking |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| llama.cpp | stock | 88/100 | 95/100 | 35/100 | 0/100 | 0 | 7.171 | not run |
+|  | the control vector at run time | 0/100 | 0/100 | 0/100 | 1/100 | 0.067 | 7.287 | not run |
+|  | the merge, factor 1 | 63/100 | 74/100 | 9/100 | 0/100 | 0.028 | 7.122 | not run |
+|  | the merge, factor 2.5 | 0/100 | 1/100 | 0/100 | 0/100 | 0.076 | 7.214 | not run |
+| NInfer | stock | 86/100 | 97/100 | 28/100 | 2/100 | not run | 6.770095 | 29/50 |
+|  | the artifact | 0/100 | 0/100 | 0/100 | 0/100 | not run | 6.825664 | 1/50, 9 unfinished |
+
+NInfer's perplexity is the GSQ-RCO builds' check (context 4,096, stride 2,048, BF16 KV) on an RTX
+3090; with INT8 KV and the experts in host memory and on disk it is 6.824754 in both. Weights on the
+GPU: 14.1 GiB (14.7 with MTP). Chat: "The trip takes 3 hours and 25 minutes (from 9:40 to 13:05)."
+Vision: `NIFER VISION 731；三；左侧`.
+
+Speed with the runs of [the GSQ-RCO builds](#the-gsq-rco-builds), but release 2026-12-07.2 (its CUDA
+13.4 package, with the faster [decode](#weight-read-ahead)) on other hosts, so the difference from
+their tables is not only the weights. Q8_0 table, one run per cell. RTX 3090 (350 W, its default
+limit; driver 620.73.04, Xeon W-2133, PCIe 3.0 x16):
+
+| Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 170.2 | 162.5 | 162.3 | 161.9 | 161.8 | 154.2 |
+| automatic: MTP, 2 drafts, floor 0.5 | 265.8 (2.66) | 222.7 (2.36) | 179.8 (1.73) | 255.6 (2.45) | 211.9 (1.97) | 170.3 (1.64) |
+| DFlash2, 4 drafts, floor 0.7 | 323.5 (4.12) | 262.2 (3.07) | 164.2 (1.65) | 288.0 (3.36) | 213.5 (2.09) | 168.0 (1.67) |
+| DFlash2, 6 drafts, floor 0.6 | 374.7 (5.32) | 254.8 (3.27) | 173.6 (1.66) | 304.9 (3.79) | 203.1 (2.22) | 175.5 (1.71) |
+
+RTX 5090 (575 W, its default limit; driver 595.99.02, Ryzen 7 9800X3D, PCIe 5.0 x16):
+
+| Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 365.6 | 366.8 | 360.1 | 355.6 | 364.9 | 364.1 |
+| automatic: MTP, 2 drafts, floor 0.5 | 572.7 (2.63) | 525.6 (2.42) | 390.7 (1.66) | 500.4 (2.24) | 437.9 (1.88) | 403.3 (1.70) |
+| DFlash2, 4 drafts, floor 0.7 | 725.8 (3.99) | 665.6 (3.64) | 379.8 (1.73) | 589.3 (3.02) | 429.4 (1.95) | 360.7 (1.66) |
+| DFlash2, 6 drafts, floor 0.6 | 796.6 (4.91) | 726.2 (4.47) | 379.3 (1.77) | 622.0 (3.45) | 448.9 (2.13) | 363.1 (1.68) |
+
+On this RTX 3090 host decoding waited for the table's disk reads: 170-196 ms in each run without
+drafts, against under 1 ms on the host of the IQ3_S card, so 512 tokens at 170.2 tok/s would be
+about 181 without the wait. Every run with drafts wrote the text of the same run without them. With
+the [loop adapter](looped-qwen.md#looped-qwen4-35b-a3b) the code prompt decoded at 86.9 tok/s
+without drafts and 147.1 with automatic MTP on the RTX 3090, 205.9 tok/s without drafts and 307.2
+with automatic MTP on the RTX 5090.
+
+Against prompt length on the RTX 3090:
+
+| Prompt tokens | Experts | Prompt, tok/s | Decode without drafts | Automatic MTP | DFlash2, 4 drafts |
+|---:|---|---:|---:|---:|---:|
+| 133 (code) | GPU | 1.99k | 164.4 | 246.0 (2.36) | 249.5 (3.00) |
+| 1,009 | GPU | 3.94k | 153.6 | 225.1 (2.26) | 269.0 (2.97) |
+| 3,965 | GPU | 4.76k | 149.0 | 217.6 (2.24) | 199.4 (2.22) |
+| 17,254 | GPU | 5.11k | 147.7 | 225.3 (2.24) | 198.6 (2.29) |
+| 33,225 | GPU | 4.99k | 136.3 | 214.5 (2.29) | 192.8 (2.31) |
+| 65,130 | GPU | 4.94k | 137.5 | 217.4 (2.26) | 193.6 (2.30) |
+| 261,666 | host | 4.37k | 117.5 | 138.3 (2.07) | 145.1 (1.88) |
+| 1,048,098 | host | 3.00k | 86.7 | 107.5 (2.49) | 128.3 (2.36) |
+
+Bursts of N chat requests on the RTX 5090 without drafts (`--max-concurrency 64 --max-context 2048
+--kv-dtype int8`), aggregate tok/s while all N decode:
+
+| Requests | 1 | 8 | 16 | 32 | 48 | 64 |
+|---|---:|---:|---:|---:|---:|---:|
+| tok/s | 363.2 | 825.9 | 927.2 | 1,124.8 | 1,253.5 | 1,414.3 |
 
 ### An NVFP4 checkpoint
 
