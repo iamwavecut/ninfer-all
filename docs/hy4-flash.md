@@ -25,6 +25,9 @@ converted directly from community GGUF releases with their ggml block formats ke
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
   `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in `Q4_0`,
   `IQ4_NL`, or `Q8_0` rows, read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
+  4-bit ones are for machines short of disk space
+  ([which table to use](qwen3-8-flash-next.md#which-table-to-use)).
 
 ## Conversion
 
