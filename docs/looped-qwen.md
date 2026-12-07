@@ -547,11 +547,14 @@ python3 -m tools.convert --model Qwen3.8-Flash-Next --recipe loop_adapter --comp
 
 ### Running Flash-Next with the adapter
 
-The options are those of [running](#running); the adapter's defaults are two passes and no LoopCD:
+The options are those of [running](#running); the adapter's defaults are two passes and no LoopCD. The
+smaller IQ4_NL table is for machines short of disk space
+([which table to use](qwen3-8-flash-next.md#which-table-to-use)):
 
 ```bash
+hf download WaveCut/Edge0-ngram-table-FP8-NInfer-v3 Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
 ninfer WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-v3 \
-  --ngram-table WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3 \
+  --ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer \
   --loop-adapter WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3 --expert-residency host \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
@@ -738,11 +741,14 @@ qualification slice below is made that way.
 ### Running Qwen4-35B-A3B with the adapter
 
 The options are those of [running](#running); the adapter's defaults are three passes and no
-LoopCD, and `--loop-cd-ref` is `first` unless set:
+LoopCD, and `--loop-cd-ref` is `first` unless set. The smaller Q8_0 and IQ4_NL tables are for machines
+short of disk space ([which table to use](qwen3-8-flash-next.md#which-table-to-use)):
 
 ```bash
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
+  Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
 ninfer WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3 \
-  --ngram-table WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
+  --ngram-table models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
   --loop-adapter WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3 --expert-residency host \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
@@ -996,7 +1002,9 @@ runs without LoopCD, as Sushi's does:
 ```bash
 M=WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3
 A=WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3
-ninfer $M --ngram-table WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3 --expert-residency host \
+hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3 \
+  DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
+ninfer $M --ngram-table models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --expert-residency host \
   --loop-adapter $A:Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```

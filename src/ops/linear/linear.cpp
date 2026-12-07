@@ -278,6 +278,18 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
     if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
 }
 
+bool linear_columns_alone(const Weight& w, std::int32_t columns) {
+    if (columns <= 0 || detail::sm70::covers(w, columns)) { return false; }
+    switch (w.qtype) {
+    case QType::Q8_G32_FP16:
+        return detail::q8_rows_route(w, columns);
+    case QType::BF16:
+        return detail::bf16_dispatch_vector_columns(w, columns);
+    default:
+        return false;
+    }
+}
+
 bool linear_writes_fp32(QType format) noexcept {
     switch (format) {
     case QType::BF16:

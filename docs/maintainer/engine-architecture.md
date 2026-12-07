@@ -62,8 +62,10 @@ Engine core（`runtime/engine/gemma4_core`、`flint_core`、`deepseek_v41_core`�
 以各自的方言共享 Qwen3.5 的 Frontend，只在一个 GPU 上运行。
 这五个 Engine core 的上下文缓存共用 `runtime/engine/context_image_store.h`：序列整体状态在 pinned
 host 内存中的 image、磁盘层、prefix cache 文件和长消息内的 checkpoint，executor 只提供
-`image_bytes`、`save_image`、`load_image`；会话 slot 的保存、恢复与清除在
-`runtime/engine/session_slots.h`，由 worker 在两步之间执行。
+`image_bytes`、`save_image`、`load_image`，以及 `--host-cache-sharing` 下的 `image_stable_bytes` 与
+`take_image_floor`：image 以整块（1024 个位置）的只追加缓存开头，同一序列状态的后续 image 共用这些
+host 页，共用依据状态的来源（`ContextImageStore::Lineage`），从不依据相同的 token；会话 slot 的保存、恢复与
+清除在 `runtime/engine/session_slots.h`，由 worker 在两步之间执行。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定
@@ -622,8 +624,10 @@ legacy stream：pageable 拷入、设备间拷贝与设备 memset 在调用返�
 non-blocking stream 不与 legacy stream 同步。Engine 的 worker 与调用方线程（suspend、resume、slot 操作、score）持有
 `DeviceWaitWatch`，以名字出现在消息中；其他线程（例如加载模型的启动线程）以操作系统线程号出现。其二是
 设备探针：`DeviceContext` 的每个 rank 持有其设备的探针，进程内一个线程每 5 s 在独立的最高优先级 stream
-上提交一次 4 字节拷入、单线程 kernel 与拷回。探针不依赖任何线程的等待，因此也覆盖空闲的服务器、因
-launch 队列已满而停在 kernel launch 中的线程，以及 pageable 内存的异步拷贝。探针的 stream、event、内存
+上向使用中的设备提交一次 4 字节拷入、单线程 kernel 与拷回。设备在最近一次受监视的等待、取得探针或请求提交
+（`note_device_use`）之后 30 s 内（停止限值更短时取该限值）视为使用中；此后不再提交探针，空闲的 GeForce
+得以降频，空闲期间停止的设备在下一个请求时才被发现。探针不依赖任何线程的等待，因此也覆盖因 launch
+队列已满而停在 kernel launch 中的线程，以及 pageable 内存的异步拷贝。探针的 stream、event、内存
 与 kernel 在第一个持有者的线程上创建并先运行一次，此后不再分配或加载任何东西。等待或探针持续停止限值
 （`DeviceWaitWatch::kStallLimit`，120 s；`NINFER_DEVICE_STALL_SECONDS` 可改，0 关闭两者），且期间该设备
 的 host service（`CudaHostHandshake` 与 Flash-Next expert misses 服务的应答）没有任何进展时，进程打印

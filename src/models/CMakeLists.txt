@@ -8,10 +8,11 @@ endif()
 
 add_library(ninfer_model_runtime STATIC)
 ninfer_internal_includes(ninfer_model_runtime)
+ninfer_cuda_archive(ninfer_model_runtime)
 target_link_libraries(ninfer_model_runtime
   PUBLIC ninfer_model_loading ninfer_ops ninfer_runtime_support
   PRIVATE ninfer_media_decode ninfer_jinja)
-target_sources(ninfer_model_runtime PRIVATE expert_profile.cpp divided_head.cpp)
+target_sources(ninfer_model_runtime PRIVATE expert_profile.cpp divided_head.cpp weight_read_ahead.cpp)
 
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)
@@ -26,3 +27,5 @@ include(inkling2/sources.cmake)
 include(dspine/sources.cmake)
 include(dflash2/sources.cmake)
 include(dflash/sources.cmake)
+ninfer_cuda_fp8_units(ninfer_model_runtime
+  "/(deepseek_v41|flint|gemma4|hy4_flash|inkling2)/(kernels|kv_kernels|kv_planes)\\.cu$")

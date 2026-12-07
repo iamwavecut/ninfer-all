@@ -509,14 +509,27 @@ the EULA and protect NVIDIA's rights. The packager therefore ships the toolkit's
 `NVIDIA-CUDA-EULA.txt`, and the archive README names the two DLLs as NVIDIA's, outside the
 project's Apache-2.0 licence. Re-read the EULA of the toolkit that builds a release.
 
-**Linux links cuBLAS and glibc dynamically, FFmpeg statically.** The packager copies the CUDA
-runtime closure into `lib/`, checks the executable loader path, and ships NVIDIA's EULA. It lists
-system libraries' Debian packages in `packages/multi.txt`; the runtime Dockerfile installs those
-without adding a CUDA APT repository. An unowned system library, an unresolved dependency or a
-shared FFmpeg or dav1d library fails packaging. FFmpeg's LGPL allows a static copy when the user can
-relink a modified one: the archive carries the exact FFmpeg and dav1d release archives in `sources/`
-with their licence texts, and `BUILD-INFO.json` records their digests and options beside the NInfer
-source revision. Both CUDA packages of a universal archive must link the same releases.
+**Linux links glibc dynamically, cuBLAS, the CUDA runtime and FFmpeg statically.** The EULA's
+Attachment A lists the static cuBLAS and CUDA runtime libraries as redistributable on Linux. The
+release build sets `NINFER_STATIC_CUDA_LIBS=ON` with `NINFER_CUDA_PTX=OFF`, and CMake links reduced
+copies of the cuBLAS archives (`cmake/Dependencies.cmake`). `cmake/cublas_cards.py` first leaves out
+the objects that serve only cards without a build (H100, H200, B200 and B300, and the RTX 50 series
+and RTX PRO Blackwell in the CUDA 12.9 package): kernel binaries, and kernels that cuBLASLt reaches
+through tables. `nvprune` then removes the PTX and the other architectures' code from the rest. No
+object file is edited, so 41 MiB (CUDA 13.4) and 62 MiB (12.9) of data for those cards stay inside
+objects that every card needs. The link finds an empty binary or a function that ends the process
+with a message in place of each absent symbol. cuBLAS takes about 209 MiB of the compressed CUDA
+13.4 package; NVIDIA's shared libraries take 419 MiB. On a Tesla V100, RTX 2080 Ti, A100, A40, RTX
+4090 and RTX PRO 6000 Blackwell Server Edition, 216 matrix products in the forms NInfer uses gave
+the same bits with the full and the reduced archives.
+
+The packager checks the executable loader path and ships NVIDIA's EULA. It lists system libraries'
+Debian packages in `packages/multi.txt`; the runtime Dockerfile installs those without adding a CUDA
+APT repository. An unowned system library, an unresolved dependency or a shared FFmpeg or dav1d
+library fails packaging. FFmpeg's LGPL allows a static copy when the user can relink a modified one:
+the archive carries the exact FFmpeg and dav1d release archives in `sources/` with their licence
+texts, and `BUILD-INFO.json` records their digests and options beside the NInfer source revision.
+Both CUDA packages of a universal archive must link the same releases.
 
 **Asset sizes.** Every executable links every device image. Native packages use 1900 MiB archive
 volumes to remain below GitHub's 2 GiB asset limit. This does not remove MSVC's linked-image limit
@@ -546,6 +559,14 @@ test changes run CI compilation without repackaging native binaries. Runtime/pac
 can rebuild native packages without repeating the independent CI CUDA build. Missing comparison
 metadata fails the decision job without admitting builds. Manual dispatch explicitly enables every
 scope and supports an initial build before a published comparison revision exists.
+
+The native release skips its object jobs when the change since the published release needs none of
+them (`needs_object_jobs` in `change-scopes.py`): no changed file is a CUDA source, a CMake file or
+another compiler input, no CUDA source includes a changed header, directly or through others, and at
+most 40 host units do. The package jobs then restore only the aggregate cache, which holds every
+object of the last finished build, and compile those host units themselves. Of the last 300 merges
+to master before December 7, 2026, 248 published a release, and 77 of those changes meet these
+conditions. A manual dispatch always runs the object jobs.
 
 CI still has a separate CUDA compilation/CTest matrix when its compiled inputs change. Moving CTest
 into the native build tree to compile once is a separate, unimplemented change.

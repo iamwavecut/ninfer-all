@@ -40,7 +40,9 @@ NInfer artifacts of the four releases are published with the Vision tower and wi
 [Edge0-120B-NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-v3) and
 [Edge0-120B-q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-v3). The table is published
 once, as [Edge0-ngram-table-FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-v3)
-([downloads](recipes.md#edge0-145b-and-edge0-120b)). The commands below use their file names.
+([downloads](recipes.md#edge0-145b-and-edge0-120b)). It is the recommended table; Flash-Next's smaller
+IQ4_NL table is for machines short of disk space
+([which table to use](qwen3-8-flash-next.md#which-table-to-use)). The commands below use their file names.
 
 ## Convert
 
@@ -126,7 +128,8 @@ for byte ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)): the same ha
 same rows. With `ram-hot`, Flash-Next Q2_0 bound to the FP8 table scores the first 40 KB of
 WikiText (9,234 tokens) at perplexity 2.531971, as with `disk`. Flash-Next's 26.92 GiB IQ4_NL table, the same table at lower precision, works in its
 place (`--ngram-table`, [another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape))
-at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)).
+at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
+use it only when disk space is short.
 
 What differs from Flash-Next:
 
@@ -139,7 +142,14 @@ What differs from Flash-Next:
   device experts, as for Flash-Next.
 - **Host and disk experts** keep the CPU share: CPU threads compute their share of a call's missing
   experts from the GPU's quantized latent inputs, bit for bit as the GPU's vector kernel would, and
-  the GPU runs the encoder and decoder of every token.
+  the GPU runs the encoder and decoder of every token. Host experts' misses reach the device by the
+  copy engine in every call (by the copy kernel under WDDM, as for Flash-Next); a call reads no
+  weights ahead beside them, and their devices create no lanes
+  ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): with the copy kernel and the lanes in
+  calls of one token, Edge0-120B-q3k's MTP rounds ran at 156.4 tok/s on an RTX 5090 against 165.7.
+  Disk experts read ahead in calls of up to eight tokens, as Flash-Next's do: one request without
+  drafts decoded at 121.8 and 115.4 tok/s in two runs against 118.8 and 115.5 without the
+  read-ahead, on a host whose other tenants kept its CPU busy.
 - **Prompt calls** past 2048 tokens of one call run in equal slices of the call's width, which take
   the unsliced call's kernels, so the slices store the same bits in one slice's workspace.
 - **Expert profiles**: host experts fill the GPU cache at startup from Edge0's built-in routing

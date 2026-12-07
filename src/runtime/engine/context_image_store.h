@@ -1,20 +1,29 @@
 #pragma once
 
 // The context cache of the families with an Engine core of their own (Gemma 4, Flint,
-// DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next) past their sequences: images of the prefixes
-// the sequences give up and of the prompt frontiers worth keeping, in pinned host pages within a
-// budget. With a disk tier (--disk-kv-path) the least recently used images go to files there,
-// where a restart finds them (--disk-kv-restore); without one they are dropped. The executor
-// copies a sequence's state into an image's pages and back (image_bytes, save_image,
+// DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) past their sequences: images of
+// the prefixes the sequences give up and of the prompt frontiers worth keeping, in pinned host
+// pages within a budget. With a disk tier (--disk-kv-path) the least recently used images go to
+// files there, where a restart finds them (--disk-kv-restore); without one they are dropped. The
+// executor copies a sequence's state into an image's pages and back (image_bytes, save_image,
 // load_image); the core decides what to keep and which image serves a prompt; the store owns the
 // pages, the files and the order of use.
+//
+// Images share host pages. An image starts with its stable bytes: the append-only caches of its
+// whole blocks of positions, block after block, which every later image of the same state repeats
+// at the same place (image_stable_bytes). A sequence's lineage names the host pages whose bytes its
+// device state still holds, from the last image saved from it or loaded into it; its next image
+// takes those pages as they are and copies only the rest. Sharing follows the state, never equal
+// tokens, so an image always loads the bytes it was saved from.
 //
 // One record layout serves the disk tier's files, the prefix cache file (--prefix-cache-file:
 // every image, written at a clean stop and read at startup) and session slot files: a header, the
 // profile the image was written for (the artifact, KV storage and whatever else gives the state
 // its layout and meaning), the family's header fields past the position, the prompt's tokens and
-// media units, then the image's bytes.
+// media units, then the image's bytes. In the prefix cache file, a record whose leading pages an
+// earlier record of the file holds names that record instead of repeating them.
 
+#include "core/host_memory.h"
 #include "core/host_pages.h"
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
@@ -167,18 +176,25 @@ struct ContextImageStoreOptions {
     // Of those, the pages pin_reserve() pins at startup; the store pins the rest as images need
     // them, and pin_ahead() while the worker idles, up to the budget.
     std::uint64_t host_reserve = 0;
+    // What shared GPU memory can still lock for the engine's devices (pinnable_host_memory_bytes),
+    // read before each pin: the store pins only what leaves kPinnedRoomBytes of it for what the
+    // process pins later. Without a function or a value, it pins until the host refuses.
+    std::function<std::optional<std::uint64_t>()> pinnable;
     // The disk tier's directory for this profile; empty: none.
     std::filesystem::path disk_dir;
     std::uint64_t disk_budget = 0;
     // Prompts may resume from images only on disk (those a previous run left included); off
     // leaves the tier write-only.
     bool disk_restore = false;
+    // The stable bytes at the start of an image at a position (see above), in which images of one
+    // state share pages; without a function, each image has pages of its own.
+    std::function<std::uint64_t(std::uint32_t)> stable_bytes;
 };
 
 // One record: this header, the profile, the family's fields, the tokens, the media units, the
 // bytes.
 struct ContextImageRecordHeader {
-    char magic[8]               = {'N', 'I', 'N', 'F', 'I', 'M', 'G', '2'};
+    char magic[8]               = {'N', 'I', 'N', 'F', 'I', 'M', 'G', '3'};
     std::uint32_t position      = 0;
     std::uint32_t path          = 0;
     std::uint32_t prompt_tokens = 0;
@@ -186,26 +202,35 @@ struct ContextImageRecordHeader {
     std::uint32_t extra_bytes   = 0;
     std::uint32_t profile_bytes = 0;
     std::uint64_t bytes         = 0;
+    // The image's first `shared_pages` pages are those of the file's record `shared_record`, and
+    // the record leaves them out.
+    std::uint32_t shared_record = 0;
+    std::uint32_t shared_pages  = 0;
 };
-static_assert(sizeof(ContextImageRecordHeader) == 40);
+static_assert(sizeof(ContextImageRecordHeader) == 48);
 
 // The prefix cache file: this header, the build identity it was written by, then `images`
 // records, the most recently used first.
 struct ContextImageFileHeader {
-    char magic[8]                = {'N', 'I', 'N', 'F', 'C', 'C', 'H', '2'};
+    char magic[8]                = {'N', 'I', 'N', 'F', 'C', 'C', 'H', '3'};
     std::uint32_t images         = 0;
     std::uint32_t identity_bytes = 0;
 };
 static_assert(sizeof(ContextImageFileHeader) == 16);
 
-// The store's options for a family's cache: the disk tier, when --disk-kv-path names one, in the
-// directory of `profile` beneath it.
+// The store's options for a family's cache on `device`, which outlives the store: the disk tier,
+// when --disk-kv-path names one, in the directory of `profile` beneath it, and the executor's
+// `stable_bytes`, which are none without --host-cache-sharing.
 [[nodiscard]] inline ContextImageStoreOptions
 context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host_budget,
-                            std::uint64_t host_reserve, const std::string& profile) {
+                            std::uint64_t host_reserve, const std::string& profile,
+                            const DeviceContext& device,
+                            std::function<std::uint64_t(std::uint32_t)> stable_bytes) {
     ContextImageStoreOptions out;
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
+    out.stable_bytes = std::move(stable_bytes);
+    out.pinnable     = [held = &device] { return pinnable_host_memory_bytes(*held); };
     if (!cache.disk_kv_path.empty()) {
         out.disk_dir     = cache.disk_kv_path / profile;
         out.disk_budget  = cache.disk_kv_capacity_bytes != 0 ? cache.disk_kv_capacity_bytes
@@ -217,13 +242,15 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
 
 // A family's image profile: the family, its artifact, the KV storage and the image's size at
 // positions 0 and 1 (which differ wherever the cache's rows, the rings or a drafter's state do),
-// then `extra` (a drafter artifact, whatever else gives the state its meaning).
+// then `extra` (a drafter artifact, whatever else gives the state its meaning). `blocks`: images
+// start with whole blocks (--host-cache-sharing).
 template <class ArtifactId>
 [[nodiscard]] std::string context_image_profile(std::string_view family, const ArtifactId& id,
                                                 KvCacheStorage kv, std::uint64_t bytes_at_0,
-                                                std::uint64_t bytes_at_1, std::string_view extra) {
+                                                std::uint64_t bytes_at_1, std::string_view extra,
+                                                bool blocks) {
     std::string out(family);
-    out += "-image2-";
+    out += blocks ? "-image3-blocks-" : "-image3-";
     for (const auto b : id) {
         char hex[3];
         std::snprintf(hex, sizeof(hex), "%02x", static_cast<unsigned>(b));
@@ -240,13 +267,25 @@ class ContextImageStore {
 public:
     static constexpr std::size_t kPageBytes = std::size_t(8) << 20;
 
+    // A pinned host page, which goes back to the free pages with the last image that holds it.
+    using Page = std::shared_ptr<std::byte>;
+
+    // The pages, from an image's first, whose bytes a sequence's device state holds.
+    struct Lineage {
+        std::vector<std::weak_ptr<std::byte>> pages;
+    };
+
+    ContextImageStore()                                    = default;
+    ContextImageStore(const ContextImageStore&)            = delete;
+    ContextImageStore& operator=(const ContextImageStore&) = delete;
+
     struct Image {
         std::vector<TokenId> tokens;
         std::vector<ContextMediaMark> media;
         Header header{};
         PrefixReusePath path = PrefixReusePath::PrivateEndpoint;
-        std::vector<std::byte*> pages; // empty while only on disk
-        std::filesystem::path file;    // empty unless on disk
+        std::vector<Page> pages;    // empty while only on disk
+        std::filesystem::path file; // empty unless on disk
         std::uint64_t bytes     = 0;
         std::uint64_t last_used = 0;
     };
@@ -259,9 +298,11 @@ public:
                    std::function<void()> sync) {
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
+        pinnable_     = options.pinnable;
         profile_      = std::move(profile);
         image_bytes_  = std::move(image_bytes);
         sync_         = std::move(sync);
+        stable_bytes_ = options.stable_bytes;
         if (host_budget_ == 0 || options.disk_dir.empty()) { return; }
         disk_dir_     = options.disk_dir;
         disk_budget_  = options.disk_budget;
@@ -285,45 +326,31 @@ public:
         return (bytes + kPageBytes - 1) / kPageBytes * kPageBytes;
     }
 
-    // Pins the reserve now, in parts of up to kReservePartPages pages. When the host refuses a
-    // part (Windows and WSL2 charge page-locked memory to the GPU's shared segment, about half of
-    // Windows' memory), the last part this call pinned goes back for what the process pins later,
-    // and the budget shrinks to the pages still pinned, which the images then share; no later pin
-    // is tried. Returns the budget's bytes the host refused, 0 when it pinned the whole reserve.
+    // Pins the reserve now, in parts of up to kReservePartPages pages (pin_within_room: Windows
+    // and WSL2 charge page-locked memory to every GPU's shared memory segment, about half of
+    // Windows' memory), and keeps of the budget past the reserve only what shared GPU memory has
+    // room for. Returns the budget's bytes that went: 0 when the reserve pinned whole and the rest
+    // has room.
     std::uint64_t pin_reserve() {
         const std::uint64_t asked = host_budget_;
-        std::size_t part          = 0; // the pages of the last part this call pinned
         while (host_reserve_ > host_pinned()) {
             const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
                 kReservePartPages, (host_reserve_ - host_pinned()) / kPageBytes));
-            try {
-                pin_pages(count);
-            } catch (const std::exception&) {
-                if (part != 0) {
-                    free_pages_.resize(free_pages_.size() - part);
-                    chunks_.pop_back();
-                }
-                host_budget_ = host_reserve_ = host_pinned();
-                pin_ahead_failed_            = true;
-                return asked - host_budget_;
-            }
-            part = count;
+            if (!pin_within_room(count)) { break; }
         }
-        return 0;
+        const auto rest = static_cast<std::size_t>((host_budget_ - host_pinned()) / kPageBytes);
+        if (const std::size_t room = pinnable_pages(rest); room < rest) {
+            host_budget_ = host_pinned() + room * kPageBytes;
+        }
+        return asked - host_budget_;
     }
 
     // Whether the idle worker pins another chunk: the pinned pages hold less than the budget, so
     // an image stored later takes pinned pages instead of pinning its own while its request
-    // waits. A failed pin ends idle pinning; take_pages still pins.
+    // waits. A pin that fails or finds no room ends idle pinning (pin_within_room).
     [[nodiscard]] bool pins_ahead() const noexcept { return pages_ahead() != 0; }
 
-    void pin_ahead() {
-        try {
-            pin_pages(pages_ahead());
-        } catch (const std::exception&) { pin_ahead_failed_ = true; }
-    }
-
-    void stop_pinning_ahead() noexcept { pin_ahead_failed_ = true; }
+    void pin_ahead() { (void)pin_within_room(pages_ahead()); }
 
     // The image of exactly these tokens and media.
     [[nodiscard]] std::optional<std::size_t>
@@ -352,44 +379,62 @@ public:
 
     void touch(std::size_t i) { images_.at(i).last_used = ++clock_; }
 
-    // Keeps an image of the state at `position`, which `save(pages, page_bytes)` copies into the
-    // image's pages and returns the header of, unless the store holds that prefix already or
-    // cannot make room. Returns the bytes saved, or nothing.
+    // Leaves a sequence the pages its state still holds after it moved back to `position` and
+    // wrote on from there.
+    void trim(Lineage& lineage, std::uint32_t position) const {
+        lineage.pages.resize(std::min(lineage.pages.size(), stable_pages(position)));
+    }
+
+    // Keeps an image of the state at `position` of the sequence of `lineage`, unless the store
+    // holds that prefix already or cannot make room. `save(pages, page_bytes, first)` copies the
+    // image into its pages from page `first` on (those before it hold their bytes already) and
+    // returns its header. Returns the bytes copied, or nothing.
     template <class Save>
     std::optional<std::uint64_t> put(std::vector<TokenId> tokens,
                                      std::vector<ContextMediaMark> media, PrefixReusePath path,
-                                     std::uint32_t position, Save&& save) {
+                                     std::uint32_t position, Lineage& lineage, Save&& save) {
         if (!enabled()) { return std::nullopt; }
         if (const auto known = index(tokens, media)) {
             touch(*known);
             return std::nullopt;
         }
         const std::uint64_t bytes = image_bytes_(position);
-        if (!make_room(page_rounded(bytes))) { return std::nullopt; }
+        if (page_rounded(bytes) > host_budget_) { return std::nullopt; }
+        // Held from here on, so making room leaves them.
+        const std::size_t stable = stable_pages(position);
+        std::vector<Page> held;
+        for (const auto& page : lineage.pages) {
+            if (held.size() == stable) { break; }
+            Page locked = page.lock();
+            if (!locked) { break; }
+            held.push_back(std::move(locked));
+        }
+        const std::size_t first          = held.size();
+        const std::uint64_t shared_bytes = std::uint64_t(first) * kPageBytes;
+        if (!make_room(page_rounded(bytes) - shared_bytes)) { return std::nullopt; }
         Image image;
         image.tokens = std::move(tokens);
         image.media  = std::move(media);
         image.path   = path;
         image.bytes  = bytes;
-        image.pages  = take_pages(bytes);
+        image.pages  = take_pages(bytes, std::move(held));
         if (image.pages.empty()) { return std::nullopt; }
-        try {
-            image.header = save(std::span<std::byte* const>(image.pages), kPageBytes);
-        } catch (...) {
-            give_back(image);
-            throw;
-        }
+        const auto pages = addresses(image);
+        image.header     = save(std::span<std::byte* const>(pages), kPageBytes, first);
+        if (stable > first) { follow(lineage, image, stable); }
         image.last_used = ++clock_;
         images_.push_back(std::move(image));
-        return bytes;
+        return bytes - shared_bytes;
     }
 
     // Copies the image of `tokens` and `media` back through `load(header, pages, page_bytes)`,
-    // reading it from its file first when it is only on disk. Returns its bytes, or nothing when
-    // the store no longer holds it.
+    // reading it from its file first when it is only on disk; the sequence of `lineage`, which it
+    // is loaded into, holds its stable pages then. Returns its bytes, or nothing when the store no
+    // longer holds it.
     template <class Load>
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
-                                      std::span<const ContextMediaMark> media, Load&& load) {
+                                      std::span<const ContextMediaMark> media, Lineage& lineage,
+                                      Load&& load) {
         auto at = index(tokens, media);
         if (!at) { return std::nullopt; }
         if (images_[*at].pages.empty()) {
@@ -398,9 +443,12 @@ public:
             }
             if (!read_file(images_[*at])) { return std::nullopt; }
         }
-        Image& image = images_[*at];
-        load(static_cast<const Header&>(image.header), std::span<std::byte* const>(image.pages),
+        Image& image     = images_[*at];
+        const auto pages = addresses(image);
+        lineage.pages.clear();
+        load(static_cast<const Header&>(image.header), std::span<std::byte* const>(pages),
              kPageBytes);
+        follow(lineage, image, stable_pages(image.header.position));
         image.last_used           = ++clock_;
         const std::uint64_t bytes = image.bytes;
         // Within the budget again, the image just read in being the most recently used.
@@ -422,9 +470,10 @@ public:
 
     [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
 
-    // A clean stop: every image held only in host pages goes to the disk tier, the least recently
-    // used first, so that the tier's budget keeps the most recent. Returns how many and their
-    // bytes.
+    // A clean stop: the images held only in host pages go to the disk tier, the least recently used
+    // first, so that the tier's budget keeps the most recent. A file holds its whole image, so of
+    // images that share pages only the most recent go, as many as the host budget would hold apart.
+    // Returns how many and their bytes.
     std::pair<std::uint32_t, std::uint64_t> spill_to_disk() {
         if (disk_dir_.empty()) { return {0, 0}; }
         std::vector<std::size_t> order;
@@ -432,8 +481,15 @@ public:
             if (!images_[i].pages.empty() && images_[i].file.empty()) { order.push_back(i); }
         }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return images_[a].last_used < images_[b].last_used;
+            return images_[a].last_used > images_[b].last_used;
         });
+        std::uint64_t apart = 0;
+        const auto past     = std::ranges::find_if(order, [&](std::size_t i) {
+            apart += page_rounded(images_[i].bytes);
+            return apart > host_budget_;
+        });
+        order.erase(past, order.end());
+        std::ranges::reverse(order);
         std::uint32_t written = 0;
         std::uint64_t bytes   = 0;
         for (const std::size_t i : order) {
@@ -453,7 +509,8 @@ public:
     // std::invalid_argument.
     std::size_t read_record(std::istream& in) {
         Image image;
-        if (!read_record_head(in, image)) {
+        ContextImageRecordHeader head;
+        if (!read_record_head(in, image, head) || head.shared_pages != 0) {
             throw std::invalid_argument(
                 "session snapshot file was not written for this model and configuration");
         }
@@ -504,7 +561,7 @@ public:
         put(image.media.data(), sizeof(ContextMediaMark) * image.media.size());
         for (std::uint64_t at_byte = 0; at_byte < image.bytes; at_byte += kPageBytes) {
             const std::uint64_t part = std::min<std::uint64_t>(kPageBytes, image.bytes - at_byte);
-            put(image.pages[at_byte / kPageBytes], static_cast<std::size_t>(part));
+            put(image.pages[at_byte / kPageBytes].get(), static_cast<std::size_t>(part));
         }
         return out;
     }
@@ -530,7 +587,7 @@ public:
     // which leaves the previous file.
     std::optional<std::uint32_t> save_file(const std::filesystem::path& file,
                                            std::string_view identity,
-                            const PrefixCacheSaveControl& control) {
+                                           const PrefixCacheSaveControl& control) {
         if (!control.begin()) { return std::nullopt; }
         const auto temporary = std::filesystem::path(file).concat(".tmp");
         std::vector<std::size_t> order(images_.size());
@@ -546,6 +603,7 @@ public:
             std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
             out.write(reinterpret_cast<const char*>(&head), sizeof(head));
             out.write(identity.data(), std::streamsize(identity.size()));
+            std::vector<const Image*> records; // those in host pages, null for a copied file
             for (const std::size_t i : order) {
                 if (control.abandoned()) { break; }
                 Image& image = images_[i];
@@ -554,8 +612,21 @@ public:
                     std::ifstream in(image.file, std::ios::binary);
                     if (!in) { continue; }
                     out << in.rdbuf();
+                    records.push_back(nullptr);
                 } else {
-                    (void)write_record(out, image);
+                    // The earlier record with the most of its leading pages.
+                    std::uint32_t record = 0, shared = 0;
+                    for (std::size_t k = 0; k < records.size(); ++k) {
+                        if (records[k] == nullptr) { continue; }
+                        const auto run = std::ranges::mismatch(image.pages, records[k]->pages);
+                        const auto n   = static_cast<std::uint32_t>(run.in1 - image.pages.begin());
+                        if (n > shared) {
+                            record = static_cast<std::uint32_t>(k);
+                            shared = n;
+                        }
+                    }
+                    write_record(out, image, record, shared);
+                    records.push_back(&image);
                 }
                 ++head.images;
             }
@@ -591,24 +662,35 @@ public:
             return 0;
         }
         std::uint32_t kept = 0;
+        std::vector<std::vector<Page>> records; // the pages of each record kept, for later ones
         for (std::uint32_t n = 0; n < head.images; ++n) {
             Image image;
-            if (!read_record_head(in, image)) { break; }
-            const std::uint64_t rounded = page_rounded(image.bytes);
+            ContextImageRecordHeader record;
+            if (!read_record_head(in, image, record)) { break; }
+            records.emplace_back();
+            const std::uint64_t shared_bytes = std::uint64_t(record.shared_pages) * kPageBytes;
+            std::vector<Page> held;
+            if (record.shared_pages != 0 && record.shared_record < n &&
+                records[record.shared_record].size() >= record.shared_pages) {
+                const auto& pages = records[record.shared_record];
+                held.assign(pages.begin(), pages.begin() + std::ptrdiff_t(record.shared_pages));
+            }
+            const std::uint64_t rounded = page_rounded(image.bytes) - shared_bytes;
             const auto known            = index(image.tokens, image.media);
-            if ((known && !images_[*known].pages.empty()) ||
+            if ((known && !images_[*known].pages.empty()) || held.size() != record.shared_pages ||
                 host_used_ + rounded > host_budget_) {
-                in.seekg(std::streamoff(image.bytes), std::ios::cur);
+                in.seekg(std::streamoff(image.bytes - shared_bytes), std::ios::cur);
                 continue;
             }
             // An image the scan found on disk keeps its file and gets its bytes from this one.
             Image& into = known ? images_[*known] : image;
-            into.pages  = take_pages(into.bytes);
+            into.pages  = take_pages(into.bytes, std::move(held));
             if (into.pages.empty()) { break; }
-            if (!read_bytes(in, into)) {
+            if (!read_bytes(in, into, record.shared_pages)) {
                 give_back(into);
                 break;
             }
+            records.back() = into.pages;
             into.last_used = head.images - n; // the file's order of use
             if (!known) { images_.push_back(std::move(image)); }
             ++kept;
@@ -621,13 +703,68 @@ private:
     static constexpr std::size_t kPinAheadPages = 8;
     // 1 GiB.
     static constexpr std::size_t kReservePartPages = 128;
+    // Of what shared GPU memory can still lock, what the store's pins leave for the process's
+    // later ones; also what a refused pin gives back at least.
+    static constexpr std::uint64_t kPinnedRoomBytes = std::uint64_t(kReservePartPages) * kPageBytes;
 
     // The pages pin_ahead() pins: a chunk, or what is left of the budget.
     [[nodiscard]] std::size_t pages_ahead() const noexcept {
         const std::uint64_t pinned = host_pinned();
-        if (pin_ahead_failed_ || pinned >= host_budget_) { return 0; }
+        if (pinning_stopped_ || pinned >= host_budget_) { return 0; }
         return static_cast<std::size_t>(
             std::min<std::uint64_t>(kPinAheadPages, (host_budget_ - pinned) / kPageBytes));
+    }
+
+    // Of `count` more pages, those the store may pin now: all of them, or those that leave
+    // kPinnedRoomBytes of what shared GPU memory can still lock where the platform reports it.
+    [[nodiscard]] std::size_t pinnable_pages(std::size_t count) const {
+        const std::optional<std::uint64_t> room = pinnable_ ? pinnable_() : std::nullopt;
+        if (!room) { return count; }
+        const std::uint64_t spare = *room > kPinnedRoomBytes ? *room - kPinnedRoomBytes : 0;
+        return static_cast<std::size_t>(std::min<std::uint64_t>(count, spare / kPageBytes));
+    }
+
+    // Pins `count` more free pages, or those pinnable_pages allows. When fewer pin, the budget
+    // shrinks to the pages pinned, which the images then share, and the store pins no more ahead
+    // of need. When the host refused them, pinned chunks no image holds a page of go back first,
+    // the most recent first, until at least kReservePartPages pages went back or none is left, so
+    // what the process pins later finds memory the host still locks. Returns whether all pinned.
+    bool pin_within_room(std::size_t count) {
+        const std::size_t allowed = pinnable_pages(count);
+        bool refused              = false;
+        try {
+            pin_pages(allowed);
+        } catch (const std::exception&) { refused = true; }
+        if (!refused && allowed == count) { return true; }
+        if (refused) { give_back_free_chunks(); }
+        host_budget_     = std::min(host_budget_, host_pinned());
+        host_reserve_    = std::min(host_reserve_, host_budget_);
+        pinning_stopped_ = true;
+        return false;
+    }
+
+    void give_back_free_chunks() {
+        std::vector<std::uintptr_t> free(free_pages_.size());
+        std::ranges::transform(free_pages_, free.begin(), [](const std::byte* page) {
+            return reinterpret_cast<std::uintptr_t>(page);
+        });
+        std::ranges::sort(free);
+        std::size_t returned = 0;
+        for (std::size_t c = chunks_.size(); c-- > 0 && returned < kReservePartPages;) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(chunks_[c]->data());
+            const auto end   = begin + chunks_[c]->size();
+            const std::size_t pages = chunks_[c]->size() / kPageBytes;
+            const auto first = std::ranges::lower_bound(free, begin);
+            if (std::size_t(std::lower_bound(first, free.end(), end) - first) != pages) {
+                continue;
+            }
+            std::erase_if(free_pages_, [&](const std::byte* page) {
+                const auto at = reinterpret_cast<std::uintptr_t>(page);
+                return at >= begin && at < end;
+            });
+            chunks_.erase(chunks_.begin() + std::ptrdiff_t(c));
+            returned += pages;
+        }
     }
 
     // Pins `count` more free pages in one allocation.
@@ -635,36 +772,57 @@ private:
         if (count == 0) { return; }
         auto chunk = std::make_unique<HostPages>(count * kPageBytes);
         chunk->pin();
+        // Room for every page, so that one an image gives back never allocates.
+        free_pages_.reserve(static_cast<std::size_t>(host_pinned() / kPageBytes) + count);
         auto* base = static_cast<std::byte*>(chunk->data());
         for (std::size_t i = count; i-- > 0;) { free_pages_.push_back(base + i * kPageBytes); }
         chunks_.push_back(std::move(chunk));
     }
 
-    // Pages for an image of `bytes`, pinning more when the free ones fall short; the caller has
-    // made room for them (make_room), so the pages stay within the budget. Empty when more pages
-    // cannot be pinned.
-    std::vector<std::byte*> take_pages(std::uint64_t bytes) {
-        const auto count = static_cast<std::size_t>(page_rounded(bytes) / kPageBytes);
-        if (free_pages_.size() < count) {
-            try {
-                pin_pages(count - free_pages_.size());
-            } catch (const std::exception&) { return {}; }
+    // Pages for an image of `bytes` after the shared ones in `pages`, pinning more when the free
+    // ones fall short; the caller has made room for them (make_room), so the pages stay within the
+    // budget. Empty when more pages cannot be pinned (pin_within_room).
+    std::vector<Page> take_pages(std::uint64_t bytes, std::vector<Page> pages = {}) {
+        const auto count       = static_cast<std::size_t>(page_rounded(bytes) / kPageBytes);
+        const std::size_t more = count - pages.size();
+        if (free_pages_.size() < more && !pin_within_room(more - free_pages_.size())) {
+            return {};
         }
-        std::vector<std::byte*> pages(free_pages_.end() - std::ptrdiff_t(count), free_pages_.end());
-        free_pages_.resize(free_pages_.size() - count);
-        host_used_ += count * kPageBytes;
+        pages.reserve(count);
+        while (pages.size() < count) {
+            std::byte* page = free_pages_.back();
+            free_pages_.pop_back();
+            host_used_ += kPageBytes;
+            pages.emplace_back(page, [this](std::byte* returned) {
+                host_used_ -= kPageBytes;
+                free_pages_.push_back(returned);
+            });
+        }
         return pages;
     }
 
-    void give_back(Image& image) {
-        host_used_ -= image.pages.size() * kPageBytes;
-        free_pages_.insert(free_pages_.end(), image.pages.begin(), image.pages.end());
-        image.pages.clear();
+    static void give_back(Image& image) { image.pages.clear(); }
+
+    [[nodiscard]] static std::vector<std::byte*> addresses(const Image& image) {
+        std::vector<std::byte*> out(image.pages.size());
+        std::ranges::transform(image.pages, out.begin(),
+                               [](const Page& page) { return page.get(); });
+        return out;
+    }
+
+    // The whole pages of an image's stable bytes at `position`.
+    [[nodiscard]] std::size_t stable_pages(std::uint32_t position) const {
+        return stable_bytes_ ? static_cast<std::size_t>(stable_bytes_(position) / kPageBytes) : 0;
+    }
+
+    static void follow(Lineage& lineage, const Image& image, std::size_t stable) {
+        lineage.pages.assign(image.pages.begin(), image.pages.begin() + std::ptrdiff_t(stable));
     }
 
     // Brings the images in host pages within the budget with `bytes` more (whole pages): the
-    // least recently used go to the disk tier, or are dropped without one. False when the budget
-    // cannot hold `bytes` at all. Images may be dropped, so indices change.
+    // least recently used go to the disk tier, or are dropped without one, each giving back the
+    // pages no other image holds. False when the budget cannot hold `bytes` at all. Images may be
+    // dropped, so indices change.
     bool make_room(std::uint64_t bytes) {
         if (bytes > host_budget_) { return false; }
         while (host_used_ + bytes > host_budget_) {
@@ -697,7 +855,7 @@ private:
                image.bytes;
     }
 
-    // A record's header, and the family's fields into `extra`.
+    // A whole record's header, and the family's fields into `extra`.
     ContextImageRecordHeader record_head(const Image& image, std::vector<std::byte>& extra) const {
         Codec::write(image.header, extra);
         ContextImageRecordHeader head;
@@ -711,10 +869,14 @@ private:
         return head;
     }
 
-    // One record of an image in host pages, whose copies have completed.
-    std::uint64_t write_record(std::ostream& out, const Image& image) const {
+    // One record of an image in host pages, whose copies have completed, without the first
+    // `shared` pages, which the file's record `record` holds.
+    void write_record(std::ostream& out, const Image& image, std::uint32_t record = 0,
+                      std::uint32_t shared = 0) const {
         std::vector<std::byte> extra;
-        const ContextImageRecordHeader head = record_head(image, extra);
+        ContextImageRecordHeader head = record_head(image, extra);
+        head.shared_record            = record;
+        head.shared_pages             = shared;
         out.write(reinterpret_cast<const char*>(&head), sizeof(head));
         out.write(profile_.data(), std::streamsize(profile_.size()));
         out.write(reinterpret_cast<const char*>(extra.data()), std::streamsize(extra.size()));
@@ -722,17 +884,16 @@ private:
                   std::streamsize(4 * image.tokens.size()));
         out.write(reinterpret_cast<const char*>(image.media.data()),
                   std::streamsize(sizeof(ContextMediaMark) * image.media.size()));
-        for (std::uint64_t at = 0; at < image.bytes; at += kPageBytes) {
-            out.write(reinterpret_cast<const char*>(image.pages[at / kPageBytes]),
+        for (std::uint64_t at = std::uint64_t(shared) * kPageBytes; at < image.bytes;
+             at += kPageBytes) {
+            out.write(reinterpret_cast<const char*>(image.pages[at / kPageBytes].get()),
                       std::streamsize(std::min<std::uint64_t>(kPageBytes, image.bytes - at)));
         }
-        return record_bytes(image);
     }
 
     // A record's head up to its bytes, checked against this store's profile and the executor's
     // image size. False when it is not a record of this profile.
-    bool read_record_head(std::istream& in, Image& image) const {
-        ContextImageRecordHeader head;
+    bool read_record_head(std::istream& in, Image& image, ContextImageRecordHeader& head) const {
         if (!in.read(reinterpret_cast<char*>(&head), sizeof(head)) ||
             std::memcmp(head.magic, ContextImageRecordHeader{}.magic, 8) != 0 ||
             head.profile_bytes != profile_.size() || head.extra_bytes > (1U << 20)) {
@@ -742,7 +903,8 @@ private:
         std::vector<std::byte> extra(head.extra_bytes);
         if (!in.read(profile.data(), std::streamsize(profile.size())) || profile != profile_ ||
             !in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extra.size())) ||
-            head.bytes != image_bytes_(head.position)) {
+            head.bytes != image_bytes_(head.position) ||
+            std::uint64_t(head.shared_pages) * kPageBytes > head.bytes) {
             return false;
         }
         image.header.position = head.position;
@@ -760,10 +922,11 @@ private:
         return true;
     }
 
-    // A record's bytes into the image's pages, which no copy uses.
-    static bool read_bytes(std::istream& in, Image& image) {
-        for (std::uint64_t at = 0; in && at < image.bytes; at += kPageBytes) {
-            in.read(reinterpret_cast<char*>(image.pages[at / kPageBytes]),
+    // A record's bytes into the image's pages from page `first` on, which no copy uses.
+    static bool read_bytes(std::istream& in, Image& image, std::size_t first = 0) {
+        for (std::uint64_t at = std::uint64_t(first) * kPageBytes; in && at < image.bytes;
+             at += kPageBytes) {
+            in.read(reinterpret_cast<char*>(image.pages[at / kPageBytes].get()),
                     std::streamsize(std::min<std::uint64_t>(kPageBytes, image.bytes - at)));
         }
         return static_cast<bool>(in);
@@ -795,7 +958,11 @@ private:
             if (entry.path().extension() != ".img") { continue; }
             std::ifstream in(entry.path(), std::ios::binary);
             Image image;
-            if (!read_record_head(in, image) || index(image.tokens, image.media)) { continue; }
+            ContextImageRecordHeader head;
+            if (!read_record_head(in, image, head) || head.shared_pages != 0 ||
+                index(image.tokens, image.media)) {
+                continue;
+            }
             image.file      = entry.path();
             image.last_used = ++clock_;
             disk_used_ += entry.file_size();
@@ -825,7 +992,7 @@ private:
         const auto temporary = std::filesystem::path(path).concat(".tmp");
         {
             std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-            (void)write_record(out, image);
+            write_record(out, image);
             if (!out) {
                 std::error_code ignored;
                 std::filesystem::remove(temporary, ignored);
@@ -855,8 +1022,9 @@ private:
         if (sync_) { sync_(); }
         std::ifstream in(image.file, std::ios::binary);
         Image head;
-        if (!read_record_head(in, head) || head.tokens != image.tokens ||
-            head.media != image.media || !read_bytes(in, image)) {
+        ContextImageRecordHeader record;
+        if (!read_record_head(in, head, record) || record.shared_pages != 0 ||
+            head.tokens != image.tokens || head.media != image.media || !read_bytes(in, image)) {
             give_back(image);
             return false;
         }
@@ -866,15 +1034,16 @@ private:
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
-    bool pin_ahead_failed_  = false;
+    bool pinning_stopped_   = false;
     std::uint64_t clock_    = 0;
     std::string profile_;
     std::filesystem::path disk_dir_;
-    std::function<std::uint64_t(std::uint32_t)> image_bytes_;
+    std::function<std::uint64_t(std::uint32_t)> image_bytes_, stable_bytes_;
     std::function<void()> sync_;
+    std::function<std::optional<std::uint64_t>()> pinnable_;
     std::vector<std::unique_ptr<HostPages>> chunks_;
     std::vector<std::byte*> free_pages_;
-    std::vector<Image> images_;
+    std::vector<Image> images_; // last: its pages go back to the free ones
 };
 
 // The prefix cache file (--prefix-cache-file) of a family's store: read at startup and written at

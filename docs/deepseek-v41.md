@@ -407,8 +407,9 @@ Prefill rates, the outputs and the cost of a stopped prompt are
 ## The Engram table
 
 The two Engram blocks read 24 rows per token each (the 2-, 3- and 4-grams ending at the position,
-hashed per head), IQ4_NL rows of 256 values. Before each pass the executor reads the rows it
-addresses and copies them to the device:
+hashed per head), IQ4_NL rows of 256 values. IQ4_NL is the only row format the engine reads here, so
+the model has no larger table to prefer ([which table to use](qwen3-8-flash-next.md#which-table-to-use)).
+Before each pass the executor reads the rows it addresses and copies them to the device:
 
 - **Where it is stored.** In its own artifact: the model names the table by digest, and
   `--ngram-table PATH` supplies it (NInfer refuses a table with another digest). A model run without

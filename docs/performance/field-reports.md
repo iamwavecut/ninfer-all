@@ -22,6 +22,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
 | Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
+| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -680,6 +681,40 @@ launches an arm after a warm-up, four alternating rounds:
 
 At width 16 the smaller layouts, products of 7 and 33 rows and of 64 and 64, took 1.84% and 2.67%
 longer. One card; end-to-end decode was not measured.
+
+## RTX 3060: Qwen4-35B-A3B under Windows
+
+Reported by @brettcampbell22 in
+[iamwavecut/ninfer-all#357](https://github.com/iamwavecut/ninfer-all/issues/357), 5 December 2026.
+
+- RTX 3060 12 GB (`sm_86`, PCIe 4.0 x16), driver 591.59, WDDM, hardware-accelerated GPU scheduling
+  unset; Windows 11 Pro (build 26300), Core i5-11500, 64 GB of RAM. The second report names the
+  card "RTX 3060 Laptop GPU (12 GB)".
+- The Windows x64 CUDA 13.4 packages of releases 2026-12-05.1 (`09d8227`) and 2026-12-05.6
+  (`009f86c`).
+- The published UD-Q4_K_M and UD-IQ4_XS artifacts and the IQ4_NL n-gram table, checked against
+  `SHA256SUMS`.
+
+On 2026-12-05.1, with experts in host memory and CUDA Graphs on, the server stopped in its warm-up
+before it listened (the device wait report fired after 120 s), with the defaults as well as with
+this command:
+
+```powershell
+ninfer-serve Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer --model-id qwen4 --max-context 8192 --device 0 `
+  --expert-residency host --ngram-table Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer `
+  --spec none --expert-cache-mib 2048
+```
+
+`--no-cuda-graph` served. 2026-12-05.6 serves with graphs
+([#638](https://github.com/iamwavecut/ninfer-all/pull/638)): the UD-IQ4_XS artifact, experts in
+host memory, MTP with two drafts, the table in RAM; `CUDA graphs ready` took 751 ms and the server
+loaded in 28 to 52 s, also with a [loop adapter](../looped-qwen.md) of three passes. The reporter
+gives ranges over their requests, without prompt lengths:
+
+| Release | CUDA Graphs | Decode (tok/s) | Prompt (tok/s) |
+|---|---|---:|---:|
+| 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
+| 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
 
 ## Send a report
 

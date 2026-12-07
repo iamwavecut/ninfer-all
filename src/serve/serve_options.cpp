@@ -421,6 +421,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
+           "                                later host images take the pages an earlier one\n"
+           "                                saved and copy only the rest (default on;\n"
+           "                                --no-host-cache-sharing keeps whole copies)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -1160,6 +1164,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--host-cache-percent must be in [1,100]");
             }
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
+            continue;
+        }
+        if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
+                options.context_cache.host_cache_sharing = on;
+            })) {
             continue;
         }
         if (arg == "--disk-kv-path") {
@@ -2056,6 +2065,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             throw product::OptionConflict(
                 std::move(settings),
                 "--no-prefix-reuse cannot be combined with context-cache capacity options");
+        }
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw product::OptionConflict(
+                {"prefix-reuse", "host-cache-sharing"},
+                "--no-prefix-reuse cannot be combined with --host-cache-sharing");
         }
         if (options.auto_prefix_grid) {
             throw product::OptionConflict(

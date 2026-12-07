@@ -1,5 +1,7 @@
 #include "core/host_memory.h"
 
+#include "core/device.h"
+
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -333,6 +335,16 @@ std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexce
     (void)luid;
     return std::nullopt;
 #endif
+}
+
+std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
+    std::optional<std::uint64_t> out;
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        if (const auto room = pinnable_host_memory_bytes(device.rank(rank).props.luid)) {
+            out = out ? std::min(*out, *room) : *room;
+        }
+    }
+    return out;
 }
 
 std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexcept {

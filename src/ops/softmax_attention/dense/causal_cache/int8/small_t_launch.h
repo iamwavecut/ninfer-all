@@ -26,11 +26,12 @@ struct SmallTI8Launch : SmallTPartialLaunch {
 };
 
 // The tiled kernel at one tier (int8/small_t_tiled.cuh). Defined for the tiers
-// small_t_i8_tier_built() lists for the launch's row tiles.
+// small_t_i8_tier_built() lists for the geometry and the launch's row tiles.
 template <typename Geometry, int TokenTile, typename CacheInput, SmallTI8Tier Tier>
 void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input);
 
-// The pipelined kernel (int8/small_t_pipelined_launch.cuh): INT8 keys and values only.
+// The pipelined kernel (int8/small_t_pipelined_launch.cuh): INT8 keys and values, six query heads
+// per KV head.
 template <typename Geometry, int TokenTile, typename CacheInput>
 void launch_small_t_i8_pipelined(const SmallTI8Launch& launch, CacheInput input);
 

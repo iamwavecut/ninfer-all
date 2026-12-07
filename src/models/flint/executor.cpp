@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -14,6 +15,7 @@
 #include "models/flint/cpu_experts.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/weight_read_ahead.h"
 #include "models/flint/kernels.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ninfer/ops/batch_rows.h"
@@ -232,6 +234,7 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came from a prompt, a checkpoint or an
     // image: they hold the window before it and what the sequence wrote since (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    ImageFloors image_floors;
     // Device staging: tokens, positions, sequences for up to max(prefill_chunk, sequences) rows. A
     // branch pass's rows: d_slots, the position whose cache slot each takes; d_starts, its branch's
     // first row.
@@ -244,7 +247,8 @@ struct Executor::Impl {
     // (ops/moe_expert_prefetch.h): the block before writes the block's router input guessed from
     // its output (FfnCombineArgs::guess_x); on guess_stream the block's router scores it, and once
     // the block's QKV product is done its guess_budget best experts are read beside its attention.
-    // 0: off (host or disk experts, expert parallelism, or an L2 that holds fewer than two).
+    // 0: off (host or disk experts, expert parallelism, an L2 that holds fewer than two, or the
+    // weight read-ahead below, which takes its place).
     int guess_budget = 0;
     cudaStream_t guess_stream = nullptr;
     cudaEvent_t guess_fork = nullptr, guess_done = nullptr;
@@ -253,6 +257,10 @@ struct Executor::Impl {
     // block's FFN norm while block_tail writes its guess.
     bool guess_pending       = false;
     const float* guess_scale = nullptr;
+    // A decode call of up to its columns() rows reads each block's weights into the L2 cache ahead
+    // of the kernels that take them (models/weight_read_ahead.h). Null with host or disk experts,
+    // with expert parallelism, and on a device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -311,6 +319,7 @@ struct Executor::Impl {
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         const auto& w = model.weights();
         embedding     = native_weight(model.weight(w.token_embedding).view);
         head          = matrix(model, {w.output_head});
@@ -606,6 +615,7 @@ struct Executor::Impl {
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
+        plan_ahead();
         plan_guess();
         if (!model.expert_banks().empty()) { plan_delivery(); }
     }
@@ -1510,8 +1520,39 @@ struct Executor::Impl {
                               stream);
     }
 
-    void plan_guess() {
+    // The weight read-ahead of narrow decode calls, with device experts on one device.
+    // Flint (UD-Q4_K_XL), one request on an RTX 5090: 429.7 -> 460.2 tok/s without drafts, 446.7 ->
+    // 478.1 with lookup drafts. An RTX 3090's L2 cache admits no launch
+    // (ops::weight_read_ahead_budget).
+    void plan_ahead() {
         if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel()) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // Block li's launch, at its start: the weights its kernels come to after the QKV product,
+    // in their order, then the next block's QKV rows.
+    void read_weights_ahead(std::size_t li) {
+        const LayerPlan& p = layers[li];
+        models::WeightSpans spans;
+        spans.add(p.output);
+        spans.add(p.gate_up);
+        spans.add(p.down);
+        if (p.moe) { spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4); }
+        if (li + 1 < layers.size()) {
+            for (const Weight& w : layers[li + 1].qkv) { spans.add(w); }
+        }
+        ahead->launch(spans, stream);
+    }
+
+    void plan_guess() {
+        // Not beside the weight read-ahead, whose lanes run in every one-row call: on an RTX 5090
+        // one request without drafts ran 460.7 / 450.8 tok/s with the lanes alone, 449.7 / 441.0
+        // with both, 430.0 / 419.5 with the guess alone and 415.0 / 405.5 with neither.
+        if (ahead != nullptr || model.expert_residency() != ExpertResidency::Device ||
+            model.expert_parallel()) {
             return;
         }
         const int width = int(config.moe_intermediate_size);
@@ -2413,9 +2454,11 @@ struct Executor::Impl {
         // One row guesses each MoE block's experts from the block before (guess()).
         const bool guess_call = guess_budget > 0 && b == 1;
         bool guessed          = false;
+        const bool ahead_call = ahead != nullptr && b <= ahead->columns();
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
+            if (ahead_call) { read_weights_ahead(li); }
             auto* qkv = static_cast<float*>(
                 workspace->alloc_bytes(std::size_t(b) * p.qkv_rows * 4).data);
             project_qkv(q8 ? nullptr : &x, q8 ? &xq : nullptr, p, b, qkv);
@@ -2516,6 +2559,7 @@ struct Executor::Impl {
             }
             store_tap(li, h, 0, b);
         }
+        if (ahead_call) { ahead->join(stream); }
         if (guessed) {
             // The last read-ahead joins the main stream (a captured graph ends joined).
             CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));
@@ -2754,22 +2798,35 @@ struct Executor::Impl {
         }
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The full-attention rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
         std::uint64_t bytes = 0;
         for (const LayerPlan& p : layers) {
-            if (p.full) {
-                bytes += std::uint64_t(kv_heads) * position * full_row_bytes();
-            } else {
-                for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
-            }
+            if (p.full) { bytes += std::uint64_t(kv_heads) * tokens * full_row_bytes(); }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = full_bytes(position);
+        for (const LayerPlan& p : layers) {
+            if (p.full) { continue; }
+            for (const auto& ring : ring_buffers(p, 0)) { bytes += ring.second; }
         }
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
-    // Copies a sequence's image between the device and the host pages: the rings (from or to its
-    // checkpoint with `checkpoint`) and the full-attention rows below `position`.
+    // Copies a sequence's image between the device and the host pages from page `first_page` on:
+    // its blocks, then the rings (from or to its checkpoint with `checkpoint`) and the
+    // full-attention rows past them below `position`.
     void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save, bool checkpoint) {
+                    std::size_t page_bytes, bool save, bool checkpoint,
+                    std::size_t first_page = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("flint image: pages do not hold the image");
         }
@@ -2778,7 +2835,9 @@ struct Executor::Impl {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                if (save) {
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
                     CUDA_CHECK(cudaMemcpyAsync(host, device, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(device, host, in_page, cudaMemcpyHostToDevice, stream));
@@ -2788,18 +2847,27 @@ struct Executor::Impl {
                 at += in_page;
             }
         };
+        // Each head's positions [begin, end) of a full-attention layer, area by area (F16 K and V,
+        // or the planes' codes and scales).
+        const auto full = [&](const LayerPlan& p, std::size_t begin, std::size_t end) {
+            for (const KvArea* area : full_areas(p)) {
+                auto* base = static_cast<std::uint8_t*>(area->p) +
+                             std::size_t(sequence) * kv_heads * area->row_bytes +
+                             begin * area->position_bytes;
+                for (int h = 0; h < kv_heads; ++h) {
+                    copy(base + h * area->row_bytes, (end - begin) * area->position_bytes);
+                }
+            }
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (const LayerPlan& p : layers) {
+                if (p.full) { full(p, begin, begin + kImageBlockTokens); }
+            }
+        }
         for (const LayerPlan& p : layers) {
             if (p.full) {
-                // Each head's positions below `position`, area by area (F16 K and V, or the
-                // planes' codes and scales).
-                for (const KvArea* area : full_areas(p)) {
-                    auto* base = static_cast<std::uint8_t*>(area->p) +
-                                 std::size_t(sequence) * kv_heads * area->row_bytes;
-                    for (int h = 0; h < kv_heads; ++h) {
-                        copy(base + h * area->row_bytes,
-                             std::size_t(position) * area->position_bytes);
-                    }
-                }
+                full(p, whole, position);
                 continue;
             }
             const auto rings = ring_buffers(p, sequence);
@@ -2814,9 +2882,10 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
-        copy_image(sequence, position, pages, page_bytes, true, at != nullptr);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
         return {position};
     }
 
@@ -2828,6 +2897,7 @@ struct Executor::Impl {
         back(sequence, image.position, false);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence)  = image.position;
+        image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
     }
 
@@ -2839,6 +2909,7 @@ struct Executor::Impl {
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
         positions[sequence]  = from.position;
+        image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
     }
 
@@ -2858,6 +2929,7 @@ struct Executor::Impl {
             return false;
         }
         positions[sequence] = at - tokens;
+        image_floors.lower(sequence, at - tokens);
         return true;
     }
 };
@@ -2884,8 +2956,17 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
 }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -2895,6 +2976,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 
 void Executor::reset(std::uint32_t sequence) {
     impl_->positions.at(sequence)  = 0;
+    impl_->image_floors.lower(sequence, 0);
     impl_->ring_floor.at(sequence) = 0;
     impl_->release(sequence);
 }

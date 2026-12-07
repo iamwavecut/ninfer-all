@@ -7,6 +7,7 @@
 #include "core/device_wait.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_worker_pool.h"
+#include "core/image_blocks.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_view.h"
@@ -41,6 +42,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/loop.h"
+#include "ninfer/ops/moe_expert_prefetch.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/ngram_rows.h"
@@ -184,6 +186,26 @@ struct ProjectionInto {
     return std::all_of(p.pieces.begin(), p.pieces.end(), [](const Projection::Piece& piece) {
         return is_gguf(piece.weight.weight.qtype);
     });
+}
+
+// Whether a projection takes a group of a pass's one-token parts in one call: a GGUF projection,
+// which then reads its weights once instead of once a sequence, and a one-operand projection whose
+// kernel does the same with every column the bytes of a call of its own
+// (ops::linear_columns_alone).
+[[nodiscard]] bool columns_together(const Projection& p) {
+    if (gguf_projection(p)) { return true; }
+    return p.pieces.size() == 1 &&
+           ops::linear_columns_alone(p.pieces.front().weight.weight, kVectorTokens);
+}
+
+// More than kVectorTokens decode tokens of a pass in a row (a column each) take such a projection
+// in calls of up to this many columns, on the route of that width, instead of kVectorTokens.
+// Measured at 48 requests of Qwen4-35B-A3B on an RTX 5090: a Q8 or BF16 projection 16 of 16, 24
+// and 64 (tok/s 1,245, 829, 952; 1,117 in eights), a GGUF one 64 of 32 and 64.
+constexpr std::int32_t kWideColumnsPlain = 16;
+constexpr std::int32_t kWideColumnsGguf  = 64;
+[[nodiscard]] std::int32_t wide_columns(const Projection& p) {
+    return gguf_projection(p) ? kWideColumnsGguf : kWideColumnsPlain;
 }
 
 // Each out <- its projection of x (BF16 [k, T]). The GGUF projections run as one gguf_project,
@@ -893,6 +915,15 @@ struct RankState {
     // stream waits for before it replays the pass's graphs (fence_uploads).
     cudaEvent_t uploaded = nullptr;
     ops::GgufMoeSide side;        // the decode MoE's shared expert runs there concurrently
+    // The weight read-ahead of a decode call (run_segment): the two lanes its launches alternate
+    // between, the events that fork a lane from the rank's stream and join it at a segment's end,
+    // the device word the launches take turns by, their count, and what one may read
+    // (ops::weight_read_ahead_budget).
+    std::array<cudaStream_t, 2> ahead{};
+    cudaEvent_t ahead_fork = nullptr, ahead_join = nullptr;
+    DeviceBuffer ahead_turn;
+    unsigned ahead_launches   = 0;
+    std::int64_t ahead_budget = 0;
     bool side_convolution = false; // this pass's convolution and recurrence run there
     bool side_gate        = false; // a sparse-attention pass's output gate projects there
     // Activation planes (capacity: prefill_chunk tokens).
@@ -928,6 +959,10 @@ struct RankState {
     DeviceBuffer gdn_backing;
     std::unique_ptr<LinearAttentionStatePool> gdn;
     DeviceBuffer slot_ids; // I32 [sequences] = 0, 1, ...: a sequence's pool slot on the device
+    // A pass's slot of each column (I32 [sequences]), staged by the first layer that takes its
+    // parts' recurrences in one launch (gdn_recurrences).
+    DeviceBuffer part_slots;
+    bool part_slots_staged = false;
     DeviceBuffer route_done; // the router's completion counter (moe_route), zero between calls
     // Speculative verification (an executor with drafts): the replay records of the rank's Gated
     // DeltaNet layers and their fold, each sparse-attention layer's indexer projections (BF16
@@ -1105,6 +1140,7 @@ struct Executor::Impl {
     std::vector<Segment> segments;
     std::vector<RankState> ranks;
     std::vector<SequenceState> sequences;
+    ImageFloors image_floors;
     // A layer's index in its rank's Gated DeltaNet pool, and in its rank's indexer records.
     std::vector<std::uint32_t> gdn_local, qsa_local;
     // MTP speculative decoding (options.draft_tokens > 0). The MTP layer's index in the per-layer
@@ -1116,6 +1152,8 @@ struct Executor::Impl {
     std::uint32_t active_verify_width = 0;
     std::int32_t domain        = 0;
     bool verifying             = false;
+    // The pool slot of each column of the pass under way (gdn_recurrences).
+    std::vector<std::int32_t> pass_slots;
     // A pass of `forward`: a prompt chunk, whose tensor-parallel exchanges take the prompt
     // partials (ExecutorOptions::tensor_parallel_prompt_partials).
     bool prompt_pass = false;
@@ -1664,6 +1702,11 @@ struct Executor::Impl {
             if (rank.side.fork != nullptr) { cudaEventDestroy(rank.side.fork); }
             if (rank.side.join != nullptr) { cudaEventDestroy(rank.side.join); }
             if (rank.side.stream != nullptr) { cudaStreamDestroy(rank.side.stream); }
+            if (rank.ahead_fork != nullptr) { cudaEventDestroy(rank.ahead_fork); }
+            if (rank.ahead_join != nullptr) { cudaEventDestroy(rank.ahead_join); }
+            for (const cudaStream_t lane : rank.ahead) {
+                if (lane != nullptr) { cudaStreamDestroy(lane); }
+            }
         }
         if (mtp_staged != nullptr) {
             RankBinding bind(device, model.head_rank());
@@ -1692,6 +1735,26 @@ struct Executor::Impl {
     }
 
     [[nodiscard]] bool tensor() const noexcept { return model.tensor_parallel(); }
+
+    // Whether any decode call reads its weights ahead (run_segment); the ranks create their lanes
+    // only then, because idle lanes are not free (allocate_ranks). None does:
+    //  - under tensor parallelism (run_tensor_segment);
+    //  - in a dense model: its MLP streams its rows the whole layer long and leaves the memory no
+    //    bandwidth to spare (the synthetic 27B geometry on an RTX 5090: 69.4 tok/s with the
+    //    read-ahead, 76.8 without);
+    //  - over native host experts: the hybrid experts' service has not run beside a lane;
+    //  - over latent experts with staged misses: they keep the copy engine in every call
+    //    (allocate_misses).
+    [[nodiscard]] bool reads_weights_ahead() const {
+        if (tensor() || config.dense()) { return false; }
+        if (model.options().experts != ExpertResidency::Host) { return true; }
+        const bool native = std::any_of(layers.begin(), layers.end(), [](const auto& layer) {
+            return layer.moe.native.has_value();
+        });
+        const bool staged =
+            options.expert_cache_bytes != 0 && !options.hybrid_experts.mapped_misses;
+        return !native && !(config.latent_moe && staged);
+    }
 
     // A loop adapter that runs more than one pass, and LoopCD-Hidden on its last.
     [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
@@ -2431,15 +2494,19 @@ struct Executor::Impl {
             static_cast<std::int32_t>(config.hc_count),
             static_cast<std::int32_t>(config.hidden_size),
             static_cast<std::int32_t>(config.hc_lowrank), t);
+        const auto hidden    = static_cast<std::int32_t>(config.hidden_size);
+        const auto experts   = static_cast<std::int32_t>(config.num_experts);
         if (!config.dense()) {
-            bytes = std::max(
-                {bytes, ops::moe_experts_gguf_workspace_bytes(t, config.expert_output_scales),
-                 ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts))});
+            bytes = std::max({bytes,
+                              ops::moe_experts_gguf_workspace_bytes(hidden, experts, t,
+                                                                    config.expert_output_scales),
+                              ops::moe_route_workspace_bytes(t, experts)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
-                bytes, ops::moe_experts_gguf_part_workspace_bytes(t, config.expert_output_scales) +
+                bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
+                                                                  config.expert_output_scales) +
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -2454,12 +2521,11 @@ struct Executor::Impl {
         if (mtp && rank == model.head_rank()) {
             planned.push_back(&mtp->layer);
             if (!config.dense()) {
+                const auto drafted = static_cast<std::int32_t>(model.mtp_config()->num_experts);
                 bytes = std::max(
-                    {bytes,
-                     ops::moe_route_workspace_bytes(
-                         t, static_cast<std::int32_t>(model.mtp_config()->num_experts)),
+                    {bytes, ops::moe_route_workspace_bytes(t, drafted),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
-                     ops::moe_experts_gguf_workspace_bytes(t) +
+                     ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
                               256)});
             }
@@ -2513,11 +2579,9 @@ struct Executor::Impl {
                                                          &plan.gdn->a, &plan.gdn->b},
                                                         t),
                                   projection_workspace(plan.gdn->output, t)});
-                bytes =
-                    std::max(bytes, ops::gated_delta_net_workspace_capacity_bytes(
-                                        static_cast<std::int32_t>(config.linear_num_key_heads),
-                                        static_cast<std::int32_t>(config.linear_num_value_heads),
-                                        true, 1, t));
+                // The rank's own heads: a tensor-parallel rank runs only its share of them.
+                bytes = std::max(bytes, ops::gated_delta_net_workspace_capacity_bytes(
+                                            plan.gdn->key_heads, plan.gdn->value_heads, true, 1, t));
             }
             if (plan.qsa) {
                 std::array<const Projection*, 2> fp32_outputs{};
@@ -2739,6 +2803,7 @@ struct Executor::Impl {
             rank.block_table.copy_from_host(identity.data(), std::size_t(pages) * 4);
             rank.slot_ids = DeviceBuffer(std::size_t(options.sequences) * 4);
             rank.slot_ids.copy_from_host(identity.data(), std::size_t(options.sequences) * 4);
+            rank.part_slots = DeviceBuffer(std::size_t(options.sequences) * 4);
             rank.route_done = DeviceBuffer(4);
             rank.route_done.fill(0);
             // ids, positions, RoPE positions, scatter columns, three-axis RoPE positions, LoopCD
@@ -2756,6 +2821,23 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamCreateWithFlags(&rank.side.stream, cudaStreamNonBlocking));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.side.fork, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.side.join, cudaEventDisableTiming));
+            // No lanes where no call reads ahead (reads_weights_ahead): under tensor parallelism,
+            // with a rank's two idle lanes, Qwen4-35B-A3B UD-IQ4_XS decoded at 307.6 tok/s on two
+            // RTX 5090s, against 327.3 without them and 325.9 before the read-ahead.
+            if (reads_weights_ahead()) {
+                int current = 0;
+                CUDA_CHECK(cudaGetDevice(&current));
+                rank.ahead_budget = ops::weight_read_ahead_budget(current);
+            }
+            if (rank.ahead_budget > 0) {
+                for (cudaStream_t& lane : rank.ahead) {
+                    CUDA_CHECK(cudaStreamCreateWithFlags(&lane, cudaStreamNonBlocking));
+                }
+                CUDA_CHECK(cudaEventCreateWithFlags(&rank.ahead_fork, cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&rank.ahead_join, cudaEventDisableTiming));
+                rank.ahead_turn = DeviceBuffer(4);
+                rank.ahead_turn.fill(0);
+            }
             memory.ranks[r].workspace_bytes += total + rank.workspace->capacity();
             ranks.push_back(std::move(rank));
         }
@@ -3137,6 +3219,7 @@ struct Executor::Impl {
     void allocate_sequences() {
         const std::uint64_t width = std::uint64_t(config.hc_count) * config.hidden_size;
         allocate_gdn_pools();
+        image_floors.assign(options.sequences);
         // One rank's state of layer i for sequence s.
         const auto layer_state = [&](const LayerPlan& plan, std::size_t i, std::uint32_t s) {
             RankBinding bind(device, plan.rank);
@@ -3697,6 +3780,18 @@ struct Executor::Impl {
         miss.staging_bytes  = kStagingBytes;
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
         miss.disk = ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct};
+        // A decode call of up to kReadAheadMissTokens tokens reads ahead beside its wait for the
+        // misses (run_segment), and then its copies run as its own kernel; a wider call copies
+        // with the copy engine and reads nothing ahead. One request without drafts, RTX 5090, host
+        // experts, against the copy engine without the read-ahead: Qwen3.8-Flash-Next IQ1_M 164.8
+        // -> 178.3 tok/s, Qwen4-35B-A3B UD-IQ4_XS 267.2 -> 289.2. With the copy kernel and the
+        // read-ahead in every call up to kVectorTokens tokens, MTP drafts ran 294.4 -> 292.5
+        // (IQ1_M). Latent experts keep the copy engine in every call and read nothing ahead
+        // beside their misses (reads_weights_ahead leaves their ranks without lanes): with the
+        // copy kernel in calls of one token Edge0-120B's MTP rounds ran 156.4 tok/s against 165.7
+        // (165.7 before the read-ahead).
+        miss.read_ahead = std::any_of(ranks.begin(), ranks.end(),
+                                      [](const auto& rank) { return rank.ahead_budget > 0; });
         // A verification's tokens, or a plain step's one token per sequence.
         const std::uint32_t joint = std::max(verify_width * speculative_rows(), options.sequences);
         const bool pooled = std::all_of(layers.begin(), layers.end(), [&](const auto& plan) {
@@ -4016,6 +4111,7 @@ struct Executor::Impl {
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
         sequence.position = 0;
+        image_floors.lower(s, 0);
         sequence.context  = ngram.order != 0
                                 ? NgramContext::sequence_start(ngram, config.eos_token_id)
                                 : NgramContext{};
@@ -4334,8 +4430,25 @@ struct Executor::Impl {
     // reads the weights once instead of once a sequence; `together` false (a projection of another
     // format) keeps a call per part.
     [[nodiscard]] static std::vector<ColumnRun> projection_groups(std::span<const Part> parts,
-                                                                  bool together) {
+                                                                  bool together,
+                                                                  std::int32_t wide = 0) {
         std::vector<ColumnRun> groups;
+        // More than kVectorTokens decode tokens in a row take calls of up to `wide` columns.
+        if (together && wide > kVectorTokens && parts.size() > std::size_t(kVectorTokens)) {
+            bool row = true;
+            for (std::size_t k = 0; k < parts.size() && row; ++k) {
+                row = parts[k].count == 1 &&
+                      parts[k].column == parts.front().column + static_cast<std::int32_t>(k);
+            }
+            if (row) {
+                const auto count = static_cast<std::int32_t>(parts.size());
+                for (std::int32_t first = 0; first < count; first += wide) {
+                    groups.push_back({.column = parts.front().column + first,
+                                      .count  = std::min(wide, count - first)});
+                }
+                return groups;
+            }
+        }
         for (const Part& part : parts) {
             if (together && !groups.empty()) {
                 ColumnRun& last = groups.back();
@@ -4357,7 +4470,8 @@ struct Executor::Impl {
     static void project_columns(const Projection& p, void* x, void* out,
                                 std::span<const Part> parts, WorkspaceArena& ws, cudaStream_t s,
                                 DType output_type = DType::BF16) {
-        for (const ColumnRun& group : projection_groups(parts, gguf_only(p))) {
+        for (const ColumnRun& group :
+             projection_groups(parts, columns_together(p), wide_columns(p))) {
             const Tensor in(columns(x, p.k, group.column, 2), DType::BF16, {p.k, group.count});
             Tensor o(columns(out, p.rows, group.column, dtype_size(output_type)), output_type,
                      {p.rows, group.count});
@@ -4396,7 +4510,11 @@ struct Executor::Impl {
             std::vector<ops::LinearInto> into;
             outs.reserve(single.size());
             into.reserve(single.size());
-            for (const ColumnRun& group : projection_groups(parts, false)) {
+            const bool together =
+                std::all_of(single.begin(), single.end(), [](const ColumnsInto* c) {
+                    return columns_together(*c->projection);
+                });
+            for (const ColumnRun& group : projection_groups(parts, together, kWideColumnsPlain)) {
                 const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
                 outs.clear();
                 into.clear();
@@ -4422,7 +4540,7 @@ struct Executor::Impl {
         std::vector<ProjectionInto> into;
         outs.reserve(gguf.size());
         into.reserve(gguf.size());
-        for (const ColumnRun& group : projection_groups(parts, true)) {
+        for (const ColumnRun& group : projection_groups(parts, true, kWideColumnsGguf)) {
             const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
             outs.clear();
             into.clear();
@@ -4624,7 +4742,7 @@ struct Executor::Impl {
     }
 
     void gdn_part(const LayerPlan& plan, std::size_t index, LayerState& state, RankState& rank,
-                  const Part& part, std::int32_t t) {
+                  const Part& part, std::int32_t t, bool recurrence = true) {
         const GdnPlan& g     = *plan.gdn;
         WorkspaceArena& ws   = *rank.workspace;
         const bool aside     = std::exchange(rank.side_convolution, false);
@@ -4695,7 +4813,7 @@ struct Executor::Impl {
                                                v3.view({dh, nv, n, 1}), gate.view({nv, n, 1}),
                                                beta.view({nv, n, 1}), scale, states, Tensor{}, slot,
                                                record->key, record->value, record->gate, o4, s);
-        } else {
+        } else if (recurrence) {
             Tensor ssm(state.ssm.data, DType::FP32, {dh, dh, nv});
             auto scope = ws.scope();
             ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
@@ -4723,7 +4841,8 @@ struct Executor::Impl {
                            config.gdn_gate_silu ? ops::GateActivation::Silu
                                                 : ops::GateActivation::Sigmoid,
                            config.rms_norm_eps, gated_rows, s);
-        for (const ColumnRun& group : projection_groups(parts, gguf_only(g.output))) {
+        for (const ColumnRun& group :
+             projection_groups(parts, columns_together(g.output), wide_columns(g.output))) {
             const Tensor gated(columns(p.gated, vd, group.column, 2), DType::BF16,
                                {vd, group.count});
             Tensor y = mixer_output(rank, group, partial);
@@ -4734,6 +4853,122 @@ struct Executor::Impl {
             Tensor y = mixer_output(rank, span, partial);
             add_output_update(update, gated, y, ws, s);
         }
+    }
+
+    // Whether a layer's recurrences of these parts run as one launch: a decode token each in
+    // consecutive columns, every sequence's state its own slot of the rank's pool.
+    template <typename StateOf>
+    [[nodiscard]] bool recurrences_together(const LayerPlan& plan, std::size_t index,
+                                            RankState& rank, std::span<const Part> parts,
+                                            const StateOf& state_of) const {
+        if (!plan.gdn || verifying || branch_capture != nullptr ||
+            parts.size() < 2 || parts.size() > 64 || pass_slots.size() < parts.size()) {
+            return false;
+        }
+        const Tensor pool = rank.gdn->layer_view(gdn_local[index]).recurrent;
+        if (pool.dtype != DType::FP32) { return false; }
+        const std::size_t stride = pool.bytes() / std::size_t(pool.ne[3]);
+        for (std::size_t k = 0; k < parts.size(); ++k) {
+            const Part& part = parts[k];
+            if (part.count != 1 || part.column != parts.front().column + std::int32_t(k) ||
+                state_of(part).ssm.data !=
+                    static_cast<std::byte*>(pool.data) + part.sequence->slot * stride) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether those parts' convolutions run as one launch too (recurrences_together holds): every
+    // sequence's window its own slot of the rank's pool, a BF16 kernel.
+    template <typename StateOf>
+    [[nodiscard]] bool convolutions_together(const LayerPlan& plan, std::size_t index,
+                                             RankState& rank, std::span<const Part> parts,
+                                             const StateOf& state_of) const {
+        if (plan.gdn->convolution.dtype != DType::BF16) { return false; }
+        const Tensor pool = rank.gdn->layer_view(gdn_local[index]).conv;
+        if (pool.dtype != DType::BF16 || pool.ne[0] != plan.gdn->qkv.rows ||
+            pool.ne[1] != static_cast<std::int32_t>(config.linear_conv_kernel_dim - 1)) {
+            return false;
+        }
+        const std::size_t stride = pool.bytes() / std::size_t(pool.ne[2]);
+        return std::all_of(parts.begin(), parts.end(), [&](const Part& part) {
+            return state_of(part).conv.data ==
+                   static_cast<std::byte*>(pool.data) + part.sequence->slot * stride;
+        });
+    }
+
+    // The pass's slot of each column on the device, staged once a pass.
+    void stage_part_slots(RankState& rank) {
+        if (rank.part_slots_staged) { return; }
+        CUDA_CHECK(cudaMemcpyAsync(rank.part_slots.p, pass_slots.data(), pass_slots.size() * 4,
+                                   cudaMemcpyHostToDevice, rank.stream));
+        rank.part_slots_staged = true;
+    }
+
+    // The convolutions (and plain gates) of a decode step's parts in one launch, each on its
+    // sequence's slot; a row's values are those of gdn_part's call.
+    void gdn_convolutions(const LayerPlan& plan, std::size_t index, RankState& rank,
+                          std::span<const Part> parts, std::int32_t t) {
+        const GdnPlan& g     = *plan.gdn;
+        const cudaStream_t s = rank.stream;
+        const GdnPlanes p    = gdn_planes(g, rank, t);
+        const auto b         = static_cast<std::int32_t>(parts.size());
+        const auto column    = parts.front().column;
+        const auto nk        = g.key_heads;
+        const auto nv        = g.value_heads;
+        const auto kd = nk * static_cast<std::int32_t>(config.linear_key_head_dim);
+        const auto vd = nv * static_cast<std::int32_t>(config.linear_value_head_dim);
+        stage_part_slots(rank);
+        const Tensor qkv(columns(p.qkv, g.qkv.rows, column, 2), DType::BF16, {g.qkv.rows, b});
+        Tensor q(columns(p.q, kd, column, 2), DType::BF16, {kd, b});
+        Tensor k(columns(p.k, kd, column, 2), DType::BF16, {kd, b});
+        Tensor v(columns(p.v, vd, column, 2), DType::BF16, {vd, b});
+        Tensor states = rank.gdn->layer_view(gdn_local[index]).conv;
+        const Tensor slots(static_cast<std::int32_t*>(rank.part_slots.p) + column, DType::I32, {b});
+        if (!gates_in_convolution(plan.loop ? &*plan.loop : nullptr)) {
+            ops::causal_conv1d_silu_split_slots(qkv, g.convolution, states, slots, q, k, v, s);
+            return;
+        }
+        const Tensor ga(columns(p.a, nv, column, 2), DType::BF16, {nv, b}),
+            gb(columns(p.b, nv, column, 2), DType::BF16, {nv, b});
+        Tensor gate(p.gate + std::size_t(nv) * std::size_t(column), DType::FP32, {nv, b});
+        Tensor beta(p.beta + std::size_t(nv) * std::size_t(column), DType::FP32, {nv, b});
+        const ops::GdnGatingOperands gating{.a        = &ga,
+                                            .b        = &gb,
+                                            .A_log    = &g.a_log,
+                                            .dt_bias  = &g.dt_bias,
+                                            .g        = &gate,
+                                            .beta     = &beta,
+                                            .a_is_log = config.gdn_a_is_log};
+        ops::causal_conv1d_silu_split_slots(qkv, g.convolution, states, slots, q, k, v, s, &gating);
+    }
+
+    // The recurrences of a decode step's parts in one launch, each from and into its sequence's
+    // slot; a row's arithmetic is that of a call of its own.
+    void gdn_recurrences(const LayerPlan& plan, std::size_t index, RankState& rank,
+                         std::span<const Part> parts, std::int32_t t) {
+        const GdnPlan& g     = *plan.gdn;
+        const cudaStream_t s = rank.stream;
+        const GdnPlanes p    = gdn_planes(g, rank, t);
+        const auto b         = static_cast<std::int32_t>(parts.size());
+        const auto column    = parts.front().column;
+        const auto nk        = g.key_heads;
+        const auto nv        = g.value_heads;
+        const auto dh = static_cast<std::int32_t>(config.linear_value_head_dim);
+        const auto kd = nk * static_cast<std::int32_t>(config.linear_key_head_dim);
+        const auto vd = nv * dh;
+        stage_part_slots(rank);
+        const Tensor q(columns(p.q, kd, column, 2), DType::BF16, {dh, nk, 1, b});
+        const Tensor k(columns(p.k, kd, column, 2), DType::BF16, {dh, nk, 1, b});
+        const Tensor v(columns(p.v, vd, column, 2), DType::BF16, {dh, nv, 1, b});
+        const Tensor gate(p.gate + std::size_t(nv) * std::size_t(column), DType::FP32, {nv, 1, b});
+        const Tensor beta(p.beta + std::size_t(nv) * std::size_t(column), DType::FP32, {nv, 1, b});
+        Tensor o(columns(p.o, vd, column, 2), DType::BF16, {dh, nv, 1, b});
+        Tensor states = rank.gdn->layer_view(gdn_local[index]).recurrent;
+        const Tensor slots(static_cast<std::int32_t*>(rank.part_slots.p) + column, DType::I32, {b});
+        ops::gated_delta_net_batch_update(q, k, v, gate, beta, 1.0F / std::sqrt(float(dh)), true,
+                                          states, slots, slots, o, s);
     }
 
     // One part's Gated DeltaNet in a pass of its own.
@@ -5098,7 +5333,8 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
         }
         ops::sigmoid_mul(gate, flat, s);
-        for (const ColumnRun& group : projection_groups(parts, gguf_only(a.output))) {
+        for (const ColumnRun& group :
+             projection_groups(parts, columns_together(a.output), wide_columns(a.output))) {
             const Tensor in(columns(p.attention, width, group.column, 2), DType::BF16,
                             {width, group.count});
             Tensor y = mixer_output(rank, group, partial);
@@ -5147,18 +5383,23 @@ struct Executor::Impl {
             qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop,
                         !kv_only);
         }
+        const bool together = recurrences_together(plan, i, rank, parts, state_of);
+        const bool convolved =
+            together && convolutions_together(plan, i, rank, parts, state_of);
+        if (convolved) { gdn_convolutions(plan, i, rank, parts, t); }
         for (std::size_t k = 0; k < parts.size(); ++k) {
             const Part& part  = parts[k];
             LayerState& state = state_of(part);
             if (k > first_branch) { restore_branch_layer(state, slot, rank, kMixerRegions); }
             if (plan.gdn) {
-                gdn_part(plan, i, state, rank, part, t);
+                if (!convolved) { gdn_part(plan, i, state, rank, part, t, !together); }
             } else {
                 qsa_part(*plan.qsa, state, rank, part, t, target_inputs(i, state, rank, part),
                          kv_only);
             }
             if (k == 0) { capture_branch_layer(state, slot, rank, kMixerRegions); }
         }
+        if (together) { gdn_recurrences(plan, i, rank, parts, t); }
         if (kv_only) { return; }
         if (plan.gdn) {
             gdn_output(*plan.gdn, rank, parts, t, partial, loop);
@@ -5703,8 +5944,47 @@ struct Executor::Impl {
         const std::size_t first_branch = branch_capture != nullptr ? 1 : 0;
         const Tensor moe_out(rank.y, DType::FP32, {h, t});
         bool pending = false;
+        // A decode call of up to kVectorTokens tokens reads ahead on a lane beside the rank's
+        // stream (ops::weight_read_ahead): at a layer's start, the weights its kernels come to
+        // after the mixer's input projections, then the next layer's first. Each kernel then finds
+        // its weights in the L2 cache, read while the kernels before it left the memory's
+        // bandwidth unused. The launches alternate between two lanes and take turns, so one that
+        // runs late stops when the next starts. Not beside staged misses whose service submits a
+        // request's device work itself: the call's graph waits on the device for that work, and
+        // with a lane's branch in the graph it never finished (copy_kernel_default). With the
+        // copy kernel, which serves the calls of up to kReadAheadMissTokens tokens where a rank
+        // reads ahead, the service submits none. A rank has a budget only where some call reads
+        // ahead (reads_weights_ahead).
+        const bool reads_ahead = t <= kVectorTokens && !prompt_weights() && rank.ahead_budget > 0 &&
+                                 !(served_by_misses(t) && misses->service_submits(t));
+        std::array<bool, 2> ahead_forked{};
+        // Whether layer i's launch went out.
+        const auto read_ahead = [&](std::size_t i) {
+            std::array<ops::WeightSpan, ops::kWeightReadAheadSpans> spans{};
+            int count = read_ahead_spans(layers[i], false, spans, 0);
+            if (i + 1 < layers.size() && layers[i + 1].rank == segment.rank) {
+                count = read_ahead_spans(layers[i + 1], true, spans, count);
+            }
+            // The cache keeps what was read last: the spans' prefix that fits the launch's budget.
+            std::int64_t bytes = 0;
+            int kept           = 0;
+            while (kept < count && bytes + spans[std::size_t(kept)].bytes <= rank.ahead_budget) {
+                bytes += spans[std::size_t(kept++)].bytes;
+            }
+            if (kept == 0) { return false; }
+            const unsigned id      = ++rank.ahead_launches;
+            const std::size_t lane = id & 1u;
+            CUDA_CHECK(cudaEventRecord(rank.ahead_fork, rank.stream));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.ahead[lane], rank.ahead_fork));
+            ops::weight_read_ahead(spans.data(), kept, rank.ahead[lane],
+                                   static_cast<unsigned*>(rank.ahead_turn.p), id);
+            ahead_forked[lane] = true;
+            return true;
+        };
         for (std::size_t i = segment.begin; i < segment.end; ++i) {
             const LayerPlan& plan = layers[i];
+            const bool kv_only    = kv_only_pass && i + 1 == layers.size();
+            const bool ahead      = reads_ahead && !kv_only && read_ahead(i);
             // The loop adapter works on the completed stack.
             if (loop_enters(plan)) {
                 if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
@@ -5738,7 +6018,6 @@ struct Executor::Impl {
                 }
                 pending = false;
             }
-            const bool kv_only = kv_only_pass && i + 1 == layers.size();
             run_mixer(
                 plan, i, rank, parts, t, state_slot(i, rank.rank),
                 [&](const Part& part) -> LayerState& { return part.sequence->layers[i]; }, nullptr,
@@ -5751,8 +6030,14 @@ struct Executor::Impl {
                                                  config.rms_norm_eps, *rank.workspace, mixed,
                                                  &inject, rank.stream);
             }
+            // The MoE's tensor-core kernels read their rows the way that suits the read-ahead, in
+            // a call of one token. A call of several ran no faster that way on an RTX 5090
+            // (Qwen4-35B-A3B NVFP4 with MTP drafts, 571.4 tok/s against 572.3) and slower on an
+            // RTX 4090 (317.2 against 322.6).
+            rank.side.read_ahead = ahead && t == 1;
             run_moe(plan, rank, t, i);
-            pending = true;
+            rank.side.read_ahead = false;
+            pending              = true;
             if (loop_exits(plan)) {
                 ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
                 pending = false;
@@ -5767,7 +6052,89 @@ struct Executor::Impl {
             }
         }
         if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+        for (std::size_t lane = 0; lane < rank.ahead.size(); ++lane) {
+            // A capture ends with every stream it forked joined.
+            if (!ahead_forked[lane]) { continue; }
+            CUDA_CHECK(cudaEventRecord(rank.ahead_join, rank.ahead[lane]));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.ahead_join));
+        }
         if (segment.head && logit_rows > 0) { run_head(parts, rank, t, logit_rows); }
+    }
+
+    // The device spans of a layer's weights that a read-ahead launch takes (run_segment), appended
+    // to `spans` from `count` on in the order the layer's kernels read them; the new count.
+    // `first`: the attention hyper-connection and the mixer's input projections; otherwise what
+    // follows them, the mixer's output projection, the MoE hyper-connection, the router and a
+    // device-resident shared expert. A projection gives its Q8, BF16 or GGUF operands.
+    [[nodiscard]] int read_ahead_spans(
+        const LayerPlan& plan, bool first,
+        std::array<ops::WeightSpan, ops::kWeightReadAheadSpans>& spans, int count) const {
+        const auto add = [&](const void* data, std::int64_t bytes) {
+            if (data == nullptr || bytes <= 0 || count >= ops::kWeightReadAheadSpans) { return; }
+            spans[std::size_t(count++)] = {data, bytes};
+        };
+        const auto add_weight = [&](const Weight& w) {
+            if (is_gguf(w.qtype)) {
+                if (w.layout == QuantLayout::GgufBlocks) {
+                    const auto block = gguf_block_shape(w.qtype);
+                    add(w.qdata, std::int64_t(w.n) * (w.k / block.elements) * block.bytes);
+                }
+                return;
+            }
+            if (w.layout == QuantLayout::Contiguous) {
+                const std::int64_t word = w.qtype == QType::BF16 ? 2 : w.qtype == QType::FP32 ? 4 : 0;
+                add(w.qdata, std::int64_t(w.n) * w.k * word);
+                return;
+            }
+            if (!is_row_split(w.layout) || w.qtype != QType::Q8_G32_FP16) { return; }
+            add(w.qdata, std::int64_t(w.n) * w.padded_shape[1]);
+            add(w.scales, w.scale_nb[1] * w.n);
+        };
+        const auto add_projection = [&](const Projection& p) {
+            for (const Projection::Piece& piece : p.pieces) { add_weight(piece.weight.weight); }
+        };
+        const std::int64_t hc_elements =
+            std::int64_t(config.hc_count) * config.hidden_size * config.hc_lowrank;
+        const auto add_hc = [&](const ops::HyperConnectionMatrix& m) {
+            add(m.data, m.format == ops::HyperConnectionMatrix::Format::Q8_0 ? hc_elements / 32 * 34
+                                                                              : hc_elements * 2);
+        };
+        const auto add_table = [&](const ExpertTable& table) {
+            const auto& entries =
+                table.device_pointers.empty() ? table.pointers : table.device_pointers;
+            if (!entries.empty()) { add(entries.front(), std::int64_t(table.rows) * table.row_bytes); }
+        };
+        if (first) {
+            add_hc(plan.attn_hc.down);
+            add_hc(plan.attn_hc.up);
+            if (plan.gdn) {
+                add_projection(plan.gdn->qkv);
+                add_projection(plan.gdn->z);
+                add_projection(plan.gdn->a);
+                add_projection(plan.gdn->b);
+            }
+            if (plan.qsa) {
+                add_projection(plan.qsa->query);
+                add_projection(plan.qsa->key);
+                add_projection(plan.qsa->value);
+                add_projection(plan.qsa->index);
+                add_projection(plan.qsa->gate);
+            }
+            return count;
+        }
+        if (plan.gdn) { add_projection(plan.gdn->output); }
+        if (plan.qsa) { add_projection(plan.qsa->output); }
+        add_hc(plan.mlp_hc.down);
+        add_hc(plan.mlp_hc.up);
+        if (!plan.dense && !plan.moe.latent && !plan.moe.native) {
+            add(plan.moe.router.data, std::int64_t(plan.moe.router.bytes()));
+            if (plan.moe.device_resident) {
+                add_table(plan.moe.shared_gate_table);
+                add_table(plan.moe.shared_up_table);
+                add_table(plan.moe.shared_down_table);
+            }
+        }
+        return count;
     }
 
     // Whether the pass captures layer i's DFlash2 features.
@@ -6585,6 +6952,12 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
             }
         }
+        pass_slots.assign(tokens.size(), 0);
+        for (const Part& part : parts) {
+            std::fill_n(pass_slots.begin() + part.column, part.count,
+                        static_cast<std::int32_t>(part.sequence->slot));
+        }
+        for (RankState& rank : ranks) { rank.part_slots_staged = false; }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
@@ -6808,6 +7181,8 @@ struct Executor::Impl {
     // for latent experts, whose calls run in slices.
     [[nodiscard]] std::size_t group_workspace(std::uint32_t tokens) const {
         return gguf_experts() ? ops::moe_experts_gguf_workspace_bytes(
+                                    static_cast<std::int32_t>(config.hidden_size),
+                                    static_cast<std::int32_t>(config.num_experts),
                                     static_cast<std::int32_t>(tokens), config.expert_output_scales)
                               : 0;
     }
@@ -9072,6 +9447,7 @@ struct Executor::Impl {
         copy_state(sequence, const_cast<SequenceSnapshot&>(from), false);
         sequence.position = from.position;
         sequence.context  = from.context;
+        image_floors.lower(s, from.position);
         // A snapshot taken before the drafter followed the sequence leaves it behind.
         sequence.drafter_follows =
             ((mtp && !from.mtp.empty()) || (drafter && from.ring.bytes != 0)) &&
@@ -9091,24 +9467,61 @@ struct Executor::Impl {
         std::size_t rank  = 0;
     };
 
-    // A sequence image's regions at `position`, in the image's byte order: each layer's recurrent
-    // state (taken from `at` when given), its KV pages and pooled keys of the positions before
-    // `position`, then the MTP block's. Positions past `position` in its last page and pooled
-    // block come along; the sequence rewrites them before it reads them.
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        static_assert(kImageBlockTokens % kPagedKVPageSize == 0);
+        if (!options.image_blocks || kImageBlockTokens % config.indexer_compress_ratio != 0) {
+            return 0;
+        }
+        return whole_image_blocks(position);
+    }
+
+    // A sparse-attention state's KV pages and pooled keys of the positions [begin, end), `begin`
+    // the start of a block.
+    void attention_regions(const LayerState& state, std::size_t rank, std::uint32_t begin,
+                           std::uint32_t end, std::vector<ImageRegion>& out) const {
+        const std::uint64_t page = begin / kPagedKVPageSize;
+        const std::uint64_t used =
+            (std::uint64_t(end) + kPagedKVPageSize - 1) / kPagedKVPageSize - page;
+        for (const KvPlane& plane : state.kv) {
+            if (plane.p == nullptr) { continue; }
+            const std::uint64_t page_bytes = plane.bytes / pages;
+            out.push_back({static_cast<std::byte*>(plane.p) + page_bytes * page,
+                           std::size_t(page_bytes * used), rank});
+        }
+        const std::uint32_t ratio = config.indexer_compress_ratio;
+        const std::size_t key     = std::size_t(config.indexer_head_dim) * 4;
+        out.push_back({static_cast<std::byte*>(state.pooled.p) + key * (begin / ratio),
+                       key * (end / ratio - begin / ratio), rank});
+    }
+
+    // One block of every sparse-attention layer's and the MTP block's.
+    void block_regions(const SequenceState& sequence, std::uint32_t block,
+                       std::vector<ImageRegion>& out) const {
+        const std::uint32_t begin = block * kImageBlockTokens, end = begin + kImageBlockTokens;
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i,
+                      [&](std::size_t r, const LayerPlan& plan, const LayerState& state) {
+                          if (plan.qsa) { attention_regions(state, r, begin, end, out); }
+                      });
+        }
+        if (mtp) { attention_regions(sequence.mtp, model.head_rank(), begin, end, out); }
+    }
+
+    // A sequence image's regions at `position`, in the image's byte order: its first `blocks`
+    // blocks, then each layer's recurrent state (taken from `at` when given) and the KV pages and
+    // pooled keys of its positions past them, then the MTP block's. Positions past `position` in
+    // its last page and pooled block come along; the sequence rewrites them before it reads them.
     [[nodiscard]] std::vector<ImageRegion> image_regions(const SequenceState& sequence,
                                                          const SequenceSnapshot* at,
-                                                         std::uint32_t position) const {
+                                                         std::uint32_t position,
+                                                         std::uint32_t blocks) const {
         std::vector<ImageRegion> out;
-        const std::uint64_t used =
-            (std::uint64_t(position) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        const std::uint64_t blocks = position / config.indexer_compress_ratio;
-        const auto attention       = [&](const LayerState& state, std::size_t rank) {
-            for (const KvPlane& plane : state.kv) {
-                if (plane.p == nullptr) { continue; }
-                out.push_back({plane.p, std::size_t(plane.bytes / pages * used), rank});
-            }
-            out.push_back(
-                {state.pooled.p, std::size_t(config.indexer_head_dim) * 4 * blocks, rank});
+        for (std::uint32_t block = 0; block < blocks; ++block) {
+            block_regions(sequence, block, out);
+        }
+        const auto attention = [&](const LayerState& state, std::size_t rank) {
+            attention_regions(state, rank, blocks * kImageBlockTokens, position, out);
         };
         std::size_t kept = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -9167,28 +9580,42 @@ struct Executor::Impl {
     }
 
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        return region_bytes(image_regions(sequences.front(), nullptr, position, 0));
+    }
+
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const {
+        const std::uint32_t blocks = image_blocks(position);
+        if (blocks == 0) { return 0; }
+        std::vector<ImageRegion> block;
+        block_regions(sequences.front(), 0, block);
+        return region_bytes(block) * blocks;
+    }
+
+    [[nodiscard]] static std::uint64_t region_bytes(const std::vector<ImageRegion>& regions) {
         std::uint64_t bytes = 0;
-        for (const ImageRegion& region : image_regions(sequences.front(), nullptr, position)) {
-            bytes += region.bytes;
-        }
+        for (const ImageRegion& region : regions) { bytes += region.bytes; }
         return bytes;
     }
 
-    // Copies between a sequence image's regions and host pages (to the host when `save`) on the
-    // regions' streams, and waits for the copies. The image runs through the pages in order, each
-    // holding `page_bytes` of it.
+    // Copies between a sequence image's regions and host pages (to the host when `save`), from
+    // page `first_page` on, on the regions' streams, and waits for the copies. The image runs
+    // through the pages in order, each holding `page_bytes` of it.
     void copy_image(const std::vector<ImageRegion>& regions, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save) {
-        std::uint64_t total = 0;
-        for (const ImageRegion& region : regions) { total += region.bytes; }
+                    std::size_t page_bytes, bool save, std::size_t first_page = 0) {
+        const std::uint64_t total = region_bytes(regions);
         if (page_bytes == 0 || pages.size() < (total + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("qwen4_exp image: the pages do not hold the image");
         }
-        std::uint64_t at = 0;
+        const std::uint64_t begin = std::uint64_t(first_page) * page_bytes;
+        std::uint64_t at          = 0;
         for (const ImageRegion& region : regions) {
+            const auto held = static_cast<std::size_t>(
+                std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
+            at += held;
+            if (held == region.bytes) { continue; }
             RankBinding bind(device, region.rank);
-            auto* device_bytes = static_cast<std::byte*>(region.device);
-            for (std::size_t left = region.bytes; left > 0;) {
+            auto* device_bytes = static_cast<std::byte*>(region.device) + held;
+            for (std::size_t left = region.bytes - held; left > 0;) {
                 const std::size_t in_page = std::min<std::size_t>(left, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
                 CUDA_CHECK(cudaMemcpyAsync(save ? static_cast<void*>(host) : device_bytes,
@@ -9206,14 +9633,16 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t s, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const SequenceState& sequence = sequences.at(s);
         if (at != nullptr && (at->layers.size() != state_count() || (mtp && at->mtp.size() != 2) ||
                               (drafter && at->ring.bytes == 0))) {
             throw std::invalid_argument("qwen4_exp image: the snapshot holds no state");
         }
         const std::uint32_t position = at != nullptr ? at->position : sequence.position;
-        copy_image(image_regions(sequence, at, position), pages, page_bytes, true);
+        copy_image(image_regions(sequence, at, position, image_blocks(position)), pages,
+                   page_bytes, true, first_page);
         return SequenceImage{.position = position,
                              .context  = at != nullptr ? at->context : sequence.context,
                              .drafter_follows = (mtp || drafter) &&
@@ -9228,9 +9657,11 @@ struct Executor::Impl {
         if (image.position > options.max_context) {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
         }
-        copy_image(image_regions(sequence, nullptr, image.position), pages, page_bytes, false);
+        copy_image(image_regions(sequence, nullptr, image.position, image_blocks(image.position)),
+                   pages, page_bytes, false);
         forget_streamed_kv(sequence);
         sequence.position    = image.position;
+        image_floors.loaded(s);
         sequence.context     = image.context;
         sequence.drafter_follows = (mtp || drafter) && image.drafter_follows;
         set_loop_cd(s, !image.loop_cd_off);
@@ -9415,9 +9846,18 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
     return impl_->image_bytes(position);
 }
 
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->image_stable_bytes(position);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
+}
+
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,

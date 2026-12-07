@@ -50,8 +50,8 @@
 namespace ninfer {
 namespace {
 
-// Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next: families with a core of their own, not
-// the Qwen3.5 load and Program.
+// Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next: families with a core of their
+// own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
@@ -63,7 +63,15 @@ bool own_family_artifact(const std::filesystem::path& path) {
 // (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
 // Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
-    if (!own_family_artifact(options.artifact_path)) { return options; }
+    if (!own_family_artifact(options.artifact_path)) {
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw std::invalid_argument(
+                "--host-cache-sharing applies to the families that keep whole state images; "
+                "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
+        }
+        options.context_cache.host_cache_sharing = false;
+        return options;
+    }
     const char* option = nullptr;
     if (!options.grafts.empty()) {
         option = "--graft";
@@ -78,6 +86,9 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
+    if (!options.context_cache.host_cache_sharing) {
+        options.context_cache.host_cache_sharing = true;
+    }
     return options;
 }
 
@@ -968,6 +979,11 @@ public:
                           : active->capacity;
     }
 
+    // A request arrived: its devices are in use (core/device_wait.h).
+    void note_use() const noexcept {
+        for (const int id : device.device_ids()) { note_device_use(id); }
+    }
+
     EngineOptions options;
     DeviceContext device;
     // Held by each generation and scoring call (GpuClockFloor::hold).
@@ -1227,6 +1243,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     }
     PreparedPrompt prompt      = prepare_tokens(std::move(tokens), false);
     const std::size_t expected = prompt.summary().prompt_tokens - first_target;
+    impl_->note_use();
     const std::shared_ptr<void> clock_floor = impl_->clock_floor.hold();
     std::vector<float> result  = std::visit(
         [&](auto& core) -> std::vector<float> {
@@ -1366,6 +1383,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
             } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
                 throw std::logic_error("Engine generation core is unavailable");
             } else {
+                impl_->note_use();
                 // Held before the core can start a request, so its prompt runs at the floor.
                 std::vector<std::shared_ptr<void>> keep_alive;
                 keep_alive.reserve(queued.size());
@@ -1474,6 +1492,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     const PromptSummary summary  = split.prefix.summary();
     const double prepare_seconds = split.prefix.preparation_stats().seconds;
     std::shared_ptr<void> held   = impl_;
+    impl_->note_use();
     if (auto clock_floor = impl_->clock_floor.hold()) {
         held = std::make_shared<HeldEngine>(
             HeldEngine{.engine = impl_, .clock_floor = std::move(clock_floor)});

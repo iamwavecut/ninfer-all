@@ -146,6 +146,12 @@ struct LinearInto {
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream);
 
+// Whether one call of up to `columns` columns of `w` reads the weight once and gives every column
+// the bytes of a call of that column alone, into a BF16 or an FP32 `out`: the Q8 rows route on the
+// calling thread's device and BF16's runtime-shape GEMV form. A caller with that many one-column
+// inputs then does better with one call of them.
+[[nodiscard]] bool linear_columns_alone(const Weight& w, std::int32_t columns);
+
 // Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and
 // the RowSplit, FP8 and NVFP4 formats; a tensor-parallel rank's piece of a projection is one.
 [[nodiscard]] bool linear_writes_fp32(QType format) noexcept;

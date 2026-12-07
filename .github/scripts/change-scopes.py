@@ -1,8 +1,10 @@
 #!/usr/bin/env python3.11
 """Select build and check scopes from changed repository paths."""
+import posixpath
+import subprocess
 import sys
 
-SCOPES = ('changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
+SCOPES = ('objects', 'changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
 COMPILER_INPUTS = {
     'CMakeLists.txt', 'CMakePresets.json', '.gitmodules',
     '.github/scripts/configure-linux-build.sh', '.github/scripts/patch-cuda12-glibc.py',
@@ -16,6 +18,65 @@ RUNTIME_INPUTS = {
     'scripts/package-linux-release.py', 'scripts/assemble-universal-release.py',
     'docker/release.Dockerfile', 'docker/entrypoint.sh',
 }
+
+# The package jobs compile a change that reaches no CUDA unit and at most this many host units
+# themselves, in less time than the object jobs take to start from their caches.
+PACKAGE_HOST_UNITS = 40
+SOURCE_ROOTS = ('src/', 'include/', 'apps/', 'bench/', 'tools/', 'third_party/', 'cmake/')
+CUDA_SOURCES = ('.cu', '.cuh', '.cu.in')
+HOST_UNITS = ('.cpp', '.cc', '.c', '.cpp.in')
+# Compiled into a host unit at configuration.
+HOST_DATA = {'src/runtime/engine/device_profiles.json': 'src/runtime/engine/device_profiles_builtin.cpp.in'}
+
+
+def include_lines():
+    """Every #include line of the checkout's sources as (path, included name)."""
+    result = subprocess.run(
+        ['git', 'grep', '-zE', r'^[[:space:]]*#[[:space:]]*include[[:space:]]*["<]', '--', *SOURCE_ROOTS],
+        stdout=subprocess.PIPE, text=True)
+    if result.returncode > 1:  # 1: no match
+        raise RuntimeError('git grep failed')
+    for line in result.stdout.splitlines():
+        path, text = line.split('\0', 1)
+        name = text[min(i for i in (text.find('"'), text.find('<')) if i >= 0) + 1:]
+        yield path, name[:min((i for i in (name.find('"'), name.find('>')) if i >= 0), default=len(name))]
+
+
+def needs_object_jobs(paths, includes):
+    """Whether the change reaches a CUDA unit, a build input or more host units than the package
+    jobs compile. An include counts for every file whose path ends with the included name, so a
+    unit that might read a changed header counts as one that does."""
+    includers = {}
+    for path, name in includes:
+        relative = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
+        while name.startswith('../'):
+            name = name[3:]
+        for target in (relative, name):
+            includers.setdefault(posixpath.basename(target), set()).add((target, path))
+    reached, pending = set(), []
+    for path in paths:
+        if path.endswith('.md') or path in RUNTIME_INPUTS:
+            continue
+        path = HOST_DATA.get(path, path)
+        if path in COMPILER_INPUTS or path.startswith(('cmake/', 'third_party/')):
+            return True
+        if not path.startswith(SOURCE_ROOTS):
+            continue
+        if not path.endswith((*CUDA_SOURCES, *HOST_UNITS, '.h', '.hpp')):
+            if path.startswith(('bench/', 'tools/')) and not path.endswith('/CMakeLists.txt'):
+                continue
+            return True
+        pending.append(path)
+    while pending:
+        path = pending.pop()
+        if path in reached:
+            continue
+        if path.endswith(CUDA_SOURCES):
+            return True
+        reached.add(path)
+        pending += [includer for target, includer in includers.get(posixpath.basename(path), ())
+                    if path == target or path.endswith('/' + target)]
+    return sum(path.endswith(HOST_UNITS) for path in reached) > PACKAGE_HOST_UNITS
 
 
 def classify(paths):
@@ -48,6 +109,11 @@ def classify(paths):
 
 if __name__ == '__main__':
     paths = sys.stdin.buffer.read().decode().split('\0')
-    result = dict.fromkeys(SCOPES, True) if '--force' in sys.argv else classify(filter(None, paths))
+    paths = list(filter(None, paths))
+    if '--force' in sys.argv:
+        result = dict.fromkeys(SCOPES, True)
+    else:
+        result = classify(paths)
+        result['objects'] = result['native'] and needs_object_jobs(paths, include_lines())
     for key, value in result.items():
         print(f'{key}={str(value).lower()}')

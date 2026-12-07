@@ -4,6 +4,8 @@
 #include "core/tensor.h"
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace ninfer::ops::detail {
 
 using Q8Launch = void (*)(const Tensor&, const Weight&, Tensor&, cudaStream_t);
@@ -40,6 +42,13 @@ void launch_q8_a16_mma_r64x16_t48_k128_a1(const Tensor&, const Weight&, Tensor&,
 void launch_q8_a16_mma_r64x32_t64_k128_a1(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
 void launch_q8_a16_simt_r4_t4_w2_g16_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+
+// The rows kernel (q8_a16_rows.cuh) for BF16 or FP32 results: one to kQ8RowsColumns columns a
+// launch, each column the bytes of a call of that column alone. q8_rows_supported: K in whole
+// scale groups.
+inline constexpr std::int32_t kQ8RowsColumns = 8;
+[[nodiscard]] bool q8_rows_supported(const Weight&);
+void launch_q8_a16_rows_w4_r4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t16_w8_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t16_w4_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t32_w4_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);

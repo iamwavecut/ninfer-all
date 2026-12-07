@@ -23,7 +23,10 @@
 // 16-byte boundary, and each staged projection must hold its expert's bytes. A replayed call's
 // graph copies to the host after the call's wait, as a decode graph does: where a device's copies
 // queue behind one another (WDDM), a copy-engine service would wait behind that copy, so there
-// only the copy kernel runs. NINFER_MISS_COPY_KERNEL=0|1 runs only the copy it names.
+// only the copy kernel runs. NINFER_MISS_COPY_KERNEL=0|1 runs only the copy it names. A service
+// whose calls read weights ahead (MissOptions::read_ahead) copies calls of up to
+// kReadAheadMissTokens tokens with the copy kernel and wider narrow calls with the copy engine:
+// calls of both kinds follow one another on one service, eager and replayed.
 
 #include "models/qwen4_exp/expert_misses.h"
 
@@ -146,7 +149,7 @@ struct Fixture {
     std::unique_ptr<ExpertMisses> misses;
 
     Fixture(DeviceContext& device, double cpu_share, std::optional<bool> copy_kernel,
-            bool registered = false) {
+            bool registered = false, bool read_ahead = false) {
         MissLayer layer;
         layer.rank    = 0;
         layer.experts = kExperts;
@@ -176,16 +179,18 @@ struct Fixture {
         gate_table = DeviceBuffer(kExperts * sizeof(void*));
         gate_table.fill(0);
         layer.gate_table = static_cast<const void* const*>(gate_table.p);
-        std::vector<std::int32_t> routed(std::size_t(kTop), 0);
-        for (int i = 0; i < kTop; ++i) { routed[std::size_t(i)] = i; }
+        // Every token of a call routes experts 0..kTop - 1.
+        std::vector<std::int32_t> routed(std::size_t(kTop) * kNarrowMissTokens, 0);
+        for (std::size_t i = 0; i < routed.size(); ++i) { routed[i] = std::int32_t(i % kTop); }
         ids = DeviceBuffer(routed.size() * 4);
         ids.copy_from_host(routed.data(), routed.size() * 4);
-        input = DeviceBuffer(kHidden * 2);
+        input = DeviceBuffer(std::size_t(kHidden) * 2 * kNarrowMissTokens);
         input.fill(0);
         MissOptions options;
         options.cpu_share   = cpu_share;
         options.cpu_threads = 2;
         options.copy_kernel = copy_kernel;
+        options.read_ahead  = read_ahead;
         std::vector<MissLayer> layers;
         layers.push_back(std::move(layer));
         misses = std::make_unique<ExpertMisses>(device, std::move(layers),
@@ -193,43 +198,45 @@ struct Fixture {
                                                 nullptr);
     }
 
-    ExpertMisses::Call begin(cudaStream_t stream) {
-        const Tensor routed(ids.p, DType::I32, {kTop, 1});
-        const Tensor m(input.p, DType::BF16, {kHidden, 1});
-        return misses->begin(0, routed, m, 1, ops::GgufMoeWeights{}, stream);
+    ExpertMisses::Call begin(cudaStream_t stream, int tokens = 1) {
+        const Tensor routed(ids.p, DType::I32, {kTop, tokens});
+        const Tensor m(input.p, DType::BF16, {kHidden, tokens});
+        return misses->begin(0, routed, m, tokens, ops::GgufMoeWeights{}, stream);
     }
 };
 
 // What the service did for the last call: the second stage's missing pairs (the GPU's share) and
 // the count of CPU products.
 void check_served(const Fixture& f, const ExpertMisses::Call& call, const MissStats& before,
-                  bool cpu, const std::string& label) {
+                  bool cpu, const std::string& label, int tokens = 1) {
     const MissStats after = f.misses->stats();
     const auto computed   = after.computed - before.computed;
     const auto staged     = after.staged + after.mapped - before.staged - before.mapped;
     expect(after.requests == before.requests + 1, label + ": the request was served");
     expect(computed == (cpu ? std::uint64_t(kTop / 2) : 0U), label + ": the CPU computed its share");
     expect(computed + staged == std::uint64_t(kTop), label + ": every missing expert was served");
-    std::vector<std::int32_t> missing(std::size_t(kTop), 0);
+    std::vector<std::int32_t> missing(std::size_t(kTop) * std::size_t(tokens), 0);
     CUDA_CHECK(cudaMemcpy(missing.data(), call.missing_ids.data, missing.size() * 4,
                           cudaMemcpyDeviceToHost));
     std::uint64_t on_gpu = 0;
-    for (int p = 0; p < kTop; ++p) {
-        const std::int32_t id = missing[std::size_t(p)];
-        expect(id == -1 || id == p, label + ": a missing pair keeps its expert");
-        on_gpu += id == p;
+    for (std::size_t p = 0; p < missing.size(); ++p) {
+        const std::int32_t id = missing[p];
+        expect(id == -1 || id == std::int32_t(p % kTop), label + ": a missing pair keeps its expert");
+        on_gpu += id != -1;
     }
-    expect(on_gpu == staged, label + ": the second stage takes the GPU's share");
-    expect(*call.count == std::int32_t(computed), label + ": one CPU product a computed pair");
+    expect(on_gpu == staged * std::uint64_t(tokens), label + ": the second stage takes the GPU's share");
+    expect(*call.count == std::int32_t(computed) * tokens,
+           label + ": one CPU product a computed pair");
     f.misses->raise_failure();
 }
 
 // The host waits for the call, whose request the device posts after the keep-alive begin() armed.
-void eager_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& label) {
+void eager_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& label,
+                int tokens = 1) {
     const MissStats before = f.misses->stats();
     busy(stream);
     const auto started = Clock::now();
-    const auto call    = f.begin(stream);
+    const auto call    = f.begin(stream, tokens);
     {
         Watchdog guard(label + ": an eager await");
         f.misses->await(0, stream);
@@ -237,17 +244,18 @@ void eager_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& la
     const auto waited = Clock::now() - started;
     expect(waited > kMissKeepAlive, label + ": the request came after the keep-alive");
     expect(waited < kLate + 1s, label + ": the service took the request at once");
-    check_served(f, call, before, cpu, label);
+    check_served(f, call, before, cpu, label, tokens);
 }
 
 // Only the device waits: a replayed graph posts the request after the keep-alive its launch armed.
-void replay_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& label) {
+void replay_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& label,
+                 int tokens = 1) {
     cudaGraph_t graph     = nullptr;
     cudaGraphExec_t exec  = nullptr;
     PinnedHostBuffer landed(sizeof(std::int32_t));
     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     busy(stream);
-    const auto call = f.begin(stream);
+    const auto call = f.begin(stream, tokens);
     f.misses->await(0, stream);
     // A copy queued after the wait, as a decode graph's head and draft copies are.
     CUDA_CHECK(cudaMemcpyAsync(landed.data(), call.missing_ids.data, sizeof(std::int32_t),
@@ -266,7 +274,7 @@ void replay_late(Fixture& f, cudaStream_t stream, bool cpu, const std::string& l
     const auto waited = Clock::now() - started;
     expect(waited > kMissKeepAlive, label + ": the request came after the keep-alive");
     expect(waited < kLate + 1s, label + ": the sleeping service found the request");
-    check_served(f, call, before, cpu, label);
+    check_served(f, call, before, cpu, label, tokens);
     CUDA_CHECK(cudaGraphExecDestroy(exec));
     CUDA_CHECK(cudaGraphDestroy(graph));
 }
@@ -659,6 +667,26 @@ int run() {
             wide_call(device, stream, 0.0, false, label + ", wide", mode, copy_kernel);
             wide_call(device, stream, 0.0, true, label + ", wide with few-pair experts", mode,
                       copy_kernel);
+        }
+    }
+    // A service beside the weight read-ahead: the copy kernel up to kReadAheadMissTokens tokens,
+    // the copy engine in the wider narrow calls, one kind after the other.
+    if (std::getenv("NINFER_MISS_COPY_KERNEL") == nullptr && !serialized_copy_queue()) {
+        const int narrow = int(kReadAheadMissTokens);
+        for (const bool cpu : {false, true}) {
+            const std::string label =
+                std::string("read-ahead copies, ") + (cpu ? "CPU share" : "GPU only");
+            Fixture f(device, cpu ? 0.5 : 0.0, std::nullopt, false, true);
+            expect(!f.misses->service_submits(1) && !f.misses->service_submits(narrow),
+                   label + ": the copy kernel serves the calls that read ahead");
+            expect(f.misses->service_submits(narrow + 1) &&
+                       f.misses->service_submits(int(kNarrowMissTokens)),
+                   label + ": the copy engine serves the wider narrow calls");
+            for (const int tokens : {1, narrow + 1, narrow, int(kNarrowMissTokens), 1}) {
+                const std::string width = ", " + std::to_string(tokens) + " tokens";
+                eager_late(f, stream, cpu, label + ", eager" + width, tokens);
+                replay_late(f, stream, cpu, label + ", replayed" + width, tokens);
+            }
         }
     }
     // Qwen4-35B-A3B's geometry (hidden 2048, eight 512-wide experts a token): the narrow calls

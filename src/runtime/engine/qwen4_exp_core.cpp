@@ -450,6 +450,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
+    executor.image_blocks             = options.context_cache.host_cache_sharing.value();
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
@@ -789,6 +790,10 @@ struct Qwen4ExpCore::Request {
     bool hold_wanted = false;
     bool stop_rewind = false;
     std::optional<std::uint32_t> commit_tokens;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
     // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
     // token where a banned word's hold begins, and the purpose of the draw that took that token,
     // whose logits the slot's hold_logits keep. The hold takes the slot's hold snapshot before a
@@ -941,9 +946,14 @@ struct Qwen4ExpCore::Impl {
     // pins a reserve; while the worker has nothing to run, the store pins more a chunk at a time,
     // up to its budget (pin_ahead), so later requests seldom pin their own. Pinning starts once
     // the worker has been idle for the grace period, so a client that sends its next request at
-    // once does not wait.
+    // once does not wait. On Windows and WSL2 the budget keeps only what shared GPU memory has
+    // room for (pin_reserve), and the pins leave some of it for the process's later ones.
     using Store = ContextImageStore<models::qwen4_exp::SequenceImage, FlashNextImageHeader>;
     Store store;
+    // Each sequence's host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
+    std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
     // Shorter prefixes prefill faster than their recurrent state (about 114 MB) copies back.
@@ -1062,7 +1072,8 @@ struct Qwen4ExpCore::Impl {
             const ContextCacheOptions sized = resolve_auto_host_cache_now(
                 cache, options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                    options.media_live_bytes
-                                             : 0U);
+                                             : 0U,
+                device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             // The pages of two images of a whole context (where a prompt's turn closed and where
@@ -1074,12 +1085,15 @@ struct Qwen4ExpCore::Impl {
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
-                context_image_store_options(cache, budget, reserve, profile), profile,
+                context_image_store_options(cache, budget, reserve, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 {});
-            try {
-                store.pin_reserve();
-            } catch (const std::exception&) { store.stop_pinning_ahead(); }
+            lineages.resize(slots.size());
+            host_refused = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
             cache_save     = cache.hybrid.persistent_save;
@@ -1547,7 +1561,9 @@ struct Qwen4ExpCore::Impl {
                    std::to_string(std::bit_cast<std::uint32_t>(run->cd_omega)) +
                    (run->cd_reference_first ? "f" : "p");
         }
-        return "qwen4_exp-image2-" + id + loop + "-kv" +
+        return std::string("qwen4_exp-image3-") +
+               (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
+               "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dspine() != nullptr
@@ -1585,10 +1601,11 @@ struct Qwen4ExpCore::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, media, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, media, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1618,7 +1635,7 @@ struct Qwen4ExpCore::Impl {
                         const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, media,
+            tokens, media, lineages[s],
             [&](const models::qwen4_exp::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
@@ -2217,6 +2234,17 @@ struct Qwen4ExpCore::Impl {
         (void)request->output.preview_terminal(reason);
         push_events(*request, request->output.commit_preview(), std::nullopt);
         finish(request, reason);
+    }
+
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
     }
 
     // Readies the request's next prompt step: a cancelled request finishes; a prompt admitted with
@@ -2936,7 +2964,8 @@ struct Qwen4ExpCore::Impl {
     // was, as a single sampled token is fed whatever the policy decides), or the accepted ones
     // from the token that begins a stop string's match.
     // `committed`: the sequence already holds the state the tokens leave; a speculative round
-    // commits after the policy has decided, the tokens Request::commit_tokens names when set.
+    // commits after the policy has decided, the tokens Request::commit_tokens names when set;
+    // a request the policy ends there finishes after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
                          const Draws& draws) {
@@ -3015,7 +3044,7 @@ struct Qwen4ExpCore::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.hold_wanted = hold.has_value() && !r.words_fed;
@@ -3037,7 +3066,9 @@ struct Qwen4ExpCore::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
@@ -3678,6 +3709,10 @@ struct Qwen4ExpCore::Impl {
             r.position += committed[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
                 if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
             } catch (...) {
@@ -4133,6 +4168,7 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     out.kv_capacity               = device_kv_capacity(*impl_);
     out.kv_cache                      = impl_->instance.executor->options().kv_cache;
     out.host_kv_capacity_bytes        = impl_->store.host_budget();
+    out.host_cache_refused_bytes      = impl_->host_refused;
     {
         std::lock_guard lock(impl_->stats_mutex);
         out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;

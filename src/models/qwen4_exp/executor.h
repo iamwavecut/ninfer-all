@@ -81,6 +81,10 @@ struct ExecutorOptions {
     // How the sparse-attention layers store their paged KV: any storage kv_cache_append writes
     // for two heads of 256.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Sequence images start with the KV and pooled keys of their whole blocks of
+    // kImageBlockTokens positions, block after block, so later images of a state can share them
+    // (--host-cache-sharing); false keeps each layer's together.
+    bool image_blocks = false;
     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
@@ -331,14 +335,21 @@ public:
     // Copies the sequence's recurrent state into `out`, and back; both wait for the copies.
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
-    // Bytes of an image at `position`.
+    // Bytes of an image at `position`, and how many at its start every later image of the same
+    // state repeats (none without ExecutorOptions::image_blocks).
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     // Copies the sequence's state into `pages`, host memory that holds image_bytes() of its
     // position in consecutive slices of `page_bytes` (the last one may be partly used): its live
     // state, or the state at `at`, a snapshot it took whose positions it has not written since.
-    // Returns the image's header once the copies are done.
+    // The pages before `first_page` hold their bytes already. Returns the image's header once the
+    // copies are done.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The lowest position the sequence moved back to since the last call or load_image(): the
+    // state before it is the one they left. 0 at first.
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state; returns once the copies are done.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

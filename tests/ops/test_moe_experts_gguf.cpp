@@ -365,7 +365,8 @@ int run_case(const Case& c, std::uint32_t seed) {
         Tensor t_m(d_m.p, DType::BF16, {kHidden, tokens}),
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
-        WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(tokens, c.scaled));
+        WorkspaceArena workspace(
+            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled));
         ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -480,6 +481,33 @@ int run_case(const Case& c, std::uint32_t seed) {
                       << (same ? "" : ", a repeat differs") << '\n';
             failures += ok ? 0 : 1;
             failures += against_oracle(whole, ", tensor cores,");
+            {
+                // Beside a caller's read-ahead the form reads its rows another way (the banks of
+                // hidden 2048): the same bytes, the shared expert on the side stream.
+                ops::GgufMoeSide side;
+                check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking), "side stream");
+                check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming), "fork event");
+                check(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming), "join event");
+                side.read_ahead = true;
+                {
+                    auto scope       = workspace.scope();
+                    const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_ids, &t_s, tc,
+                                                                          workspace, nullptr, &side);
+                    ops::moe_experts_gguf_decode_finish(state, t_ids, nullptr, t_w, tc, nullptr,
+                                                        nullptr, nullptr, nullptr, t_y, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "the tensor-core form beside a read-ahead");
+                std::vector<float> beside(got.size());
+                d_y.copy_to_host(beside.data(), beside.size() * 4);
+                const bool equal = std::memcmp(beside.data(), whole.data(), whole.size() * 4) == 0;
+                std::cout << (equal ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                          << ", tensor cores beside a read-ahead: "
+                          << (equal ? "the same bytes" : "differs") << '\n';
+                failures += equal ? 0 : 1;
+                check(cudaEventDestroy(side.fork), "fork event");
+                check(cudaEventDestroy(side.join), "join event");
+                check(cudaStreamDestroy(side.stream), "side stream");
+            }
             d_y.copy_from_host(got.data(), got.size() * 4);
         }
         {
@@ -495,7 +523,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<DeviceBuffer> tables, fixed;
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
-                    ops::moe_experts_gguf_part_workspace_bytes(tokens, c.scaled));
+                    ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
+                                                               c.scaled));
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = ends[p], end = ends[p + 1];
                     tables.push_back(gate.range_table(begin, end));
@@ -559,7 +588,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<DeviceBuffer> buffers, fixed;
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
-                    ops::moe_experts_gguf_part_workspace_bytes(tokens, c.scaled));
+                    ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
+                                                               c.scaled));
                 const auto table_of = [&](const DeviceBuffer& run) {
                     DeviceBuffer table(sizeof(void*));
                     table.copy_from_host(&run.p, sizeof(void*));
@@ -928,7 +958,8 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
     d_ids.copy_from_host(ids.data(), ids.size() * 4);
     d_w.copy_from_host(weights.data(), weights.size() * 4);
     d_s.copy_from_host(shared.data(), shared.size() * 4);
-    WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(kTokens, false));
+    WorkspaceArena workspace(
+        ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, kTokens, false));
     const auto run = [&](int first, int tokens, void* y) {
         const auto at = [&](const DeviceBuffer& b, std::size_t per_token, std::size_t bytes) {
             return static_cast<std::uint8_t*>(b.p) + std::size_t(first) * per_token * bytes;

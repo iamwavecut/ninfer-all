@@ -738,7 +738,7 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
     const auto available          = available_host_memory_bytes();
     const auto pinnable           = options.files_after_bytes
                                         ? std::nullopt
-                                        : pinnable_host_memory_bytes(device.props.luid);
+                                        : pinnable_host_memory_bytes(device);
     const std::uint64_t pinnable_limit =
         !pinnable                          ? kNone
         : *pinnable > kPinnedHeadroomBytes ? *pinnable - kPinnedHeadroomBytes

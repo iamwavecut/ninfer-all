@@ -111,6 +111,17 @@ if(_ninfer_ops_architecture_count GREATER 1)
   endif()
 endif()
 
+# The units that convert FP8 values: FP8 weights, the FP8 scales of NVFP4 rows and experts, and the
+# KV formats with FP8 or NVFP4 planes. The families above are no longer among these sources.
+ninfer_cuda_fp8_units(ninfer_ops "/fp8/.+\\.cu$|/linear_topk/fp8[^/]*\\.cu$")
+ninfer_cuda_fp8_units(ninfer_ops
+  "/causal_cache/(nvfp4|k8v4|sm70)/prompt\\.cu$|/causal_cache/small_t_(fp8|nvfp4|k8v4)_h[^/]+\\.cu$")
+ninfer_cuda_fp8_units(ninfer_ops
+  "/kv_cache/(row128_rotate|append/((k8v4|nvfp4)_)?launch)\\.cu$|/sparse_attention/sparse_attention\\.cu$")
+ninfer_cuda_fp8_units(ninfer_ops
+  "/moe_experts/(dense_rows|moe_experts_gguf|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
+ninfer_cuda_fp8_units(ninfer_ops "/(launcher/embed_gather|ple_inject/ngram_rows)\\.cu$")
+
 # Windows release builds divide the device code between the shared runtime and this kernel DLL:
 # the Windows loader refuses a PE image whose SizeOfImage passes 0x77000000 (1904 MiB). The DLL
 # holds the GGML kernels and the INT8-family small-T attention units, with the device-tier probe

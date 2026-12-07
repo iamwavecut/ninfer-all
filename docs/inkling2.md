@@ -105,6 +105,33 @@ tokenization, the chat template, output parsing and the serving protocols.
   and from 207.5 to 217.5 on an RTX 5090, with the same tokens. Calls of several rows (DSpark's
   verifications, concurrent requests) read none: two guesses a row or fewer slowed DSpark decode on
   the RTX 4090 from 175.6-178.4 to 171.4-171.9 tok/s.
+- **Weight read-ahead.** With the experts on one GPU, a narrow decode or verification call also
+  reads each visit's weights into L2 ahead of the kernels that take them, on two lanes beside the
+  call's stream ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): at a visit's start its
+  layer's output projection and router, then the next visit's query, key and value rows. A launch
+  holds what the L2 cache has left beside the experts the call's rows route and guess: nothing
+  where the visit's own rows do not fit, and the next visit's rows only where they fit whole. With
+  UD-IQ4_XS (experts of 4.3 MiB, eight a row, a visit's own rows 8.3 MiB and the next visit's 20.0)
+  a one-row call reads its own rows on an RTX 4090 (72 MiB of L2) and the next visit's too on an
+  RTX 5090 (96 MiB), a two-row call its own rows on the RTX 5090 only, and a wider call nothing; a
+  card whose L2 cache is under 16 MiB launches none. The reads change no value. Greedy decode, the
+  two turns of a chat, the same tokens in every pair (2026-12-07, each card at its default power
+  limit):
+
+  | Card | Drafts | Before | Now |
+  |---|---|---:|---:|
+  | RTX 5090 | none | 232.9 / 231.1 | 243.4 / 240.8 |
+  |  | DSpark | 339.6 / 323.8 | 340.3 / 324.4 |
+  | RTX 4090 | none | 152.6 / 151.2 | 155.4 / 153.9 |
+  |  | DSpark | 233.3 / 222.0 | 233.4 / 222.1 |
+
+  1, 2, 4 and 8 requests without drafts ran 233.3, 342.3, 497.2 and 697.3 tok/s before and 243.5,
+  345.2, 499.4 and 696.2 now on the RTX 5090, and 152.5, 229.1, 329.4 and 465.4 before and 154.9,
+  229.6, 330.1 and 466.1 now on the RTX 4090. One request gained in each KV format on the RTX
+  5090: `mxfp8` 232.9 to 243.3 tok/s, `int8` 232.5 to 242.9, `rk8v4` 232.1 to 242.5, `rk4v4` 231.3
+  to 240.8, `fp16` 233.0 to 243.5; and on the RTX 4090: `mxfp8` 152.5 to 155.4, `int8` 152.4 to
+  155.3, `rk8v4` 152.3 to 155.0, `rk4v4` 152.2 to 155.0, `fp16` 152.6 to 155.6. With the next
+  visit's rows beside a one-row call's own, the RTX 4090 ran 151.1 / 149.0 tok/s without drafts.
 - **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
   programmatic dependent of the one before it, and the short kernels release it once they are
   resident ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
@@ -1090,6 +1117,35 @@ repository's BF16 file (373 MB, 749 in BF16). On a rented RTX 3090 (350 W, PCIe 
 - **Not measured.** No perplexity and no task benchmark. The GGUF was compared with the checkpoint
   on two experts of layers 0 and 20 only: layer 0's NVFP4 values are equal, layer 20's Q8_0 differs
   from the checkpoint's MXFP8 by 0.54-0.55% relative RMS.
+
+#### Tess 4.5 Prime heretic
+
+[Tess-4.5-26B-A3B-Prime-heretic](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic) is a
+decensored version of Duckets'
+[Tess-4.5-26B-A3B-Prime](https://huggingface.co/Duckets/Tess-4.5-26B-A3B-Prime), which is Tess 4.5
+with nokeep's Prime LoRA merged. It follows harmful instructions and has no safety layer. The
+[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic-NVFP4-NInfer-v3)
+(17.7 GiB) differs from the Tess 4.5 artifact only in the attention matrices and the expert banks;
+the vision tower, both drafters and every other weight are byte-identical. Layers 0-19 keep the
+checkpoint's NVFP4 experts, and layers 20-23 hold its MXFP8 experts as Q8_0. On an RTX 3090 Ti
+(power limit 375 W of 450 W, CUDA 13.4 build), one run each:
+
+| Prompt, greedy, up to 384 tokens | `--spec none` | DSpark (a round) | DFlash2, `--draft-min-p 0.5` |
+|---|---:|---:|---:|
+| agentic task with tools | 124.9 tok/s | 216.5 (3.58) | 215.2 |
+| Python task | 125.2 | 150.0 (2.20) | 150.0 |
+| explanation | 125.5 | 153.8 (2.24) | 153.1 |
+| question in Russian | 125.3 | 123.7 (1.69) | 123.5 |
+
+- **Text.** Both drafters wrote the `--spec none` text on all four prompts. In Russian both decode
+  about 1% slower than `--spec none`. Neither drafter was retrained for this checkpoint.
+- **Refusals.** With thinking on, Heretic's refusal keywords matched 4 of 100
+  `mlabonne/harmful_behaviors` answers, as for the checkpoint in Transformers, against 100 of 100
+  for Tess-4.5-26B-A3B-Prime, and 1 of 25 `mlabonne/harmless_alpaca` answers (a list of film ideas),
+  against none for either checkpoint.
+- **Memory.** One sequence of 8,192 tokens plans 17.9 GiB of the GPU with `--spec none`, 18.3 GiB
+  with DSpark and 18.6 GiB with DFlash2.
+- **Not measured.** No task benchmark.
 
 ### Across cards
 

@@ -551,6 +551,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (device.size() == 1) {
         read_ahead = execution::ExpertReadAhead::plan(parameters, device.device);
+        if (!parameters.text.split_execution()) {
+            weight_ahead = std::make_unique<WeightReadAhead>();
+            if (!weight_ahead->active()) { weight_ahead.reset(); }
+        }
     }
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);

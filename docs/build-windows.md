@@ -95,22 +95,26 @@ repository root: `nvcc` writes `.exp` and `.lib` files next to the output.
 Windows builds differ from Linux builds in three places: they decode PNG images natively (a
 prebuilt FFmpeg tree may have no PNG decoder), they pass the NVFP4 TMA descriptors through device
 memory, since MSVC cannot pass them by value, and WDDM charges pinned host memory against the
-card's memory. Host experts pin only what the GPU's shared memory segment can still lock (DXGI's
-budget, about half the RAM) less 4 GiB, and the automatic host tier of the context cache only what
-is left of it; experts past that are read from the artifact's files. `--expert-host-mib N` replaces
-that budget: the block pins up to `N` MiB until the host refuses a part, and a later startup pin
-may then fail. Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend
-on the memory WSL2 is given, and without it they pin until the host refuses a part, then give up
-to 4 GiB of it back. The host images of Inkling 2, Flint and DeepSeek-V4.1 pin their budget
-(`--host-cache-mib`, 8 GiB by default) at startup in parts of 1 GiB: a part the host refuses gives
-the part before it back, the images keep the rest, and the startup log warns how much the host
-refused. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
-the card's memory less the weights and a 512 MiB desktop floor instead of what is free at startup,
-and commits the device arenas at startup. Another process that later takes memory makes WDDM page
-some of this process's memory out, which slows generation until it comes back. WDDM may queue a
-device's copies behind one another whatever their streams. The exchange of Flash-Next native host
-experts, which put a host-to-device copy behind a device-side wait for the host, hung under WSL2
-with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
+card's memory, on every card the process uses. Host experts pin only what the GPUs' shared memory
+segments can still lock (DXGI's budget, about half the RAM; with several cards, the one with the
+least room) less 4 GiB, and the automatic host tier of the context cache only what is left of it;
+experts past that are read from the artifact's files. `--expert-host-mib N` replaces that budget:
+the block pins up to `N` MiB until the host refuses a part, and a later startup pin may then fail.
+Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend on the memory
+WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it
+back. The host images of the families with a context cache of their own (Gemma 4,
+Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
+(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins:
+at startup in parts of 1 GiB, and for Qwen3.8-Flash-Next's family the pages of two images at
+startup and the rest while the Engine idles. A pin the host refuses gives back at least 1 GiB of
+the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
+warns how much of it could not be pinned. Every Windows build offers `--wddm-evictable-budget`,
+which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
+instead of what is free at startup, and commits the device arenas at startup. Another process that
+later takes memory makes WDDM page some of this process's memory out, which slows generation until
+it comes back. WDDM may queue a device's copies behind one another whatever their streams. The
+exchange of Flash-Next native host experts, which put a host-to-device copy behind a device-side
+wait for the host, hung under WSL2 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
 ([native host banks](qwen3-8-flash-next.md#the-expert-cache)). GGUF host experts with staged
 misses, whose service copies the missing experts while a replayed layer waits for them on the
 device, hung while the warm-up prepared the CUDA Graphs on Windows, and so did a copy kernel the
@@ -215,16 +219,13 @@ both Toolkits. Each runner uses two compiler processes with two nvcc optimizatio
 to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
 a bound on compilation time for the largest individual source files.
 
-Windows release builds set `NINFER_CUDA_PRUNE_PTX=ON`. NVIDIA's `nvprune` removes PTX from
-the CUDA static archives before linking, retaining machine code for every listed GPU architecture.
-This reduces the image size without recompiling cached objects. These packages do not provide
-PTX fallback for GPUs that cannot run any of their machine-code images. Local builds retain PTX
-by default; enabling this option requires the Toolkit's `nvprune` component.
+Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
+run on the cards their launchers list. Local builds embed PTX by default
+([build system](maintainer/build-system.md#builds-of-several-architectures)).
 
 The workflow also sets `NINFER_WINDOWS_KERNEL_DLL=ON`: the GGML kernels and the INT8-family
 small-T attention units reside in `ninfer_kernels.dll` inside the selected backend directory.
-The DLL carries the same architecture set. Its GGML objects retain their PTX; the attention units
-come from a pruned archive like the other CUDA archives. The split keeps every PE image within
+The DLL carries the same architecture set. The split keeps every PE image within
 what Windows loads: the loader refuses an image whose `SizeOfImage` exceeds `0x77000000`
 (1904 MiB) with error 193, although the linker accepts up to 2 GiB. In the CUDA 12.9 runtime DLL
 of revision `7a89828a3`, the attention units held 1068 of the 1841 MiB of device code. The DLL

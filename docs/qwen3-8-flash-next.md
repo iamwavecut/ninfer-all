@@ -24,11 +24,12 @@ any other table of its shape ([another table of the same shape](#another-table-o
 without a table the engine refuses to start
 ([running without it](#without-the-n-gram-table) is an experiment, not a mode).
 
-The published conversions store the models without the table, which is published once:
+The published conversions store the models without the table, which is published once in each row format:
 
 | Artifact | Size | |
 |---|---:|---|
-| [n-gram table](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3) | 26.92 GiB | IQ4_NL rows and an optional broad hot-row profile |
+| [FP8 n-gram table](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-v3) | 48.38 GiB | the recommended table ([which table to use](#which-table-to-use)): Edge0's FP8 rows and the same hot-row profile |
+| [IQ4_NL n-gram table](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3) | 26.92 GiB | the releases' rows and an optional broad hot-row profile; only when disk space is short |
 | [Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3) | 38.23 GiB | Vision and shared-Q8_0 MTP |
 | [IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-v3) | 54.24 GiB | Vision and shared-Q8_0 MTP |
 | [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-v3) | 30.76 GiB | 256 text experts per layer, Vision and shared-Q8_0 MTP |
@@ -292,7 +293,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--expert-profile-out PATH` | record every layer's expert routes after requests, for a later `--expert-profile` |
 | `--expert-mirror DIR` | disk experts: copies of the artifact's files on a second drive; reads alternate between the drives by 1 MiB stripe of the file offset ([disk expert reads](expert-disk-reads.md)) |
 | `--expert-direct auto\|on\|off` | disk experts on Linux: the NVMe drive writes the experts straight into device memory through NInfer's kernel modules; `auto` (default) when they are loaded and a self-test read passes, `on` fails startup otherwise ([disk expert reads](expert-disk-reads.md)) |
-| `--ngram-table PATH` | the table artifact to read the n-gram rows from; required for a model stored without its table. Any table of the model's hash constants, row count and row width, in any row format ([another table of the same shape](#another-table-of-the-same-shape)) |
+| `--ngram-table PATH` | the table artifact to read the n-gram rows from; required for a model stored without its table. Any table of the model's hash constants, row count and row width, in any row format ([another table of the same shape](#another-table-of-the-same-shape)); the smaller tables only when disk space is short ([which table to use](#which-table-to-use)) |
 | `--ngram-residency disk\|ram\|ram-hot` | where the n-gram rows come from: the table's file, 16 rows a token (default); the whole 28.8 GB table in RAM; or the rows a hot-row profile ranks first in RAM and the rest from the file ([the n-gram rows](#the-n-gram-rows)) |
 | `--ngram-io buffered\|direct\|mmap` | how rows are read from the file: positioned reads through the OS page cache (default), reads past it (`O_DIRECT`, `FILE_FLAG_NO_BUFFERING`), or copies out of a mapping |
 | `--ngram-io-depth N` | row reads in flight (1 to 1024, default 64) |
@@ -408,7 +409,11 @@ that reads them in place, not by the copy engine: a decode or verification call'
 admissions, while a replayed layer waits for them; prompt chunks keep the copy engine. The service
 only lists such a call's copies: after the call's cached experts a kernel waits on the device until
 the list is published, then copies it, and the call's second stage follows, so the service submits
-no device work there.
+no device work there. On a card that reads weights ahead
+([weight read-ahead](#weight-read-ahead)) a call of one token copies its misses with that kernel
+on every driver, because the lanes are a branch beside the graph's wait: device work the service
+submitted there never finished. Latent experts read nothing ahead there and keep the copy engine
+([Edge0](edge0.md#run)).
 
 ### The CPU share
 
@@ -587,6 +592,24 @@ runs from 20.5% to 95.5% (median 49.4%); Japanese books have the lowest coverage
 reuse, not speed or quality. Edge0's FP8 table carries the same profile, since one hash addresses
 both tables' rows.
 
+### Which table to use
+
+By default the rows are read from the table's file, so a larger table takes disk space: no GPU memory,
+and of RAM only the OS page cache, which the system takes back when it needs it. Use the most precise
+table published for the model. The smaller tables are not recommended; use one only when disk space is
+short.
+
+| Model | Recommended | Only when disk space is short |
+|---|---|---|
+| Qwen3.8-Flash-Next | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB, the table ISTA-DASLab evaluated its builds with: 0.27% ± 0.39% higher perplexity with GSQ-RCO Q2_0 |
+| [Edge0](edge0.md) | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB: 0.60% to 1.15% higher perplexity |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md#the-n-gram-tables) | BF16, 38.15 GiB | Q8_0, 20.27 GiB; IQ4_NL, 10.73 GiB, as the last resort and never with the GSQ-RCO builds |
+| [DeepSeek-V4.1-Flash](deepseek-v41.md#the-engram-table) | IQ4_NL, 103.32 GiB | none: the engine reads no other row format for it |
+| [Hy4-Flash](hy4-flash.md) | Q8_0 rows | IQ4_NL or Q4_0 rows |
+
+`--ngram-residency ram` is the exception: it holds the whole table in RAM, so there the table must also
+fit in RAM.
+
 ### Another table of the same shape
 
 A model reads any n-gram table artifact of its hash constants, row count and row width, in any row
@@ -608,6 +631,9 @@ with INT8 KV and device experts, the GSQ-RCO Q2_0 release scores 2.542153 with i
 2.531971 (0.40% lower) with Edge0's 48.38 GiB FP8 table; Edge0's figures are in
 [its guide](edge0.md#with-flash-nexts-table). Q2_0's greedy answer to the sky prompt keeps its
 content and changes its wording with the FP8 table; it decodes at 87.6 and 87.5 tokens per second.
+Over 257,985 tokens (the first file of each domain of the `perplexity-1m` corpus, disjoint windows of
+4,096, BF16 KV, host experts, one RTX 3090, December 7, 2026) it scores 4.360862 with the FP8 table and
+4.372606 with the IQ4_NL table: 0.27% ± 0.39% higher (95% interval over 63 windows), not resolved.
 
 ### Q8PLE tables
 
@@ -803,12 +829,16 @@ there as it passes, so the experts cross the bus once for both sides
 on any sequence, also when they arrive together, since a prompt that has not started prefilling
 looks for images again at its first step. An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
-BF16 KV. The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
+BF16 KV; a conversation's images keep the pages of its earlier tokens once
+([Shared pages](serving.md#shared-pages)).
+The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
 pages of two images of a whole context (within a quarter of the budget) are pinned at startup.
 Once the Engine has had nothing to run for 50 ms, it pins more pages in 64 MiB chunks until the
-whole budget is pinned; a request that arrives meanwhile waits for the chunk in progress (about
-32 ms, [measured](#media-conversations-on-one-rtx-4090)), and the store pins pages itself only when
-the free ones fall short. Pinning while a request waits is slow where the
+whole budget is pinned (on Windows and WSL2, while shared GPU memory keeps 1 GiB for later pins;
+the budget shrinks to the pages that pinned, [Windows](build-windows.md#build)); a request that
+arrives meanwhile waits for the chunk in progress (about 32 ms,
+[measured](#media-conversations-on-one-rtx-4090)), and the store pins pages itself only when the
+free ones fall short. Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
 pinning the two images of a 32K-token prompt held a short prompt after it for 2.3 s, and faulting
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the
@@ -1516,6 +1546,33 @@ calls: the CPU pool's calling thread could return before the last job's thread s
 read the previous phase's stamp. With the stamp in place before the pool returns, the same 45 pairs
 decoded 0.985-1.128 times as fast, 1.031 on the geometric mean; per format 0.990 (rk4v4, all five
 pairs slower by 0.2-1.5%) to 1.068 (k8v4). Every answer had the same tokens.
+
+### Weight read-ahead
+
+A decode call reads each layer's weights into the card's L2 cache ahead of the kernels that take
+them, as [Qwen4-35B-A3B](qwen4-35b-a3b.md#weight-read-ahead) does on a card whose L2 cache holds
+16 MiB or more; with host or disk experts, in calls of one token. The GSQ-RCO Coder IQ1_M release
+with the IQ4_NL table on one RTX 5090 at 600 W (driver 595.91.07, Ryzen 7 7700; CUDA 13.4, the
+build for `75;80;86;89;120a`, 2026-12-07), the build before and this one in turn, a two-turn
+coding chat of 256 greedy tokens a turn, tok/s of the first and the second turn:
+
+| Experts | Drafts | Before | Now |
+|---|---|---:|---:|
+| host | none | 164.7 / 165.3 | 178.4 / 178.1 |
+| host | automatic MTP | 294.2 / 276.2 | 294.4 / 276.3 |
+| disk | none | 98.3 / 129.2 | 106.5 / 140.6 |
+
+Every answer had the tokens of the build before. With 16 slots, host experts, INT8 KV and no
+drafts, 1, 2, 4 and 8 requests ran at 138.1, 201.3, 268.9 and 333.3 tok/s before and at 144.7,
+198.8, 272.7 and 358.2 now; over six passes of 1,024 tokens two requests averaged 200.2 and 203.1.
+After a 6,500-token prompt the two turns (192 tokens each, with logprobs) decoded at 155.6 / 157.5
+before and 169.5 / 170.4 now, with the same tokens and logprobs. `ninfer-perplexity` on the first
+40 KB of `wikitext/00.txt` (9,234 tokens, INT8 KV) gives 4.217452 with host experts and with disk
+experts, the value before.
+
+A call of several tokens keeps the copy engine for its misses and reads nothing ahead: with the
+lanes in every call up to eight tokens, MTP rounds ran at 292.5 / 274.9 tok/s against 294.4 / 276.2
+before, and with the copy kernel in calls of two tokens two requests averaged 197.4 against 203.1.
 
 ### MTP
 

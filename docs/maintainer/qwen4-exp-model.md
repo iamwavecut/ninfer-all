@@ -612,7 +612,7 @@ store, since its values enter every layer's state.
 |---|---:|---:|---|
 | `gguf_iq4_nl` | 90 (five 32-value blocks of an FP16 scale and 16 bytes of IQ4_NL codes) | 28.8 GB | the GSQ-RCO releases' shard 2, imported byte for byte; the published table |
 | `fp8_e4m3fn_row_fp16` | 162 (160 E4M3FN codes and an FP16 scale) | 51.8 GB | written from the HF BF16 shards, or Edge0's `ple-fp8.gguf` byte for byte; Edge0's published table |
-| `bf16` | 320 | 102.4 GB | reference |
+| `bf16` | 320 (256 for Qwen4-35B-A3B's 128 values) | 102.4 GB (41.0 GB) | a BF16 table GGUF, imported byte for byte; Qwen4-35B-A3B's recommended table |
 
 A model either stores the rows itself or names a table artifact, a `.ninfer` with the `ngram` component alone that
 every quantization of the model shares (GSQ ships the same IQ4_NL table with every release, the Coder build's
