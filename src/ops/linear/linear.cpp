@@ -240,6 +240,7 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream) {
     std::vector<detail::Bf16VectorProduct> vector;
+    std::vector<detail::Q8RowsProduct> q8_rows;
     // The GGUF problems without an input gather, grouped by block type and by whether their rows
     // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
     // which quantizes x once for all of its products and needs no more workspace than the group's
@@ -252,6 +253,14 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
         if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
             detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
             vector.push_back({.weight = into.weight, .out = into.out});
+            continue;
+        }
+        if (w.qtype == QType::Q8_G32_FP16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::q8_rows_route(w, x.ne[1]) &&
+            (into.out->dtype == DType::BF16 || detail::q8_tile_route(w, x.ne[1])) &&
+            (q8_rows.empty() || (q8_rows.front().weight->padded_shape[1] == w.padded_shape[1] &&
+                                 q8_rows.front().out->dtype == into.out->dtype))) {
+            q8_rows.push_back({.weight = into.weight, .out = into.out});
             continue;
         }
         if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
@@ -275,10 +284,23 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
         dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
     }
     for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
+    if (q8_rows.size() == 1) {
+        dispatch_linear(x, *q8_rows.front().weight, *q8_rows.front().out, LinearPolicy::A16Only,
+                        &workspace, stream);
+    } else if (!q8_rows.empty()) {
+        const bool tiles = detail::q8_tile_route(*q8_rows.front().weight, x.ne[1]);
+        tiles ? detail::launch_q8_a16_tiles(x, q8_rows, stream)
+              : detail::launch_q8_a16_rows_together(x, q8_rows, stream);
+    }
     if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
 }
 
 bool linear_columns_alone(const Weight& w, std::int32_t columns) {
+    return linear_columns_together(w, columns) &&
+           (w.qtype != QType::Q8_G32_FP16 || !detail::q8_tile_route(w, columns));
+}
+
+bool linear_columns_together(const Weight& w, std::int32_t columns) {
     if (columns <= 0 || detail::sm70::covers(w, columns)) { return false; }
     switch (w.qtype) {
     case QType::Q8_G32_FP16:
