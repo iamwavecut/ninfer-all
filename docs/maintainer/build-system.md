@@ -213,7 +213,7 @@ The default configuration is Release. Ninja links and archives share the single-
 | `NINFER_BUILD_APPS` | ON | CLI, HTTP server, perplexity evaluator and `ninfer-calibrate` |
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `NINFER_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
-| `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS; with `NINFER_CUDA_PTX=OFF` on Linux, cuBLAS's device code for the listed architectures only (`nvprune`) |
+| `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS; with `NINFER_CUDA_PTX=OFF` on Linux, cuBLAS without the code that the listed architectures do not run (`cmake/cublas_cards.py`, `nvprune`) |
 
 The opt-in kernel, build and platform options (`NINFER_SM120_NATIVE`, `NINFER_PDL`,
 `NINFER_MULTICALL`, the SFU and Windows options, and the rest) are listed in the
@@ -222,8 +222,9 @@ The opt-in kernel, build and platform options (`NINFER_SM120_NATIVE`, `NINFER_PD
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg belongs
 to model media decoding and remains required when apps are disabled. Mbed TLS and spdlog are
-needed only for product support. A Python 3 interpreter is found when tests are configured. The larger Python
-pytest suites and conversion/evaluation scripts run separately from CMake and CTest.
+needed only for product support. A Python 3 interpreter is found when tests are configured or the
+build reduces cuBLAS. The larger Python pytest suites and conversion/evaluation scripts run
+separately from CMake and CTest.
 
 Python 3.11 describes the maintained environment, not a configuration version gate. The CUDA
 version gates refuse the releases that miscompile a target's kernels: a `120a` build refuses CUDA
