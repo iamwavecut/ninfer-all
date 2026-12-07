@@ -507,6 +507,13 @@ prompt read 28.8 MiB of rows instead of 40.7 MiB in 29% fewer read calls, an ima
 instead of 0.6 MiB in 87% fewer, and prompts of 92 to 29,615 tokens prefilled 0.2 to 2.1% faster
 than with `--ngram-dedupe off`, within the spread of the rounds.
 
+On Linux an engine with `--ngram-residency disk` and buffered reads also reads the whole table once
+into the OS page cache, after it has loaded, on a thread of its own at idle I/O priority, so that
+the first requests do not wait for the drive. It does so where the host then still has 8 GiB of
+memory available beside the table, and not with disk experts, whose reads need the page cache. The
+pages stay the OS's to reclaim. DeepSeek-V4.1 and Hy4-Flash warm their Engram tables the same way.
+On Qwen4-35B-A3B a cold page cache cost 6-7% of the decode speed.
+
 `disk` keeps recently read rows in a four-way CLOCK cache. `--ngram-ram-mib` bounds its
 allocation including row tags and CLOCK state, independent of the table's size. The cache is off
 by default; for example, `--ngram-ram-mib 4096` enables a 4 GiB budget. Its empty index and row storage use demand-paged
@@ -965,9 +972,10 @@ its own blocks, for the tokens that the repository's frequency ranking lists fir
 those rows instead of the whole head, and a draft's probability for `--draft-min-p` is taken over
 them; `--full-draft-head` keeps the whole head and `--lm-head-draft` requires the proposal head.
 A DFlash2 drafter that `attach_dflash2.py` attached to such an artifact projects its drafts through
-the proposal head only with `--lm-head-draft`.
-[Qwen4-35B-A3B](qwen4-35b-a3b.md#speed-on-an-rtx-3090) measures both; the published Flash-Next and
-Edge0 artifacts store none.
+the proposal head too, under tensor parallelism only with `--lm-head-draft`. Beside the proposal
+head's rows the drafts score the last 512 tokens of the running requests' texts that it does not
+list (not under tensor parallelism). [Qwen4-35B-A3B](qwen4-35b-a3b.md#drafted-rounds) measures both;
+the published Flash-Next and Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
 earlier in its sequence proposes what followed them then, up to its own width
@@ -985,6 +993,26 @@ it goes down to one draft: the MTP block runs one step per draft, so a narrower 
 less, where the Qwen3.5 models' drafts are ready before the round. Each step count has its own
 draft-chain graph and each width its own verification graph, captured at startup. A round of
 several requests drafts three steps at most ([below](#mtp-with-several-requests)).
+
+#### Drafted rounds
+
+The kernels of a decode step and a verification that [Qwen4-35B-A3B](qwen4-35b-a3b.md#drafted-rounds)
+describes run here too; the drafts follow the verification on the device only where one GPU holds
+every expert. The Coder IQ1_M release with host experts and the IQ4_NL table, the [two-turn coding
+chat](qwen4-35b-a3b.md#speed-on-an-rtx-5090), one request, tok/s of the first and the second turn
+before and now (2026-12-07):
+
+| Card | Drafts | Before | Now |
+|---|---|---:|---:|
+| RTX 5090, 600 W, Core i9-14900K | none | 174.2 / 174.5 | 179.3 / 180.0 |
+|  | automatic | 288.0 / 271.8 | 294.8 / 293.5 |
+| RTX 4090, 450 W, Threadripper PRO 3955WX | none | 103.8 / 102.1 | 105.2 / 106.8 |
+|  | automatic | 174.6 / 169.3 | 186.7 / 165.0 |
+
+The texts differ between the builds. The RTX 4090's second turn with drafts kept 143 of 448 of them
+against 154 of 400, so it ran 2.5% slower on rounds that were 8% shorter.
+`ninfer-perplexity` over the first 40,000 bytes of `wikitext/00.txt` with INT8 KV gives a mean NLL of
+1.440785 before and now, with host and with disk experts.
 
 #### MTP with several requests
 

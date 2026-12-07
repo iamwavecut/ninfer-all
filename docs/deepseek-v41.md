@@ -417,7 +417,9 @@ Before each pass the executor reads the rows it addresses and copies them to the
   output: on a 1,112-token WikiText slice the perplexity rose from 3.07 to 9.68 with the build that
   added the model ([numerical checks](#numerical-checks)).
 - **How it is read.** `--ngram-residency disk` (the default) reads each pass's rows from the file
-  (`--ngram-io`, `--ngram-io-depth`, `--ngram-ram-mib` for a row cache), `ram` holds the whole
+  (`--ngram-io`, `--ngram-io-depth`, `--ngram-ram-mib` for a row cache; with host experts and the
+  memory to spare the table is [read into the page cache](qwen3-8-flash-next.md#the-n-gram-rows)
+  after the start), `ram` holds the whole
   table in RAM (`--ngram-lock` pins it), and `ram-hot` holds the rows a hot-row profile ranks first,
   as many as `--ngram-ram-mib` holds (4,096 MiB by default), and reads the rest from the file
   ([the hot-row profile](#the-hot-row-profile)). The table is 103.0 GiB, so `ram` and host experts

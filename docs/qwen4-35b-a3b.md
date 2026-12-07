@@ -327,10 +327,10 @@ the last eight tokens appeared earlier in the sequence it verifies up to seven t
 followed them instead ([Context lookup](#context-lookup)); with host
 experts it drafts three tokens a round, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
-DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The MTP
-block's drafts go through the artifact's proposal head when it stores one; `--spec mtp
---full-draft-head` drafts through the whole head, as DFlash2's drafts do unless `--lm-head-draft`
-asks for the proposal head, and `--spec none` decodes without drafts. [Speed on an RTX
+DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
+go through the artifact's proposal head when it stores one, beside the rare tokens of the text itself
+([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
+`--spec none` decodes without drafts. [Speed on an RTX
 3090](#speed-on-an-rtx-3090) compares them.
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
@@ -1242,6 +1242,113 @@ are slower than one.
 Not measured: host experts on a 24 GB card that reads ahead, a Blackwell card other than the RTX
 5090, a card whose L2 cache holds between 6 and 72 MiB, and several devices with host experts.
 
+## Drafted rounds
+
+A round with drafts verifies two to eight tokens at once, and its kernels, its waits and its drafter
+decide how much of the drafts' gain is left. For one request on one GPU that holds every expert:
+
+- **The next drafts follow the verification on the device.** The round's acceptance writes the run
+  of tokens it licenses to device memory, and the next round's drafts start from it there, so the
+  host waits once a round instead of after the verification and again after the drafts. The MTP
+  block runs the cells of the run and then its steps as one CUDA Graph; the DFlash2 and DSpine
+  drafters take the run's features into their ring and draft one block (the DSpine form has not
+  run). What the host then keeps can be shorter (a stop string, a budget): the drafts are then made
+  again from the last kept token. `--adaptive-mtp`, which chooses a width between the rounds,
+  several requests, host or disk experts, several devices, streamed MTP KV and the rounds
+  of a context lookup wider than the drafter's keep the separate steps.
+- **Text tokens beside the proposal head.** A proposal head lists frequent tokens, so it could never
+  draft the rare ones that a text repeats (names, identifiers). The drafts now also score the last
+  512 tokens of the running requests' texts that the head does not list, each with its row of the
+  whole head in BF16. DFlash2 therefore drafts through the stored proposal head too
+  ([DFlash2 drafting](#dflash2-drafting)). Tensor parallelism has no such rows.
+- **N-gram rows beside the first layers.** A call of up to eight tokens embeds and projects its
+  n-gram rows on the side stream while the layers before the PLE layer run. At startup a thread
+  reads the table into the OS page cache ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)):
+  with a cold cache the chat below decoded 6-7% slower.
+- **Verification kernels.** The sparse attention of up to eight queries splits each query's blocks
+  over several thread blocks and merges their softmaxes, which also apply the output gate; its
+  query and key norms, rotation and KV append are one launch; the indexer's chain runs beside the
+  projections. The hyper-connection read is two launches of clusters of four blocks on Blackwell
+  cards and reads Q8_0 rows directly elsewhere. The recurrence's four row sums take six shuffles
+  instead of twenty, and a verification's records are written from the staged inputs. Q8 projections
+  that read the same input run as one launch; from five columns on Blackwell cards take them on
+  tensor cores.
+
+The sums' order changes in the attention, the hyper-connections and the Q8 projections, so greedy
+text can differ from the build before, GGUF conversions included, and on Blackwell cards a Q8
+projection's last bits depend on whether a call has more than four columns. The kernels pass their
+FP64 oracles on an RTX 5090, an RTX 4090 and an RTX 3090. `ninfer-perplexity --context 8 --disjoint`
+sends the first 40,000 bytes of `wikitext/00.txt` through these narrow calls (8,078 targets); mean
+NLL before and now on the RTX 5090: 5.547730 and 5.546523 for NVFP4 HC8 with INT8 KV, 5.547035 and
+5.548030 with BF16 KV, 5.504427 and 5.503541 for GSQ-RCO IQ2_S. With the default windows the whole
+file (65,304 targets, INT8 KV) gives 1.892538 and 1.892761 for HC8 and 1.880716 and 1.880153 for
+UD-IQ4_XS.
+
+The chat and server of [the RTX 5090 section](#speed-on-an-rtx-5090), every card at its default
+power limit, one request, master's package before this change and the build with it (CUDA 13.4,
+2026-12-07), tok/s of the first and the second turn:
+
+| Card | Model | Experts | Drafts | Before | Now |
+|---|---|---|---|---:|---:|
+| RTX 5090 | NVFP4 conversion, HC8 | on the GPU | none | 382.8 / 382.1 | 438.5 / 437.8 |
+|  |  |  | automatic MTP | 550.0 / 497.6 | 645.9 / 611.7 |
+| RTX 5090 (second host) | NVFP4 conversion, BF16 hyper-connections | on the GPU | none | 373.4 / 373.3 | 409.4 / 409.0 |
+|  |  |  | automatic MTP | 500.6 / 456.9 | 660.2 / 613.5 |
+|  | UD-IQ4_XS | on the GPU | none | 365.3 / 364.6 | 397.5 / 397.2 |
+|  |  |  | automatic MTP | 481.2 / 483.8 | 595.0 / 591.7 |
+|  |  | in host memory | none | 289.0 / 290.8 | 310.7 / 311.5 |
+|  |  |  | automatic MTP | 421.7 / 417.1 | 464.0 / 471.2 |
+|  | GSQ-RCO IQ2_S | on the GPU | none | 381.2 / 379.1 | 414.5 / 413.9 |
+|  |  |  | automatic MTP | 542.2 / 541.9 | 605.2 / 608.5 |
+| RTX 4090 | NVFP4 conversion, HC8 | on the GPU | none | 229.2 / 228.6 | 240.3 / 238.7 |
+|  |  |  | automatic MTP | 327.5 / 327.6 | 397.5 / 332.7 |
+|  | GSQ-RCO IQ2_S | on the GPU | none | 276.4 / 275.7 | 291.0 / 290.2 |
+|  |  |  | automatic MTP | 376.5 / 357.1 | 421.9 / 358.6 |
+|  |  |  | DFlash2, 7, floor 0.5 | 511.3 / 384.7 | 608.5 / 398.3 |
+| RTX 3090 | NVFP4 conversion, HC8 | on the GPU | none | 161.1 / 161.0 | 169.3 / 169.1 |
+|  |  |  | automatic MTP | 255.1 / 239.1 | 274.7 / 255.3 |
+|  | GSQ-RCO IQ2_S | on the GPU | none | 183.6 / 183.4 | 188.8 / 189.2 |
+|  |  |  | automatic MTP | 269.7 / 237.5 | 304.8 / 291.8 |
+|  |  |  | DFlash2, 7, floor 0.5 | 396.8 / 282.3 | 445.4 / 379.4 |
+
+The cards: RTX 5090s at 600 W (driver 580.178.04, Ryzen 7 9800X3D; the second host driver
+610.57.04, Core i9-14900K), an RTX 4090 at 450 W (driver 595.71.05, Threadripper PRO 3955WX) and an
+RTX 3090 at 390 W (driver 595.99.02, Ryzen 9 3900X). The texts differ between the builds, and with
+drafts a turn's speed follows how many of them its text keeps: on the RTX 4090 the second turns kept
+136 of 250 drafts against 149 of 218 (HC8) and 121 of 215 against 139 of 213 (IQ2_S), which hides
+most of the shorter rounds there.
+
+After prompts of 6,420 and 58,932 tokens (`--max-context 131072`) HC8 decoded on the first RTX 5090
+at 364.0 and 346.6 tok/s without drafts before and at 418.9 and 395.0 now, and with automatic MTP at
+518.9 and 501.9 before and 647.2 and 620.5 now. On the RTX 4090 GSQ-RCO IQ2_S went from 263.0 and
+251.5 to 278.2 and 264.8 without drafts and from 361.7 and 344.5 to 424.3 and 406.6 with them.
+
+Parallel chat requests of 256 tokens on the second RTX 5090 (`--max-concurrency 8 --max-context
+4096`), the steady tok/s of all requests together, one pass:
+
+| Requests | HC8, no drafts | HC8, `--spec mtp --draft-tokens 2` | GSQ-RCO IQ2_S, the same drafts |
+|---:|---:|---:|---:|
+| 1 | 394.5 → 451.1 | 410.2 → not measured | 434.4 → 506.5 |
+| 2 | 509.1 → 564.6 | 537.6 → 633.1 | 559.6 → 580.0 |
+| 4 | 677.4 → 764.9 | 519.3 → 566.1 | 566.2 → 605.3 |
+| 8 | 878.0 → 1,041.9 | 660.7 → 739.1 | 718.7 → 761.4 |
+
+The other models of the changed kernels on the same cards:
+[Qwen3.8-Flash-Next](qwen3-8-flash-next.md#drafted-rounds) with host experts; Qwen3.8-27B in GSQ-RCO
+IQ3_S, whose recurrence kernels changed, writes the tokens of the build before, without drafts at
+120.6 tok/s in both builds and with `--spec mtp --draft-tokens 3` at 253.7 / 256.4 before and 255.1 /
+258.0 now on the RTX 5090.
+
+Tried and not used: choosing MTP or DFlash2 round by round (4.6% over MTP at best, before the 3-4%
+that keeping both drafters' states costs); a proposal head of 32,768 rows without the text tokens
+(590 tok/s over 14 prompts against 591 with the whole head and 605 with them, DFlash2); tensor cores
+for Q8 projections of every width (4-5% slower without drafts); one launch for the Gated DeltaNet
+convolution, gates and recurrence; one split of L1 and shared memory for every kernel of the step
+(2.5-9% slower).
+
+Not measured: Blackwell cards other than the RTX 5090, Turing and Volta cards, tensor parallelism
+and pipeline stages, dense Qwen4, Edge0, and disk experts with this build.
+
 ## DFlash2 drafting
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
@@ -1335,12 +1442,24 @@ alternating passes) DFlash2 decoded 270.7-271.3 tok/s on code instead of 262.6-2
 greedy prose instead of 181.1-181.4, and each run wrote the tokens of the build before.
 
 `attach_dflash2.py` also gives the drafter a Use of the base artifact's proposal head, and `--spec
-dflash2 --lm-head-draft` then projects the drafts through its 131,072 rows instead of the whole
-head. On the same card (four passes) that was 2.6% slower on code, 2.82 tokens a round instead of
-3.02 (three runs; the first ran 18% slower, 222.9 tok/s, for no cause found), and 2.2% and 1.7%
-faster on greedy and sampled prose, so DFlash2 drafts through the whole head unless
-`--lm-head-draft` asks for the proposal head. A drafter attached without that Use refuses
-`--lm-head-draft` until it is attached again.
+dflash2` then projects the drafts through its 131,072 rows and those of the text's own rare tokens
+([Drafted rounds](#drafted-rounds)) instead of the whole head; `--full-draft-head` keeps the whole
+head. GSQ-RCO IQ2_S on an RTX 5090 (600 W, driver 610.57.04, Core i9-14900K, 2026-12-07), seven
+drafts at the floor 0.5, 14 prompts of 400 tokens, one greedy and one sampled pass, tok/s:
+
+| Build and drafts | Greedy, all | Code | Prose | Russian | Math | Other | Sampled, all |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| before, DFlash2 | 456.3 | 480.7 | 395.2 | 425.8 | 804.2 | 382.0 | 431.0 |
+| now, DFlash2, whole head | 537.8 | 574.1 | 471.7 | 511.2 | 827.7 | 452.8 | 512.3 |
+| now, DFlash2, proposal head | 546.8 | 586.0 | 480.4 | 520.9 | 839.8 | 455.6 | 520.5 |
+| before, automatic MTP | 450.2 | 459.9 | 417.6 | 444.4 | 545.8 | 416.4 | 446.7 |
+| now, automatic MTP | 535.7 | 552.7 | 500.4 | 522.4 | 619.5 | 508.7 | 528.3 |
+
+The proposal head takes 178 MiB more device memory. Under tensor parallelism, which has no rows of
+the text's tokens, the drafts keep the whole head unless `--lm-head-draft` asks for the proposal
+head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on prose. A drafter
+attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached
+again.
 
 With device experts a round of two to four DFlash2 requests verifies at most eight tokens, the
 widest call of the GGUF vector kernels: three drafts a request for two requests, one for three or
