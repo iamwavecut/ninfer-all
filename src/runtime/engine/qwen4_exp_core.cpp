@@ -830,6 +830,7 @@ struct Qwen4ExpCore::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // MTP rounds, an Engine with drafts only
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    runtime::DraftYield draft_yield;       // in rounds of several block-drafted requests
 };
 
 struct Qwen4ExpCore::Impl {
@@ -895,6 +896,7 @@ struct Qwen4ExpCore::Impl {
     // is a step of the MTP block of its own here, up to `drafts`.
     std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
     runtime::MtpPackedPlanner packed_planner;
+    runtime::BatchWidthPlanner width_planner; // rounds of several block-drafted requests
 
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -1003,6 +1005,11 @@ struct Qwen4ExpCore::Impl {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
+        }
+        for (std::size_t b = 2; b <= slots.size(); ++b) {
+            for (const auto& [width, seconds] : i.executor->batch_widths(b)) {
+                width_planner.seed(b, width, seconds);
+            }
         }
         for (std::size_t s = 0; s < slots.size() && s < i.snapshots.size(); ++s) {
             slots[s].snapshot = std::move(i.snapshots[s]);
@@ -3090,11 +3097,10 @@ struct Qwen4ExpCore::Impl {
     // lookup's width): every draft, or with round_tokens as
     // many as keep the round's verification within it (with 64 tokens, seven each for eight
     // requests); 0 past that, where the requests decode without drafts. A wider verification
-    // copies every missing expert to the GPU, and its drafts cost more than they keep. Two to four
-    // DFlash2 requests with device experts keep their round within round_columns (three drafts each
-    // for two, one for three or four); five or more, for whom it leaves no draft, verify every
-    // draft, which decoded faster than none. With host experts that limit decoded slower. More
-    // than kMaximumSpeculativeRows requests decode without drafts.
+    // copies every missing expert to the GPU, and its drafts cost more than they keep. Several
+    // DFlash2 requests with device experts verify a planned width instead (BatchWidthPlanner);
+    // where the executor offers none, and in a round with a context lookup, two to four keep their
+    // round within round_columns. More than kMaximumSpeculativeRows requests decode without drafts.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t b, std::uint32_t widest) const {
         if (b > kMaximumSpeculativeRows) { return 0; }
         if (b == 0) { return widest; }
@@ -3387,6 +3393,12 @@ struct Qwen4ExpCore::Impl {
                 }
             }
         }
+        const auto batch_widths = executor.batch_widths(b);
+        const bool plans        = lookups == 0 && !batch_widths.empty();
+        if (plans) {
+            steps = drafts;
+            draft_extents.assign(b, steps);
+        }
         if (lookups < b) {
             std::vector<std::uint32_t> mtp_sequences;
             std::vector<TokenId> mtp_anchors;
@@ -3420,6 +3432,28 @@ struct Qwen4ExpCore::Impl {
             draft_extents[j] =
                 static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
         }
+        // Several block-drafted requests verify one width, the one their drafts' probabilities,
+        // what such drafts kept lately and the measured round times favour.
+        std::uint32_t planned = 0;
+        std::vector<float> predicted(b, 0.0F);
+        if (plans) {
+            const auto probabilities = executor.draft_probabilities();
+            std::vector<std::uint32_t> limits(b), widths;
+            std::vector<float> ratios(b);
+            for (std::size_t j = 0; j < b; ++j) {
+                limits[j] = static_cast<std::uint32_t>(std::min<std::size_t>(
+                    drafts, batch[j]->output.model_token_budget_remaining(
+                                batch[j]->budget->remaining()) - 1));
+                ratios[j] = batch[j]->draft_yield.ratio();
+            }
+            for (const auto& offered : batch_widths) { widths.push_back(offered.width); }
+            planned = width_planner.select(widths, probabilities, limits, ratios);
+            for (std::size_t j = 0; j < b; ++j) {
+                draft_extents[j] = std::min(planned - 1U, limits[j]);
+                predicted[j]     = runtime::BatchWidthPlanner::expected(
+                    probabilities.subspan(j * drafts, drafts), draft_extents[j], 1.0F);
+            }
+        }
         if (adapts) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             for (std::size_t j = 0; j < b; ++j) {
@@ -3428,8 +3462,10 @@ struct Qwen4ExpCore::Impl {
             const std::vector<std::uint32_t> limits = draft_extents;
             packed_planner.plan(signals, limits, draft_extents);
         }
-        const std::size_t k = std::max<std::size_t>(
-            1, *std::max_element(draft_extents.begin(), draft_extents.end()));
+        const std::size_t k =
+            plans ? planned - 1U
+                  : std::max<std::size_t>(
+                        1, *std::max_element(draft_extents.begin(), draft_extents.end()));
         const std::size_t w = k + 1;
         const auto columns = static_cast<std::int32_t>(w);
         std::vector<TokenId> proposed;
@@ -3439,10 +3475,12 @@ struct Qwen4ExpCore::Impl {
                             all_drafts.begin() + std::ptrdiff_t(j * verify_drafts + k));
         }
         // The rows are packed at their own widths, no row verifying columns it cannot take; a row
-        // that gathers logprobs keeps every row at the round's width, the layout their gather reads.
-        const bool packed = std::none_of(batch.begin(), batch.end(), [](const auto& request) {
-            return request->options.execution.logprobs;
-        });
+        // that gathers logprobs keeps every row at the round's width, the layout their gather
+        // reads, and so does a planned width, whose graphs run rows of one width.
+        const bool packed =
+            !plans && std::none_of(batch.begin(), batch.end(), [](const auto& request) {
+                return request->options.execution.logprobs;
+            });
         std::vector<std::uint32_t> widths(b);
         std::vector<std::int32_t> starts(b);
         std::vector<TokenId> tokens;
@@ -3657,6 +3695,7 @@ struct Qwen4ExpCore::Impl {
                     ++r.speculative.window_transitions;
                 }
             }
+            if (plans) { r.draft_yield.observe(predicted[j], std::uint32_t(drafts_n)); }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
             }
@@ -3709,6 +3748,7 @@ struct Qwen4ExpCore::Impl {
         executor.commit(sequences, committed);
         // The controller measures the rounds it picked of MTP drafts only: a lookup changes the
         // round's width. The plan prices the rows verified, whatever proposed them.
+        if (plans) { width_planner.observe(b, planned, seconds(round_start, Clock::now())); }
         if (adapts) {
             const double round_seconds = seconds(round_start, Clock::now());
             if (lookups == 0) {

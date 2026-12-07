@@ -408,6 +408,16 @@ public:
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
                         std::span<const ops::SamplingConfig> configs = {},
                         std::span<const std::int32_t> lengths       = {});
+    // The block drafter's probability of each draft of the last draft() call, row after row.
+    [[nodiscard]] std::span<const float> draft_probabilities() const noexcept;
+    // The widths, anchor included, at which a round of `batch` block-drafted sequences verifies all
+    // of them alike, from CUDA Graphs where the device had room for them, and the seconds the
+    // startup measured for such a round; empty where a round keeps each row's own width.
+    struct BatchWidth {
+        std::uint32_t width = 0;
+        double seconds      = 0;
+    };
+    [[nodiscard]] std::span<const BatchWidth> batch_widths(std::size_t batch) const noexcept;
     // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
     // positions without committing them, and leaves the logits of every token in logits(), one
     // column per token, sequence after sequence. The sequences' positions and states stay where
