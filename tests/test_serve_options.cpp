@@ -72,6 +72,19 @@ int launch_configuration_tests() {
                           layered.admin_token == "stop-secret" &&
                           layered.device_profile == "off",
                       "a configuration file's options and artifact did not reach the server");
+    {
+        // A launch configuration file may explicitly set --max-pending-requests 0; it must
+        // survive config loading as an explicit zero (distinct from the omitted default), not be
+        // dropped or replaced by the default.
+        const auto zero_config = write("zero.ini",
+                                       "model = from-file.ninfer\n"
+                                       "max-concurrency = 4\n"
+                                       "max-pending-requests = 0\n");
+        const auto zero = parse({"ninfer-serve", "--config", zero_config});
+        failures += check(zero.max_pending_requests == 0 && zero.max_pending_requests_given &&
+                              zero.max_concurrency == 4,
+                          "a config file's explicit --max-pending-requests 0 did not survive");
+    }
     failures += check(layered.speculative.backend == ninfer::SpeculativeBackend::None &&
                           layered.speculative.draft_tokens == 0 &&
                           layered.speculative.mtp_policy == ninfer::MtpDraftPolicy::Fixed,
@@ -379,6 +392,32 @@ int main() {
             try { (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", value}); }
             catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "server accepted an invalid --max-concurrency");
+        }
+    }
+    // --max-pending-requests regression matrix: explicit zero disables extra admissions beyond
+    // --max-concurrency, omitted keeps the default, and invalid values are rejected, never
+    // silently replaced by zero or the default.
+    {
+        const auto plain = parse({"ninfer-serve", "model.ninfer"});
+        failures += check(plain.max_pending_requests == 16 && plain.max_pending_requests_given ==
+                              false,
+                          "omitted --max-pending-requests did not keep the default");
+        const auto zero = parse(
+            {"ninfer-serve", "model.ninfer", "--max-concurrency", "4", "--max-pending-requests",
+             "0"});
+        failures += check(zero.max_pending_requests == 0 && zero.max_pending_requests_given &&
+                              zero.max_concurrency == 4,
+                          "explicit --max-pending-requests 0 did not survive parsing");
+        const auto positive = parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "4",
+                                     "--max-pending-requests", "8"});
+        failures += check(positive.max_pending_requests == 8 && positive.max_pending_requests_given,
+                          "a positive --max-pending-requests did not survive parsing");
+        for (const auto* value : {"-1", "not-a-number", "1.5", "4294967296", ""}) {
+            bool rejected = false;
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--max-pending-requests", value});
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "server accepted an invalid --max-pending-requests value");
         }
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).speculative.automatic &&
