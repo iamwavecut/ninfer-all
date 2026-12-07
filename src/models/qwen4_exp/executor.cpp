@@ -7360,7 +7360,7 @@ struct Executor::Impl {
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
                 if (r != segment.rank && !tensor()) { continue; }
-                ranks[r].projected = rows_aside(t) ? &layers[segment.begin] : nullptr;
+                ranks[r].projected = rows_aside(t) ? &plan_of(r, segment.begin) : nullptr;
             }
         }
         stage_inputs(parts, tokens);
