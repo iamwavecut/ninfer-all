@@ -6,7 +6,7 @@
 
 The actual Qwen4-35B-A3B expert calls are separate gate/up projections (512 rows x 2048 K) and down (2048 rows x 512 K), with 256 experts and top-8 routing. The previous combined 1024-row gate/up diagnostic was not the actual production call shape. The new benchmark derives from the routed GGUF matrix benchmark, uses synthetic finite block weights, includes activation quantization, excludes routing sort from timed regions, checks all FP32 outputs against the original tile picker, and tests uniform routing plus skew (half of tokens route only among a hot quarter of experts).
 
-The opt-in NINFER_SM89_MOE_TUNE=1 selector in ggml_bridge_mmq.cuh uses J32 for measured shapes on 128-SM SM89. It requires max_active=256, pairs=4096 or 16384, Q8 activation path, and exact gate/up or down dimensions. IQ4_XS and Q8_0 at 512/2048 tokens; NVFP4 at 512; IQ3_S at 2048. Explicit tile override calibration keys gguf_moe_tile/<format> accept 16/32/64/128, and default blocks automatic selection. Invalid config/shared memory falls back to existing selection. All other shapes use original picker. Existing per-tile asynchronous loader eligibility is retained. The final selector was qualified both without a profile and with the built-in RTX 4090 loader choices replicated for tested formats. Default remains off. No new arithmetic, weight format, activation quantization, or routing algorithm.
+The opt-in NINFER_SM89_MOE_TUNE=1 selector in ggml_bridge_mmq.cuh uses J32 for measured shapes on 128-SM SM89. It requires max_active=256, pairs=4096 or 16384, Q8 activation path, and exact gate/up or down dimensions. IQ4_XS and Q8_0 at 512/2048 tokens; NVFP4 at 512; IQ3_S at 2048. Explicit tile override calibration keys gguf_moe_tile/<format> accept 16/32/64/128 only when the experimental flag is enabled, and default blocks automatic selection. Invalid config/shared memory falls back to existing selection. All other shapes use original picker. Existing per-tile asynchronous loader eligibility is retained. The final selector was qualified both without a profile and with the built-in RTX 4090 loader choices replicated for tested formats. Default remains off. No new arithmetic, weight format, activation quantization, or routing algorithm.
 
 ## Final routed matrix results
 
@@ -40,7 +40,7 @@ Response text identical in both final pairs; draft counts identical (91/216 and 
 
 Standalone benchmark: bench/ops/sm89_moe_tile_bench.cu; same internal headers/libs and C++20 SM89 compile flags as gguf_moe_matrix_bench, with four rebuilt GGUF MMQ objects ahead of matching base archives. Use:
 ```bat
-set NINFER_SM89_MOE_TUNE=0
+set NINFER_SM89_MOE_TUNE=1
 sm89_moe_tile_profile.exe --formats IQ3_S,IQ4_XS,Q8_0,NVFP4 --tokens 128,512,1024,2048,4096 --experts 256 --hidden 2048 --width 512 --top-k 8 --a4 0 --profile 1 --skew 0
 set NINFER_SM89_MOE_TUNE=1
 sm89_moe_tile_profile.exe --formats IQ3_S,IQ4_XS,Q8_0,NVFP4 --tokens 128,512,1024,2048,4096 --experts 256 --hidden 2048 --width 512 --top-k 8 --a4 0 --profile 1 --skew 1 --auto 1

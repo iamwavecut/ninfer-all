@@ -79,7 +79,8 @@ struct Device {
 
     explicit Device(int ordinal) {
         cudaDeviceProp p{};
-        if (cudaGetDeviceProperties(&p, ordinal) == cudaSuccess && p.major == 8 && p.minor == 9) {
+        if (cudaGetDeviceProperties(&p, ordinal) == cudaSuccess && p.major == 8 && p.minor == 9 &&
+            p.multiProcessorCount == 128) {
             if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) handle = nullptr;
         }
     }
@@ -97,7 +98,8 @@ struct Device {
 // Library IDs are not portable promises: unsupported algorithms or nonzero workspace fall back.
 inline bool try_projection(const void* x, const void* w, void* y, int m, int n, int k, int ld,
                            cudaDataType_t out, cudaStream_t stream) {
-    if (!enabled() || (m != 1024 && m != 2048 && m != 4096) || (n != 2048 && n != 4096) ||
+    if (!enabled() || !x || !w || !y || (m != 1024 && m != 2048 && m != 4096) ||
+        (n != 2048 && n != 4096) ||
         (k != 2048 && k != 4096) || (m == 1024 && (n != 4096 || k != 4096)) ||
         (ld != n && ld != n + 128) || (out != CUDA_R_16BF && out != CUDA_R_32F) ||
         (reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(w) |

@@ -7,7 +7,7 @@
 - NINFER_SM89_SPARSE_TUNE=1: for Qwen4's two KV heads, eight query heads per KV head, ordinary 64-position INT8 G64 pages, nonsplit calls of 128/1024/2048/4096 tokens. Decode offset-binary signed bytes to packed FP16 pairs using exact subtraction and one rounded half2 multiply. Same represented half scale and original FP32 QK, softmax, PV accumulation, BF16 output. All other storage/layout/geometry paths fall back. The benchmark also exercises a shared K/V tile-reuse candidate and existing tensor-core variant; neither is selected by the experimental runtime.
 - NINFER_SM89_HC_TUNE=1: Q8_0 wide inject of hidden 2048, exactly 512/1024/2048 tokens. Four inject rows share each loaded FP32 activation vector. Preserve each row's FMA order, warp reduction and final sum order. No extra global workspace. The narrower two-row grouped implementation is a calibration candidate only. At 4096 no consistent improvement; retain original. HC mix and norm experiments remain benchmark-only, not active production dispatch.
 
-Both flags default off; other earlier flags independent. Runtime device capability checked for SM89. The sparse candidate requires positive finite represented FP16 scales as produced by the existing cache append. No silent FP8/TF32 change.
+Both flags default off; other earlier flags independent. Runtime device capability checked for SM89 with 128 SMs. The sparse candidate requires positive finite represented FP16 scales as produced by the existing cache append. No silent FP8/TF32 change.
 
 ## Sparse attention microbench
 

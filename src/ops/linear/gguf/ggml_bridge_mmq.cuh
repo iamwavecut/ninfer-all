@@ -112,8 +112,7 @@ int sm89_measured_tile(int rows, int columns, int k) {
 
 template <ggml_type type>
 MatrixLaunch select_matrix_launch(int rows, int columns,
-                                  int copy = ggml_cuda_mmq_async_word(type), int k = 0,
-                                  bool allow_auto = true) {
+                                  int copy, int k, bool allow_experimental = true) {
     if (rows <= 0 || columns <= 0) {
         throw std::invalid_argument("gguf matrix product: nonpositive geometry");
     }
@@ -124,7 +123,8 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
     // route key and geometry. No override is installed by default.
     int forced_tile = 0;
     bool tuned = false;
-    if (device.cc == 890) {
+    if (allow_experimental && device.cc == 890 && device.sm_count == 128 &&
+        sm89_mmq_tune_enabled()) {
         const char* key = nullptr;
         if constexpr (type == GGML_TYPE_IQ3_S) key = "gguf_matrix_tile/iq3_s";
         if constexpr (type == GGML_TYPE_IQ4_XS) key = "gguf_matrix_tile/iq4_xs";
@@ -136,7 +136,7 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
             if (route == "32") forced_tile = 32;
             if (route == "64") forced_tile = 64;
             if (route == "128") forced_tile = 128;
-            if (route.empty() && allow_auto && sm89_mmq_tune_enabled()) {
+            if (route.empty()) {
                 forced_tile = sm89_measured_tile<type>(rows, columns, k);
                 tuned = forced_tile != 0;
             }
@@ -199,16 +199,17 @@ std::size_t matrix_fixup_bytes_impl(int rows, int columns) {
     const auto bytes = [](const MatrixLaunch& launch) -> std::size_t {
         return launch.fixup ? std::size_t(launch.blocks) * launch.J * launch.I * sizeof(float) : 0;
     };
-    const auto selected = bytes(select_matrix_launch<type>(rows, columns));
-    // The query lacks K; if the actual product is not a measured shape it uses
-    // the baseline. Reserve enough for either, only in the experimental mode.
-    if (sm89_mmq_tune_enabled() && sm89_measured_tile<type>(rows, columns, 0) &&
-        device_facts().cc == 890) {
-        const auto baseline = bytes(select_matrix_launch<type>(
-            rows, columns, ggml_cuda_mmq_async_word(type), 0, false));
+    const auto baseline = bytes(select_matrix_launch<type>(
+        rows, columns, ggml_cuda_mmq_async_word(type), 0, false));
+    // The query lacks K. Reserve for both the original and the opt-in plan,
+    // including explicit calibration overrides; never consult them when off.
+    if (sm89_mmq_tune_enabled() && device_facts().cc == 890 &&
+        device_facts().sm_count == 128) {
+        const auto selected = bytes(select_matrix_launch<type>(
+            rows, columns, ggml_cuda_mmq_async_word(type), 0));
         return selected > baseline ? selected : baseline;
     }
-    return selected;
+    return baseline;
 }
 
 template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0>
@@ -295,7 +296,7 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
     }
     // The asynchronous loop copies whole words (4, 8 or 16 bytes) of each row's 256-value steps.
     const MatrixLaunch launch = select_matrix_launch<type>(
-        rows, columns, async_copy_width<type>(row_bytes, reinterpret_cast<std::uintptr_t>(weight)));
+        rows, columns, async_copy_width<type>(row_bytes, reinterpret_cast<std::uintptr_t>(weight)), k);
     const auto* x             = static_cast<const char*>(weight);
     const auto* y             = static_cast<const int*>(activation);
     auto* f                   = static_cast<float*>(fixup);
@@ -420,12 +421,14 @@ int sm89_measured_moe_tile(int rows, int k, int columns) {
 
 template <ggml_type type, ggml_prec prec = GGML_PREC_Q8>
 MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy = 0,
-                               bool measured_geometry = false) {
+                               bool measured_geometry = false, bool allow_experimental = true) {
     const DeviceFacts& device = device_facts();
     constexpr int qk          = ggml_cuda_type_traits<type>::qk;
     MatrixLaunch best;
     int forced_tile = 0;
-    if (device.cc == 890 && prec == GGML_PREC_Q8) {
+    if (allow_experimental && device.cc == 890 && device.sm_count == 128 &&
+        prec == GGML_PREC_Q8 &&
+        sm89_moe_tune_enabled()) {
         const char* key = nullptr;
         if constexpr (type == GGML_TYPE_IQ3_S) key = "gguf_moe_tile/iq3_s";
         if constexpr (type == GGML_TYPE_IQ4_XS) key = "gguf_moe_tile/iq4_xs";
@@ -437,8 +440,7 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
             if (route == "32") forced_tile = 32;
             if (route == "64") forced_tile = 64;
             if (route == "128") forced_tile = 128;
-            if (route.empty() && measured_geometry && device.sm_count == 128 &&
-                sm89_moe_tune_enabled()) {
+            if (route.empty() && measured_geometry) {
                 // Both the unprofiled and RTX 4090 async-profile tile sweeps qualified
                 // these shapes. The existing per-tile loader eligibility checks below
                 // still choose the actual synchronous/async variant.
@@ -488,7 +490,8 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
 
 template <ggml_type type, ggml_prec prec>
 bool moe_matrix_fits_impl(int rows, int k, bool tail) {
-    return select_moe_launch<type, prec>(rows, k, 1, tail).J != 0;
+    // Capability probing must remain independent of experimental calibration routes.
+    return select_moe_launch<type, prec>(rows, k, 1, tail, 0, false, false).J != 0;
 }
 
 template <ggml_type type, int J, int async = 0, ggml_prec prec = GGML_PREC_Q8>

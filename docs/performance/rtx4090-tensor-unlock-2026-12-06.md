@@ -4,7 +4,7 @@ Status: opt-in, not stable-qualified. RTX 4090, Windows, CUDA 13.4, cuBLASLt 13.
 
 ## Candidate
 
-The large-tile configuration (algorithm 6, tile 24, stages 9, split-K 1, reduction 0, swizzle 1, custom 0) is validated by cuBLASLt for every shape and output layout, and accepted only with zero required workspace. IDs are library/device-specific. The existing dispatch remains the default. Set NINFER_SM89_UNLOCK_LT=1 before launching an experimental build to opt in. Unsupported shapes/devices, unaligned addresses and CUDA stream capture keep the original GEMM. No clock, power, firmware, quantization or cache format changes.
+The large-tile configuration (algorithm 6, tile 24, stages 9, split-K 1, reduction 0, swizzle 1, custom 0) is validated by cuBLASLt for every shape and output layout, and accepted only with zero required workspace. IDs are library/device-specific. The existing dispatch remains the default. Set NINFER_SM89_UNLOCK_LT=1 before launching an experimental build to opt in. The experiment is restricted to SM89 with 128 SMs. Unsupported shapes/devices, null or unaligned addresses and CUDA stream capture keep the original GEMM. No clock, power, firmware, quantization or cache format changes.
 
 Initial shape screen rejected small 512-token projections and narrow 1024-token projections. The selected path is limited to tested shapes with T=2048/4096, N,K=2048/4096, plus T=1024,N=K=4096. Output leading dimension is N or N+128. FP32 accumulation and the original output dtype are preserved. The BF16 general fallback and existing GGUF dequantized-product fallback are hooked; native quantized MMQ and ordinary decode are not replaced.
 

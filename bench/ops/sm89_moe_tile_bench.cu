@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -286,6 +287,9 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("unknown argument " + arg);
             }
         }
+        const char* flag = std::getenv("NINFER_SM89_MOE_TUNE");
+        if (!automatic && (!flag || std::string(flag) != "1"))
+            throw std::invalid_argument("manual tile sweep requires NINFER_SM89_MOE_TUNE=1");
         if (shape.top_k < 1 || experts < shape.top_k || shape.hidden < 1 || shape.width < 1) {
             throw std::invalid_argument("--top-k, --hidden and --width must be positive and "
                                         "--experts at least --top-k");

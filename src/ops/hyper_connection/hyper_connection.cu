@@ -790,13 +790,14 @@ bool sm89_hc_tune_enabled() {
         return v && v[0] == '1' && v[1] == '\0';
     }();
     if (!tune) return false;
-    int device = -1, major = 0, minor = 0;
+    int device = -1, major = 0, minor = 0, sms = 0;
     return cudaGetDevice(&device) == cudaSuccess &&
            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
                cudaSuccess &&
            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) ==
                cudaSuccess &&
-           major == 8 && minor == 9;
+           cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+           major == 8 && minor == 9 && sms == 128;
 }
 
 void check_blas(cublasStatus_t status, const char* what) {

@@ -1074,13 +1074,15 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
         if (tune && partial == nullptr &&
             (tokens == 128 || tokens == 1024 || tokens == 2048 || tokens == 4096) &&
             planes.heads == 2) {
-            int device = -1, major = 0, minor = 0;
+            int device = -1, major = 0, minor = 0, sms = 0;
             if (cudaGetDevice(&device) == cudaSuccess &&
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
                     cudaSuccess &&
                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) ==
                     cudaSuccess &&
-                major == 8 && minor == 9) {
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) ==
+                    cudaSuccess &&
+                major == 8 && minor == 9 && sms == 128) {
                 sparse_attention_kernel<Group, false, Storage, Shift, true>
                     <<<dim3(tokens, planes.heads), Group * 32, 0, stream>>>(
                         q, first, selected, counts, planes, table, scale, out, nullptr, q_heads);

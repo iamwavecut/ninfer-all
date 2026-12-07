@@ -16,6 +16,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -184,8 +185,11 @@ void test(const TypeCase& c, int rows, int k, int t, bool automatic) {
 
 int main(int argc, char** argv) {
     try {
+        const bool automatic = argc > 1 && std::string(argv[1]) == "--auto";
+        const char* flag = std::getenv("NINFER_SM89_MMQ_TUNE");
+        if (!automatic && (!flag || std::string(flag) != "1"))
+            throw std::invalid_argument("manual tile sweep requires NINFER_SM89_MMQ_TUNE=1");
         for (auto c : {kCases[10], kCases[13], kCases[0], kNvfp4}) {
-            bool automatic = argc > 1 && std::string(argv[1]) == "--auto";
             if (argc > 1 && !automatic && std::string(argv[1]) != c.name) continue;
             for (int t : {32, 128, 512, 1024, 2048, 4096}) {
                 test(c, 1024, 2048, t, automatic);
