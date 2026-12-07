@@ -26,6 +26,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -630,6 +631,64 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
         2.0f * sigmoid_f(v / kStreams);
 }
 
+// Reuse each FP32 activation vector for two or four inject rows. Per-row dot
+// and warp/block reduction order exactly match hc_inject_q8_kernel.
+template <class G, int Rows>
+__global__ void __launch_bounds__(G::kDownQ8Warps * 32)
+    hc_inject_grouped_q8_kernel(const float* __restrict__ normalized,
+                                const std::uint8_t* __restrict__ inject, int tokens,
+                                float* __restrict__ inject_weights) {
+    __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][Rows][kQ8RunBytes];
+    __shared__ float partial[G::kDownQ8Warps][Rows][kColumnChunk];
+    const int c = blockIdx.x * Rows, t0 = blockIdx.y * kColumnChunk;
+    const int count = min(kColumnChunk, tokens - t0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const auto* row =
+            inject + std::int64_t(c + r) * G::kDownQ8RowBytes + std::int64_t(warp) * kQ8RunBytes;
+        store_q8_run(load_q8_run(row, lane), staged[warp][r], lane);
+    }
+    __syncwarp();
+    float4 w[Rows][8];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int vector = lane + 32 * m;
+            w[r][m]          = decode_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
+        }
+    }
+    const float* x0 = normalized + warp * 32 * kQ8Values;
+#pragma unroll
+    for (int j = 0; j < kColumnChunk; ++j) {
+        float v[Rows] = {};
+        if (j < count) {
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const float4 x = *reinterpret_cast<const float4*>(
+                    x0 + std::int64_t(t0 + j) * G::kWidth + 4 * (lane + 32 * m));
+#pragma unroll
+                for (int r = 0; r < Rows; ++r) v[r] = dot4(w[r][m], x, v[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float sum = warp_sum(v[r]);
+            if (lane == 0) partial[warp][r][j] = sum;
+        }
+    }
+    __syncthreads();
+    if (warp != 0 || lane >= count) return;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float v = 0.f;
+#pragma unroll
+        for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) v += partial[w8][r][lane];
+        inject_weights[std::int64_t(t0 + lane) * kStreams + c + r] = 2.f * sigmoid_f(v / kStreams);
+    }
+}
+
 // The wide path's BF16 operand of a Q8_0 matrix: a warp per run of 32 blocks, block i's values
 // d * q rounded to BF16 at out[32 i + k], each lane writing its block's 64 bytes.
 __global__ void __launch_bounds__(256)
@@ -723,6 +782,21 @@ __global__ void __launch_bounds__(256)
         sum += sigmoid_f(gates[at]) * normalized[at];
     }
     mixed[i] = __float2bfloat16_rn(sum / kStreams);
+}
+
+bool sm89_hc_tune_enabled() {
+    static const bool tune = [] {
+        const char* v = std::getenv("NINFER_SM89_HC_TUNE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!tune) return false;
+    int device = -1, major = 0, minor = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+               cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) ==
+               cudaSuccess &&
+           major == 8 && minor == 9;
 }
 
 void check_blas(cublasStatus_t status, const char* what) {
@@ -968,9 +1042,21 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
                      normalized_p, xn16, true, stream);
         if (has_inject && q8(weights.inject)) {
-            hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
-                normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
-                inject_out);
+            bool grouped = false;
+            if constexpr (G::kHidden == 2048) {
+                if ((tokens == 512 || tokens == 1024 || tokens == 2048) && sm89_hc_tune_enabled()) {
+                    hc_inject_grouped_q8_kernel<G, 4>
+                        <<<dim3(1, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
+                            normalized_p, static_cast<const std::uint8_t*>(weights.inject.data),
+                            tokens, inject_out);
+                    grouped = true;
+                }
+            }
+            if (!grouped) {
+                hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
+                    normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
+                    inject_out);
+            }
             CUDA_CHECK(cudaGetLastError());
         } else if (has_inject) {
             hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(

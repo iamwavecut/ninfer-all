@@ -36,6 +36,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -126,18 +127,45 @@ __device__ __forceinline__ void halves_to_words(int4 low, int4 high,
     out[7] = static_cast<unsigned>(high.w);
 }
 
+// SM89 calibration candidate: construct signed INT8 pairs exactly in FP16.
+// 0x6400 is 1024; offset-binary bytes add 0..255, then subtract 1152.
+// The subtraction is exact, and the final FP16 multiply rounds the same
+// product of an integer and a represented FP16 group scale.
+__device__ __forceinline__ void codes_to_half_packed(int4 codes, float s,
+                                                     unsigned (&out)[kWordsPerChunk]) {
+    const unsigned words[4] = {unsigned(codes.x), unsigned(codes.y), unsigned(codes.z),
+                               unsigned(codes.w)};
+    const __half2 bias      = __float2half2_rn(1152.f);
+    const __half2 scale     = __float2half2_rn(s);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const unsigned u  = words[w] ^ 0x80808080u;
+        const unsigned lo = __byte_perm(u, 0x64646464u, 0x4140);
+        const unsigned hi = __byte_perm(u, 0x64646464u, 0x4342);
+        const __half2 a   = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&lo), bias), scale);
+        const __half2 b   = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&hi), bias), scale);
+        out[2 * w]        = *reinterpret_cast<const unsigned*>(&a);
+        out[2 * w + 1]    = *reinterpret_cast<const unsigned*>(&b);
+    }
+}
+
 // Key dimensions [16 c, 16 c + 16) of one row, in the rotated basis, as FP16 pairs.
-template <KvCacheStorage Storage, int Shift>
+template <KvCacheStorage Storage, int Shift, bool PackedDecode = false>
 __device__ __forceinline__ void decode_key(const KvPlanes& planes, const std::int32_t* table,
                                            int head, int p, int c,
                                            unsigned (&out)[kWordsPerChunk]) {
     const int d = c * kChunk;
     if constexpr (Storage == KvCacheStorage::Int8Group64 ||
                   Storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) {
-        const auto* codes =
-            static_cast<const std::int8_t*>(planes.k) + plane_offset<256, Shift>(table, planes.heads, head, p, d);
-        codes_to_half(load_vec<int4>(codes),
-                      scale_at(planes.k_scale, plane_offset<4, Shift>(table, planes.heads, head, p, d / 64)), out);
+        const auto* codes = static_cast<const std::int8_t*>(planes.k) +
+                            plane_offset<256, Shift>(table, planes.heads, head, p, d);
+        const auto raw    = load_vec<int4>(codes);
+        const float s =
+            scale_at(planes.k_scale, plane_offset<4, Shift>(table, planes.heads, head, p, d / 64));
+        if constexpr (PackedDecode)
+            codes_to_half_packed(raw, s, out);
+        else
+            codes_to_half(raw, s, out);
     } else if constexpr (Storage == KvCacheStorage::RotatedLloyd4KeyInt4Value ||
                          Storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8) {
         const auto* bytes =
@@ -173,16 +201,21 @@ __device__ __forceinline__ void decode_key(const KvPlanes& planes, const std::in
 }
 
 // Value dimensions [16 c, 16 c + 16) of one row as FP16 pairs.
-template <KvCacheStorage Storage, int Shift>
+template <KvCacheStorage Storage, int Shift, bool PackedDecode = false>
 __device__ __forceinline__ void decode_value(const KvPlanes& planes, const std::int32_t* table,
                                              int head, int p, int c,
                                              unsigned (&out)[kWordsPerChunk]) {
     const int d = c * kChunk;
     if constexpr (Storage == KvCacheStorage::Int8Group64) {
-        const auto* codes =
-            static_cast<const std::int8_t*>(planes.v) + plane_offset<256, Shift>(table, planes.heads, head, p, d);
-        codes_to_half(load_vec<int4>(codes),
-                      scale_at(planes.v_scale, plane_offset<4, Shift>(table, planes.heads, head, p, d / 64)), out);
+        const auto* codes = static_cast<const std::int8_t*>(planes.v) +
+                            plane_offset<256, Shift>(table, planes.heads, head, p, d);
+        const auto raw    = load_vec<int4>(codes);
+        const float s =
+            scale_at(planes.v_scale, plane_offset<4, Shift>(table, planes.heads, head, p, d / 64));
+        if constexpr (PackedDecode)
+            codes_to_half_packed(raw, s, out);
+        else
+            codes_to_half(raw, s, out);
     } else if constexpr (Storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                          Storage == KvCacheStorage::RotatedLloyd4KeyInt4Value ||
                          Storage == KvCacheStorage::RotatedInt4KeyInt4ValueE8 ||
@@ -224,7 +257,8 @@ __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half
 
 // Split: this CTA takes positions [64 z, 64 z + 64) of the list and leaves its partial softmax in
 // `partial`; otherwise the whole list, normalised into `out`.
-template <int Group, bool Split, KvCacheStorage Storage, int Shift>
+template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false,
+          bool ReuseTile = false>
 __global__ void __launch_bounds__(Group * 32)
     sparse_attention_kernel(const __nv_bfloat16* __restrict__ q, const int* __restrict__ first,
                             const int* __restrict__ selected, const int* __restrict__ counts,
@@ -234,7 +268,7 @@ __global__ void __launch_bounds__(Group * 32)
     using Element = TileElement<Storage>;
     using Pair    = std::conditional_t<std::is_same_v<Element, __half>, __half2, __nv_bfloat162>;
     // bf16p rows decode to the BF16 a bf16 cache holds: neither quantized nor rotated.
-    constexpr bool kPacked    = Storage == KvCacheStorage::Bf16Packed;
+    constexpr bool kPacked = Storage == KvCacheStorage::Bf16Packed;
     constexpr bool kQuantized =
         Storage != KvCacheStorage::BFloat16 && Storage != KvCacheStorage::Float16 && !kPacked;
     // NVFP4 and K8V4 store their values rotated as well as their keys.
@@ -243,7 +277,9 @@ __global__ void __launch_bounds__(Group * 32)
     constexpr int kThreads = Group * 32;
     __shared__ float query[Group][kHeadDim];
     __shared__ Element keys[kTile * kRowStride];
-    __shared__ Element values[kTile * kRowStride];
+    __shared__ Element values[ReuseTile ? 1 : kTile * kRowStride];
+    Element* value_tile = ReuseTile ? keys : values;
+    static_assert(!ReuseTile || Storage == KvCacheStorage::Int8Group64);
 
     const int t        = blockIdx.x;
     const int kv_head  = blockIdx.y;
@@ -284,16 +320,19 @@ __global__ void __launch_bounds__(Group * 32)
                 unsigned kw[kWordsPerChunk] = {}, vw[kWordsPerChunk] = {};
                 if (index < end) {
                     const int p = position_at(blocks, count, tail_begin, index);
-                    decode_key<Storage, Shift>(planes, block_table, kv_head, p, c, kw);
-                    decode_value<Storage, Shift>(planes, block_table, kv_head, p, c, vw);
+                    decode_key<Storage, Shift, PackedDecode>(planes, block_table, kv_head, p, c,
+                                                             kw);
+                    if constexpr (!ReuseTile)
+                        decode_value<Storage, Shift, PackedDecode>(planes, block_table, kv_head, p,
+                                                                   c, vw);
                 }
                 auto* key_words = reinterpret_cast<unsigned*>(&keys[row * kRowStride + c * kChunk]);
                 auto* value_words =
-                    reinterpret_cast<unsigned*>(&values[row * kRowStride + c * kChunk]);
+                    reinterpret_cast<unsigned*>(&value_tile[row * kRowStride + c * kChunk]);
 #pragma unroll
                 for (int w = 0; w < kWordsPerChunk; ++w) {
-                    key_words[w]   = kw[w];
-                    value_words[w] = vw[w];
+                    key_words[w] = kw[w];
+                    if constexpr (!ReuseTile) value_words[w] = vw[w];
                 }
             }
         } else if constexpr (kPacked) {
@@ -401,10 +440,28 @@ __global__ void __launch_bounds__(Group * 32)
         running_max = new_max;
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] *= correction;
+        if constexpr (ReuseTile) {
+            // All warps have finished QK before any thread overwrites K.
+            __syncthreads();
+            for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
+                const int row = i / kChunks, c = i % kChunks;
+                unsigned vw[kWordsPerChunk] = {};
+                if (base + row < end) {
+                    const int p = position_at(blocks, count, tail_begin, base + row);
+                    decode_value<Storage, Shift, PackedDecode>(planes, block_table, kv_head, p, c,
+                                                               vw);
+                }
+                auto* words =
+                    reinterpret_cast<unsigned*>(&value_tile[row * kRowStride + c * kChunk]);
+#pragma unroll
+                for (int w = 0; w < kWordsPerChunk; ++w) words[w] = vw[w];
+            }
+            __syncthreads();
+        }
         const int keys_in_tile = min(kTile, end - base);
         for (int j = 0; j < keys_in_tile; ++j) {
             const float p   = __shfl_sync(0xffffffffu, weight, j);
-            const Pair* row = reinterpret_cast<const Pair*>(&values[j * kRowStride + lane * 8]);
+            const Pair* row = reinterpret_cast<const Pair*>(&value_tile[j * kRowStride + lane * 8]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float2 v = to_float2(row[i]);
@@ -1005,11 +1062,33 @@ bool launch_tensor_cores(const __nv_bfloat16* q, const int* first, const int* se
 }
 
 template <int Group, KvCacheStorage Storage, int Shift>
-void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
-                  const int* counts, const KvPlanes& planes, const std::int32_t* table,
-                  float scale, std::int32_t tokens, float* partial, __nv_bfloat16* out,
-                  cudaStream_t stream) {
+void launch_group(const __nv_bfloat16* q, const int* first, const int* selected, const int* counts,
+                  const KvPlanes& planes, const std::int32_t* table, float scale,
+                  std::int32_t tokens, float* partial, __nv_bfloat16* out, cudaStream_t stream) {
     const int q_heads = planes.heads * Group;
+    if constexpr (Group == 8 && Storage == KvCacheStorage::Int8Group64 && Shift == 6) {
+        static const bool tune = [] {
+            const char* v = std::getenv("NINFER_SM89_SPARSE_TUNE");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        if (tune && partial == nullptr &&
+            (tokens == 128 || tokens == 1024 || tokens == 2048 || tokens == 4096) &&
+            planes.heads == 2) {
+            int device = -1, major = 0, minor = 0;
+            if (cudaGetDevice(&device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+                    cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) ==
+                    cudaSuccess &&
+                major == 8 && minor == 9) {
+                sparse_attention_kernel<Group, false, Storage, Shift, true>
+                    <<<dim3(tokens, planes.heads), Group * 32, 0, stream>>>(
+                        q, first, selected, counts, planes, table, scale, out, nullptr, q_heads);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+    }
     if (partial == nullptr) {
         if (launch_tensor_cores<Group, Storage, Shift>(q, first, selected, counts, planes, table,
                                                        scale, tokens, out, stream)) {
