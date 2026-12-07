@@ -154,6 +154,41 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
         assert hashlib.sha256(artifact.read_object(stored)).hexdigest() == expected
 
 
+def test_a_bf16_table_keeps_every_word_whatever_the_chunk(tmp_path):
+    # Every 16-bit word, NaN payloads, infinities, subnormals and -0 included, at row counts per
+    # chunk that do and do not divide the table.
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+
+    class Base:
+        config = _tiny_table_config()
+        root = tmp_path
+
+    rows = 424
+    words = np.random.default_rng(9).permutation(
+        np.resize(np.arange(1 << 16, dtype="<u2"), rows * 160)).tobytes()
+    shard = tmp_path / "bf16.gguf"
+    write_gguf(shard, {"general.architecture": "qwen4exp"},
+               [(qwen4_exp_gguf.NGRAM_TENSOR, (rows, 160), TYPE_BF16, words)])
+    expected = hashlib.sha256(words).hexdigest()
+    for chunk in (7, 106, 65536):
+        with GGUFFile(shard) as table:
+            model = qwen4_exp.build_model(Base(), components=("ngram",))
+            recipe = Recipe(model)
+            qwen4_exp_gguf.qwen3_8_flash_next_gguf(model, recipe, {"ngram": table})
+            output = tmp_path / f"table-{chunk}.ninfer"
+            convert(model, recipe, output, device="cpu", rows_per_chunk=chunk)
+        with Artifact(output) as artifact:
+            descriptor = artifact.directory.components["ngram"]["config"]
+            assert descriptor["format"] == "bf16" and descriptor["table_sha256"] == expected
+            stored = artifact.directory.bindings["ngram/table"]["object"]
+            assert artifact.read_object(stored) == words
+    # Another row count is refused.
+    with GGUFFile(shard) as table, pytest.raises(ValueError, match="BF16"):
+        qwen4_exp_gguf.ngram_source(table, rows + 8, 160)
+
+
 def test_an_expert_pruned_release_takes_its_own_expert_count(tmp_path):
     # The Coder release keeps 256 of the 512 experts per layer, and one router row for each.
     path = tmp_path / "pruned.gguf"
