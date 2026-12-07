@@ -1094,8 +1094,8 @@ drafting, and 122.4, 93.7 and 113.8 with the Coder IQ1_M release, 1.19, 1.09 and
 with the floor 0.8 decoded within 5% of four (1.13 times MTP in geometric mean, as four) while
 verifying 68-73% more drafts. A round of several requests verifies at most 64 tokens, within which
 eight requests draft four tokens each ([MTP with several requests](#mtp-with-several-requests)), and
-with device experts a round of two to four requests at most eight
-([measured on Qwen4-35B-A3B](qwen4-35b-a3b.md#dflash2-drafting)); concurrent answers to one prompt
+with device experts a round of several requests verifies the width with the most expected tokens a
+second ([measured on Qwen4-35B-A3B](qwen4-35b-a3b.md#dflash2-drafting)); concurrent answers to one prompt
 can differ from run to run with or without drafts.
 `--lookup-ngram 3` beside seven drafts decoded 85.9, 76.4 and 49.5 tokens per second on IQ3_S, below
 the drafter alone. Under tensor parallelism over two RTX 3090s (Q2_0, device experts, which draft

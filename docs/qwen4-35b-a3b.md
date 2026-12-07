@@ -1278,8 +1278,9 @@ decide how much of the drafts' gain is left. For one request on one GPU that hol
   drafters take the run's features into their ring and draft one block (the DSpine form has not
   run). What the host then keeps can be shorter (a stop string, a budget): the drafts are then made
   again from the last kept token. `--adaptive-mtp`, which chooses a width between the rounds,
-  several requests, host or disk experts, several devices, streamed MTP KV and the rounds
-  of a context lookup wider than the drafter's keep the separate steps.
+  several requests ([DFlash2 drafting](#dflash2-drafting)), host or disk experts, several devices,
+  streamed MTP KV and the rounds of a context lookup wider than the drafter's keep the separate
+  steps.
 - **Text tokens beside the proposal head.** A proposal head lists frequent tokens, so it could never
   draft the rare ones that a text repeats (names, identifiers). The drafts now also score the last
   512 tokens of the running requests' texts that the head does not list, each with its row of the
@@ -1485,29 +1486,42 @@ head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on 
 attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached
 again.
 
-With device experts a round of two to four DFlash2 requests verifies at most eight tokens, the
-widest call of the GGUF vector kernels: three drafts a request for two requests, one for three or
-four. Five or more requests verify every draft, and host or disk experts keep every draft at any
-count. `ninfer-serve` with `--max-concurrency 4`, four drafts at the floor 0.7 and bursts of
-256-token chat requests, one run a cell, in aggregate tok/s (a lone request's runs of the same code
-differed by up to 8.5%, its prompts carrying a nonce of their own each run):
+With device experts on one GPU or over pipeline stages, a round of two to eight DFlash2 requests
+drafts every token and verifies one width for all of them, which the engine picks each round: the
+width with the most expected tokens a second. It expects a draft to survive with the drafter's
+probabilities up to it, scaled by what the request's last rounds (about 16) kept of such drafts, and
+divides by the width's round time, measured at startup and followed since. It offers one draft a
+request, the widths that fill eight and sixteen columns, and every draft. `--draft-min-p` applies to
+a lone request's rounds, not to these. Each width runs from CUDA Graphs captured at startup, and a
+verification of 9 to 64 columns runs its experts through the decode kernels in groups of up to
+eight columns. The graphs of one to four requests take 276 MiB and of one to eight 534 MiB, against
+74 MiB for a lone request's; a width stays eager once less than 128 MiB of device memory is free.
 
-| Card | Requests | Every draft | At most eight tokens a round |
-|---|---:|---:|---:|
-| RTX 3090 | 2 | 246.0 | 250.9 |
-| RTX 3090 | 3 | 263.3 | 282.9 |
-| RTX 3090 | 4 | 270.5 | 315.5 |
-| RTX 5090 | 2 | 453.7 | 487.6 |
-| RTX 5090 | 3 | 469.5 | 538.8 |
-| RTX 5090 | 4 | 539.8 | 580.4 |
+`ninfer-serve` on an RTX 4090 (450 W, Linux) with the GSQ-RCO IQ3_S release, `--spec dflash2
+--draft-tokens 6 --draft-min-p 0.6 --kv-dtype int8 --max-concurrency 8 --no-prefix-reuse`, in
+aggregate tok/s, the mean of three bursts (math: competition problems with thinking on, temperature
+0.7, 384 tokens; chat: greedy, thinking off, 256 tokens). Before, two to four requests verified at
+most eight tokens a round and five or more every draft up to the floor, all eagerly:
 
-At six and eight requests on the RTX 5090 (`--max-concurrency 8`) no drafts decoded 590.0-600.0
-and 648.4-662.5 tok/s in aggregate against every draft's 590.9 and 606.6, but slower in the steady
-part of the burst (618.3-632.7 and 679.8-694.3 against 683.9 and 697.5), so five or more requests
-keep every draft. On the RTX 3090 the drafter ran out of memory at `--max-concurrency 8`, before
-this limit too. Qwen3.8-Flash-Next's Coder IQ1_M release with host experts (`--spec dflash2`,
-RTX 3090) decoded slower within eight tokens, 122.0 and 124.0 tok/s at two and four requests
-against 127.4 and 156.5.
+| Requests | Math, before | Math, now | Chat, before | Chat, now |
+|---:|---:|---:|---:|---:|
+| 1 | 544.7 | 545.8 | 290.7 | 287.5 |
+| 2 | 522.2 | 573.3 | 359.0 | 360.4 |
+| 3 | 473.4 | 646.8 | 400.5 | 414.8 |
+| 4 | 536.5 | 703.5 | 446.9 | 463.7 |
+| 6 | 725.6 | 745.8 | 469.1 | 476.5 |
+| 8 | 793.7 | 764.8 | 493.9 | 532.1 |
+
+A verification past eight columns computes its other layers with the wide kernels, whose rounding
+differs, so a greedy answer beside other requests can differ from the same prompt's alone: within
+eight columns the answers of three and four requests had matched each other, and the one compared
+with its prompt alone matched it. Not measured: an RTX 3090 or 5090, WSL2, pipeline stages, and
+DSpine, whose rounds of several requests take the same path. A round with a context lookup, and two
+to four requests where no widths are offered (tensor parallelism, streamed KV), keep to eight tokens
+a round. On an RTX 3090 the drafter ran out of memory at `--max-concurrency 8`, measured before the
+graphs. Host and disk experts keep every draft at any count: Qwen3.8-Flash-Next's Coder IQ1_M
+release with host experts (`--spec dflash2`, RTX 3090) decoded slower within eight tokens, 122.0 and
+124.0 tok/s at two and four requests against 127.4 and 156.5.
 
 ## Checks on a synthetic checkpoint
 
