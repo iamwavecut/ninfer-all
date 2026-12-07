@@ -972,9 +972,9 @@ lanes alternate, and a launch that runs late stops when the next one starts. The
 discarded, so no value changes. A card whose L2 cache is under 16 MiB launches none (an RTX 3090 has
 6 MiB, an RTX 4090 72 MiB, an RTX 5090 96 MiB); a dense model launches none either, because its MLP
 streams rows the whole layer long ([dense Qwen4](qwen4-dense.md)). Each device of a pipeline reads
-ahead for its own layers. Tensor parallelism reads nothing ahead, and its ranks create no lanes:
-with two idle lanes a rank, every graph of a step replayed 7% slower on two RTX 5090s (307.6 tok/s
-against 326.8).
+ahead for its own layers. A device creates its lanes only where some call reads ahead, because idle
+lanes are not free: tensor parallelism reads nothing ahead, and with two idle lanes a rank every
+graph of a step replayed 7% slower on two RTX 5090s (307.6 tok/s against 326.8).
 
 The same build also changes the decode step in these ways:
 

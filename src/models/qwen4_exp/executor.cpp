@@ -1736,6 +1736,26 @@ struct Executor::Impl {
 
     [[nodiscard]] bool tensor() const noexcept { return model.tensor_parallel(); }
 
+    // Whether any decode call reads its weights ahead (run_segment); the ranks create their lanes
+    // only then, because idle lanes are not free (allocate_ranks). None does:
+    //  - under tensor parallelism (run_tensor_segment);
+    //  - in a dense model: its MLP streams its rows the whole layer long and leaves the memory no
+    //    bandwidth to spare (the synthetic 27B geometry on an RTX 5090: 69.4 tok/s with the
+    //    read-ahead, 76.8 without);
+    //  - over native host experts: the hybrid experts' service has not run beside a lane;
+    //  - over latent experts with staged misses: they keep the copy engine in every call
+    //    (allocate_misses).
+    [[nodiscard]] bool reads_weights_ahead() const {
+        if (tensor() || config.dense()) { return false; }
+        if (model.options().experts != ExpertResidency::Host) { return true; }
+        const bool native = std::any_of(layers.begin(), layers.end(), [](const auto& layer) {
+            return layer.moe.native.has_value();
+        });
+        const bool staged =
+            options.expert_cache_bytes != 0 && !options.hybrid_experts.mapped_misses;
+        return !native && !(config.latent_moe && staged);
+    }
+
     // A loop adapter that runs more than one pass, and LoopCD-Hidden on its last.
     [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
     [[nodiscard]] bool contrasts() const noexcept { return loops() && config.loop->cd_omega != 0; }
@@ -2801,10 +2821,10 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamCreateWithFlags(&rank.side.stream, cudaStreamNonBlocking));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.side.fork, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.side.join, cudaEventDisableTiming));
-            // Tensor parallelism reads nothing ahead (run_tensor_segment) and creates no lanes:
-            // with a rank's two idle lanes Qwen4-35B-A3B UD-IQ4_XS decoded at 307.6 tok/s on two
+            // No lanes where no call reads ahead (reads_weights_ahead): under tensor parallelism,
+            // with a rank's two idle lanes, Qwen4-35B-A3B UD-IQ4_XS decoded at 307.6 tok/s on two
             // RTX 5090s, against 327.3 without them and 325.9 before the read-ahead.
-            if (!tensor()) {
+            if (reads_weights_ahead()) {
                 int current = 0;
                 CUDA_CHECK(cudaGetDevice(&current));
                 rank.ahead_budget = ops::weight_read_ahead_budget(current);
@@ -3767,10 +3787,10 @@ struct Executor::Impl {
         // -> 178.3 tok/s, Qwen4-35B-A3B UD-IQ4_XS 267.2 -> 289.2. With the copy kernel and the
         // read-ahead in every call up to kVectorTokens tokens, MTP drafts ran 294.4 -> 292.5
         // (IQ1_M). Latent experts keep the copy engine in every call and read nothing ahead
-        // beside their misses: with the copy kernel in calls of one token Edge0-120B's MTP rounds
-        // ran 156.4 tok/s against 165.7 (165.7 before the read-ahead).
-        miss.read_ahead = !config.latent_moe &&
-                          std::any_of(ranks.begin(), ranks.end(),
+        // beside their misses (reads_weights_ahead leaves their ranks without lanes): with the
+        // copy kernel in calls of one token Edge0-120B's MTP rounds ran 156.4 tok/s against 165.7
+        // (165.7 before the read-ahead).
+        miss.read_ahead = std::any_of(ranks.begin(), ranks.end(),
                                       [](const auto& rank) { return rank.ahead_budget > 0; });
         // A verification's tokens, or a plain step's one token per sequence.
         const std::uint32_t joint = std::max(verify_width * speculative_rows(), options.sequences);
@@ -5933,13 +5953,9 @@ struct Executor::Impl {
         // request's device work itself: the call's graph waits on the device for that work, and
         // with a lane's branch in the graph it never finished (copy_kernel_default). With the
         // copy kernel, which serves the calls of up to kReadAheadMissTokens tokens where a rank
-        // reads ahead, the service submits none.
-        // The hybrid experts' service has not run beside a lane. Not in a dense model either: its
-        // MLP streams its rows the whole layer long and leaves the memory no bandwidth to spare
-        // (the synthetic 27B geometry on an RTX 5090: 69.4 tok/s with the read-ahead, 76.8
-        // without).
+        // reads ahead, the service submits none. A rank has a budget only where some call reads
+        // ahead (reads_weights_ahead).
         const bool reads_ahead = t <= kVectorTokens && !prompt_weights() && rank.ahead_budget > 0 &&
-                                 !hybrid && !config.dense() &&
                                  !(served_by_misses(t) && misses->service_submits(t));
         std::array<bool, 2> ahead_forked{};
         // Whether layer i's launch went out.
