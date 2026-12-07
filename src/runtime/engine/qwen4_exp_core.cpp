@@ -71,6 +71,10 @@ using Clock = std::chrono::steady_clock;
 // what requests still allocate: kernels the warm-up did not reach and library workspaces.
 constexpr std::uint64_t kGrowthMargin = 384ULL << 20;
 
+// The same for a streamed-KV prompt span beside device experts (Executor::add_history_span). On an
+// RTX 3090, Qwen4-35B-A3B with MTP ran a 1,048,098-token prompt and its decode with 79 MiB free.
+constexpr std::uint64_t kHistorySpanMargin = 128ULL << 20;
+
 // Tensor parallelism without --prefill-chunk: prompt chunks of this many tokens where every device
 // has the room. The executor runs them in pieces of 1024 whose exchanges cross while the next
 // piece computes, so a chunk computes what chunks of 1024 do.
@@ -506,6 +510,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
         // slots; an explicit size is the cache's size.
         if (!options.expert_cache_bytes) { instance->executor->grow_expert_cache(kGrowthMargin); }
+        instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
     }
     instance->free_after_weights = free_after_weights;

@@ -261,6 +261,10 @@ public:
     // the automatic expert cache (host, disk or native host experts) what each device still has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
+    // After warm_up and every other allocation of startup: with device experts and streamed KV,
+    // where the executor started without a prompt span, gives it one from what device 0 has free
+    // beyond `keep_free_bytes`; prompt_step() and packs_prompts() then report it.
+    void add_history_span(std::uint64_t keep_free_bytes);
     // Device bytes, on the rank that took the most, of the CUDA Graphs the warm-up captured
     // (zero without CUDA Graphs).
     [[nodiscard]] std::uint64_t graph_bytes() const;

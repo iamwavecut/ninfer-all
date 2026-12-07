@@ -7544,6 +7544,8 @@ struct Executor::Impl {
     // half and a quarter as many chunks whose planes, group planes and expert-call workspace fit
     // the memory free then, less kDeviceSpanReserve or a quarter of it (for the graphs and what
     // the Engine allocates later). None fits: no span, and every prompt call runs alone as it did.
+    // Streamed KV copies a layer's whole history to the device once per span, so there a narrower
+    // span gives way to a wider one without groups (add_history_span).
     void allocate_device_span() {
         const std::uint32_t planned = planned_span_tokens();
         if (planned == 0 || !device_groups()) { return; }
@@ -7555,6 +7557,7 @@ struct Executor::Impl {
         for (std::uint32_t chunks = span_chunks; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min(chunks * options.prefill_chunk, planned);
             if (tokens <= options.prefill_chunk) { return; }
+            if (stream_slots != 0 && tokens < planned) { return; }
             const std::uint64_t call = gguf_experts() ? group_workspace(tokens) : 0;
             if (span_plane_bytes(tokens, tokens) + call > free - reserve) { continue; }
             allocate_span_planes(tokens, tokens);
@@ -7562,6 +7565,28 @@ struct Executor::Impl {
                 group_arena = std::make_unique<DeviceArena>(call);
                 memory.ranks[0].workspace_bytes += call;
             }
+            return;
+        }
+    }
+
+    // Device experts with streamed KV and no span yet: the widest span of kSpanChunks, half and a
+    // quarter as many chunks whose planes leave `keep_free_bytes` free. Its chunks run their
+    // experts one by one, as they do without a span, so it needs no group planes or workspace. It
+    // saves copies of each layer's history (stage): one per span instead of one per chunk.
+    void add_history_span(std::uint64_t keep_free_bytes) {
+        const std::uint32_t planned = planned_span_tokens();
+        if (planned == 0 || !device_groups() || stream_slots == 0 || span_tokens != 0) { return; }
+        RankBinding bind(device, 0);
+        CUDA_CHECK(ninfer::wait_for_device());
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        for (std::uint32_t chunks = span_chunks; chunks >= 2; chunks /= 2) {
+            const std::uint32_t tokens = std::min(chunks * options.prefill_chunk, planned);
+            if (tokens <= options.prefill_chunk) { return; }
+            if (span_plane_bytes(tokens, 0) + keep_free_bytes > free) { continue; }
+            const std::uint64_t before = memory.ranks[0].workspace_bytes;
+            allocate_span_planes(tokens, 0);
+            memory.workspace_bytes += memory.ranks[0].workspace_bytes - before;
             return;
         }
     }
@@ -7639,6 +7664,7 @@ struct Executor::Impl {
     [[nodiscard]] std::size_t group_end(std::span<const SpanChunk> chunks, std::size_t first) const {
         if (lone_chunk(chunks[first].count)) { return first + 1; }
         if (device_groups()) {
+            if (span_y.p == nullptr) { return first + 1; } // add_history_span
             // Over device banks the rows of a chunk wider than lone_tokens have the products and
             // fixed-point sums of the chunk alone in a call of any width, so a group takes any
             // run of such chunks the span holds.
@@ -10603,6 +10629,10 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
                        std::uint32_t logit_rows, std::span<const std::int32_t> next,
                        PromptCut cut, std::uint32_t state_at) {
     impl_->forward(sequence, tokens, logit_rows, next, cut, state_at);
+}
+
+void Executor::add_history_span(std::uint64_t keep_free_bytes) {
+    impl_->add_history_span(keep_free_bytes);
 }
 
 bool Executor::packs_prompts() const noexcept { return impl_->span_tokens != 0; }
