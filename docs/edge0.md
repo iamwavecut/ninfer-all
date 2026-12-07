@@ -40,7 +40,9 @@ NInfer artifacts of the four releases are published with the Vision tower and wi
 [Edge0-120B-NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-v3) and
 [Edge0-120B-q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-v3). The table is published
 once, as [Edge0-ngram-table-FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-v3)
-([downloads](recipes.md#edge0-145b-and-edge0-120b)). The commands below use their file names.
+([downloads](recipes.md#edge0-145b-and-edge0-120b)). It is the recommended table; Flash-Next's smaller
+IQ4_NL table is for machines short of disk space
+([which table to use](qwen3-8-flash-next.md#which-table-to-use)). The commands below use their file names.
 
 ## Convert
 
@@ -126,7 +128,8 @@ for byte ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)): the same ha
 same rows. With `ram-hot`, Flash-Next Q2_0 bound to the FP8 table scores the first 40 KB of
 WikiText (9,234 tokens) at perplexity 2.531971, as with `disk`. Flash-Next's 26.92 GiB IQ4_NL table, the same table at lower precision, works in its
 place (`--ngram-table`, [another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape))
-at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)).
+at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
+use it only when disk space is short.
 
 What differs from Flash-Next:
 

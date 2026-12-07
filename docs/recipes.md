@@ -49,7 +49,7 @@ is `true`):
 | `--max-concurrency` | requests admitted at once, 1 to 8 |
 | `--devices` | one pipeline stage per listed GPU (Linux) |
 | `--expert-residency`, `--expert-cache-mib` | native Qwen MoE, Gemma 4, Qwen3.8-Flash-Next, Flint, DeepSeek-V4.1-Flash and Inkling 2: where the routed experts live and their persistent device cache budget ([expert residency](cli.md#common-options)) |
-| `--ngram-table`, `--ngram-residency` | Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash: the n-gram (Engram) table's file and where its rows live |
+| `--ngram-table`, `--ngram-residency` | Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash: the n-gram (Engram) table's file ([which table to use](qwen3-8-flash-next.md#which-table-to-use)) and where its rows live |
 | `--disk-kv-path`, `--disk-kv-gib`, `--disk-kv-restore` | the disk tier of the context cache |
 
 ## Ternary Bonsai 2 27B
@@ -189,11 +189,15 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 - **Memory.** Host experts pin 34 GB of RAM for Q2_0, 50 GB for IQ3_S and 25 GB for the Coder
   build. Disk experts need under 1 GB of RAM; the page cache does the rest. The GPU expert cache
   takes what is free after startup, or `--expert-cache-mib`.
-- **The n-gram table.** Its rows are read from the file, 16 per token, unless
-  `--ngram-residency ram` loads all 28.8 GB or `ram-hot` keeps the rows a profile ranks first in a
-  RAM budget ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)). A model started
-  without its table is refused; `--no-ngram-table` overrides that, an experimental mode with no
-  practical use.
+- **The n-gram table.** These files name the releases' IQ4_NL table. Edge0's larger FP8 table is
+  recommended and the IQ4_NL one only when disk space is short
+  ([which table to use](qwen3-8-flash-next.md#which-table-to-use)): download it as
+  [below](#edge0-145b-and-edge0-120b) and add
+  `--ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer` to the command. The rows are read
+  from the file, 16 per token, unless `--ngram-residency ram` loads all 28.8 GB (51.8 GB of FP8) or
+  `ram-hot` keeps the rows a profile ranks first in a RAM budget
+  ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)). A model started without its table is
+  refused; `--no-ngram-table` overrides that, an experimental mode with no practical use.
 - **Drafting.** `--spec mtp --draft-tokens 3` drafts with the MTP block the published artifacts
   carry.
 - **Images and video.** `--vision` adds the Vision tower (0.9 GB on the GPU).
@@ -291,8 +295,9 @@ ninfer-serve --config configs/flint-host.ini
 
 ## DeepSeek-V4.1-Flash
 
-The model and its Engram table are two artifacts; the routed experts (106.7 GiB) never fit one card,
-so they live in pinned host memory or stay in the file ([DeepSeek-V4.1-Flash](deepseek-v41.md)).
+The model and its Engram table, published in the one row format the engine reads (IQ4_NL), are two
+artifacts; the routed experts (106.7 GiB) never fit one card, so they live in pinned host memory or
+stay in the file ([DeepSeek-V4.1-Flash](deepseek-v41.md)).
 
 ```bash
 hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3 \

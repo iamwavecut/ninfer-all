@@ -21,7 +21,8 @@ block and a proposal head: 131,072 rows of the output head in its own blocks, th
 block drafts ([Running](#running)). Two more repositories hold models with their refusals removed:
 [GSQ-RCO IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored), and the two
 [conversions](#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint. The
-models are stored without the n-gram table, which is published once, in two row formats:
+models are stored without the n-gram table, which is published once, in three row formats
+([the n-gram tables](#the-n-gram-tables)):
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
@@ -34,7 +35,7 @@ models are stored without the n-gram table, which is published once, in two row 
 | [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
-| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
+| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 38.15, 20.27 and 10.73 | — | BF16 rows (256 bytes a row), the recommended table: ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` byte for byte; Q8_0 rows (136 bytes a row) and IQ4_NL rows (72 bytes a row), only when disk space is short: the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
 Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the 39 edited
 output matrices of GSQ-RCO IQ3_XXS Uncensored and the hyper-connection matrices, which the engine
@@ -49,9 +50,39 @@ BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's
 (ISTA-DASLab publishes none), kept in BF16. Each repository's `NOTICE`
 lists the sources and these changes.
 
-The IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0
-table that of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. Each model reads either table
-([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)); the
+### The n-gram tables
+
+Use the BF16 table. A token reads 16 rows from the table's file (4 KB of BF16 rows), so a larger table
+takes disk space, not GPU memory. The smaller tables are not recommended: Q8_0 is for machines short of
+disk space, and IQ4_NL for those where Q8_0 does not fit either. Do not use IQ4_NL with the GSQ-RCO
+builds: ISTA-DASLab quantized them against the BF16 table,
+[warns](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/discussions/14) that
+Q8_0 may degrade the output and does not recommend 4-bit tables under any circumstances.
+
+GSQ-RCO IQ3_S on one RTX 3090 (335 W), release 2026-12-07.2, BF16 KV, every expert on the GPU, the
+table read from its file, 2026-12-07:
+
+| | BF16 | Q8_0 | IQ4_NL |
+|---|---:|---:|---:|
+| Perplexity, the repository's `perplexity-1m` corpus (1,044,551 tokens) | 5.044166 | 5.044284 | 5.044783 |
+| Difference from BF16, 95% interval over 496 windows | | +0.002% ± 0.042% | +0.012% ± 0.049% |
+| Decode without drafts, tok/s, the table's pages evicted first, two runs | 169.0, 171.0 | 169.3, 169.6 | 169.3, 169.3 |
+| The same with the pages cached | 173.7, 173.7 | 173.1, 173.1 | 173.2, 173.0 |
+| Peak GPU memory, MiB | 18,029 | 18,013 | 18,003 |
+
+Perplexity does not tell the three tables apart here, and the larger ones cost no speed. Perplexity
+averages single-token predictions over plain text and says little about long coding or agentic runs, so
+the recommendation rests on how the authors quantized the models.
+[Unsloth measured](https://unsloth.ai/docs/models/qwen4#engram-table-swaps) a mean KL divergence of
+0.0352 with BF16 and with Q8_0 and 0.0375 with IQ4_NL on UD-Q4_K_XL, and 33% more with IQ4_NL on
+UD-Q8_K_XL.
+
+Each model reads any of the three tables
+([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)) and warns at
+startup when it is not the one it names, as with the BF16 table, which no published model names. The
+IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0 table that
+of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. The BF16 table
+holds the 128 table shards of Qwen's checkpoint byte for byte (all 40,960,917,504 bytes compared). The
 tables of Flash-Next and Edge0 have 160 values a row and do not fit.
 
 The NVFP4 Abliterated files come from a ModelOpt safetensors checkpoint
@@ -147,6 +178,8 @@ hf download Qwen/Qwen4-35B-A3B --local-dir models/Qwen4-35B-A3B \
   --include '*.json' 'tokenizer-compat/*'
 hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir models/Qwen4-35B-A3B-GGUF \
   --include 'UD-Q4_K_M/*' mmproj-BF16.gguf
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+  --local-dir models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 
 # The model without its table, with the Vision tower and the MTP block.
 python3 -m tools.convert --model models/Qwen4-35B-A3B \
@@ -160,10 +193,13 @@ python3 -m tools.convert --model models/Qwen4-35B-A3B \
 # The table, as an artifact of its own.
 python3 -m tools.convert --model models/Qwen4-35B-A3B \
   --recipe qwen3_8_flash_next_gguf --components ngram \
-  --source ngram=models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
   --device cpu --rows-per-chunk 65536 \
-  --out models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer
+  --out models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
 ```
+
+A release's own table shard (`UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf`) in its place
+writes the IQ4_NL or Q8_0 table.
 
 `--proposal` adds the proposal head: the rows of the output head for the tokens that the
 repository's frequency ranking lists first ([Speculative decoding](cli.md#speculative-decoding)),
@@ -171,9 +207,10 @@ in the GGUF's blocks. Unsloth's other sizes were not converted.
 
 ISTA-DASLab's GSQ-RCO GGUFs convert with the same command: `--source gguf=` names the build's
 `Qwen4-35B-A3B-GSQ-RCO-<ID>-00001-of-00002.gguf`, `--source ngram=` the repository's
-`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` and `--source vision=` Unsloth's `mmproj-BF16.gguf`. The
-repository's BF16 table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`) is not read: the GGUF table recipe
-takes IQ4_NL or Q8_0 rows. The Q2_K_XL and IQ3_XXS builds were not converted.
+`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` or `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, the table the model
+then names, and `--source vision=` Unsloth's `mmproj-BF16.gguf`.
+The Q2_K_XL build was not converted, and IQ3_XXS only as
+[IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored).
 
 ### From the safetensors checkpoint
 
@@ -240,7 +277,7 @@ half the bytes of those matrices, at the cost of their rounding
 ([measurements](#an-nvfp4-checkpoint)).
 
 `--source ngram=` names the table whose digest the model records. It is a table GGUF of the stock
-model (Q8_0 or IQ4_NL rows), or the checkpoint, whose own table is ModelOpt's FP8 rounding of the
+model (BF16, Q8_0 or IQ4_NL rows), or the checkpoint, whose own table is ModelOpt's FP8 rounding of the
 release's table: codes under one scale, which the recipe stores as Q8_0 rows. Over 65,304 targets
 the two score within 0.1% of each other ([measurements](#an-nvfp4-checkpoint)), and a model runs
 with either (`--ngram-table`). The commands below name the stock Q8_0 table, which is
@@ -274,12 +311,15 @@ and tensor parallelism of the other GGUF banks.
 hf download WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3 Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
   --local-dir models
 hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
-  Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer --local-dir models
+  Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
 
 ./build/apps/ninfer-serve models/Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
-  --ngram-table models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
+  --ngram-table models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
   --vision --max-context 32768
 ```
+
+The smaller tables are for machines short of disk space, and IQ4_NL is not for the GSQ-RCO builds
+([the n-gram tables](#the-n-gram-tables)).
 
 Serving one request at a time on one GPU with every expert, the engine drafts with the MTP block,
 two tokens a round, each round ending at the first draft at or below probability 0.5, and where

@@ -75,7 +75,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_nvfp4_orcarouter` | orcarouter/Qwen3.8-27B-Uncensored-NVFP4 (GPTQ compressed-tensors): imported NVFP4 MLP projections in layers 0-55, per-row FP8 everywhere else; FP8 embedding and output head from BF16 | `quantized` |
 | `bonsai2_27b_ternary` | Ternary Bonsai 2 or 2.5: the Hadamard-rotated ternary text tower, token table and output head kept as stored (PQ2_0 as `t2_g128_fp16`, PTQ1_0 as `gguf_ptq1_0`) with the signs on their Uses; an `-mtp` GGUF's MTP head in its Q4_0 blocks | `ternary` (GGUF), `vision` (mmproj GGUF) |
 | `qwen3_8_27b_gguf` | Every text, embedding, head and MTP tensor in its GGUF block format, byte for byte; an untied BF16 output head as BF16 words | `gguf` (GGUF), `vision` (mmproj GGUF) |
-| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
+| `qwen3_8_flash_next_gguf` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md): every text tensor in its GGUF block format, byte for byte, expert banks expert-major, and the n-gram table's BF16, IQ4_NL or Q8_0 rows in the same artifact or in a table artifact of their own; every hyper-connection matrix as ggml Q8_0 rows (the release's BF16, Q4_K or Q5_K ones re-quantised); the MTP block from an MTP GGUF or from the model's GGUF, its matrices in their blocks | `gguf` (the release's first shard), `ngram` (its second shard), `vision` (mmproj GGUF), `mtp` (an MTP GGUF; Qwen4-35B-A3B's model GGUF holds its own) |
 | `qwen3_8_flash_next_gguf_preserve` | [Native-source preservation](flash-next-native-dflash2.md): encoded expert grids, FP32 norm gamma and decay, Basalt HC8 rounding and BF16 prefill injection; explicit `--compat-bf16` for the source recipe's compatibility casts | `gguf`, `ngram` (GGUF or NVIDIA FP8 PLE safetensors), optional `vision` and `mtp` |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next or [Qwen4-35B-A3B](qwen4-35b-a3b.md) from its safetensors checkpoint: routed experts' gate and up Q4 and down Q5, the shared expert, attention and Gated DeltaNet Q8, embedding Q8, head Q6, the MTP block's routed experts Q4 and its other projections BF16; the n-gram table as FP8 rows or IQ4_NL rows | `ngram` (the checkpoint's BF16 table shards or an IQ4_NL table GGUF), `mtp` (safetensors) |
 | `qwen3_8_flash_next_q8` | The same with every routed and shared expert, the MTP block's too, as GGUF Q8_0 banks, which disk residency and tensor parallelism need | as `qwen3_8_flash_next` |
@@ -393,12 +393,13 @@ model shard of a Qwen3.8-Flash-Next GSQ-RCO release the same way: every matrix k
 the 512-expert banks stay expert-major (one expert is one contiguous byte range), and the exporter's
 conventions are undone by row gathers and exact small-tensor transforms. The release's second
 shard, the n-gram table, is the `ngram` component: the model always records the table's hash
-constants, row format and SHA-256. Both IQ4_NL and Q8_0 (Q8PLE) table rows keep their
-stored bytes. `--components` decides where the rows go -- `text,ngram`
-(the default) into the model's artifact, `text` nowhere (the model reads a table artifact at run
-time), `ngram` into a table artifact without a model. The runtime reads only the rows each token
-addresses. `mtp` beside `text` adds the MTP block from one of Unsloth's MTP GGUFs
-(`--source mtp=...shared-Q8_0.gguf`, block 48 with `nextn.*` tensors): its fused input projection
+constants, row format and SHA-256. BF16, IQ4_NL and Q8_0 (Q8PLE) table rows keep their
+stored bytes; the larger formats are the recommended ones
+([which table to use](qwen3-8-flash-next.md#which-table-to-use)). `--components` decides where the
+rows go -- `text,ngram` (the default) into the model's artifact, `text` nowhere (the model reads a
+table artifact at run time), `ngram` into a table artifact without a model. The runtime reads only
+the rows each token addresses. `mtp` beside `text` adds the MTP block from one of Unsloth's MTP
+GGUFs (`--source mtp=...shared-Q8_0.gguf`, block 48 with `nextn.*` tensors): its fused input projection
 `eh_proj` splits between blocks into `fc_embedding` and `fc_hidden`, its norms drop their `1 + w`,
 and its hyper-connection matrices keep their Q8_0 blocks. The text model's hyper-connection
 matrices, BF16 in the GSQ-RCO GGUFs, are the one thing the recipe re-quantises: to ggml Q8_0 by its
@@ -411,11 +412,12 @@ runtime options and measurements:
 `qwen3_8_flash_next_gguf` reads Unsloth's Qwen4-35B-A3B GGUFs with the release's `config.json` and
 `tokenizer-compat` files as `--model`. Each quantized release is two shards, the model and the
 n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values; the runtime decodes IQ4_NL and Q8_0 rows,
-not Q5_1). The model shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1),
-which the `mtp` component reads without `--source mtp`, and llama.cpp's concatenated matrices
-(`attn_qkv_gate`, `ssm_beta_alpha`, `hc_{attn,ffn}_down_inject`), which the converter splits by
-rows. Hyper-connection matrices that a release stores in Q4_K or Q5_K become Q8_0 rows, as
-Flash-Next's BF16 ones do.
+not Q5_1). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
+and is the recommended table ([the n-gram tables](qwen4-35b-a3b.md#the-n-gram-tables)). The model
+shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1), which the `mtp` component
+reads without `--source mtp`, and llama.cpp's concatenated matrices (`attn_qkv_gate`,
+`ssm_beta_alpha`, `hc_{attn,ffn}_down_inject`), which the converter splits by rows. Hyper-connection
+matrices that a release stores in Q4_K or Q5_K become Q8_0 rows, as Flash-Next's BF16 ones do.
 Commands, the published conversions and their checks: [Qwen4-35B-A3B](qwen4-35b-a3b.md).
 
 ### Edge0 release folders
