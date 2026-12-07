@@ -18,8 +18,10 @@ and the smallest and the largest of IST Austria DASLab's GSQ-RCO GGUFs
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
 one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
 block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
-block drafts ([Running](#running)). The models are stored without the n-gram table, which is
-published once, in two row formats:
+block drafts ([Running](#running)). A seventh repository holds the two
+[conversions](#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint, the
+one published artifact that is not the stock release. The models are stored without the n-gram
+table, which is published once, in two row formats:
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
@@ -27,12 +29,15 @@ published once, in two row formats:
 | [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
 | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
+| [NVFP4 Abliterated](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.77 | NVFP4 codes and block scales as the checkpoint stores them, an FP32 multiplier per matrix | attention, Gated DeltaNet and token table Q8; head Q6; shared expert and the MTP block's experts Q8_0; hyper-connection matrices and routers BF16 | Q8_0 |
+| [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
 | [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
-Every matrix keeps its GGUF blocks byte for byte except the hyper-connection matrices, which the
-engine reads as Q8_0 rows. Where Unsloth stores one in another format (UD-IQ1_S's text up matrices
+Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the
+hyper-connection matrices, which the engine reads as Q8_0 rows. Where Unsloth stores one in another
+format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
 Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
 mixers, Q4_K), the converter decodes it
@@ -46,6 +51,15 @@ The IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL release
 table that of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. Each model reads either table
 ([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)); the
 tables of Flash-Next and Edge0 have 160 values a row and do not fit.
+
+The NVFP4 Abliterated files come from a ModelOpt safetensors checkpoint
+([the recipe](#from-a-modelopt-nvfp4-checkpoint), [its checks](#an-nvfp4-checkpoint)). They differ
+from the GGUF conversions in four ways: seven edited attention output matrices remove refusals; the
+routed experts stay NVFP4 as stored, in every layer; a run's text depends on its form (drafts,
+tensor cores or integer kernels, device or host experts), where a GGUF conversion writes the same
+tokens in every form; and the speed order depends on the card. Without drafts HC8 decodes at 377.8
+tok/s on an RTX 5090 against UD-IQ4_XS's 348.5, and at 228.0 on an RTX 4090 against UD-IQ4_XS's
+240.1 and GSQ-RCO IQ2_S's 274.6 ([Weight read-ahead](#weight-read-ahead)).
 
 ## The release
 
@@ -446,7 +460,8 @@ layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the r
 BF16 attention output matrices edited; its card states that the routed experts, the MTP block and
 the table are that quantization's byte for byte. Both [recipes](#from-a-modelopt-nvfp4-checkpoint)
 converted it against the stock Q8_0 table with the Vision tower, the MTP block and the proposal
-head, on one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0
+head ([published](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3)),
+on one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0
 x16, CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-06). Perplexity is `ninfer-perplexity
 --kv-dtype int8` at its default window (context 4,096, stride 2,048) with the published Q8_0 table.
 It scores through prompt calls, so it does not cover the tensor-core decode form; the Op test and
@@ -528,12 +543,17 @@ conversions wrote the same tokens in every form.
 Not checked: the refusal rate and the KL divergence that the checkpoint's card reports (four
 borderline prompts with thinking off were answered where the stock UD-IQ4_XS refused all four,
 which shows that the edit survives the Q8 rounding of its seven matrices and measures no rate);
-perplexity or token agreement against the checkpoint in another engine; video; pipeline stages and
-tensor parallelism; a 24 GB card (at a context of 8,192 the engine plans 23.2 GiB of device memory
-for the BF16 conversion and 22.9 GiB for HC8, 24.9 and 24.6 with the Vision tower); other ModelOpt
-NVFP4 checkpoints of the model
+perplexity or token agreement against the checkpoint in another engine; video; the BF16 conversion
+on several GPUs and on a 24 GB card, and the Vision tower on a 24 GB card; other ModelOpt NVFP4
+checkpoints of the model
 ([Integral-Inference/Qwen4-35B-A3B-NVFP4](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4),
-which this one edits, has the same layout); cards other than these two.
+which this one edits, has the same layout); these checks on cards other than these two.
+
+HC8 ran later on an RTX 4090 and an RTX 3090 (24 GB) with every expert on the GPU, a context of
+16,384 and no Vision tower: 19.6 GiB of weights without drafts, with 1.39 and 1.54 GiB of the card
+left free, and 20.6 GiB with the MTP block, with 984 MiB left free on the RTX 3090.
+[Weight read-ahead](#weight-read-ahead) has its speeds there, in pipeline stages and under tensor
+parallelism.
 
 ## Speed on an RTX 3090
 
