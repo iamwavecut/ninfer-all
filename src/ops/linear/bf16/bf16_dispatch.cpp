@@ -59,4 +59,13 @@ bool bf16_dispatch_vector(const Tensor& x, const Weight& weight, const Tensor& o
                select_bf16_general_launch(x.ne[1]) &&
            bf16_general_vector(x, weight);
 }
+
+bool bf16_dispatch_vector_columns(const Weight& weight, std::int32_t columns) {
+    for (std::int32_t t = 1; t <= columns; ++t) {
+        if (select_bf16_a16_launch(weight.n, weight.k, t) != select_bf16_general_launch(t)) {
+            return false;
+        }
+    }
+    return columns > 0 && bf16_general_vector_columns(weight, columns);
+}
 } // namespace ninfer::ops::detail

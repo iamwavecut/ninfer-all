@@ -85,6 +85,30 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   Greedy decode of the 26B without drafts went from 424.1-424.5 to 437.4-437.5 tok/s on an RTX 5090
   with the same tokens; reading 3, 4, 6, 7 or 8 experts ran 432.3, 434.2, 434.9, 432.4 and 430.4
   tok/s against 436.9 for five.
+- **Weight read-ahead.** With the experts on one GPU, a narrow decode or verification call also
+  reads each block's weights into L2 ahead of the kernels that take them, on two lanes beside the
+  call's stream ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): at a block's start its
+  output projection, dense MLP and router, then the next block's QKV rows, as far as the L2 cache
+  holds them. A Blackwell card launches in calls of up to eight rows and an earlier card in calls
+  of one or two (wider calls lost 3-4% at 4 and 8 requests on an RTX 4090); a card whose L2 cache
+  is under 16 MiB, an RTX 3090 among them, launches none. The reads change no value. Greedy
+  decode of the 26B, the two turns of a chat, the same tokens in every pair (2026-12-07, each card
+  at its default power limit):
+
+  | Card | Drafts | Before | Now |
+  |---|---|---:|---:|
+  | RTX 5090 | none | 448.9 / 439.6 | 468.7 / 461.2 |
+  |  | `--spec mtp --draft-tokens 3` | 740.6 / 699.5 | 769.8 / 721.5 |
+  | RTX 4090 | none | 276.3 / 270.8 | 303.8 / 295.8 |
+  |  | `--spec mtp --draft-tokens 3` | 521.5 / 534.0 | 521.2 / 533.5 |
+
+  1, 2, 4 and 8 requests without drafts ran 449.1, 664.5, 941.5 and 1,279.7 tok/s before and
+  468.5, 703.0, 966.5 and 1,282.3 now on the RTX 5090, and 275.6, 437.8, 626.8 and 827.1 before
+  and 302.4, 466.8, 626.6 and 827.0 now on the RTX 4090. One request gained in every KV format:
+  on the RTX 5090 from 4.3% (`fp16`, 449.6 to 468.8 tok/s) to 6.4% (`rk2v4-e8`, 413.2 to 439.6),
+  on the RTX 4090 from 4.1% (`nvfp4`, 256.8 to 267.3) to 11.1% (`fp8`, 275.5 to 306.1). The dense
+  31B on the RTX 5090 decoded as before: 83.4 / 82.0 and 83.4 / 81.8 tok/s without drafts, 252.8 /
+  245.0 and 253.5 / 245.5 with `--spec mtp --draft-tokens 3`.
 - **Router clears the expert sums.** The decode call's router kernel also zeroes the block's
   fixed-point expert sums, so the graph has no memset node per MoE block. Greedy decode of the 26B
   without drafts on an RTX 5090 went from 437.6 to 439.0-439.2 tok/s with the same tokens.

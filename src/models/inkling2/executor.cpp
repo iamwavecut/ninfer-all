@@ -18,6 +18,7 @@
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/kv_planes.h"
 #include "models/inkling2/vision.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
@@ -311,6 +312,11 @@ struct Executor::Impl {
     cudaStream_t guess_stream = nullptr;
     cudaEvent_t guess_fork = nullptr, guess_done = nullptr;
     DeviceBuffer guess_logits, guess_ids;
+    // A narrow decode call reads each visit's weights into the L2 cache ahead of the kernels that
+    // take them (models/weight_read_ahead.h), as many as the cache holds beside the visit's
+    // experts (ahead_room). Null with host or disk experts, with expert parallelism, and on a
+    // device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
 
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
@@ -685,6 +691,58 @@ struct Executor::Impl {
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
         plan_guess();
+        plan_ahead();
+    }
+
+    // The weight read-ahead of narrow decode calls over GGUF rows, with device experts on one
+    // device. An RTX 3090's L2 cache admits no launch (ops::weight_read_ahead_budget).
+    void plan_ahead() {
+        if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel() ||
+            bf16_rows) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // The L2 bytes a call of `rows` rows leaves the lanes in a visit of layer `p`: the cache less
+    // the experts its rows route and those it guesses (`guessed`), which the visit streams while
+    // the lanes' bytes wait for their kernels. Inkling 2 Mini (UD-IQ4_XS: experts of 4.3 MiB in 20
+    // of 24 layers, a visit's output projection and router 8.3 MiB, the next visit's query, key
+    // and value rows 20.0 MiB more), one request without drafts, a launch capped at
+    //
+    //   RTX 4090, 72 MiB of L2, 20.7 MiB left   20 MiB 155.5 tok/s, 24 MiB 152.5, 32 MiB 151.2;
+    //                                           152.6 without the lanes
+    //   RTX 5090, 96 MiB of L2, 40.5 MiB left   12 MiB 236.2 tok/s, 24 MiB 242.0, 36 MiB 243.2;
+    //                                           232.9 without the lanes
+    [[nodiscard]] std::int64_t ahead_room(const LayerPlan& p, int rows, bool guessed) const {
+        const std::int64_t expert =
+            2 * std::int64_t(config.moe_intermediate_size) * p.gate_up_row_bytes +
+            std::int64_t(hidden) * p.down_row_bytes;
+        const std::int64_t experts =
+            std::int64_t(rows) * config.top_k_experts + (guessed ? guess_budget : 0);
+        return ahead->budget() - experts * expert;
+    }
+
+    // Visit v's launch, at its start, in a call of `rows` rows: its layer's output projection and
+    // router, then the next visit's query, key and value rows where the room holds them too.
+    // Nothing where it does not hold the visit's own.
+    void read_weights_ahead(std::size_t v, int rows, bool guessed) {
+        const LayerPlan& p      = layers[visits[v].layer];
+        const std::int64_t room = ahead_room(p, rows, guessed);
+        models::WeightSpans spans;
+        spans.add(p.output);
+        spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4);
+        if (spans.bytes() > room) { return; }
+        if (v + 1 < main_visits) {
+            const LayerPlan& n = layers[visits[v + 1].layer];
+            models::WeightSpans next;
+            for (const Weight& w : n.query) { next.add(w); }
+            next.add(n.key);
+            next.add(n.value);
+            if (spans.bytes() + next.bytes() <= room) { spans.add(next); }
+        }
+        ahead->launch(spans, stream);
     }
 
     void plan_guess() {
@@ -3842,7 +3900,9 @@ struct Executor::Impl {
         place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
         embed(c, images);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
+        const bool ahead_call = ahead != nullptr && !c.chunk && c.q8;
         for (std::size_t v = 0; v < main_visits; ++v) {
+            if (ahead_call) { read_weights_ahead(v, c.t, c.guess); }
             visit(c, v);
             if (spine) {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
@@ -3855,6 +3915,7 @@ struct Executor::Impl {
             }
         }
         join_guesses(c);
+        if (ahead_call) { ahead->join(stream); }
         if (spark && c.pieces.empty()) {
             spark_inject(c);
         } else if (spark) {

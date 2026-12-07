@@ -4,6 +4,7 @@
 #include <array>
 #include <exception>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -132,6 +133,45 @@ int q8_a16_wide_range_activation() {
     }
     return failures;
 }
+
+// The rows route (ops/linear/q8/q8_a16_rows.cuh) where the dispatcher takes it: K of 2048 and 4096
+// at one to eight columns, into BF16 and FP32. Every row of matrices whose rows fill no warp, no
+// block and several blocks with a remainder, sampled rows of Qwen4-35B-A3B's projections and of a
+// vocabulary head of its width, on both sides of the route's last width and in a captured graph;
+// then each column of a call against the call of that column alone, byte for byte.
+int q8_a16_rows() {
+    using ninfer::DType;
+    int failures = 0;
+    std::vector<Invocation> calls;
+    for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17}) calls.push_back({t});
+    for (int t : {1, 5, 8, 9}) {
+        calls.push_back({t, CallForm::Policy, ninfer::ops::LinearPolicy::A16Only, true});
+    }
+    std::uint32_t seed = 601U;
+    for (const DType out : {DType::BF16, DType::FP32}) {
+        for (const auto& [n, k] : std::vector<std::pair<int, int>>{
+                 {3, 2048}, {37, 2048}, {384, 4096}, {401, 4096}}) {
+            failures += run_shape("Q8_A16_rows", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                                  {n, k, seed++, Comparison::Full, true, calls,
+                                   ActivationSigns::Centered, out});
+        }
+        for (const auto& [n, k] : std::vector<std::pair<int, int>>{
+                 {2048, 4096}, {8192, 2048}, {12288, 2048}}) {
+            failures += run_shape("Q8_A16_rows", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                                  {n, k, seed++, Comparison::SampledRows, false, calls,
+                                   ActivationSigns::Biased, out});
+        }
+        for (const auto& [n, k] : std::vector<std::pair<int, int>>{
+                 {37, 2048}, {1024, 2048}, {2048, 4096}, {401, 4096}}) {
+            failures += run_columns_alone("Q8_A16_rows columns", make_q8_g32_fp16_weight, n, k,
+                                          seed++, 8, out);
+        }
+    }
+    failures += run_shape("Q8_A16_rows head", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                          {248320, 2048, seed++, Comparison::SampledRows, false, calls,
+                           ActivationSigns::Centered, DType::FP32});
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -149,7 +189,8 @@ int main() {
             }
             ninfer::ops::detail::force_linear_route_table(table);
             const int table_failures =
-                q8_a16_conformance() + q8_a16_biased_activation() + q8_a16_wide_range_activation();
+                q8_a16_conformance() + q8_a16_biased_activation() +
+                q8_a16_wide_range_activation() + q8_a16_rows();
             std::cout << (table_failures == 0 ? "OK" : "FAIL") << " Q8_A16 Linear ("
                       << (table == LinearRouteTable::Legacy ? "legacy" : "unified") << " routes)\n";
             failures += table_failures;

@@ -350,6 +350,14 @@ int run_gemv_column_identity() {
     if (major == 7 && minor == 0) { return 0; }
     for (const auto& [n, k] : std::vector<std::pair<int, int>>{{1024, 5120}, {5120, 512}, {640, 2560}}) {
         DeviceWeight weight(make_patterned(n, k, 433U));
+        // The caller's question (ops::linear_columns_alone) has the answer this case checks.
+        if (!ops::linear_columns_alone(weight.view(), 8) ||
+            !ops::linear_columns_alone(weight.view(), 15) ||
+            ops::linear_columns_alone(weight.view(), 0)) {
+            std::cerr << "BF16 GEMV [" << n << "," << k
+                      << "]: linear_columns_alone refuses the widths the form takes\n";
+            ++failures;
+        }
         for (const bool fp32 : {false, true}) {
             const std::size_t element = fp32 ? sizeof(float) : sizeof(std::uint16_t);
             const DType dtype         = fp32 ? DType::FP32 : DType::BF16;

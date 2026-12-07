@@ -212,12 +212,12 @@ void MappedHostBuffer::copy_to_device(void* destination, std::size_t bytes,
     CUDA_CHECK(cudaGetLastError());
 }
 
-bool copy_kernel_default(bool device_waits) {
+bool copy_kernel_default(bool device_waits, bool branches) {
     const char* value = std::getenv("NINFER_MISS_COPY_KERNEL");
     if (value != nullptr && (value[0] == '0' || value[0] == '1') && value[1] == '\0') {
         return value[0] == '1';
     }
-    return device_waits && serialized_copy_queue();
+    return device_waits && (branches || serialized_copy_queue());
 }
 
 cudaStream_t create_copy_stream(bool kernel) {

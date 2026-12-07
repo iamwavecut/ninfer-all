@@ -115,7 +115,19 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
     }
 }
 
-// One warp's output row of the GEMV form: lane `lane` of the warp that owns `row`.
+// Vectors of a row a lane keeps in flight: eight in the sm_89 and later images, one in the others.
+// Qwen4-35B-A3B GSQ-RCO IQ2_S, one request: an RTX 4090 decoded 274.6 tok/s with eight and 273.5
+// with one, an RTX 3090 182.5 and 183.4. No sm_80, Turing or Volta card has run eight.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+constexpr std::int32_t kGemvFlight = 8;
+#else
+constexpr std::int32_t kGemvFlight = 1;
+#endif
+
+// One warp's output row of the GEMV form: lane `lane` of the warp that owns `row`. A lane takes
+// its vectors kGemvFlight at a time, the row's and then each token's all loaded before the first
+// product (one memory latency a flight, not one a vector); a token's sum takes them in the row's
+// order.
 template <int T, class Out>
 __device__ __forceinline__ void bf16_general_gemv_row(const __nv_bfloat16* __restrict__ x,
                                                       const __nv_bfloat16* __restrict__ weight,
@@ -125,16 +137,33 @@ __device__ __forceinline__ void bf16_general_gemv_row(const __nv_bfloat16* __res
     const auto* w = reinterpret_cast<const uint4*>(weight + static_cast<std::int64_t>(row) * K);
     const std::int32_t vectors = K / 8;
     float acc[T]               = {};
-    for (std::int32_t v = lane; v < vectors; v += 32) {
-        float wf[8];
-        unpack_bf16x8(__ldg(w + v), wf);
+#pragma unroll 1
+    for (std::int32_t first = lane; first < vectors; first += 32 * kGemvFlight) {
+        uint4 wv[kGemvFlight];
+#pragma unroll
+        for (int i = 0; i < kGemvFlight; ++i) {
+            wv[i] = first + 32 * i < vectors ? __ldg(w + first + 32 * i) : uint4{};
+        }
+        float wf[kGemvFlight][8];
+#pragma unroll
+        for (int i = 0; i < kGemvFlight; ++i) { unpack_bf16x8(wv[i], wf[i]); }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            float xf[8];
-            unpack_bf16x8(
-                *reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K + 8 * v), xf);
+            const auto* xt =
+                reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + first;
+            uint4 xv[kGemvFlight];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { acc[t] = fmaf(wf[i], xf[i], acc[t]); }
+            for (int i = 0; i < kGemvFlight; ++i) {
+                xv[i] = first + 32 * i < vectors ? xt[32 * i] : uint4{};
+            }
+#pragma unroll
+            for (int i = 0; i < kGemvFlight; ++i) {
+                if (first + 32 * i >= vectors) { break; }
+                float xf[8];
+                unpack_bf16x8(xv[i], xf);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { acc[t] = fmaf(wf[i][e], xf[e], acc[t]); }
+            }
         }
     }
 #pragma unroll

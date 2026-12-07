@@ -139,7 +139,14 @@ What differs from Flash-Next:
   device experts, as for Flash-Next.
 - **Host and disk experts** keep the CPU share: CPU threads compute their share of a call's missing
   experts from the GPU's quantized latent inputs, bit for bit as the GPU's vector kernel would, and
-  the GPU runs the encoder and decoder of every token.
+  the GPU runs the encoder and decoder of every token. Host experts' misses reach the device by the
+  copy engine in every call (by the copy kernel under WDDM, as for Flash-Next); a call reads no
+  weights ahead beside them, and their devices create no lanes
+  ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): with the copy kernel and the lanes in
+  calls of one token, Edge0-120B-q3k's MTP rounds ran at 156.4 tok/s on an RTX 5090 against 165.7.
+  Disk experts read ahead in calls of up to eight tokens, as Flash-Next's do: one request without
+  drafts decoded at 121.8 and 115.4 tok/s in two runs against 118.8 and 115.5 without the
+  read-ahead, on a host whose other tenants kept its CPU busy.
 - **Prompt calls** past 2048 tokens of one call run in equal slices of the call's width, which take
   the unsliced call's kernels, so the slices store the same bits in one slice's workspace.
 - **Expert profiles**: host experts fill the GPU cache at startup from Edge0's built-in routing

@@ -74,8 +74,18 @@ Q8Launch select_q8_fp32_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     return select_q8_general_launch(t, DType::FP32);
 }
 
+bool q8_rows_route(const Weight& w, std::int32_t t) {
+    if (t > kQ8RowsColumns || !q8_rows_supported(w) || (w.k != 2048 && w.k != 4096)) {
+        return false;
+    }
+    // Measured on the RTX 5090, 4090 and 3090 (docs/qwen4-35b-a3b.md). Turing and Volta keep their
+    // own routes: no card of theirs has run it.
+    return current_device_tier() >= DeviceTier::Ampere;
+}
+
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    if (q8_rows_route(w, x.ne[1])) { return launch_q8_a16_rows_w4_r4(x, w, out, stream); }
     const Q8Launch launch = out.dtype == DType::FP32 ? select_q8_fp32_launch(w.n, w.k, x.ne[1])
                                                      : select_q8_launch(w.n, w.k, x.ne[1], policy);
     launch(x, w, out, stream);

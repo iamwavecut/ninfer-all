@@ -394,6 +394,33 @@ to 416.3-416.6; on an RTX A5000 (four rows only) the group-wise artifact went fr
 tok/s in NVFP4 against 408.2 reading none, and 415.0, 416.0, 417.4, 418.4 and 414.8 in the
 group-wise artifact against 409.8.
 
+A decode or verification pass on one device that runs every layer also reads each layer's other
+weights into L2 ahead of the kernels that take them (`models/weight_read_ahead`,
+[weight read-ahead](../qwen4-35b-a3b.md#weight-read-ahead)): at a layer's start two lanes beside
+the pass's stream read the mixer's output projection, then the router and shared expert of a MoE
+layer or the MLP of a dense one, then the next layer's input projections, as far as the L2 cache
+holds them. A Blackwell card launches in passes of up to four columns and an earlier card in passes
+of one or two; a card whose L2 cache is under 16 MiB, an RTX 3090 among them, launches none. A
+dense layer whose MLP is not ggml blocks launches none either: its kernels stream their rows the
+whole layer long, and Qwen3.8-27B in NVFP4 decoded at 90.8 tok/s without the lanes and 89.7 with
+them on an RTX 5090. The reads change no value. Greedy decode without drafts, the two turns of a
+chat, the same tokens in every pair (2026-12-07, each card at its default power limit):
+
+| Card | Model | Before | Now |
+|---|---|---:|---:|
+| RTX 5090 | Qwen3.6-35B-A3B, NVFP4 | 432.0 / 432.1 | 494.2 / 494.6 |
+|  | the same, `--expert-residency host` | 352.2 / 352.4 | 411.4 / 412.0 |
+|  | Qwen3.8-27B, GSQ-RCO IQ3_S | 111.7 / 111.6 | 118.7 / 119.5 |
+| RTX 4090 | Qwen3.6-35B-A3B, group-wise | 278.7 / 279.0 | 320.6 / 320.9 |
+|  | Qwen3.8-27B, GSQ-RCO IQ3_S | 70.5 / 70.5 | 71.5 / 71.4 |
+| RTX 3090 | Qwen3.6-35B-A3B, group-wise | 215.8 / 216.7 | 215.4 / 216.4 |
+
+1, 2, 4 and 8 requests without drafts ran 433.7, 671.3, 1,049.0 and 1,461.3 tok/s before and
+492.7, 761.6, 1,111.3 and 1,463.3 now on the RTX 5090 (NVFP4), and 278.2, 442.2, 669.5 and 939.6
+before and 319.5, 494.9, 670.5 and 942.8 now on the RTX 4090 (group-wise). One request gained in
+every KV format: on the RTX 5090 from 13.5% (`bf16p`, 401.1 to 455.4 tok/s) to 14.4% (`fp8`, 433.3
+to 495.7), on the RTX 4090 from 13.7% (`bf16p`, 266.0 to 302.5) to 15.6% (`rk4v4`, 278.3 to 321.7).
+
 The one-column GDN and attention output projections of Qwen3.6-35B-A3B (row-split Q8, 2048 rows
 by K = 4096, with the residual add) run the decode kernel, which issues all of a row's loads at
 once with the arithmetic of the SIMT slab kernel they took before, so the sums keep their bits.

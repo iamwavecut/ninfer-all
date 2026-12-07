@@ -57,7 +57,11 @@ struct Nvfp4TcDownArgs {
 };
 
 void nvfp4_tc_prep(const Nvfp4TcPrepArgs& args, cudaStream_t stream);
-void nvfp4_tc_up(const Nvfp4TcUpArgs& args, cudaStream_t stream);
-void nvfp4_tc_down(const Nvfp4TcDownArgs& args, cudaStream_t stream);
+// `staged`: the blocks copy their rows to shared memory whole cache lines at a time and read them
+// there (hidden 2048 only), which is the faster read beside a weight read-ahead
+// (ops::weight_read_ahead) and the slower one without (Qwen4-35B-A3B on an RTX 5090: 404.1 against
+// 393.3 tok/s beside it, 346.9 against 350.4 without). The sums are the same.
+void nvfp4_tc_up(const Nvfp4TcUpArgs& args, bool staged, cudaStream_t stream);
+void nvfp4_tc_down(const Nvfp4TcDownArgs& args, bool staged, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
