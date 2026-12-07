@@ -689,6 +689,68 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
     }
 }
 
+// Exact Qwen4 A3B norm/inject fusion. Each block owns one stream and token;
+// the eight original injection warp partials are combined in their original order.
+template<bool Write,class Y>
+__global__ void hc_fused_norm_inject_kernel(float* stack,const Y* y,const float* previous,DirectWeight norm,
+                                  float eps,bool unit_offset,float* normalized,__nv_bfloat16* normalized_bf16,
+                                  const uint8_t* inject,float* parts){
+ constexpr int hidden=2048;
+ int t=blockIdx.y,c=blockIdx.x, tid=threadIdx.x,warp=tid>>5,lane=tid&31;
+ int64_t base=(int64_t(t)*4+c)*hidden;
+ __shared__ float sums[16];
+ __shared__ float4 xn[512];
+ __shared__ __align__(16) uint8_t staged[8][kQ8RunBytes];
+ float4 x=reinterpret_cast<float4*>(stack+base)[tid];
+ if constexpr(Write){
+  int64_t ybase=int64_t(t)*hidden+tid*4;float w=previous[t*4+c];
+  x.x=fmaf(to_float(y[ybase]),w,x.x);x.y=fmaf(to_float(y[ybase+1]),w,x.y);
+  x.z=fmaf(to_float(y[ybase+2]),w,x.z);x.w=fmaf(to_float(y[ybase+3]),w,x.w);
+  reinterpret_cast<float4*>(stack+base)[tid]=x;
+ }
+ float local=x.x*x.x+x.y*x.y+x.z*x.z+x.w*x.w;
+ float sum=warp_sum(local);if(lane==0)sums[warp]=sum;
+ __syncthreads();sum=0;
+#pragma unroll
+ for(int w=0;w<16;w++)sum+=sums[w];
+ float scale=rsqrtf(sum/hidden+eps),offset=unit_offset?1.f:0.f;
+ float2 g0,g1;
+ if(norm.fp32){
+  auto g=reinterpret_cast<const float4*>(static_cast<const float*>(norm.data)+c*hidden)[tid];
+  g0=make_float2(g.x,g.y);g1=make_float2(g.z,g.w);
+ }else{
+  const auto* g=reinterpret_cast<const __nv_bfloat162*>(static_cast<const __nv_bfloat16*>(norm.data)+c*hidden)+2*tid;
+  g0=__bfloat1622float2(g[0]);g1=__bfloat1622float2(g[1]);
+ }
+ float4 val=make_float4(x.x*scale*(offset+g0.x),x.y*scale*(offset+g0.y),
+                       x.z*scale*(offset+g1.x),x.w*scale*(offset+g1.y));
+ xn[tid]=val;
+ reinterpret_cast<float4*>(normalized+base)[tid]=val;
+ auto* out=reinterpret_cast<__nv_bfloat162*>(normalized_bf16+base)+2*tid;
+ out[0]=__floats2bfloat162_rn(val.x,val.y);out[1]=__floats2bfloat162_rn(val.z,val.w);
+ __syncthreads();
+ if(warp>=8)return;
+ int row=warp/2,run=warp%2,global_run=c*2+run;
+ const auto* src=inject+int64_t(row)*MoeA3B::kDownQ8RowBytes+int64_t(global_run)*kQ8RunBytes;
+ store_q8_run(load_q8_run(src,lane),staged[warp],lane);__syncwarp();
+ float acc=0;
+#pragma unroll
+ for(int m=0;m<8;m++){
+  int vector=lane+32*m;
+  auto w=decode_q8x4(staged[warp]+(vector>>3)*kQ8Bytes,vector&7);
+  acc=dot4(w,xn[run*256+vector],acc);
+ }
+ acc=warp_sum(acc);
+ if(lane==0)parts[(int64_t(t)*4+row)*8+global_run]=acc;
+}
+__global__ void hc_finish_inject_kernel(const float* parts,float* out,int tokens){
+ int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=tokens*4)return;
+ float v=0;
+#pragma unroll
+ for(int w=0;w<8;w++)v+=parts[i*8+w];
+ out[i]=2.f*sigmoid_f(v/4);
+}
+
 // The wide path's BF16 operand of a Q8_0 matrix: a warp per run of 32 blocks, block i's values
 // d * q rounded to BF16 at out[32 i + k], each lane writing its block's 64 bytes.
 __global__ void __launch_bounds__(256)
@@ -798,6 +860,19 @@ bool sm89_hc_tune_enabled() {
                cudaSuccess &&
            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
            major == 8 && minor == 9 && sms == 128;
+}
+
+bool sm89_hc_fuse_enabled() {
+    static const bool tune = [] {
+        const char* v = std::getenv("NINFER_SM89_HC_FUSE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!tune) return false;
+    int device = -1, major = 0, minor = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+           major == 8 && minor == 9;
 }
 
 void check_blas(cublasStatus_t status, const char* what) {
@@ -1040,9 +1115,45 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         };
         const __nv_bfloat16* down_w = operand(weights.down, G::kWidth, G::kLowrank);
         const __nv_bfloat16* up_w   = operand(weights.up, G::kLowrank, G::kWidth);
-        normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
-                     normalized_p, xn16, true, stream);
-        if (has_inject && q8(weights.inject)) {
+        bool fused = false;
+        if constexpr (G::kHidden == 2048) {
+            if (has_inject && q8(weights.inject) &&
+                (tokens == 512 || tokens == 2048 || tokens == 4096) && sm89_hc_fuse_enabled()) {
+                // The wide path does not use its FP32 low-rank plane: its 256 floats per
+                // token cover the 4 * 8 partial injection sums without new workspace.
+                static_assert(G::kLowrank >= kStreams * 8);
+                auto* parts = static_cast<float*>(low.data);
+                const auto* inj = static_cast<const std::uint8_t*>(weights.inject.data);
+                const auto norm_p = direct_weight(*weights.norm);
+                const dim3 grid(kStreams, tokens);
+                auto* xs = static_cast<float*>(stack.data);
+                if (y == nullptr) {
+                    hc_fused_norm_inject_kernel<false, float><<<grid, 512, 0, stream>>>(
+                        xs, nullptr, nullptr, norm_p, eps, weights.unit_offset,
+                        normalized_p, xn16, inj, parts);
+                } else if (y->dtype == DType::FP32) {
+                    hc_fused_norm_inject_kernel<true, float><<<grid, 512, 0, stream>>>(
+                        xs, static_cast<const float*>(y->data),
+                        static_cast<const float*>(previous_inject->data), norm_p, eps,
+                        weights.unit_offset, normalized_p, xn16, inj, parts);
+                } else {
+                    hc_fused_norm_inject_kernel<true, __nv_bfloat16><<<grid, 512, 0, stream>>>(
+                        xs, static_cast<const __nv_bfloat16*>(y->data),
+                        static_cast<const float*>(previous_inject->data), norm_p, eps,
+                        weights.unit_offset, normalized_p, xn16, inj, parts);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                hc_finish_inject_kernel<<<div_up(tokens * kStreams, 256), 256, 0, stream>>>(
+                    parts, inject_out, tokens);
+                CUDA_CHECK(cudaGetLastError());
+                fused = true;
+            }
+        }
+        if (!fused) {
+            normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
+                         normalized_p, xn16, true, stream);
+        }
+        if (!fused && has_inject && q8(weights.inject)) {
             bool grouped = false;
             if constexpr (G::kHidden == 2048) {
                 if ((tokens == 512 || tokens == 1024 || tokens == 2048) && sm89_hc_tune_enabled()) {
@@ -1059,7 +1170,7 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
                     inject_out);
             }
             CUDA_CHECK(cudaGetLastError());
-        } else if (has_inject) {
+        } else if (!fused && has_inject) {
             hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
                 normalized_p, down_w, static_cast<const __nv_bfloat16*>(weights.inject.data),
                 tokens, G::kLowrank, nullptr, inject_out);

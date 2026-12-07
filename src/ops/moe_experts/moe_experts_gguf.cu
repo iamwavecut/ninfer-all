@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -151,6 +152,46 @@ __global__ void accumulate_fixed_kernel(const float* __restrict__ down,
     fixed[i] += static_cast<unsigned long long>(sum);
 }
 
+// SM89 calibration: specialize the routing width and load adjacent output rows
+// together. Keep the existing fixed_product rounding for every contribution.
+template <int Top, int V, bool Scaled>
+__global__ void accumulate_fixed_vec_kernel(const float* __restrict__ down,
+                                            const float* __restrict__ weights,
+                                            const std::int32_t* __restrict__ ids,
+                                            std::int64_t count,
+                                            unsigned long long* __restrict__ fixed,
+                                            const float* __restrict__ scales) {
+    constexpr int rows = 2048;
+    const std::int64_t i = V * (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
+    if (i >= count) return;
+    const std::int64_t t = i / rows;
+    const int r = int(i % rows);
+    unsigned long long sum[V] = {};
+#pragma unroll
+    for (int j = 0; j < Top; ++j) {
+        const std::int64_t p = t * Top + j;
+        const int id = ids[p];
+        if (id < 0) continue;
+        const float weight = weights[p];
+        float vals[V];
+        const float* src = down + p * rows + r;
+        if constexpr (V == 4) {
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            vals[0]=v.x; vals[1]=v.y; vals[2]=v.z; vals[3]=v.w;
+        } else if constexpr (V == 2) {
+            const float2 v = *reinterpret_cast<const float2*>(src);
+            vals[0]=v.x; vals[1]=v.y;
+        } else { vals[0]=*src; }
+#pragma unroll
+        for (int x = 0; x < V; ++x) {
+            float value = vals[x];
+            if constexpr (Scaled) value *= scales[3 * id + 2];
+            sum[x] += static_cast<unsigned long long>(fixed_product(value, weight));
+        }
+    }
+#pragma unroll
+    for (int x = 0; x < V; ++x) fixed[i + x] += sum[x];
+}
 // y[t][r] = the 2^-32 fixed-point sum plus the external products of token t's pairs (each rounded
 // per pair as the kernels round theirs). One thread per (token, row).
 __global__ void decode_store_kernel(const unsigned long long* __restrict__ fixed,
@@ -438,9 +479,43 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
         down_vector(down_matrix ? split.vector : split.all, gguf::MoeOutput{.f32 = down_p});
     }
     const std::int64_t count = std::int64_t(hidden) * tokens;
-    accumulate_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-        down_p, pair_weights, static_cast<const std::int32_t*>(routing_ids.data), per_token,
-        hidden, count, fixed, scales);
+    static const bool fixed_tune = [] {
+        const char* v = std::getenv("NINFER_SM89_FIXED_TUNE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    bool selected = false;
+    if (fixed_tune && hidden == 2048 && (reinterpret_cast<std::uintptr_t>(down_p) & 15u) == 0) {
+        int device = -1, major = 0, minor = 0;
+        if (cudaGetDevice(&device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+            major == 8 && minor == 9) {
+            const auto* ids = static_cast<const std::int32_t*>(routing_ids.data);
+            if (per_token == 8 && (tokens == 128 || tokens == 512 || tokens == 1024)) {
+                if (tokens == 128) {
+                    if (scales) accumulate_fixed_vec_kernel<8, 2, true><<<static_cast<unsigned>(count / 512), 256, 0, stream>>>(down_p, pair_weights, ids, count, fixed, scales);
+                    else accumulate_fixed_vec_kernel<8, 2, false><<<static_cast<unsigned>(count / 512), 256, 0, stream>>>(down_p, pair_weights, ids, count, fixed, scales);
+                } else if (tokens == 512) {
+                    if (scales) accumulate_fixed_vec_kernel<8, 4, true><<<static_cast<unsigned>(count / 1024), 256, 0, stream>>>(down_p, pair_weights, ids, count, fixed, scales);
+                    else accumulate_fixed_vec_kernel<8, 4, false><<<static_cast<unsigned>(count / 1024), 256, 0, stream>>>(down_p, pair_weights, ids, count, fixed, scales);
+                } else {
+                    if (scales) accumulate_fixed_vec_kernel<8, 4, true><<<static_cast<unsigned>(count / 512), 128, 0, stream>>>(down_p, pair_weights, ids, count, fixed, scales);
+                    else accumulate_fixed_vec_kernel<8, 4, false><<<static_cast<unsigned>(count / 512), 128, 0, stream>>>(down_p, pair_weights, ids, count, fixed, scales);
+                }
+                selected = true;
+            } else if (per_token == 1 && scales == nullptr &&
+                       (tokens == 512 || tokens == 1024 || tokens == 2048)) {
+                accumulate_fixed_vec_kernel<1, 2, false><<<static_cast<unsigned>(count / 512), 256, 0, stream>>>(
+                    down_p, pair_weights, ids, count, fixed, nullptr);
+                selected = true;
+            }
+        }
+    }
+    if (!selected) {
+        accumulate_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+            down_p, pair_weights, static_cast<const std::int32_t*>(routing_ids.data), per_token,
+            hidden, count, fixed, scales);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

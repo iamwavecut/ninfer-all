@@ -129,6 +129,7 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
         if constexpr (type == GGML_TYPE_IQ3_S) key = "gguf_matrix_tile/iq3_s";
         if constexpr (type == GGML_TYPE_IQ4_XS) key = "gguf_matrix_tile/iq4_xs";
         if constexpr (type == GGML_TYPE_Q8_0) key = "gguf_matrix_tile/q8_0";
+        if constexpr (type == GGML_TYPE_Q5_K) key = "gguf_matrix_tile/q5_k";
         if constexpr (type == GGML_TYPE_NVFP4) key = "gguf_matrix_tile/nvfp4";
         if (key) {
             const auto route = device_route_schedule(key, columns);

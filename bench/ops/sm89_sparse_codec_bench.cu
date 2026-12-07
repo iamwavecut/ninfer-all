@@ -50,8 +50,9 @@ double measure(F&& f) {
     return ms[3];
 }
 
+template <int Shift>
 void run(int tokens, int position, bool profile) {
-    constexpr int heads = 2, qh = 16, dim = 256, top = 512, page = 64;
+    constexpr int heads = 2, qh = 16, dim = 256, top = 512, page = 1 << Shift;
     int pages   = (position + tokens + page - 1) / page;
     size_t rows = size_t(pages) * page * heads;
     std::mt19937 rng(1701 + position + tokens);
@@ -80,7 +81,8 @@ void run(int tokens, int position, bool profile) {
     }
     DeviceBuffer dk(k.size()), dv(v.size()), dks(ks.size() * 2), dvs(vs.size() * 2),
         dq(q.size() * 2), dt(table.size() * 4), ds(selected.size() * 4), dc(counts.size() * 4),
-        df(4), o1(q.size() * 2), o2(q.size() * 2), o3(q.size() * 2), o4(q.size() * 2);
+        df(4), o1(q.size() * 2), o2(q.size() * 2), o3(q.size() * 2), o4(q.size() * 2),
+        o5(q.size() * 2);
     dk.copy_from_host(k.data(), dk.bytes);
     dv.copy_from_host(v.data(), dv.bytes);
     dks.copy_from_host(ks.data(), dks.bytes);
@@ -92,7 +94,7 @@ void run(int tokens, int position, bool profile) {
     df.copy_from_host(&position, 4);
     KvPlanes planes{dk.p, dv.p, dks.p, dvs.p, heads};
     auto base = [&] {
-        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, 6, false>
+        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, Shift, false>
             <<<dim3(tokens, heads), 256>>>(
                 static_cast<const __nv_bfloat16*>(dq.p), static_cast<const int*>(df.p),
                 static_cast<const int*>(ds.p), static_cast<const int*>(dc.p), planes,
@@ -101,7 +103,7 @@ void run(int tokens, int position, bool profile) {
         CUDA_CHECK(cudaGetLastError());
     };
     auto candidate = [&] {
-        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, 6, true>
+        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, Shift, true>
             <<<dim3(tokens, heads), 256>>>(
                 static_cast<const __nv_bfloat16*>(dq.p), static_cast<const int*>(df.p),
                 static_cast<const int*>(ds.p), static_cast<const int*>(dc.p), planes,
@@ -110,7 +112,7 @@ void run(int tokens, int position, bool profile) {
         CUDA_CHECK(cudaGetLastError());
     };
     auto reuse = [&] {
-        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, 6, true, true>
+        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, Shift, true, true>
             <<<dim3(tokens, heads), 256>>>(
                 static_cast<const __nv_bfloat16*>(dq.p), static_cast<const int*>(df.p),
                 static_cast<const int*>(ds.p), static_cast<const int*>(dc.p), planes,
@@ -118,11 +120,21 @@ void run(int tokens, int position, bool profile) {
                 qh);
         CUDA_CHECK(cudaGetLastError());
     };
+    auto swizzle = [&] {
+        sparse_attention_kernel<8, false, KvCacheStorage::Int8Group64, Shift, true, false, true>
+            <<<dim3(tokens, heads), 256>>>(
+                static_cast<const __nv_bfloat16*>(dq.p), static_cast<const int*>(df.p),
+                static_cast<const int*>(ds.p), static_cast<const int*>(dc.p), planes,
+                static_cast<const int*>(dt.p), 1.f / 16, static_cast<__nv_bfloat16*>(o5.p), nullptr,
+                qh);
+        CUDA_CHECK(cudaGetLastError());
+    };
     constexpr int tc_bytes = TcLayout<true>::kBytes;
-    CUDA_CHECK(cudaFuncSetAttribute(sparse_attention_tc_kernel<8, KvCacheStorage::Int8Group64, 6>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, tc_bytes));
+    CUDA_CHECK(
+        cudaFuncSetAttribute(sparse_attention_tc_kernel<8, KvCacheStorage::Int8Group64, Shift>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, tc_bytes));
     auto tc = [&] {
-        sparse_attention_tc_kernel<8, KvCacheStorage::Int8Group64, 6>
+        sparse_attention_tc_kernel<8, KvCacheStorage::Int8Group64, Shift>
             <<<dim3(tokens, heads), kTcThreads, tc_bytes>>>(
                 static_cast<const __nv_bfloat16*>(dq.p), static_cast<const int*>(df.p),
                 static_cast<const int*>(ds.p), static_cast<const int*>(dc.p), planes,
@@ -132,20 +144,22 @@ void run(int tokens, int position, bool profile) {
     base();
     candidate();
     reuse();
+    swizzle();
     tc();
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<uint16_t> a(q.size()), b(q.size()), r(q.size()), c(q.size());
+    std::vector<uint16_t> a(q.size()), b(q.size()), r(q.size()), c(q.size()), d(q.size());
     o1.copy_to_host(a.data(), o1.bytes);
     o2.copy_to_host(b.data(), o2.bytes);
     o3.copy_to_host(r.data(), o3.bytes);
     o4.copy_to_host(c.data(), o4.bytes);
+    o5.copy_to_host(d.data(), o5.bytes);
     size_t bad = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         bad += a[i] != b[i];
         if ((a[i] & 0x7f80) == 0x7f80 || (b[i] & 0x7f80) == 0x7f80)
             throw std::runtime_error("nonfinite");
     }
-    if (bad || a != r) throw std::runtime_error("sparse output differs");
+    if (bad || a != r || a != d) throw std::runtime_error("sparse output differs");
     double e = 0, norm = 0;
     size_t tc_changed = 0;
     for (size_t i = 0; i < a.size(); i++) {
@@ -163,17 +177,21 @@ void run(int tokens, int position, bool profile) {
         base();
         candidate();
         reuse();
+        swizzle();
         tc();
         CUDA_CHECK(cudaDeviceSynchronize());
         return;
     }
-    double x = measure(base), y = measure(candidate), z = measure(reuse), w = measure(tc),
-           ww = measure(tc), zz = measure(reuse), yy = measure(candidate), xx = measure(base);
-    printf("SPARSE T=%d pos=%d base=%.3fms packed=%.3fms reuse=%.3fms tc=%.3fms packedRatio=%.3fx "
-           "reuseRatio=%.3fx tcRatio=%.3fx identical=%zu tcRelL2=%.8g tcChanged=%zu\n",
-           tokens, position, (x + xx) / 2, (y + yy) / 2, (z + zz) / 2, (w + ww) / 2,
-           (x + xx) / (y + yy), (x + xx) / (z + zz), (x + xx) / (w + ww), a.size(), rel,
-           tc_changed);
+    double x = measure(base), y = measure(candidate), z = measure(reuse), u = measure(swizzle),
+           w = measure(tc), ww = measure(tc), uu = measure(swizzle), zz = measure(reuse),
+           yy = measure(candidate), xx = measure(base);
+    printf("SPARSE page=%d T=%d pos=%d base=%.3fms packed=%.3fms reuse=%.3fms tc=%.3fms "
+           "swizzle=%.3fms packedRatio=%.3fx "
+           "reuseRatio=%.3fx tcRatio=%.3fx swizzleRatio=%.3fx identical=%zu tcRelL2=%.8g "
+           "tcChanged=%zu\n",
+           page, tokens, position, (x + xx) / 2, (y + yy) / 2, (z + zz) / 2, (w + ww) / 2,
+           (u + uu) / 2, (x + xx) / (y + yy), (x + xx) / (z + zz), (x + xx) / (w + ww),
+           (x + xx) / (u + uu), a.size(), rel, tc_changed);
 }
 } // namespace sparse_bench
 
@@ -181,7 +199,7 @@ int main(int argc, char** argv) {
     try {
         using namespace sparse_bench;
         if (argc > 1) {
-            run(128, 32768, true);
+            run<2>(128, 32768, true);
             return 0;
         }
         DeviceBuffer err(4);
@@ -191,8 +209,11 @@ int main(int argc, char** argv) {
         err.copy_to_host(&bad, 4);
         printf("CODEC errors=%u pairs=%u\n", bad, 0x7c00u * 128u);
         if (bad) return 1;
-        for (int t : {128, 1024, 2048, 4096})
-            for (int p : {0, 32768}) run(t, p, false);
+        for (int t : {128, 1024, 2043, 2048, 4096})
+            for (int p : {0, 32768}) {
+                run<6>(t, p, false);
+                run<2>(t, p, false);
+            }
     } catch (const std::exception& e) {
         fprintf(stderr, "%s\n", e.what());
         return 1;

@@ -258,7 +258,7 @@ __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half
 // Split: this CTA takes positions [64 z, 64 z + 64) of the list and leaves its partial softmax in
 // `partial`; otherwise the whole list, normalised into `out`.
 template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false,
-          bool ReuseTile = false>
+          bool ReuseTile = false, bool SwizzleV = false>
 __global__ void __launch_bounds__(Group * 32)
     sparse_attention_kernel(const __nv_bfloat16* __restrict__ q, const int* __restrict__ first,
                             const int* __restrict__ selected, const int* __restrict__ counts,
@@ -280,6 +280,7 @@ __global__ void __launch_bounds__(Group * 32)
     __shared__ Element values[ReuseTile ? 1 : kTile * kRowStride];
     Element* value_tile = ReuseTile ? keys : values;
     static_assert(!ReuseTile || Storage == KvCacheStorage::Int8Group64);
+    static_assert(!SwizzleV || (!ReuseTile && Storage == KvCacheStorage::Int8Group64));
 
     const int t        = blockIdx.x;
     const int kv_head  = blockIdx.y;
@@ -332,7 +333,12 @@ __global__ void __launch_bounds__(Group * 32)
 #pragma unroll
                 for (int w = 0; w < kWordsPerChunk; ++w) {
                     key_words[w] = kw[w];
-                    if constexpr (!ReuseTile) value_words[w] = vw[w];
+                    if constexpr (SwizzleV) {
+                        const int pair = c * kWordsPerChunk + w;
+                        reinterpret_cast<unsigned*>(&value_tile[row * kRowStride])[(pair & 3) * 32 + pair / 4] = vw[w];
+                    } else if constexpr (!ReuseTile) {
+                        value_words[w] = vw[w];
+                    }
                 }
             }
         } else if constexpr (kPacked) {
@@ -464,7 +470,12 @@ __global__ void __launch_bounds__(Group * 32)
             const Pair* row = reinterpret_cast<const Pair*>(&value_tile[j * kRowStride + lane * 8]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float2 v = to_float2(row[i]);
+                const float2 v = [&] {
+                    if constexpr (SwizzleV) {
+                        const auto* base = reinterpret_cast<const Pair*>(&value_tile[j * kRowStride]);
+                        return to_float2(base[i * 32 + lane]);
+                    } else { return to_float2(row[i]); }
+                }();
                 acc[2 * i]     = fmaf(p, v.x, acc[2 * i]);
                 acc[2 * i + 1] = fmaf(p, v.y, acc[2 * i + 1]);
             }
@@ -1066,13 +1077,13 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
                   const KvPlanes& planes, const std::int32_t* table, float scale,
                   std::int32_t tokens, float* partial, __nv_bfloat16* out, cudaStream_t stream) {
     const int q_heads = planes.heads * Group;
-    if constexpr (Group == 8 && Storage == KvCacheStorage::Int8Group64 && Shift == 6) {
+    if constexpr (Group == 8 && Storage == KvCacheStorage::Int8Group64 && (Shift == 6 || Shift == 2)) {
         static const bool tune = [] {
-            const char* v = std::getenv("NINFER_SM89_SPARSE_TUNE");
+            const char* v = std::getenv(Shift == 6 ? "NINFER_SM89_SPARSE_TUNE" : "NINFER_SM89_SPARSE_STREAM_TUNE");
             return v && v[0] == '1' && v[1] == '\0';
         }();
         if (tune && partial == nullptr &&
-            (tokens == 128 || tokens == 1024 || tokens == 2048 || tokens == 4096) &&
+            (tokens == 128 || tokens == 1024 || tokens == 2048 || (Shift == 6 && tokens == 4096) || (Shift == 2 && tokens == 2043)) &&
             planes.heads == 2) {
             int device = -1, major = 0, minor = 0, sms = 0;
             if (cudaGetDevice(&device) == cudaSuccess &&
