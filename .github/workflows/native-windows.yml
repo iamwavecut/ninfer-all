@@ -81,7 +81,7 @@ jobs:
           $process = Start-Process $installer -ArgumentList (@('-s') + $packages) -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "CUDA installer failed ($($process.ExitCode))" }
           $cuda = "${env:ProgramFiles}\NVIDIA GPU Computing Toolkit\CUDA\v$short"
-          foreach ($file in 'bin\nvcc.exe', 'bin\cuobjdump.exe', 'bin\nvprune.exe', 'include\cuda_runtime.h', 'lib\x64\cublas.lib') {
+          foreach ($file in 'bin\nvcc.exe', 'bin\cuobjdump.exe', 'include\cuda_runtime.h', 'lib\x64\cublas.lib') {
             if (-not (Test-Path (Join-Path $cuda $file))) { throw "Missing CUDA component: $file" }
           }
           python .github/scripts/fetch-cuda-license.py --version $env:CUDA_VERSION --output "$cuda/EULA.txt"
@@ -195,7 +195,7 @@ jobs:
               "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHS" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
               -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
-              -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PRUNE_PTX=ON -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
+              -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PTX=OFF -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
               -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
             if ($LASTEXITCODE -eq 0) { break }
             $download = Select-String -Path build-release/configure.log -Quiet `

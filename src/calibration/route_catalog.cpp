@@ -163,11 +163,11 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
                 const int row_tiles = (width * query_heads_per_kv_head + 15) / 16;
                 std::vector<std::string> tiers;
                 if (row_tiles == 1) {
-                    tiers = {"2x4x32",  "4x2x32",  "8x2x32",  "16x1x32",  "2x2x32q",
-                             "4x2x32q", "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe"};
+                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "2x2x32q", "4x2x32q",
+                             "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe"};
                 } else if (row_tiles == 2) {
-                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "32x1x32",  "4x2x32q", "8x2x32q",
-                             "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe", "8x2x32qe"};
+                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "32x1x32",  "4x2x32q",
+                             "8x2x32q", "4x2x32e", "16x1x32e", "4x2x32qe", "8x2x32qe"};
                 } else {
                     tiers = {"6x2x32",   "12x1x32", "12x1x64d", "24x1x32",  "6x2x32q",
                              "12x1x32q", "6x2x32e", "12x1x32e", "6x2x32qe", "12x1x32qe"};

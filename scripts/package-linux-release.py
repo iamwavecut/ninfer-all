@@ -247,6 +247,7 @@ def main():
     patches = patch_note.read_text() if patch_note.exists() else ''
     info = dict(toolchain_patches=patches, source_revision=revision, modified_sources=modified, version=version,
                 cuda=cuda, cuda_compiler=compiler_version, architectures=arches,
+                cuda_ptx=cache.get('NINFER_CUDA_PTX') != 'OFF',
                 layout='shared-runtime-v1', commands=commands, platform='linux-x64', os_release=distro, glibc=output('getconf', 'GNU_LIBC_VERSION'),
                 runtime_packages=sorted(packages),
                 media_libraries={library: {key: source[key] for key in ('version', 'sha256', 'archive', 'options')}

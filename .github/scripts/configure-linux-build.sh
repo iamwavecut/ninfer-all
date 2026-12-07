@@ -9,7 +9,7 @@ test -n "$webui"
 # FFmpeg, dav1d and Mbed TLS are compiled from their pinned release archives (cmake/MediaSources.cmake).
 scripts/fetch-media-sources.sh
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" -DNINFER_SHARED_RUNTIME=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" -DNINFER_CUDA_PTX=OFF -DNINFER_SHARED_RUNTIME=ON \
   -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
   -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
   -DBUILD_TESTING="$testing" -DNINFER_BUILD_BENCHMARKS=ON -DNINFER_WEBUI_DIR="$webui"
