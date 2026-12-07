@@ -34,9 +34,7 @@ inline constexpr bool kSmallTI8KeyBlock64Built = kBuildStandardShapes;
 std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage, std::int32_t width);
 
 // The tier the device profile routes a launch of `width` query columns to at `window` keys, when
-// the geometry has it. The profiles measure 24 query heads over 4 KV heads; 16 over 2 take the
-// entry of the 24-head width with as many 16-row Q tiles and the nearest row count unless the
-// profile has an entry of their own.
+// the geometry has it.
 [[nodiscard]] std::optional<SmallTI8Tier>
 small_t_i8_routed_tier(std::int32_t group_size, std::int32_t model_q_heads, KvCacheStorage storage,
                        std::int32_t width, std::int32_t window);

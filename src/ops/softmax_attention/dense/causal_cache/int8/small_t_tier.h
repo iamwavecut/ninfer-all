@@ -93,20 +93,19 @@ struct SmallTI8TierShape {
 // Whether a launch of `row_tiles` Q tiles has `tier` in the geometry with `group_size` query heads
 // per KV head: shapes whose warps divide among the row tiles. Each one compiles for every query
 // width of that row-tile count. Six query heads per KV head have the shapes the device profiles
-// choose from. Eight have the compiled defaults' shapes and those the profiles of six name most
-// often (small_t_i8_routed_tier); they have no pipelined kernel.
+// choose from; eight, which no profile measures, have those of the compiled rule
+// (small_t_i8_select_tier) and no pipelined kernel.
 [[nodiscard]] constexpr bool small_t_i8_tier_built(int group_size, int row_tiles,
                                                    SmallTI8Tier tier) {
     using enum SmallTI8Tier;
     if (group_size != 6) {
         switch (row_tiles) {
         case 1:
-            return tier == W8C2K32 || tier == W4C2K32E;
+            return tier == W8C2K32;
         case 2:
-            return tier == W8C2K32 || tier == W16C1K32 || tier == W8C2K32Q || tier == W4C2K32QE;
+            return tier == W8C2K32 || tier == W16C1K32;
         case 3:
-            return tier == W6C2K32 || tier == W12C1K32 || tier == W12C1K64D || tier == W24C1K32 ||
-                   tier == W12C1K32Q || tier == W12C1K32QE;
+            return tier == W6C2K32 || tier == W12C1K32 || tier == W12C1K64D || tier == W24C1K32;
         default:
             return false;
         }

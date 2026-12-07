@@ -46,15 +46,8 @@ std::optional<SmallTI8Tier> small_t_i8_routed_tier(std::int32_t group_size,
                                                    KvCacheStorage storage, std::int32_t width,
                                                    std::int32_t window) {
     const int rows = small_t_i8_row_tiles(group_size, width);
-    std::string_view routed =
+    const std::string_view routed =
         device_route_schedule(small_t_i8_route_key(model_q_heads, storage, width), window);
-    if (routed.empty() && group_size == 8 && width >= 1 && width <= 6) {
-        // 8, 16, 24, 32, 40 and 48 query rows as 6, 12, 24, 30, 42 and 48.
-        constexpr std::int32_t kMeasuredWidth[] = {1, 2, 4, 5, 7, 8};
-        routed = device_route_schedule(
-            small_t_i8_route_key(CausalD256H24Kv4::ModelQHeads, storage, kMeasuredWidth[width - 1]),
-            window);
-    }
     if (routed.empty()) { return std::nullopt; }
     for (int index = 0; index <= kSmallTI8TiledTiers; ++index) {
         const auto tier = static_cast<SmallTI8Tier>(index);
