@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -74,27 +75,74 @@ __device__ __forceinline__ std::uint32_t weight_u16(const void* p) {
     return v;
 }
 
+// A row as stored.
+struct StoredRow {
+    const std::uint8_t* row;
+    __device__ __forceinline__ std::uint32_t u16(int at) const { return weight_u16(row + at); }
+    __device__ __forceinline__ std::uint32_t u32(int at) const { return weight_u32(row + at); }
+};
+
+// A row copied to shared memory.
+struct StagedRow {
+    const std::uint8_t* row;
+    __device__ __forceinline__ std::uint32_t u16(int at) const {
+        return *reinterpret_cast<const std::uint16_t*>(row + at);
+    }
+    __device__ __forceinline__ std::uint32_t u32(int at) const {
+        return *reinterpret_cast<const std::uint32_t*>(row + at);
+    }
+};
+
+// A row of `Bytes` copied to shared memory `turn` bytes around: its byte b lies at
+// (b + turn) % Bytes. Eight rows a whole number of 128-byte bank cycles apart, each a vector
+// further around than the one before, put the same bytes of the eight in eight banks.
+template <int Bytes>
+struct TurnedRow {
+    std::uint8_t* row;
+    int turn;
+    __device__ __forceinline__ std::uint8_t* at(int byte) const {
+        const int moved = byte + turn;
+        return row + (moved >= Bytes ? moved - Bytes : moved);
+    }
+    __device__ __forceinline__ std::uint32_t u16(int byte) const {
+        return *reinterpret_cast<const std::uint16_t*>(at(byte));
+    }
+    __device__ __forceinline__ std::uint32_t u32(int byte) const {
+        return *reinterpret_cast<const std::uint32_t*>(at(byte));
+    }
+};
+
 // Half q of lane-in-group t: half q % 2 of block t + 4 (q / 2).
-template <int K>
-__device__ __forceinline__ void load_weights(FragW& f, const std::uint8_t* row_a,
-                                             const std::uint8_t* row_b, int t, int q) {
+template <int K, class Row>
+__device__ __forceinline__ void load_weights(FragW& f, const Row& row_a, const Row& row_b, int t,
+                                             int q) {
     constexpr int kBlocks = K / 64;
     const int b = t + 4 * (q >> 1), h = q & 1;
     const bool live = q < kHalves<K> && b < kBlocks;
-    const int at    = live ? b : kBlocks - 1;
-    const std::uint8_t* pa = row_a + kBlockBytes * at;
-    const std::uint8_t* pb = row_b + kBlockBytes * at;
-    const std::uint32_t sa = weight_u16(pa + 2 * h);
-    const std::uint32_t sb = weight_u16(pb + 2 * h);
-    f.sa           = live ? sa : 0u;
-    f.sb           = live ? sb : 0u;
-    const std::uint8_t* ca = pa + 4 + 16 * h;
-    const std::uint8_t* cb = pb + 4 + 16 * h;
+    const int at    = kBlockBytes * (live ? b : kBlocks - 1);
+    const std::uint32_t sa = row_a.u16(at + 2 * h);
+    const std::uint32_t sb = row_b.u16(at + 2 * h);
+    f.sa            = live ? sa : 0u;
+    f.sb            = live ? sb : 0u;
+    const int codes = at + 4 + 16 * h;
 #    pragma unroll
     for (int i = 0; i < 4; ++i) {
-        f.wa[i] = weight_u32(ca + 4 * i);
-        f.wb[i] = weight_u32(cb + 4 * i);
+        f.wa[i] = row_a.u32(codes + 4 * i);
+        f.wb[i] = row_b.u32(codes + 4 * i);
     }
+}
+
+// A staged copy's load: read-only data past the L1 cache on sm_90+ (256-byte L2 fetches).
+__device__ __forceinline__ uint4 stage_load(const std::uint8_t* from) {
+#    if __CUDA_ARCH__ >= 900
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(from));
+    return v;
+#    else
+    return __ldg(reinterpret_cast<const uint4*>(from));
+#    endif
 }
 
 // The same half of a column's inputs: 32 values, pairs in code-byte order; zeros without a column.
@@ -204,14 +252,23 @@ __device__ __forceinline__ int permuted_row(int r) {
     return (r & ~15) | (2 * (r & 7) + ((r >> 3) & 1));
 }
 
-template <int K>
+// Staged: a block's threads copy its rows to shared memory 16 bytes each (a warp's instruction
+// four whole cache lines), every load of a thread in flight before its first store, and read their
+// halves from there. Read as stored, a warp's instruction takes 128 bytes from sixteen lines of
+// eight rows.
+template <int K, bool Staged>
 __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUpArgs p) {
     // The router's ids are whole behind the wait; the down kernel may then become resident and
     // read its weights (it waits for this grid before it reads the middles).
     ninfer::pdl::arch_wait_release();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int kIters = (kHalves<K> + kUpWarps - 1) / kUpWarps;
-    __shared__ float sums[kUpWarps][32][4];
+    constexpr int kIters   = (kHalves<K> + kUpWarps - 1) / kUpWarps;
+    constexpr bool kStaged = Staged;
+    constexpr int kRow     = K / 64 * kBlockBytes; // a row's bytes
+    constexpr int kTile    = kUpRows * kRow / 16;  // the vectors of a matrix's rows
+    static_assert(!kStaged || kRow % 128 == 0, "staged rows are whole bank cycles");
+    __shared__ uint4 stage[kStaged ? 2 * kTile : 1];
+    __shared__ float sums[kStaged ? 1 : kUpWarps][32][4];
     __shared__ int pair_of[kTokens], expert_shared, owner;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -241,18 +298,57 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
     if (owner == 0) { return; }
     const int expert = expert_shared;
     const int row    = blockIdx.x * kUpRows + g;
-    const std::uint8_t* gate_row = p.gate[expert] + std::int64_t(row) * p.row_bytes;
-    const std::uint8_t* up_row   = p.up[expert] + std::int64_t(row) * p.row_bytes;
     const std::uint32_t* x =
         g < tokens && pair_of[g] >= 0 ? p.permuted + std::int64_t(g) * (K / 2) : nullptr;
     // Every half of the thread's rows is in flight before the first product.
     FragW w[kIters];
-#    pragma unroll
-    for (int it = 0; it < kIters; ++it) {
-        load_weights<K>(w[it], gate_row, up_row, t, warp + kUpWarps * it);
-    }
     std::uint32_t next[16];
-    load_inputs<K>(next, x, t, warp);
+    // Row g of the staged gate rows lies g vectors around, and so does the up row.
+    const TurnedRow<kRow> gate_staged{reinterpret_cast<std::uint8_t*>(stage) + g * kRow, 16 * g};
+    const TurnedRow<kRow> up_staged{
+        reinterpret_cast<std::uint8_t*>(stage) + (kUpRows + g) * kRow, 16 * g};
+    if constexpr (kStaged) {
+        const std::int64_t first_row = std::int64_t(blockIdx.x) * kUpRows * p.row_bytes;
+        const std::uint8_t* gate_rows = p.gate[expert] + first_row;
+        const std::uint8_t* up_rows   = p.up[expert] + first_row;
+        constexpr int kThreads = kUpWarps * 32;
+        constexpr int kCopies  = (2 * kTile + kThreads - 1) / kThreads;
+        uint4 held[kCopies];
+        const auto place = [&](int v) {
+            const int matrix = v >= kTile ? 1 : 0, u = v - matrix * kTile;
+            const int r = u / (kRow / 16), c = u - r * (kRow / 16);
+            return stage + matrix * kTile + r * (kRow / 16) +
+                   (c + r >= kRow / 16 ? c + r - kRow / 16 : c + r);
+        };
+#    pragma unroll
+        for (int j = 0; j < kCopies; ++j) {
+            const int v = int(threadIdx.x) + kThreads * j;
+            if (v < 2 * kTile) {
+                const std::uint8_t* from =
+                    (v >= kTile ? up_rows + 16 * (v - kTile) : gate_rows + 16 * v);
+                held[j] = stage_load(from);
+            }
+        }
+        load_inputs<K>(next, x, t, warp);
+#    pragma unroll
+        for (int j = 0; j < kCopies; ++j) {
+            const int v = int(threadIdx.x) + kThreads * j;
+            if (v < 2 * kTile) { *place(v) = held[j]; }
+        }
+        __syncthreads();
+#    pragma unroll
+        for (int it = 0; it < kIters; ++it) {
+            load_weights<K>(w[it], gate_staged, up_staged, t, warp + kUpWarps * it);
+        }
+    } else {
+        const StoredRow gate_row{p.gate[expert] + std::int64_t(row) * p.row_bytes};
+        const StoredRow up_row{p.up[expert] + std::int64_t(row) * p.row_bytes};
+#    pragma unroll
+        for (int it = 0; it < kIters; ++it) {
+            load_weights<K>(w[it], gate_row, up_row, t, warp + kUpWarps * it);
+        }
+        load_inputs<K>(next, x, t, warp);
+    }
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int it = 0; it < kIters; ++it) {
@@ -262,8 +358,20 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
         if (it + 1 < kIters) { load_inputs<K>(next, x, t, warp + kUpWarps * (it + 1)); }
         mma_frag(w[it], current, d);
     }
+    // A staged block keeps a thread's sums where the codes of its first half lay in the gate row:
+    // only that thread read them.
+    const auto kept = [&](int of_warp, int v) {
+        return reinterpret_cast<float*>(gate_staged.at(
+            kBlockBytes * (t + 4 * (of_warp >> 1)) + 4 + 16 * (of_warp & 1) + 4 * v));
+    };
 #pragma unroll
-    for (int v = 0; v < 4; ++v) { sums[warp][lane][v] = d[v]; }
+    for (int v = 0; v < 4; ++v) {
+        if constexpr (kStaged) {
+            *kept(warp, v) = d[v];
+        } else {
+            sums[warp][lane][v] = d[v];
+        }
+    }
     __syncthreads();
     if (warp != 0) { return; }
     // Lane (g, t): d[0], d[1] the gate row's sums of tokens 2 t and 2 t + 1, d[2], d[3] the up row's.
@@ -271,7 +379,13 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
 #pragma unroll
     for (int w = 0; w < kUpWarps; ++w) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) { s[v] += sums[w][lane][v]; }
+        for (int v = 0; v < 4; ++v) {
+            if constexpr (kStaged) {
+                s[v] += *kept(w, v);
+            } else {
+                s[v] += sums[w][lane][v];
+            }
+        }
     }
     const bool scaled      = p.scales != nullptr;
     const float gate_scale = scaled ? p.scales[3 * expert] : 1.0f;
@@ -289,13 +403,25 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
 #endif
 }
 
-template <int K>
+template <int K, bool Staged>
 __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcDownArgs p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int Q      = kHalves<K>;
-    constexpr int kWarps = kDownWarps;
-    __shared__ unsigned long long totals[kWarps][32][4];
-    __shared__ int routed[kSlots], experts[kSlots], pair_of[kSlots][kTokens], unique;
+    constexpr int Q        = kHalves<K>;
+    constexpr int kWarps   = kDownWarps;
+    constexpr bool kStaged = Staged;
+    // A staged row takes one vector more than its own, which puts the eight rows of a warp's
+    // lanes in eight banks.
+    constexpr int kRowVectors = K / 64 * kBlockBytes / 16;
+    constexpr int kStride     = kRowVectors + 1;
+    static_assert(!kStaged || ((K / 64 * kBlockBytes) % 16 == 0 && (4 * kStride) % 8 == 4),
+                  "staged rows are whole vectors, an odd number of them apart");
+    __shared__ uint4 stage[kStaged ? kWarps : 1][kStaged ? kDownRows * kStride : 1];
+    __shared__ unsigned long long totals[kStaged ? 1 : kWarps][32][4];
+    using Id   = std::conditional_t<kStaged, short, int>;
+    using Pair = std::conditional_t<kStaged, signed char, int>;
+    __shared__ Id routed[kSlots], experts[kSlots];
+    __shared__ Pair pair_of[kSlots][kTokens];
+    __shared__ int unique;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
     if (warp == 0) {
@@ -305,7 +431,7 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
         for (int y = lane; y < p.slots; y += 32) {
             int e;
             asm volatile("ld.global.s32 %0, [%1];" : "=r"(e) : "l"(p.ids + y));
-            routed[y] = e;
+            routed[y] = static_cast<Id>(e);
         }
         __syncwarp();
         int count = 0;
@@ -319,7 +445,7 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
             const unsigned set = __ballot_sync(0xFFFFFFFFu, first);
             if (first) {
                 const int at = count + __popc(set & ((1u << lane) - 1u));
-                experts[at]  = e;
+                experts[at]  = static_cast<Id>(e);
                 for (int token = 0; token < kTokens; ++token) {
                     int pair = -1;
                     if (token < p.tokens) {
@@ -329,7 +455,7 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
                             }
                         }
                     }
-                    pair_of[at][token] = pair;
+                    pair_of[at][token] = static_cast<Pair>(pair);
                 }
             }
             count += __popc(set);
@@ -344,13 +470,45 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
     const int first = warp;
     const int mine  = count > warp ? (count - warp + kWarps - 1) / kWarps : 0;
     const auto load = [&](int n, FragW(&w)[Q]) {
-        const std::uint8_t* base =
-            p.table[experts[first + kWarps * n]] + std::int64_t(row0 + g) * p.row_bytes;
+        const StoredRow rows{p.table[experts[first + kWarps * n]] +
+                             std::int64_t(row0 + g) * p.row_bytes};
+        const StoredRow far{rows.row + 8 * p.row_bytes};
 #    pragma unroll
-        for (int q = 0; q < Q; ++q) { load_weights<K>(w[q], base, base + 8 * p.row_bytes, t, q); }
+        for (int q = 0; q < Q; ++q) { load_weights<K>(w[q], rows, far, t, q); }
+    };
+    // Staged: the warp's expert's sixteen rows, 16 bytes a lane; the lanes then read their halves.
+    constexpr int kCopies = kDownRows * kRowVectors / 32;
+    uint4 held[kCopies];
+    const auto copy = [&](int n) {
+        const std::uint8_t* rows =
+            p.table[experts[first + kWarps * n]] + std::int64_t(row0) * p.row_bytes;
+#    pragma unroll
+        for (int j = 0; j < kCopies; ++j) {
+            held[j] = stage_load(rows + 16 * (lane + 32 * j));
+        }
+    };
+    const auto take = [&](FragW(&w)[Q]) {
+#    pragma unroll
+        for (int j = 0; j < kCopies; ++j) {
+            const int v                      = lane + 32 * j;
+            stage[warp][v + v / kRowVectors] = held[j];
+        }
+        __syncwarp();
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(stage[warp]);
+        const StagedRow rows{bytes + g * (16 * kStride)};
+        const StagedRow far{bytes + (g + 8) * (16 * kStride)};
+#    pragma unroll
+        for (int q = 0; q < Q; ++q) { load_weights<K>(w[q], rows, far, t, q); }
+        __syncwarp();
     };
     FragW next[Q];
-    if (mine > 0) { load(0, next); }
+    if (mine > 0) {
+        if constexpr (kStaged) {
+            copy(0);
+        } else {
+            load(0, next);
+        }
+    }
     // The first expert's weights are stored data; the middles are the up grid's.
     ninfer::pdl::arch_wait_release();
     const auto* const middle =
@@ -383,13 +541,30 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
 #    pragma unroll 1
     for (int n = 0; n < mine; ++n) {
         FragW current[Q];
+        if constexpr (kStaged) {
+            take(current);
+            if (n + 1 < mine) { copy(n + 1); }
+        } else {
 #    pragma unroll
-        for (int q = 0; q < Q; ++q) { current[q] = next[q]; }
-        if (n + 1 < mine) { load(n + 1, next); }
+            for (int q = 0; q < Q; ++q) { current[q] = next[q]; }
+            if (n + 1 < mine) { load(n + 1, next); }
+        }
         products(first + kWarps * n, current);
     }
+    // A staged block keeps a thread's totals where the codes of its first block lay in its warp's
+    // rows: eight words that only it read.
+    const auto kept = [&](int of_warp) {
+        return reinterpret_cast<std::uint32_t*>(stage[of_warp]) + g * (4 * kStride) + 9 * t + 1;
+    };
 #pragma unroll
-    for (int v = 0; v < 4; ++v) { totals[warp][lane][v] = total[v]; }
+    for (int v = 0; v < 4; ++v) {
+        if constexpr (kStaged) {
+            kept(warp)[2 * v]     = static_cast<std::uint32_t>(total[v]);
+            kept(warp)[2 * v + 1] = static_cast<std::uint32_t>(total[v] >> 32);
+        } else {
+            totals[warp][lane][v] = total[v];
+        }
+    }
     __syncthreads();
     if (warp != 0) { return; }
 #pragma unroll
@@ -399,7 +574,14 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
         if (token >= p.tokens || row >= p.rows) { continue; }
         unsigned long long sum = 0;
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) { sum += totals[w][lane][v]; }
+        for (int w = 0; w < kWarps; ++w) {
+            if constexpr (kStaged) {
+                sum += static_cast<unsigned long long>(kept(w)[2 * v]) |
+                       (static_cast<unsigned long long>(kept(w)[2 * v + 1]) << 32);
+            } else {
+                sum += totals[w][lane][v];
+            }
+        }
         atomicAdd(p.fixed + std::int64_t(token) * p.rows + row, sum);
     }
 #endif
@@ -448,7 +630,7 @@ void nvfp4_tc_prep(const Nvfp4TcPrepArgs& args, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void nvfp4_tc_up(const Nvfp4TcUpArgs& args, cudaStream_t stream) {
+void nvfp4_tc_up(const Nvfp4TcUpArgs& args, bool staged, cudaStream_t stream) {
     require(whole(args.k, args.rows, args.row_bytes), "gate and up rows are NVFP4 [width][hidden]");
     require(args.slots > 0 && args.slots <= kSlots && args.per_token > 0 &&
                 args.slots % args.per_token == 0 && args.slots / args.per_token <= kTokens,
@@ -457,11 +639,18 @@ void nvfp4_tc_up(const Nvfp4TcUpArgs& args, cudaStream_t stream) {
     const auto launch = [&](auto kernel) {
         ninfer::pdl::launch_arch(grid, dim3(kUpWarps * 32), 0, stream, kernel, args);
     };
-    args.k == 2048 ? launch(nvfp4_tc_up_kernel<2048>) : launch(nvfp4_tc_up_kernel<2560>);
+    // A hidden-2560 row is not whole shared-memory bank cycles: it is read as stored.
+    if (args.k != 2048) {
+        launch(nvfp4_tc_up_kernel<2560, false>);
+    } else if (staged) {
+        launch(nvfp4_tc_up_kernel<2048, true>);
+    } else {
+        launch(nvfp4_tc_up_kernel<2048, false>);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
-void nvfp4_tc_down(const Nvfp4TcDownArgs& args, cudaStream_t stream) {
+void nvfp4_tc_down(const Nvfp4TcDownArgs& args, bool staged, cudaStream_t stream) {
     require(whole(args.rows, args.k, std::int64_t(args.rows / 64) * kBlockBytes) &&
                 args.row_bytes == std::int64_t(args.k / 64) * kBlockBytes,
             "down rows are NVFP4 [hidden][width]");
@@ -471,7 +660,14 @@ void nvfp4_tc_down(const Nvfp4TcDownArgs& args, cudaStream_t stream) {
     const auto launch = [&](auto kernel) {
         ninfer::pdl::launch_arch(grid, dim3(kDownWarps * 32), 0, stream, kernel, args);
     };
-    args.k == 512 ? launch(nvfp4_tc_down_kernel<512>) : launch(nvfp4_tc_down_kernel<640>);
+    // A row of 640 values is not whole 16-byte vectors: it is read as stored.
+    if (args.k != 512) {
+        launch(nvfp4_tc_down_kernel<640, false>);
+    } else if (staged) {
+        launch(nvfp4_tc_down_kernel<512, true>);
+    } else {
+        launch(nvfp4_tc_down_kernel<512, false>);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

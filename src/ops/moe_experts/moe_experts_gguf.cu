@@ -892,6 +892,7 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     GgufMoeDecode out =
         opened != nullptr ? *opened : decode_buffers(tokens, g, banks, workspace);
     require(out.tensor_core == tensor_core(banks), "decode form: the opened state's banks differ");
+    if (opened == nullptr) { out.read_ahead = side != nullptr && side->read_ahead; }
     const std::int32_t pairs = tokens * g.top;
     const int chunk          = decode_chunk(tokens);
     if (opened != nullptr) {
@@ -934,7 +935,7 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
         up.row_bytes = banks.gate.row_bytes;
         up.scales    = banks.expert_scales;
         up.middle    = static_cast<__nv_bfloat16*>(out.middle);
-        detail::nvfp4_tc_up(up, stream);
+        detail::nvfp4_tc_up(up, out.read_ahead, stream);
         return out;
     }
     const Prepared inputs  = prepared_at(out.inputs, g.hidden, tokens);
@@ -980,6 +981,7 @@ GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights
     const Shape g = shape_of(banks.hidden);
     require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
     GgufMoeDecode out = decode_buffers(tokens, g, banks, workspace);
+    out.read_ahead    = side.read_ahead;
     // The preparation reads only m: it runs on the side stream while the caller routes the call.
     CUDA_CHECK(cudaEventRecord(side.fork, stream));
     CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.fork, 0));
@@ -1152,7 +1154,7 @@ void decode_down(const GgufMoeDecode& state, const Tensor& ids, const Tensor* mi
         down.middle    = static_cast<const __nv_bfloat16*>(state.middle);
         down.weights   = static_cast<const float*>(weights.data);
         down.fixed     = state.fixed;
-        detail::nvfp4_tc_down(down, stream);
+        detail::nvfp4_tc_down(down, state.read_ahead, stream);
         if (state.join != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, state.join, 0)); }
         return;
     }

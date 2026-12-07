@@ -481,6 +481,33 @@ int run_case(const Case& c, std::uint32_t seed) {
                       << (same ? "" : ", a repeat differs") << '\n';
             failures += ok ? 0 : 1;
             failures += against_oracle(whole, ", tensor cores,");
+            {
+                // Beside a caller's read-ahead the form reads its rows another way (the banks of
+                // hidden 2048): the same bytes, the shared expert on the side stream.
+                ops::GgufMoeSide side;
+                check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking), "side stream");
+                check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming), "fork event");
+                check(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming), "join event");
+                side.read_ahead = true;
+                {
+                    auto scope       = workspace.scope();
+                    const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_ids, &t_s, tc,
+                                                                          workspace, nullptr, &side);
+                    ops::moe_experts_gguf_decode_finish(state, t_ids, nullptr, t_w, tc, nullptr,
+                                                        nullptr, nullptr, nullptr, t_y, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "the tensor-core form beside a read-ahead");
+                std::vector<float> beside(got.size());
+                d_y.copy_to_host(beside.data(), beside.size() * 4);
+                const bool equal = std::memcmp(beside.data(), whole.data(), whole.size() * 4) == 0;
+                std::cout << (equal ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                          << ", tensor cores beside a read-ahead: "
+                          << (equal ? "the same bytes" : "differs") << '\n';
+                failures += equal ? 0 : 1;
+                check(cudaEventDestroy(side.fork), "fork event");
+                check(cudaEventDestroy(side.join), "join event");
+                check(cudaStreamDestroy(side.stream), "side stream");
+            }
             d_y.copy_from_host(got.data(), got.size() * 4);
         }
         {
