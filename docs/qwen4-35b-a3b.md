@@ -987,10 +987,24 @@ At 261,666 and 523,810 tokens the RTX 3090 drafts with every expert on the devic
 19.5% faster than host experts on the RTX 3090 above (EPYC 7502; 151.7 and 128.2 tok/s). At
 1,048,098 tokens device experts decoded 12.7% faster than host experts on the RTX 3090 and 8.1% on
 the RTX 5090, but ran the prompt slower: 1.97k tok/s instead of 3.35k on the RTX 3090 (532 seconds
-instead of 313, with the same prompt chunks and KV blocks on the device and 2.5 GiB of workspace
-instead of 2.9; not profiled) and 8.16k instead of 8.59k on the RTX 5090. For a prompt that long the
-RTX 3090 finishes sooner with host experts. Every run wrote the tokens of the run without drafts,
-and device experts wrote those of host experts.
+instead of 313) and 8.16k instead of 8.59k on the RTX 5090. On the RTX 3090 that prompt ran without
+a span: every 1,024-token chunk copied each layer's whole history to the device again, where host
+experts copy it once per 16 chunks. Every run wrote the tokens of the run without drafts, and device
+experts wrote those of host experts.
+
+Where the memory left after startup holds it, device experts now take
+[a span for streamed KV](qwen3-8-flash-next.md#execution) of up to eight chunks,
+which copies the history once (304 MiB here). Another RTX 3090 (350 W; Ryzen 9 5900, PCIe 4.0 x16,
+driver 610.57.04) at 1,048,576 positions, INT8 KV, no drafts, 64 greedy tokens, prompt tok/s:
+
+| Prompt tokens | One chunk a step | Span of eight chunks | Host experts |
+|---:|---:|---:|---:|
+| 523,810 | 2.64k, 2.65k | 3.28k | 3.87k |
+| 1,048,098 | not run | 2.66k | not run |
+
+Decode kept its speed (128.4 against 128.5 and 128.7 tok/s at 523,810 tokens), and the three
+configurations wrote the same tokens there. A prompt of 1,048,098 tokens still finishes sooner with
+host experts.
 
 The MTP block and the DFlash2 drafter ran out of memory at startup with device experts at 917,504
 and 1,048,576 positions on an RTX 3090 until the 16,384-position pool and the indexer's spans. A
@@ -1006,7 +1020,7 @@ third RTX 3090 (380 W; Core i5-12400F, PCIe 4.0 x16, driver 595.91.07) ran them 
 | 1,048,098 | 1,048,576 | MTP, host experts | 2.87k | 113.8 | 2.28 |
 
 MTP decoded 19% faster than without drafts and 13% faster than with host experts, but the prompt
-ran at 1.62k tok/s with its block (its prompt pass and the memory it takes; not profiled), so host
+ran at 1.62k tok/s with its block, which leaves 79 MiB free and so no room for a span, so host
 experts still finish a 1,048,098-token prompt with 256 tokens sooner (368 seconds instead of
 649). At 917,504 positions the 32,768-position pool also fits beside MTP and decoded 120.8 tok/s
 with the same tokens; at 786,432 positions MTP starts without either measure, and runs without
