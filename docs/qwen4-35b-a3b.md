@@ -46,9 +46,19 @@ Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF1
 mixers, Q4_K), the converter decodes it
 and quantizes the values to Q8_0 by ggml's reference rounding. The GGUFs' F32 matrices (the routers
 and the Gated DeltaNet convolutions, 22,478,848 values) hold BF16 values exactly and are stored as
-BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`
-(ISTA-DASLab publishes none), kept in BF16. Each repository's `NOTICE`
+BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`,
+kept in BF16. Each repository's `NOTICE`
 lists the sources and these changes.
+
+Qwen replaced the weights of the MTP block on 2026-12-07
+([`e45bb952`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f)); the rest of the model
+is unchanged. All nine model files hold the new block since the same day: block 40 of the updated
+GGUFs (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), and for the NVFP4 Abliterated
+files the MTP tensors of [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) at
+`aeea6b31`, whose earlier revision their checkpoint had copied. Only the bytes of the MTP block and
+the artifact id differ from the files published before, so a run without drafts writes the same
+text; a file downloaded earlier has to be downloaded again for the new block. The MTP speeds and
+acceptance rates in this document were measured with the old block.
 
 ### The n-gram tables
 
