@@ -15,6 +15,7 @@
 #include "models/flint/cpu_experts.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/weight_read_ahead.h"
 #include "models/flint/kernels.h"
 #include "ops/kv_cache/row128_rotate.h"
 #include "ninfer/ops/batch_rows.h"
@@ -246,7 +247,8 @@ struct Executor::Impl {
     // (ops/moe_expert_prefetch.h): the block before writes the block's router input guessed from
     // its output (FfnCombineArgs::guess_x); on guess_stream the block's router scores it, and once
     // the block's QKV product is done its guess_budget best experts are read beside its attention.
-    // 0: off (host or disk experts, expert parallelism, or an L2 that holds fewer than two).
+    // 0: off (host or disk experts, expert parallelism, an L2 that holds fewer than two, or the
+    // weight read-ahead below, which takes its place).
     int guess_budget = 0;
     cudaStream_t guess_stream = nullptr;
     cudaEvent_t guess_fork = nullptr, guess_done = nullptr;
@@ -255,6 +257,10 @@ struct Executor::Impl {
     // block's FFN norm while block_tail writes its guess.
     bool guess_pending       = false;
     const float* guess_scale = nullptr;
+    // A decode call of up to its columns() rows reads each block's weights into the L2 cache ahead
+    // of the kernels that take them (models/weight_read_ahead.h). Null with host or disk experts,
+    // with expert parallelism, and on a device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -609,6 +615,7 @@ struct Executor::Impl {
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
+        plan_ahead();
         plan_guess();
         if (!model.expert_banks().empty()) { plan_delivery(); }
     }
@@ -1513,8 +1520,39 @@ struct Executor::Impl {
                               stream);
     }
 
-    void plan_guess() {
+    // The weight read-ahead of narrow decode calls, with device experts on one device.
+    // Flint (UD-Q4_K_XL), one request on an RTX 5090: 429.7 -> 460.2 tok/s without drafts, 446.7 ->
+    // 478.1 with lookup drafts. An RTX 3090's L2 cache admits no launch
+    // (ops::weight_read_ahead_budget).
+    void plan_ahead() {
         if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel()) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // Block li's launch, at its start: the weights its kernels come to after the QKV product,
+    // in their order, then the next block's QKV rows.
+    void read_weights_ahead(std::size_t li) {
+        const LayerPlan& p = layers[li];
+        models::WeightSpans spans;
+        spans.add(p.output);
+        spans.add(p.gate_up);
+        spans.add(p.down);
+        if (p.moe) { spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4); }
+        if (li + 1 < layers.size()) {
+            for (const Weight& w : layers[li + 1].qkv) { spans.add(w); }
+        }
+        ahead->launch(spans, stream);
+    }
+
+    void plan_guess() {
+        // Not beside the weight read-ahead, whose lanes run in every one-row call: on an RTX 5090
+        // one request without drafts ran 460.7 / 450.8 tok/s with the lanes alone, 449.7 / 441.0
+        // with both, 430.0 / 419.5 with the guess alone and 415.0 / 405.5 with neither.
+        if (ahead != nullptr || model.expert_residency() != ExpertResidency::Device ||
+            model.expert_parallel()) {
             return;
         }
         const int width = int(config.moe_intermediate_size);
@@ -2416,9 +2454,11 @@ struct Executor::Impl {
         // One row guesses each MoE block's experts from the block before (guess()).
         const bool guess_call = guess_budget > 0 && b == 1;
         bool guessed          = false;
+        const bool ahead_call = ahead != nullptr && b <= ahead->columns();
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
+            if (ahead_call) { read_weights_ahead(li); }
             auto* qkv = static_cast<float*>(
                 workspace->alloc_bytes(std::size_t(b) * p.qkv_rows * 4).data);
             project_qkv(q8 ? nullptr : &x, q8 ? &xq : nullptr, p, b, qkv);
@@ -2519,6 +2559,7 @@ struct Executor::Impl {
             }
             store_tap(li, h, 0, b);
         }
+        if (ahead_call) { ahead->join(stream); }
         if (guessed) {
             // The last read-ahead joins the main stream (a captured graph ends joined).
             CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));

@@ -18,6 +18,7 @@
 #include "models/gemma4/vision_kernels.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/sampling.h"
@@ -290,6 +291,10 @@ struct Executor::Impl {
     // block's router scale while block_tail writes its guess.
     bool guess_pending       = false;
     const float* guess_scale = nullptr;
+    // A decode call of up to its columns() rows reads each block's weights into the L2 cache ahead
+    // of the kernels that take them (models/weight_read_ahead.h). Null with host or disk experts,
+    // with expert parallelism, and on a device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
     bool media_timed = false;
     // The blocks run a prompt chunk (forward), not a decode or verification pass, whose routers
     // take the route bias (ExecutorOptions::expert_route_bias).
@@ -801,6 +806,7 @@ struct Executor::Impl {
         if (options.dspine) { make_spine(); }
         allocate_expert_peers();
         plan_guess();
+        plan_ahead();
         if (!model.expert_banks().empty()) {
             std::vector<ExpertDeliveryLayer> sources;
             for (const auto& bank : model.expert_banks()) { sources.push_back(bank.delivery); }
@@ -1833,6 +1839,34 @@ struct Executor::Impl {
                               hidden, ids != nullptr ? ids : static_cast<const std::int32_t*>(d_tokens.p),
                               tokens, h, hidden, stream);
         kernels::scale(h, std::int64_t(tokens) * hidden, std::sqrt(float(hidden)), stream);
+    }
+
+    // The weight read-ahead of narrow decode calls, with device experts on one device.
+    // Gemma 4 26B-A4B (QAT Q4_0), one request without drafts: 448.9 -> 468.7 tok/s on an RTX 5090
+    // and 276.3 -> 303.8 on an RTX 4090; an RTX 3090's L2 cache admits no launch
+    // (ops::weight_read_ahead_budget). The output projection and the next block's QKV rows alone
+    // gave 463.4 on the RTX 5090.
+    void plan_ahead() {
+        if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel()) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // Block li's launch, at its start: the weights its kernels come to after the QKV product,
+    // in their order, then the next block's QKV rows.
+    void read_weights_ahead(std::size_t li) {
+        const LayerPlan& p = layers[li];
+        models::WeightSpans spans;
+        spans.add(p.output);
+        for (const Weight& w : p.gate_up) { spans.add(w); }
+        spans.add(p.down);
+        if (p.moe) { spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4); }
+        if (li + 1 < layers.size()) {
+            for (const Weight& w : layers[li + 1].qkv) { spans.add(w); }
+        }
+        ahead->launch(spans, stream);
     }
 
     void plan_guess() {
@@ -2952,9 +2986,11 @@ struct Executor::Impl {
         // One row guesses each MoE block's experts from the block before (guess()).
         const bool guess_call = guess_budget > 0 && b == 1;
         bool guessed          = false;
+        const bool ahead_call = ahead != nullptr && b <= ahead->columns();
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
+            if (ahead_call) { read_weights_ahead(li); }
             Tensor qkv = workspace->alloc(DType::BF16, {p.qkv_rows, b});
             if (q8) {
                 project_qkv_q8(xq, p, b, qkv);
@@ -3055,6 +3091,7 @@ struct Executor::Impl {
             }
             spine_tap(li, h, 0, b, 0);
         }
+        if (ahead_call) { ahead->join(stream); }
         if (guessed) {
             // The last read-ahead joins the main stream (a captured graph ends joined).
             CUDA_CHECK(cudaEventRecord(guess_done, guess_stream));

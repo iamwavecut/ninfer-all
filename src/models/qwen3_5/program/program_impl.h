@@ -15,6 +15,7 @@
 #include "ninfer/ops/sampling.h"
 #include "core/decode_graph.h"
 #include "models/qwen3_5/execution/expert_read_ahead.h"
+#include "models/weight_read_ahead.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/steering.h"
@@ -1087,6 +1088,9 @@ public:
     std::unique_ptr<execution::SteeringView> steering;
     // One device with resident MoE experts: ordinary decode reads its guessed experts ahead.
     std::unique_ptr<execution::ExpertReadAhead> read_ahead;
+    // One device that runs every layer: narrow decode and verification passes read each layer's
+    // weights ahead on these lanes.
+    std::unique_ptr<WeightReadAhead> weight_ahead;
     ExpertDeliveryStats expert_startup_stats;
     // One device with host or disk experts: free KV pages fund the elastic expert cache. Declared
     // after the arena, the decoder's pools and the experts, whose recall hooks it clears first.

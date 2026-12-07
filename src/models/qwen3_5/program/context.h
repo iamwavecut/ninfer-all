@@ -50,6 +50,8 @@ struct ExecutionCore {
     const SteeringView* steering = nullptr;
     // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
     ExpertReadAhead* read_ahead = nullptr;
+    // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
+    WeightReadAhead* weight_ahead = nullptr;
 };
 
 // The round's logprob gather outputs for a [width, batch] round: I32 and FP32 [kLogprobTopK,
