@@ -130,13 +130,29 @@ same card in any build that runs it on the same tier. `DeviceContext` admits ran
 compute capabilities when each runs the build's code (`docs/maintainer/pipeline-stages.md`).
 Compile time and binary size grow with the number of architectures.
 
-Objects carry machine code for every listed architecture and PTX for one: 89, or the newest listed
-architecture below it. The driver compiles that PTX at load time for a card outside the list, such
+Objects carry machine code for every listed architecture, with one exception. A card of `sm_89`
+runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel
+converts FP8 values: one instruction on `sm_89`, a software routine on `sm_86` that makes an FP8
+kernel up to eight times as long. A build that lists both 86 and 89 therefore compiles `sm_89` code
+only for the units that convert FP8 values: FP8 weights, NVFP4 scales, and the KV formats with FP8
+or NVFP4 planes (`ninfer_cuda_fp8_units` in `cmake/NinferTargets.cmake`, called by the targets'
+CMake files). `src/ops/common/fp8_device.cuh`, through which device code takes the vendor's FP8
+conversions, stops the compilation of any other unit of such a build. In release 2026-12-06.7,
+96 % of the kernels had identical `sm_86` and `sm_89` code, and an RTX 4090 that ran the `sm_86`
+images of every unit, the FP8 ones included, decoded Ternary Bonsai 2 27B within 0.4 % and
+Qwen4-35B-A3B within 0.5 % of its `sm_89` images. `sm_80` code does not replace `sm_86` code the
+same way: on an RTX 3090 it decoded 0.6-0.9 % slower and started answers 1.5-4.6 % later.
+
+With `NINFER_CUDA_PTX=ON`, the default, the objects also carry PTX for one architecture, the newest
+generated one below `120a`. The driver compiles it at load time for a card outside the list, such
 as a Hopper or data-center Blackwell card. `compute_120a` PTX would run only where the `sm_120a`
-code already runs, and older PTX only on cards that the newer PTX serves too. CMake therefore
-compiles `CMAKE_CUDA_ARCHITECTURES` as `<arch>-real` entries beside the one PTX architecture;
-`NINFER_ARCHITECTURES` keeps the listed names for `--version`, the refusal of an unsupported
-device and the portable launchers' `architectures.txt`.
+code already runs, and older PTX only on cards that the newer PTX serves too. The release packages
+are built with `NINFER_CUDA_PTX=OFF`: their launchers admit only the cards that `architectures.txt`
+lists, and PTX was a quarter of their device code.
+
+`CMAKE_CUDA_ARCHITECTURES` holds the generated set, `<arch>-real` entries beside the one PTX
+architecture; `NINFER_ARCHITECTURES` keeps the listed names for `--version`, the refusal of an
+unsupported device and the portable launchers' `architectures.txt`.
 
 In a build of several architectures, a route family whose kernels only one tier launches compiles
 for that tier alone, without PTX (`ninfer_ops_route_family` in `src/ops/CMakeLists.txt`): the FP8
@@ -150,26 +166,17 @@ instantiations, and the runtime may then look a kernel up in the module that has
 architectures, so under CUDA 12 (the Volta family) a kernel template that such a unit instantiates
 must not be launched on another tier's card from any other unit.
 
-`NINFER_CUDA_PRUNE_PTX=ON` runs NVIDIA `nvprune` on CUDA static archives before host linking.
-It retains all configured SASS targets and host code, and removes PTX. Object-cache entries remain
-unmodified. Windows release builds enable it to reduce image size; local and Linux builds default
-to OFF and keep the one PTX architecture described above. A pruned build needs a GPU compatible with one of its SASS images, with no PTX fallback
-for other targets.
-
-Windows releases also enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
+Windows releases enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
 and the INT8-family small-T attention units use a shared library, `ninfer_kernels`, with the same
 architecture set, while the other components remain static. The Windows loader refuses a PE image
-whose `SizeOfImage` exceeds `0x77000000` (1904 MiB), below the linker's 2 GiB; the attention
-units hold more than half of the device code, so the split keeps both the runtime DLL and the
-kernel DLL within that limit. The DLL composition lives at the end of `src/ops/CMakeLists.txt`.
+whose `SizeOfImage` exceeds `0x77000000` (1904 MiB), below the linker's 2 GiB; the split keeps
+both the runtime DLL and the kernel DLL within that limit. The DLL composition lives at the end of `src/ops/CMakeLists.txt`.
 The GGML bridge exposes functions and plain values; it imports no mutable globals or virtual
-tables. CMake exports those functions and stages the DLL beside consumers. The GGML objects are
-not passed to `nvprune`, which accepts static archives and relocatable objects, so they retain
-PTX. Their compilation uses an object library with the static build's target name and flags; the
-DLL target links those objects. DLL export definitions therefore do not affect the CUDA
-compilation target.
-The attention units form the static archive `ninfer_small_t_i8`, pruned like the other archives
-and linked whole into the DLL (`ninfer_export_archive_instantiations` in
+tables. CMake exports those functions and stages the DLL beside consumers. Their compilation uses
+an object library with the static build's target name and flags; the DLL target links those
+objects. DLL export definitions therefore do not affect the CUDA compilation target.
+The attention units form the static archive `ninfer_small_t_i8`, linked whole into the DLL
+(`ninfer_export_archive_instantiations` in
 `cmake/NinferTargets.cmake`). `dumpbin` lists the archive's public symbols, and a
 module-definition file names only the explicit instantiations of `launch_small_t_i8_tiled`,
 `launch_small_t_i8_pipelined` and `launch_small_t_i8_sm70`, one per unit; CMake merges it into the
@@ -206,7 +213,7 @@ The default configuration is Release. Ninja links and archives share the single-
 | `NINFER_BUILD_APPS` | ON | CLI, HTTP server, perplexity evaluator and `ninfer-calibrate` |
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `NINFER_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
-| `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS |
+| `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS; with `NINFER_CUDA_PTX=OFF` on Linux, cuBLAS's device code for the listed architectures only (`nvprune`) |
 
 The opt-in kernel, build and platform options (`NINFER_SM120_NATIVE`, `NINFER_PDL`,
 `NINFER_MULTICALL`, the SFU and Windows options, and the rest) are listed in the

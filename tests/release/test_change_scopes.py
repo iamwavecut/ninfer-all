@@ -36,6 +36,30 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertTrue(result['native'])
                 self.assertTrue(result['changed'])
 
+    def test_object_jobs_follow_the_include_graph(self):
+        includes = [('src/ops/a/kernel.cu', 'ops/a/kernel.cuh'), ('src/ops/a/kernel.cuh', '../common/shape.h'),
+                    ('src/serving/server.cpp', 'serving/server.h'), ('src/serving/server.h', 'ninfer/engine.h')]
+        for paths, needed in [
+                (['src/serving/server.cpp'], False), (['include/ninfer/engine.h'], False),
+                (['src/runtime/engine/device_profiles.json', 'scripts/run.sh', 'docs/guide.md'], False),
+                (['src/ops/common/shape.h'], True), (['src/ops/a/kernel.cu'], True),
+                (['src/ops/a/new.cuh'], True), (['src/ops/a/sources.cmake'], True),
+                (['cmake/runtime_dispatch.cpp.in'], True), (['CMakeLists.txt'], True),
+                (['third_party/ggml-quants/a.h'], True)]:
+            with self.subTest(paths=paths):
+                self.assertEqual(SCOPES.needs_object_jobs(paths, includes), needed)
+
+    def test_many_host_units_need_object_jobs(self):
+        count = SCOPES.PACKAGE_HOST_UNITS
+        includes = [(f'src/serving/{index}.cpp', 'ninfer/engine.h') for index in range(count + 1)]
+        self.assertTrue(SCOPES.needs_object_jobs(['include/ninfer/engine.h'], includes))
+        self.assertFalse(SCOPES.needs_object_jobs(['include/ninfer/engine.h'], includes[:count]))
+
+    def test_repository_include_graph_reaches_cuda_units(self):
+        includes = list(SCOPES.include_lines())
+        self.assertTrue(SCOPES.needs_object_jobs(['src/ops/common/device_route.h'], includes))
+        self.assertFalse(SCOPES.needs_object_jobs(['apps/launcher/selection.h'], includes))
+
     def test_tests_and_python_tools_do_not_repackage_native(self):
         for path in ['tests/test_sampling.cpp', 'tests/fixtures/media/vp9.mkv']:
             with self.subTest(path=path):

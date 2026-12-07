@@ -158,20 +158,33 @@ endif()
 if(NINFER_ARCH_BLACKWELL)
   add_compile_definitions(NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
 endif()
-# Every listed architecture gets its machine code, and the objects carry PTX for one architecture
-# only: 89, or the newest listed below it, whose PTX the driver compiles at load time for a card
-# outside the list (a Hopper or data-center Blackwell card, say). compute_120a PTX runs only on a
-# card that already has the sm_120a code, and older PTX only on cards that newer PTX serves too, so
-# leaving it out costs no card and spares nvcc its embedding. NINFER_ARCHITECTURES keeps the listed
-# names for the build's own records; CMAKE_CUDA_ARCHITECTURES from here on is the generated set.
+# The driver compiles embedded PTX at load time for a card that no listed architecture covers (a
+# Hopper or data-center Blackwell card, say). The objects carry it for one architecture: the newest
+# generated one below 120a, whose PTX every newer card accepts. compute_120a PTX runs only on a card
+# that already has the sm_120a code. The release packages admit only the cards they list
+# (apps/launcher), so they are built without PTX, a quarter of their device code.
+option(NINFER_CUDA_PTX "Embed PTX, which the driver compiles for a card outside the listed architectures" ON)
+# NINFER_ARCHITECTURES keeps the listed names for the build's own records; CMAKE_CUDA_ARCHITECTURES
+# from here on is the generated set: machine code for every listed architecture, with one exception.
+# A card of sm_89 runs sm_86 code, and the compiler emits the same instructions for both except
+# where a kernel converts FP8 values, which sm_89 does in one instruction. A build that lists both
+# therefore compiles sm_89 code only for the units that do so (ninfer_cuda_fp8_units,
+# cmake/NinferTargets.cmake); ops/common/fp8_device.cuh refuses any other unit.
 set(NINFER_ARCHITECTURES ${_ninfer_architectures})
+set(NINFER_SM86_SERVES_SM89 OFF)
+if("86" IN_LIST _ninfer_architectures AND "89" IN_LIST _ninfer_architectures)
+  set(NINFER_SM86_SERVES_SM89 ON)
+  list(REMOVE_ITEM _ninfer_architectures 89)
+endif()
 set(_ninfer_ptx_architecture "")
-foreach(_ninfer_architecture IN ITEMS 89 86 80 75 70)
-  if(_ninfer_architecture IN_LIST _ninfer_architectures)
-    set(_ninfer_ptx_architecture ${_ninfer_architecture})
-    break()
-  endif()
-endforeach()
+if(NINFER_CUDA_PTX)
+  foreach(_ninfer_architecture IN ITEMS 89 86 80 75 70)
+    if(_ninfer_architecture IN_LIST _ninfer_architectures)
+      set(_ninfer_ptx_architecture ${_ninfer_architecture})
+      break()
+    endif()
+  endforeach()
+endif()
 set(CMAKE_CUDA_ARCHITECTURES "")
 foreach(_ninfer_architecture IN LISTS _ninfer_architectures)
   if(_ninfer_architecture STREQUAL _ninfer_ptx_architecture)
@@ -237,8 +250,6 @@ if(NOT NINFER_NVCC_SPLIT_COMPILE STREQUAL "")
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--split-compile=${NINFER_NVCC_SPLIT_COMPILE}>)
 endif()
 option(NINFER_PTXAS_VERBOSE "Print each kernel's registers and local-memory spills (-Xptxas=-v)" OFF)
-option(NINFER_CUDA_PRUNE_PTX
-       "Remove PTX from CUDA archives while retaining every configured machine-code image" OFF)
 option(NINFER_WINDOWS_KERNEL_DLL
        "Link the GGML and INT8 small-T attention kernels as a Windows DLL to keep every multi-architecture PE image within what the Windows loader maps" OFF)
 if(NINFER_WINDOWS_KERNEL_DLL AND NOT WIN32)

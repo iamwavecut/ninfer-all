@@ -147,10 +147,9 @@ int i8_partial_ctas_per_sm(std::int32_t tokens, std::int32_t window, KvCacheStor
         return ctas;
     }
 #endif
-    if (const int routed =
-            small_t_i8_routed_ctas_per_sm(Geometry::ModelQHeads, storage, tokens, window);
-        routed > 0) {
-        return routed;
+    if (const auto routed = small_t_i8_routed_tier(Geometry::GroupSize, Geometry::ModelQHeads,
+                                                   storage, tokens, window)) {
+        return small_t_i8_tier_shape(*routed).ctas_per_sm;
     }
     if (tokens >= 6) { return window > 8198 ? 2 : 1; }
     if (tokens == 5) { return window > (Geometry::GroupSize == 6 ? 1029 : 4096) ? 2 : 1; }

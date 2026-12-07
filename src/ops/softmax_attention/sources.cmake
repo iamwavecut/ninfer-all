@@ -29,23 +29,24 @@ target_sources(ninfer_ops PRIVATE
 # kernel compiles only its units, and the units compile in parallel. BF16, bf16p, FP8, NVFP4 and
 # K8V4 have one unit per geometry and input, over every query width. The INT8 family has one per
 # tier, query width, geometry and input: the host router picks a tier per launch, and the tiers
-# built for a launch's 16-row Q tiles are those of small_t_i8_tier_built() (int8/small_t_tier.h); a
-# unit asserts that its tier is one, and the router names each one, so a list below that differs
-# fails to compile or to link. Volta's kernels have units of their own, compiled for sm_70 alone in
-# a build of several architectures: only a Volta card launches them, so the other images would hold
-# only code no launch reaches. CUDA 12 merges the host stubs of identical template instantiations
-# across units: those units instantiate no kernel template that any other unit does. The INT8-family
-# units carry more than half of the release's device code; Windows kernel-DLL builds link them into
-# the kernel DLL (src/ops/CMakeLists.txt) so that no PE image passes what the Windows loader maps.
-# There they form an archive of their own, pruned like the others, and the DLL exports only their
-# launch instantiations.
-set(_ninfer_small_t_i8_rows1
-  W2C4K32 W4C2K32 W8C2K32 W16C1K32 W2C2K32Q W4C2K32Q W4C2K32E W8C2K32E W16C1K32E W4C2K32QE)
-set(_ninfer_small_t_i8_rows2
-  W4C2K32 W8C2K32 W16C1K32 W32C1K32 W4C2K32Q W8C2K32Q W4C2K32E W8C2K32E W16C1K32E W4C2K32QE
-  W8C2K32QE)
-set(_ninfer_small_t_i8_rows3
+# built for a geometry and a launch's 16-row Q tiles are those of small_t_i8_tier_built()
+# (int8/small_t_tier.h); a unit asserts that its tier is one, and the router names each one, so a
+# list below that differs fails to compile or to link. Volta's kernels have units of their own,
+# compiled for sm_70 alone in a build of several architectures: only a Volta card launches them, so
+# the other images would hold only code no launch reaches. CUDA 12 merges the host stubs of
+# identical template instantiations across units: those units instantiate no kernel template that
+# any other unit does. Windows kernel-DLL builds link the INT8-family units into the kernel DLL
+# (src/ops/CMakeLists.txt) so that no PE image passes what the Windows loader maps. There they form
+# an archive of their own, and the DLL exports only their launch instantiations.
+set(_ninfer_small_t_i8_h24_rows1
+  W4C2K32 W8C2K32 W16C1K32 W2C2K32Q W4C2K32Q W4C2K32E W8C2K32E W16C1K32E W4C2K32QE)
+set(_ninfer_small_t_i8_h24_rows2
+  W4C2K32 W8C2K32 W16C1K32 W32C1K32 W4C2K32Q W8C2K32Q W4C2K32E W16C1K32E W4C2K32QE W8C2K32QE)
+set(_ninfer_small_t_i8_h24_rows3
   W6C2K32 W12C1K32 W12C1K64D W24C1K32 W6C2K32Q W12C1K32Q W6C2K32E W12C1K32E W6C2K32QE W12C1K32QE)
+set(_ninfer_small_t_i8_h16_rows1 W8C2K32)
+set(_ninfer_small_t_i8_h16_rows2 W8C2K32 W16C1K32)
+set(_ninfer_small_t_i8_h16_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
 set(_ninfer_small_t_i8_sources "")
 set(_ninfer_small_t_i8_sm70_sources "")
 set(_ninfer_causal_cache_sources "")
@@ -209,7 +210,8 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
       set(_ninfer_small_t_about
         "width ${_ninfer_small_t_width}, ${_ninfer_small_t_type}, ${_ninfer_small_t_input_type}")
       if(_ninfer_small_t_post_volta)
-        foreach(_ninfer_small_t_tier IN LISTS _ninfer_small_t_i8_rows${_ninfer_small_t_rows})
+        foreach(_ninfer_small_t_tier IN LISTS
+            _ninfer_small_t_i8_${_ninfer_small_t_geometry}_rows${_ninfer_small_t_rows})
           string(TOLOWER "${_ninfer_small_t_tier}" _ninfer_small_t_tier_name)
           _ninfer_causal_cache_unit(_ninfer_small_t_i8_sources
             "${_ninfer_small_t_prefix}_${_ninfer_small_t_tier_name}" int8/small_t_tiled.cuh
@@ -218,10 +220,12 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
             "${_ninfer_small_t_i8_parameters}"
             "tier ${_ninfer_small_t_tier}, ${_ninfer_small_t_about}")
         endforeach()
-        _ninfer_causal_cache_unit(_ninfer_small_t_i8_sources "${_ninfer_small_t_prefix}_pipelined"
-          int8/small_t_pipelined_launch.cuh launch_small_t_i8_pipelined "${_ninfer_small_t_shape}"
-          "${_ninfer_small_t_i8_parameters}"
-          "the pipelined kernel, ${_ninfer_small_t_about}")
+        if(_ninfer_small_t_geometry STREQUAL h24)
+          _ninfer_causal_cache_unit(_ninfer_small_t_i8_sources "${_ninfer_small_t_prefix}_pipelined"
+            int8/small_t_pipelined_launch.cuh launch_small_t_i8_pipelined "${_ninfer_small_t_shape}"
+            "${_ninfer_small_t_i8_parameters}"
+            "the pipelined kernel, ${_ninfer_small_t_about}")
+        endif()
       endif()
       if(NINFER_ARCH_VOLTA)
         _ninfer_causal_cache_unit(_ninfer_small_t_i8_sm70_sources "${_ninfer_small_t_prefix}_sm70"
