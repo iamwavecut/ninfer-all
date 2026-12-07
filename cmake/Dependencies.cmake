@@ -4,7 +4,8 @@ find_package(Threads REQUIRED)
 # Windows links the static CUDA runtime so shipped binaries do not depend on a cudart DLL.
 # NINFER_STATIC_CUDA_LIBS links the CUDA runtime and cuBLAS statically on every platform. A Linux
 # build without PTX links copies of cuBLAS's archives that hold device code for its cards alone:
-# nvprune leaves out the PTX and the Hopper and data-center Blackwell code.
+# cublas_cards.py leaves out the objects that only Hopper or data-center Blackwell cards use, and
+# nvprune removes the PTX and those cards' code from the rest.
 if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER_CUDA_PTX)
   # A cuBLAS kernel without an image of a card's own architecture runs an older one of its major
   # version, so those stay too.
@@ -25,19 +26,33 @@ if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER
   endforeach()
   get_filename_component(_ninfer_cuda_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
   find_program(NINFER_NVPRUNE nvprune HINTS "${_ninfer_cuda_bin}" REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(_ninfer_cublas_dir "${CMAKE_BINARY_DIR}/third_party/cublas")
+  string(REGEX REPLACE "a(;|$)" "\\1" _ninfer_cublas_cards "${NINFER_ARCHITECTURES}")
+  list(JOIN _ninfer_cublas_cards "," _ninfer_cublas_cards)
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/cublas_cards.py"
+            --cards "${_ninfer_cublas_cards}" --source "${_ninfer_cublas_dir}/absent_kernels.c"
+            --output "${_ninfer_cublas_dir}/cards"
+            "${CUDA_cublas_static_LIBRARY}" "${CUDA_cublasLt_static_LIBRARY}"
+    COMMAND_ERROR_IS_FATAL ANY)
   set(_ninfer_cublas_archives "")
   foreach(_ninfer_library IN ITEMS cublas cublasLt)
-    set(_ninfer_archive "${CMAKE_BINARY_DIR}/third_party/cublas/lib${_ninfer_library}_static.a")
-    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/third_party/cublas")
+    set(_ninfer_archive "${_ninfer_cublas_dir}/lib${_ninfer_library}_static.a")
+    get_filename_component(_ninfer_input "${CUDA_${_ninfer_library}_static_LIBRARY}" NAME)
     execute_process(
       COMMAND "${NINFER_NVPRUNE}" ${_ninfer_cublas_code} -o "${_ninfer_archive}"
-              "${CUDA_${_ninfer_library}_static_LIBRARY}"
+              "${_ninfer_cublas_dir}/cards/${_ninfer_input}"
       COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${CMAKE_RANLIB}" "${_ninfer_archive}" COMMAND_ERROR_IS_FATAL ANY)
     list(APPEND _ninfer_cublas_archives "${_ninfer_archive}")
   endforeach()
+  file(REMOVE_RECURSE "${_ninfer_cublas_dir}/cards")
+  add_library(ninfer_cublas_absent STATIC "${_ninfer_cublas_dir}/absent_kernels.c")
+  set_target_properties(ninfer_cublas_absent PROPERTIES POSITION_INDEPENDENT_CODE ON)
   add_library(ninfer_cublas INTERFACE)
   target_link_libraries(ninfer_cublas INTERFACE
-    ${_ninfer_cublas_archives} CUDA::culibos CUDA::cudart_static)
+    ${_ninfer_cublas_archives} ninfer_cublas_absent CUDA::culibos CUDA::cudart_static)
   set(NINFER_CUDART_TARGET CUDA::cudart_static)
   set(NINFER_CUBLAS_TARGET ninfer_cublas)
 elseif(NINFER_STATIC_CUDA_LIBS)
