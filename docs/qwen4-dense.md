@@ -178,7 +178,9 @@ On one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, CUDA 13.4.3,
 64-layer checkpoint without PLE decoded [Qwen4-35B-A3B's two-turn chat](qwen4-35b-a3b.md#speed-on-an-rtx-5090)
 at 77.6 and 77.4 tok/s without drafts, against 74.1 and 74.0 before the Flash-Next executor's
 dependent launches, and at 57.3 and 57.2 against 55.2 and 55.2 with `--spec mtp --draft-tokens 2`
-(0 of 508 drafts accepted), the same tokens in each pair.
+(0 of 508 drafts accepted), the same tokens in each pair. A dense model reads no weights ahead
+([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): its MLP streams rows the whole layer
+long, and with the lanes this checkpoint decoded at 69.4 tok/s on the card against 76.8 without.
 
 Random weights do not check what a trained model does. The MTP block's drafts are not accepted (0
 of 762), so `--spec mtp` decodes slower here (21.4 tok/s). The model emits no end-of-sequence token,

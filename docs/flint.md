@@ -57,7 +57,22 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
   of its L2 holds, none below two. The reads change no value. Greedy decode on an RTX 5090 went from
   400.9-401.1 to 412.1-412.3 tok/s with the same tokens; reading 3, 5 or 6 experts ran 409.9, 411.6
-  and 410.0 tok/s against 412.2 for four.
+  and 410.0 tok/s against 412.2 for four. Where the weight read-ahead of the next item runs, it
+  takes this guess's place.
+- **Weight read-ahead.** With the experts on one GPU, a narrow decode or verification call reads
+  each block's weights into L2 ahead of the kernels that take them, on two lanes beside the call's
+  stream ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): at a block's start its output
+  projection, shared expert and router, then the next block's QKV rows, as far as the L2 cache
+  holds them. A Blackwell card launches in calls of up to eight rows and an earlier card in calls
+  of one or two; a card whose L2 cache is under 16 MiB launches none. The reads change no value.
+  On an RTX 5090 (2026-12-07) the two turns of a chat went from 429.7 / 419.1 to 460.2 / 450.2
+  tok/s without drafts and from 446.7 / 424.6 to 478.1 / 456.6 with lookup drafts, and 1, 2, 4 and
+  8 requests without drafts from 427.8, 659.3, 993.4 and 1,337.4 to 457.4, 728.9, 1,044.6 and
+  1,380.3, with the same tokens. One request gained 7.2-7.5% in each KV format (`fp16` 429.7 to
+  460.6 tok/s, `int8` 425.2 to 456.4, `rk8v4` 424.9 to 455.9, `rk4v4` 420.1 to 451.5). With the
+  expert guess beside the lanes one request ran 449.7 / 441.0. A 24 GB card keeps the experts in
+  host memory and launches none: an RTX 4090 decoded at 216.5 / 212.4 tok/s before and 216.8 /
+  211.8 now.
 - **Router clears the expert sums.** The decode call's router kernel, whose last block selects the
   routes, also zeroes the block's fixed-point expert sums, so the graph has no memset node per MoE
   block. Greedy decode on an RTX 5090 went from 411.7-411.9 to 421.9 tok/s with the same tokens.
