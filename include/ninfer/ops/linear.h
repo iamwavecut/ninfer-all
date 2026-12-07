@@ -137,19 +137,25 @@ struct LinearInto {
  * @details Every `out` receives the bytes that `linear(x, *weight, *out, policy, workspace,
  * stream)` writes, under the same requirements on each problem. The BF16 problems whose own call
  * runs the runtime-shape route's GEMV form (no registered shape, T up to 16, K a multiple of 8, a
- * BF16 `out`) share one launch, four at a time, and every row runs that form's arithmetic. The GGUF
- * problems without an input gather (off the sm_70 routes) of one block type, whose rows are all
- * whole 128-row tiles or all not, quantize x once together and share the vector kernel's launches;
- * every other problem takes a call of its own. The outputs must not overlap each other, `x` or any
- * weight plane. `workspace` is sized for the largest problem's linear_workspace_capacity_bytes().
+ * BF16 `out`) share one launch, four at a time, and every row runs that form's arithmetic; so do
+ * the Q8 problems of the rows route with a BF16 `out` and those of the tile route with outputs of
+ * one type. The GGUF problems without an input gather (off the sm_70 routes) of one block type,
+ * whose rows are all whole 128-row tiles or all not, quantize x once together and share the vector
+ * kernel's launches; every other problem takes a call of its own. The outputs must not overlap each
+ * other, `x` or any weight plane. `workspace` is sized for the largest problem's
+ * linear_workspace_capacity_bytes().
  */
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream);
 
-// Whether one call of up to `columns` columns of `w` reads the weight once and gives every column
-// the bytes of a call of that column alone, into a BF16 or an FP32 `out`: the Q8 rows route on the
-// calling thread's device and BF16's runtime-shape GEMV form. A caller with that many one-column
-// inputs then does better with one call of them.
+// Whether one call of up to `columns` columns of `w`, into a BF16 or an FP32 `out`, reads the
+// weight once instead of once a column: the Q8 rows and tile routes on the calling thread's device
+// and BF16's runtime-shape GEMV form. A caller with that many one-column inputs then does better
+// with one call of them.
+[[nodiscard]] bool linear_columns_together(const Weight& w, std::int32_t columns);
+
+// Whether such a call also gives every column the bytes of a call of that column alone: not the Q8
+// tile route, which Blackwell takes from five columns on.
 [[nodiscard]] bool linear_columns_alone(const Weight& w, std::int32_t columns);
 
 // Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and

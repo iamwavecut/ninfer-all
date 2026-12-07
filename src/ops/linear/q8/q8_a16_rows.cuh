@@ -33,10 +33,10 @@ struct Q8A16RowsSchedule {
     // Phases of a row's codes a thread keeps in flight: this many before the wait, and each one's
     // successor as it is consumed.
     static constexpr int kAhead = Ahead;
-    // Columns one launch takes; a wider call runs as several. A lane takes them kColumnChunk at a
-    // time against the codes it holds, so a launch reads the weights once whatever its width.
+    // Columns one launch takes; a wider call runs as several. Past kWideColumns a lane takes half
+    // of its inputs at a time, for the registers.
     static constexpr int kMaxTokens   = 8;
-    static constexpr int kColumnChunk = 4;
+    static constexpr int kWideColumns = 4;
 };
 
 // A row's two scale bytes (zero-extended), issued where the load is written, as
@@ -51,28 +51,35 @@ __device__ __forceinline__ unsigned q8_rows_load_scale(const void* pointer) {
 #endif
 }
 
-// The sixteen codes of a 16-byte vector as FP32, exact.
-__device__ __forceinline__ void q8_rows_decode(const uint4& codes, float (&w)[16]) {
+// N codes of a 16-byte vector from code `from` on as FP32, exact: the code plus 128 as the low
+// byte of 2^23's significand, then one subtraction, both at the full rate (a conversion from INT8
+// issues at a quarter of it).
+template <int N>
+__device__ __forceinline__ void q8_rows_decode(const uint4& codes, int from, float (&w)[N]) {
     const unsigned words[4] = {codes.x, codes.y, codes.z, codes.w};
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        w[i] = static_cast<float>(static_cast<std::int8_t>(words[i >> 2] >> ((i & 3) * 8)));
+    for (int i = 0; i < N; i += 4) {
+        const unsigned biased = words[(from + i) >> 2] ^ 0x80808080u;
+        w[i]     = __uint_as_float(__byte_perm(biased, 0x4B000000u, 0x7660)) - 8388736.0f;
+        w[i + 1] = __uint_as_float(__byte_perm(biased, 0x4B000000u, 0x7661)) - 8388736.0f;
+        w[i + 2] = __uint_as_float(__byte_perm(biased, 0x4B000000u, 0x7662)) - 8388736.0f;
+        w[i + 3] = __uint_as_float(__byte_perm(biased, 0x4B000000u, 0x7663)) - 8388736.0f;
     }
 }
 
-// T columns from `token_begin` on, all of them live; k is a multiple of 32. FullRows: the rows
-// fill every warp of the grid.
+// Block `block` of one matrix: T columns from `token_begin` on, all of them live; k is a multiple
+// of 32. FullRows: the rows fill every warp of the matrix's blocks.
 template <class Schedule, int T, bool FullRows, class Output, class Epilogue>
-__global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_rows_kernel(
-    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
-    int padded_k, int token_begin) {
+__device__ __forceinline__ void q8_a16_rows_block(const __nv_bfloat16* x, const std::uint8_t* codes,
+                                                  const std::uint8_t* scales, const Output& output,
+                                                  const Epilogue& epilogue, int block, int rows,
+                                                  int k, int padded_k, int token_begin) {
     constexpr int R = Schedule::kRowsPerWarp;
     constexpr int L = Schedule::kLaneK;
     static_assert(T > 0 && T <= Schedule::kMaxTokens && L == 16);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int row0 = (static_cast<int>(blockIdx.x) * Schedule::kRowWarps + warp) * R;
+    const int row0 = (block * Schedule::kRowWarps + warp) * R;
     if constexpr (!FullRows) {
         if (row0 >= rows) return;
     }
@@ -122,40 +129,46 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             if (phase + A < phases) { load(phase + A, flight[i]); }
             const int kk = phase * Schedule::kPhaseK;
             if (kk + lane_k >= k) { continue; }
+            // Every column of `kAt` inputs at a time: the codes are decoded once, whatever T is.
+            constexpr int kAt = T > Schedule::kWideColumns ? L / 2 : L;
+            float low[R][T];
 #pragma unroll
-            for (int first = 0; first < T; first += Schedule::kColumnChunk) {
-                constexpr int C = Schedule::kColumnChunk;
-                float xv[C][L];
+            for (int from = 0; from < L; from += kAt) {
+                float xv[T][kAt];
 #pragma unroll
-                for (int c = 0; c < C; ++c) {
-                    if (first + c >= T) { break; }
-                    const auto* p  = xs + static_cast<std::int64_t>(first + c) * k + kk;
-                    const uint4 lo = load_vec<uint4>(p);
-                    const uint4 hi = load_vec<uint4>(p + 8);
-                    const unsigned words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                for (int c = 0; c < T; ++c) {
+                    const auto* p = xs + static_cast<std::int64_t>(c) * k + kk + from;
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const float2 pair = bf16x2_bits_to_float2(words[e]);
-                        xv[c][2 * e]      = pair.x;
-                        xv[c][2 * e + 1]  = pair.y;
+                    for (int v = 0; v < kAt; v += 8) {
+                        const uint4 bits        = load_vec<uint4>(p + v);
+                        const unsigned words[4] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const float2 pair    = bf16x2_bits_to_float2(words[e]);
+                            xv[c][v + 2 * e]     = pair.x;
+                            xv[c][v + 2 * e + 1] = pair.y;
+                        }
                     }
                 }
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    float w[L];
-                    q8_rows_decode(now.codes[r], w);
-                    const float scale = __half2float(__ushort_as_half(
-                        static_cast<unsigned short>(now.scales[r])));
+                    float w[kAt];
+                    q8_rows_decode(now.codes[r], from, w);
+                    const float scale =
+                        __half2float(__ushort_as_half(static_cast<unsigned short>(now.scales[r])));
 #pragma unroll
-                    for (int c = 0; c < C; ++c) {
-                        if (first + c >= T) { break; }
-                        float lo = 0.0f, hi = 0.0f;
+                    for (int c = 0; c < T; ++c) {
 #pragma unroll
-                        for (int e = 0; e < 8; ++e) {
-                            lo = fmaf(w[e], xv[c][e], lo);
-                            hi = fmaf(w[8 + e], xv[c][8 + e], hi);
+                        for (int v = 0; v < kAt; v += 8) {
+                            float sum = 0.0f;
+#pragma unroll
+                            for (int e = 0; e < 8; ++e) { sum = fmaf(w[v + e], xv[c][v + e], sum); }
+                            if (from + v == 0) {
+                                low[r][c] = sum;
+                            } else {
+                                acc[r][c] = fmaf(low[r][c] + sum, scale, acc[r][c]);
+                            }
                         }
-                        acc[r][first + c] = fmaf(lo + hi, scale, acc[r][first + c]);
                     }
                 }
             }
@@ -170,6 +183,69 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             linear_finish_row(output, epilogue, row0 + r, token_begin, sums, T);
         }
     }
+}
+
+template <class Schedule, int T, bool FullRows, class Output, class Epilogue>
+__global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_rows_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
+    int padded_k, int token_begin) {
+    q8_a16_rows_block<Schedule, T, FullRows>(x, codes, scales, output, epilogue,
+                                             static_cast<int>(blockIdx.x), rows, k, padded_k,
+                                             token_begin);
+}
+
+// Up to kQ8RowsTogether matrices of one x in one launch: matrix i takes the blocks from
+// first_block[i] on, and each runs q8_a16_rows_block as a launch of its own runs it.
+inline constexpr int kQ8RowsTogether = 4;
+
+struct Q8RowsProducts {
+    const std::uint8_t* codes[kQ8RowsTogether];
+    const std::uint8_t* scales[kQ8RowsTogether];
+    void* out[kQ8RowsTogether];
+    int rows[kQ8RowsTogether];
+    int first_block[kQ8RowsTogether];
+    int count;
+};
+
+template <class Schedule, int T>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_rows_together_kernel(
+    const __nv_bfloat16* __restrict__ x, const Q8RowsProducts products, int k, int padded_k) {
+    // Read at compile-time indices, as bf16_general_gemv_together_kernel reads its products.
+    const int block            = static_cast<int>(blockIdx.x);
+    const std::uint8_t* codes  = products.codes[0];
+    const std::uint8_t* scales = products.scales[0];
+    __nv_bfloat16* out         = static_cast<__nv_bfloat16*>(products.out[0]);
+    int rows                   = products.rows[0];
+    int first_block            = products.first_block[0];
+#pragma unroll
+    for (int i = 1; i < kQ8RowsTogether; ++i) {
+        if (i < products.count && block >= products.first_block[i]) {
+            codes       = products.codes[i];
+            scales      = products.scales[i];
+            out         = static_cast<__nv_bfloat16*>(products.out[i]);
+            rows        = products.rows[i];
+            first_block = products.first_block[i];
+        }
+    }
+    q8_a16_rows_block<Schedule, T, false>(x, codes, scales, LinearBf16Output{out, rows},
+                                          LinearIdentityEpilogue{}, block - first_block, rows, k,
+                                          padded_k, 0);
+}
+
+template <class Schedule, int T = 1>
+void launch_q8_a16_rows_together(const __nv_bfloat16* x, const Q8RowsProducts& products, int blocks,
+                                 int k, int padded_k, int tokens, cudaStream_t stream) {
+    if constexpr (T < Schedule::kMaxTokens) {
+        if (tokens != T) {
+            return launch_q8_a16_rows_together<Schedule, T + 1>(x, products, blocks, k, padded_k,
+                                                                tokens, stream);
+        }
+    }
+    pdl::launch_arch(dim3(static_cast<unsigned>(blocks)), dim3(Schedule::kThreads), 0, stream,
+                     q8_a16_rows_together_kernel<Schedule, T>, x, products, k, padded_k);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <class Schedule, int T, class Output, class Epilogue>

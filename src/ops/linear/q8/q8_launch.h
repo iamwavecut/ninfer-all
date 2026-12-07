@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops::detail {
 
@@ -49,6 +50,22 @@ void launch_q8_a16_simt_r4_t4_w2_g16_s2(const Tensor&, const Weight&, Tensor&, c
 inline constexpr std::int32_t kQ8RowsColumns = 8;
 [[nodiscard]] bool q8_rows_supported(const Weight&);
 void launch_q8_a16_rows_w4_r4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+
+// Products of one x of up to kQ8RowsColumns columns with results of one type (BF16 for the rows
+// kernel) and equal padded widths: every four share a launch, each with the bytes of a launch of
+// its own.
+struct Q8RowsProduct {
+    const Weight* weight = nullptr;
+    Tensor* out          = nullptr;
+};
+
+void launch_q8_a16_rows_together(const Tensor& x, std::span<const Q8RowsProduct> list,
+                                 cudaStream_t stream);
+
+// The same products on tensor cores (q8_a16_tile.cuh), K a multiple of 1024: the faster form from
+// kQ8TileColumns columns on. Its sums differ from the rows kernel's in their last bits.
+inline constexpr std::int32_t kQ8TileColumns = 5;
+void launch_q8_a16_tiles(const Tensor& x, std::span<const Q8RowsProduct> list, cudaStream_t stream);
 void launch_q8_a16_sliced_r16_t16_w8_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t16_w4_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t32_w4_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
