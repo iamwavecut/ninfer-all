@@ -236,10 +236,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Reserve archive space
+      - name: Reserve archive space when the disk is short
+        # Deleting the runner's preinstalled toolchains takes a minute and a half.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          avail=$(df -B1 --output=avail . | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
       - uses: actions/download-artifact@v8
         with:
           pattern: native-linux-cuda-*
@@ -290,10 +292,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Reserve archive space
+      - name: Reserve archive space when the disk is short
+        # Deleting the runner's preinstalled toolchains takes a minute and a half.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          avail=$(df -B1 --output=avail . | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
+          command -v 7z > /dev/null || { sudo apt-get update && sudo apt-get install -y p7zip-full; }
       - uses: actions/download-artifact@v8
         with:
           pattern: native-windows-cuda-*
