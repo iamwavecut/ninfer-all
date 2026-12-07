@@ -16,6 +16,9 @@ namespace ninfer::ops::detail {
 // multiple of 8, x and the weight 16-byte aligned.
 [[nodiscard]] bool bf16_general_vector(const Tensor& x, const Weight& weight);
 
+// Whether the route runs every width 1..columns of `weight` in that form given an aligned x.
+[[nodiscard]] bool bf16_general_vector_columns(const Weight& weight, std::int32_t columns);
+
 // A BF16 weight and its contiguous BF16 [N,T] output.
 struct Bf16VectorProduct {
     const Weight* weight = nullptr;

@@ -139,6 +139,11 @@ bool bf16_general_vector(const Tensor& x, const Weight& weight) {
            aligned16(x.data) && aligned16(weight.qdata);
 }
 
+bool bf16_general_vector_columns(const Weight& weight, std::int32_t columns) {
+    return columns < kCublasMinTokens && columns <= kGemvMaxTokens && weight.k % 8 == 0 &&
+           aligned16(weight.qdata);
+}
+
 void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorProduct> products,
                                   cudaStream_t stream) {
     for (const Bf16VectorProduct& product : products) {
