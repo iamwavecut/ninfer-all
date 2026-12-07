@@ -8,6 +8,7 @@
 #include "core/arena.h"
 #include "core/device_launch.h"
 #include "ninfer/ops/hyper_connection.h"
+#include "ops/common/device_route.h"
 #include "ops/op_tester.h"
 
 #include <cuda_fp16.h>
@@ -497,6 +498,23 @@ int main() {
     failures += run_case(5, true, true, 6603u, true, false, true, true, true);
     failures += run_expand(1, false, 6700u);
     failures += run_expand(9, true, 6701u);
+    // The narrow launches an sm_90+ card's route profile may name in place of the cluster pair, per
+    // matrix format and geometry (an older card runs them above): separate and fused, under graphs
+    // and eagerly.
+    for (const int hidden : {2048, 2560, 5120}) {
+        use_geometry(hidden, hidden / 8);
+        for (const bool q8 : {false, true}) {
+            const ops::DeviceRouteForce narrow(std::string("hyper_connection/") +
+                                                   (q8 ? "q8_0/" : "bf16/") + std::to_string(hidden),
+                                               "narrow");
+            for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8}) {
+                const std::uint32_t seed = 7000u + hidden + 10u * tokens + (q8 ? 1u : 0u);
+                failures += run_case(tokens, true, tokens % 3 == 0, seed, true, tokens % 2 == 1, q8);
+            }
+            failures += run_case(1, false, false, 7900u + hidden, false, false, q8);
+            failures += run_case(4, true, false, 7901u + hidden, false, false, q8);
+        }
+    }
     // Refusals: an unsupported geometry and an inject output without inject rows.
     bool refused = false;
     try {

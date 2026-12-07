@@ -16,9 +16,11 @@
 // checkpoint's own arithmetic keeps them, Q8_0 matrices rounded to BF16 first) and keep the four
 // inject rows on the FP32 GEMVs. On sm_90+ devices a call of up to eight tokens whose matrices
 // share a format takes two launches instead of the first three, the fused write included
-// (hc_cluster_down_kernel and hc_cluster_mix_kernel); its products keep FP32 operands and sum in
+// (hc_cluster_down_kernel and hc_cluster_mix_kernel), unless the device's route profile names the
+// `narrow` launches above for its width (read_key); its products keep FP32 operands and sum in
 // another order.
 #include "ninfer/ops/hyper_connection.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/direct_weight.cuh"
 
 #include "core/device_launch.h"
@@ -1396,6 +1398,11 @@ template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
     return layout.peak_bytes(1);
 }
 
+// The route profile key of an sm_90+ read of up to eight tokens (calibration/route_catalog.cpp).
+template <class G> std::string read_key(bool q8) {
+    return std::string("hyper_connection/") + (q8 ? "q8_0/" : "bf16/") + std::to_string(G::kHidden);
+}
+
 template <class G>
 void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
           const HyperConnectionWeights& weights, float eps, WorkspaceArena& workspace,
@@ -1477,7 +1484,8 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         return;
     }
     if (ninfer::pdl::arch_device() && q8(weights.down) == q8(weights.up) &&
-        (!has_inject || q8(weights.inject) == q8(weights.down))) {
+        (!has_inject || q8(weights.inject) == q8(weights.down)) &&
+        device_route_schedule(read_key<G>(q8(weights.down)), tokens) != "narrow") {
         const ClusterRead read{
             .stack    = static_cast<float*>(stack.data),
             .y        = y != nullptr ? y->data : nullptr,

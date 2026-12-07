@@ -1294,7 +1294,8 @@ decide how much of the drafts' gain is left. For one request on one GPU that hol
   over several thread blocks and merges their softmaxes, which also apply the output gate; its
   query and key norms, rotation and KV append are one launch; the indexer's chain runs beside the
   projections. The hyper-connection read is two launches of clusters of four blocks on Blackwell
-  cards and reads Q8_0 rows directly elsewhere. The recurrence's four row sums take six shuffles
+  cards, except at the widths where a card's [device profile](device-profiles.md#what-is-calibrated)
+  names the three launches of older cards, and reads Q8_0 rows directly elsewhere. The recurrence's four row sums take six shuffles
   instead of twenty, and a verification's records are written from the staged inputs. Q8 projections
   that read the same input run as one launch; from five columns on Blackwell cards take them on
   tensor cores.
