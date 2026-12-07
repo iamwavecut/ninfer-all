@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/executor.h"
+#include "models/qwen4_exp/streamed_kv_policy.h"
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
@@ -1584,8 +1585,7 @@ struct Executor::Impl {
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
         if (model.tensor_parallel() && stream_slots != 0) {
-            throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
-                                        "the devices (no --kv-resident)");
+            validate_tensor_streaming(config, options, device.size(), model.options().experts);
         }
         memory.ranks.resize(device.size());
         plan_span_chunks();
@@ -3250,10 +3250,8 @@ struct Executor::Impl {
     // at least what one decode, verification or MTP call reads at once, stay below max_context.
     void stream_kv(std::uint32_t resident) {
         const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
-        const std::uint32_t slots = std::max<std::uint32_t>(
-            (resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
-            std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
-        if (std::uint64_t(slots) * ops::kKvStreamPageTokens < options.max_context) {
+        const std::uint32_t slots = streamed_slots(resident, options.max_context, width);
+        if (slots != 0) {
             stream_slots = slots;
             stream_width = width;
         }
@@ -3316,7 +3314,7 @@ struct Executor::Impl {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
                 state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
-                                                            stream_slots));
+                                                            stream_slots, heads));
                 device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
             } else {
@@ -3344,17 +3342,24 @@ struct Executor::Impl {
     void allocate_staging() {
         if (stream_slots == 0) { return; }
         for (RankState& rank : ranks) {
-            const bool attention =
-                std::any_of(layers.begin(), layers.end(), [&](const LayerPlan& plan) {
-                    return plan.qsa && plan.rank == rank.rank;
-                }) ||
-                (mtp && rank.rank == model.head_rank());
-            if (!attention) { continue; }
+            // A TP rank owns its own QSA heads; the head rank may additionally
+            // execute the unsharded MTP attention. Size staging for its largest view.
+            std::uint32_t heads = 0;
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                const LayerPlan& plan = plan_of(rank.rank, i);
+                if (plan.qsa && (tensor() || plan.rank == rank.rank)) {
+                    heads = std::max(heads, static_cast<std::uint32_t>(plan.qsa->kv_heads));
+                }
+            }
+            if (mtp && rank.rank == model.head_rank()) {
+                heads = std::max(heads, static_cast<std::uint32_t>(mtp->layer.qsa->kv_heads));
+            }
+            if (heads == 0) { continue; }
             RankBinding bind(device, rank.rank);
             const auto planes = kv_planes();
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages));
+                rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages, heads));
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
         }
@@ -3364,7 +3369,13 @@ struct Executor::Impl {
     // positions before `first`, copied from its host copy unless the copy is still there from the
     // layer's previous chunk.
     void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
-        if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
+        // In TP reuse is only allowed for consecutive eager pieces of this pass.
+        // pass()/mtp_pass() clear the tag at their entry. Same rank, same stream,
+        // same layer state and exact frontier ensure the previous append is ordered.
+        if (rank.kv_staged == &state &&
+            (tensor() ? rank.kv_staged_end == first : rank.kv_staged_end >= first)) {
+            return;
+        }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         for (std::size_t i = 0; i < state.kv.size(); ++i) {
             const KvPlane& plane = state.kv[i];
@@ -4387,10 +4398,15 @@ struct Executor::Impl {
             if (state.map.table == nullptr) { return; }
             RankBinding bind(device, rank);
             ops::kv_stream_reset(state.map, ranks[rank].stream);
-            if (ranks[rank].kv_staged == &state) { ranks[rank].kv_staged = nullptr; }
+            if (ranks[rank].kv_staged == &state) {
+                ranks[rank].kv_staged = nullptr;
+                ranks[rank].kv_staged_end = 0;
+            }
         };
         for (std::size_t i = 0; i < layers.size(); ++i) {
-            forget(sequence.layers[i], layers[i].rank);
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, LayerState& state) {
+                forget(state, r);
+            });
         }
         if (mtp) { forget(sequence.mtp, model.head_rank()); }
     }
@@ -5635,10 +5651,11 @@ struct Executor::Impl {
                 // older than the host copy.
                 if (pooled_read) {
                     if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
-                } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
+                } else if (rank.kv_staged == &state &&
+                           (tensor() ? rank.kv_staged_end == in.first : rank.kv_staged_end >= in.first)) {
                     const PagedKVLayerView staged =
                         kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
+                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count, nk);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5658,11 +5675,11 @@ struct Executor::Impl {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
             read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
-                           state.map.blocks);
+                           state.map.blocks, nk);
         } else if (streamed) {
             stage(state, rank, in.first);
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, paged_count);
+                           paged_count, rank.block_table.p, paged_count, nk);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }
@@ -7410,6 +7427,14 @@ struct Executor::Impl {
                         static_cast<std::int32_t>(part.sequence->slot));
         }
         for (RankState& rank : ranks) { rank.part_slots_staged = false; }
+        // Captured graph replays do not run the host-side qsa_part bookkeeping.
+        // Never reuse a TP staging tag from an earlier pass.
+        if (tensor() && stream_slots != 0) {
+            for (auto& rank : ranks) {
+                rank.kv_staged = nullptr;
+                rank.kv_staged_end = 0;
+            }
+        }
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
@@ -9227,6 +9252,11 @@ struct Executor::Impl {
     void mtp_enter(const std::int32_t* ids, std::int32_t n, bool drafting,
                    std::span<const MediaRun> media = {}) {
         RankState& rank      = ranks[model.head_rank()];
+        // MTP can overwrite the head rank's staging between target passes.
+        if (tensor() && stream_slots != 0) {
+            rank.kv_staged = nullptr;
+            rank.kv_staged_end = 0;
+        }
         const cudaStream_t s = rank.stream;
         WorkspaceArena& ws   = *rank.workspace;
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
@@ -10658,6 +10688,7 @@ struct Executor::Impl {
         SequenceState& sequence = sequences.at(s);
         if (followed.sequence == &sequence) { followed = {}; }
         copy_state(sequence, const_cast<SequenceSnapshot&>(from), false);
+        if (tensor() && stream_slots != 0) { forget_streamed_kv(sequence); }
         sequence.position = from.position;
         sequence.context  = from.context;
         image_floors.lower(s, from.position);

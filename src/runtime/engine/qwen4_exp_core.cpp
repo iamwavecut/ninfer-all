@@ -14,6 +14,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen4_exp/ngram_component.h"
+#include "models/qwen4_exp/streamed_kv_policy.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
@@ -464,9 +465,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
-    executor.kv_resident = options.kv_resident_positions.value_or(
-        options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
-    executor.kv_resident_when_short =
+    executor.kv_resident = models::qwen4_exp::resident_positions(
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
+    executor.kv_resident_when_short = !options.tensor_parallel &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;

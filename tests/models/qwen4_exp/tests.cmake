@@ -100,3 +100,7 @@ ninfer_add_test(ninfer_qwen4_exp_expert_stream_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_stream.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_qwen4_exp_expert_stream_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen4_exp_streamed_kv_policy_test
+  STANDALONE SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_streamed_kv_policy.cpp"
+  LIBRARIES ninfer_core ninfer::json)
