@@ -92,7 +92,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 5090 D V2 | 24 GB | GeForce | ✓ | |
 | ✅ | RTX 5080 | 16 GB | GeForce | ✓ | IQ3_S under WSL2 ([field report](performance/field-reports.md#rtx-5080-wsl2)), Inkling 2 Mini (experts in host memory, also under WSL2 in that report) |
 | ✅ | RTX 5070 Ti | 16 GB | GeForce | ✓ | IQ3_S, Swift 1.5 IQ3_S ([field report](performance/field-reports.md#rtx-5070-ti-windows-11)) |
-| ✅ | RTX 5070 | 12 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory; under Windows in a [field report](performance/field-reports.md#rtx-5070-and-rtx-5060-ti-windows)) |
+| ✅ | RTX 5070 | 12 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory; under Windows in a [field report](performance/field-reports.md#rtx-5070-and-rtx-5060-ti-windows)); Qwen4-35B-A3B GSQ-RCO IQ3_S (experts in host memory, [field report](performance/field-reports.md#rtx-5070-qwen4-35b-a3b-with-host-experts)) |
 | ✅ | RTX 5060 Ti | 16 / 8 GB | GeForce | ✓ | Qwen3.8-27B NVFP4 with tensor parallelism over two and four cards ([field report](performance/field-reports.md#rtx-5060-ti-two-and-four-cards)); Inkling 2 Mini on the 16 GB card (experts in host memory; under Windows in a [field report](performance/field-reports.md#rtx-5070-and-rtx-5060-ti-windows)) |
 | ✅ | RTX 5060 | 8 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory, on disk) |
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |

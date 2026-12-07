@@ -55,6 +55,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // against tensor cores per call width in pairs.
         add("moe_dense_rows/bf16", {"simt", "mma"});
         add("moe_dense_rows/mxfp8", {"simt", "mma"});
+        // Hyper-connection reads of up to eight tokens on an sm_90+ card, per matrix format and
+        // hidden width: the three narrow launches against the thread-block cluster pair.
+        for (const char* format : {"q8_0", "bf16"}) {
+            for (const char* hidden : {"2048", "2560", "5120"}) {
+                add(std::string("hyper_connection/") + format + "/" + hidden, {"narrow"});
+            }
+        }
     }
 
     if (!volta) {

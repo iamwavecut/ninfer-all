@@ -9,12 +9,14 @@
 #include "core/dtype.h"
 #include "core/paged_kv_view.h"
 #include "core/paged_kv_storage.h"
+#include "core/pdl_arch.cuh"
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
@@ -751,6 +753,126 @@ void calibrate_gguf_moe_matrix(ops::DeviceRouteProfile& profile, Timer& timer,
     auto bands = sweep(family, timer, options);
     if (!bands.empty()) {
         profile.routes[family.key] = std::move(bands);
+        ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+    }
+}
+
+// The fused hyper-connection write and read of a Qwen4 layer at a decode or verification call of one
+// to eight tokens. As in the Engine, the calls replay from a CUDA Graph captured inside an ArchScope,
+// where the kernels start early. `warm`: 64 reads of one weight set (16 at hidden 5120), which the
+// L2 cache then holds where it fits, as behind the Engine's weight read-ahead; otherwise 16 (four)
+// reads of as many sets from DRAM, as in a call that reads nothing ahead (a verification call with
+// host-resident experts). The narrow launches must win both.
+void calibrate_hyper_connection(ops::DeviceRouteProfile& profile, Timer& timer,
+                                const CalibrationOptions& options, bool q8, std::int32_t hidden) {
+    constexpr std::int32_t streams = 4, max_tokens = 8;
+    const int sets = hidden == 5120 ? 4 : 16, warm_calls = 4 * sets;
+    const std::vector<std::int32_t> widths = {1, 2, 3, 4, 5, 6, 7, 8};
+    const std::string key =
+        std::string("hyper_connection/") + (q8 ? "q8_0/" : "bf16/") + std::to_string(hidden);
+    if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
+    const std::int32_t lowrank = hidden / 8, width = streams * hidden;
+    // Each set: down, up, then the inject rows, as Q8_0 blocks (binary16 scale 2^-12 and 32 codes)
+    // or BF16 words, values within 2^-5.
+    const auto matrix_bytes = [&](std::int32_t rows) {
+        const std::size_t values = static_cast<std::size_t>(rows) * width;
+        return q8 ? values / 32 * 34 : values * 2;
+    };
+    const std::size_t matrix = matrix_bytes(lowrank), set_bytes = 2 * matrix + matrix_bytes(streams);
+    std::vector<std::uint8_t> host(set_bytes);
+    std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+    const auto next     = [&state] {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::int8_t>(state >> 56);
+    };
+    if (q8) {
+        const std::uint16_t scale = 0x0c00;
+        for (std::size_t at = 0; at < set_bytes; at += 34) {
+            std::memcpy(host.data() + at, &scale, sizeof(scale));
+            for (int code = 2; code < 34; ++code) { host[at + code] = static_cast<std::uint8_t>(next()); }
+        }
+    } else {
+        for (std::size_t at = 0; at < set_bytes; at += 2) {
+            const float value = static_cast<float>(next()) / 4096.0f;
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            const auto word = static_cast<std::uint16_t>(bits >> 16);
+            std::memcpy(host.data() + at, &word, sizeof(word));
+        }
+    }
+    std::vector<DeviceBuffer> weights;
+    for (int set = 0; set < sets; ++set) {
+        weights.emplace_back(set_bytes);
+        weights.back().copy_from_host(host.data(), set_bytes);
+    }
+    DeviceBuffer norm(static_cast<std::size_t>(width) * 2);
+    CUDA_CHECK(cudaMemset(norm.p, 0, norm.bytes));
+    const Tensor gamma(norm.p, DType::BF16, {width});
+    const auto format = q8 ? ops::HyperConnectionMatrix::Format::Q8_0
+                           : ops::HyperConnectionMatrix::Format::BF16;
+    const auto set_weights = [&](int set) {
+        const auto* base = static_cast<const std::uint8_t*>(weights[static_cast<std::size_t>(set)].p);
+        return ops::HyperConnectionWeights{
+            &gamma, {base, format}, {base + matrix, format}, {base + 2 * matrix, format}};
+    };
+    const std::size_t stack_values = static_cast<std::size_t>(width) * max_tokens;
+    DeviceBuffer initial = bf16_buffer(stack_values * 2); // its words as FP32: magnitudes near 0.5
+    DeviceBuffer stack(stack_values * sizeof(float));
+    DeviceBuffer inject(static_cast<std::size_t>(streams) * max_tokens * sizeof(float));
+    DeviceBuffer y      = bf16_buffer(static_cast<std::size_t>(hidden) * max_tokens);
+    DeviceBuffer output = bf16_buffer(static_cast<std::size_t>(hidden) * max_tokens);
+    WorkspaceArena workspace(
+        ops::hyper_connection_read_workspace_bytes(streams, hidden, lowrank, max_tokens));
+    const auto reset = [&] {
+        CUDA_CHECK(cudaMemcpyAsync(stack.p, initial.p, stack.bytes, cudaMemcpyDeviceToDevice, nullptr));
+        CUDA_CHECK(cudaMemsetAsync(inject.p, 0, inject.bytes, nullptr));
+    };
+    reset();
+    cudaStream_t capture = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&capture, cudaStreamNonBlocking));
+    const std::unique_ptr<CUstream_st, decltype(&cudaStreamDestroy)> capture_owner(
+        capture, &cudaStreamDestroy);
+    using Graph = std::unique_ptr<CUgraphExec_st, decltype(&cudaGraphExecDestroy)>;
+    const auto family = [&](bool warm) {
+        // One graph per width and schedule the route lookup answers while it is captured.
+        auto graphs = std::make_shared<std::map<std::pair<std::int32_t, std::string>, Graph>>();
+        return Family{
+            key,
+            widths,
+            [&, warm, graphs](std::int32_t tokens, cudaStream_t stream) {
+                const std::pair id(tokens, std::string(ops::device_route_schedule(key, tokens)));
+                auto found = graphs->find(id);
+                if (found == graphs->end()) {
+                    Tensor xs(stack.p, DType::FP32, {hidden, streams, tokens});
+                    Tensor iw(inject.p, DType::FP32, {streams, tokens});
+                    const Tensor block(y.p, DType::BF16, {hidden, tokens});
+                    Tensor mixed(output.p, DType::BF16, {hidden, tokens});
+                    const ninfer::pdl::ArchScope scope;
+                    cudaGraph_t graph   = nullptr;
+                    cudaGraphExec_t run = nullptr;
+                    CUDA_CHECK(cudaStreamBeginCapture(capture, cudaStreamCaptureModeThreadLocal));
+                    for (int call = 0; call < (warm ? warm_calls : sets); ++call) {
+                        ops::hyper_connection_write_read(xs, block, iw, set_weights(warm ? 0 : call),
+                                                         1e-6f, workspace, mixed, &iw, capture);
+                    }
+                    CUDA_CHECK(cudaStreamEndCapture(capture, &graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&run, graph, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphDestroy(graph));
+                    found = graphs->emplace(id, Graph(run, &cudaGraphExecDestroy)).first;
+                }
+                CUDA_CHECK(cudaGraphLaunch(found->second.get(), stream));
+            },
+            [&](std::int32_t tokens) {
+                return std::pair<const void*, std::size_t>{output.p,
+                                                           static_cast<std::size_t>(hidden) * tokens};
+            },
+            reset};
+    };
+    const auto warm = sweep(family(true), timer, options);
+    const auto cold = sweep(family(false), timer, options);
+    auto bands      = common_bands(widths, warm, cold, "narrow");
+    if (!bands.empty()) {
+        profile.routes[key] = std::move(bands);
         ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
     }
 }
@@ -2247,6 +2369,14 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             if (!gguf_only) {
                 calibrate_dense_rows(profile, timer, options, false);
                 calibrate_dense_rows(profile, timer, options, true);
+                // Cards before sm_90 have the narrow launches alone.
+                if (ninfer::pdl::arch_device()) {
+                    for (const bool q8 : {true, false}) {
+                        for (const std::int32_t hidden : {2048, 2560, 5120}) {
+                            calibrate_hyper_connection(profile, timer, options, q8, hidden);
+                        }
+                    }
+                }
             }
         }
     }
