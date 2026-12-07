@@ -31,6 +31,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [volkermauel](https://github.com/volkermauel) (Volker Mauel) | Inkling 2's int8 and rk8v4 key and value plane stores in one launch, and its key and value taps in one batch | [#473](https://github.com/iamwavecut/ninfer-all/pull/473) |
 | [hshamilt](https://github.com/hshamilt) (Howard S. Hamilton) | Flash-Next and Edge0 host experts read by kernels at the pinned block's device address under WDDM, which ended their startup fault on Windows | [#478](https://github.com/iamwavecut/ninfer-all/pull/478) |
 | [Lanzyu369](https://github.com/Lanzyu369) (Lanz Yu) | Qwen3.8-Flash-Next's and Qwen4's Vision tower kept in pinned host memory and streamed a block at a time through a device window (`--vision-residency overlay`) | [#642](https://github.com/iamwavecut/ninfer-all/pull/642) |
+| [timothystewart6](https://github.com/timothystewart6) (Timothy Stewart) | Serving with no waiting requests (`--max-pending-requests 0`), for a router in front of several servers | [#689](https://github.com/iamwavecut/ninfer-all/pull/689) |
 
 ## Work carried from other forks
 

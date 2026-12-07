@@ -3390,8 +3390,7 @@ GenerationResult Gemma4Core::Submission::wait(OutputSink* sink,
 Gemma4Core::Gemma4Core(Gemma4Instance& instance, DeviceContext& device,
                        const EngineOptions& options)
     : impl_(std::make_unique<Impl>(instance, device, options)) {
-    if (options.max_concurrency == 0 || options.max_pending_requests == 0 ||
-        options.pending_timeout_ms == 0) {
+    if (options.max_concurrency == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine core bounds are invalid");
     }
 }
