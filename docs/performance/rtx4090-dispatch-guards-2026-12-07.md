@@ -2,8 +2,8 @@
 
 This follow-up hardens the experimental upstream port, not the hardware unlock.
 
-- All five flags must be exactly `1` before their corresponding experiment is eligible. Empty, unset, `0`, `true`, and `10` do not enable a path. Flags are read once per process at first use.
-- All five experiments now require compute capability 8.9 and 128 SMs, the tested device configuration. This is not a hardware-unlock detector: explicit opt-in can still activate experimental software on a stock RTX 4090.
+- All experimental flags must be exactly `1` before their corresponding experiment is eligible. Empty, unset, `0`, `true`, and `10` do not enable a path. Flags are read once per process at first use. The three later additions FIXED_TUNE, SPARSE_STREAM_TUNE and HC_FUSE use the same explicit opt-in and 128-SM guard; the Q5_K manual tile calibration also inherits the MMQ gate.
+- All experimental paths now require compute capability 8.9 and 128 SMs, the tested device configuration. This is not a hardware-unlock detector: explicit opt-in can still activate experimental software on a stock RTX 4090.
 - Dense MMQ production dispatch must supply the actual K dimension; the K=0 wildcard is reserved for the workspace-size query. With tuning disabled the original plan alone determines workspace. With tuning enabled the query conservatively reserves for both original and selected plans.
 - Experimental dense/MoE profile tile overrides cannot bypass their respective flags. The existing upstream async loader profile routes remain independent. The MoE capability probe always uses the original selection, even with experimental calibration routes present.
 - BF16 also rejects null operands; existing alignment, shape, zero-workspace and stream-capture checks remain. Sparse and HC retain their existing shape and dtype gates. Explicit calibration overrides remain available for intentional tile sweeps with the respective opt-in flag.

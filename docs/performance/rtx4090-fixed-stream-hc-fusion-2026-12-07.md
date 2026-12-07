@@ -1,6 +1,6 @@
 # RTX 4090 fixed accumulation, streamed attention, HC fusion and dense BF16 MMQ
 
-2026-12-07. RTX 4090 SM89 (already unlocked), CUDA 13.4.92, Windows, 450 W unchanged. All new choices are opt-in, not stable defaults. The previous performance commit was 896a5aa91.
+2026-12-07. RTX 4090 SM89 (already unlocked), CUDA 13.4.92, Windows, 450 W unchanged. All new choices are opt-in, not stable defaults. The upstream port additionally requires 128 SMs for every experimental dispatch; this is not hardware-unlock detection. The previous performance commit was 896a5aa91.
 
 ## Actual workload
 
@@ -51,7 +51,7 @@ Relative improvement at 4096 is 24.8–45.8% in norm+inject operator pair only. 
 
 ## Dense BF16-output MMQ
 
-New standalone calibration sm89_dense_bf16_tile_bench.cu tests the actual BF16-output product, with replicated RTX4090 profile: Q5_K async schedule and Q8_0 sync. Added calibration-only gguf_matrix_tile/q5_k key. No new automatic Q5_K/Q8_0 tile policy. Q5_K 4096/8192/12288 x 2048 at T512/1024/2048/4096: J128 remains fastest; J16/J32/J64 substantially slower. Q8_0 2048 x 512 at T512 J64 1.581x (54 of 1,048,576 BF16 values differ, relative L2 1.99e-5), 1024 x 2048 at T1024 J64 1.153x (124 of 1,048,576 differ, relative L2 2.17e-5). No new selection because not bit-identical. Prior experimental MMQ tune flag remains off. Other larger tested Q8 shapes favor J128. Ratios from single sweep, not controlled model performance. The previous experimental MMQ rule is not claimed to be bit-identical for BF16 output.
+New standalone calibration sm89_dense_bf16_tile_bench.cu tests the actual BF16-output product, with replicated RTX4090 profile: Q5_K async schedule and Q8_0 sync. Added calibration-only gguf_matrix_tile/q5_k key (requires NINFER_SM89_MMQ_TUNE=1 for manual sweeps in the upstream port). No new automatic Q5_K/Q8_0 tile policy. Q5_K 4096/8192/12288 x 2048 at T512/1024/2048/4096: J128 remains fastest; J16/J32/J64 substantially slower. Q8_0 2048 x 512 at T512 J64 1.581x (54 of 1,048,576 BF16 values differ, relative L2 1.99e-5), 1024 x 2048 at T1024 J64 1.153x (124 of 1,048,576 differ, relative L2 2.17e-5). No new selection because not bit-identical. Prior experimental MMQ tune flag remains off. Other larger tested Q8 shapes favor J128. Ratios from single sweep, not controlled model performance. The previous experimental MMQ rule is not claimed to be bit-identical for BF16 output.
 
 ## Model A/B
 

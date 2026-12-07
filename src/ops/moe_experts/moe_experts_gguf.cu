@@ -485,11 +485,12 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     }();
     bool selected = false;
     if (fixed_tune && hidden == 2048 && (reinterpret_cast<std::uintptr_t>(down_p) & 15u) == 0) {
-        int device = -1, major = 0, minor = 0;
+        int device = -1, major = 0, minor = 0, sms = 0;
         if (cudaGetDevice(&device) == cudaSuccess &&
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-            major == 8 && minor == 9) {
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+            major == 8 && minor == 9 && sms == 128) {
             const auto* ids = static_cast<const std::int32_t*>(routing_ids.data);
             if (per_token == 8 && (tokens == 128 || tokens == 512 || tokens == 1024)) {
                 if (tokens == 128) {

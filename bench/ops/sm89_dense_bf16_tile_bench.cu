@@ -16,6 +16,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -186,6 +187,9 @@ void test(const TypeCase& c, int rows, int k, int t, bool automatic) {
 
 int main(int argc, char** argv) {
     try {
+        const char* flag = std::getenv("NINFER_SM89_MMQ_TUNE");
+        if (!flag || std::string(flag) != "1")
+            throw std::invalid_argument("manual tile sweep requires NINFER_SM89_MMQ_TUNE=1");
         auto profile                        = std::make_shared<ninfer::ops::DeviceRouteProfile>();
         profile->routes["gguf_matrix/q5_k"] = {
             {16, "async"}, {512, ""}, {1024, "async"}, {1536, ""}, {4096, "async"}};
