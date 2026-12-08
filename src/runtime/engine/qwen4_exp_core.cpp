@@ -438,7 +438,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // A chunk also holds a verification of every speculative row at once.
     const auto chunk_of = [&](std::uint32_t requested) {
         return std::max(std::clamp<std::uint32_t>(requested, 64, 4096),
-                        (executor.draft_tokens + 1) *
+                        (std::max(executor.draft_tokens, executor.lookup_tokens) + 1) *
                             std::min(executor.sequences, kMaximumSpeculativeRows));
     };
     executor.prefill_chunk = chunk_of(options.prefill_chunk ? options.prefill_chunk : 1024);

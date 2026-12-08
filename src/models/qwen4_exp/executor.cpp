@@ -2364,7 +2364,7 @@ struct Executor::Impl {
                 }
                 dflash2_head_columns =
                     std::min(head_columns,
-                             static_cast<std::int32_t>((verify_width - 1) * options.sequences));
+                             static_cast<std::int32_t>(options.draft_tokens * options.sequences));
             } else {
                 dflash2_head = make_projection(
                     std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
@@ -2803,25 +2803,26 @@ struct Executor::Impl {
         if (options.dspine && verify_width > 0 && rank == model.head_rank()) {
             const dspine::Model& spine = *model.dspine();
             const auto s               = static_cast<std::int32_t>(options.sequences);
-            const auto w               = static_cast<std::int32_t>(verify_width);
+            const auto proposal_width  = static_cast<std::int32_t>(options.draft_tokens + 1);
             const std::uint32_t window = drafter_window();
-            const auto prepare = dspine::Drafter::prepare_columns(spine, s, w);
+            const auto prepare = dspine::Drafter::prepare_columns(spine, s, proposal_width);
             bytes              = std::max(
                 {bytes,
                  dspine::Drafter::proposal_workspace_bytes(
-                     spine, DType::BF16, window, options.max_context, w, s,
-                     projection_workspace(dflash2_head, (w - 1) * s)),
+                     spine, DType::BF16, window, options.max_context, proposal_width, s,
+                     projection_workspace(dflash2_head, (proposal_width - 1) * s)),
                  dspine::Drafter::context_workspace_bytes(
                      spine, window, static_cast<std::int32_t>(planned_feature_columns()), 1),
-                 dspine::Drafter::context_workspace_bytes(spine, window, w, s),
+                 dspine::Drafter::context_workspace_bytes(
+                     spine, window, static_cast<std::int32_t>(verify_width), s),
                  dspine::Drafter::prepare_workspace_bytes(
-                     spine, DType::BF16, s, w, projection_workspace(dflash2_head, prepare))});
+                     spine, DType::BF16, s, proposal_width, projection_workspace(dflash2_head, prepare))});
         }
         if (dflash2_head_columns && rank > 0) {
             bytes = std::max(bytes, dflash2_shard_workspace(rank));
         }
         if (dflash2_operands && rank == model.head_rank()) {
-            const auto masks = static_cast<std::int32_t>((verify_width - 1) * options.sequences);
+            const auto masks = static_cast<std::int32_t>(options.draft_tokens * options.sequences);
             const auto selection =
                 dflash2_head_columns
                     ? dflash2_shard_workspace(rank)
@@ -2832,7 +2833,7 @@ struct Executor::Impl {
                 std::max(bytes, DFlash2Drafter::workspace_bytes(
                                     *dflash2_operands, *model.dflash2_config(), config.hidden_size,
                                     static_cast<std::int32_t>(options.sequences),
-                                    static_cast<std::int32_t>(verify_width),
+                                    static_cast<std::int32_t>(options.draft_tokens + 1),
                                     static_cast<std::int32_t>(planned_feature_columns()),
                                     options.max_context, selection));
             if (tap_reads) {
@@ -3595,12 +3596,12 @@ struct Executor::Impl {
         RankBinding bind(device, head);
         const std::size_t s    = options.sequences;
         const std::size_t k    = options.draft_tokens;
-        const std::size_t w    = verify_width;
+        const std::size_t proposal_width = k + 1;
         const DrafterGeometry g = drafter_geometry();
         const std::size_t rows = std::size_t(g.taps) * std::size_t(config.hidden_size);
         feature_columns        = planned_feature_columns();
         features               = DeviceBuffer(rows * feature_columns * 2);
-        feature_rows           = DeviceBuffer(rows * w * s * 2);
+        feature_rows           = DeviceBuffer(rows * verify_width * s * 2);
         LayoutBuilder builder;
         const auto layout = plan_cyclic_kv_cache(builder, g.layers, drafter_window(), g.kv_heads,
                                                  g.head_dim, static_cast<std::int32_t>(s));
@@ -3613,8 +3614,8 @@ struct Executor::Impl {
         // confidences [K, S]; context calls: positions, then counts and lanes (staged together).
         const std::size_t r = io_region(s);
         const std::array<std::size_t, 13> regions{
-            r, r, r, r, io_region(w * s), io_region(w * s), io_region(k * s),
-            io_region(16 * k * s), io_region(16 * k * s), io_region(k * s),
+            r, r, r, r, io_region(proposal_width * s), io_region(proposal_width * s),
+            io_region(k * s), io_region(16 * k * s), io_region(16 * k * s), io_region(k * s),
             io_region(feature_columns), r, r};
         std::size_t total = 0;
         for (const std::size_t bytes : regions) { total += bytes; }
@@ -3675,7 +3676,7 @@ struct Executor::Impl {
                 Tensor(dspine_table.p, DType::BF16,
                        {static_cast<std::int32_t>(c.rank), static_cast<std::int32_t>(c.vocab_size)}),
                 drafter_window(), options.max_context, static_cast<std::int32_t>(s),
-                static_cast<std::int32_t>(w));
+                static_cast<std::int32_t>(proposal_width));
             RankState& rank = ranks[head];
             spine->prepare(*rank.workspace, rank.stream);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
