@@ -1594,6 +1594,13 @@ Within each GPU, every mode and build produced the same 14 answers. On a separat
 baseline and 5.61–5.73 s on the candidate. On the 5090 the ranges were 4.10–4.16 s and
 4.18–4.19 s. With MTP the times were 6.13 → 6.16 s and 4.31 → 4.38 s respectively.
 
+On a 350 W RTX 3090, a single pass in each mode gave 175.71 → 175.60 tokens/s without
+drafts, 256.27 → 257.13 with MTP and 262.22 → 267.29 with DFlash2. The first token for
+58,932 input tokens took 11.09 → 11.19 s without drafts. A second 450 W RTX 4090 gave
+255.32 → 252.00, 329.83 → 331.51 and 335.63 → 339.75 tokens/s respectively, and
+5.95 → 5.80 s for the long prompt. A native build shared the 4090 host's CPU for part
+of this second comparison. All 14 outputs matched in each mode on both cards.
+
 With device experts on one GPU or over pipeline stages, a round of two to eight DFlash2 requests
 drafts every token and verifies one width for all of them, which the engine picks each round: the
 width with the most expected tokens a second. It expects a draft to survive with the drafter's
@@ -1630,6 +1637,31 @@ a round. On an RTX 3090 the drafter ran out of memory at `--max-concurrency 8`, 
 graphs. Host and disk experts keep every draft at any count: Qwen3.8-Flash-Next's Coder IQ1_M
 release with host experts (`--spec dflash2`, RTX 3090) decoded slower within eight tokens, 122.0 and
 124.0 tok/s at two and four requests against 127.4 and 156.5.
+
+### Tensor-parallel draft heads
+
+With the full vocabulary head, each GPU projects its own rows. For DFlash2 it returns
+16 (score, token ID) pairs per position to rank zero, which selects the global top 16.
+Rank zero runs the masked drafter layers. For MTP, a rank returns its best token for
+greedy decoding or up to 64 candidates for sampling. A request that also needs full
+probabilities uses the existing logits exchange.
+
+Two 350 W RTX 3090s, UD-IQ4_XS, INT8 KV, one request, 14 prompts of up to 192 tokens
+with fixed seeds. The table gives aggregate decode tokens/s. The two middle runs use
+the new head exchange. MTP uses three drafts. DFlash2 uses six and a confidence floor
+of 0.6. Sampled runs use Gumbel sampling at temperature 0.75, top-k 20, top-p 0.95
+and min-p 0.02.
+
+| Backend and sampling | Control | Sharded | Sharded | Control |
+|---|---:|---:|---:|---:|
+| MTP, greedy | 250.85 | 242.48 | 242.14 | 238.63 |
+| MTP, sampled | 229.35 | 242.64 | 235.82 | 235.24 |
+| DFlash2, greedy | 261.01 | 264.67 | 261.59 | 256.40 |
+| DFlash2, sampled | 245.46 | 251.46 | 253.10 | 240.74 |
+
+The answer and reasoning matched on every prompt within each mode. The two MTP greedy
+controls bracket both sharded runs. With CUDA Graphs disabled, DFlash2 on four prompts
+gave 189.57 → 194.62 tokens/s. With one GPU and graphs enabled it gave 280.24 → 280.30.
 
 ## Checks on a synthetic checkpoint
 
