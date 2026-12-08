@@ -71,6 +71,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <future>
 #include <map>
 #include <memory>
@@ -998,6 +999,7 @@ struct RankState {
     // device copy (the four planes, every page), which holds `kv_staged`'s positions before
     // `kv_staged_end`; the layers of a span's attention phase keep it across the span's chunks.
     std::array<DeviceBuffer, 4> kv_staging;
+    DeviceBuffer kv_visited;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
     // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
@@ -3345,6 +3347,15 @@ struct Executor::Impl {
         memory.kv_bytes += device_kv;
     }
 
+    // This first port is deliberately opt-in. The contiguous stage remains the default.
+    static bool selective_stage() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_KV_SELECTIVE_STAGE");
+            return value != nullptr && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
+
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
     void allocate_staging() {
         if (stream_slots == 0) { return; }
@@ -3361,6 +3372,11 @@ struct Executor::Impl {
                 if (planes[i].first == 0) { continue; }
                 rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages));
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
+            }
+            if (selective_stage() && !tensor() && config.indexer_block_budget() == 512) {
+                rank.kv_visited =
+                    DeviceBuffer(ops::kv_stream_visited_bytes(static_cast<std::int32_t>(pages)));
+                memory.ranks[rank.rank].workspace_bytes += rank.kv_visited.bytes;
             }
         }
     }
@@ -5658,6 +5674,8 @@ struct Executor::Impl {
             }
             return;
         }
+        const bool selective = streamed && !pooled_read && rank.kv_visited.p != nullptr &&
+                               n <= 1024 && nk == config.num_key_value_heads;
         PagedKVLayerView read = cache;
         if (pooled_read) {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
@@ -5665,11 +5683,13 @@ struct Executor::Impl {
                            static_cast<std::int32_t>(stream_slots), state.map.table,
                            state.map.blocks);
         } else if (streamed) {
-            stage(state, rank, in.first);
+            if (!selective) { stage(state, rank, in.first); }
             read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
                            paged_count, rank.block_table.p, paged_count);
-            ops::kv_cache_append(ko, v3, positions, read, s);
-            rank.kv_staged_end = in.first + std::uint32_t(n);
+            if (!selective) {
+                ops::kv_cache_append(ko, v3, positions, read, s);
+                rank.kv_staged_end = in.first + std::uint32_t(n);
+            }
         }
         const cudaStream_t indexing = rank.side_index ? rank.side.stream : s;
         if (in.keep_tail) {
@@ -5679,7 +5699,8 @@ struct Executor::Impl {
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
                                     indexing);
         }
-        qsa_attend(a, state, rank, part, t, index, first, read, pooled_read ? &cache : nullptr);
+        qsa_attend(a, state, rank, part, t, index, first, read,
+                   (pooled_read || selective) ? &cache : nullptr, selective);
         if (streamed && !pooled_read) {
             ops::kv_stream_evict(state.map, block(in.first),
                                  block(in.first + std::uint32_t(n) - 1) + 1, s);
@@ -5692,7 +5713,8 @@ struct Executor::Impl {
     // its first position on the device.
     void qsa_attend(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
                     std::int32_t t, const Tensor& index, const Tensor& first,
-                    const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr) {
+                    const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr,
+                    bool selective = false) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -5721,7 +5743,17 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
         }
         if (host != nullptr) {
-            ops::kv_stream_resolve(state.map, first, selected, counts, *host, read, s);
+            if (selective) {
+                // Selection is ready (including the side-stream join above). The host
+                // copy already holds the append. A partial stage must never be treated
+                // as a complete prefix by the next contiguous stage or KV-only pass.
+                ops::kv_stream_stage_selected(first, selected, counts, *host, read,
+                                              rank.kv_visited.p, s);
+                rank.kv_staged = nullptr;
+                rank.kv_staged_end = 0;
+            } else {
+                ops::kv_stream_resolve(state.map, first, selected, counts, *host, read, s);
+            }
         }
         Tensor attention(columns(p.attention, d * nq, part.column, 2), DType::BF16, {d, nq, n});
         auto scope = ws.scope();
