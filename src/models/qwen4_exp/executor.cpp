@@ -8710,7 +8710,7 @@ struct Executor::Impl {
         warming = false;
     }
 
-    // The widths at which rounds of two to kBatchGraphRows block-drafted sequences verify
+    // The widths at which rounds of one to kBatchGraphRows block-drafted sequences verify
     // (Executor::batch_widths), each captured and timed over `batch`, which the warm-up fed: one
     // draft a sequence, as many tokens as fill one and two expert calls of kVectorTokens columns,
     // and every draft. A shape whose capture could leave the device less than kGraphReserve stays
@@ -8731,7 +8731,8 @@ struct Executor::Impl {
             }
             return true;
         };
-        for (std::size_t b = 2; b <= std::min<std::size_t>(batch.size(), kBatchGraphRows); ++b) {
+        for (std::size_t b = 1; b <= std::min<std::size_t>(batch.size(), kBatchGraphRows); ++b) {
+            if (b == 1 && (options.draft_min_p <= 0.0F || full <= 2)) { continue; }
             const auto rows = batch.first(b);
             if (!std::all_of(rows.begin(), rows.end(), [&](std::uint32_t s) {
                     return can_draft(s) && sequences.at(s).position + full <= options.max_context;
@@ -8741,6 +8742,12 @@ struct Executor::Impl {
             const auto rows_n = static_cast<std::uint32_t>(b);
             std::vector<std::uint32_t> widths{2, std::uint32_t(kVectorTokens) / rows_n,
                                               2 * std::uint32_t(kVectorTokens) / rows_n, full};
+            // The one-sequence graphs already exist. Measure every permitted width
+            // because the next column can cross a kernel or graph boundary.
+            if (b == 1) {
+                widths.clear();
+                for (std::uint32_t width = 2; width <= full; ++width) { widths.push_back(width); }
+            }
             for (std::uint32_t& width : widths) { width = std::clamp(width, 2U, full); }
             std::sort(widths.begin(), widths.end());
             widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
@@ -8763,12 +8770,12 @@ struct Executor::Impl {
                 return least;
             };
             std::vector<std::int32_t> drafts(b * options.draft_tokens);
-            if (options.cuda_graphs) {
+            if (b > 1 && options.cuda_graphs) {
                 batch_proposals[{b, std::int32_t(full)}].eager = !room();
             }
             const double proposal = timed([&] { draft(rows, std::span(tokens).first(b), drafts); });
             for (const std::uint32_t width : widths) {
-                if (options.cuda_graphs) {
+                if (b > 1 && options.cuda_graphs) {
                     batch_verify_graphs[{b, std::int32_t(width)}].eager = !room();
                 }
                 batch_widths[b].push_back(
@@ -9563,7 +9570,7 @@ struct Executor::Impl {
     // (PassGraphs) with `graph`, else eagerly.
     template <class Body>
     void replay_chain(PassGraphs& shape, const SequenceState* sequence, bool graph,
-                      const Body& body) {
+                      const Body& body, const std::function<void()>& prepare = {}) {
         RankState& rank = ranks[model.head_rank()];
         if (!graph || (shape.graphs.empty() && shape.runs++ == 0)) {
             body();
@@ -9573,6 +9580,7 @@ struct Executor::Impl {
             DecodeGraphDefinition definition;
             capturing_draft = true;
             try {
+                if (prepare) { prepare(); }
                 definition.capture(rank.stream, [&] {
                     std::optional<pdl::ArchScope> dependents;
                     if (!plain_graphs()) { dependents.emplace(); }
@@ -9716,12 +9724,27 @@ struct Executor::Impl {
         ops::mtp_prepare_follow(licensed, count, sequence.verify_tokens.front(),
                                 std::int32_t(position), before, rope, length, domain, out,
                                 rank.stream);
+        std::vector<DecodeGraphDefinition> tails;
+        const bool conditional = !drafter && mtp_logprobs.p && steps > 1;
         replay_chain((sampled ? sampled_follow_graphs : follow_graphs).at(std::size_t(width)),
-                     &sequence, true, [&] {
+                     &sequence, true,
+                     [&] {
                          if (drafter) {
                              follow_masked(sequence, width);
                          } else {
-                             follow_chain(sequence, width, sampled);
+                             follow_chain(sequence, width, sampled, tails);
+                         }
+                     },
+                     [&] {
+                         if (!conditional) { return; }
+                         FollowWorkspace workspace(rank, follow_stack.p, follow_logits.p);
+                         tails.resize(steps - 1);
+                         for (int i = 1; i < steps; ++i) {
+                             tails[i - 1].capture(rank.stream, [&] {
+                                 std::optional<pdl::ArchScope> dependents;
+                                 if (!plain_graphs()) { dependents.emplace(); }
+                                 follow_step(sequence, f, i, sampled);
+                             });
                          }
                      });
         CUDA_CHECK(cudaMemcpyAsync(follow_result->data(), f.column,
@@ -9771,6 +9794,31 @@ struct Executor::Impl {
                          *rank.workspace, rank.stream);
     }
 
+    struct FollowWorkspace {
+        RankState& rank;
+        float* stack;
+        void* logits;
+
+        FollowWorkspace(RankState& r, void* draft_stack, void* draft_logits)
+            : rank(r), stack(std::exchange(r.stack, static_cast<float*>(draft_stack))),
+              logits(std::exchange(r.logits, draft_logits)) {}
+
+        ~FollowWorkspace() {
+            rank.stack  = stack;
+            rank.logits = logits;
+        }
+    };
+
+    void follow_step(SequenceState& sequence, const FollowPlanes& f, int i, bool sampled) {
+        RankState& rank = ranks[model.head_rank()];
+        const MtpPart part{&sequence, 0, 1, 0};
+        stage_hidden(rank.stack, 1, 0);
+        mtp_pass(std::span(&part, 1), 1, f.step_ids + i, f.step_positions + i, f.step_rope + i,
+                 true);
+        mtp_head(1, f.step_ids + i + 1, nullptr, mtp_logprobs.p ? f.logprobs + i : nullptr,
+                 sampled ? i : -1);
+    }
+
     // follow()'s MTP chain over the cells that mtp_prepare_follow() wrote. The cell of the position
     // before the verification pairs the stack the sequence kept with the verification's first
     // token; each verified position's cell pairs its stack with the token licensed after it. Every
@@ -9778,7 +9826,8 @@ struct Executor::Impl {
     // written again before a query reaches them. The run's last cell alone attends and drafts, and
     // the steps after it follow from its draft, as in draft(). The sequence's indexer tail stays
     // where it was: commit() moves it over the cells of the tokens it keeps.
-    void follow_chain(SequenceState& sequence, std::int32_t width, bool sampled) {
+    void follow_chain(SequenceState& sequence, std::int32_t width, bool sampled,
+                      const std::vector<DecodeGraphDefinition>& tails) {
         RankState& rank      = ranks[model.head_rank()];
         const cudaStream_t s = rank.stream;
         const QsaPlan& a     = *mtp->layer.qsa;
@@ -9788,17 +9837,7 @@ struct Executor::Impl {
         stage_hidden(rank.stack, width, 1);
 
         // The chain's own stacks and logits: the verification's are commit()'s and the policy's.
-        struct Planes {
-            RankState& rank;
-            float* stack;
-            void* logits;
-
-            ~Planes() {
-                rank.stack  = stack;
-                rank.logits = logits;
-            }
-        } const verification{rank, std::exchange(rank.stack, static_cast<float*>(follow_stack.p)),
-                             std::exchange(rank.logits, follow_logits.p)};
+        FollowWorkspace verification(rank, follow_stack.p, follow_logits.p);
 
         const bool ahead = mtp_read_ahead();
         mtp_enter(f.ids, n, true);
@@ -9845,13 +9884,15 @@ struct Executor::Impl {
         mtp_leave(1, true);
         float* const confidence = mtp_logprobs.p != nullptr ? f.logprobs : nullptr;
         mtp_head(1, f.step_ids + 1, nullptr, confidence, sampled ? 0 : -1);
-        const MtpPart part{&sequence, 0, 1, 0};
         for (std::int32_t i = 1; i < std::int32_t(options.draft_tokens); ++i) {
-            stage_hidden(rank.stack, 1, 0);
-            mtp_pass(std::span(&part, 1), 1, f.step_ids + i, f.step_positions + i, f.step_rope + i,
-                     true);
-            mtp_head(1, f.step_ids + i + 1, nullptr, confidence ? confidence + i : nullptr,
-                     sampled ? i : -1);
+            if (tails.empty()) {
+                follow_step(sequence, f, i, sampled);
+            } else {
+                tails[i - 1].append_if(s, [&](cudaGraphConditionalHandle h) {
+                    ops::mtp_continue_if(Tensor(f.logprobs, DType::FP32, {i}),
+                                         std::log(options.draft_min_p), h, s);
+                });
+            }
         }
         if (ahead) {
             CUDA_CHECK(cudaEventRecord(rank.ahead_join, rank.ahead[0]));
@@ -9898,7 +9939,10 @@ struct Executor::Impl {
                                              const ops::SamplingConfig* sampler,
                                              std::int32_t length) {
         const Follow from = std::exchange(followed, {});
-        if (from.sequence != &sequence || !from.committed) { return std::nullopt; }
+        if (from.sequence != &sequence || !from.committed ||
+            (!drafter && mtp_logprobs.p && options.draft_tokens > 1 && extents.empty())) {
+            return std::nullopt;
+        }
         CUDA_CHECK(ninfer::wait_for_event(follow_done));
         const auto* words      = static_cast<const std::int32_t*>(follow_result->data());
         const std::int32_t run = words[0];
@@ -9915,6 +9959,9 @@ struct Executor::Impl {
         if (sequence.position != from.position + std::uint32_t(run) || ids[0] != anchor ||
             !same_sampler) {
             return std::nullopt;
+        }
+        if (drafter && !batch_widths[1].empty()) {
+            draft_probabilities.assign(logprobs, logprobs + k);
         }
         std::size_t ran = k;
         // A masked drafter's confidences are probabilities.

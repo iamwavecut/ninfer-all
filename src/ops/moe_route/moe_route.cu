@@ -13,6 +13,7 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
 
@@ -312,7 +313,8 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
 // input load is unconditional (a column past the chunk's last token reads that token again), so
 // the loads go out together instead of each step waiting on its own, and only the kept columns'
 // sums are reduced and stored. A column's sum is the same at every Columns.
-template <class G, typename Input, bool Select, bool Staged, int Columns, int Warps>
+template <class G, typename Input, bool Select, bool Staged, int Columns, int Warps,
+          bool Split = false>
 __global__ void __launch_bounds__(Warps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
@@ -321,8 +323,9 @@ __global__ void __launch_bounds__(Warps * 32)
                             float* __restrict__ shared, ExpertRouteBias held, LogitUpdate update) {
     const int row    = blockIdx.x * Warps + (threadIdx.x >> 5);
     const int lane   = threadIdx.x & 31;
-    const int t0     = blockIdx.y * kColumnChunk;
-    const int count  = min(kColumnChunk, tokens - t0);
+    constexpr int tile = Split ? Columns : kColumnChunk;
+    const int t0       = blockIdx.y * tile;
+    const int count    = min(tile, tokens - t0);
     const bool owned = row <= experts;
     if (!Select && !Staged && !owned) { return; }
     // The staged inputs: count rows of G::kHidden values, 16-byte vectors.
@@ -391,11 +394,13 @@ __global__ void __launch_bounds__(Warps * 32)
         __syncthreads();
         if (threadIdx.x == 0) {
             cuda::atomic_ref<unsigned int, cuda::thread_scope_device> counter(*done);
-            last = counter.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == gridDim.x;
+            // Column tiles publish disjoint logits. The last CTA sees every tile.
+            const unsigned blocks = Split ? gridDim.x * gridDim.y : gridDim.x;
+            last = counter.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == blocks;
         }
         __syncthreads();
         if (!last) { return; }
-        for (int t = threadIdx.x >> 5; t < count; t += Warps) {
+        for (int t = threadIdx.x >> 5; t < (Split ? tokens : count); t += Warps) {
             select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
                           lane, ids, weights, shared, held);
         }
@@ -528,19 +533,27 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
             tokens <= kColumnChunk && current_device_tier() == DeviceTier::Blackwell;
         const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
             // The fewest columns that hold a chunk: a narrow call's loads are its own.
-            const auto with = [&]<int Columns, int Warps = kRowWarps>() {
+            const auto with = [&]<int Columns, int Warps = kRowWarps, bool Split = false>() {
                 constexpr bool kStages =
                     Columns * kHidden * static_cast<int>(sizeof(Input)) <= kStagedBytes;
                 auto* const kernel =
-                    stages && kStages
-                        ? moe_route_logits_kernel<G, Input, Select, kStages, Columns, Warps>
-                        : moe_route_logits_kernel<G, Input, Select, false, Columns, Warps>;
-                const dim3 grid(static_cast<unsigned>((experts + 1 + Warps - 1) / Warps),
-                                static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
+                    stages && kStages && !Split
+                        ? moe_route_logits_kernel<G, Input, Select, kStages, Columns, Warps, Split>
+                        : moe_route_logits_kernel<G, Input, Select, false, Columns, Warps, Split>;
+                constexpr int tile = Split ? Columns : kColumnChunk;
+                const dim3 grid(static_cast<unsigned>((experts + Warps) / Warps),
+                                static_cast<unsigned>((tokens + tile - 1) / tile));
                 ninfer::pdl::launch_arch_if(early || tokens > 1, grid, dim3(Warps * 32), 0, stream,
                                             kernel, x, r, g, experts, tokens, logits_p, done, ids_p,
                                             weights_p, shared_p, held, lowrank);
             };
+            if constexpr (Select && std::is_same_v<Input, __nv_bfloat16>) {
+                constexpr const char* key =
+                    kHidden == 2048 ? "moe_route/bf16/2048" : "moe_route/bf16/2560";
+                if (tokens >= 3 && device_route_schedule(key, tokens) == "two_columns") {
+                    return with.template operator()<2, kRowWarps, true>();
+                }
+            }
             if (tokens > 4 && stages) {
                 return with.template operator()<kColumnChunk, 2 * kRowWarps>();
             }

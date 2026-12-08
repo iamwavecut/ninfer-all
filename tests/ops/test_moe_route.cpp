@@ -10,6 +10,7 @@
 #include "core/device_launch.h"
 #include "ninfer/ops/moe_route.h"
 #include "ops/op_tester.h"
+#include "ops/common/device_route.h"
 
 #include <algorithm>
 #include <cmath>
@@ -247,6 +248,16 @@ int main() {
     // The loop adapter's router update at this geometry: the counter form and the GEMM form.
     failures += run(1, false, false, 9217u, 256, -1, 16, true);
     failures += run(40, false, false, 9219u, 256, -1, 8, false);
+    // Exercise incomplete column tiles and the counter reset with a logit update.
+    for (int hidden : {2048, 2560}) {
+        const int experts = hidden == 2048 ? 256 : 512;
+        use_geometry(hidden, hidden == 2048 ? 8 : 10);
+        const ops::DeviceRouteForce force("moe_route/bf16/" + std::to_string(hidden),
+                                          "two_columns");
+        for (int t : {3, 5, 7, 8}) {
+            failures += run(t, false, false, 9250u + t, experts, -1, 16, true);
+        }
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_route\n";
     return failures == 0 ? 0 : 1;
 }

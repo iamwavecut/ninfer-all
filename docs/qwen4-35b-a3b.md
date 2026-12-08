@@ -862,6 +862,24 @@ from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 9
 drafts. Two earlier passes with the measured share, while other tenants loaded the host's CPU, gave
 135.3 and 136.4 after the change against 144.1 and 145.9 before; later passes did not repeat them.
 
+#### MTP with a confidence floor on one GPU
+
+With device experts, a captured MTP chain can stop on the GPU after the first draft at or below
+`--draft-min-p`. On the 14-prompt, 400-token workload above, UD-IQ4_XS, INT8 KV and a 65,536-token
+context, the following are rates before and after the conditional graph nodes, in tokens per
+second. The sampled runs used temperature 0.75, Gumbel sampling and seed 72341.
+
+| Drafts and floor | RTX 4090 | RTX 5090 |
+|---|---:|---:|
+| 6, 0.65, greedy | 287.7 → 332.1 | 432.3 → 498.4 |
+| 6, 1, greedy | 237.6 → 305.7 | 359.1 → 467.0 |
+| 6, 0, greedy | 250.3 → 250.2 | 376.6 → 377.0 |
+| 6, 0.65, sampled | 271.6 → 308.2 | 415.7 → 474.8 |
+| 3, 1, sampled | 275.3 → 301.4 | 418.3 → 463.7 |
+
+For all five settings, each build returned the same reasoning and answer for each prompt. The
+automatic two-draft, 0.5-floor setting on the 4090 measured 331.9 and 334.0 tokens per second.
+
 ### Context lookup
 
 Without `--spec`, a request served alone on one device (`--max-concurrency 1`) drafts with the MTP
@@ -1559,6 +1577,22 @@ the text's tokens, the drafts keep the whole head unless `--lm-head-draft` asks 
 head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on prose. A drafter
 attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached
 again.
+
+On 2026-12-08, `ninfer-serve` ran UD-IQ4_XS with the updated MTP block, Q8_0 DFlash2,
+the IQ4_NL n-gram table, INT8 KV and one request at a time. The table gives aggregate decode
+tokens/s for 14 greedy prompts of up to 400 tokens. The baseline is revision `758baa4`.
+Runs without drafts alternated candidate, baseline, baseline, candidate. MTP uses the engine
+defaults. DFlash2 uses six drafts and a confidence floor of 0.6.
+
+| GPU | No drafts, baseline | No drafts, candidate | MTP, baseline → candidate | DFlash2, baseline → candidate |
+|---|---:|---:|---:|---:|
+| RTX 4090, 450 W | 255.38 / 255.76 | 254.64 / 253.32 | 328.92 → 332.12 | 332.91 → 339.05 |
+| RTX 5090, 575 W | 378.29 / 378.68 | 378.34 / 378.51 | 508.28 → 515.70 | 513.71 → 528.26 |
+
+Within each GPU, every mode and build produced the same 14 answers. On a separate
+58,932-token prompt, the first token without drafts took 5.58–5.74 s on the 4090
+baseline and 5.61–5.73 s on the candidate. On the 5090 the ranges were 4.10–4.16 s and
+4.18–4.19 s. With MTP the times were 6.13 → 6.16 s and 4.31 → 4.38 s respectively.
 
 With device experts on one GPU or over pipeline stages, a round of two to eight DFlash2 requests
 drafts every token and verifies one width for all of them, which the engine picks each round: the
