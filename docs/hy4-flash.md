@@ -85,7 +85,10 @@ The full Q2_K_M model with the Q4_0 table ran on one RTX 3090 (24 GB, 350 W). Wi
 expert cache, host and disk residency produced the same total negative log-likelihood,
 393.45104455431647, across 135 targets in the first 560 bytes of the repository's
 [WikiText sample](../eval/corpora/perplexity-1m/data/wikitext/00.txt). The scoring context was
-256 tokens and the stride was 128.
+256 tokens and the stride was 128. With host or disk experts, a prompt can use both experts already on
+the GPU and experts copied for this call. The engine includes both sets in each token’s weighted
+sum. Repeating a nine-token prompt on the full model produced identical BF16 logits with a cold
+or warm expert cache at 0 and 512 MiB.
 
 ## Frontend Dialect
 
