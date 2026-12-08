@@ -727,8 +727,13 @@ and on disk alike.
   spills registers. UD-IQ4_XS's verification round took 8.62 ms instead of 9.09 (its routed gate and
   up 1.55 instead of 1.99), and Qwen3.8-Flash-Next's Coder IQ1_M with host experts decoded 113.9-114.1
   tok/s with DFlash2's drafts and 105.8 with three MTP drafts, against 112.4-112.6 and 103.7-104.3
-  before the decode form changed. The down rows keep the call's unrolling: the narrower ones made
-  them slower.
+  before the decode form changed.
+- The down kernel of a decode or verification call runs one block a multiprocessor. Its warps share
+  the call's experts and rows evenly, load an expert's rows while they compute the one before, and
+  decode a row once for all the expert's tokens, over as many columns as it has. IQ4 codes select
+  their values in the codes' order, two tables and four byte permutations a word, and the sums of
+  several columns share their lane exchanges. [Expert kernels by width](#expert-kernels-by-width)
+  has the numbers.
 - Two drafts a round decode faster than three at this step cost. Through the whole head with the
   floor 0.5, UD-IQ4_XS decoded 227.8 tok/s with two drafts and 211.8 with three on code, 185.1 and
   176.6 on greedy prose; UD-IQ1_S 245.9 and 239.4 on code, 199.5 and 202.8 on prose. Without the
@@ -788,6 +793,47 @@ and on disk alike.
   products from two to eight columns made automatic drafting 3.1% slower, and loading the weights
   with the streaming cache hint (`ld.global.cs`) changed the speed by -0.8% to +1.2%; none of these
   is used. Every run wrote the tokens of the build before.
+
+### Expert kernels by width
+
+One layer's routed experts (gate and up + down, µs) at the widths of decode and verification calls,
+with the experts each call routes to, before and after the down kernel's even shares and the IQ4
+codes' order. A bench of the two launches alone on an RTX 3090 (350 W) and an RTX 4090 (450 W),
+2026-12-07; repeats differ by about 1 µs, and every middle, quantized middle and sum keeps its bits.
+
+| Tokens / experts | RTX 3090, before | RTX 3090 | RTX 4090, before | RTX 4090 |
+|---|---:|---:|---:|---:|
+| 1 / 8 | 19.4 + 12.6 | 17.3 + 11.9 | 7.3 + 6.7 | 6.6 + 5.6 |
+| 2 / 14 | 28.7 + 19.0 | 26.6 + 16.5 | 11.8 + 6.5 | 10.5 + 7.6 |
+| 4 / 24 | 40.9 + 28.4 | 39.3 + 25.1 | 32.0 + 12.8 | 31.3 + 10.4 |
+| 8 / 37 | 64.0 + 65.1 | 59.4 + 36.5 | 48.6 + 32.4 | 48.0 + 24.6 |
+
+The down kernel of two tokens is slower on the RTX 4090. Reading the gate and up rows alone takes
+45.6 µs at eight tokens on the RTX 4090 and 49.5 on the RTX 3090. At Qwen3.8-Flash-Next's widths
+(hidden 2560, experts of 640, ten a token; IQ4_XS gate and up, IQ4_NL down) the RTX 3090 went from
+32.5 + 23.0 to 29.7 + 20.5 µs at one token and from 108.5 + 143.6 to 92.1 + 74.4 at eight.
+
+UD-IQ4_XS with the RadixArk drafter on the same cards and an RTX 5090 (575 W, 2026-12-08): 14
+prompts of 400 greedy tokens through `ninfer-serve`, INT8 KV, a context of 65,536, one run a cell;
+decode tok/s before and after:
+
+| Drafting | RTX 3090 | RTX 4090 | RTX 5090 |
+|---|---:|---:|---:|
+| none | 165.0, 166.3 | 243.6, 255.0 | 374.8, 378.9 |
+| automatic (MTP and lookup) | 228.9, 237.5 | 324.0, 331.1 | 499.2, 508.0 |
+| DFlash2, 6 drafts, floor 0.6 | 228.6, 239.1 | 325.1, 334.1 | 502.5, 513.0 |
+| DFlash2, 7 drafts, no floor | 161.8, 181.2 | 243.0, 255.7 | 369.4, 389.9 |
+
+On each card the fourteen answers are the same in both builds and in every row. Tried for the gate
+and up kernel and not used, for no gain: rows streamed through shared memory, loads split from the
+decoding, and other block shapes (more resident blocks took up to 130 µs at eight tokens).
+
+Qwen3.8-Flash-Next's Coder IQ1_M with host experts on the RTX 4090 (14 prompts of 200 greedy tokens,
+the same answers in both builds, alternating passes, 2026-12-08) went from 136.3-136.7 to 139.0-139.2
+tok/s with automatic drafting and every missed expert copied to the GPU (`--expert-dma-share 1`),
+from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 96.8-96.9 without
+drafts. Two earlier passes with the measured share, while other tenants loaded the host's CPU, gave
+135.3 and 136.4 after the change against 144.1 and 145.9 before; later passes did not repeat them.
 
 ### Context lookup
 
