@@ -94,10 +94,10 @@ std::vector<std::uint16_t> make_activation(std::int32_t rows, std::int32_t token
 // cannot say, since an exact A16 fallback would pass every bound in this file.
 int expect_route(const std::string& label, const WorkspaceArena& workspace,
                  std::size_t weight_bytes, std::int32_t tokens, bool expected) {
-    if (ops::current_device_volta()) {
-        // A Volta card takes its own route at every width (ops/linear/sm70): FP16 weight slabs
-        // into cuBLAS above the small-T widths, never the int8 materialisation. Only accuracy
-        // applies there.
+    if (ops::current_device_pre_turing()) {
+        // Pre-Turing cards (Pascal and Volta) take their own routes at every width
+        // (ops/linear/sm60, ops/linear/sm70): FP16 weight slabs into cuBLAS above the small-T
+        // widths, never the int8 materialisation. Only accuracy applies there.
         return 0;
     }
     const bool engaged = workspace.peak_used() >= weight_bytes;
@@ -427,7 +427,7 @@ int run_attn_input(std::int32_t tokens, bool expected) {
 // A profile that sends every Op's widths the integer route cannot take to the route up to 300 and
 // keeps the multiples of its tile off it up to 640, with a band that asks for the route at 128.
 int run_profile_gates() {
-    if (ops::current_device_volta()) { return 0; }
+    if (ops::current_device_pre_turing()) { return 0; }
     auto profile = std::make_shared<ops::DeviceRouteProfile>();
     for (const char* family : {"w4_cublas/q4_linear_swiglu", "w4_cublas/linear_add/5120x17408",
                                "w4_cublas/linear_add/5120x6144", "w4_cublas/q4_q5_gdn_input",

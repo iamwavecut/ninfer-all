@@ -664,7 +664,7 @@ void integer_prepare(const Tensor& x, WorkspaceArena& workspace, cudaStream_t st
         x.ne[3] != 1 || tokens < 1 || tokens > kIntegerMaxTokens || k % kT2Group != 0) {
         throw std::invalid_argument("sm70 integer route: x must be a contiguous BF16 [K, T<=8]");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_PASCAL)
     const auto groups = static_cast<std::size_t>(k / kGroup) * tokens;
     auto* codes =
         static_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(k) * tokens).data);
@@ -686,7 +686,7 @@ void integer_prepare(const Tensor& x, WorkspaceArena& workspace, cudaStream_t st
     (void)workspace;
     (void)stream;
     (void)x_out;
-    throw std::logic_error("sm70 integer route: this build does not target sm_70");
+    throw std::logic_error("sm70 integer route: this build does not target Pascal or Volta");
 #endif
 }
 
@@ -696,7 +696,7 @@ void integer_project(const Activation& x, const Weight& w,
     if (destinations.empty() || destinations.size() > kMaxDestinations) {
         throw std::invalid_argument("sm70 integer route: unsupported destinations");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_PASCAL)
     DestinationEpilogue epilogue;
     for (const Destination& d : destinations) { epilogue.set[epilogue.count++] = d; }
     epilogue.factor = row_factor(w);
@@ -714,7 +714,7 @@ void integer_project(const Activation& x, const Weight& w,
     });
 #else
     (void)stream;
-    throw std::logic_error("sm70 integer route: this build does not target sm_70");
+    throw std::logic_error("sm70 integer route: this build does not target Pascal or Volta");
 #endif
 }
 
@@ -729,7 +729,7 @@ void integer_swiglu(const Activation& x, const Weight& gate, const Weight* up, T
         (joined ? gate.n != 2 * rows : (gate.n != rows || up->n != rows))) {
         throw std::invalid_argument("sm70 integer swiglu: unsupported weights or output");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_PASCAL)
     const dim3 grid(static_cast<unsigned>((rows / 4 + kPanels - 1) / kPanels));
     with_cols(x.tokens, [&]<int Cols>() {
         if constexpr (Cols > kPanelMaxTokens) {
@@ -749,7 +749,7 @@ void integer_swiglu(const Activation& x, const Weight& gate, const Weight* up, T
     });
 #else
     (void)stream;
-    throw std::logic_error("sm70 integer swiglu: this build does not target sm_70");
+    throw std::logic_error("sm70 integer swiglu: this build does not target Pascal or Volta");
 #endif
 }
 

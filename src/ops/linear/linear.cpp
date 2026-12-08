@@ -251,7 +251,7 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
     // which quantizes x once for all of its products and needs no more workspace than the group's
     // largest problem alone.
     std::vector<std::vector<detail::GgufProduct>> gguf;
-    const bool sm70_gguf = detail::sm70::takes(x.ne[1]);
+    const bool sm70_gguf = current_device_volta() && detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
         const Weight& w = *into.weight;
         validate_linear_semantics(x, w, *into.out, into.policy, into.row);
@@ -347,7 +347,7 @@ bool linear_writes_fp32(QType format) noexcept {
 
 GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
     if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
-        detail::sm70::takes(tokens)) {
+        (current_device_volta() && detail::sm70::takes(tokens))) {
         return GgufVectorInput::None;
     }
     const gguf::GgmlType type = detail::gguf_type(w.qtype);

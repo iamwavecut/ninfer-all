@@ -5099,7 +5099,7 @@ int run_softmax_attention_fp8_prompt_tests() {
     // flag is checked before the variable.
     const bool environment_quiet = std::getenv("NINFER_PROMPT_FAST") == nullptr;
     int failures = 0;
-    if (environment_quiet && !ops::current_device_volta()) {
+    if (environment_quiet && !ops::current_device_pre_turing()) {
         const ops::DeviceRouteForce on("attn_prompt_fast", "on");
         // The profile never selects the FP8 fast kernel, even forced on...
         failures += ops::detail::causal_attention_prompt_fast_kernel(
@@ -5112,7 +5112,7 @@ int run_softmax_attention_fp8_prompt_tests() {
                        ? 0
                        : 1;
     }
-    if (!ops::current_device_volta()) {
+    if (!ops::current_device_pre_turing()) {
         // The flag selects the FP8 fast kernel.
         failures += ops::detail::causal_attention_prompt_fast_kernel(
                         KvCacheStorage::Fp8E4M3Row256, true)

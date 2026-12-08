@@ -8,6 +8,7 @@
 #include "ops/linear/sm70/sm70_epilogue.cuh"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 #include "ops/linear/sm70/sm70_integer.h"
+#include "ops/linear/sm60/sm60_small.h"
 #include "ops/linear/sm70/sm70_small.h"
 
 #include <algorithm>
@@ -186,7 +187,7 @@ Activation prepare_for(const Tensor& x, std::int32_t max_rows, WorkspaceArena& w
 }
 
 bool direct_tokens(std::int32_t tokens) {
-    return small_takes(tokens) && tokens <= kSmallDirectTokens;
+    return small_takes(tokens) && (current_device_pascal() || tokens <= kSmallDirectTokens);
 }
 
 Activation prepare_direct(const Tensor& x) {
@@ -203,6 +204,8 @@ void project_for(const Activation& x, const Weight& w, std::span<const Destinati
         integer_project(x, w, destinations, stream);
     } else if (takes(x.tokens)) {
         project(x, w, destinations, stream);
+    } else if (current_device_pascal()) {
+        sm60::small_project(x, w, destinations, stream);
     } else {
         small_project(x, w, destinations, stream);
     }
@@ -214,6 +217,8 @@ void swiglu_for(const Activation& x, const Weight& gate, const Weight* up, Tenso
         integer_swiglu(x, gate, up, out, stream);
     } else if (takes(x.tokens)) {
         swiglu(x, gate, up, out, stream);
+    } else if (current_device_pascal()) {
+        sm60::small_swiglu(x, gate, up, out, stream);
     } else {
         small_swiglu(x, gate, up, out, stream);
     }
