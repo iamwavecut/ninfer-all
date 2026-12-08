@@ -5149,6 +5149,110 @@ int test_qwen4_chat_template() {
     return failures;
 }
 
+int test_qwen4_native_video_batches() {
+    // The existing 40-frame, 8fps fixture exercises multiple temporal groups.
+    // The two execution envelopes must produce identical model inputs and patch bytes.
+    auto source = resources(qwen4_template_source());
+    FrontendOptions small;
+    small.architecture = ninfer::models::Architecture::Qwen4Exp;
+    small.max_context = 262144;
+    small.vision_max_merged_tokens = 1024;
+    small.vision_adaptive_video = true;
+    FrontendOptions large = small;
+    large.vision_max_merged_tokens = 4096;
+    FrontendOptions original = small;
+    original.vision_adaptive_video = false;
+    const Frontend checkpoint = make_frontend(source, original);
+    const Frontend batched = make_frontend(source, small);
+    const Frontend whole = make_frontend(source, large);
+    const std::string bytes = read_file(NINFER_SOURCE_DIR "/examples/cli/media/temporal_events.mp4");
+    ninfer::MessagePart video;
+    video.kind = ninfer::MessagePartKind::Media;
+    video.media.kind = ninfer::MediaKind::Video;
+    video.media.bytes.assign(bytes.begin(), bytes.end());
+    video.media.media_type = "video/mp4";
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(std::move(video));
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    const auto legacy = checkpoint.prepare(input);
+    const auto& legacy_data = FrontendFactory::inspect(legacy);
+    const auto counted = batched.count_tokens(input);
+    const auto a = batched.prepare(input);
+    const auto b = whole.prepare(input);
+    const auto& x = FrontendFactory::inspect(a);
+    const auto& y = FrontendFactory::inspect(b);
+    int failures = check(x.token_ids == y.token_ids && x.token_types == y.token_types &&
+                         x.positions == y.positions && x.rope_delta == y.rope_delta &&
+                         x.token_ids.size() == counted &&
+                         x.prepare.vision_tokens == y.prepare.vision_tokens &&
+                         x.prepare.vision_tokens > small.vision_max_merged_tokens,
+                         "native video batching changed the model prompt");
+    failures += check(legacy_data.vision_items.size() == 1 &&
+                      legacy_data.prepare.vision_tokens <= small.vision_max_merged_tokens,
+                      "default checkpoint geometry changed");
+    if (y.vision_items.size() != 1 || x.vision_items.size() <= 1) {
+        return failures + check(false, "native Qwen4 video did not split at the workspace limit");
+    }
+    const auto full = y.media_payloads.front()->span();
+    std::size_t cursor = 0, group = 0;
+    bool identical = true;
+    for (std::size_t i = 0; i < x.vision_items.size(); ++i) {
+        const auto& item = x.vision_items[i];
+        const auto patches = x.media_payloads[i]->span();
+        identical = identical && x.media_payloads[i]->backing &&
+            x.media_payloads[i]->backing_offset == cursor &&
+            item.patch_count / 4 <= small.vision_max_merged_tokens &&
+            item.grid.height == y.vision_items.front().grid.height &&
+            item.grid.width == y.vision_items.front().grid.width &&
+            item.patch_begin * ninfer::models::qwen3_5::kPreparedVisionPatchFeatures == cursor &&
+            cursor <= full.size() && patches.size() <= full.size() - cursor;
+        if (!identical) { break; }
+        identical = identical && std::equal(patches.begin(), patches.end(), full.begin() + cursor);
+        for (std::size_t j = 0; j < item.timestamps.size(); ++j, ++group) {
+            if (group >= y.vision_items.front().timestamps.size()) { identical = false; break; }
+            const auto& left = item.token_spans[j];
+            const auto& right = y.vision_items.front().token_spans[group];
+            identical = identical && item.timestamps[j] == y.vision_items.front().timestamps[group] &&
+                        left.begin == right.begin && left.count == right.count;
+        }
+        cursor += patches.size();
+    }
+    failures += check(identical && cursor == full.size() &&
+                      group == y.vision_items.front().timestamps.size(),
+                      "native video batches changed timestamps, token spans or BF16 patch bytes");
+    // A genuinely smaller window must resize, not just split the same patches.
+    FrontendOptions tiny = small;
+    tiny.vision_max_merged_tokens = 64;
+    const Frontend reduced = make_frontend(source, tiny);
+    const auto small_prompt = reduced.prepare(input);
+    const auto& reduced_data = FrontendFactory::inspect(small_prompt);
+    bool bounded = reduced_data.token_ids.size() == reduced.count_tokens(input) &&
+                   reduced_data.prepare.vision_tokens < x.prepare.vision_tokens;
+    std::vector<double> reduced_times, original_times;
+    for (const auto& item : reduced_data.vision_items) {
+        const auto group_tokens = std::uint64_t(item.grid.height) * item.grid.width / 4;
+        bounded = bounded && group_tokens <= tiny.vision_max_merged_tokens / 2 &&
+                  item.patch_count / 4 <= tiny.vision_max_merged_tokens &&
+                  item.grid.height % 2 == 0 && item.grid.width % 2 == 0 &&
+                  item.grid.width > item.grid.height &&
+                  item.content_digest != x.vision_items.front().content_digest;
+        reduced_times.insert(reduced_times.end(), item.timestamps.begin(), item.timestamps.end());
+    }
+    for (const auto& item : x.vision_items) {
+        original_times.insert(original_times.end(), item.timestamps.begin(), item.timestamps.end());
+    }
+    failures += check(bounded && reduced_times == original_times,
+                      "adaptive resize must respect the area bound and preserve temporal sampling");
+    const auto repeat = batched.prepare(input);
+    const auto& z = FrontendFactory::inspect(repeat);
+    failures += check(z.prepare.media_cache_hits == 1 && z.token_ids == x.token_ids &&
+                      z.positions == x.positions && z.vision_items.size() == x.vision_items.size(),
+                      "native video repeat did not reuse the prepared media");
+    return failures;
+}
+
 int test_qwen4_reasoning_close() {
     const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
     // The reasoning and content `tokens` publish, the execution boundary and the reported close.
@@ -5316,6 +5420,7 @@ int main() {
     failures += test_thinking_budget_ignores_quoted_close(frontend);
     failures += test_qwen4_chat_template();
     failures += test_qwen4_reasoning_close();
+    failures += test_qwen4_native_video_batches();
     failures += test_held_close_accounting(frontend);
     failures += test_constrained_close_is_exact(frontend);
     failures += test_structured_thinking_control(frontend);

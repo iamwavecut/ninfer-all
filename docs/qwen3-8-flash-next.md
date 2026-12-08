@@ -888,6 +888,9 @@ there, so a prompt's media are bounded by the context, not by that limit. The MT
 requests draft: the cell before a media token takes that token's merged embedding, and the cells
 rotate at the target's positions, on the three axes over media.
 
+The optional `--vision-adaptive-video` mode uses resource-bounded video geometry and native temporal
+execution items; see [media preprocessing](serving.md#media-urls). Checkpoint geometry remains the default.
+
 `--vision-residency overlay` keeps the tower in pinned host memory instead. Each item's blocks
 upload into a window at the start of the first device's workspace, two layer slots taking turns a
 layer ahead of the encode, and the item encodes there with the same kernels on the same weights:

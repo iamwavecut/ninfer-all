@@ -561,6 +561,11 @@ int run_tests() {
                              "--vision-offload", "on"})
                               .vision_residency == ninfer::VisionResidency::Overlay,
                       "--vision-offload on is not an alias of overlay residency");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision",
+                             "--vision-adaptive-video"}).vision_adaptive_video &&
+                      !parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision",
+                              "--vision-adaptive-video", "--no-vision-adaptive-video"}).vision_adaptive_video,
+                      "adaptive video opt-in or explicit disable was not preserved");
     {
         const ninfer::cli::Options cpu =
             parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--vision-cpu"});
@@ -749,6 +754,7 @@ int run_tests() {
                                         "--top-p",
                                         "--vision",
                                         "--vision-max-merged",
+                                        "--vision-adaptive-video",
                                         "--vision-offload",
                                         "--vision-residency",
                                         "--vram-headroom-mib",
