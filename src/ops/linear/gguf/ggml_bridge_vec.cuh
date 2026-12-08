@@ -1817,7 +1817,9 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
         shares[threadIdx.x] = {p.first[expert], begin, p.bounds[expert + 1] - begin};
     }
     if (threadIdx.x < unsigned(p.pairs)) { pairs[threadIdx.x] = p.sorted[threadIdx.x]; }
-    for (int i = threadIdx.x; i < kShareWarps * R * kShareTokens; i += blockDim.x) { totals[0][0][i] = 0; }
+    for (int i = threadIdx.x; i < kShareWarps * R * kShareTokens; i += blockDim.x) {
+        totals[i / (R * kShareTokens)][i / kShareTokens % R][i % kShareTokens] = 0;
+    }
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k = p.k, slices = k / 32, full = slices / 32, rem = slices % 32, items = R * rem;
@@ -1946,8 +1948,8 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
             if (lane % kEach != 0 || j >= n || row >= p.rows) { return; }
             const int pair = pairs[c0 + j];
             if (p.weighted != nullptr) {
-                totals[warp][own / C][pair / p.per_token] +=
-                    static_cast<unsigned long long>(fixed_product(value, p.weights[pair]));
+                atomicAdd(&totals[warp][own / C][pair / p.per_token],
+                          static_cast<unsigned long long>(fixed_product(value, p.weights[pair])));
             } else if (p.out_f32 != nullptr) {
                 p.out_f32[std::int64_t(pair) * p.rows + row] = value;
             } else {
@@ -1957,7 +1959,7 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
         // Four pairs at a time at most: eight accumulators a row cost more than decoding the rows
         // again. A column's sum is the same in each unrolling.
         const auto piece = [&](int c0, int n) {
-            if (T == 1 || n == 1) {
+            if (n == 1) {
                 run.template operator()<1>(c0, 1);
             } else if (T == 2 || n == 2) {
                 run.template operator()<2>(c0, 2);
@@ -1965,29 +1967,31 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
                 run.template operator()<4>(c0, n);
             }
         };
-        if constexpr (T <= 4) {
-            piece(share.begin, share.n);
-        } else {
+        constexpr int kPiece = T < 4 ? T : 4;
 #pragma unroll 1
-            for (int c = 0; c < share.n; c += 4) { piece(share.begin + c, min(share.n - c, 4)); }
+        for (int c = 0; c < share.n; c += kPiece) {
+            piece(share.begin + c, min(share.n - c, kPiece));
         }
     }
     if (p.weighted != nullptr && begin < end) { add((end - 1) / experts); }
 }
 
-// A call of at most kShareTokens tokens and kSharePairs pairs runs its weighted (down) products
-// through moe_shares_kernel, and its gate and up products at up to four tokens, NVFP4's at up to
-// eight: eight tokens of IQ4_NL rows took 257 us instead of 249 on an A40.
+// A call of two to kShareTokens tokens and at most kSharePairs pairs takes moe_shares_kernel for its
+// weighted (down) products, and for its gate and up products but Q8_0's, which memory bounds (466 us
+// before, 483 after at eight tokens on an A40), and IQ4_NL's past four tokens (249 and 257 us). One
+// token's products keep moe_rows1_kernel (without drafts Inkling 2 decoded 116.0 tok/s instead of 112.9
+// on an RTX 3090, Gemma 4 26B 457.9 instead of 451.6 and Flint 451.6 instead of 444.7 on an RTX 5090).
 template <ggml_type type, int T>
 bool moe_shares(const MoeVecArgs& args) {
+    constexpr bool kRows = type != GGML_TYPE_Q8_0 && (T <= 4 || type != GGML_TYPE_IQ4_NL);
     return (kSpreadForm<type> || (args.k / 32) % 32 == 0) && args.gate == nullptr &&
            args.pairs <= kSharePairs && args.pairs <= kShareTokens * args.per_token &&
-           (args.weighted != nullptr || T <= 4 || type == GGML_TYPE_NVFP4);
+           (kRows || args.weighted != nullptr);
 }
 
 template <ggml_type type, int T, bool Fused, bool Cooperative = false>
 void moe_launch_chunk(const MoeVecArgs& args, int max_active, cudaStream_t stream) {
-    if constexpr (!Fused && !Cooperative) {
+    if constexpr (!Fused && !Cooperative && T > 1) {
         if (moe_shares<type, T>(args)) {
             ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, 0, stream,
                                      moe_shares_kernel<type, T>, args);

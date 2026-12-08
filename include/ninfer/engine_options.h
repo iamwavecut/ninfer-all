@@ -119,7 +119,9 @@ struct SpeculativeOptions {
     // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
     // them unless lookup_ngram is set; Flint at max_concurrency
     // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
-    // with host or disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // with its assistant, kAutomaticDraftTokens a round with host or disk experts; its 26B-A4B
+    // also takes kAutomaticDeviceDraftTokens beside the context lookup with device experts at
+    // max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; others run without drafts. options() report the backend.

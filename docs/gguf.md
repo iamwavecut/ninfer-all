@@ -99,6 +99,25 @@ sums](flint.md#f16-activation-sums)).
   slice's dot is an exact integer in both kernels, and within a kernel a column's sum does not
   depend on the other columns; the two kernels add a row's blocks in different orders, so a
   verification call's sums may differ from a decode call's in their last bits.
+- **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
+  its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
+  multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
+  evenly, and each decodes four rows of an expert once for all of its tokens. Qwen4-35B-A3B's, Qwen3.8-Flash-Next's and, in calls of 2 to 8 tokens, Gemma 4
+  26B-A4B's and Flint's device experts take grouped kernels that also quantize their middles once
+  ([expert kernels by width](qwen4-35b-a3b.md#expert-kernels-by-width)). One token's products of the
+  other families keep a block per expert: even shares decoded Inkling 2 at 112.9 tok/s against 116.0
+  on an RTX 3090, and Gemma 4 26B-A4B at 451.6 against 457.9 and Flint at 444.7 against 451.6 on an
+  RTX 5090. The sums keep their bits in every form. One layer's gate and up + down products on an A40 (300 W, December 8,
+  2026), µs, before and after the even shares:
+
+  | Tokens | Inkling 2's widths, NVFP4 | DeepSeek-V4.1's widths, IQ1_M and IQ2_XXS |
+  |---|---:|---:|
+  | 2 | 96.1 + 57.8, 91.6 + 53.4 | 152.3 + 103.3, 150.5 + 88.6 |
+  | 4 | 164.6 + 106.6, 160.2 + 90.8 | 371.7 + 251.0, 323.3 + 178.6 |
+  | 8 | 342.9 + 254.3, 300.3 + 166.3 | 819.7 + 449.4, 458.0 + 272.0 |
+
+  `IQ4_XS` gate and up products at Inkling 2's widths are slower at three and four tokens (131.3 to
+  134.7 and 151.0 to 157.7) and faster at eight (246.4 to 240.8).
 - **More columns** (prompts) take llama.cpp's integer tensor-core kernel (`mul_mat_q`, vendored
   in `third_party/ggml-quants` under its MIT license with the changes its `README.ninfer.md`
   lists) with its Ampere tile table; `PTQ1_0` takes it with a tile loader that expands each

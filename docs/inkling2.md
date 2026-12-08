@@ -89,6 +89,12 @@ tokenization, the chat template, output parsing and the serving protocols.
   ([Flint](flint.md#what-runs)): greedy decode without drafts went from 224.0-224.4 to 224.9-225.0
   tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
   tokens.
+- **Verification experts.** The routed experts of a call of two to eight tokens run in [even
+  shares](gguf.md#products) of their rows. Greedy decode with DSpark, 14 prompts of up to 400 tokens on an
+  RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
+  108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
+  DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
+  in each comparison.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place

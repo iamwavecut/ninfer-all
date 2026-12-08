@@ -73,6 +73,12 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   expert guess beside the lanes one request ran 449.7 / 441.0. A 24 GB card keeps the experts in
   host memory and launches none: an RTX 4090 decoded at 216.5 / 212.4 tok/s before and 216.8 /
   211.8 now.
+- **Grouped experts.** A call of two to eight tokens runs the [grouped expert
+  products](gguf.md#products). On an RTX 5090 with INT8 KV and sixteen slots, 1, 4, 8 and 16
+  simultaneous requests without drafts decoded at 457, 1,082, 1,423 and 1,587 tok/s before the
+  change and at 457, 1,142, 1,493 and 1,568 with it. These are aggregate rates from one interval
+  per width. In four alternating single-request runs the two builds gave 450.7–451.3 tok/s
+  and identical reasoning and answer bytes on fourteen prompts (December 8, 2026).
 - **Router clears the expert sums.** The decode call's router kernel, whose last block selects the
   routes, also zeroes the block's fixed-point expert sums, so the graph has no memset node per MoE
   block. Greedy decode on an RTX 5090 went from 411.7-411.9 to 421.9 tok/s with the same tokens.
