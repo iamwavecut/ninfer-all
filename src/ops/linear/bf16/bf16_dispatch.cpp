@@ -54,10 +54,11 @@ void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
 
 bool bf16_dispatch_vector(const Tensor& x, const Weight& weight, const Tensor& out,
                           LinearPolicy policy) {
-    return out.dtype == DType::BF16 &&
-           select_bf16_launch(weight.n, weight.k, x.ne[1], policy) ==
-               select_bf16_general_launch(x.ne[1]) &&
-           bf16_general_vector(x, weight);
+    return bf16_general_vector(x, weight) &&
+           (out.dtype == DType::FP32 ||
+            (out.dtype == DType::BF16 &&
+             select_bf16_launch(weight.n, weight.k, x.ne[1], policy) ==
+                 select_bf16_general_launch(x.ne[1])));
 }
 
 bool bf16_dispatch_vector_columns(const Weight& weight, std::int32_t columns) {

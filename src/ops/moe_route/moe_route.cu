@@ -5,8 +5,9 @@
 // accumulation), then one warp per token whose lanes sort their logits once and take top-k rounds
 // of the lanes' best heads, preferring the lower index on ties (softmax is monotonic). Given a
 // completion counter, a call of up to eight tokens runs the second step in the GEMV's last CTA
-// instead of a launch of its own, with the same code. On Blackwell such a call stages its inputs in
-// shared memory. A low-rank logit update joins each expert logit as the GEMV stores it, or in a
+// instead of a launch of its own, with the same code. On Blackwell a block stages its inputs when
+// they fit in shared memory and the device profile has not selected the two-column split. A
+// low-rank logit update joins each expert logit as the GEMV stores it, or in a
 // launch of its own after the GEMMs.
 #include "ninfer/ops/moe_route.h"
 
@@ -48,8 +49,8 @@ struct Geometry {
 };
 using FlashNext = Geometry<2560, 10>;
 using MoeA3B    = Geometry<2048, 8>;
-// On Blackwell a call of up to eight tokens reads its inputs into shared memory once per CTA,
-// before the products, where they fit: every row's warp then reads them there instead of from L2 in
+// On Blackwell the unsplit kernel for up to eight tokens stages its inputs once per CTA when
+// they fit in shared memory. Every row's warp then reads them there instead of from L2 in
 // its product loop, where each of the lane's steps waited on its own input loads. On an RTX 5090
 // staging took 1.2 us off the GEMV's 5.5 at one token. From five tokens on the CTA holds eight rows
 // and selects eight tokens at once: Qwen4-35B-A3B's rounds of eight tokens ran 1.3% faster than

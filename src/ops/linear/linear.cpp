@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -57,7 +58,7 @@ void validate_linear_policy(LinearPolicy policy) {
 }
 
 void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& out,
-                               LinearPolicy policy) {
+                               LinearPolicy policy, std::optional<std::int32_t> row = std::nullopt) {
     if (x.dtype != DType::BF16 ||
         (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
         throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
@@ -74,7 +75,10 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (w.n <= 0 || w.k <= 0) {
         throw std::invalid_argument("linear: weight n/k must be positive");
     }
-    if (x.ne[0] != w.k || out.ne[0] != w.n || out.ne[1] != x.ne[1]) {
+    if (row && (*row < 0 || *row > out.ne[0] || w.n > out.ne[0] - *row)) {
+        throw std::invalid_argument("linear_together: rows outside out");
+    }
+    if (x.ne[0] != w.k || (!row && out.ne[0] != w.n) || out.ne[1] != x.ne[1]) {
         throw std::invalid_argument("linear: expected [K,T] x [N,K] -> [N,T]");
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
@@ -240,7 +244,7 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream) {
-    std::vector<detail::Bf16VectorProduct> vector;
+    std::vector<detail::Bf16VectorProduct> vectors;
     std::vector<detail::Q8RowsProduct> q8_rows;
     // The GGUF problems without an input gather, grouped by block type and by whether their rows
     // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
@@ -250,20 +254,11 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
     const bool sm70_gguf = detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
         const Weight& w = *into.weight;
-        // Part of the rows of `out`: the Q8 and GGUF launches write it in place.
+        validate_linear_semantics(x, w, *into.out, into.policy, into.row);
         const bool part = into.row != 0 || into.out->ne[0] != w.n;
-        if (part) {
-            if (into.row < 0 || into.out->ne[0] - into.row < w.n || !into.out->is_contiguous()) {
-                throw std::invalid_argument("linear_together: rows outside out");
-            }
-            validate_linear_semantics(x, w, Tensor(into.out->data, into.out->dtype, {w.n, x.ne[1]}),
-                                      into.policy);
-        } else {
-            validate_linear_semantics(x, w, *into.out, into.policy);
-        }
-        if (!part && w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
+        if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
             detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
-            vector.push_back({.weight = into.weight, .out = into.out});
+            vectors.push_back({.weight = into.weight, .out = into.out, .row = into.row});
             continue;
         }
         if (w.qtype == QType::Q8_G32_FP16 && !sm70_route(x, w, into.policy, &workspace) &&
@@ -314,7 +309,7 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
         tiles ? detail::launch_q8_a16_tiles(x, q8_rows, stream)
               : detail::launch_q8_a16_rows_together(x, q8_rows, stream);
     }
-    if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
+    if (!vectors.empty()) { detail::bf16_general_vector_together(x, vectors, stream); }
 }
 
 bool linear_columns_alone(const Weight& w, std::int32_t columns) {

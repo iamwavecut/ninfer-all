@@ -55,6 +55,7 @@
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/request.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/silu_mul.h"
@@ -2752,6 +2753,18 @@ struct Executor::Impl {
                                          head_columns));
             }
             bytes = std::max(bytes, projected + gather);
+            if (mtp) {
+                const int cols   = std::min(head_columns, static_cast<int>(options.sequences));
+                const int picks  = options.sampled_drafts ? kSamplingTopKCap : 1;
+                const auto lists = rank == 0 ? device.size() : std::size_t(1);
+                const auto keys =
+                    round_up(std::uint64_t(cols) * picks * lists * sizeof(std::int64_t));
+                const auto sort =
+                    options.sampled_drafts
+                        ? ops::draft_shard_workspace_bytes(static_cast<int>(head_rows(rank)), cols)
+                        : 0;
+                bytes = std::max<std::size_t>(bytes, gather + keys + sort);
+            }
             if (rank == 0) {
                 bytes = std::max(bytes, projection_workspace(whole_head,
                                                              std::max(head_columns, whole_columns)));
@@ -9324,7 +9337,19 @@ struct Executor::Impl {
         }
         Tensor logits(rank.logits, DType::BF16, {static_cast<std::int32_t>(config.vocab_size), n});
         if (tensor()) {
-            run_divided_mtp_head(mixed);
+            // The multi-block sampler and the rank shortlists use the same total-order keys.
+            // Keep the full logits when the caller also reads a probability or runner-up, or a
+            // small shard's existing link carries fewer bytes than its shortlist.
+            const int picks = sampled_step < 0 ? 1 : kSamplingTopKCap;
+            const auto payload =
+                std::size_t(std::min(head_columns, n)) * picks * sizeof(std::int64_t);
+            const bool ids_only =
+                !second && !logprobs &&
+                (sampled_step < 0 || ops::sampling_workspace_capacity_bytes(domain, n, n) != 0) &&
+                std::all_of(head_links.begin(), head_links.end(),
+                            [&](const StageLink& link) { return link.slot_bytes() >= payload; });
+            run_divided_mtp_head(mixed, ids_only ? out : nullptr, sampled_step);
+            if (ids_only) { return; }
         } else {
             project(mtp->head, mixed, logits, ws, s);
         }
@@ -9408,7 +9433,9 @@ struct Executor::Impl {
     // projects its rows of the head, and rank 0 places its rows and every other rank's, which come
     // over that rank's head link, into the logits, head_columns columns at a time. The other
     // ranks' streams fork from rank 0's and join it again, so a captured draft spans every rank.
-    void run_divided_mtp_head(const Tensor& mixed) {
+    // An ID-only draft exchanges one ordered key per column for greedy, or up to the sampler's
+    // top-k cap for a draw. Rank zero draws with the request's original position and global ids.
+    void run_divided_mtp_head(const Tensor& mixed, std::int32_t* ids, int sampled_step) {
         const std::size_t n        = device.size();
         const auto h               = static_cast<std::int32_t>(config.hidden_size);
         const auto vocab           = static_cast<std::size_t>(config.vocab_size);
@@ -9418,6 +9445,16 @@ struct Executor::Impl {
         const auto on      = [&](std::size_t r, const auto& f) {
             RankBinding bind(device, r);
             f(ranks[r]);
+        };
+        const int picks        = sampled_step < 0 ? 1 : kSamplingTopKCap;
+        const auto select_keys = [&](const Tensor& part, int first, Tensor& keys, RankState& rank) {
+            const int valid = std::clamp(domain - first, 0, part.ne[0]);
+            if (sampled_step < 0) {
+                Tensor best = keys.view({part.ne[1]});
+                ops::argmax_shard(part, first, valid, best, rank.stream);
+            } else {
+                ops::draft_shard_candidates(part, first, valid, keys, *rank.workspace, rank.stream);
+            }
         };
         if (std::size_t(columns) > options.sequences) {
             throw std::logic_error("qwen4_exp: a divided draft head reads one column a sequence");
@@ -9448,7 +9485,14 @@ struct Executor::Impl {
                 on(r, [&](RankState& rank) {
                     Tensor part(rank.logits, DType::BF16, {rows_of(r), count});
                     project(mtp->rank_heads[r - 1], input(r), part, *rank.workspace, rank.stream);
-                    head_links[r - 1].send(part.data, part.bytes(), slot, rank.stream);
+                    if (ids) {
+                        auto temp   = rank.workspace->scope();
+                        Tensor keys = rank.workspace->alloc(DType::I64, {picks, count});
+                        select_keys(part, static_cast<int>(bounds[r]), keys, rank);
+                        head_links[r - 1].send(keys.data, keys.bytes(), slot, rank.stream);
+                    } else {
+                        head_links[r - 1].send(part.data, part.bytes(), slot, rank.stream);
+                    }
                 });
             }
             on(0, [&](RankState& rank) {
@@ -9462,6 +9506,32 @@ struct Executor::Impl {
                 };
                 Tensor own(buffer.data, DType::BF16, {rows_of(0), count});
                 project(mtp->head, input(0), own, *rank.workspace, rank.stream);
+                if (ids) {
+                    auto temp = rank.workspace->scope();
+                    Tensor all =
+                        rank.workspace->alloc(DType::I64, {picks, count, static_cast<int>(n)});
+                    Tensor keys(all.data, DType::I64, {picks, count});
+                    select_keys(own, 0, keys, rank);
+                    auto* entries = static_cast<std::int64_t*>(all.data);
+                    for (std::size_t r = 1; r < n; ++r) {
+                        head_links[r - 1].recv(entries + r * count * picks, keys.bytes(), slot,
+                                               rank.stream);
+                    }
+                    Tensor winners(ids + c, DType::I32, {count});
+                    if (sampled_step < 0) {
+                        ops::argmax_merge_shards(all.view({count, static_cast<int>(n)}), winners,
+                                                 rank.stream);
+                    } else {
+                        const auto* configs =
+                            static_cast<const ops::SamplingConfig*>(mtp_draft_configs.p);
+                        auto* positions = static_cast<int*>(mtp_draft_keys.p) +
+                                          std::int64_t(sampled_step) * columns + c;
+                        ops::sample_draft_shards(all, domain, configs + c,
+                                                 Tensor(positions, DType::I32, {count}),
+                                                 ops::kSamplePurposeDecode, winners, rank.stream);
+                    }
+                    return;
+                }
                 place(0);
                 for (std::size_t r = 1; r < n; ++r) {
                     head_links[r - 1].recv(buffer.data,
