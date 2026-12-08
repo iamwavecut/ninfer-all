@@ -1,6 +1,7 @@
 #include "calibration/route_catalog.h"
 
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/projection_shapes.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
@@ -28,6 +29,12 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         catalog.push_back({std::move(key), std::move(candidates)});
     };
 
+    add("moe_route/bf16/2048", {"two_columns"});
+    add("moe_route/bf16/2560", {"two_columns"});
+    add("gguf_projection/q5_k/12288x2048", {"static_k"});
+    for (const auto& shape : ops::gguf::kQ8Projections) {
+        add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
+    }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
@@ -101,6 +108,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         const std::vector<std::string> q4_linear_add = {"small_t_c8", "small_t_c16", "small_t_c32"};
         add("q4_linear_add/5120x6144", q4_linear_add);
         add("q4_linear_add/5120x17408", q4_linear_add);
+        add("q6_head/248320x2048", {"gemv", "small_t"});
         add("q6_head/248320x5120", {"gemv", "small_t"});
         add("q4_linear_swiglu/34816x17408x5120",
             {"gemv_pair", "small_t_tiled", "split_half_pair_c40", "split_half_pair_c48",

@@ -939,9 +939,11 @@ including that one, so every round verifies at least one; P=0 disables the calcu
 drafts and verifies one. A batch drafts until each of its requests has reached such a draft (or the
 last step) and verifies each request's own selected prefix, the rows packed at their own widths
 (all at the largest one when a request gathers logprobs). This is distinct from the sampling
-`--min-p` filter. With a floor each draft step runs from its own CUDA Graph and the host reads the
-step's probabilities before it starts the next, so `drafted_tokens` counts the steps that ran;
-each verification width up to 8 has its own CUDA Graph. A round of several requests runs without
+`--min-p` filter. With a floor, a single request whose MTP draft follows a verification on one GPU with
+device-resident experts uses CUDA Graph conditionals. After each draft, the GPU reads the
+confidences computed so far and launches the next step only if every confidence exceeds the floor.
+The first draft at or below the floor participates in verification. Eager chains with a floor read
+the confidence on the host between steps. Verification widths up to 8 have their own CUDA Graphs. A round of several requests runs without
 graphs; the graphs of a single request's passes are captured at startup and shared by the
 sequences. The floor is part of the disk context-cache profile. `--spec mtp` keeps the full window
 unless `--draft-min-p` is set; the automatic drafting uses 0.5 unless `--draft-min-p` sets another
@@ -1094,8 +1096,12 @@ drafting, and 122.4, 93.7 and 113.8 with the Coder IQ1_M release, 1.19, 1.09 and
 with the floor 0.8 decoded within 5% of four (1.13 times MTP in geometric mean, as four) while
 verifying 68-73% more drafts. A round of several requests verifies at most 64 tokens, within which
 eight requests draft four tokens each ([MTP with several requests](#mtp-with-several-requests)), and
-with device experts a round of several requests verifies the width with the most expected tokens a
-second ([measured on Qwen4-35B-A3B](qwen4-35b-a3b.md#dflash2-drafting)); concurrent answers to one prompt
+on one GPU with device experts the engine measures the proposal and verification costs at
+startup. For one request with a positive confidence floor it evaluates every width up to the
+configured limit. At each round it uses the drafter's confidence and recent acceptance to choose
+the width with the most expected tokens per second within that floor. A zero floor keeps the
+configured width for a single request. With several requests it chooses from the measured batch
+widths ([measurements on Qwen4-35B-A3B](qwen4-35b-a3b.md#dflash2-drafting)); concurrent answers to one prompt
 can differ from run to run with or without drafts.
 `--lookup-ngram 3` beside seven drafts decoded 85.9, 76.4 and 49.5 tokens per second on IQ3_S, below
 the drafter alone. Under tensor parallelism over two RTX 3090s (Q2_0, device experts, which draft

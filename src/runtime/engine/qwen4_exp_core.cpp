@@ -1006,7 +1006,7 @@ struct Qwen4ExpCore::Impl {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
         }
-        for (std::size_t b = 2; b <= slots.size(); ++b) {
+        for (std::size_t b = 1; b <= slots.size(); ++b) {
             for (const auto& [width, seconds] : i.executor->batch_widths(b)) {
                 width_planner.seed(b, width, seconds);
             }
@@ -3432,7 +3432,7 @@ struct Qwen4ExpCore::Impl {
             draft_extents[j] =
                 static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
         }
-        // Several block-drafted requests verify one width, the one their drafts' probabilities,
+        // Block-drafted requests verify one width, the one their drafts' probabilities,
         // what such drafts kept lately and the measured round times favour.
         std::uint32_t planned = 0;
         std::vector<float> predicted(b, 0.0F);
@@ -3444,9 +3444,14 @@ struct Qwen4ExpCore::Impl {
                 limits[j] = static_cast<std::uint32_t>(std::min<std::size_t>(
                     drafts, batch[j]->output.model_token_budget_remaining(
                                 batch[j]->budget->remaining()) - 1));
+                if (b == 1) { limits[j] = std::min(limits[j], draft_extents[j]); }
                 ratios[j] = batch[j]->draft_yield.ratio();
             }
-            for (const auto& offered : batch_widths) { widths.push_back(offered.width); }
+            for (const auto& offered : batch_widths) {
+                if (b > 1 || offered.width <= std::max(2U, limits.front() + 1U)) {
+                    widths.push_back(offered.width);
+                }
+            }
             planned = width_planner.select(widths, probabilities, limits, ratios);
             for (std::size_t j = 0; j < b; ++j) {
                 draft_extents[j] = std::min(planned - 1U, limits[j]);
