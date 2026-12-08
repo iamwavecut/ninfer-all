@@ -24,6 +24,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
 | RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
+| RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -755,6 +756,31 @@ to +2.4%. On an RTX PRO 6000 Blackwell Server Edition at 600 W, MTP went from 49
 Greedy token IDs matched for each prompt in both graph layouts. The RTX 5070 used GSQ IQ3_XXS and
 a BF16 n-gram table, and the RTX PRO 6000 used Q8_0 for both. The rented-host tests used a CUDA
 workload to compete for GPU time. The reporter's Wayland run used the released graph layout.
+
+## RTX 4060 and GTX 1080 Ti: Gemma 4
+
+Reported by @drgf2y7cb7-afk in
+[iamwavecut/ninfer-all#661](https://github.com/iamwavecut/ninfer-all/issues/661), 6 December 2026.
+
+The reporter ran a local build based on `cd09a9043d63` with CUDA 12.9.86 and GCC 14.2 on Linux,
+with a Ryzen 7 3700X. The RTX 4060 handled wide prefill. Both GPUs and eight CPU expert threads
+computed narrow calls and decode. The GTX 1080 Ti used the expert weights as stored. The server used
+65,536 positions of INT8 KV, a 4 GiB host prefix cache, one request at a time and no speculation.
+
+All 92 full-vocabulary logit comparisons matched exactly between the configurations. The report
+also records 46 replay comparisons per configuration. An installed-system check processed a
+63,000-token prompt and generated 32 tokens without truncation, with the Vision helper resident.
+
+| Workload | RTX 4060 only | RTX 4060 + GTX 1080 Ti |
+|---|---:|---:|
+| Saved 22.7K-token request, with no tool execution | 12.00 s | 11.17 s |
+| Cached 12K-token follow-up | 1.75 s | 1.42 s |
+| 11 input tokens, 128 generated tokens | 2.77 s | 2.91 s |
+
+These are single runs on the same host, binary, artifact and requests. The single-GPU run used
+a fixed 768 MiB expert cache. The two-GPU run used automatic expert caches and workspace reuse.
+The times measure the complete configurations. The Pascal path in this test was local to the
+reporter's build.
 
 ## Send a report
 
