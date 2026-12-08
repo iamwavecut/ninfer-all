@@ -153,9 +153,10 @@ sums](flint.md#f16-activation-sums)).
   the stored weights as BF16 operands and multiply them by the BF16 inputs and middles as they
   are: no activation is quantized, and a row's sum is the tensor cores' FP32 sum of exact
   products. An expert's multipliers, SiLU and the per-pair rounding into the fixed-point sum are
-  the integer kernels'. The RTX 50 series converts the codes and multiplies BF16 pairs in one
-  instruction each; sm_80 to sm_89 move two codes into BF16 bit positions with each integer
-  operation and multiply BF16 pairs too. CPU threads do not reproduce these sums, so host and disk
+  the integer kernels'. Each tensor-core operand pairs the two codes in one stored byte to keep
+  the FP32 reduction order. The RTX 50 series converts each byte directly. On sm_80 through sm_89
+  the kernels expand each byte to a BF16 pair with integer operations and multiply its block scale
+  into both values. CPU threads do not reproduce these sums, so host and disk
   banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
   This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
   ones keep their vector kernels ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).

@@ -14,10 +14,8 @@ namespace ninfer::ops::detail {
 // Whether the current device runs the form: BF16 tensor cores (sm_80 or newer).
 [[nodiscard]] bool nvfp4_tc_device();
 
-// The inputs in the order the kernels read them, and the call's zeroed sum: pair 32 b + 8 s + j of a
-// token holds two values of 16-value sub-block 4 b + s. On RTX 50-series cards these are values j
-// and j + 8, the two of a code byte; on older ones two values whose codes lie 16 bits apart in a
-// word (pair_value).
+// Pair 32*b + 8*s + j of a token holds values j and j + 8 of 16-value sub-block 4*b + s.
+// These are the two values of one stored weight byte.
 struct Nvfp4TcPrepArgs {
     const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
     int k = 0, tokens = 0;
