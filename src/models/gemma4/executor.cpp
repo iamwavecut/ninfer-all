@@ -20,6 +20,8 @@
 #include "models/dspine/runtime.h"
 #include "models/weight_read_ahead.h"
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/mtp_round.h"
+#include "ninfer/ops/target_logprobs.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/linear.h"
@@ -335,6 +337,9 @@ struct Executor::Impl {
     // A chain's drafts [steps][rows] (the device feeds each step the last one) and the host copy.
     DeviceBuffer d_drafts;
     std::unique_ptr<PinnedHostBuffer> h_drafts;
+    // Log probabilities of the proposed tokens that can have a successor, [steps - 1][rows].
+    DeviceBuffer draft_logprobs;
+    std::unique_ptr<PinnedHostBuffer> host_draft_logprobs;
     // A sampled chain's configs [rows] and keys [steps][rows], and their host staging.
     DeviceBuffer d_draft_configs, d_draft_keys;
     std::unique_ptr<PinnedHostBuffer> h_draft_sampling;
@@ -377,6 +382,9 @@ struct Executor::Impl {
         if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
             options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("gemma4 executor: at most 7 drafts a round");
+        }
+        if (!(options.draft_min_p >= 0.0F && options.draft_min_p <= 1.0F)) {
+            throw std::invalid_argument("gemma4 executor: draft_min_p must be in [0,1]");
         }
         if (options.lookup_tokens != 0 && options.draft_tokens == 0) {
             throw std::invalid_argument("gemma4 executor: a context lookup drafts beside a drafter");
@@ -1224,6 +1232,12 @@ struct Executor::Impl {
         d_drafts = DeviceBuffer(std::size_t(options.draft_tokens) * gguf::kMaxVectorColumns * 4);
         h_drafts = std::make_unique<PinnedHostBuffer>(std::size_t(options.draft_tokens) *
                                                       gguf::kMaxVectorColumns * 4);
+        if (options.draft_min_p > 0 && options.draft_tokens > 1) {
+            const std::size_t bytes =
+                (options.draft_tokens - 1) * gguf::kMaxVectorColumns * sizeof(float);
+            draft_logprobs      = DeviceBuffer(bytes);
+            host_draft_logprobs = std::make_unique<PinnedHostBuffer>(bytes);
+        }
         if (options.sampled_drafts) {
             const std::size_t config_bytes =
                 gguf::kMaxVectorColumns * sizeof(ops::SamplingConfig);
@@ -1438,6 +1452,11 @@ struct Executor::Impl {
             kernels::decode_attention_workspace_floats(int(options.sequences), query_heads, 256,
                                                        decode_splits_sliding) * 4;
         std::size_t total = bytes + moe + round_up(decode, kAlign) + gguf_scratch + (16u << 20);
+        if (options.draft_min_p > 0 && options.draft_tokens > 1) {
+            total += round_up(ops::argmax_logprobs_workspace_bytes(
+                                  int(model.resources().public_token_count), gguf::kMaxVectorColumns),
+                              kAlign);
+        }
         if (options.draft_tokens > 0 && options.sampled_drafts) {
             // A sampled draft chain's sampler, beside the chain's few rows.
             total += round_up(ops::sampling_workspace_capacity_bytes(
@@ -3306,11 +3325,12 @@ struct Executor::Impl {
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::span<std::int32_t> out, std::uint32_t steps,
                std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths       = {}) {
+               std::span<const std::int32_t> lengths = {}, std::span<std::uint32_t> extents = {}) {
         const int n = int(sequences.size());
         if (!drafting() || n <= 0 || n > gguf::kMaxVectorColumns ||
             anchors.size() != sequences.size() || steps < 1 || steps > options.draft_tokens ||
             out.size() < std::size_t(n) * steps ||
+            (!extents.empty() && extents.size() != sequences.size()) ||
             (!configs.empty() && (configs.size() != sequences.size() ||
                                   lengths.size() != sequences.size()))) {
             throw std::invalid_argument("gemma4 draft: invalid call");
@@ -3357,20 +3377,67 @@ struct Executor::Impl {
             seq[j]  = std::int32_t(s);
         }
         stage(anchors, pos, seq, keys);
-        run_graph(draft_graphs, std::uint32_t(sampled) << 16 | std::uint32_t(n) << 8 | steps,
-                  [&] { draft_body(n, int(steps), sampled); });
+        const bool score = draft_logprobs.p && !extents.empty() && steps > 1;
+        const float floor = score ? std::log(options.draft_min_p) : 0.0F;
+        const std::uint32_t key = std::uint32_t(score) << 17 | std::uint32_t(sampled) << 16 |
+                                  std::uint32_t(n) << 8 | steps;
+        // A single-device chain for one row can skip each successor without a host round trip.
+        // Capture each successor before the parent capture begins. Eager, multi-row and divided
+        // heads score the same drafts and cut each row when the result reaches the host.
+        std::vector<DecodeGraphDefinition> tails;
+        if (score && n == 1 && !divided_draft_head && options.cuda_graphs) {
+            GraphEntry& entry = draft_graphs[key];
+            if (entry.warmed && !entry.executable.ready()) {
+                tails.resize(steps - 1);
+                for (std::uint32_t i = 1; i < steps; ++i) {
+                    tails[i - 1].capture(stream, [&] {
+                        const pdl::ArchScope dependents;
+                        draft_body(n, steps, sampled, score, i, i + 1);
+                    });
+                }
+            }
+        }
+        run_graph(draft_graphs, key, [&] {
+            draft_body(n, steps, sampled, score, 0, tails.empty() ? steps : 1);
+            for (std::size_t i = 0; i < tails.size(); ++i) {
+                tails[i].append_if(stream, [&](cudaGraphConditionalHandle handle) {
+                    ops::mtp_continue_if(Tensor(draft_logprobs.p, DType::FP32, {int(i + 1)}),
+                                         floor, handle, stream);
+                });
+            }
+        });
         auto* host = static_cast<std::int32_t*>(h_drafts->data());
         CUDA_CHECK(cudaMemcpyAsync(host, d_drafts.p, std::size_t(n) * steps * 4,
                                    cudaMemcpyDeviceToHost, stream));
+        const float* confidence = nullptr;
+        if (score) {
+            CUDA_CHECK(cudaMemcpyAsync(host_draft_logprobs->data(), draft_logprobs.p,
+                                       std::size_t(n) * (steps - 1) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            confidence = static_cast<const float*>(host_draft_logprobs->data());
+        }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (int j = 0; j < n; ++j) {
-            for (std::uint32_t i = 0; i < steps; ++i) { out[j * steps + i] = host[i * n + j]; }
+            std::uint32_t length = steps;
+            if (confidence) {
+                for (std::uint32_t i = 0; i + 1 < steps; ++i) {
+                    const float p = confidence[i * n + j];
+                    if (!std::isfinite(p) || p <= floor) {
+                        length = i + 1;
+                        break;
+                    }
+                }
+            }
+            if (!extents.empty()) { extents[j] = length; }
+            for (std::uint32_t i = 0; i < steps; ++i) {
+                out[j * steps + i] = i < length ? host[i * n + j] : 0;
+            }
         }
     }
 
     // The assistant's chain over n rows: anchors, positions, sequences and key limits staged, and
     // for a `sampled` chain its configs and keys.
-    void draft_body(int n, int steps, bool sampled) {
+    void draft_body(int n, int steps, bool sampled, bool score, int first_step, int past_step) {
         workspace->reset();
         auto scope        = workspace->scope();
         const int a       = draft_hidden;
@@ -3384,11 +3451,15 @@ struct Executor::Impl {
         const Q8Act xq    = alloc_q8(a, n);
         auto* draft_logits = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(n) * vocab * 2).data);
-        kernels::copy_rows(static_cast<const __nv_bfloat16*>(anchor_hidden.p),
-                           static_cast<const std::int32_t*>(d_sequences.p), hidden_in, nullptr, n,
-                           hidden, stream);
-        const std::int32_t* ids = static_cast<const std::int32_t*>(d_tokens.p);
-        for (int step = 0; step < steps; ++step) {
+        if (first_step == 0) {
+            kernels::copy_rows(static_cast<const __nv_bfloat16*>(anchor_hidden.p),
+                               static_cast<const std::int32_t*>(d_sequences.p), hidden_in, nullptr,
+                               n, hidden, stream);
+        }
+        const auto* ids = first_step == 0 ? static_cast<const std::int32_t*>(d_tokens.p)
+                                          : static_cast<const std::int32_t*>(d_drafts.p) +
+                                                (first_step - 1) * n;
+        for (int step = first_step; step < past_step; ++step) {
             embed(n, embedding, ids);
             kernels::stem_rows(embedding, hidden_in, n, hidden, stem, stream);
             gguf::quantize_vector_activation(stem, 2 * hidden, n, nullptr, stem_q, stream);
@@ -3425,6 +3496,10 @@ struct Executor::Impl {
             auto* drafted = static_cast<std::int32_t*>(d_drafts.p) + std::int64_t(step) * n;
             const Tensor logits(draft_logits, DType::BF16, {vocab, n});
             Tensor tokens(drafted, DType::I32, {n});
+            Tensor logprobs;
+            if (score && step + 1 < steps) {
+                logprobs = Tensor(static_cast<float*>(draft_logprobs.p) + step * n, DType::FP32, {n});
+            }
             if (sampled) {
                 const Tensor keys(static_cast<std::int32_t*>(d_draft_keys.p) +
                                       std::int64_t(step) * n,
@@ -3432,6 +3507,11 @@ struct Executor::Impl {
                 ops::sample(logits, tokens, draft_domain,
                             static_cast<const ops::SamplingConfig*>(d_draft_configs.p), keys,
                             ops::kSamplePurposeDecode, *workspace, stream);
+                if (logprobs.data) {
+                    ops::target_logprobs(logits, tokens, draft_domain, logprobs, stream);
+                }
+            } else if (logprobs.data) {
+                ops::argmax_logprobs(logits, nullptr, draft_domain, tokens, logprobs, *workspace, stream);
             } else {
                 ops::argmax(logits, tokens, draft_domain, stream);
             }
@@ -3556,12 +3636,14 @@ struct Executor::Impl {
             // eagerly.
             const std::uint32_t s = 0;
             std::vector<std::int32_t> drafts(options.draft_tokens);
-            draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens);
+            std::uint32_t extent;
+            draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {}, {},
+                  {&extent, 1});
             ops::SamplingConfig sampler;
             sampler.temperature       = 1.0F;
             const std::int32_t length = std::int32_t(positions[s]);
             draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {&sampler, 1},
-                  {&length, 1});
+                  {&length, 1}, {&extent, 1});
             std::vector<std::int32_t> tokens(verify_drafts + 1, 2);
             verify({&s, 1}, tokens);
             const std::uint32_t one = 1;
@@ -3983,8 +4065,8 @@ bool Executor::can_draft(std::uint32_t sequence) const {
 void Executor::draft(std::span<const std::uint32_t> sequences,
                      std::span<const std::int32_t> anchors, std::span<std::int32_t> drafts,
                      std::uint32_t steps, std::span<const ops::SamplingConfig> configs,
-                     std::span<const std::int32_t> lengths) {
-    impl_->draft(sequences, anchors, drafts, steps, configs, lengths);
+                     std::span<const std::int32_t> lengths, std::span<std::uint32_t> extents) {
+    impl_->draft(sequences, anchors, drafts, steps, configs, lengths, extents);
 }
 
 void Executor::draft(std::span<const std::uint32_t> sequences,

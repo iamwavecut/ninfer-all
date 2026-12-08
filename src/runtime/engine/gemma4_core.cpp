@@ -142,17 +142,19 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument(std::string("Gemma 4: --spec ") + spec +
                                     " requires --draft-tokens in [1,7]");
     }
-    if ((speculative.draft_min_p.value_or(0.0F) != 0 && !block) ||
-        speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0 ||
+    const float floor = speculative.draft_min_p.value_or(0.0F);
+    if (!(floor >= 0.0F && floor <= 1.0F) || (floor > 0 && !block && !mtp)) {
+        throw std::invalid_argument("Gemma 4: --draft-min-p requires a drafter and a value in [0,1]");
+    }
+    if (speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0 ||
         speculative.proposal_head == ProposalHead::Optimized ||
         (speculative.proposal_head != ProposalHead::Auto && !block)) {
         throw std::invalid_argument("Gemma 4 has no n-gram archive, --mtp-attention-window or "
-                                    "proposal head, and --draft-min-p only with --spec dspine, "
-                                    "dflash or dspark");
+                                    "proposal head");
     }
     if (speculative.draft_confidence || speculative.draft_experts) {
         throw std::invalid_argument("Gemma 4 has no --draft-confidence or --draft-experts; "
-                                    "--draft-min-p sets a DSpark or DSpine round's floor");
+                                    "--draft-min-p sets the draft probability floor");
     }
     if (!mtp && !block && speculative.lookup_ngram != 0) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dspine, dflash or "
@@ -259,6 +261,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
+    executor.draft_min_p   = mtp ? floor : 0.0F;
     executor.lookup_tokens = lookup_drafts;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
@@ -2904,8 +2907,7 @@ struct Gemma4Core::Impl {
                 mtp_lengths.push_back(static_cast<std::int32_t>(batch[j]->position));
             }
             std::vector<TokenId> mtp_drafts(mtp_sequences.size() * steps);
-            // A masked block drafter's greedy drafts, each row's cut after its first draft at or
-            // below the floor (--draft-min-p).
+            // Verify each row through its first proposal at or below the probability floor.
             std::vector<std::uint32_t> lengths(mtp_sequences.size(), steps);
             if (dspine) {
                 std::vector<float> confidence(mtp_drafts.size());
@@ -2923,7 +2925,7 @@ struct Gemma4Core::Impl {
                 }
             } else {
                 executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, steps, mtp_configs,
-                               mtp_lengths);
+                               mtp_lengths, lengths);
             }
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
