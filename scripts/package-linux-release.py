@@ -42,7 +42,7 @@ def device_images(binary, cuobjdump):
     if size == 0 or offset + size > binary.stat().st_size:
         raise RuntimeError(f'Invalid .nv_fatbin section bounds in {binary}')
     images = []
-    count = largest = 0
+    count = largest = empty = 0
     with binary.open('rb') as source, tempfile.TemporaryDirectory(prefix='ninfer-fatbin-') as temporary:
         source.seek(offset)
         end = offset + size
@@ -53,8 +53,12 @@ def device_images(binary, cuobjdump):
                 raise RuntimeError(f'Truncated CUDA fatbinary header at {position} in {binary}')
             # NVIDIA fatbinary v1 framing, also emitted by Clang's CUDA driver.
             magic, version, header_size, payload_size = struct.unpack('<IHHQ', source.read(16))
-            if magic != 0xBA55ED50 or version != 1 or header_size != 16 or payload_size == 0:
+            if magic != 0xBA55ED50 or version != 1 or header_size != 16:
                 raise RuntimeError(f'Invalid CUDA fatbinary header at {position} in {binary}')
+            if payload_size == 0:
+                # nvprune leaves the header of a cuBLAS module for other architectures only.
+                empty += 1
+                continue
             length = header_size + payload_size
             if position + length > end:
                 raise RuntimeError(f'Truncated CUDA fatbinary payload at {position} in {binary}')
@@ -76,7 +80,8 @@ def device_images(binary, cuobjdump):
             padding = min((-length) % 8, end - source.tell())
             if source.read(padding) != bytes(padding):
                 raise RuntimeError(f'Invalid CUDA fatbinary padding in {binary}')
-    print(f'Checked {count} CUDA modules; largest {largest} bytes; total {size} bytes', flush=True)
+    print(f'Checked {count} CUDA modules and {empty} pruned ones; largest {largest} bytes; total {size} bytes',
+          flush=True)
     return '\n'.join(images)
 
 
@@ -247,6 +252,7 @@ def main():
     patches = patch_note.read_text() if patch_note.exists() else ''
     info = dict(toolchain_patches=patches, source_revision=revision, modified_sources=modified, version=version,
                 cuda=cuda, cuda_compiler=compiler_version, architectures=arches,
+                cuda_ptx=cache.get('NINFER_CUDA_PTX') != 'OFF',
                 layout='shared-runtime-v1', commands=commands, platform='linux-x64', os_release=distro, glibc=output('getconf', 'GNU_LIBC_VERSION'),
                 runtime_packages=sorted(packages),
                 media_libraries={library: {key: source[key] for key in ('version', 'sha256', 'archive', 'options')}

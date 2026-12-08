@@ -729,6 +729,10 @@ struct Executor::Impl {
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
         }
+        // Last, when the host experts have their memory. Disk experts keep the page cache.
+        if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
+            (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+        }
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T
@@ -831,7 +835,8 @@ struct Executor::Impl {
                          const std::int32_t* ids, const float* weights, const __nv_bfloat16* x_bf16,
                          const float* x_guard, int T, bool is_wide, DeviceBuffer& route_buf,
                          DeviceBuffer& act_buf, DeviceBuffer& gu_buf, DeviceBuffer& mid_buf,
-                         DeviceBuffer& dn_buf, unsigned long long* fixed_sums, cudaStream_t st) {
+                         DeviceBuffer& dn_buf, unsigned long long* fixed_sums, cudaStream_t st,
+                         const ExpertDelivery::Call* split = nullptr) {
         const int E     = int(cfg.num_experts);
         const int K     = int(cfg.top_k_experts);
         const int lat   = int(cfg.expert_latent_size);
@@ -839,7 +844,6 @@ struct Executor::Impl {
         const int pairs = T * K;
         const int max_a = std::min(pairs, E);
 
-        auto routing = gguf::moe_sort_routes(ids, pairs, E, route_buf.p, st);
         gguf::MoeTable t_gu{tables + 2 * E, pl.exp_gu_rb, 2 * width, lat, true, options.nvfp4_a4};
         gguf::MoeTable t_dn{tables + 3 * E, pl.exp_dn_rb, lat, width, true, options.nvfp4_a4};
 
@@ -850,42 +854,55 @@ struct Executor::Impl {
             is_wide &&
             gguf::moe_matrix_supported(pl.exp_dn_ggml, lat, width, true, options.nvfp4_a4);
 
-        if (use_mat_gu) {
-            const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
-            gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p, st);
-            gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf.p,
-                                     static_cast<float*>(gu_buf.p), st);
-        } else {
-            gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st,
-                                             gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
-            gguf::MoeOutput mo;
-            mo.f32 = static_cast<float*>(gu_buf.p);
-            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-            gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
-                                     chunk, st);
-        }
+        const auto project = [&](const std::int32_t* active_ids) {
+            const auto routing = gguf::moe_sort_routes(active_ids, pairs, E, route_buf.p, st);
+            if (use_mat_gu) {
+                const auto plan = gguf::moe_matrix_activation(pl.exp_gu_ggml, lat, options.nvfp4_a4);
+                gguf::quantize_moe_matrix_activation(plan, x_bf16, routing, pairs, K, act_buf.p, st);
+                gguf::moe_matrix_product(pl.exp_gu_ggml, t_gu, routing, max_a, pairs, true, act_buf.p,
+                                         static_cast<float*>(gu_buf.p), st);
+            } else {
+                gguf::quantize_vector_activation(x_bf16, lat, T, nullptr, act_buf.p, st,
+                                                 gguf::vector_activation_transposed(pl.exp_gu_ggml, T));
+                gguf::MoeOutput mo;
+                mo.f32 = static_cast<float*>(gu_buf.p);
+                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                gguf::moe_vector_product(pl.exp_gu_ggml, t_gu, routing, max_a, K, K, act_buf.p, T, mo,
+                                         chunk, st);
+            }
 
+            if (use_mat_dn) {
+                const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
+                kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf.p), pairs, width,
+                                               cfg.swiglu_limit, x_guard, K, plan, routing, act_buf.p, st);
+                gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, act_buf.p,
+                                         static_cast<float*>(dn_buf.p), st);
+            } else {
+                kernels::clamped_swiglu(static_cast<const float*>(gu_buf.p), std::int64_t(2) * width,
+                                        pairs, width, cfg.swiglu_limit, x_guard, K,
+                                        static_cast<__nv_bfloat16*>(mid_buf.p), width, st);
+                gguf::quantize_vector_activation(
+                    static_cast<const __nv_bfloat16*>(mid_buf.p), width, pairs, nullptr, act_buf.p, st,
+                    gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
+                gguf::MoeOutput mo;
+                mo.weighted = fixed_sums;
+                mo.weights  = weights;
+                const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
+                gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
+                                         mo, chunk, st);
+            }
+        };
+        if (split) {
+            project(split->cached_ids);
+            delivery->await(st);
+            project(split->missing_ids);
+        } else {
+            project(ids);
+        }
+        // Matrix products write disjoint rows for the two sets. Weigh all routed pairs once.
         if (use_mat_dn) {
-            const auto plan = gguf::moe_matrix_activation(pl.exp_dn_ggml, width, options.nvfp4_a4);
-            kernels::clamped_swiglu_matrix(static_cast<const float*>(gu_buf.p), pairs, width,
-                                           cfg.swiglu_limit, x_guard, K, plan, routing, act_buf.p, st);
-            gguf::moe_matrix_product(pl.exp_dn_ggml, t_dn, routing, max_a, pairs, true, act_buf.p,
-                                     static_cast<float*>(dn_buf.p), st);
             gguf::moe_weighted_rows(static_cast<const float*>(dn_buf.p), ids, weights, T, K, lat,
                                     fixed_sums, st);
-        } else {
-            kernels::clamped_swiglu(static_cast<const float*>(gu_buf.p), std::int64_t(2) * width,
-                                    pairs, width, cfg.swiglu_limit, x_guard, K,
-                                    static_cast<__nv_bfloat16*>(mid_buf.p), width, st);
-            gguf::quantize_vector_activation(
-                static_cast<const __nv_bfloat16*>(mid_buf.p), width, pairs, nullptr, act_buf.p, st,
-                gguf::vector_activation_transposed(pl.exp_dn_ggml, pairs));
-            gguf::MoeOutput mo;
-            mo.weighted = fixed_sums;
-            mo.weights  = weights;
-            const int chunk = T <= 1 ? 1 : (T <= 2 ? 2 : (T <= 4 ? 4 : 8));
-            gguf::moe_vector_product(pl.exp_dn_ggml, t_dn, routing, max_a, 1, K, act_buf.p, pairs,
-                                     mo, chunk, st);
         }
     }
 
@@ -1144,17 +1161,11 @@ struct Executor::Impl {
                                                 static_cast<const std::int32_t*>(d_exp_ids.p),
                                                 std::uint32_t(pairs), stream, cpu_in);
                     const auto* tables = delivery->tables(std::size_t(pl.moe_idx));
-                    run_experts_gpu(pl, tables, call.cached_ids,
+                    run_experts_gpu(pl, tables, static_cast<const std::int32_t*>(d_exp_ids.p),
                                     static_cast<const float*>(d_exp_wt.p),
                                     static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
                                     T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream);
-                    delivery->await(stream);
-                    run_experts_gpu(pl, tables, call.missing_ids,
-                                    static_cast<const float*>(d_exp_wt.p),
-                                    static_cast<const __nv_bfloat16*>(d_routed_bf16.p), exp_guard,
-                                    T, wide, d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
-                                    d_moe_dn_out, fixed_sums, stream);
+                                    d_moe_dn_out, fixed_sums, stream, &call);
                     if (call.products != nullptr) {
                         kernels::add_fixed(fixed_sums, call.products, call.cpu,
                                            std::int64_t(T) * lat, stream);

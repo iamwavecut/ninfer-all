@@ -283,14 +283,41 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 //
 // A call can be prepared once instead of in every block: moe_decode_prep lists each slot's pairs
 // (records) and quantizes the tokens' inputs, and the up launches quantize the pairs' middles for
-// the down kernel (and list the second stage's slots, whose ids are final only then). Their
-// arguments are in ggml_bridge_args.h.
+// the down kernel (and list the second stage's slots, whose ids are final only then). The down
+// kernel of a prepared call runs one block a multiprocessor, whose warps share the experts' rows
+// evenly. Their arguments are in ggml_bridge_args.h.
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream);
 // Whether `type`'s decode kernels read transposed activations (MoeDecodeUpArgs::middle_transposed).
 [[nodiscard]] bool moe_decode_transposed(GgmlType type);
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream);
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);
+
+// The decode kernels over a call of 2 to 8 tokens that a MoeRouting groups by expert, or over the
+// stage of it the routing's active experts are (Gemma 4 26B, Flint): moe_grouped_up writes the
+// middles of their pairs, lists the pairs for moe_grouped_down and, with `quantize`, leaves the
+// middles' vector activation for it; without, the caller fills that activation in between.
+// Middles, activations and sums are moe_vector_swiglu's, quantize_vector_activation's and
+// moe_vector_product's, bit for bit. moe_grouped_supported tells which calls take these kernels: one
+// token's run faster as separate products (Gemma 4 26B decoded 199.2 and 197.5 tok/s instead of 192.0
+// and 191.1 on an RTX 3090, Flint 450.8 instead of 435.6 on an RTX 5090).
+struct MoeGroupedCall {
+    GgmlType gate_up_type{}, down_type{};
+    MoeTable gate, up, down;
+    MoeRouting routing;
+    int tokens = 0, per_token = 0;
+    const void* activation    = nullptr; // the tokens' inputs (quantize_vector_activation)
+    __nv_bfloat16* middle     = nullptr; // [pairs][width]
+    void* middle_activation   = nullptr; // vector_activation_bytes(width, pairs)
+    void* state               = nullptr; // moe_grouped_state_bytes, zeroed once before the first call
+    const float* weights      = nullptr; // [pairs]
+    unsigned long long* fixed = nullptr; // [tokens][k]
+};
+[[nodiscard]] bool moe_grouped_supported(GgmlType gate_up_type, GgmlType down_type, int k, int width,
+                                         int tokens, int per_token, GateActivation gate_activation);
+[[nodiscard]] std::size_t moe_grouped_state_bytes(int per_token, int width);
+void moe_grouped_up(const MoeGroupedCall& call, bool quantize, cudaStream_t stream);
+void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream);
 
 // The matrix kernel over the experts a router selected, for products wide enough for its tiles:
 // pair p's FP32 row lands at out[p * table.rows]. The activation holds the pairs' columns in

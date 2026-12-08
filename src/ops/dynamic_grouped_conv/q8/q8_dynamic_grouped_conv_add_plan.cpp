@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_tier.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_plan.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_kernels.h"
 #include <stdexcept>
@@ -18,7 +19,7 @@ Plan resolve_plan(int input_rows, int width, int batch) {
         throw std::invalid_argument("linear dynamic grouped conv add: invalid W/B profile");
     const int columns = width * batch;
     using S           = Q8DynamicConvAddSchedule;
-    const S schedule  = columns <= 88 ? S::TiledMma : S::MmaK128;
+    const S schedule  = columns <= (current_device_pascal() ? 80 : 88) ? S::TiledMma : S::MmaK128;
     return {schedule, static_cast<std::size_t>(5120) * columns * sizeof(std::uint16_t)};
 }
 } // namespace

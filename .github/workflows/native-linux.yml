@@ -25,6 +25,10 @@ on:
       count:
         type: number
         default: 8
+      shards:
+        description: Whether the package phase adds the snapshots of this run's object shards to the aggregate
+        type: boolean
+        default: true
       version:
         description: Release tag the binaries report; empty outside publication
         type: string
@@ -108,17 +112,21 @@ jobs:
         id: object-cache
         env:
           PHASE: ${{ inputs.phase }}
+          SHARDS: ${{ inputs.shards }}
           COUNT: ${{ inputs.count }}
         run: |
           # Every phase starts from the aggregate of the last finished build, and on master also from
           # the branch the head commit merged. A shard then adds its own snapshot and later saves
           # only what differs from the aggregate; the package job adds every shard's snapshot over
-          # the aggregate's copies, which a hit in another build may have made newer.
+          # the aggregate's copies, which a hit in another build may have made newer. Without object
+          # jobs the aggregate holds every CUDA object, and the package job refuses to start without it.
           restore=(python3.11 .github/scripts/hf-build-cache.py restore --directory .cache/objects --merged-branch)
           if [[ "$PHASE" == objects ]]; then
             "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --baseline build-cache-baseline.tsv
             echo "HF_CACHE_BASELINE=$PWD/build-cache-baseline.tsv" >> "$GITHUB_ENV"
             "${restore[@]}" --family "$HF_CACHE_FAMILY"
+          elif [[ "$PHASE" == package && "$SHARDS" == false ]]; then
+            "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --required
           elif [[ "$PHASE" == package ]]; then
             "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --baseline build-cache-baseline.tsv
             for (( shard = 0; shard < COUNT; shard++ )); do

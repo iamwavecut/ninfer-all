@@ -89,6 +89,12 @@ tokenization, the chat template, output parsing and the serving protocols.
   ([Flint](flint.md#what-runs)): greedy decode without drafts went from 224.0-224.4 to 224.9-225.0
   tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
   tokens.
+- **Verification experts.** The routed experts of a call of two to eight tokens run in [even
+  shares](gguf.md#products) of their rows. Greedy decode with DSpark, 14 prompts of up to 400 tokens on an
+  RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
+  108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
+  DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
+  in each comparison.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
@@ -105,6 +111,33 @@ tokenization, the chat template, output parsing and the serving protocols.
   and from 207.5 to 217.5 on an RTX 5090, with the same tokens. Calls of several rows (DSpark's
   verifications, concurrent requests) read none: two guesses a row or fewer slowed DSpark decode on
   the RTX 4090 from 175.6-178.4 to 171.4-171.9 tok/s.
+- **Weight read-ahead.** With the experts on one GPU, a narrow decode or verification call also
+  reads each visit's weights into L2 ahead of the kernels that take them, on two lanes beside the
+  call's stream ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): at a visit's start its
+  layer's output projection and router, then the next visit's query, key and value rows. A launch
+  holds what the L2 cache has left beside the experts the call's rows route and guess: nothing
+  where the visit's own rows do not fit, and the next visit's rows only where they fit whole. With
+  UD-IQ4_XS (experts of 4.3 MiB, eight a row, a visit's own rows 8.3 MiB and the next visit's 20.0)
+  a one-row call reads its own rows on an RTX 4090 (72 MiB of L2) and the next visit's too on an
+  RTX 5090 (96 MiB), a two-row call its own rows on the RTX 5090 only, and a wider call nothing; a
+  card whose L2 cache is under 16 MiB launches none. The reads change no value. Greedy decode, the
+  two turns of a chat, the same tokens in every pair (2026-12-07, each card at its default power
+  limit):
+
+  | Card | Drafts | Before | Now |
+  |---|---|---:|---:|
+  | RTX 5090 | none | 232.9 / 231.1 | 243.4 / 240.8 |
+  |  | DSpark | 339.6 / 323.8 | 340.3 / 324.4 |
+  | RTX 4090 | none | 152.6 / 151.2 | 155.4 / 153.9 |
+  |  | DSpark | 233.3 / 222.0 | 233.4 / 222.1 |
+
+  1, 2, 4 and 8 requests without drafts ran 233.3, 342.3, 497.2 and 697.3 tok/s before and 243.5,
+  345.2, 499.4 and 696.2 now on the RTX 5090, and 152.5, 229.1, 329.4 and 465.4 before and 154.9,
+  229.6, 330.1 and 466.1 now on the RTX 4090. One request gained in each KV format on the RTX
+  5090: `mxfp8` 232.9 to 243.3 tok/s, `int8` 232.5 to 242.9, `rk8v4` 232.1 to 242.5, `rk4v4` 231.3
+  to 240.8, `fp16` 233.0 to 243.5; and on the RTX 4090: `mxfp8` 152.5 to 155.4, `int8` 152.4 to
+  155.3, `rk8v4` 152.3 to 155.0, `rk4v4` 152.2 to 155.0, `fp16` 152.6 to 155.6. With the next
+  visit's rows beside a one-row call's own, the RTX 4090 ran 151.1 / 149.0 tok/s without drafts.
 - **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
   programmatic dependent of the one before it, and the short kernels release it once they are
   resident ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).

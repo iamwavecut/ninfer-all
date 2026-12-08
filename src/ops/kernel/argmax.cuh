@@ -8,6 +8,8 @@
 
 #include <cuda_bf16.h>
 #include "core/pdl.cuh"
+#include "core/pdl_arch.cuh"
+#include "ops/common/warp.cuh"
 #include <cstdint>
 #include <climits>
 #include <math_constants.h>
@@ -169,6 +171,173 @@ void argmax_second_kernel(const __nv_bfloat16* logits, const std::int32_t* first
         if (observed == current) { break; }
         current = observed;
     }
+}
+
+// Compare BF16 values by ordered bits, with the smaller token ID winning a tie.
+__device__ __forceinline__ unsigned long long shard_argmax_key(unsigned bits, unsigned id) {
+    const unsigned magnitude = bits & 0x7fffU;
+    if (magnitude > 0x7f80U) {
+        // argmax initializes the winner to global row zero. A NaN there retains it.
+        return id == 0 ? ~0ULL : 0ULL;
+    }
+    if (magnitude == 0) { bits = 0; }
+    const unsigned ordered = (bits & 0x8000U) ? (bits ^ 0xffffU) : (bits ^ 0x8000U);
+    return (static_cast<unsigned long long>(ordered + 1U) << 32) | ~id;
+}
+
+__global__ void argmax_shard_kernel(const unsigned short* logits, int pitch, int valid_rows,
+                                    unsigned first_row, unsigned long long* keys) {
+    constexpr int items     = 4;
+    const auto tile         = static_cast<std::int64_t>(blockIdx.x) * blockDim.x * items;
+    unsigned long long best = 0;
+    for (int i = 0; i < items; ++i) {
+        const auto row = tile + i * blockDim.x + threadIdx.x;
+        if (row < valid_rows) {
+            const unsigned bits = logits[static_cast<std::int64_t>(blockIdx.y) * pitch + row];
+            best = max(best, shard_argmax_key(bits, first_row + static_cast<unsigned>(row)));
+        }
+    }
+    for (int d = 16; d != 0; d >>= 1) { best = max(best, __shfl_down_sync(0xffffffffU, best, d)); }
+    __shared__ unsigned long long warps[4];
+    if ((threadIdx.x & 31) == 0) { warps[threadIdx.x >> 5] = best; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        best = max(max(warps[0], warps[1]), max(warps[2], warps[3]));
+        if (best) { atomicMax(keys + blockIdx.y, best); }
+    }
+}
+
+__global__ void argmax_merge_shards_kernel(const unsigned long long* keys, int columns, int shards,
+                                           int* tokens) {
+    const auto column = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (column >= columns) { return; }
+    unsigned long long best = 0;
+    for (int rank = 0; rank < shards; ++rank) {
+        best = max(best, keys[static_cast<std::int64_t>(rank) * columns + column]);
+    }
+    tokens[column] = best ? static_cast<int>(~static_cast<unsigned>(best)) : 0;
+}
+
+// argmax_logprobs in two launches: a CTA a tile of kLogprobTileVectors 16-byte vectors leaves the
+// tile's maximum, its lowest row and the sum of exp(l - maximum); a CTA a column joins the tiles.
+inline constexpr int kLogprobTileVectors = 128;
+inline constexpr int kLogprobJoinBlock   = 128;
+
+struct ArgmaxPartial {
+    float maximum;
+    float sum;
+    std::int32_t row;
+    std::int32_t unused;
+};
+
+template <typename Logit>
+__launch_bounds__(kLogprobTileVectors) __global__
+    void argmax_logprobs_tile_kernel(const Logit* logits, ArgmaxPartial* partials,
+                                     std::int32_t valid_rows, std::int32_t physical_rows) {
+    constexpr int kPerThread = 16 / static_cast<int>(sizeof(Logit));
+    constexpr int kWarps     = kLogprobTileVectors / 32;
+    pdl::arch_enter_glue();
+    const auto column = static_cast<std::int32_t>(blockIdx.y);
+    const Logit* rows =
+        pdl::arch_coherent(logits) + static_cast<std::int64_t>(column) * physical_rows;
+    const std::int32_t first =
+        static_cast<std::int32_t>(blockIdx.x * kLogprobTileVectors + threadIdx.x) * kPerThread;
+    float values[kPerThread];
+    float maximum    = -CUDART_INF_F;
+    std::int32_t row = INT32_MAX;
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+        values[i] = first + i < valid_rows ? argmax_logit(rows, first + i) : -CUDART_INF_F;
+        if (values[i] > maximum) {
+            maximum = values[i];
+            row     = first + i;
+        }
+    }
+    __shared__ float warp_values[kWarps];
+    __shared__ std::int32_t warp_rows[kWarps];
+    __shared__ float warp_parts[kWarps];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    argmax_warp_reduce(maximum, row);
+    if (lane == 0) {
+        warp_values[warp] = maximum;
+        warp_rows[warp]   = row;
+    }
+    __syncthreads();
+    maximum = warp_values[0];
+    row     = warp_rows[0];
+#pragma unroll
+    for (int w = 1; w < kWarps; ++w) {
+        if (argmax_better(warp_values[w], warp_rows[w], maximum, row)) {
+            maximum = warp_values[w];
+            row     = warp_rows[w];
+        }
+    }
+    float sum = 0.0F;
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+        sum += values[i] == -CUDART_INF_F ? 0.0F : expf(values[i] - maximum);
+    }
+    sum = block_reduce_sum<kLogprobTileVectors>(sum, warp_parts);
+    if (threadIdx.x == 0) {
+        partials[static_cast<std::int64_t>(column) * gridDim.x + blockIdx.x] = {maximum, sum, row,
+                                                                                0};
+    }
+}
+
+__launch_bounds__(kLogprobJoinBlock) __global__
+    void argmax_logprobs_join_kernel(const ArgmaxPartial* partials, std::int32_t tiles,
+                                     const std::int32_t* ids, std::int32_t* out, float* logprobs) {
+    constexpr int kWarps = kLogprobJoinBlock / 32;
+    pdl::arch_enter_glue();
+    const auto column = static_cast<std::int32_t>(blockIdx.x);
+    const ArgmaxPartial* parts =
+        pdl::arch_coherent(partials) + static_cast<std::int64_t>(column) * tiles;
+    float maximum = -CUDART_INF_F, sum = 0.0F;
+    std::int32_t row = INT32_MAX;
+    const auto join  = [&](float other, float part, std::int32_t at) {
+        const float top = fmaxf(maximum, other);
+        if (top != -CUDART_INF_F) {
+            sum = (maximum == -CUDART_INF_F ? sum : sum * expf(maximum - top)) +
+                  (other == -CUDART_INF_F ? part : part * expf(other - top));
+        } else {
+            sum += part;
+        }
+        if (argmax_better(other, at, maximum, row)) { row = at; }
+        maximum = top;
+    };
+    for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < tiles;
+         i += kLogprobJoinBlock) {
+        const ArgmaxPartial part = parts[i];
+        join(part.maximum, part.sum, part.row);
+    }
+    __shared__ float warp_maxima[kWarps], warp_parts[kWarps];
+    __shared__ std::int32_t warp_rows[kWarps];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other     = __shfl_down_sync(0xffffffffU, maximum, offset);
+        const float part      = __shfl_down_sync(0xffffffffU, sum, offset);
+        const std::int32_t at = __shfl_down_sync(0xffffffffU, row, offset);
+        if (lane < offset) { join(other, part, at); }
+    }
+    if (lane == 0) {
+        warp_maxima[warp] = maximum;
+        warp_parts[warp]  = sum;
+        warp_rows[warp]   = row;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) { return; }
+#pragma unroll
+    for (int w = 1; w < kWarps; ++w) { join(warp_maxima[w], warp_parts[w], warp_rows[w]); }
+    // No finite or infinite maximum (every row NaN or excluded) leaves the first row and a NaN.
+    if (row == INT32_MAX) {
+        row = 0;
+        sum = CUDART_NAN_F;
+    }
+    out[column]      = ids != nullptr ? ids[row] : row;
+    logprobs[column] = -logf(sum);
 }
 
 } // namespace ninfer::ops

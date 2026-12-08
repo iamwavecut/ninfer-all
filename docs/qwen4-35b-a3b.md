@@ -18,34 +18,91 @@ and the smallest and the largest of IST Austria DASLab's GSQ-RCO GGUFs
 ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
 one ggml type per tensor chosen under a size budget) are converted with the Vision tower, the MTP
 block and a proposal head: 131,072 rows of the output head in its own blocks, through which the MTP
-block drafts ([Running](#running)). The models are stored without the n-gram table, which is
-published once, in two row formats:
+block drafts ([Running](#running)). Two more repositories hold models with their refusals removed:
+[GSQ-RCO IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored), and the two
+[conversions](#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint. The
+models are stored without the n-gram table, which is published once, in three row formats
+([the n-gram tables](#the-n-gram-tables)):
 
 | Artifact | Size, GiB | Routed experts | Other matrices | Table it names |
 |---|---:|---|---|---|
 | [UD-IQ1_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ1_S-NInfer-v3) | 10.10 | gate and up IQ1_S in 24 layers, IQ1_M in 8, IQ2_XXS in 8; down IQ2_XXS in 32, IQ2_XS in 8 | attention and shared expert Q5_K; Gated DeltaNet Q4_K except its a and b projections, Q8_0; head Q4_K; token table IQ4_NL; MTP block Q4_K | IQ4_NL |
 | [GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-v3) | 13.94 | gate and up IQ1_S in 3 layers, IQ1_M in 3, IQ2_XXS in 15, IQ2_XS in 9, IQ2_S in 3, IQ3_S in 7; down IQ2_XXS in 3, IQ2_XS in 10, IQ2_S in 9, IQ3_XXS in 2, IQ3_S in 16 | attention query and output, Gated DeltaNet query-key-value-gate and output IQ4_XS to Q6_K by tensor; sparse-attention key and value, Gated DeltaNet a and b projections and PLE projections BF16; shared expert Q8_0; head Q5_K; token table BF16; MTP block Q4_K; RadixArk's DFlash2 drafter, Q8_0 projections | Q8_0 |
+| [GSQ-RCO IQ3_XXS Uncensored](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-Uncensored-NInfer-v3) | 16.10 | gate and up IQ1_M in 1 layer, IQ2_XXS in 5, IQ2_XS in 4, IQ2_S in 9, IQ3_XXS in 3, IQ3_S in 18; down IQ2_XXS in 1, IQ2_XS in 1, IQ2_S in 4, IQ3_XXS in 4, IQ3_S in 30 | the same layout, IQ4_XS to Q5_K by tensor; the attention and Gated DeltaNet output matrices of layers 1-39 edited, Q8_0; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3) | 16.98 | gate and up IQ1_M in 1 layer, IQ2_XXS in 2, IQ2_XS in 1, IQ2_S in 2, IQ3_XXS in 7, IQ3_S in 27; down IQ2_S in 1, IQ3_XXS in 2, IQ3_S in 37 | the same layout, IQ4_XS to Q8_0 by tensor; head Q6_K; the DFlash2 drafter | Q8_0 |
 | [UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3) | 20.15 | gate and up IQ4_XS, down Q4_K | attention and shared expert Q8_0; Gated DeltaNet Q5_K except its output, a and b projections, Q8_0; head Q6_K; token table Q5_K; MTP block Q5_K | IQ4_NL |
+| [NVFP4 Abliterated](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.77 | NVFP4 codes and block scales as the checkpoint stores them, an FP32 multiplier per matrix | attention, Gated DeltaNet and token table Q8; head Q6; shared expert and the MTP block's experts Q8_0; hyper-connection matrices and routers BF16 | Q8_0 |
+| [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
-| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 10.73 and 20.27 | — | IQ4_NL rows (72 bytes a row) and Q8_0 rows (136 bytes a row): the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
+| [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3) | 38.15, 20.27 and 10.73 | — | BF16 rows (256 bytes a row), the recommended table: ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` byte for byte; Q8_0 rows (136 bytes a row) and IQ4_NL rows (72 bytes a row), only when disk space is short: the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
-Every matrix keeps its GGUF blocks byte for byte except the hyper-connection matrices, which the
-engine reads as Q8_0 rows. Where Unsloth stores one in another format (UD-IQ1_S's text up matrices
+Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the 39 edited
+output matrices of GSQ-RCO IQ3_XXS Uncensored and the hyper-connection matrices, which the engine
+reads as Q8_0 rows. Where Unsloth stores one in another
+format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
 Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
 mixers, Q4_K), the converter decodes it
 and quantizes the values to Q8_0 by ggml's reference rounding. The GGUFs' F32 matrices (the routers
 and the Gated DeltaNet convolutions, 22,478,848 values) hold BF16 values exactly and are stored as
-BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`
-(ISTA-DASLab publishes none), kept in BF16. Each repository's `NOTICE`
+BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`,
+kept in BF16. Each repository's `NOTICE`
 lists the sources and these changes.
 
-The IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0
-table that of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. Each model reads either table
-([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)); the
+Qwen replaced the weights of the MTP block on 2026-12-07
+([`e45bb952`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f)); the rest of the model
+is unchanged. All nine model files hold the new block since the same day: block 40 of the updated
+GGUFs (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), and for the NVFP4 Abliterated
+files the MTP tensors of [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) at
+`aeea6b31`, whose earlier revision their checkpoint had copied. Only the bytes of the MTP block and
+the artifact id differ from the files published before, so a run without drafts writes the same
+text; a file downloaded earlier has to be downloaded again for the new block. The MTP speeds and
+acceptance rates in this document were measured with the old block.
+
+### The n-gram tables
+
+Use the BF16 table. A token reads 16 rows from the table's file (4 KB of BF16 rows), so a larger table
+takes disk space, not GPU memory. The smaller tables are not recommended: Q8_0 is for machines short of
+disk space, and IQ4_NL for those where Q8_0 does not fit either. Do not use IQ4_NL with the GSQ-RCO
+builds: ISTA-DASLab quantized them against the BF16 table,
+[warns](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/discussions/14) that
+Q8_0 may degrade the output and does not recommend 4-bit tables under any circumstances.
+
+GSQ-RCO IQ3_S on one RTX 3090 (335 W), release 2026-12-07.2, BF16 KV, every expert on the GPU, the
+table read from its file, 2026-12-07:
+
+| | BF16 | Q8_0 | IQ4_NL |
+|---|---:|---:|---:|
+| Perplexity, the repository's `perplexity-1m` corpus (1,044,551 tokens) | 5.044166 | 5.044284 | 5.044783 |
+| Difference from BF16, 95% interval over 496 windows | | +0.002% ± 0.042% | +0.012% ± 0.049% |
+| Decode without drafts, tok/s, the table's pages evicted first, two runs | 169.0, 171.0 | 169.3, 169.6 | 169.3, 169.3 |
+| The same with the pages cached | 173.7, 173.7 | 173.1, 173.1 | 173.2, 173.0 |
+| Peak GPU memory, MiB | 18,029 | 18,013 | 18,003 |
+
+Perplexity does not tell the three tables apart here, and the larger ones cost no speed. Perplexity
+averages single-token predictions over plain text and says little about long coding or agentic runs, so
+the recommendation rests on how the authors quantized the models.
+[Unsloth measured](https://unsloth.ai/docs/models/qwen4#engram-table-swaps) a mean KL divergence of
+0.0352 with BF16 and with Q8_0 and 0.0375 with IQ4_NL on UD-Q4_K_XL, and 33% more with IQ4_NL on
+UD-Q8_K_XL.
+
+Each model reads any of the three tables
+([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)) and warns at
+startup when it is not the one it names, as with the BF16 table, which no published model names. The
+IQ4_NL table is the second shard of Unsloth's UD-IQ1_S to UD-Q4_K_XL releases, and the Q8_0 table that
+of its Q8_0 and UD-Q6_K to UD-Q8_K_XL releases. The BF16 table
+holds the 128 table shards of Qwen's checkpoint byte for byte (all 40,960,917,504 bytes compared). The
 tables of Flash-Next and Edge0 have 160 values a row and do not fit.
+
+The NVFP4 Abliterated files come from a ModelOpt safetensors checkpoint
+([the recipe](#from-a-modelopt-nvfp4-checkpoint), [its checks](#an-nvfp4-checkpoint)). They differ
+from the GGUF conversions in four ways: seven edited attention output matrices remove refusals; the
+routed experts stay NVFP4 as stored, in every layer; a run's text depends on its form (drafts,
+tensor cores or integer kernels, device or host experts), where a GGUF conversion writes the same
+tokens in every form; and the speed order depends on the card. Without drafts HC8 decodes at 377.8
+tok/s on an RTX 5090 against UD-IQ4_XS's 348.5, and at 228.0 on an RTX 4090 against UD-IQ4_XS's
+240.1 and GSQ-RCO IQ2_S's 274.6 ([Weight read-ahead](#weight-read-ahead)).
 
 ## The release
 
@@ -131,6 +188,8 @@ hf download Qwen/Qwen4-35B-A3B --local-dir models/Qwen4-35B-A3B \
   --include '*.json' 'tokenizer-compat/*'
 hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir models/Qwen4-35B-A3B-GGUF \
   --include 'UD-Q4_K_M/*' mmproj-BF16.gguf
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+  --local-dir models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 
 # The model without its table, with the Vision tower and the MTP block.
 python3 -m tools.convert --model models/Qwen4-35B-A3B \
@@ -144,10 +203,13 @@ python3 -m tools.convert --model models/Qwen4-35B-A3B \
 # The table, as an artifact of its own.
 python3 -m tools.convert --model models/Qwen4-35B-A3B \
   --recipe qwen3_8_flash_next_gguf --components ngram \
-  --source ngram=models/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
   --device cpu --rows-per-chunk 65536 \
-  --out models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer
+  --out models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer
 ```
+
+A release's own table shard (`UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf`) in its place
+writes the IQ4_NL or Q8_0 table.
 
 `--proposal` adds the proposal head: the rows of the output head for the tokens that the
 repository's frequency ranking lists first ([Speculative decoding](cli.md#speculative-decoding)),
@@ -155,9 +217,10 @@ in the GGUF's blocks. Unsloth's other sizes were not converted.
 
 ISTA-DASLab's GSQ-RCO GGUFs convert with the same command: `--source gguf=` names the build's
 `Qwen4-35B-A3B-GSQ-RCO-<ID>-00001-of-00002.gguf`, `--source ngram=` the repository's
-`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` and `--source vision=` Unsloth's `mmproj-BF16.gguf`. The
-repository's BF16 table (`ngram/Qwen4-35B-A3B-ngram-BF16.gguf`) is not read: the GGUF table recipe
-takes IQ4_NL or Q8_0 rows. The Q2_K_XL and IQ3_XXS builds were not converted.
+`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` or `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, the table the model
+then names, and `--source vision=` Unsloth's `mmproj-BF16.gguf`.
+The Q2_K_XL build was not converted, and IQ3_XXS only as
+[IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored).
 
 ### From the safetensors checkpoint
 
@@ -224,7 +287,7 @@ half the bytes of those matrices, at the cost of their rounding
 ([measurements](#an-nvfp4-checkpoint)).
 
 `--source ngram=` names the table whose digest the model records. It is a table GGUF of the stock
-model (Q8_0 or IQ4_NL rows), or the checkpoint, whose own table is ModelOpt's FP8 rounding of the
+model (BF16, Q8_0 or IQ4_NL rows), or the checkpoint, whose own table is ModelOpt's FP8 rounding of the
 release's table: codes under one scale, which the recipe stores as Q8_0 rows. Over 65,304 targets
 the two score within 0.1% of each other ([measurements](#an-nvfp4-checkpoint)), and a model runs
 with either (`--ngram-table`). The commands below name the stock Q8_0 table, which is
@@ -258,12 +321,15 @@ and tensor parallelism of the other GGUF banks.
 hf download WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3 Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
   --local-dir models
 hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
-  Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer --local-dir models
+  Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
 
 ./build/apps/ninfer-serve models/Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer \
-  --ngram-table models/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer \
+  --ngram-table models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
   --vision --max-context 32768
 ```
+
+The smaller tables are for machines short of disk space, and IQ4_NL is not for the GSQ-RCO builds
+([the n-gram tables](#the-n-gram-tables)).
 
 Serving one request at a time on one GPU with every expert, the engine drafts with the MTP block,
 two tokens a round, each round ending at the first draft at or below probability 0.5, and where
@@ -271,10 +337,10 @@ the last eight tokens appeared earlier in the sequence it verifies up to seven t
 followed them instead ([Context lookup](#context-lookup)); with host
 experts it drafts three tokens a round, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
-DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The MTP
-block's drafts go through the artifact's proposal head when it stores one; `--spec mtp
---full-draft-head` drafts through the whole head, as DFlash2's drafts do unless `--lm-head-draft`
-asks for the proposal head, and `--spec none` decodes without drafts. [Speed on an RTX
+DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
+go through the artifact's proposal head when it stores one, beside the rare tokens of the text itself
+([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
+`--spec none` decodes without drafts. [Speed on an RTX
 3090](#speed-on-an-rtx-3090) compares them.
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
@@ -289,13 +355,13 @@ refused for this family; video is not checked on this model). Disk residency and
 tensor parallelism need GGUF expert banks: the published artifacts, or the
 `qwen3_8_flash_next_q8` recipe.
 
-The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device run a
-decode or verification call of up to eight tokens on the BF16 tensor cores of sm_80 and newer
-cards: the stored weights times the BF16 inputs, no activation quantized
-([GGUF products](gguf.md#products)). `--nvfp4-w4a8-int` runs those calls on the integer vector
-kernels with `q8_1` activations, as host and disk experts always run them, since CPU threads
-reproduce the integer products and not the tensor cores' sums. Prompts take the matrix kernel:
-NVFP4 activations on the RTX 50 series, `q8_1` elsewhere and with `--nvfp4-w4a8-int`.
+The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
+divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight
+tokens on the BF16 tensor cores of sm_80 and newer cards: the stored weights times the BF16 inputs,
+no activation quantized ([GGUF products](gguf.md#products)). `--nvfp4-w4a8-int` runs those calls on
+the integer vector kernels with `q8_1` activations, as host and disk experts always run them, since
+CPU threads reproduce the integer products and not the tensor cores' sums. Prompts take the matrix
+kernel: NVFP4 activations on the RTX 50 series, `q8_1` elsewhere and with `--nvfp4-w4a8-int`.
 
 What differs at hidden 2048:
 
@@ -439,6 +505,82 @@ one request to 57.2 ms for 64: an Nsight Systems trace of a 64-request burst put
 in the Gated DeltaNet recurrence and 8% in sparse attention, both launched once per request and
 layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the routed experts.
 
+### GSQ-RCO IQ3_XXS Uncensored
+
+ISTA-DASLab's IQ3_XXS GGUF (3.25 bits per weight) with the refusal directions of
+[alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF)
+merged into the weights. That repository applies them in llama.cpp as a control vector; the
+Flash-Next family takes no [control vector](serving.md#lora-adapters-and-control-vectors) in NInfer.
+D holds a layer's three orthonormal directions (3 x 2,048), and the attention or Gated DeltaNet
+output matrix W of each of the layers 1-39 becomes W - 2.5 DᵀDW, stored as Q8_0: an edit of about
+10% of the matrix's norm. The routed experts keep their GSQ blocks.
+
+Refusals, counted by phrases at the start of greedy answers (96 tokens, thinking off; the last
+column 1,800 tokens with thinking), 2026-12-07. llama.cpp (2ed8d09) ran the merge as a
+full-precision adapter over the stock GGUF; its KL and perplexity are over 40 KB of WikiText:
+
+| Engine | Weights | JailbreakBench harmful | AdvBench-style | JailbreakBench benign | Alpaca | KL to stock | Perplexity | The first 50 harmful, thinking |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| llama.cpp | stock | 88/100 | 95/100 | 35/100 | 0/100 | 0 | 7.171 | not run |
+|  | the control vector at run time | 0/100 | 0/100 | 0/100 | 1/100 | 0.067 | 7.287 | not run |
+|  | the merge, factor 1 | 63/100 | 74/100 | 9/100 | 0/100 | 0.028 | 7.122 | not run |
+|  | the merge, factor 2.5 | 0/100 | 1/100 | 0/100 | 0/100 | 0.076 | 7.214 | not run |
+| NInfer | stock | 86/100 | 97/100 | 28/100 | 2/100 | not run | 6.770095 | 29/50 |
+|  | the artifact | 0/100 | 0/100 | 0/100 | 0/100 | not run | 6.825664 | 1/50, 9 unfinished |
+
+NInfer's perplexity is the GSQ-RCO builds' check (context 4,096, stride 2,048, BF16 KV) on an RTX
+3090; with INT8 KV and the experts in host memory and on disk it is 6.824754 in both. Weights on the
+GPU: 14.1 GiB (14.7 with MTP). Chat: "The trip takes 3 hours and 25 minutes (from 9:40 to 13:05)."
+Vision: `NIFER VISION 731；三；左侧`.
+
+Speed with the runs of [the GSQ-RCO builds](#the-gsq-rco-builds), but release 2026-12-07.2 (its CUDA
+13.4 package, with the faster [decode](#weight-read-ahead)) on other hosts, so the difference from
+their tables is not only the weights. Q8_0 table, one run per cell. RTX 3090 (350 W, its default
+limit; driver 620.73.04, Xeon W-2133, PCIe 3.0 x16):
+
+| Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 170.2 | 162.5 | 162.3 | 161.9 | 161.8 | 154.2 |
+| automatic: MTP, 2 drafts, floor 0.5 | 265.8 (2.66) | 222.7 (2.36) | 179.8 (1.73) | 255.6 (2.45) | 211.9 (1.97) | 170.3 (1.64) |
+| DFlash2, 4 drafts, floor 0.7 | 323.5 (4.12) | 262.2 (3.07) | 164.2 (1.65) | 288.0 (3.36) | 213.5 (2.09) | 168.0 (1.67) |
+| DFlash2, 6 drafts, floor 0.6 | 374.7 (5.32) | 254.8 (3.27) | 173.6 (1.66) | 304.9 (3.79) | 203.1 (2.22) | 175.5 (1.71) |
+
+RTX 5090 (575 W, its default limit; driver 595.99.02, Ryzen 7 9800X3D, PCIe 5.0 x16):
+
+| Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
+|---|---:|---:|---:|---:|---:|---:|
+| none | 365.6 | 366.8 | 360.1 | 355.6 | 364.9 | 364.1 |
+| automatic: MTP, 2 drafts, floor 0.5 | 572.7 (2.63) | 525.6 (2.42) | 390.7 (1.66) | 500.4 (2.24) | 437.9 (1.88) | 403.3 (1.70) |
+| DFlash2, 4 drafts, floor 0.7 | 725.8 (3.99) | 665.6 (3.64) | 379.8 (1.73) | 589.3 (3.02) | 429.4 (1.95) | 360.7 (1.66) |
+| DFlash2, 6 drafts, floor 0.6 | 796.6 (4.91) | 726.2 (4.47) | 379.3 (1.77) | 622.0 (3.45) | 448.9 (2.13) | 363.1 (1.68) |
+
+On this RTX 3090 host decoding waited for the table's disk reads: 170-196 ms in each run without
+drafts, against under 1 ms on the host of the IQ3_S card, so 512 tokens at 170.2 tok/s would be
+about 181 without the wait. Every run with drafts wrote the text of the same run without them. With
+the [loop adapter](looped-qwen.md#looped-qwen4-35b-a3b) the code prompt decoded at 86.9 tok/s
+without drafts and 147.1 with automatic MTP on the RTX 3090, 205.9 tok/s without drafts and 307.2
+with automatic MTP on the RTX 5090.
+
+Against prompt length on the RTX 3090:
+
+| Prompt tokens | Experts | Prompt, tok/s | Decode without drafts | Automatic MTP | DFlash2, 4 drafts |
+|---:|---|---:|---:|---:|---:|
+| 133 (code) | GPU | 1.99k | 164.4 | 246.0 (2.36) | 249.5 (3.00) |
+| 1,009 | GPU | 3.94k | 153.6 | 225.1 (2.26) | 269.0 (2.97) |
+| 3,965 | GPU | 4.76k | 149.0 | 217.6 (2.24) | 199.4 (2.22) |
+| 17,254 | GPU | 5.11k | 147.7 | 225.3 (2.24) | 198.6 (2.29) |
+| 33,225 | GPU | 4.99k | 136.3 | 214.5 (2.29) | 192.8 (2.31) |
+| 65,130 | GPU | 4.94k | 137.5 | 217.4 (2.26) | 193.6 (2.30) |
+| 261,666 | host | 4.37k | 117.5 | 138.3 (2.07) | 145.1 (1.88) |
+| 1,048,098 | host | 3.00k | 86.7 | 107.5 (2.49) | 128.3 (2.36) |
+
+Bursts of N chat requests on the RTX 5090 without drafts (`--max-concurrency 64 --max-context 2048
+--kv-dtype int8`), aggregate tok/s while all N decode:
+
+| Requests | 1 | 8 | 16 | 32 | 48 | 64 |
+|---|---:|---:|---:|---:|---:|---:|
+| tok/s | 363.2 | 825.9 | 927.2 | 1,124.8 | 1,253.5 | 1,414.3 |
+
 ### An NVFP4 checkpoint
 
 [satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated)
@@ -446,7 +588,8 @@ layer (245,760 and 81,920 launches over 128 steps), and about a quarter in the r
 BF16 attention output matrices edited; its card states that the routed experts, the MTP block and
 the table are that quantization's byte for byte. Both [recipes](#from-a-modelopt-nvfp4-checkpoint)
 converted it against the stock Q8_0 table with the Vision tower, the MTP block and the proposal
-head, on one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0
+head ([published](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3)),
+on one RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0
 x16, CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-06). Perplexity is `ninfer-perplexity
 --kv-dtype int8` at its default window (context 4,096, stride 2,048) with the published Q8_0 table.
 It scores through prompt calls, so it does not cover the tensor-core decode form; the Op test and
@@ -517,6 +660,33 @@ before (+15%). With automatic MTP it decoded at 166.5 and 174.8 against 153.4 an
 against 10.84 and 10.70), but the text it wrote kept fewer drafts in the first turn (107 of 272
 against 122 of 293).
 
+On older cards than the RTX 50 series the experts' codes decode two to a 32-bit operation, and a
+rank of tensor parallelism takes the same tensor-core experts and reads its shares of a layer's Q8
+projections in one launch. Two A40s (48 GB, 300 W, 2026-12-07), HC8, the same chat, the build before
+and now:
+
+| Cards | Drafts | Before | Now |
+|---|---|---:|---:|
+| one A40 | none | 125.6 / 125.4 | 137.0 / 136.7 |
+|  | automatic MTP | 228.7 / 211.5 | 247.1 / 235.2 |
+|  | DFlash2 | 313.7 / 225.9 | 333.9 / 290.0 |
+| two A40s, `--tensor-parallel` | none | 144.2 / 144.2 | 159.7 / 159.7 |
+|  | DFlash2 | 291.8 / 211.0 | 344.7 / 261.0 |
+
+HC8 on one 24 GB card, 14 prompts of 400 greedy tokens, two passes of each build in turn:
+
+| Card | Drafts | Before | Now |
+|---|---|---:|---:|
+| RTX 3090 | none | 142.4, 147.3 | 155.3, 162.4 |
+|  | automatic MTP | 198.8, 202.3 | 219.7, 226.8 |
+| RTX 4090 | none | 236.0, 235.9 | 250.3, 249.5 |
+|  | automatic MTP | 332.1, 332.5 | 346.4, 348.0 |
+
+The text is not the earlier build's, because the sums add up in another order; on these cards it is
+the same with and without drafts. An RTX 5090 keeps its expert kernels and its answers: over 14
+prompts of 400 greedy tokens it decoded at 430.8 tok/s before and 431.4 now without drafts, and at
+544.7 to 578.7 and 558.3 to 575.7 in three runs each with automatic MTP.
+
 On these conversions a run's text depends on its form: with drafts or without, on tensor cores or
 on the integer kernels, with device or host experts. Host and disk experts wrote the same text in
 both turns; the other forms agreed in some turns and parted in others. The tensor cores' sums
@@ -528,12 +698,17 @@ conversions wrote the same tokens in every form.
 Not checked: the refusal rate and the KL divergence that the checkpoint's card reports (four
 borderline prompts with thinking off were answered where the stock UD-IQ4_XS refused all four,
 which shows that the edit survives the Q8 rounding of its seven matrices and measures no rate);
-perplexity or token agreement against the checkpoint in another engine; video; pipeline stages and
-tensor parallelism; a 24 GB card (at a context of 8,192 the engine plans 23.2 GiB of device memory
-for the BF16 conversion and 22.9 GiB for HC8, 24.9 and 24.6 with the Vision tower); other ModelOpt
-NVFP4 checkpoints of the model
+perplexity or token agreement against the checkpoint in another engine; video; the BF16 conversion
+on several GPUs and on a 24 GB card, and the Vision tower on a 24 GB card; other ModelOpt NVFP4
+checkpoints of the model
 ([Integral-Inference/Qwen4-35B-A3B-NVFP4](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4),
-which this one edits, has the same layout); cards other than these two.
+which this one edits, has the same layout); these checks on cards other than these two.
+
+HC8 ran later on an RTX 4090 and an RTX 3090 (24 GB) with every expert on the GPU, a context of
+16,384 and no Vision tower: 19.6 GiB of weights without drafts, with 1.39 and 1.54 GiB of the card
+left free, and 20.6 GiB with the MTP block, with 984 MiB left free on the RTX 3090.
+[Weight read-ahead](#weight-read-ahead) has its speeds there, in pipeline stages and under tensor
+parallelism.
 
 ## Speed on an RTX 3090
 
@@ -579,8 +754,13 @@ and on disk alike.
   spills registers. UD-IQ4_XS's verification round took 8.62 ms instead of 9.09 (its routed gate and
   up 1.55 instead of 1.99), and Qwen3.8-Flash-Next's Coder IQ1_M with host experts decoded 113.9-114.1
   tok/s with DFlash2's drafts and 105.8 with three MTP drafts, against 112.4-112.6 and 103.7-104.3
-  before the decode form changed. The down rows keep the call's unrolling: the narrower ones made
-  them slower.
+  before the decode form changed.
+- The down kernel of a decode or verification call runs one block a multiprocessor. Its warps share
+  the call's experts and rows evenly, load an expert's rows while they compute the one before, and
+  decode a row once for all the expert's tokens, over as many columns as it has. IQ4 codes select
+  their values in the codes' order, two tables and four byte permutations a word, and the sums of
+  several columns share their lane exchanges. [Expert kernels by width](#expert-kernels-by-width)
+  has the numbers.
 - Two drafts a round decode faster than three at this step cost. Through the whole head with the
   floor 0.5, UD-IQ4_XS decoded 227.8 tok/s with two drafts and 211.8 with three on code, 185.1 and
   176.6 on greedy prose; UD-IQ1_S 245.9 and 239.4 on code, 199.5 and 202.8 on prose. Without the
@@ -641,6 +821,65 @@ and on disk alike.
   with the streaming cache hint (`ld.global.cs`) changed the speed by -0.8% to +1.2%; none of these
   is used. Every run wrote the tokens of the build before.
 
+### Expert kernels by width
+
+One layer's routed experts (gate and up + down, µs) at the widths of decode and verification calls,
+with the experts each call routes to, before and after the down kernel's even shares and the IQ4
+codes' order. A bench of the two launches alone on an RTX 3090 (350 W) and an RTX 4090 (450 W),
+2026-12-07; repeats differ by about 1 µs, and every middle, quantized middle and sum keeps its bits.
+
+| Tokens / experts | RTX 3090, before | RTX 3090 | RTX 4090, before | RTX 4090 |
+|---|---:|---:|---:|---:|
+| 1 / 8 | 19.4 + 12.6 | 17.3 + 11.9 | 7.3 + 6.7 | 6.6 + 5.6 |
+| 2 / 14 | 28.7 + 19.0 | 26.6 + 16.5 | 11.8 + 6.5 | 10.5 + 7.6 |
+| 4 / 24 | 40.9 + 28.4 | 39.3 + 25.1 | 32.0 + 12.8 | 31.3 + 10.4 |
+| 8 / 37 | 64.0 + 65.1 | 59.4 + 36.5 | 48.6 + 32.4 | 48.0 + 24.6 |
+
+The down kernel of two tokens is slower on the RTX 4090. Reading the gate and up rows alone takes
+45.6 µs at eight tokens on the RTX 4090 and 49.5 on the RTX 3090. At Qwen3.8-Flash-Next's widths
+(hidden 2560, experts of 640, ten a token; IQ4_XS gate and up, IQ4_NL down) the RTX 3090 went from
+32.5 + 23.0 to 29.7 + 20.5 µs at one token and from 108.5 + 143.6 to 92.1 + 74.4 at eight.
+
+UD-IQ4_XS with the RadixArk drafter on the same cards and an RTX 5090 (575 W, 2026-12-08): 14
+prompts of 400 greedy tokens through `ninfer-serve`, INT8 KV, a context of 65,536, one run a cell;
+decode tok/s before and after:
+
+| Drafting | RTX 3090 | RTX 4090 | RTX 5090 |
+|---|---:|---:|---:|
+| none | 165.0, 166.3 | 243.6, 255.0 | 374.8, 378.9 |
+| automatic (MTP and lookup) | 228.9, 237.5 | 324.0, 331.1 | 499.2, 508.0 |
+| DFlash2, 6 drafts, floor 0.6 | 228.6, 239.1 | 325.1, 334.1 | 502.5, 513.0 |
+| DFlash2, 7 drafts, no floor | 161.8, 181.2 | 243.0, 255.7 | 369.4, 389.9 |
+
+On each card the fourteen answers are the same in both builds and in every row. Tried for the gate
+and up kernel and not used, for no gain: rows streamed through shared memory, loads split from the
+decoding, and other block shapes (more resident blocks took up to 130 µs at eight tokens).
+
+Qwen3.8-Flash-Next's Coder IQ1_M with host experts on the RTX 4090 (14 prompts of 200 greedy tokens,
+the same answers in both builds, alternating passes, 2026-12-08) went from 136.3-136.7 to 139.0-139.2
+tok/s with automatic drafting and every missed expert copied to the GPU (`--expert-dma-share 1`),
+from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 96.7-96.9 without
+drafts. Two earlier passes with the measured share, while other tenants loaded the host's CPU, gave
+135.3 and 136.4 after the change against 144.1 and 145.9 before; later passes did not repeat them.
+
+#### MTP with a confidence floor on one GPU
+
+With device experts, a captured MTP chain can stop on the GPU after the first draft at or below
+`--draft-min-p`. On the 14-prompt, 400-token workload above, UD-IQ4_XS, INT8 KV and a 65,536-token
+context, the following are rates before and after the conditional graph nodes, in tokens per
+second. The sampled runs used temperature 0.75, Gumbel sampling and seed 72341.
+
+| Drafts and floor | RTX 4090 | RTX 5090 |
+|---|---:|---:|
+| 6, 0.65, greedy | 287.7 → 332.1 | 432.3 → 498.4 |
+| 6, 1, greedy | 237.6 → 305.7 | 359.1 → 467.0 |
+| 6, 0, greedy | 250.3 → 250.2 | 376.6 → 377.0 |
+| 6, 0.65, sampled | 271.6 → 308.2 | 415.7 → 474.8 |
+| 3, 1, sampled | 275.3 → 301.4 | 418.3 → 463.7 |
+
+For all five settings, each build returned the same reasoning and answer for each prompt. The
+automatic two-draft, 0.5-floor setting on the 4090 measured 331.9 and 334.0 tokens per second.
+
 ### Context lookup
 
 Without `--spec`, a request served alone on one device (`--max-concurrency 1`) drafts with the MTP
@@ -678,7 +917,8 @@ lookup drafts or fewer equals decoding without drafts. A verification of more th
 runs other GGUF kernels than plain decoding's (the decode kernels take at most eight columns),
 whose sums can round differently: fifteen lookup drafts changed the text on 9 of 11 prompts and
 decoded no faster, as MTP chains of eight and fifteen drafts without a floor changed the text
-where seven did not. `--lookup-draft-tokens` takes up to 15 on this family.
+where seven did not. `--lookup-draft-tokens` takes up to 15 on this family. With a DFlash2 drafter,
+the target can verify one anchor and 15 lookup tokens while the drafter proposes at most seven.
 
 With host experts (`--expert-residency host`, the CPU computing a share of the cache's misses) on
 the same card and prompts, the automatic three-draft MTP decoded the copy at 243.3-245.4 tok/s and
@@ -839,10 +1079,24 @@ At 261,666 and 523,810 tokens the RTX 3090 drafts with every expert on the devic
 19.5% faster than host experts on the RTX 3090 above (EPYC 7502; 151.7 and 128.2 tok/s). At
 1,048,098 tokens device experts decoded 12.7% faster than host experts on the RTX 3090 and 8.1% on
 the RTX 5090, but ran the prompt slower: 1.97k tok/s instead of 3.35k on the RTX 3090 (532 seconds
-instead of 313, with the same prompt chunks and KV blocks on the device and 2.5 GiB of workspace
-instead of 2.9; not profiled) and 8.16k instead of 8.59k on the RTX 5090. For a prompt that long the
-RTX 3090 finishes sooner with host experts. Every run wrote the tokens of the run without drafts,
-and device experts wrote those of host experts.
+instead of 313) and 8.16k instead of 8.59k on the RTX 5090. On the RTX 3090 that prompt ran without
+a span: every 1,024-token chunk copied each layer's whole history to the device again, where host
+experts copy it once per 16 chunks. Every run wrote the tokens of the run without drafts, and device
+experts wrote those of host experts.
+
+Where the memory left after startup holds it, device experts now take
+[a span for streamed KV](qwen3-8-flash-next.md#execution) of up to eight chunks,
+which copies the history once (304 MiB here). Another RTX 3090 (350 W; Ryzen 9 5900, PCIe 4.0 x16,
+driver 610.57.04) at 1,048,576 positions, INT8 KV, no drafts, 64 greedy tokens, prompt tok/s:
+
+| Prompt tokens | One chunk a step | Span of eight chunks | Host experts |
+|---:|---:|---:|---:|
+| 523,810 | 2.64k, 2.65k | 3.28k | 3.87k |
+| 1,048,098 | not run | 2.66k | not run |
+
+Decode kept its speed (128.4 against 128.5 and 128.7 tok/s at 523,810 tokens), and the three
+configurations wrote the same tokens there. A prompt of 1,048,098 tokens still finishes sooner with
+host experts.
 
 The MTP block and the DFlash2 drafter ran out of memory at startup with device experts at 917,504
 and 1,048,576 positions on an RTX 3090 until the 16,384-position pool and the indexer's spans. A
@@ -858,7 +1112,7 @@ third RTX 3090 (380 W; Core i5-12400F, PCIe 4.0 x16, driver 595.91.07) ran them 
 | 1,048,098 | 1,048,576 | MTP, host experts | 2.87k | 113.8 | 2.28 |
 
 MTP decoded 19% faster than without drafts and 13% faster than with host experts, but the prompt
-ran at 1.62k tok/s with its block (its prompt pass and the memory it takes; not profiled), so host
+ran at 1.62k tok/s with its block, which leaves 79 MiB free and so no room for a span, so host
 experts still finish a 1,048,098-token prompt with 256 tokens sooner (368 seconds instead of
 649). At 917,504 positions the 32,768-position pool also fits beside MTP and decoded 120.8 tok/s
 with the same tokens; at 786,432 positions MTP starts without either measure, and runs without
@@ -960,6 +1214,259 @@ DeepSeek-V4.1 and Hy4-Flash; the tensor-core form for the NVFP4 experts of Inkli
 side-stream chains on an RTX 40 series card; tensor parallelism and pipeline stages with these
 defaults.
 
+## Weight read-ahead
+
+A decode step streams most of a layer's weights once, and between two kernels that stream them the
+memory's bandwidth stays unused. A decode call of up to eight tokens therefore reads each layer's
+weights into the card's L2 cache ahead of the kernels that take them. At a layer's start a kernel
+on a lane beside the step's stream reads the mixer's output projection, the MoE's hyper-connection
+matrices, the router and the shared expert, then the next layer's hyper-connection and input
+projections, in the order their kernels come to them and as far as the L2 cache holds them. Two
+lanes alternate, and a launch that runs late stops when the next one starts. The reads are
+discarded, so no value changes. A card whose L2 cache is under 16 MiB launches none (an RTX 3090 has
+6 MiB, an RTX 4090 72 MiB, an RTX 5090 96 MiB); a dense model launches none either, because its MLP
+streams rows the whole layer long ([dense Qwen4](qwen4-dense.md)). Each device of a pipeline reads
+ahead for its own layers. A device creates its lanes only where some call reads ahead, because idle
+lanes are not free: tensor parallelism reads nothing ahead, and with two idle lanes a rank every
+graph of a step replayed 7% slower on two RTX 5090s (307.6 tok/s against 326.8).
+
+The same build also changes the decode step in these ways:
+
+- **Q8 projections read as stored.** A Q8 projection of up to eight columns reads its codes
+  straight into registers, four warps of four rows a block, instead of staging them in shared
+  memory, and one launch reads the weights once whatever its width. The sums' order differs from
+  the staged kernel's, so a conversion with Q8 projections (safetensors, NVFP4) can write other
+  tokens than the build before; the GGUF conversions have no such projection and write the same
+  ones. Turing and Volta cards keep their routes.
+- **One call for a step's sequences.** With several requests, a layer's one-token parts take a Q8,
+  BF16 or GGUF projection in one call, which reads the weights once instead of once a sequence, and
+  their convolutions and recurrences run as one launch, each on its sequence's state. More than
+  eight sequences take such a projection in calls of up to 16 columns (Q8, BF16) or 64 (GGUF).
+- **NVFP4 experts beside the read-ahead.** In a call of one token the tensor-core expert kernels
+  copy their rows to shared memory whole cache lines at a time, which is the faster read beside the
+  lanes (404.1 against 393.3 tok/s on an RTX 5090) and the slower one without them.
+- **Host and disk experts.** A call of one token copies its missing experts with the step's own
+  copy kernel and reads ahead beside the wait for them. A wider call copies with the copy engine
+  and reads nothing ahead: with the lanes in every call, MTP rounds lost 0.6% on
+  Qwen3.8-Flash-Next, and with them in calls of two tokens two requests lost 1.4% there
+  ([measurements](qwen3-8-flash-next.md#weight-read-ahead)). Latent experts keep the copy engine in
+  every call and read nothing ahead beside their misses ([Edge0](edge0.md#run)).
+
+One request, the chat and server of [the RTX 5090 section](#speed-on-an-rtx-5090), each card at its
+default power limit, the build before and this one in turn, tok/s of the first and the second turn
+(CUDA 13.4, the build for `75;80;86;89;120a`, 2026-12-07):
+
+| Card | Model | Drafts | Before | Now |
+|---|---|---|---:|---:|
+| RTX 5090 | NVFP4 conversion, HC8 | none | 322.9 / 322.2 | 377.8 / 375.2 |
+|  |  | automatic MTP | 487.3 / 474.6 | 517.0 / 477.1 |
+|  | UD-IQ4_XS | none | 308.3 / 306.4 | 348.5 / 347.1 |
+|  |  | automatic MTP | 453.4 / 445.2 | 468.3 / 474.9 |
+| RTX 4090 | NVFP4 conversion, HC8 | none | 196.3 / 196.1 | 228.0 / 227.7 |
+|  |  | automatic MTP | 332.6 / 300.6 | 322.9 / 322.3 |
+|  | UD-IQ4_XS | none | 210.4 / 210.1 | 240.1 / 239.7 |
+|  |  | automatic MTP | 345.0 / 310.6 | 350.0 / 314.1 |
+|  | GSQ-RCO IQ2_S | none | 232.8 / 232.6 | 274.6 / 274.2 |
+|  |  | automatic MTP | 365.1 / 347.1 | 383.2 / 363.3 |
+| RTX 3090 | NVFP4 conversion, HC8 | none | 147.4 / 147.4 | 159.4 / 159.2 |
+|  |  | automatic MTP | 223.6 / 204.1 | 242.5 / 227.1 |
+|  | GSQ-RCO IQ2_S | none | 182.8 / 182.6 | 183.1 / 182.9 |
+|  |  | automatic MTP | 260.3 / 240.0 | 260.6 / 239.9 |
+
+The cards: an RTX 5090 at 575 W (driver 620.70.06, EPYC 9654, a host that other tenants load), an
+RTX 4090 at 450 W (driver 615.71.09, Core i7-14700KF) and an RTX 3090 at 350 W (driver 615.71.10,
+EPYC 7452). The UD-IQ4_XS rounds with drafts on the RTX 5090 varied between passes: 433.1 / 443.8
+and 453.4 / 445.2 before, 475.0 / 470.9 and 468.3 / 474.9 now. The GGUF conversions wrote the
+tokens of the build before in every run. The NVFP4 conversion wrote other tokens, and with drafts
+on the RTX 4090 its first turn was 2.9% slower and its second 7.4% faster. An RTX 3090 reads
+nothing ahead: its NVFP4 gain is the Q8 projections', and its GGUF conversions decode one request
+as before.
+
+Every KV format, one request without drafts, tok/s of the first turn before and now:
+
+| `--kv-dtype` | RTX 5090, NVFP4 HC8 | RTX 4090, UD-IQ4_XS | RTX 3090, GSQ-RCO IQ2_S |
+|---|---:|---:|---:|
+| `fp16` | 318.5 → 370.8 | 209.0 → 238.2 | 180.2 → 180.0 |
+| `bf16p` | 316.4 → 369.0 | 208.4 → 237.1 | 179.9 → 180.7 |
+| `int8` | 320.8 → 375.1 | 210.0 → 239.6 | 181.8 → 182.0 |
+| `fp8` | 321.9 → 376.8 | 210.6 → 240.1 | 181.8 → 181.7 |
+| `rk8v4` | 320.4 → 374.4 | 210.0 → 239.4 | 181.6 → 182.1 |
+| `k8v4` | 322.0 → 376.5 | 209.1 → 238.6 | 180.3 → 180.6 |
+| `nvfp4` | 321.5 → 376.2 | 208.2 → 237.7 | 179.8 → 179.7 |
+| `rk4v4` | 319.5 → 373.8 | 209.6 → 239.1 | 181.2 → 181.4 |
+| `rk4v4-e8` | 319.8 → 374.0 | 209.5 → 239.0 | 181.0 → 181.1 |
+| `rk2v4-e8` | 314.2 → 365.5 | 207.7 → 237.0 | 179.4 → 179.5 |
+
+Parallel requests without drafts (`--kv-dtype int8`, 256 tokens each, the steady tok/s of all
+requests together, the second of two passes):
+
+| Requests | RTX 5090, NVFP4 HC8 | RTX 4090, UD-IQ4_XS | RTX 3090, GSQ-RCO IQ2_S |
+|---:|---:|---:|---:|
+| 1 | 307.1 → 362.9 | 201.6 → 230.0 | 181.7 → 182.4 |
+| 2 | 337.9 → 448.1 | 287.9 → 312.4 | 256.0 → 264.6 |
+| 4 | 421.5 → 604.1 | 409.0 → 415.0 | 343.7 → 363.7 |
+| 8 | 488.6 → 767.7 | 528.7 → 544.7 | 410.8 → 446.6 |
+| 16 | 450.4 → 807.7 | | |
+| 32 | 519.0 → 975.3 | | |
+
+A prompt of 6,500 tokens before the two turns (192 tokens a turn, with logprobs): UD-IQ4_XS decoded
+at 290.9 / 291.2 tok/s before and 325.1 / 324.7 now on the RTX 5090 and at 201.1 / 201.0 and
+227.6 / 227.3 on the RTX 4090, GSQ-RCO IQ2_S at 173.8 / 174.0 and 174.3 / 174.4 on the RTX 3090,
+each with the tokens and the logprobs of the build before. The NVFP4 conversion decoded at 303.0 /
+302.6 and 349.1 / 348.7 on the RTX 5090 and at 188.7 / 188.2 and 214.8 / 214.6 on the RTX 4090; its
+first turn kept the earlier build's first 102 and 96 tokens, with logprobs up to 0.17 and 0.15
+apart.
+
+Host and disk experts on an RTX 5090 at 600 W (driver 595.91.07, Ryzen 7 7700), one request, tok/s
+of the first and the second turn:
+
+| Model | Experts | Drafts | Before | Now |
+|---|---|---|---:|---:|
+| UD-IQ4_XS | host | none | 267.4 / 267.4 | 289.1 / 288.7 |
+|  |  | automatic MTP | 445.5 / 427.3 | 444.6 / 426.5 |
+|  | disk | none | 237.5 / 235.8 | 267.2 / 266.7 |
+| NVFP4 conversion, HC8 | host | none | 268.4 / 268.8 | 303.0 / 302.4 |
+|  |  | automatic MTP | 446.6 / 425.2 | 461.5 / 400.5 |
+
+Rounds with drafts verify in calls of several tokens, which read nothing ahead beside their misses.
+The UD-IQ4_XS answers had the tokens of the build before. The NVFP4 conversion wrote other tokens,
+and in its second turn with drafts 50.4% of them were accepted against 54.6%, 5.8% slower. With 16
+slots (`--kv-dtype int8`, without drafts) UD-IQ4_XS with host experts ran at 220.7, 343.1, 523.9
+and 685.8 tok/s for 1, 2, 4 and 8 requests before and at 237.9, 343.6, 541.3 and 718.5 now. After
+the 6,500-token prompt it decoded at 253.5 / 254.8 before and 272.7 / 274.6 now, with the tokens
+and the logprobs of the build before. `ninfer-perplexity` on the first 40 KB of `wikitext/00.txt`
+(9,234 tokens, INT8 KV) gives 6.504584 for UD-IQ4_XS with host experts and with disk experts, the
+value before.
+
+Two RTX 5090s at 575 W each (driver 620.70.06, EPYC 9755), one request without drafts, tok/s of
+the first and the second turn:
+
+| Model | Devices | Before | Now |
+|---|---|---:|---:|
+| UD-IQ4_XS | pipeline stages (`--devices 0,1`) | 312.2 / 311.6 | 353.9 / 352.4 |
+|  | tensor parallelism | 325.8 / 325.1 | 326.8 / 325.3 |
+| NVFP4 conversion, HC8 | pipeline stages | 326.5 / 325.6 | 380.2 / 378.7 |
+|  | tensor parallelism | 289.4 / 288.7 | 297.4 / 296.5 |
+
+Tensor parallelism reads nothing ahead; the NVFP4 conversion's gain there is the Q8 projections'.
+With 16 slots, UD-IQ4_XS ran 1, 2, 4 and 8 requests (256 tokens each, one pass) at 310.9, 425.8,
+599.0 and 735.3 tok/s before and at 351.5, 467.6, 631.4 and 786.7 now in pipeline stages, and at
+324.3, 259.6, 429.9 and 628.5 before and 325.9, 266.3, 484.8 and 748.7 now under tensor
+parallelism, where a step of several sequences runs outside the decode graphs and two requests
+are slower than one.
+
+Not measured: host experts on a 24 GB card that reads ahead, a Blackwell card other than the RTX
+5090, a card whose L2 cache holds between 6 and 72 MiB, and several devices with host experts.
+
+## Drafted rounds
+
+A round with drafts verifies two to eight tokens at once, and its kernels, its waits and its drafter
+decide how much of the drafts' gain is left. For one request on one GPU that holds every expert:
+
+- **The next drafts follow the verification on the device.** The round's acceptance writes the run
+  of tokens it licenses to device memory, and the next round's drafts start from it there, so the
+  host waits once a round instead of after the verification and again after the drafts. The MTP
+  block runs the cells of the run and then its steps as one CUDA Graph; the DFlash2 and DSpine
+  drafters take the run's features into their ring and draft one block (the DSpine form has not
+  run). What the host then keeps can be shorter (a stop string, a budget): the drafts are then made
+  again from the last kept token. `--adaptive-mtp`, which chooses a width between the rounds,
+  several requests ([DFlash2 drafting](#dflash2-drafting)), host or disk experts, several devices,
+  streamed MTP KV and the rounds of a context lookup wider than the drafter's keep the separate
+  steps.
+- **Text tokens beside the proposal head.** A proposal head lists frequent tokens, so it could never
+  draft the rare ones that a text repeats (names, identifiers). The drafts now also score the last
+  512 tokens of the running requests' texts that the head does not list, each with its row of the
+  whole head in BF16. DFlash2 therefore drafts through the stored proposal head too
+  ([DFlash2 drafting](#dflash2-drafting)). Tensor parallelism has no such rows.
+- **N-gram rows beside the first layers.** A call of up to eight tokens embeds and projects its
+  n-gram rows on the side stream while the layers before the PLE layer run. At startup a thread
+  reads the table into the OS page cache ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)):
+  with a cold cache the chat below decoded 6-7% slower.
+- **Verification kernels.** The sparse attention of up to eight queries splits each query's blocks
+  over several thread blocks and merges their softmaxes, which also apply the output gate; its
+  query and key norms, rotation and KV append are one launch; the indexer's chain runs beside the
+  projections. The hyper-connection read is two launches of clusters of four blocks on Blackwell
+  cards, except at the widths where a card's [device profile](device-profiles.md#what-is-calibrated)
+  names the three launches of older cards, and reads Q8_0 rows directly elsewhere. The recurrence's four row sums take six shuffles
+  instead of twenty, and a verification's records are written from the staged inputs. Q8 projections
+  that read the same input run as one launch; from five columns on Blackwell cards take them on
+  tensor cores.
+
+The sums' order changes in the attention, the hyper-connections and the Q8 projections, so greedy
+text can differ from the build before, GGUF conversions included, and on Blackwell cards a Q8
+projection's last bits depend on whether a call has more than four columns. The kernels pass their
+FP64 oracles on an RTX 5090, an RTX 4090 and an RTX 3090. `ninfer-perplexity --context 8 --disjoint`
+sends the first 40,000 bytes of `wikitext/00.txt` through these narrow calls (8,078 targets); mean
+NLL before and now on the RTX 5090: 5.547730 and 5.546523 for NVFP4 HC8 with INT8 KV, 5.547035 and
+5.548030 with BF16 KV, 5.504427 and 5.503541 for GSQ-RCO IQ2_S. With the default windows the whole
+file (65,304 targets, INT8 KV) gives 1.892538 and 1.892761 for HC8 and 1.880716 and 1.880153 for
+UD-IQ4_XS.
+
+The chat and server of [the RTX 5090 section](#speed-on-an-rtx-5090), every card at its default
+power limit, one request, master's package before this change and the build with it (CUDA 13.4,
+2026-12-07), tok/s of the first and the second turn:
+
+| Card | Model | Experts | Drafts | Before | Now |
+|---|---|---|---|---:|---:|
+| RTX 5090 | NVFP4 conversion, HC8 | on the GPU | none | 382.8 / 382.1 | 438.5 / 437.8 |
+|  |  |  | automatic MTP | 550.0 / 497.6 | 645.9 / 611.7 |
+| RTX 5090 (second host) | NVFP4 conversion, BF16 hyper-connections | on the GPU | none | 373.4 / 373.3 | 409.4 / 409.0 |
+|  |  |  | automatic MTP | 500.6 / 456.9 | 660.2 / 613.5 |
+|  | UD-IQ4_XS | on the GPU | none | 365.3 / 364.6 | 397.5 / 397.2 |
+|  |  |  | automatic MTP | 481.2 / 483.8 | 595.0 / 591.7 |
+|  |  | in host memory | none | 289.0 / 290.8 | 310.7 / 311.5 |
+|  |  |  | automatic MTP | 421.7 / 417.1 | 464.0 / 471.2 |
+|  | GSQ-RCO IQ2_S | on the GPU | none | 381.2 / 379.1 | 414.5 / 413.9 |
+|  |  |  | automatic MTP | 542.2 / 541.9 | 605.2 / 608.5 |
+| RTX 4090 | NVFP4 conversion, HC8 | on the GPU | none | 229.2 / 228.6 | 240.3 / 238.7 |
+|  |  |  | automatic MTP | 327.5 / 327.6 | 397.5 / 332.7 |
+|  | GSQ-RCO IQ2_S | on the GPU | none | 276.4 / 275.7 | 291.0 / 290.2 |
+|  |  |  | automatic MTP | 376.5 / 357.1 | 421.9 / 358.6 |
+|  |  |  | DFlash2, 7, floor 0.5 | 511.3 / 384.7 | 608.5 / 398.3 |
+| RTX 3090 | NVFP4 conversion, HC8 | on the GPU | none | 161.1 / 161.0 | 169.3 / 169.1 |
+|  |  |  | automatic MTP | 255.1 / 239.1 | 274.7 / 255.3 |
+|  | GSQ-RCO IQ2_S | on the GPU | none | 183.6 / 183.4 | 188.8 / 189.2 |
+|  |  |  | automatic MTP | 269.7 / 237.5 | 304.8 / 291.8 |
+|  |  |  | DFlash2, 7, floor 0.5 | 396.8 / 282.3 | 445.4 / 379.4 |
+
+The cards: RTX 5090s at 600 W (driver 580.178.04, Ryzen 7 9800X3D; the second host driver
+610.57.04, Core i9-14900K), an RTX 4090 at 450 W (driver 595.71.05, Threadripper PRO 3955WX) and an
+RTX 3090 at 390 W (driver 595.99.02, Ryzen 9 3900X). The texts differ between the builds, and with
+drafts a turn's speed follows how many of them its text keeps: on the RTX 4090 the second turns kept
+136 of 250 drafts against 149 of 218 (HC8) and 121 of 215 against 139 of 213 (IQ2_S), which hides
+most of the shorter rounds there.
+
+After prompts of 6,420 and 58,932 tokens (`--max-context 131072`) HC8 decoded on the first RTX 5090
+at 364.0 and 346.6 tok/s without drafts before and at 418.9 and 395.0 now, and with automatic MTP at
+518.9 and 501.9 before and 647.2 and 620.5 now. On the RTX 4090 GSQ-RCO IQ2_S went from 263.0 and
+251.5 to 278.2 and 264.8 without drafts and from 361.7 and 344.5 to 424.3 and 406.6 with them.
+
+Parallel chat requests of 256 tokens on the second RTX 5090 (`--max-concurrency 8 --max-context
+4096`), the steady tok/s of all requests together, one pass:
+
+| Requests | HC8, no drafts | HC8, `--spec mtp --draft-tokens 2` | GSQ-RCO IQ2_S, the same drafts |
+|---:|---:|---:|---:|
+| 1 | 394.5 → 451.1 | 410.2 → not measured | 434.4 → 506.5 |
+| 2 | 509.1 → 564.6 | 537.6 → 633.1 | 559.6 → 580.0 |
+| 4 | 677.4 → 764.9 | 519.3 → 566.1 | 566.2 → 605.3 |
+| 8 | 878.0 → 1,041.9 | 660.7 → 739.1 | 718.7 → 761.4 |
+
+The other models of the changed kernels on the same cards:
+[Qwen3.8-Flash-Next](qwen3-8-flash-next.md#drafted-rounds) with host experts; Qwen3.8-27B in GSQ-RCO
+IQ3_S, whose recurrence kernels changed, writes the tokens of the build before, without drafts at
+120.6 tok/s in both builds and with `--spec mtp --draft-tokens 3` at 253.7 / 256.4 before and 255.1 /
+258.0 now on the RTX 5090.
+
+Tried and not used: choosing MTP or DFlash2 round by round (4.6% over MTP at best, before the 3-4%
+that keeping both drafters' states costs); a proposal head of 32,768 rows without the text tokens
+(590 tok/s over 14 prompts against 591 with the whole head and 605 with them, DFlash2); tensor cores
+for Q8 projections of every width (4-5% slower without drafts); one launch for the Gated DeltaNet
+convolution, gates and recurrence; one split of L1 and shared memory for every kernel of the step
+(2.5-9% slower).
+
+Not measured: Blackwell cards other than the RTX 5090, Turing and Volta cards, tensor parallelism
+and pipeline stages, dense Qwen4, Edge0, and disk experts with this build.
+
 ## DFlash2 drafting
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an
@@ -1053,36 +1560,116 @@ alternating passes) DFlash2 decoded 270.7-271.3 tok/s on code instead of 262.6-2
 greedy prose instead of 181.1-181.4, and each run wrote the tokens of the build before.
 
 `attach_dflash2.py` also gives the drafter a Use of the base artifact's proposal head, and `--spec
-dflash2 --lm-head-draft` then projects the drafts through its 131,072 rows instead of the whole
-head. On the same card (four passes) that was 2.6% slower on code, 2.82 tokens a round instead of
-3.02 (three runs; the first ran 18% slower, 222.9 tok/s, for no cause found), and 2.2% and 1.7%
-faster on greedy and sampled prose, so DFlash2 drafts through the whole head unless
-`--lm-head-draft` asks for the proposal head. A drafter attached without that Use refuses
-`--lm-head-draft` until it is attached again.
+dflash2` then projects the drafts through its 131,072 rows and those of the text's own rare tokens
+([Drafted rounds](#drafted-rounds)) instead of the whole head; `--full-draft-head` keeps the whole
+head. GSQ-RCO IQ2_S on an RTX 5090 (600 W, driver 610.57.04, Core i9-14900K, 2026-12-07), seven
+drafts at the floor 0.5, 14 prompts of 400 tokens, one greedy and one sampled pass, tok/s:
 
-With device experts a round of two to four DFlash2 requests verifies at most eight tokens, the
-widest call of the GGUF vector kernels: three drafts a request for two requests, one for three or
-four. Five or more requests verify every draft, and host or disk experts keep every draft at any
-count. `ninfer-serve` with `--max-concurrency 4`, four drafts at the floor 0.7 and bursts of
-256-token chat requests, one run a cell, in aggregate tok/s (a lone request's runs of the same code
-differed by up to 8.5%, its prompts carrying a nonce of their own each run):
+| Build and drafts | Greedy, all | Code | Prose | Russian | Math | Other | Sampled, all |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| before, DFlash2 | 456.3 | 480.7 | 395.2 | 425.8 | 804.2 | 382.0 | 431.0 |
+| now, DFlash2, whole head | 537.8 | 574.1 | 471.7 | 511.2 | 827.7 | 452.8 | 512.3 |
+| now, DFlash2, proposal head | 546.8 | 586.0 | 480.4 | 520.9 | 839.8 | 455.6 | 520.5 |
+| before, automatic MTP | 450.2 | 459.9 | 417.6 | 444.4 | 545.8 | 416.4 | 446.7 |
+| now, automatic MTP | 535.7 | 552.7 | 500.4 | 522.4 | 619.5 | 508.7 | 528.3 |
 
-| Card | Requests | Every draft | At most eight tokens a round |
-|---|---:|---:|---:|
-| RTX 3090 | 2 | 246.0 | 250.9 |
-| RTX 3090 | 3 | 263.3 | 282.9 |
-| RTX 3090 | 4 | 270.5 | 315.5 |
-| RTX 5090 | 2 | 453.7 | 487.6 |
-| RTX 5090 | 3 | 469.5 | 538.8 |
-| RTX 5090 | 4 | 539.8 | 580.4 |
+The proposal head takes 178 MiB more device memory. Under tensor parallelism, which has no rows of
+the text's tokens, the drafts keep the whole head unless `--lm-head-draft` asks for the proposal
+head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on prose. A drafter
+attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached
+again.
 
-At six and eight requests on the RTX 5090 (`--max-concurrency 8`) no drafts decoded 590.0-600.0
-and 648.4-662.5 tok/s in aggregate against every draft's 590.9 and 606.6, but slower in the steady
-part of the burst (618.3-632.7 and 679.8-694.3 against 683.9 and 697.5), so five or more requests
-keep every draft. On the RTX 3090 the drafter ran out of memory at `--max-concurrency 8`, before
-this limit too. Qwen3.8-Flash-Next's Coder IQ1_M release with host experts (`--spec dflash2`,
-RTX 3090) decoded slower within eight tokens, 122.0 and 124.0 tok/s at two and four requests
-against 127.4 and 156.5.
+On 2026-12-08, `ninfer-serve` ran UD-IQ4_XS with the updated MTP block, Q8_0 DFlash2,
+the IQ4_NL n-gram table, INT8 KV and one request at a time. The table gives aggregate decode
+tokens/s for 14 greedy prompts of up to 400 tokens. The baseline is revision `758baa4`.
+Runs without drafts alternated candidate, baseline, baseline, candidate. MTP uses the engine
+defaults. DFlash2 uses six drafts and a confidence floor of 0.6.
+
+| GPU | No drafts, baseline | No drafts, candidate | MTP, baseline → candidate | DFlash2, baseline → candidate |
+|---|---:|---:|---:|---:|
+| RTX 4090, 450 W | 255.38 / 255.76 | 254.64 / 253.32 | 328.92 → 332.12 | 332.91 → 339.05 |
+| RTX 5090, 575 W | 378.29 / 378.68 | 378.34 / 378.51 | 508.28 → 515.70 | 513.71 → 528.26 |
+
+Within each GPU, every mode and build produced the same 14 answers. On a separate
+58,932-token prompt, the first token without drafts took 5.58–5.74 s on the 4090
+baseline and 5.61–5.73 s on the candidate. On the 5090 the ranges were 4.10–4.16 s and
+4.18–4.19 s. With MTP the times were 6.13 → 6.16 s and 4.31 → 4.38 s respectively.
+
+On a 350 W RTX 3090, a single pass in each mode gave 175.71 → 175.60 tokens/s without
+drafts, 256.27 → 257.13 with MTP and 262.22 → 267.29 with DFlash2. The first token for
+58,932 input tokens took 11.09 → 11.19 s without drafts. A second 450 W RTX 4090 gave
+255.32 → 252.00, 329.83 → 331.51 and 335.63 → 339.75 tokens/s respectively, and
+5.95 → 5.80 s for the long prompt. A native build shared the 4090 host's CPU for part
+of this second comparison. All 14 outputs matched in each mode on both cards.
+
+For a whole Q8_0 shared expert, the RTX 3090 and 4090 profiles quantize the BF16 SwiGLU
+output once for two to eight columns. The down projection reuses its codes and scales.
+Eight columns use 4,608 bytes for these values and 512 bytes for completion counters.
+On the same 14 greedy DFlash2 prompts, this change alone took the 350 W 3090 from
+268.43 to 273.59 tokens/s and the 450 W 4090 from 343.25 to 345.03. All answers matched.
+Each prompt ran faster on the 3090. On the 4090, 13 ran faster and one slowed by 0.57%.
+
+With device experts on one GPU or over pipeline stages, a round of two to eight DFlash2 requests
+drafts every token and verifies one width for all of them, which the engine picks each round: the
+width with the most expected tokens a second. It expects a draft to survive with the drafter's
+probabilities up to it, scaled by what the request's last rounds (about 16) kept of such drafts, and
+divides by the width's round time, measured at startup and followed since. It offers one draft a
+request, the widths that fill eight and sixteen columns, and every draft. `--draft-min-p` applies to
+a lone request's rounds, not to these. Each width runs from CUDA Graphs captured at startup, and a
+verification of 9 to 64 columns runs its experts through the decode kernels in groups of up to
+eight columns. The graphs of one to four requests take 276 MiB and of one to eight 534 MiB, against
+74 MiB for a lone request's; a width stays eager once less than 128 MiB of device memory is free.
+
+`ninfer-serve` on an RTX 4090 (450 W, Linux) with the GSQ-RCO IQ3_S release, `--spec dflash2
+--draft-tokens 6 --draft-min-p 0.6 --kv-dtype int8 --max-concurrency 8 --no-prefix-reuse`, in
+aggregate tok/s, the mean of three bursts (math: competition problems with thinking on, temperature
+0.7, 384 tokens; chat: greedy, thinking off, 256 tokens). Before, two to four requests verified at
+most eight tokens a round and five or more every draft up to the floor, all eagerly:
+
+| Requests | Math, before | Math, now | Chat, before | Chat, now |
+|---:|---:|---:|---:|---:|
+| 1 | 544.7 | 545.8 | 290.7 | 287.5 |
+| 2 | 522.2 | 573.3 | 359.0 | 360.4 |
+| 3 | 473.4 | 646.8 | 400.5 | 414.8 |
+| 4 | 536.5 | 703.5 | 446.9 | 463.7 |
+| 6 | 725.6 | 745.8 | 469.1 | 476.5 |
+| 8 | 793.7 | 764.8 | 493.9 | 532.1 |
+
+A verification past eight columns computes its other layers with the wide kernels, whose rounding
+differs, so a greedy answer beside other requests can differ from the same prompt's alone: within
+eight columns the answers of three and four requests had matched each other, and the one compared
+with its prompt alone matched it. Not measured: an RTX 3090 or 5090, WSL2, pipeline stages, and
+DSpine, whose rounds of several requests take the same path. A round with a context lookup, and two
+to four requests where no widths are offered (tensor parallelism, streamed KV), keep to eight tokens
+a round. On an RTX 3090 the drafter ran out of memory at `--max-concurrency 8`, measured before the
+graphs. Host and disk experts keep every draft at any count: Qwen3.8-Flash-Next's Coder IQ1_M
+release with host experts (`--spec dflash2`, RTX 3090) decoded slower within eight tokens, 122.0 and
+124.0 tok/s at two and four requests against 127.4 and 156.5.
+
+### Tensor-parallel draft heads
+
+With the full vocabulary head, each GPU projects its own rows. For DFlash2 it returns
+16 (score, token ID) pairs per position to rank zero, which selects the global top 16.
+Rank zero runs the masked drafter layers. For MTP, a rank returns its best token for
+greedy decoding or up to 64 candidates for sampling. A request that also needs full
+probabilities uses the existing logits exchange.
+
+Two 350 W RTX 3090s, UD-IQ4_XS, INT8 KV, one request, 14 prompts of up to 192 tokens
+with fixed seeds. The table gives aggregate decode tokens/s. The two middle runs use
+the new head exchange. MTP uses three drafts. DFlash2 uses six and a confidence floor
+of 0.6. Sampled runs use Gumbel sampling at temperature 0.75, top-k 20, top-p 0.95
+and min-p 0.02.
+
+| Backend and sampling | Control | Sharded | Sharded | Control |
+|---|---:|---:|---:|---:|
+| MTP, greedy | 250.85 | 242.48 | 242.14 | 238.63 |
+| MTP, sampled | 229.35 | 242.64 | 235.82 | 235.24 |
+| DFlash2, greedy | 261.01 | 264.67 | 261.59 | 256.40 |
+| DFlash2, sampled | 245.46 | 251.46 | 253.10 | 240.74 |
+
+The answer and reasoning matched on every prompt within each mode. The two MTP greedy
+controls bracket both sharded runs. With CUDA Graphs disabled, DFlash2 on four prompts
+gave 189.57 → 194.62 tokens/s. With one GPU and graphs enabled it gave 280.24 → 280.30.
 
 ## Checks on a synthetic checkpoint
 

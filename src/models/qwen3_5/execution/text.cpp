@@ -7,6 +7,7 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/workspace.h"
+#include "models/weight_read_ahead.h"
 
 #include "core/graph_branch.h"
 #include "core/nvtx.h"
@@ -2618,6 +2619,16 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     if (read_ahead != nullptr) {
         read_ahead->guess(parameters_.text.stage_begin[stage], x, ctx_.stream);
     }
+    // A narrow pass reads each layer's weights ahead at the layer's start: up to four columns where
+    // the card takes wider calls. Qwen3.6-35B-A3B in NVFP4 on an RTX 5090, 1, 2, 4 and 8 requests
+    // without drafts: 434.1, 671.6, 1,048.9 and 1,465.5 tok/s without the lanes, 492.5, 761.5,
+    // 1,113.8 and 1,419.3 with them in every call of up to eight columns.
+    constexpr int kAheadColumns = 4;
+    WeightReadAhead* const weight_ahead =
+        !prefill && weight_ahead_ != nullptr &&
+                x.ne[1] <= std::min(weight_ahead_->columns(), kAheadColumns)
+            ? weight_ahead_
+            : nullptr;
     // A loop adapter's pass states: the anchor its later passes enter from, the previous pass's
     // output their entry and mixers read, and the first pass's output when LoopCD contrasts with
     // it.
@@ -2644,6 +2655,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
     };
     for (std::uint32_t layer = parameters_.text.stage_begin[stage]; layer < end; ++layer) {
         const auto& block  = parameters_.text.layers[layer];
+        if (weight_ahead != nullptr) { weight_ahead->launch(block.read_ahead, ctx_.stream); }
         const LoopVisitParameters* const visit = loop != nullptr ? &loop->visits[layer] : nullptr;
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
@@ -2719,6 +2731,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
     }
+    if (weight_ahead != nullptr) { weight_ahead->join(ctx_.stream); }
     if (read_ahead != nullptr) { read_ahead->join(ctx_.stream); }
     // Later passes are stream-ordered behind this one.
     layer_ready_ = {};

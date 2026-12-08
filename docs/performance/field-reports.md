@@ -23,6 +23,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
 | Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
 | RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
+| RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -715,6 +716,32 @@ gives ranges over their requests, without prompt lengths:
 |---|---|---:|---:|
 | 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
 | 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
+
+## RTX 5070: Qwen4-35B-A3B with host experts
+
+Reported by @dev-gvs in
+[iamwavecut/ninfer-all#693](https://github.com/iamwavecut/ninfer-all/issues/693), 7 December 2026.
+
+- RTX 5070 12 GB (48 SMs, 250 W, PCIe 4.0 x16), driver 620.85.02, about 990 MiB held by the desktop;
+  Ryzen 9 9950X, 96 GB of RAM, Linux 7.3.7.
+- The `cuda13.4` images of releases 2026-12-07.3 (`eed2211`) and 2026-12-07.4 (`ccc2d1e`).
+- GSQ-RCO IQ3_S with experts and embeddings in host memory, the IQ4_NL n-gram table in RAM,
+  `--kv-dtype rk8v4 --kv-resident 8192 --max-context 409600`; the drafted runs add
+  `--lookup-ngram 8 --lookup-draft-tokens 7`.
+
+One prompt of 384 greedy tokens, which both releases answer with the same text in the same rounds,
+mean of two runs:
+
+| Drafts | 2026-12-07.3 (tok/s) | 2026-12-07.4 (tok/s) |
+|---|---:|---:|
+| none | 152.6 | 148.1 |
+| DFlash2, 6 tokens, `--draft-min-p 0.6` | 322.9 | 291.8 |
+| MTP, 3 tokens, `--draft-min-p 0.5` | 310.6 | 290.1 |
+
+The loss without drafts comes from the hyper-connection reads, which 2026-12-07.4 moved to
+thread-block clusters on every Blackwell card: on this card they are slower at one token. The card's
+[device profile](../device-profiles.md#what-is-calibrated) now names the earlier launches where they
+measured faster. The loss with drafts did not appear on two rented RTX 5070s.
 
 ## Send a report
 

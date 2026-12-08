@@ -79,9 +79,9 @@ void launch_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
 }
 
 template <int T>
-void launch_gemv_together(const Tensor& x, const GemvProducts<__nv_bfloat16>& products,
+void launch_gemv_together(const Tensor& x, const GemvProducts& products,
                           std::int32_t blocks, cudaStream_t stream) {
-    bf16_general_gemv_together_kernel<T, __nv_bfloat16>
+    bf16_general_gemv_together_kernel<T>
         <<<static_cast<unsigned>(blocks), kGemvWarps * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), products, x.ne[0]);
     CUDA_CHECK(cudaGetLastError());
@@ -99,7 +99,7 @@ void launch_gemv_width(std::int32_t tokens, const Tensor& x, const Weight& weigh
 
 template <int T = 1>
 void launch_gemv_together_width(std::int32_t tokens, const Tensor& x,
-                                const GemvProducts<__nv_bfloat16>& products, std::int32_t blocks,
+                                const GemvProducts& products, std::int32_t blocks,
                                 cudaStream_t stream) {
     if constexpr (T < kGemvMaxTokens) {
         if (tokens != T) {
@@ -144,22 +144,33 @@ bool bf16_general_vector(const Tensor& x, const Weight& weight) {
            aligned16(x.data) && aligned16(weight.qdata);
 }
 
+bool bf16_general_vector_columns(const Weight& weight, std::int32_t columns) {
+    return columns < kCublasMinTokens && columns <= kGemvMaxTokens && weight.k % 8 == 0 &&
+           aligned16(weight.qdata);
+}
+
 void bf16_general_vector_together(const Tensor& x, std::span<const Bf16VectorProduct> products,
                                   cudaStream_t stream) {
+    if (products.empty()) { return; }
     for (const Bf16VectorProduct& product : products) {
-        if (product.out->dtype != DType::BF16 || product.weight->k != x.ne[0] ||
+        if ((product.out->dtype != DType::BF16 && product.out->dtype != DType::FP32) ||
+            product.row < 0 || product.row > product.out->ne[0] ||
+            product.weight->n > product.out->ne[0] - product.row || product.weight->k != x.ne[0] ||
             !bf16_general_vector(x, *product.weight)) {
             throw std::invalid_argument("bf16 vector products: a product outside the GEMV form");
         }
     }
     for (std::size_t first = 0; first < products.size(); first += kGemvTogether) {
-        GemvProducts<__nv_bfloat16> launch{};
+        GemvProducts launch{};
         std::int32_t blocks = 0;
         for (std::size_t i = first; i < products.size() && launch.count < kGemvTogether; ++i) {
             const Bf16VectorProduct& product = products[i];
             launch.weight[launch.count] = static_cast<const __nv_bfloat16*>(product.weight->qdata);
-            launch.out[launch.count]    = static_cast<__nv_bfloat16*>(product.out->data);
+            launch.out[launch.count] = static_cast<std::byte*>(product.out->data) +
+                                       std::size_t(product.row) * dtype_size(product.out->dtype);
+            launch.fp32[launch.count] = product.out->dtype == DType::FP32;
             launch.n[launch.count]      = product.weight->n;
+            launch.out_stride[launch.count]  = product.out->ne[0];
             launch.first_block[launch.count] = blocks;
             blocks += (product.weight->n + kGemvWarps - 1) / kGemvWarps;
             ++launch.count;

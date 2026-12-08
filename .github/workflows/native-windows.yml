@@ -21,6 +21,10 @@ on:
       count:
         type: number
         default: 8
+      shards:
+        description: Whether the package phase adds the snapshots of this run's object shards to the aggregate
+        type: boolean
+        default: true
       version:
         description: Release tag the binaries report; empty outside publication
         type: string
@@ -81,7 +85,7 @@ jobs:
           $process = Start-Process $installer -ArgumentList (@('-s') + $packages) -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "CUDA installer failed ($($process.ExitCode))" }
           $cuda = "${env:ProgramFiles}\NVIDIA GPU Computing Toolkit\CUDA\v$short"
-          foreach ($file in 'bin\nvcc.exe', 'bin\cuobjdump.exe', 'bin\nvprune.exe', 'include\cuda_runtime.h', 'lib\x64\cublas.lib') {
+          foreach ($file in 'bin\nvcc.exe', 'bin\cuobjdump.exe', 'include\cuda_runtime.h', 'lib\x64\cublas.lib') {
             if (-not (Test-Path (Join-Path $cuda $file))) { throw "Missing CUDA component: $file" }
           }
           python .github/scripts/fetch-cuda-license.py --version $env:CUDA_VERSION --output "$cuda/EULA.txt"
@@ -117,18 +121,21 @@ jobs:
           # Every phase starts from the aggregate of the last finished build, and on master also from
           # the branch the head commit merged. A shard then adds its own snapshot and later saves
           # only what differs from the aggregate; the package job adds every shard's snapshot over
-          # the aggregate's copies, which a hit in another build may have made newer.
+          # the aggregate's copies, which a hit in another build may have made newer. Without object
+          # jobs the aggregate holds every CUDA object, and the package job refuses to start without it.
           $restore = @('.github/scripts/hf-build-cache.py', 'restore', '--directory', '.cache/objects', '--merged-branch')
           if ('${{ inputs.phase }}' -eq 'objects') {
             python @restore --family $env:HF_CACHE_AGGREGATE --baseline build-cache-baseline.tsv
             if ($LASTEXITCODE -ne 0) { throw 'Aggregate cache restore failed' }
             "HF_CACHE_BASELINE=$pwd/build-cache-baseline.tsv" >> $env:GITHUB_ENV
           }
+          $shards = '${{ inputs.phase }}' -eq 'package' -and '${{ inputs.shards }}' -eq 'true'
           $own = @('--family', $env:HF_CACHE_FAMILY)
-          if ('${{ inputs.phase }}' -eq 'package') { $own += @('--baseline', 'build-cache-baseline.tsv') }
+          if ($shards) { $own += @('--baseline', 'build-cache-baseline.tsv') }
+          elseif ('${{ inputs.phase }}' -eq 'package') { $own += '--required' }
           python @restore @own
           if ($LASTEXITCODE -ne 0) { throw 'Object cache restore failed' }
-          if ('${{ inputs.phase }}' -eq 'package') {
+          if ($shards) {
             for ($shard = 0; $shard -lt ${{ inputs.count }}; $shard++) {
               python @restore --family "$env:HF_CACHE_AGGREGATE-shard-$shard" --required --over-baseline build-cache-baseline.tsv
               if ($LASTEXITCODE -ne 0) { throw "Shard $shard cache restore failed" }
@@ -195,7 +202,7 @@ jobs:
               "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHS" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
               -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
-              -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PRUNE_PTX=ON -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
+              -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PTX=OFF -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
               -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
             if ($LASTEXITCODE -eq 0) { break }
             $download = Select-String -Path build-release/configure.log -Quiet `

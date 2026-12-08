@@ -1,6 +1,7 @@
 #include "calibration/route_catalog.h"
 
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/projection_shapes.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
@@ -22,12 +23,19 @@ constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
 
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
-    const bool volta         = tier == ops::DeviceTier::Volta;
+    const bool pascal        = tier == ops::DeviceTier::Pascal;
+    const bool pre_turing    = pascal || tier == ops::DeviceTier::Volta;
     const bool turing_shapes = ops::turing_shapes(tier);
     const auto add = [&](std::string key, std::vector<std::string> candidates) {
         catalog.push_back({std::move(key), std::move(candidates)});
     };
 
+    add("moe_route/bf16/2048", {"two_columns"});
+    add("moe_route/bf16/2560", {"two_columns"});
+    add("gguf_projection/q5_k/12288x2048", {"static_k"});
+    for (const auto& shape : ops::gguf::kQ8Projections) {
+        add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
+    }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
@@ -41,7 +49,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread", {"one"}); }
         add(base + "/whole", {"one"});
     }
-    if (!volta && !turing_shapes) {
+    if (!pre_turing && !turing_shapes) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has
         // the routed-expert matrix kernel only.
         for (const char* format :
@@ -55,13 +63,20 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // against tensor cores per call width in pairs.
         add("moe_dense_rows/bf16", {"simt", "mma"});
         add("moe_dense_rows/mxfp8", {"simt", "mma"});
+        // Hyper-connection reads of up to eight tokens on an sm_90+ card, per matrix format and
+        // hidden width: the three narrow launches against the thread-block cluster pair.
+        for (const char* format : {"q8_0", "bf16"}) {
+            for (const char* hidden : {"2048", "2560", "5120"}) {
+                add(std::string("hyper_connection/") + format + "/" + hidden, {"narrow"});
+            }
+        }
     }
 
-    if (!volta) {
-        // A Volta card runs its own projection, decode-attention and single-row prompt routes
-        // (ops/linear/sm70, small_t_sm70_*.cuh, sm70/prompt.cu), which consult none of the projection
-        // and attention keys below; besides the GGUF load schedules above it calibrates the GDN
-        // prefill switch alone.
+    if (!pre_turing) {
+        // Pascal and Volta run their own projection, decode-attention and prompt routes, which
+        // consult none of the projection and attention keys below; besides the GGUF load schedules
+        // above, Volta calibrates the GDN prefill switch alone and Pascal omits gdn_two_stage as
+        // well (past its 48 KiB per-block shared-memory limit).
 
         // Ternary Bonsai 2 projections: the small-T kernel's row and column tiles per shape, and
         // the small-T kernel against the prefill GEMM per width.
@@ -94,6 +109,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         const std::vector<std::string> q4_linear_add = {"small_t_c8", "small_t_c16", "small_t_c32"};
         add("q4_linear_add/5120x6144", q4_linear_add);
         add("q4_linear_add/5120x17408", q4_linear_add);
+        add("gguf_shared_middle/q8_0/2048", {"prepared"});
+        add("q6_head/248320x2048", {"gemv", "small_t"});
         add("q6_head/248320x5120", {"gemv", "small_t"});
         add("q4_linear_swiglu/34816x17408x5120",
             {"gemv_pair", "small_t_tiled", "split_half_pair_c40", "split_half_pair_c48",
@@ -137,11 +154,14 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         }
     }
 
-    // The two-stage GDN prefill for 48 and 32 value heads.
-    add("gdn_two_stage/h48", {"on"});
-    add("gdn_two_stage/h32", {"on"});
+    // The two-stage GDN prefill for 48 and 32 value heads (exceeds Pascal's 48 KiB shared-memory
+    // limit).
+    if (!pascal) {
+        add("gdn_two_stage/h48", {"on"});
+        add("gdn_two_stage/h32", {"on"});
+    }
 
-    if (!volta) {
+    if (!pre_turing) {
         // Prompt attention switches, measured on rk8v4. A card without the standard INT8 prompt
         // kernel (causal_prompt_i8_standard) has nothing to pack or to compare the fast one
         // against.
@@ -163,11 +183,11 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
                 const int row_tiles = (width * query_heads_per_kv_head + 15) / 16;
                 std::vector<std::string> tiers;
                 if (row_tiles == 1) {
-                    tiers = {"2x4x32",  "4x2x32",  "8x2x32",  "16x1x32",  "2x2x32q",
-                             "4x2x32q", "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe"};
+                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "2x2x32q", "4x2x32q",
+                             "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe"};
                 } else if (row_tiles == 2) {
-                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "32x1x32",  "4x2x32q", "8x2x32q",
-                             "4x2x32e", "8x2x32e", "16x1x32e", "4x2x32qe", "8x2x32qe"};
+                    tiers = {"4x2x32",  "8x2x32",  "16x1x32",  "32x1x32",  "4x2x32q",
+                             "8x2x32q", "4x2x32e", "16x1x32e", "4x2x32qe", "8x2x32qe"};
                 } else {
                     tiers = {"6x2x32",   "12x1x32", "12x1x64d", "24x1x32",  "6x2x32q",
                              "12x1x32q", "6x2x32e", "12x1x32e", "6x2x32qe", "12x1x32qe"};
@@ -196,9 +216,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
 } // namespace
 
 const std::vector<RouteCatalogEntry>& calibration_route_catalog(ops::DeviceTier tier) {
-    static const std::array<std::vector<RouteCatalogEntry>, 4> catalogs = {
-        build_catalog(ops::DeviceTier::Volta), build_catalog(ops::DeviceTier::Turing),
-        build_catalog(ops::DeviceTier::Ampere), build_catalog(ops::DeviceTier::Blackwell)};
+    static const std::array<std::vector<RouteCatalogEntry>, 5> catalogs = {
+        build_catalog(ops::DeviceTier::Pascal), build_catalog(ops::DeviceTier::Volta),
+        build_catalog(ops::DeviceTier::Turing), build_catalog(ops::DeviceTier::Ampere),
+        build_catalog(ops::DeviceTier::Blackwell)};
     return catalogs[static_cast<std::size_t>(tier)];
 }
 
@@ -238,9 +259,10 @@ std::string catalog_digest(ops::DeviceTier tier) {
 } // namespace
 
 const std::string& calibration_route_catalog_digest(ops::DeviceTier tier) {
-    static const std::array<std::string, 4> digests = {
-        catalog_digest(ops::DeviceTier::Volta), catalog_digest(ops::DeviceTier::Turing),
-        catalog_digest(ops::DeviceTier::Ampere), catalog_digest(ops::DeviceTier::Blackwell)};
+    static const std::array<std::string, 5> digests = {
+        catalog_digest(ops::DeviceTier::Pascal), catalog_digest(ops::DeviceTier::Volta),
+        catalog_digest(ops::DeviceTier::Turing), catalog_digest(ops::DeviceTier::Ampere),
+        catalog_digest(ops::DeviceTier::Blackwell)};
     return digests[static_cast<std::size_t>(tier)];
 }
 

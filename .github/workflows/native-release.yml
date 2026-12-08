@@ -1,8 +1,7 @@
 name: Native release
 
 on:
-  push:
-    branches: [master]
+  workflow_call:
   workflow_dispatch:
     inputs:
       publish:
@@ -28,7 +27,7 @@ on:
 permissions:
   contents: read
 
-# A newer commit cancels the running build of its branch: building a superseded revision wastes
+# A newer admitted release cancels the running build of its branch: building a superseded revision wastes
 # runners. The cancelled object jobs save what they compiled (and their periodic checkpoints keep
 # the rest), so the newer run starts from those objects; only units in flight compile again.
 # Master compares with the published release, so a cancelled build hides no source change.
@@ -42,8 +41,7 @@ jobs:
     name: Native inputs changed
     runs-on: ubuntu-24.04
     outputs:
-      native: ${{ steps.compare.outputs.native }}
-      release_tools: ${{ steps.compare.outputs.release_tools }}
+      objects: ${{ steps.compare.outputs.objects }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,12 +56,10 @@ jobs:
 
   checks:
     needs: changes
-    if: needs.changes.outputs.native == 'true' || needs.changes.outputs.release_tools == 'true'
     uses: ./.github/workflows/build-workflow-checks.yml
 
   validate:
     needs: [changes, checks]
-    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Listing draft releases, whose tags reserve daily numbers, needs write access.
@@ -114,9 +110,11 @@ jobs:
             --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
+  # A change that reaches no CUDA unit and few host units needs no object jobs: the package jobs
+  # compile it over the last build's cache (change_scopes.py, needs_object_jobs).
   windows-objects:
-    needs: validate
-    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package'
+    needs: [changes, validate]
+    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -125,10 +123,10 @@ jobs:
         toolkit:
           - cuda: '12.9.2'
             archs: '70;75;80;86;89'
-            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
-            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
     uses: ./.github/workflows/native-windows.yml
     with:
       cuda: ${{ matrix.toolkit.cuda }}
@@ -141,27 +139,29 @@ jobs:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
   windows:
-    needs: [validate, windows-objects]
+    needs: [changes, validate, windows-objects]
     if: >-
       ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'linux' &&
           (needs.windows-objects.result == 'success' ||
-           (inputs.windows_phase == 'package' && needs.windows-objects.result == 'skipped')) }}
+           ((inputs.windows_phase == 'package' || needs.changes.outputs.objects != 'true') &&
+            needs.windows-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       matrix:
         toolkit:
           - cuda: '12.9.2'
             archs: '70;75;80;86;89'
-            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
-            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
     uses: ./.github/workflows/native-windows.yml
     with:
       cuda: ${{ matrix.toolkit.cuda }}
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
       phase: package
+      shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
@@ -169,8 +169,10 @@ jobs:
   # Hosted runners compile the objects in eight shards per Toolkit, as Windows does; a rented
   # runner (the validate job's linux_runner) compiles, links and packages in one job.
   linux-objects:
-    needs: validate
-    if: inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13'
+    needs: [changes, validate]
+    if: >-
+      inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13' &&
+      needs.changes.outputs.objects == 'true'
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -191,11 +193,12 @@ jobs:
     secrets: inherit
 
   linux:
-    needs: [validate, linux-objects]
+    needs: [changes, validate, linux-objects]
     if: >-
       ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'windows' &&
           (needs.linux-objects.result == 'success' ||
-           (needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.linux-objects.result == 'skipped')) }}
+           ((needs.validate.outputs.linux_runner == 'ninfer-native-debian13' || needs.changes.outputs.objects != 'true') &&
+            needs.linux-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -211,7 +214,8 @@ jobs:
       archs: ${{ matrix.archs }}
       runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
       jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
-      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'full' || 'package' }}
+      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.changes.outputs.objects == 'true' && 'full' || 'package' }}
+      shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets: inherit
 
@@ -227,10 +231,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Reserve archive space
+      - name: Reserve archive space when the disk is short
+        # Deleting the runner's preinstalled toolchains takes a minute and a half.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          avail=$(df -B1 --output=avail . | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
       - uses: actions/download-artifact@v8
         with:
           pattern: native-linux-cuda-*
@@ -281,10 +287,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Reserve archive space
+      - name: Reserve archive space when the disk is short
+        # Deleting the runner's preinstalled toolchains takes a minute and a half.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          avail=$(df -B1 --output=avail . | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
+          command -v 7z > /dev/null || { sudo apt-get update && sudo apt-get install -y p7zip-full; }
       - uses: actions/download-artifact@v8
         with:
           pattern: native-windows-cuda-*

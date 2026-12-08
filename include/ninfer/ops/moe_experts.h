@@ -157,11 +157,14 @@ void moe_experts_gguf_finish(const GgufMoeStage& stage, Tensor& y, cudaStream_t 
 
 // A second stream on which the decode form runs the shared expert concurrently with the routed
 // experts, and the events that fork it from the call's stream and join it back before the sum is
-// read. All three are the caller's, reused call after call.
+// read. All three are the caller's, reused call after call. `read_ahead`: the caller reads the
+// step's weights ahead beside the call (ops::weight_read_ahead), and the tensor-core form then
+// reads its rows the way that is faster beside those reads; the sum is the same.
 struct GgufMoeSide {
     cudaStream_t stream = nullptr;
     cudaEvent_t fork    = nullptr;
     cudaEvent_t join    = nullptr;
+    bool read_ahead     = false;
 };
 
 /**
@@ -194,6 +197,7 @@ struct GgufMoeDecode {
     std::int32_t hidden = 0, width = 0, top = 0; // the banks' geometry, from begin
     void* middle              = nullptr; // BF16 [tokens * top][width]
     void* shared_middle       = nullptr; // BF16 [tokens][width]
+    void* shared_q8           = nullptr; // shared middle codes and scales for Q8_0 down rows
     unsigned long long* fixed = nullptr; // [tokens][hidden], a completion counter, group counts
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
     // quantized once for all blocks.
@@ -208,6 +212,7 @@ struct GgufMoeDecode {
     bool tensor_core = false;
     // Open ran the shared expert's gate and up on the side stream; begin runs its down rows.
     bool shared_begun = false;
+    bool read_ahead   = false; // the call's GgufMoeSide::read_ahead
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);

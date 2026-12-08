@@ -237,7 +237,8 @@ EngineOptions with_family_attention(EngineOptions options) {
 // CPU share: a layer reads every expert its cache lacks before it runs, so a verification's drafts
 // multiply the reads. Flash-Next takes its DFlash2 drafter where the artifact carries one, which
 // drafted faster than its MTP block, else the block; over pipeline stages, where DFlash2 does not
-// run, the block. Gemma 4 takes its assistant. Edge0's latent-MoE form of Flash-Next also drafts
+// run, the block. Gemma 4 26B-A4B also takes its assistant with device experts when it serves one
+// request on one device, two drafts per round. Edge0's latent-MoE form of Flash-Next also drafts
 // with device experts when it serves one request at a time: each layer's chain of group encoders,
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
@@ -301,8 +302,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const bool latent = flash_next && text.contains("latent_moe");
     const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
                      text.value("hidden_size", std::int64_t{0}) == 2048;
-    const bool device_drafts =
-        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+    const bool gemma_moe = !flash_next && text.value("enable_moe_block", false);
+    const bool single = options.max_concurrency == 1 && options.devices.size() <= 1;
+    const bool two_drafts = single && (a3b || gemma_moe);
+    const bool device_drafts = two_drafts || (latent && options.max_concurrency == 1);
     if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
@@ -323,7 +326,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = a3b && options.expert_residency == ExpertResidency::Device
+    speculative.draft_tokens = two_drafts && options.expert_residency == ExpertResidency::Device
                                    ? SpeculativeOptions::kAutomaticDeviceDraftTokens
                                    : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
@@ -333,9 +336,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     // Qwen4-35B-A3B serving one request on one device also verifies a context lookup, up to
     // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
-    // where the MTP block's chain stops at two drafts (three with host experts).
-    if (a3b && options.max_concurrency == 1 && options.devices.size() <= 1 &&
-        speculative.lookup_ngram == 0) {
+    // where the MTP block's chain stops at two drafts (three with host experts). So does Gemma 4
+    // 26B-A4B with device experts.
+    const bool lookup = a3b || (gemma_moe && options.expert_residency == ExpertResidency::Device);
+    if (single && lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;

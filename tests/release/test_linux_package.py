@@ -56,6 +56,13 @@ class DeviceImagesTest(unittest.TestCase):
         self.assertIn('sm_75.cubin', images)
         self.assertIn('sm_120a.cubin', images)
 
+    def test_pruned_modules_hold_no_image(self):
+        self.section = fatbin(b'') + self.section + fatbin(b'')
+        self.binary.write_bytes(self.section)
+        self.listing = section_listing(0, len(self.section))
+        self.inspect()
+        self.assertEqual(self.seen, self.modules)
+
     def test_missing_or_duplicate_section_is_rejected(self):
         for listing in ('', self.listing * 2):
             with self.subTest(listing=listing):

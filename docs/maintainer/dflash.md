@@ -375,7 +375,11 @@ operands and the two calls:
 - A single sequence's proposal replays the CUDA Graph of its block width, and a commit's context
   call the graph of its run length; the warm-up captures both, so a request takes no device memory
   for them. A round of several sequences runs both calls eagerly.
-- Pipeline stages are refused. With tensor parallelism the drafter runs on the head's device.
+- With tensor parallelism the first GPU runs the masked blocks and selector. Each GPU projects
+  the mask columns through its own rows of the shared vocabulary head and selects its 16 highest
+  scores. Each additional GPU returns 128 bytes per column. The first GPU merges these candidates
+  in descending score order, breaking ties by global token ID. A separate proposal head runs
+  on the first GPU. Pipeline stages are unsupported.
 
 ## Qwen4-35B-A3B
 

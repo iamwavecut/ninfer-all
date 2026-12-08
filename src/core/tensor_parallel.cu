@@ -1,5 +1,6 @@
 #include "core/tensor_parallel.h"
 
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 
 #include <algorithm>
@@ -439,7 +440,7 @@ __device__ __forceinline__ void await_flags(unsigned char* const* areas, std::in
         for (std::uint32_t spins = 0; *flag != epoch;) {
             // A poll is a read across the bus; spaced out, the polls leave it to the data
             // (41.0-41.9 us at 80 KiB against 42.5-43.0 without the pause).
-            __nanosleep(200);
+            core::device_poll_pause(200);
             if ((++spins & 1023U) == 0 &&
                 words_clock() - begun > TensorParallelExchange::kWordsTimeoutNs) {
                 printf("ninfer: a tensor-parallel exchange waited %llu s for epoch %u\n",

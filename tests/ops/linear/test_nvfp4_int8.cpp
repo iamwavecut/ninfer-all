@@ -52,17 +52,23 @@ int verify_geometry_diagnostics();
 struct UnifiedInt8Route {
     UnifiedInt8Route()
         : previous(ops::detail::force_nvfp4_int8_mainloop(
-              ops::detail::Nvfp4Int8Mainloop::Grouped)) {
-        ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+              ops::detail::Nvfp4Int8Mainloop::Grouped)),
+          forced_table(ops::detail::unified_linear_routes_here()) {
+        if (forced_table) {
+            ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+        }
     }
     ~UnifiedInt8Route() {
-        ops::detail::force_linear_route_table(std::nullopt);
+        if (forced_table) {
+            ops::detail::force_linear_route_table(std::nullopt);
+        }
         ops::detail::force_nvfp4_int8_mainloop(previous);
     }
     UnifiedInt8Route(const UnifiedInt8Route&)            = delete;
     UnifiedInt8Route& operator=(const UnifiedInt8Route&) = delete;
 
     std::optional<ops::detail::Nvfp4Int8Mainloop> previous;
+    bool forced_table = false;
 };
 
 // Pin a mainloop for the duration of one block. Shared with the linear harnesses, which pin grouped
@@ -518,29 +524,31 @@ int verify_geometry_diagnostics() {
     // The flag outranks the route table: an own-table width answers an int8 call through the same
     // shape-generic route, so a Legacy pin must find the very envelope the unified table does
     // rather than refuse the call. Before the flag became authoritative this raised.
-    for (int tokens : {1, 129, 256}) {
-        ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Legacy);
-        std::size_t own = 0;
-        try {
-            own = ops::linear_workspace_capacity_bytes(QType::NVFP4, 8192, 4096,
-                                                       ops::LinearPolicy::AllowNvfp4Int8, tokens,
-                                                       tokens);
-        } catch (const std::exception& error) {
-            std::cerr << "NVFP4 int8 [8192,4096] T=" << tokens << " own table: " << error.what()
-                      << '\n';
-            ++failures;
-            continue;
+    if (ops::detail::unified_linear_routes_here()) {
+        for (int tokens : {1, 129, 256}) {
+            ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Legacy);
+            std::size_t own = 0;
+            try {
+                own = ops::linear_workspace_capacity_bytes(QType::NVFP4, 8192, 4096,
+                                                           ops::LinearPolicy::AllowNvfp4Int8,
+                                                           tokens, tokens);
+            } catch (const std::exception& error) {
+                std::cerr << "NVFP4 int8 [8192,4096] T=" << tokens << " own table: " << error.what()
+                          << '\n';
+                ++failures;
+                continue;
+            }
+            ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+            const std::size_t unified = ops::linear_workspace_capacity_bytes(
+                QType::NVFP4, 8192, 4096, ops::LinearPolicy::AllowNvfp4Int8, tokens, tokens);
+            if (own == 0 || own != unified) {
+                std::cerr << "NVFP4 int8 [8192,4096] T=" << tokens << " own table: " << own
+                          << " B, unified " << unified << " B\n";
+                ++failures;
+            }
         }
         ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
-        const std::size_t unified = ops::linear_workspace_capacity_bytes(
-            QType::NVFP4, 8192, 4096, ops::LinearPolicy::AllowNvfp4Int8, tokens, tokens);
-        if (own == 0 || own != unified) {
-            std::cerr << "NVFP4 int8 [8192,4096] T=" << tokens << " own table: " << own
-                      << " B, unified " << unified << " B\n";
-            ++failures;
-        }
     }
-    ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
     return failures;
 }
 
@@ -1244,12 +1252,17 @@ int verify_token_tile_ladder() {
         {100, 112, 112}, {127, 128, 128}, {128, 128, 128}, {129, 128, 256}, {256, 128, 256},
         {300, 128, 384}, {1024, 128, 1024},
     };
+    const bool pascal = ops::current_device_pascal();
     for (const Case& probe : cases) {
         const int j = ops::detail::unified::nvfp4_int8_select_j(probe.tokens);
         const std::int32_t padded = ops::detail::unified::nvfp4_int8_padded_tokens(probe.tokens);
-        if (j != probe.j || padded != probe.padded) {
+        const int expected_j = pascal ? std::min(probe.j, 32) : probe.j;
+        const std::int32_t expected_padded =
+            pascal ? ((probe.tokens + expected_j - 1) / expected_j) * expected_j : probe.padded;
+        if (j != expected_j || padded != expected_padded) {
             std::cerr << "NVFP4 token tile T=" << probe.tokens << ": got J=" << j << " padded="
-                      << padded << ", expected J=" << probe.j << " padded=" << probe.padded << '\n';
+                      << padded << ", expected J=" << expected_j << " padded=" << expected_padded
+                      << '\n';
             ++failures;
         }
         if (!ops::detail::unified::nvfp4_int8_j_admitted(j)) {

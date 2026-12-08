@@ -115,6 +115,8 @@ struct ExecutorOptions {
     float draft_min_p = 0;
     // --gumbel-sampling: draft() may take samplers, whose rows' MTP block then draws its drafts.
     bool sampled_drafts = false;
+    // follow() may chain a lone sequence's next drafts to its verification.
+    bool follow_drafts = true;
     // YaRN past the model's native window (a factor above one), for the sparse-attention layers'
     // RoPE, their indexer's and the MTP block's alike; inactive keeps the unscaled rotation.
     ops::RopeYarn rope_yarn;
@@ -259,6 +261,10 @@ public:
     // the automatic expert cache (host, disk or native host experts) what each device still has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
+    // After warm_up and every other allocation of startup: with device experts and streamed KV,
+    // where the executor started without a prompt span, gives it one from what device 0 has free
+    // beyond `keep_free_bytes`; prompt_step() and packs_prompts() then report it.
+    void add_history_span(std::uint64_t keep_free_bytes);
     // Device bytes, on the rank that took the most, of the CUDA Graphs the warm-up captured
     // (zero without CUDA Graphs).
     [[nodiscard]] std::uint64_t graph_bytes() const;
@@ -402,6 +408,16 @@ public:
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
                         std::span<const ops::SamplingConfig> configs = {},
                         std::span<const std::int32_t> lengths       = {});
+    // The block drafter's probability of each draft of the last draft() call, row after row.
+    [[nodiscard]] std::span<const float> draft_probabilities() const noexcept;
+    // The widths, anchor included, at which a round of `batch` block-drafted sequences verifies all
+    // of them alike, from CUDA Graphs where the device had room for them, and the seconds the
+    // startup measured for such a round; empty where a round keeps each row's own width.
+    struct BatchWidth {
+        std::uint32_t width = 0;
+        double seconds      = 0;
+    };
+    [[nodiscard]] std::span<const BatchWidth> batch_widths(std::size_t batch) const noexcept;
     // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
     // positions without committing them, and leaves the logits of every token in logits(), one
     // column per token, sequence after sequence. The sequences' positions and states stay where
@@ -409,6 +425,22 @@ public:
     // sequence has the same width, tokens.size() / sequences.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
+    // Chains the next round's drafts to the last verify(), of `sequence` alone, on the device: from
+    // the run of tokens its acceptance licenses (`licensed`, device I32 [its width], of which the
+    // first `count`, device I32 [1]; both written by work already queued on head_stream()) the MTP
+    // block runs the cells of the run and then draft_tokens() drafts, or the DFlash2 or DSpine
+    // drafter takes the run's features into its ring and drafts one block, without a wait on the
+    // host. A commit() of at most the run's tokens then leaves the drafter's state as its own
+    // cells or features would, and a draft() from the run's last token after it returns the chained
+    // drafts. With a sampling `sampler` the MTP block's are drawn as draft() draws them for a
+    // sequence of `length` tokens plus the run. Returns false, and queues nothing, where the
+    // sequence, the verification or the executor's placement has no such chain (device experts, one
+    // device, CUDA Graphs).
+    bool follow(std::uint32_t sequence, const Tensor& licensed, const Tensor& count,
+                std::int32_t length, const ops::SamplingConfig* sampler = nullptr);
+    // The next tokens of a request's text (its prompt, then what it generates): drafts through a
+    // proposal head may take the rare ones too (draft_mentions.h). No effect without such a head.
+    void mention(std::span<const std::int32_t> tokens);
     // Keeps the first `columns[i]` (1..its verified width) tokens of the last verify() of
     // `sequences[i]`, which lists the verified sequences in their order: each sequence's state is
     // then what feeding those tokens would have left, and its MTP block has run their cells (or

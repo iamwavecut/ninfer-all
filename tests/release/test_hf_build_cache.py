@@ -449,8 +449,7 @@ class CacheOwnershipTests(unittest.TestCase):
             CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
             with patch.dict(os.environ, GITHUB_REF='refs/heads/ci/probe'):
                 CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/ci/probe')
-            # A pull request's run, also one cancelled by the merge, keeps what it compiled for the
-            # head branch, which master's first CI run of the merge then reads.
+            # A pull request saves its CI objects for its own branch.
             with patch.dict(os.environ, pull):
                 CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x')
             for family, ref, override in (
@@ -467,6 +466,18 @@ class CacheOwnershipTests(unittest.TestCase):
                     CACHE.require_cache_writer(family, ref)
         with patch.dict(os.environ, self.env, clear=True), self.assertRaises(ValueError):
             CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
+
+    def test_master_router_keeps_native_and_ci_families_separate(self):
+        ref = 'refs/heads/master'
+        workflow = 'iamwavecut/ninfer-all/.github/workflows/master.yml@' + ref
+        for job, own, other in [('cuda', 'ci-linux-cuda-test', 'native-linux-cuda-test'),
+                                ('linux', 'native-linux-cuda-test', 'ci-linux-cuda-test')]:
+            with self.subTest(job=job), patch.dict(os.environ, self.env | dict(
+                    GITHUB_WORKFLOW_REF=workflow, GITHUB_EVENT_NAME='push', GITHUB_REF=ref, GITHUB_JOB=job),
+                    clear=True):
+                CACHE.require_cache_writer(own, ref)
+                with self.assertRaises(ValueError):
+                    CACHE.require_cache_writer(other, ref)
 
     def test_native_writers_write_only_their_own_branch(self):
         env = dict(self.env, GITHUB_JOB='linux',

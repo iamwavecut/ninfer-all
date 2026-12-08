@@ -19,12 +19,12 @@ enum class LinearRouteTable : std::uint8_t {
     Unified,
 };
 
-// Whether a card of `tier` can select the unified table. A Turing (sm_75) card takes the legacy
-// table for every width: most unified schedules were sized for 99 KiB of shared memory per block
-// against Turing's 64 KiB. Their translation units still compile; a Turing card launches none of
-// them.
+// Whether a card of `tier` can select the unified table. Turing (sm_75, 64 KiB) and Pascal
+// (sm_60/sm_61, 48 KiB) take the legacy table for every width: most unified schedules were sized
+// for 99 KiB of shared memory per block. Their translation units still compile; neither card
+// launches any of them.
 [[nodiscard]] constexpr bool unified_linear_routes(DeviceTier tier) {
-    return tier != DeviceTier::Turing;
+    return tier != DeviceTier::Turing && tier != DeviceTier::Pascal;
 }
 
 // Whether any card this build runs can select it. A build for Turing alone refuses

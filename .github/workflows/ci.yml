@@ -37,10 +37,9 @@
 #     for its producer, then CI's own snapshot of the objects the release does not build (tests,
 #     benchmarks, tools) and of what the branch changed. Every run of this repository's branches
 #     saves that snapshot for its branch (a pull request's for its head branch) every ten minutes
-#     and when it stops, also when a newer push or the merge cancels it; master's run of a merge
-#     reads the merged branch's snapshot.
+#     and when it stops. A merged PR's in-flight checks finish.
 #
-# CUDA/MSVC jobs compare compiled inputs with the PR base or published image revision.
+# CUDA/MSVC jobs use the PR diff or the changed files of a direct push.
 # Other jobs have individual path scopes; Docker cache checks require a Docker definition change.
 # Empty/Markdown-only PRs run only the change detector. Manual dispatch forces all scopes.
 # A stack of pull requests builds CUDA, MSVC and Docker on its top pull request only, which holds
@@ -49,16 +48,21 @@ name: CI
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      scopes:
+        description: Checks selected for direct changes on master
+        type: string
+        required: true
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
-    # ci/** runs the whole workflow on a branch without a pull request; only master publishes.
-    branches: [master, 'ci/**']
+    # An explicit CI branch can run checks without opening a PR.
+    branches: ['ci/**']
 
-# A newer push to a branch or pull request cancels the run still going for the older one; a merged
-# or closed pull request's runs are cancelled by cancel-superseded.yml.
+# Direct master pushes can cover disjoint checks. Each keeps its own run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 # Draft PRs allocate no runners. Ready-for-review starts CI; converting back cancels the old run.
@@ -92,7 +96,15 @@ jobs:
         with:
           python-version: '3.11'
       - id: compare
-        run: .github/scripts/build-inputs.sh >> "$GITHUB_OUTPUT"
+        env:
+          DIRECT_SCOPES: ${{ inputs.scopes }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ -n "$DIRECT_SCOPES" ]]; then
+            jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$DIRECT_SCOPES" >> "$GITHUB_OUTPUT"
+          else
+            .github/scripts/build-inputs.sh >> "$GITHUB_OUTPUT"
+          fi
       # A pull request below the top of a stack (github.event.pull_request.stack) skips the builds.
       - id: stack
         env:
@@ -119,8 +131,7 @@ jobs:
 
   release-tools:
     needs: build-inputs
-    # Master runs these checks in Native release; PRs and ci/** branches need them here.
-    if: (github.ref != 'refs/heads/master' || github.event_name == 'workflow_dispatch') && needs.build-inputs.outputs.release_tools == 'true'
+    if: needs.build-inputs.outputs.release_tools == 'true'
     uses: ./.github/workflows/build-workflow-checks.yml
 
   calculator:
@@ -439,9 +450,7 @@ jobs:
       - name: Install checkout tools
         run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
       - uses: actions/checkout@v7
-      # Checkout trusts the mounted tree only under its own HOME. The restore below reads the head
-      # commit to find the branch a master merge brought in; without it master's CI after a merge
-      # read only master's older snapshot (12 November: 403 release CUDA units recompiled in 2 h 20 min).
+      # Checkout trusts the mounted tree only under its own HOME.
       - name: Trust the mounted checkout for subsequent Git commands
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -503,8 +512,7 @@ jobs:
         run: >-
           python3.11 .github/scripts/finish-compiler-cache.py --stats build-release/cache-stats.json
           ${{ steps.build.outcome == 'success' && '--evict-unused-since "$JOB_START"' || '' }}
-      # A cancelled or timed-out build saves what it compiled, so the next run of the branch, or
-      # master's run of its merge, resumes; the native snapshot's own entries stay out of this family.
+      # A cancelled run saves its CI objects for the branch's next run.
       - name: Save CI objects for this branch (also after cancellation)
         if: >-
           always() && env.CI_CACHE_SAVES == 'true' &&

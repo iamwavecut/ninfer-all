@@ -1506,8 +1506,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
+    if (dflash2_config && !options.proposal) { head_uses.emplace_back("dflash2/final_hidden"); }
     if (tensor_parallel) {
-        // Every rank projects its rows of the head, for the text and for the MTP block's drafts,
+        // Every rank projects its rows of the head for the text and the shared draft heads,
         // in proportion to the split and ending on the head's stored row bounds and on whole
         // 128-row tiles of a GGUF head's matrix product. A prompt pass with logits of hundreds of
         // positions projects them with the whole head on rank 0 instead (below): gathering the
@@ -1526,8 +1527,6 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         head_uses = {"text/final_hidden"};
     }
-    // DFlash2 drafts project through the whole head, on the first device under tensor parallelism.
-    if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
     weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                       std::move(head_uses));
     weights.final_mixer = bind_hc(b, config, "text/final_mixer/", false);

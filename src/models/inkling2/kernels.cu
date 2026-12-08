@@ -3458,8 +3458,8 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
             // block where two-group blocks would leave multiprocessors idle (a 256-row scoring
             // call).
             int groups = 2;
-#if defined(NINFER_TIER_VOLTA)
-            if (ops::current_device_volta() &&
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
+            if (ops::current_device_pre_turing() &&
                 std::int64_t(blocks_for(t, 2 * kFarRows)) * args.kv_heads <
                     ops::detail::current_device_multiprocessors(80)) {
                 groups = 1;
@@ -3474,7 +3474,7 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
                                                              : far_attention_kernel<4, Groups>;
                 ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
             };
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
             if (groups == 1) {
                 launch.template operator()<1>();
             } else {
@@ -3485,11 +3485,11 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             check_launch("far_attention");
         }
-        // The near field on tensor cores for the release's three query heads per KV head; Volta,
-        // and other groups, on the SIMT kernel.
+        // The near field on tensor cores for the release's three query heads per KV head; Pascal,
+        // Volta, and other groups, on the SIMT kernel.
         bool tensor = group == 3;
-#if defined(NINFER_TIER_VOLTA)
-        tensor = tensor && !ops::current_device_volta();
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
+        tensor = tensor && !ops::current_device_pre_turing();
 #endif
         if (tensor) {
             const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
@@ -3518,8 +3518,8 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         throw std::invalid_argument("inkling2 attention: row groups of 1..4 rows, a full visit's");
     }
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
-#if defined(NINFER_TIER_VOLTA)
-    if (ops::current_device_volta()) {
+#if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
+    if (ops::current_device_pre_turing()) {
         ninfer::pdl::launch_arch(dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
                                  stream, attention_kernel<1>, args);
         check_launch("attention");

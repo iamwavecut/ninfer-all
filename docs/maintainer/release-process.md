@@ -16,14 +16,13 @@ CI builds every target and runs CTest for the same two multiarch CUDA configurat
 
 Both images use Debian 13 and the binaries and CUDA runtime libraries from the calling native run.
 The reusable workflow downloads artifacts from that run and checks out its exact commit. It needs
-no dispatch token or separate workflow-completion event. A run whose revision is no longer the
-branch head skips its final Linux jobs and therefore its Docker jobs.
+no dispatch token or separate workflow-completion event. Only an admitted release calls the packaging workflow.
 The handoff verifies volume checksums, packaged files, full source revision, CUDA version and the
 complete architecture list. Each image keeps its device images in the shared backend runtime.
 `commit12` is the first 12 hexadecimal characters of the source SHA.
 
 The matrix publishes commit tags first. Only after both jobs succeed does promotion update the
-floating CUDA tags, checking the current master SHA before each update. Registry tag updates are
+floating CUDA tags, checking for newer release inputs on master before each update. Registry tag updates are
 separate operations: cancellation, a newer commit or registry failure can leave them temporarily
 pointing to different revisions. Use both commit tags when the same revision is required.
 A failed matrix does not promote either tag. Each variant reuses its previous image's inline
@@ -93,7 +92,7 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    A retry finds its draft by the full source revision and keeps its original date/number. Numbers are
    reserved by both drafts and existing Git tags. Creation returns the draft ID directly, without a
    read-after-write lookup through the release list.
-7. Publish and mark latest only if the source is still the head of `master`. Superseded builds
+7. Publish and mark latest only while `master` contains the built revision and has the same release inputs. Superseded builds
    retain their Actions artifacts or the draft created before a newer commit arrived.
 
 Published assets are never overwritten. A retry repairs the same commit's unfinished draft, or
@@ -105,19 +104,21 @@ publication retains the previous release. A cleanup failure does not undo the ve
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
-Every push to `master` compares inputs with the published native revision. Product C++/CUDA, headers,
-dependencies, build configuration and shipped runtime inputs start native builds and Docker packaging.
-Documentation and publication/control scripts run only their affected checks. Pending source changes
-from a cancelled or failed build remain in this comparison. Manual dispatch forces builds and checks.
-A newer commit cancels the running build of its branch, because a superseded revision is never
-published. The cancelled object jobs save the objects they completed, and their periodic
-checkpoints keep the rest, so the newer run starts from them; only the units that were compiling
-at that moment compile again (a heavy attention unit takes 38-75 minutes on a hosted runner).
-A run publishes on success when build inputs changed. In **Actions → Native release → Run workflow**, publication
-defaults to off; enable `publish` only on `master` when intended. Feature branches run only through
-manual dispatch and cannot publish. Build jobs have read access; only the publication job receives
-`contents: write`. The master cancellation coordinator also cancels older CI and Native release
-runs of `master`. Closing a PR cancels that PR's remaining runs.
+[Master changes](../../.github/workflows/master.yml) compares the trees before and after each push.
+It calls CI for the checks selected by direct changes. Merged PRs keep their own CI, including
+checks still running at merge time. For mixed pushes, the router checks each first-parent commit
+against the merged PRs that GitHub associates with it. A branch rewrite checks the net diff. A merged Dockerfile change publishes the CI toolchain image
+when its stage has a new content tag.
+
+A push that changes product sources, compiler inputs or shipped files starts Native release.
+This includes launch configs, archive READMEs and scripts shipped with the binaries. A guide,
+test or CI control change alone leaves the running release and publishers alone. After admission,
+the diff from the published release selects the object jobs, including any earlier unpublished
+code. Package-only changes use the aggregate object cache for the package jobs. A newer admitted
+release supersedes the older one. Release assets and image labels identify the exact revision built.
+
+In **Actions → Native release → Run workflow**, publication defaults to off. Enable `publish` on
+`master` to publish a manual build. Feature branches can run manual builds.
 A superseded upload can leave an unpublished draft; it cannot replace the current release.
 
 ## Portable runtime boundary
@@ -216,12 +217,8 @@ that differ from the native snapshot it restored: the restore records each nativ
 (`--baseline`), and the save leaves out every file still of that size (`--exclude-baseline`).
 Result files are named by their content and a ccache manifest grows when it gains an entry, so a
 file of the recorded size is still the native one, also after a hit renewed its time. A CI run
-checkpoints the family every ten minutes and saves it when it stops, also when cancelled by a newer
-push or by the merge of its pull request; the next run of the branch reads master's family and
-then the branch's own. Master's run of a merge also reads the merged branch's family
-(`--merged-branch`), so the objects a pull request compiled are not compiled again, also when
-the pull request was merged before its CI finished. If the branch's CI saved nothing, master's
-run starts from master's own family. CI objects never enter the native families. Broader test builds can take
+checkpoints the family every ten minutes and saves it when the run stops. A subsequent run reads
+master's family and then the branch's own. CI objects never enter the native families. Broader test builds can take
 longer on a cold cache.
 
 Each native or CI variant has an 8 GiB local compiler-cache limit. It does not bound a restored
@@ -322,8 +319,8 @@ It then stops all remaining compiler descendants, even if that parent has alread
 uses the retained process group; Windows uses a dedicated Job Object that owns the entire tree.
 `Build workflow checks` tests cancellation on Windows and release tooling on Linux before native
 compilation. It can also be dispatched separately without starting compilers or accessing HF.
-Native save steps also run after a hard compilation-step timeout. A newer push cancels the running
-native and CI builds of its branch; their save steps then have three minutes. The cache command
+Native save steps also run after a hard compilation-step timeout. A newer revision of a PR cancels its older CI. A newer admitted release cancels the older native
+build. Cancelled jobs have three minutes for their save steps. The cache command
 rejects writes from other workflows/jobs and prevents an older run from replacing snapshots already
 saved by a newer run.
 
@@ -509,14 +506,27 @@ the EULA and protect NVIDIA's rights. The packager therefore ships the toolkit's
 `NVIDIA-CUDA-EULA.txt`, and the archive README names the two DLLs as NVIDIA's, outside the
 project's Apache-2.0 licence. Re-read the EULA of the toolkit that builds a release.
 
-**Linux links cuBLAS and glibc dynamically, FFmpeg statically.** The packager copies the CUDA
-runtime closure into `lib/`, checks the executable loader path, and ships NVIDIA's EULA. It lists
-system libraries' Debian packages in `packages/multi.txt`; the runtime Dockerfile installs those
-without adding a CUDA APT repository. An unowned system library, an unresolved dependency or a
-shared FFmpeg or dav1d library fails packaging. FFmpeg's LGPL allows a static copy when the user can
-relink a modified one: the archive carries the exact FFmpeg and dav1d release archives in `sources/`
-with their licence texts, and `BUILD-INFO.json` records their digests and options beside the NInfer
-source revision. Both CUDA packages of a universal archive must link the same releases.
+**Linux links glibc dynamically, cuBLAS, the CUDA runtime and FFmpeg statically.** The EULA's
+Attachment A lists the static cuBLAS and CUDA runtime libraries as redistributable on Linux. The
+release build sets `NINFER_STATIC_CUDA_LIBS=ON` with `NINFER_CUDA_PTX=OFF`, and CMake links reduced
+copies of the cuBLAS archives (`cmake/Dependencies.cmake`). `cmake/cublas_cards.py` first leaves out
+the objects that serve only cards without a build (H100, H200, B200 and B300, and the RTX 50 series
+and RTX PRO Blackwell in the CUDA 12.9 package): kernel binaries, and kernels that cuBLASLt reaches
+through tables. `nvprune` then removes the PTX and the other architectures' code from the rest. No
+object file is edited, so 41 MiB (CUDA 13.4) and 62 MiB (12.9) of data for those cards stay inside
+objects that every card needs. The link finds an empty binary or a function that ends the process
+with a message in place of each absent symbol. cuBLAS takes about 209 MiB of the compressed CUDA
+13.4 package; NVIDIA's shared libraries take 419 MiB. On a Tesla V100, RTX 2080 Ti, A100, A40, RTX
+4090 and RTX PRO 6000 Blackwell Server Edition, 216 matrix products in the forms NInfer uses gave
+the same bits with the full and the reduced archives.
+
+The packager checks the executable loader path and ships NVIDIA's EULA. It lists system libraries'
+Debian packages in `packages/multi.txt`; the runtime Dockerfile installs those without adding a CUDA
+APT repository. An unowned system library, an unresolved dependency or a shared FFmpeg or dav1d
+library fails packaging. FFmpeg's LGPL allows a static copy when the user can relink a modified one:
+the archive carries the exact FFmpeg and dav1d release archives in `sources/` with their licence
+texts, and `BUILD-INFO.json` records their digests and options beside the NInfer source revision.
+Both CUDA packages of a universal archive must link the same releases.
 
 **Asset sizes.** Every executable links every device image. Native packages use 1900 MiB archive
 volumes to remain below GitHub's 2 GiB asset limit. This does not remove MSVC's linked-image limit
@@ -539,13 +549,21 @@ confirm it serves a request.
 
 ## CI change scopes
 
-`.github/scripts/build-inputs.sh` and `change-scopes.py` select individual CI jobs. Empty or
-Markdown-only PRs run the short change detector and skip the check/build jobs. Python tooling,
+`.github/scripts/build-inputs.sh` and `change_scopes.py` select individual CI jobs. Empty PRs and ordinary
+documentation PRs run the short change detector and skip the check/build jobs. Python tooling,
 shell syntax, launcher behavior, calculator tests and release tools have separate scopes. C++/CUDA
 test changes run CI compilation without repackaging native binaries. Runtime/package input changes
 can rebuild native packages without repeating the independent CI CUDA build. Missing comparison
 metadata fails the decision job without admitting builds. Manual dispatch explicitly enables every
 scope and supports an initial build before a published comparison revision exists.
+
+The native release skips its object jobs when the change since the published release needs none of
+them (`needs_object_jobs` in `change_scopes.py`): no changed file is a CUDA source, a CMake file or
+another compiler input, no CUDA source includes a changed header, directly or through others, and at
+most 40 host units do. The package jobs then restore only the aggregate cache, which holds every
+object of the last finished build, and compile those host units themselves. Of the last 300 merges
+to master before December 7, 2026, 248 published a release, and 77 of those changes meet these
+conditions. A manual dispatch always runs the object jobs.
 
 CI still has a separate CUDA compilation/CTest matrix when its compiled inputs change. Moving CTest
 into the native build tree to compile once is a separate, unimplemented change.

@@ -1169,6 +1169,7 @@ int run(const char* artifact_path) {
         failures += check_prompt_cut(*model, device, speculative, "DFlash2");
         failures += check_state_before_end(*model, device, speculative, "DFlash2");
         failures += check_kv_only(*model, device, speculative, "DFlash2");
+        speculative.lookup_tokens = 15;
         failures += check_speculative(*model, device, speculative, prompts, replayed);
     } else {
         std::cout << "DFlash2 speculative decoding: not checked (no drafter, or no drafts)\n";

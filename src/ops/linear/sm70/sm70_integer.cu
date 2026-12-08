@@ -6,6 +6,7 @@
 #include "core/weight_view.h"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/math.cuh"
+#include "ops/common/pre_sm80.cuh"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_epilogue.cuh"
 #include "ops/linear/sm70/sm70_gemm.h"
@@ -121,10 +122,10 @@ __device__ __forceinline__ int integer_dot(const unsigned (&b)[16],
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int4 v = words[j];
-        dot          = __dp4a(static_cast<int>(b[4 * j + 0]), v.x, dot);
-        dot          = __dp4a(static_cast<int>(b[4 * j + 1]), v.y, dot);
-        dot          = __dp4a(static_cast<int>(b[4 * j + 2]), v.z, dot);
-        dot          = __dp4a(static_cast<int>(b[4 * j + 3]), v.w, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 0]), v.x, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 1]), v.y, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 2]), v.z, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 3]), v.w, dot);
     }
     return dot - x.sums[c * x.groups + group];
 }
@@ -494,10 +495,14 @@ __launch_bounds__(kWarps * 32) __global__
                             const int4 v = chunk_s[(c * 4 + j) * tile_groups + xg];
 #pragma unroll
                             for (int r = 0; r < kWideRows; ++r) {
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][0]), v.x, dot[r][c]);
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][1]), v.y, dot[r][c]);
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][2]), v.z, dot[r][c]);
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][3]), v.w, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][0]), v.x, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][1]), v.y, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][2]), v.z, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][3]), v.w, dot[r][c]);
                             }
                         }
                     }

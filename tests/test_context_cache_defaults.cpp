@@ -98,6 +98,20 @@ int main() {
                           "explicit max_shared_prefixes override was not preserved");
     }
 
+    // A scoring Engine keeps no context cache, and its sharing choice stays resolved: the
+    // families that keep whole state images read it when they start.
+    {
+        EngineOptions options;
+        options.purpose                          = ninfer::EnginePurpose::CausalScoring;
+        options.context_cache.host_cache_sharing = true;
+        const EngineOptions normalized           = normalize_engine_options(options);
+        failures += check(!normalized.context_cache.enabled,
+                          "a scoring Engine kept its context cache");
+        failures += check(normalized.context_cache.host_cache_sharing.has_value() &&
+                              !*normalized.context_cache.host_cache_sharing,
+                          "a scoring Engine left host cache sharing unresolved");
+    }
+
     // A disabled context cache still normalizes to a root-only zero capacity.
     {
         EngineOptions options;

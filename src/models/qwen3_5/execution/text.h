@@ -30,6 +30,10 @@
 #include <span>
 #include <vector>
 
+namespace ninfer::models {
+class WeightReadAhead;
+}
+
 namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
@@ -145,6 +149,10 @@ public:
     // Present on one device whose MoE layers keep resident experts: a one-column pass reads each
     // MoE layer's guessed experts into L2 beside its mixer (ExpertReadAhead).
     void set_read_ahead(ExpertReadAhead* read_ahead) noexcept { read_ahead_ = read_ahead; }
+    // Present on one device that runs every layer: a decode or verification pass of up to the
+    // lanes' columns() columns, four at most, reads each layer's weights into L2 at the layer's
+    // start (BlockParameters::read_ahead).
+    void set_weight_read_ahead(WeightReadAhead* lanes) noexcept { weight_ahead_ = lanes; }
 
     TextContext(const TextContext&)            = delete;
     TextContext& operator=(const TextContext&) = delete;
@@ -507,6 +515,7 @@ private:
     const Parameters& parameters_;
     NativeExpertRuntime* experts_ = nullptr;
     ExpertReadAhead* read_ahead_  = nullptr;
+    WeightReadAhead* weight_ahead_ = nullptr;
     const TextConfig& config_;
     WorkspaceArena& work_;
     qwen3_5::PagedKVCacheView kv_;

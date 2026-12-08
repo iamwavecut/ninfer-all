@@ -53,12 +53,12 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
     std::uint32_t draft_tokens = 0;
-    // Qwen3.8-Flash-Next: MTP ends drafting and verification at the first draft whose absolute
-    // probability is at or below this floor; DFlash2 verifies through the first draft whose
+    // Flash-Next and Gemma 4 MTP verify through the first draft whose absolute probability
+    // is at or below this floor. Flash-Next DFlash2 verifies through the first draft whose
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
@@ -119,7 +119,9 @@ struct SpeculativeOptions {
     // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
     // them unless lookup_ngram is set; Flint at max_concurrency
     // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
-    // with host or disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // with its assistant, kAutomaticDraftTokens a round with host or disk experts; its 26B-A4B
+    // also takes kAutomaticDeviceDraftTokens beside the context lookup with device experts at
+    // max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; others run without drafts. options() report the backend.

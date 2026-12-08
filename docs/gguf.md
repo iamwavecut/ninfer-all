@@ -99,6 +99,25 @@ sums](flint.md#f16-activation-sums)).
   slice's dot is an exact integer in both kernels, and within a kernel a column's sum does not
   depend on the other columns; the two kernels add a row's blocks in different orders, so a
   verification call's sums may differ from a decode call's in their last bits.
+- **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
+  its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
+  multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
+  evenly, and each decodes four rows of an expert once for all of its tokens. Qwen4-35B-A3B's, Qwen3.8-Flash-Next's and, in calls of 2 to 8 tokens, Gemma 4
+  26B-A4B's and Flint's device experts take grouped kernels that also quantize their middles once
+  ([expert kernels by width](qwen4-35b-a3b.md#expert-kernels-by-width)). One token's products of the
+  other families keep a block per expert: even shares decoded Inkling 2 at 112.9 tok/s against 116.0
+  on an RTX 3090, and Gemma 4 26B-A4B at 451.6 against 457.9 and Flint at 444.7 against 451.6 on an
+  RTX 5090. The sums keep their bits in every form. One layer's gate and up + down products on an A40 (300 W, December 8,
+  2026), µs, before and after the even shares:
+
+  | Tokens | Inkling 2's widths, NVFP4 | DeepSeek-V4.1's widths, IQ1_M and IQ2_XXS |
+  |---|---:|---:|
+  | 2 | 96.1 + 57.8, 91.6 + 53.4 | 152.3 + 103.3, 150.5 + 88.6 |
+  | 4 | 164.6 + 106.6, 160.2 + 90.8 | 371.7 + 251.0, 323.3 + 178.6 |
+  | 8 | 342.9 + 254.3, 300.3 + 166.3 | 819.7 + 449.4, 458.0 + 272.0 |
+
+  `IQ4_XS` gate and up products at Inkling 2's widths are slower at three and four tokens (131.3 to
+  134.7 and 151.0 to 157.7) and faster at eight (246.4 to 240.8).
 - **More columns** (prompts) take llama.cpp's integer tensor-core kernel (`mul_mat_q`, vendored
   in `third_party/ggml-quants` under its MIT license with the changes its `README.ninfer.md`
   lists) with its Ampere tile table; `PTQ1_0` takes it with a tile loader that expands each
@@ -134,12 +153,13 @@ sums](flint.md#f16-activation-sums)).
   the stored weights as BF16 operands and multiply them by the BF16 inputs and middles as they
   are: no activation is quantized, and a row's sum is the tensor cores' FP32 sum of exact
   products. An expert's multipliers, SiLU and the per-pair rounding into the fixed-point sum are
-  the integer kernels'. The RTX 50 series converts the codes and multiplies BF16 pairs in one
-  instruction each; sm_80 to sm_89 form the same operands through FP32. CPU threads do not
-  reproduce these sums, so host and disk banks keep the vector kernels and `q8_1`, which
-  `--nvfp4-w4a8-int` selects for device banks too. This form belongs to the Flash-Next expert
-  kernels; Inkling 2's NVFP4 experts and Edge0's latent ones keep their vector kernels
-  ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).
+  the integer kernels'. Each tensor-core operand pairs the two codes in one stored byte to keep
+  the FP32 reduction order. The RTX 50 series converts each byte directly. On sm_80 through sm_89
+  the kernels expand each byte to a BF16 pair with integer operations and multiply its block scale
+  into both values. CPU threads do not reproduce these sums, so host and disk
+  banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
+  This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
+  ones keep their vector kernels ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).
 - **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and
   Gemma 4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving
   more than eight requests or verifying more than eight draft rows) take the vector kernel in groups

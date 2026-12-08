@@ -25,6 +25,9 @@ converted directly from community GGUF releases with their ggml block formats ke
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
   `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in `Q4_0`,
   `IQ4_NL`, or `Q8_0` rows, read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
+  4-bit ones are for machines short of disk space
+  ([which table to use](qwen3-8-flash-next.md#which-table-to-use)).
 
 ## Conversion
 
@@ -36,55 +39,56 @@ Recommended community GGUF quantizations:
 - **128 GB+ RAM (`Xylolabs/Hy4-flash-GGUF`, `Q4M-E4`):** higher-precision `Q4` experts + `Q4_0`
   Engram shard.
 
-Convert from a local GGUF folder (2 shards: model + Engram) plus the Hugging Face tokenizer and chat
-template (`tencent/Hy4-flash`):
+The converter reads the config, tokenizer and chat template from Tencent's Hugging Face checkpoint.
+Pass the GGUF weights as named sources. For the dondon Q2_K_M release with the Q4_0 Engram table,
+build a single artifact with this command.
 
 ```bash
-python3.11 -m tools.convert \
-  --model /path/to/hy4-flash-gguf-dir \
-  --source /path/to/tencent-hy4-flash-hf-config-and-tokenizer \
-  --recipe hy4_flash_gguf \
-  --components text,engram \
-  --output models/hy4-flash-q2km.ninfer
+hf=/path/to/tencent/Hy4-flash
+gguf=/path/to/Hy4-flash-dondon-GGUF
+weights="$gguf/Hy4-flash-dondon-Q2_K_M-00001-of-00002.gguf"
+table="$gguf/Hy4-flash-dondon-engram-Q4_0.gguf"
+
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
+  --source gguf="$weights" --source engram="$table" \
+  --components text,engram --device cpu --rows-per-chunk 16384 \
+  --out models/hy4-flash-q2km.ninfer
 ```
 
-To keep the Engram table in its own artifact (reusable across quantizations with the same hash
-geometry), convert `--components text` and `--components engram` separately and pass the table with
-`--ngram-table`:
+To share an Engram artifact between compatible models, build the components separately.
+The text conversion reads the table to record its digest.
 
 ```bash
-python3.11 -m tools.convert \
-  --model /path/to/hy4-flash-gguf-dir \
-  --source /path/to/tencent-hy4-flash-hf-config-and-tokenizer \
-  --recipe hy4_flash_gguf \
-  --components text \
-  --output models/hy4-flash-q2km-text.ninfer
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
+  --source gguf="$weights" --source engram="$table" \
+  --components text --device cpu --out models/hy4-flash-q2km-text.ninfer
 
-python3.11 -m tools.convert \
-  --model /path/to/hy4-flash-gguf-dir \
-  --source /path/to/tencent-hy4-flash-hf-config-and-tokenizer \
-  --recipe hy4_flash_gguf \
-  --components engram \
-  --output models/hy4-flash-engram-q4_0.ninfer
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
+  --source gguf="$weights" --source engram="$table" \
+  --components engram --device cpu --out models/hy4-flash-engram-q4_0.ninfer
 ```
 
 ## Serving and Placements
 
 ```bash
-# Single 24 GB GPU with routed experts in pinned host RAM + Engram on SSD
-./build/ninfer-serve \
-  --model models/hy4-flash-q2km-text.ninfer \
+# One 24 GB GPU, routed experts in host memory and the separate Engram table on disk.
+./build/apps/ninfer-serve models/hy4-flash-q2km-text.ninfer \
   --ngram-table models/hy4-flash-engram-q4_0.ninfer \
-  --expert-residency host \
-  --max-context 32768
+  --expert-residency host --max-context 32768
 
-# Multi-GPU expert parallelism
-./build/ninfer-serve \
-  --model models/hy4-flash-q2km.ninfer \
-  --tensor-parallel \
-  --devices 0,1 \
-  --max-context 32768
+# Two GPUs, routed experts in host memory and Engram in the model artifact.
+./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
+  --tensor-parallel --devices 0,1 --expert-residency host --max-context 32768
 ```
+
+The full Q2_K_M model with the Q4_0 table ran on one RTX 3090 (24 GB, 350 W). With a 512 MiB
+expert cache, host and disk residency produced the same total negative log-likelihood,
+393.45104455431647, across 135 targets in the first 560 bytes of the repository's
+[WikiText sample](../eval/corpora/perplexity-1m/data/wikitext/00.txt). The scoring context was
+256 tokens and the stride was 128. With host or disk experts, a prompt can use both experts already on
+the GPU and experts copied for this call. The engine includes both sets in each token’s weighted
+sum. Repeating a nine-token prompt on the full model produced identical BF16 logits with a cold
+or warm expert cache at 0 and 512 MiB.
 
 ## Frontend Dialect
 

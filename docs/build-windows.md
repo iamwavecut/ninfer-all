@@ -219,16 +219,13 @@ both Toolkits. Each runner uses two compiler processes with two nvcc optimizatio
 to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
 a bound on compilation time for the largest individual source files.
 
-Windows release builds set `NINFER_CUDA_PRUNE_PTX=ON`. NVIDIA's `nvprune` removes PTX from
-the CUDA static archives before linking, retaining machine code for every listed GPU architecture.
-This reduces the image size without recompiling cached objects. These packages do not provide
-PTX fallback for GPUs that cannot run any of their machine-code images. Local builds retain PTX
-by default; enabling this option requires the Toolkit's `nvprune` component.
+Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
+run on the cards their launchers list. Local builds embed PTX by default
+([build system](maintainer/build-system.md#builds-of-several-architectures)).
 
 The workflow also sets `NINFER_WINDOWS_KERNEL_DLL=ON`: the GGML kernels and the INT8-family
 small-T attention units reside in `ninfer_kernels.dll` inside the selected backend directory.
-The DLL carries the same architecture set. Its GGML objects retain their PTX; the attention units
-come from a pruned archive like the other CUDA archives. The split keeps every PE image within
+The DLL carries the same architecture set. The split keeps every PE image within
 what Windows loads: the loader refuses an image whose `SizeOfImage` exceeds `0x77000000`
 (1904 MiB) with error 193, although the linker accepts up to 2 GiB. In the CUDA 12.9 runtime DLL
 of revision `7a89828a3`, the attention units held 1068 of the 1841 MiB of device code. The DLL
