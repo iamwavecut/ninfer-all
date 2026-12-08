@@ -16,14 +16,13 @@ CI builds every target and runs CTest for the same two multiarch CUDA configurat
 
 Both images use Debian 13 and the binaries and CUDA runtime libraries from the calling native run.
 The reusable workflow downloads artifacts from that run and checks out its exact commit. It needs
-no dispatch token or separate workflow-completion event. A run whose revision is no longer the
-branch head skips its final Linux jobs and therefore its Docker jobs.
+no dispatch token or separate workflow-completion event. Only an admitted release calls the packaging workflow.
 The handoff verifies volume checksums, packaged files, full source revision, CUDA version and the
 complete architecture list. Each image keeps its device images in the shared backend runtime.
 `commit12` is the first 12 hexadecimal characters of the source SHA.
 
 The matrix publishes commit tags first. Only after both jobs succeed does promotion update the
-floating CUDA tags, checking the current master SHA before each update. Registry tag updates are
+floating CUDA tags, checking for newer release inputs on master before each update. Registry tag updates are
 separate operations: cancellation, a newer commit or registry failure can leave them temporarily
 pointing to different revisions. Use both commit tags when the same revision is required.
 A failed matrix does not promote either tag. Each variant reuses its previous image's inline
@@ -93,7 +92,7 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    A retry finds its draft by the full source revision and keeps its original date/number. Numbers are
    reserved by both drafts and existing Git tags. Creation returns the draft ID directly, without a
    read-after-write lookup through the release list.
-7. Publish and mark latest only if the source is still the head of `master`. Superseded builds
+7. Publish and mark latest only while `master` contains the built revision and has the same release inputs. Superseded builds
    retain their Actions artifacts or the draft created before a newer commit arrived.
 
 Published assets are never overwritten. A retry repairs the same commit's unfinished draft, or
@@ -105,19 +104,20 @@ publication retains the previous release. A cleanup failure does not undo the ve
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
-Every push to `master` compares inputs with the published native revision. Product C++/CUDA, headers,
-dependencies, build configuration and shipped runtime inputs start native builds and Docker packaging.
-Documentation and publication/control scripts run only their affected checks. Pending source changes
-from a cancelled or failed build remain in this comparison. Manual dispatch forces builds and checks.
-A newer commit cancels the running build of its branch, because a superseded revision is never
-published. The cancelled object jobs save the objects they completed, and their periodic
-checkpoints keep the rest, so the newer run starts from them; only the units that were compiling
-at that moment compile again (a heavy attention unit takes 38-75 minutes on a hosted runner).
-A run publishes on success when build inputs changed. In **Actions → Native release → Run workflow**, publication
-defaults to off; enable `publish` only on `master` when intended. Feature branches run only through
-manual dispatch and cannot publish. Build jobs have read access; only the publication job receives
-`contents: write`. The master cancellation coordinator also cancels older CI and Native release
-runs of `master`. Closing a PR cancels that PR's remaining runs.
+[Master changes](../../.github/workflows/master.yml) compares the trees before and after each push.
+It calls CI for the checks selected by direct changes. Merged PRs keep their own CI, including
+checks still running at merge time. For mixed pushes, the router checks each first-parent commit
+against the merged PRs that GitHub associates with it. A branch rewrite checks the net diff.
+
+A push that changes product sources, compiler inputs or shipped files starts Native release.
+This includes launch configs, archive READMEs and scripts shipped with the binaries. A guide,
+test or CI control change alone leaves the running release and publishers alone. After admission,
+the diff from the published release selects the object jobs, including any earlier unpublished
+code. Package-only changes use the aggregate object cache for the package jobs. A newer admitted
+release supersedes the older one. Release assets and image labels identify the exact revision built.
+
+In **Actions → Native release → Run workflow**, publication defaults to off. Enable `publish` on
+`master` to publish a manual build. Feature branches can run manual builds.
 A superseded upload can leave an unpublished draft; it cannot replace the current release.
 
 ## Portable runtime boundary
@@ -216,12 +216,8 @@ that differ from the native snapshot it restored: the restore records each nativ
 (`--baseline`), and the save leaves out every file still of that size (`--exclude-baseline`).
 Result files are named by their content and a ccache manifest grows when it gains an entry, so a
 file of the recorded size is still the native one, also after a hit renewed its time. A CI run
-checkpoints the family every ten minutes and saves it when it stops, also when cancelled by a newer
-push or by the merge of its pull request; the next run of the branch reads master's family and
-then the branch's own. Master's run of a merge also reads the merged branch's family
-(`--merged-branch`), so the objects a pull request compiled are not compiled again, also when
-the pull request was merged before its CI finished. If the branch's CI saved nothing, master's
-run starts from master's own family. CI objects never enter the native families. Broader test builds can take
+checkpoints the family every ten minutes and saves it when the run stops. A subsequent run reads
+master's family and then the branch's own. CI objects never enter the native families. Broader test builds can take
 longer on a cold cache.
 
 Each native or CI variant has an 8 GiB local compiler-cache limit. It does not bound a restored
@@ -322,8 +318,8 @@ It then stops all remaining compiler descendants, even if that parent has alread
 uses the retained process group; Windows uses a dedicated Job Object that owns the entire tree.
 `Build workflow checks` tests cancellation on Windows and release tooling on Linux before native
 compilation. It can also be dispatched separately without starting compilers or accessing HF.
-Native save steps also run after a hard compilation-step timeout. A newer push cancels the running
-native and CI builds of its branch; their save steps then have three minutes. The cache command
+Native save steps also run after a hard compilation-step timeout. A newer revision of a PR cancels its older CI. A newer admitted release cancels the older native
+build. Cancelled jobs have three minutes for their save steps. The cache command
 rejects writes from other workflows/jobs and prevents an older run from replacing snapshots already
 saved by a newer run.
 
@@ -552,8 +548,8 @@ confirm it serves a request.
 
 ## CI change scopes
 
-`.github/scripts/build-inputs.sh` and `change-scopes.py` select individual CI jobs. Empty or
-Markdown-only PRs run the short change detector and skip the check/build jobs. Python tooling,
+`.github/scripts/build-inputs.sh` and `change_scopes.py` select individual CI jobs. Empty PRs and ordinary
+documentation PRs run the short change detector and skip the check/build jobs. Python tooling,
 shell syntax, launcher behavior, calculator tests and release tools have separate scopes. C++/CUDA
 test changes run CI compilation without repackaging native binaries. Runtime/package input changes
 can rebuild native packages without repeating the independent CI CUDA build. Missing comparison
@@ -561,7 +557,7 @@ metadata fails the decision job without admitting builds. Manual dispatch explic
 scope and supports an initial build before a published comparison revision exists.
 
 The native release skips its object jobs when the change since the published release needs none of
-them (`needs_object_jobs` in `change-scopes.py`): no changed file is a CUDA source, a CMake file or
+them (`needs_object_jobs` in `change_scopes.py`): no changed file is a CUDA source, a CMake file or
 another compiler input, no CUDA source includes a changed header, directly or through others, and at
 most 40 host units do. The package jobs then restore only the aggregate cache, which holds every
 object of the last finished build, and compile those host units themselves. Of the last 300 merges

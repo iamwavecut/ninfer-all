@@ -6,7 +6,7 @@ import sys
 
 SCOPES = ('objects', 'changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
 COMPILER_INPUTS = {
-    'CMakeLists.txt', 'CMakePresets.json', '.gitmodules',
+    'CMakeLists.txt', 'CMakePresets.json', '.gitmodules', 'vcpkg.json', 'scripts/fetch-webui.sh',
     '.github/scripts/configure-linux-build.sh', '.github/scripts/patch-cuda12-glibc.py',
     '.github/scripts/install-linux-release-tools.sh', 'scripts/fetch-media-sources.sh',
     '.github/workflows/native-linux.yml', '.github/workflows/native-windows.yml',
@@ -16,7 +16,9 @@ RUNTIME_INPUTS = {
     'scripts/run.sh', 'scripts/run.bat', 'scripts/download-model.sh',
     'scripts/download-model.bat', 'scripts/package-release.ps1',
     'scripts/package-linux-release.py', 'scripts/assemble-universal-release.py',
-    'docker/release.Dockerfile', 'docker/entrypoint.sh',
+    'docker/release.Dockerfile', 'docker/entrypoint.sh', 'scripts/package-release.sh',
+    'LICENSE', 'docs/release-archive-linux.md', 'docs/release-archive-windows.md',
+    'scripts/nvidia-application-profile.json', '.github/scripts/fetch-cuda-license.py',
 }
 
 # The package jobs compile a change that reaches no CUDA unit and at most this many host units
@@ -82,6 +84,8 @@ def needs_object_jobs(paths, includes):
 def classify(paths):
     result = dict.fromkeys(SCOPES, False)
     for path in paths:
+        packaged = path in RUNTIME_INPUTS or path.startswith('configs/')
+        result['native'] |= packaged
         if path.endswith('.md'):
             continue
         product = (path.startswith(('src/', 'include/', 'apps/', 'cmake/', 'third_party/'))
@@ -91,7 +95,7 @@ def classify(paths):
                         or path.endswith('/CMakeLists.txt'))))
         test_source = path.startswith('tests/') and (path.endswith(('.cpp', '.cc', '.cu', '.cuh', '.h', '.hpp'))
                                                      or path.endswith('/CMakeLists.txt'))
-        result['native'] |= product or path in RUNTIME_INPUTS
+        result['native'] |= product
         # tests/test_media_decode.cpp decodes the media fixtures.
         result['changed'] |= product or test_source or path.startswith('tests/fixtures/media/')
         result['host'] |= product or test_source or path == 'scripts/check-host-compile.py'
