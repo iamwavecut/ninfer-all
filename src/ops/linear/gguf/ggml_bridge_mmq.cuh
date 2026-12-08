@@ -5,12 +5,12 @@
 
 #include "ggml_bridge_mmq_launch.cuh"
 #include "mmq_limits.h"
+#include "core/device_shared_memory.h"
 #include "../../common/device_route_lookup.h"
 
 #include <climits>
-#include <cstdlib>
 #include <cstdint>
-#include <mutex>
+#include <cstdio>
 #include <type_traits>
 
 namespace ninfer::ops::gguf::detail {
@@ -80,73 +80,40 @@ constexpr int async_copy_width(std::int64_t row_bytes, std::uintptr_t base) {
     return row_bytes % 4 == 0 && base % 4 == 0 ? 4 : 0;
 }
 
-inline bool sm89_mmq_tune_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("NINFER_SM89_MMQ_TUNE");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
-}
-
+// A tile override belongs to the current device and to the actual product geometry.
 template <ggml_type type>
-int sm89_measured_tile(int rows, int columns, int k) {
-    // k == 0 is the workspace query. Reserve for both plans there.
-    if constexpr (type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ4_XS &&
-                  type != GGML_TYPE_Q8_0 && type != GGML_TYPE_NVFP4) return 0;
-    if (rows == 2048 && (k == 512 || k == 0)) {
-        if (columns == 128) return 16;
-        if (columns == 512) {
-            if constexpr (type == GGML_TYPE_NVFP4) return 32;
-            return 64;
-        }
+int profile_column_tile(int rows, int k, int columns, int active_experts = 0, bool fp4 = false) {
+    char key[96];
+    if (active_experts == 0) {
+        std::snprintf(key, sizeof(key), "gguf_matrix_tile/%d/%dx%d", int(type), rows, k);
+    } else {
+        std::snprintf(key, sizeof(key), "%s/%d/%dx%d/%d",
+                      fp4 ? "gguf_moe_tile_fp4" : "gguf_moe_tile", int(type), rows, k,
+                      active_experts);
     }
-    if (rows == 1024 && (k == 2048 || k == 0)) {
-        if (columns == 128) {
-            if constexpr (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4) return 16;
-            return 32;
-        }
-        if (columns == 1024) return 64;
-    }
+    const auto schedule = device_route_schedule(key, columns);
+    if (schedule == "16") { return 16; }
+    if (schedule == "32") { return 32; }
+    if (schedule == "64") { return 64; }
+    if (schedule == "128") { return 128; }
     return 0;
 }
 
 template <ggml_type type>
 MatrixLaunch select_matrix_launch(int rows, int columns,
-                                  int copy, int k, bool allow_experimental = true) {
+                                  int copy = ggml_cuda_mmq_async_word(type), int k = 0) {
     if (rows <= 0 || columns <= 0) {
         throw std::invalid_argument("gguf matrix product: nonpositive geometry");
     }
     const DeviceFacts& device = device_facts();
     MatrixLaunch best;
     int best_tiles = INT_MAX;
-    // Calibration-only tile override: the workspace query and launch use the same
-    // route key and geometry. No override is installed by default.
-    int forced_tile = 0;
-    bool tuned = false;
-    if (allow_experimental && device.cc == 890 && device.sm_count == 128 &&
-        sm89_mmq_tune_enabled()) {
-        const char* key = nullptr;
-        if constexpr (type == GGML_TYPE_IQ3_S) key = "gguf_matrix_tile/iq3_s";
-        if constexpr (type == GGML_TYPE_IQ4_XS) key = "gguf_matrix_tile/iq4_xs";
-        if constexpr (type == GGML_TYPE_Q8_0) key = "gguf_matrix_tile/q8_0";
-        if constexpr (type == GGML_TYPE_Q5_K) key = "gguf_matrix_tile/q5_k";
-        if constexpr (type == GGML_TYPE_NVFP4) key = "gguf_matrix_tile/nvfp4";
-        if (key) {
-            const auto route = device_route_schedule(key, columns);
-            if (route == "16") forced_tile = 16;
-            if (route == "32") forced_tile = 32;
-            if (route == "64") forced_tile = 64;
-            if (route == "128") forced_tile = 128;
-            if (route.empty()) {
-                forced_tile = sm89_measured_tile<type>(rows, columns, k);
-                tuned = forced_tile != 0;
-            }
-            if (forced_tile) {
-                const auto config = ggml_cuda_mmq_get_config(type, forced_tile, false, device.cc);
-                if (config.type == GGML_TYPE_COUNT ||
-                    mmq_get_nbytes_shared(config, device.cc) > device.shared_per_block_optin)
-                    { forced_tile = 0; tuned = false; }
-            }
+    int forced_tile = k > 0 ? profile_column_tile<type>(rows, k, columns) : 0;
+    if (forced_tile != 0) {
+        const auto config = ggml_cuda_mmq_get_config(type, forced_tile, false, device.cc);
+        if (config.type == GGML_TYPE_COUNT ||
+            mmq_get_nbytes_shared(config, device.cc) > device.shared_per_block_optin) {
+            forced_tile = 0;
         }
     }
     for (const int J : kMatrixColumnTiles) {
@@ -172,7 +139,7 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
         if (ggml_cuda_mmq_async_tiles_supported(type, best.J, false) && copy != 0 &&
             rows % best.I == 0 &&
             ggml_cuda_mmq_async_tiles_available(device.cc) &&
-            device_route_schedule(async_matrix_key<type>(), columns) == "async" && !tuned) {
+            device_route_schedule(async_matrix_key<type>(), columns) == "async") {
             const std::size_t async_shared = mmq_get_nbytes_shared(
                 ggml_cuda_mmq_get_config(type, best.J, false, device.cc), device.cc, true);
             if (async_shared <= device.shared_per_block_optin) {
@@ -196,21 +163,10 @@ MatrixLaunch select_matrix_launch(int rows, int columns,
 }
 
 template <ggml_type type>
-std::size_t matrix_fixup_bytes_impl(int rows, int columns) {
-    const auto bytes = [](const MatrixLaunch& launch) -> std::size_t {
-        return launch.fixup ? std::size_t(launch.blocks) * launch.J * launch.I * sizeof(float) : 0;
-    };
-    const auto baseline = bytes(select_matrix_launch<type>(
-        rows, columns, ggml_cuda_mmq_async_word(type), 0, false));
-    // The query lacks K. Reserve for both the original and the opt-in plan,
-    // including explicit calibration overrides; never consult them when off.
-    if (sm89_mmq_tune_enabled() && device_facts().cc == 890 &&
-        device_facts().sm_count == 128) {
-        const auto selected = bytes(select_matrix_launch<type>(
-            rows, columns, ggml_cuda_mmq_async_word(type), 0));
-        return selected > baseline ? selected : baseline;
-    }
-    return baseline;
+std::size_t matrix_fixup_bytes_impl(int rows, int columns, int k) {
+    const MatrixLaunch launch = select_matrix_launch<type>(rows, columns,
+                                                            ggml_cuda_mmq_async_word(type), k);
+    return launch.fixup ? std::size_t(launch.blocks) * launch.J * launch.I * sizeof(float) : 0;
 }
 
 template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0>
@@ -219,23 +175,14 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
                    std::int64_t out_column_stride, float* fixup, cudaStream_t stream, float* partial) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     const std::int64_t work = matrix_work_blocks(launch.row_tiles, launch.column_tiles, k / qk);
-    static std::once_flag raised[16];
-    int device = 0;
-    check(cudaGetDevice(&device), "device");
-    std::call_once(raised[device & 15], [&] {
-        if (launch.shared > 48 * 1024) {
-            check(cudaFuncSetAttribute(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       static_cast<int>(launch.shared)),
-                  "matrix shared memory");
-            if constexpr (!std::is_same_v<Dst, float>) {
-                check(cudaFuncSetAttribute(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>,
-                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(launch.shared)),
-                      "matrix partial shared memory");
-            }
+    if (launch.shared > 48 * 1024) {
+        raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>,
+                                    static_cast<int>(launch.shared));
+        if constexpr (!std::is_same_v<Dst, float>) {
+            raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>,
+                                        static_cast<int>(launch.shared));
         }
-    });
+    }
     const uint3 blocks_fd   = init_fastdiv_values(k / qk);
     const uint3 one_fd      = init_fastdiv_values(1);
     const uint3 ntx_fd      = init_fastdiv_values(launch.column_tiles);
@@ -398,78 +345,36 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
 // rows a whole number of row tiles; k a whole number of the kernel's K steps, or of blocks over a
 // 256-value step when zeros follow the bank, or over the FP4 kernel's 512-value step, which reads
 // up to 252 bytes past a row) or the device.
-inline bool sm89_moe_tune_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("NINFER_SM89_MOE_TUNE");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
-}
-
-template <ggml_type type>
-int sm89_measured_moe_tile(int rows, int k, int columns) {
-    // Measured with 256 experts, top-8, uniform and hot-quarter routing.
-    if (!((rows == 512 && k == 2048) || (rows == 2048 && k == 512))) return 0;
-    if constexpr (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q8_0) {
-        if (columns == 16 || columns == 64) return 32;
-    }
-    if constexpr (type == GGML_TYPE_NVFP4) {
-        if (columns == 16) return 32;
-    }
-    if constexpr (type == GGML_TYPE_IQ3_S) {
-        if (columns == 64) return 32;
-    }
-    return 0;
-}
-
 template <ggml_type type, ggml_prec prec = GGML_PREC_Q8>
 MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy = 0,
-                               bool measured_geometry = false, bool allow_experimental = true) {
+                               int active_experts = 0) {
     const DeviceFacts& device = device_facts();
-    constexpr int qk          = ggml_cuda_type_traits<type>::qk;
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    const auto fits = [&](const ggml_cuda_mmq_config& config) {
+        if (config.type == GGML_TYPE_COUNT || config.I == 0 || config.K_vram == 0) {
+            return false;
+        }
+        const bool tail_step = config.K_vram == MMQ_ITER_K || prec == GGML_PREC_Q4;
+        const bool steps =
+            k % config.K_vram == 0 || (tail && tail_step && k % qk == 0 && k % 32 == 0);
+        return rows % config.I == 0 && steps &&
+               mmq_get_nbytes_shared(config, device.cc) <= device.shared_per_block_optin;
+    };
     MatrixLaunch best;
     int forced_tile = 0;
-    if (allow_experimental && device.cc == 890 && device.sm_count == 128 &&
-        prec == GGML_PREC_Q8 &&
-        sm89_moe_tune_enabled()) {
-        const char* key = nullptr;
-        if constexpr (type == GGML_TYPE_IQ3_S) key = "gguf_moe_tile/iq3_s";
-        if constexpr (type == GGML_TYPE_IQ4_XS) key = "gguf_moe_tile/iq4_xs";
-        if constexpr (type == GGML_TYPE_Q8_0) key = "gguf_moe_tile/q8_0";
-        if constexpr (type == GGML_TYPE_NVFP4) key = "gguf_moe_tile/nvfp4";
-        if (key) {
-            const auto route = device_route_schedule(key, columns);
-            if (route == "16") forced_tile = 16;
-            if (route == "32") forced_tile = 32;
-            if (route == "64") forced_tile = 64;
-            if (route == "128") forced_tile = 128;
-            if (route.empty() && measured_geometry) {
-                // Both the unprofiled and RTX 4090 async-profile tile sweeps qualified
-                // these shapes. The existing per-tile loader eligibility checks below
-                // still choose the actual synchronous/async variant.
-                forced_tile = sm89_measured_moe_tile<type>(rows, k, columns);
-            }
-            if (forced_tile) {
-                const auto config = ggml_cuda_mmq_get_config(type, forced_tile, false, device.cc, prec);
-                if (config.type == GGML_TYPE_COUNT || config.I == 0 || config.K_vram == 0 ||
-                    rows % config.I != 0 ||
-                    (k % config.K_vram != 0 &&
-                     !(tail && config.K_vram == MMQ_ITER_K && k % qk == 0 && k % 32 == 0)) ||
-                    mmq_get_nbytes_shared(config, device.cc) > device.shared_per_block_optin)
-                    forced_tile = 0;
-            }
+    if (active_experts > 0) {
+        forced_tile = profile_column_tile<type>(rows, k, columns, active_experts, prec == GGML_PREC_Q4);
+        if (forced_tile != 0 &&
+            !fits(ggml_cuda_mmq_get_config(type, forced_tile, false, device.cc, prec))) {
+            forced_tile = 0;
         }
     }
     for (const int J : kMatrixColumnTiles) {
         if (forced_tile && J != forced_tile) continue;
         const ggml_cuda_mmq_config config =
             ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
-        const bool tail_step = config.K_vram == MMQ_ITER_K || prec == GGML_PREC_Q4;
-        const bool steps =
-            k % config.K_vram == 0 || (tail && tail_step && k % qk == 0 && k % 32 == 0);
-        if (config.type == GGML_TYPE_COUNT || rows % config.I != 0 || !steps) { continue; }
+        if (!fits(config)) { continue; }
         const std::size_t shared = mmq_get_nbytes_shared(config, device.cc);
-        if (shared > device.shared_per_block_optin) { continue; }
         best.J       = J;
         best.I       = config.I;
         best.threads = config.nthreads;
@@ -493,8 +398,7 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
 
 template <ggml_type type, ggml_prec prec>
 bool moe_matrix_fits_impl(int rows, int k, bool tail) {
-    // Capability probing must remain independent of experimental calibration routes.
-    return select_moe_launch<type, prec>(rows, k, 1, tail, 0, false, false).J != 0;
+    return select_moe_launch<type, prec>(rows, k, 1, tail).J != 0;
 }
 
 template <ggml_type type, int J, int async = 0, ggml_prec prec = GGML_PREC_Q8>
@@ -502,17 +406,10 @@ void launch_moe_matrix(const MatrixLaunch& launch, const void* const* experts, i
                        int rows, int k, const MoeRouting& routing, int max_active, int pairs,
                        const int* activation, const float* y_scale, float* out,
                        cudaStream_t stream) {
-    static std::once_flag raised[16];
-    int device = 0;
-    check(cudaGetDevice(&device), "device");
-    std::call_once(raised[device & 15], [&] {
-        if (launch.shared > 48 * 1024) {
-            check(cudaFuncSetAttribute(moe_mul_mat_q<type, J, async, prec>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       static_cast<int>(launch.shared)),
-                  "moe matrix shared memory");
-        }
-    });
+    if (launch.shared > 48 * 1024) {
+        raise_dynamic_shared_memory(moe_mul_mat_q<type, J, async, prec>,
+                                    static_cast<int>(launch.shared));
+    }
     constexpr int qk    = ggml_cuda_type_traits<type>::qk;
     constexpr int width = J == 16 ? 0 : J == 32 ? 1 : J == 64 ? 2 : 3;
     static_assert(kMatrixColumnTiles[width] == J, "MoeRouting lists tiles of width 16 << w");
@@ -549,7 +446,7 @@ void moe_matrix_product_impl(const void* const* experts, std::int64_t row_bytes,
     const MatrixLaunch launch =
         select_moe_launch<type, prec>(rows, k, (pairs + max_active - 1) / max_active, tail,
                                       aligned ? async_copy_width<type>(row_bytes, 0) : 0,
-                                       max_active == 256 && (pairs == 4096 || pairs == 16384));
+                                      max_active);
     if (launch.J == 0) {
         throw std::invalid_argument("gguf moe matrix product: no tile fits this geometry");
     }
@@ -605,7 +502,7 @@ void moe_matrix_product_impl(const void* const* experts, std::int64_t row_bytes,
 
 // The dense products alone (a type without routed experts: PTQ1_0).
 #define NINFER_GGUF_DENSE_MATRIX_INSTANCE(TYPE)                                                    \
-    template std::size_t ninfer::ops::gguf::detail::matrix_fixup_bytes_impl<TYPE>(int, int);       \
+    template std::size_t ninfer::ops::gguf::detail::matrix_fixup_bytes_impl<TYPE>(int, int, int);       \
     template void ninfer::ops::gguf::detail::matrix_product_impl<TYPE>(                            \
         const void*, std::int64_t, int, int, const void*, int, float*, std::int64_t, void*,        \
         cudaStream_t, bool, float*);                                                              \

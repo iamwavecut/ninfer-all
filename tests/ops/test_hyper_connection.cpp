@@ -515,6 +515,15 @@ int main() {
             failures += run_case(4, true, false, 7901u + hidden, false, false, q8);
         }
     }
+    for (const int hidden : {2048, 2560, 5120}) {
+        use_geometry(hidden, hidden / 8);
+        for (const char* route : {"grouped", "fused"}) {
+            const ops::DeviceRouteForce force(
+                "hyper_connection_prompt/q8_0/" + std::to_string(hidden), route);
+            failures += run_case(9, true, false, 8000u + hidden, false, false, true);
+            failures += run_case(17, true, true, 8100u + hidden, true, true, true, true);
+        }
+    }
     // Refusals: an unsupported geometry and an inject output without inject rows.
     bool refused = false;
     try {

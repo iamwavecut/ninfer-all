@@ -2,7 +2,7 @@
 #include "core/device_launch.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_vector.h"
-#include "ops/common/sm89_unlock_lt.h"
+#include "ops/common/bf16_lt.h"
 
 #include <cublas_v2.h>
 
@@ -48,10 +48,12 @@ cublasHandle_t blas_handle() {
 // out[T, N] = x[T, K] * weight[N, K]^T: column-major, the weight is a K x N matrix read
 // transposed, x a K x T one and out an N x T one, BF16 or FP32.
 void bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    if (sm89_unlock::try_projection(x.data, weight.qdata, out.data, x.ne[1], weight.n,
+    if (bf16_lt::try_projection(x.data, weight.qdata, out.data, x.ne[1], weight.n,
                                     weight.k, weight.n,
                                     out.dtype == DType::FP32 ? CUDA_R_32F : CUDA_R_16BF,
-                                    stream)) { return; }
+                                    stream)) {
+        return;
+    }
     const cublasHandle_t blas = blas_handle();
     if (cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("bf16 linear: cublasSetStream failed");

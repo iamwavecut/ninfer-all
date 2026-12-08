@@ -142,7 +142,9 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
 
 // Bytes of the stream-k fixup plane the matrix kernel may need for this product on the current
 // device (zero when the tiles divide evenly across the machine).
-[[nodiscard]] std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns);
+[[nodiscard]] std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k);
+// Capacity for any supported matrix product on the current device.
+[[nodiscard]] std::size_t matrix_fixup_capacity_bytes();
 
 // out[c * out_column_stride + r] = sum_k W[r, k] x[k, c] in FP32. `k` is a whole number of the
 // kernel's 256-value steps. A matrix whose rows are shorter (row_bytes holds fewer than k values) is

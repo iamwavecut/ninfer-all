@@ -1,3 +1,4 @@
+#include "ops/common/device_route.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
@@ -627,6 +628,16 @@ int run_bf16_linear() {
     }
     failures += run_selector_linear();
     failures += run_general_bf16_linear();
+    {
+        DeviceWeight vision(make_patterned(1152, 768, 422U));
+        const ops::DeviceRouteForce force("bf16_projection/bf16/1152x768/1152", "lt");
+        failures += run_bf16_linear_case(vision, 64);
+    }
+    {
+        DeviceWeight indexer(make_patterned(640, 2560, 426U));
+        const ops::DeviceRouteForce force("bf16_projection/fp32/640x2560/640", "lt");
+        failures += run_bf16_linear_case(indexer, 129, false, true);
+    }
     failures += run_gemv_column_identity();
     failures += run_linear_together();
     failures += run_partial_rows();

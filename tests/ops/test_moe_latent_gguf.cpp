@@ -12,6 +12,7 @@
 // 72 run every product on the matrix kernel. Each call runs in exactly
 // moe_latent_gguf_workspace_bytes and leaves its scopes closed.
 
+#include "ops/common/device_route.h"
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
@@ -584,6 +585,13 @@ int main() {
         int failures = 0;
         std::uint32_t seed = 17;
         for (const auto& c : cases) { failures += run_case(c, seed++); }
+        for (const auto& c : {cases[0], cases[3]}) {
+            const std::string key = "gguf_latent_reduce/" + std::to_string(c.width) + "/" +
+                                    std::to_string(kGroups) + "/" +
+                                    (c.expert_scales ? "scaled" : "unscaled");
+            const ops::DeviceRouteForce force(key, "vec4");
+            failures += run_case(c, seed++);
+        }
         if (failures != 0) {
             std::cerr << failures << " check(s) failed\n";
             return 1;

@@ -8,6 +8,7 @@
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -164,24 +166,39 @@ struct LatentSwigluMiddle {
 };
 
 // S[t * groups + label][r] += fixed(s_down * down[p][r], weights[p]) over token t's pairs with an
-// expert. One thread per (token, row): it owns every group sum of that row, so no atomics.
+// expert. Each thread owns every group sum of its adjacent rows, so no atomics.
+template <int Rows>
 __global__ void latent_accumulate_kernel(const float* __restrict__ down,
                                          const float* __restrict__ weights,
                                          const std::int32_t* __restrict__ ids,
                                          const std::int32_t* __restrict__ labels,
                                          const float* __restrict__ scales, int groups, int width,
                                          std::int64_t count, unsigned long long* __restrict__ latent) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t i = Rows * (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
     if (i >= count) { return; }
     const std::int64_t t = i / width, r = i % width;
     for (int j = 0; j < kTopK; ++j) {
         const std::int64_t p = t * kTopK + j;
-        const int e          = ids[p];
+        const int e = ids[p];
         if (e < 0) { continue; }
-        float value = down[p * width + r];
-        if (scales != nullptr) { value = __fmul_rn(scales[3 * e + 2], value); }
-        latent[(t * groups + labels[e]) * width + r] +=
-            static_cast<unsigned long long>(fixed_product(value, weights[p]));
+        const float* src = down + p * width + r;
+        auto* dst = latent + (t * groups + labels[e]) * width + r;
+        float values[Rows];
+        if constexpr (Rows == 4) {
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            values[0] = v.x;
+            values[1] = v.y;
+            values[2] = v.z;
+            values[3] = v.w;
+        } else {
+            values[0] = *src;
+        }
+#pragma unroll
+        for (int x = 0; x < Rows; ++x) {
+            const float value =
+                scales != nullptr ? __fmul_rn(scales[3 * e + 2], values[x]) : values[x];
+            dst[x] += static_cast<unsigned long long>(fixed_product(value, weights[p]));
+        }
     }
 }
 
@@ -446,9 +463,21 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         down_vector(split.all);
     }
     const std::int64_t count = std::int64_t(L) * tokens;
-    latent_accumulate_kernel<<<blocks_for(count), 256, 0, stream>>>(
-        down_p, static_cast<const float*>(weights.data), ids_p, banks.labels, banks.expert_scales,
-        banks.groups, L, count, stage.latent);
+    char key[96];
+    std::snprintf(key, sizeof(key), "gguf_latent_reduce/%d/%d/%s", L, banks.groups,
+                  banks.expert_scales != nullptr ? "scaled" : "unscaled");
+    const auto schedule = device_route_schedule(key, tokens);
+    const auto launch = [&]<int Rows>() {
+        latent_accumulate_kernel<Rows><<<blocks_for(count / Rows), 256, 0, stream>>>(
+            down_p, static_cast<const float*>(weights.data), ids_p, banks.labels,
+            banks.expert_scales, banks.groups, L, count, stage.latent);
+    };
+    if (schedule == "vec4" && L % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(down_p) % alignof(float4) == 0) {
+        launch.template operator()<4>();
+    } else {
+        launch.template operator()<1>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

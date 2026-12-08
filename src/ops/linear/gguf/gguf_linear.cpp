@@ -20,8 +20,6 @@ constexpr std::size_t kDequantizedScratchBytes = std::size_t{16} << 20;
 // Up to this many columns such a type loops the vector kernel instead: those are decode and verify
 // batches, captured in graphs, where a cuBLAS call is best avoided.
 constexpr std::int32_t kDequantizedVectorColumns = 64;
-// The widest stream-k fixup plane any launch can ask for: one 128 x 128 FP32 tile per SM.
-constexpr std::size_t kFixupTileBytes = 128 * 128 * sizeof(float);
 
 std::int64_t row_bytes(const Weight& w) {
     const auto block = gguf_block_shape(w.qtype);
@@ -160,10 +158,6 @@ void require_product(const Tensor& x, const GgufProduct& p) {
     if (p.epilogue == GgufEpilogue::GateProduct && p.gate == nullptr) {
         throw std::invalid_argument("gguf product: the gate product needs its gate plane");
     }
-}
-
-std::size_t fixup_bound() {
-    return std::size_t(gguf::multiprocessor_count()) * kFixupTileBytes;
 }
 
 // The destination of rows [first, ...) of an output.
@@ -343,7 +337,7 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
         const std::int32_t t = max_tokens;
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc_bytes(rows * t * sizeof(float));
-        (void)layout.alloc_bytes(fixup_bound());
+        (void)layout.alloc_bytes(gguf::matrix_fixup_capacity_bytes());
         if (dequantized) {
             (void)layout.alloc_bytes(gguf::vector_activation_bytes(k, gguf::kMaxVectorColumns));
             (void)layout.alloc_bytes(kDequantizedScratchBytes);
@@ -512,7 +506,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     }
     auto* plane = static_cast<float*>(
         workspace.alloc_bytes(std::size_t(plane_rows) * t * sizeof(float)).data);
-    void* fixup = workspace.alloc_bytes(fixup_bound()).data;
+    void* fixup = workspace.alloc_bytes(gguf::matrix_fixup_capacity_bytes()).data;
     void* vector_activation = nullptr;
     void* scratch           = nullptr;
     if (dequantized) {
