@@ -2025,6 +2025,36 @@ int test_template_media_contract() {
     return failures;
 }
 
+int test_image_resize_merged_token_limit() {
+    auto owned                      = resources();
+    auto config                     = nlohmann::json::parse(owned.preprocessor_config_json);
+    config["size"]["shortest_edge"] = 64 * 32 * 32;
+    owned.preprocessor_config_json  = config.dump();
+    const auto frontend = make_frontend(owned, FrontendOptions{.vision_max_merged_tokens = 64});
+
+    struct Case {
+        int width, height, merged_columns, merged_rows;
+    };
+
+    int failures = 0;
+    for (const Case c :
+         {Case{4096, 32, 64, 1}, Case{32, 4096, 1, 64}, Case{256, 256, 8, 8}, Case{96, 64, 9, 6}}) {
+        auto input          = image_text_input(block_ppm(c.width, c.height, 127), {}, "grid.ppm");
+        const auto count    = frontend.count_tokens(input);
+        const auto prepared = frontend.prepare(std::move(input));
+        const auto& data    = FrontendFactory::inspect(prepared);
+        const auto& grid    = data.vision_items.at(0).grid;
+        const auto message = "incorrect Vision grid or token count for " + std::to_string(c.width) +
+                             "x" + std::to_string(c.height);
+        failures += check(grid.width == 2 * c.merged_columns && grid.height == 2 * c.merged_rows &&
+                              data.prepare.vision_tokens ==
+                                  std::uint64_t(c.merged_columns * c.merged_rows) &&
+                              count == data.token_ids.size(),
+                          message.c_str());
+    }
+    return failures;
+}
+
 int test_image_resize_rejection_policy() {
     FrontendResources owned = resources();
     owned.preprocessor_config_json =
@@ -5250,6 +5280,7 @@ int main() {
     failures += test_direct_graft_context_cache();
     failures += test_media_token_ids_come_from_tokenizer();
     failures += test_template_media_contract();
+    failures += test_image_resize_merged_token_limit();
     failures += test_image_resize_rejection_policy();
     failures += test_explicit_leading_instruction_cache_boundary();
     failures += test_trimmed_source_cache_boundaries();

@@ -502,7 +502,8 @@ The current native processor uses 16×16 spatial patches, pairs of frames, and 2
 It consumes bytes already acquired by the CLI or server, decodes images/video frames, resizes to
 merge-aligned dimensions, normalizes RGB and packs BF16 patch rows. Each row contains
 `3 * 2 * 16 * 16 = 1536` values in the defined channel/temporal/spatial order. Images repeat their
-frame to supply the temporal pair.
+frame to supply the temporal pair. Each merged image token covers a 32×32 cell. With
+`--vision-max-merged 64`, a 4096×32 image resizes to 2048×32, one row of 64 cells.
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
 of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated
