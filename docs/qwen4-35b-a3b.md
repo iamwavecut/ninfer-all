@@ -917,7 +917,8 @@ lookup drafts or fewer equals decoding without drafts. A verification of more th
 runs other GGUF kernels than plain decoding's (the decode kernels take at most eight columns),
 whose sums can round differently: fifteen lookup drafts changed the text on 9 of 11 prompts and
 decoded no faster, as MTP chains of eight and fifteen drafts without a floor changed the text
-where seven did not. `--lookup-draft-tokens` takes up to 15 on this family.
+where seven did not. `--lookup-draft-tokens` takes up to 15 on this family. With a DFlash2 drafter,
+the target can verify one anchor and 15 lookup tokens while the drafter proposes at most seven.
 
 With host experts (`--expert-residency host`, the CPU computing a share of the cache's misses) on
 the same card and prompts, the automatic three-draft MTP decoded the copy at 243.3-245.4 tok/s and
