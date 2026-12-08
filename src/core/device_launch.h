@@ -5,7 +5,7 @@
 // this header; a translation unit that only launches kernels includes this one, so an edit of the
 // context types does not recompile it.
 
-#include "core/device_shared_memory.h"
+#include "device_shared_memory.h"
 
 #include <cuda_runtime.h>
 

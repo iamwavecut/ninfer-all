@@ -5,7 +5,7 @@
 
 #include "ggml_bridge_mmq_launch.cuh"
 #include "mmq_limits.h"
-#include "core/device_shared_memory.h"
+#include "../../../core/device_shared_memory.h"
 #include "../../common/device_route_lookup.h"
 
 #include <climits>

@@ -1,8 +1,8 @@
 #pragma once
 
 // An optional zero-workspace BF16 product for projection callers that already take cuBLAS.
-#include "ops/common/device_route_lookup.h"
-#include "ops/common/device_tier.h"
+#include "device_route_lookup.h"
+#include "device_tier.h"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
