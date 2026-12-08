@@ -10,7 +10,7 @@ COMPILER_INPUTS = {
     '.github/scripts/configure-linux-build.sh', '.github/scripts/patch-cuda12-glibc.py',
     '.github/scripts/install-linux-release-tools.sh', 'scripts/fetch-media-sources.sh',
     '.github/workflows/native-linux.yml', '.github/workflows/native-windows.yml',
-    'scripts/build-native.bat', 'scripts/build.ps1',
+    'bench/CMakeLists.txt', 'bench/inference/benchmarks.cmake',
 }
 RUNTIME_INPUTS = {
     'scripts/run.sh', 'scripts/run.bat', 'scripts/download-model.sh',
@@ -24,9 +24,11 @@ RUNTIME_INPUTS = {
 # The package jobs compile a change that reaches no CUDA unit and at most this many host units
 # themselves, in less time than the object jobs take to start from their caches.
 PACKAGE_HOST_UNITS = 40
-SOURCE_ROOTS = ('src/', 'include/', 'apps/', 'bench/', 'tools/', 'third_party/', 'cmake/')
+PRODUCT_ROOTS = ('src/', 'include/', 'apps/', 'third_party/', 'cmake/')
+SOURCE_ROOTS = (*PRODUCT_ROOTS, 'bench/inference/')
 CUDA_SOURCES = ('.cu', '.cuh', '.cu.in')
 HOST_UNITS = ('.cpp', '.cc', '.c', '.cpp.in')
+COMPILED_INPUTS = (*CUDA_SOURCES, *HOST_UNITS, '.h', '.hpp', '.inc', '.cmake', '/CMakeLists.txt')
 # Compiled into a host unit at configuration.
 HOST_DATA = {'src/runtime/engine/device_profiles.json': 'src/runtime/engine/device_profiles_builtin.cpp.in'}
 
@@ -88,17 +90,14 @@ def classify(paths):
         result['native'] |= packaged
         if path.endswith('.md'):
             continue
-        product = (path.startswith(('src/', 'include/', 'apps/', 'cmake/', 'third_party/'))
-                   or path in COMPILER_INPUTS
-                   or (path.startswith(('bench/', 'tools/')) and
-                       (path.endswith(('.cpp', '.cc', '.c', '.cu', '.cuh', '.h', '.hpp'))
-                        or path.endswith('/CMakeLists.txt'))))
-        test_source = path.startswith('tests/') and (path.endswith(('.cpp', '.cc', '.cu', '.cuh', '.h', '.hpp'))
-                                                     or path.endswith('/CMakeLists.txt'))
+        product = (path.startswith(PRODUCT_ROOTS) or path in COMPILER_INPUTS
+                   or (path.startswith('bench/inference/') and path.endswith(COMPILED_INPUTS)))
+        # CI compiles developer tools, benchmarks and test targets in addition to release products.
+        ci_source = path.startswith(('tests/', 'bench/', 'tools/')) and path.endswith(COMPILED_INPUTS)
         result['native'] |= product
         # tests/test_media_decode.cpp decodes the media fixtures.
-        result['changed'] |= product or test_source or path.startswith('tests/fixtures/media/')
-        result['host'] |= product or test_source or path == 'scripts/check-host-compile.py'
+        result['changed'] |= product or ci_source or path.startswith('tests/fixtures/media/')
+        result['host'] |= product or ci_source or path == 'scripts/check-host-compile.py'
         result['includes'] |= path.startswith(('src/', 'include/')) or path == 'scripts/check-include-boundaries.py'
         result['calculator'] |= path.startswith('docs/config-calculator')
         result['linux_scripts'] |= path.endswith('.sh') or path == '.gitattributes'

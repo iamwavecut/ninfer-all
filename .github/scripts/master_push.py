@@ -89,6 +89,8 @@ def main():
     release = classify(paths)['native'] and current_source(args.after)
     print('release=' + str(release).lower())
     print('ci=' + str(any(scopes.values())).lower())
+    # Direct Docker checks already publish the toolchain. A merged PR only tested it.
+    print('toolchain=' + str('Dockerfile' in paths and not scopes['docker']).lower())
     print('scopes=' + json.dumps(scopes, separators=(',', ':')))
 
 

@@ -107,7 +107,8 @@ Archive filenames still identify their full source through `<commit12>` and `BUI
 [Master changes](../../.github/workflows/master.yml) compares the trees before and after each push.
 It calls CI for the checks selected by direct changes. Merged PRs keep their own CI, including
 checks still running at merge time. For mixed pushes, the router checks each first-parent commit
-against the merged PRs that GitHub associates with it. A branch rewrite checks the net diff.
+against the merged PRs that GitHub associates with it. A branch rewrite checks the net diff. A merged Dockerfile change publishes the CI toolchain image
+when its stage has a new content tag.
 
 A push that changes product sources, compiler inputs or shipped files starts Native release.
 This includes launch configs, archive READMEs and scripts shipped with the binaries. A guide,
