@@ -27,8 +27,8 @@
 
 namespace ninfer::ops::detail::sm70 {
 
-// Whether the calling thread's current device runs Volta's code (the route exists only there).
-[[nodiscard]] inline bool enabled() { return current_device_volta(); }
+// Whether the calling thread's current device runs pre-Turing's (Pascal or Volta) linear routes.
+[[nodiscard]] inline bool enabled() { return current_device_pre_turing(); }
 
 // The narrowest product the route takes: 65 columns, or NINFER_SM70_CUBLAS_MIN. Decode and verify
 // batches stay below it on the formats' own kernels, whose launches CUDA graphs capture.

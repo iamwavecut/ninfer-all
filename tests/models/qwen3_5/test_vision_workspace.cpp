@@ -27,8 +27,8 @@ int run() {
     // (ops/linear/sm70) for 8,192 patches at a time and take 988 MiB for the 16K-token item. The
     // context growth check below protects the single-item lifetime bound.
     const auto workspace_ceiling = [] {
-        return ninfer::ops::current_device_volta() ? std::size_t{990} << 20
-                                                   : std::size_t{827} << 20;
+        return ninfer::ops::current_device_pre_turing() ? std::size_t{990} << 20
+                                                        : std::size_t{827} << 20;
     };
     try {
         int devices       = 0;

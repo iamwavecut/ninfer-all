@@ -324,7 +324,7 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     // Every product may carry its own input gather, so each may quantize its own activation.
     const std::size_t activations = shapes.size();
     std::size_t widest            = 0;
-    if (detail::sm70::takes(max_tokens)) {
+    if (current_device_volta() && detail::sm70::takes(max_tokens)) {
         widest = sm70_project_bytes(activations, static_cast<std::int32_t>(rows), k, max_tokens);
     }
     std::int32_t vector = gguf::kMaxTypeVectorColumns;
@@ -456,7 +456,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     const auto* xb       = static_cast<const __nv_bfloat16*>(x.data);
     auto scope           = workspace.scope();
 
-    if (detail::sm70::takes(t)) {
+    if (current_device_volta() && detail::sm70::takes(t)) {
         sm70_project(x, products, workspace, stream);
         return;
     }

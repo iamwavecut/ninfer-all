@@ -22,6 +22,7 @@
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/small_t_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_reduce_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/sm60/small_t_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/sm70/small_t_shape.h"
 
 #include <cstdint>
@@ -132,6 +133,9 @@ std::int32_t causal_small_t_launch_capacity(CausalAttentionExecutionEnvelope env
 // tier when it routes one.
 template <typename Geometry>
 int i8_partial_ctas_per_sm(std::int32_t tokens, std::int32_t window, KvCacheStorage storage) {
+#if defined(NINFER_TIER_PASCAL)
+    if (current_device_pascal()) { return tokens == 1 ? 2 : 1; }
+#endif
 #if defined(NINFER_TIER_VOLTA)
     if (current_device_volta()) {
         // Volta's kernel (int8/small_t_sm70.cuh) holds its own count, from its registers and shared
@@ -276,6 +280,16 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
         }
     }
     if (!i8_family || kCausalPackedInput<CacheInput>) {
+#if defined(NINFER_TIER_PASCAL)
+        if (current_device_pascal()) {
+            if constexpr (kCausalPackedInput<CacheInput>) {
+                throw std::invalid_argument(
+                    "causal_softmax_attention: --kv-dtype bf16p needs sm_75 or newer");
+            } else {
+                launch_small_t_bf16_sm60<Geometry, CacheInput>(partial, input);
+            }
+        } else
+#endif
 #if defined(NINFER_TIER_VOLTA)
         if (current_device_volta()) {
             if constexpr (kCausalPackedInput<CacheInput>) {

@@ -146,6 +146,12 @@ void for_each_built_tier(F&& f) {
 template <typename Geometry, typename CacheInput>
 void small_t_i8_partial_launch(std::int32_t width, KvCacheStorage storage, std::int32_t window,
                                SmallTI8Launch launch, CacheInput input) {
+#if defined(NINFER_TIER_PASCAL)
+    if (current_device_pascal()) {
+        launch_small_t_i8_sm60<Geometry, CacheInput>(launch, input);
+        return;
+    }
+#endif
 #if defined(NINFER_TIER_VOLTA)
     if (current_device_volta()) {
         // Volta's own kernel (int8/small_t_sm70.cuh) takes every INT8-family storage: the same
@@ -183,6 +189,12 @@ template <typename Geometry, typename CacheInput>
 void small_t_i8_load_modules(std::int32_t last) {
     SmallTI8Launch launch{};
     launch.load_module_only = true;
+#if defined(NINFER_TIER_PASCAL)
+    if (current_device_pascal()) {
+        launch_small_t_i8_sm60<Geometry, CacheInput>(launch, CacheInput{});
+        return;
+    }
+#endif
     const std::int32_t widest = std::min(last, kSmallTWidest<Geometry>);
     for (std::int32_t width = 1; width <= widest; ++width) {
         with_small_t_width<Geometry>(width, [&]<int TokenTile>() {

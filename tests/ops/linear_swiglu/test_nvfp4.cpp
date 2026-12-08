@@ -233,7 +233,7 @@ int main() {
         // the execution guard in run_profile now catches.
         constexpr std::array<std::int32_t, 11> kInt8Cases{1,  4,   16,  64,  128, 129, 256,
                                                           257, 384, 512, 1024};
-        {
+        if (ops::detail::unified_linear_routes_here()) {
             const UnifiedInt8Route unified;
             failures += run_profile("LinearSwiGLU NVFP4_Int8Grouped",
                                     {QType::NVFP4, 34816, 5120, 17408, 1807U,

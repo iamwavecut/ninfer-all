@@ -80,7 +80,7 @@ void run_planning() {
         // Volta card has no integer Q4 route: these widths take its own small-T route, which
         // stages nothing.)
         const std::size_t codes = static_cast<std::size_t>(width) * 5120;
-        check(ninfer::ops::current_device_volta() || verify >= prefill + codes,
+        check(ninfer::ops::current_device_pre_turing() || verify >= prefill + codes,
               "verify planning must cover the integer scratch at T=" + std::to_string(width) +
                   " (needs at least " + std::to_string(codes) + " more than prefill's " +
                   std::to_string(prefill) + ", got " + std::to_string(verify) + ")");
@@ -128,7 +128,7 @@ void run_combined_flags() {
                                   "--no-prefill-a8 --mlp-a8-decode at T=" +
                                       std::to_string(width));
 #if defined(NINFER_SM8X_COMPAT)
-        check(ninfer::ops::current_device_volta() || verify > prefill,
+        check(ninfer::ops::current_device_pre_turing() || verify > prefill,
               "verify planning must admit the decode route under --no-prefill-a8 "
               "--mlp-a8-decode at T=" +
                   std::to_string(width));

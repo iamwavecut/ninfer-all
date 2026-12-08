@@ -35,6 +35,10 @@ void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input);
 template <typename Geometry, int TokenTile, typename CacheInput>
 void launch_small_t_i8_pipelined(const SmallTI8Launch& launch, CacheInput input);
 
+// Pascal's kernel for every INT8-family coding (sm60/small_t_launch.cuh), in builds with sm_60/61.
+template <typename Geometry, typename CacheInput>
+void launch_small_t_i8_sm60(const SmallTI8Launch& launch, CacheInput input);
+
 // Volta's kernel for every INT8-family coding (int8/small_t_sm70_launch.cuh), in builds with sm_70.
 template <typename Geometry, int TokenTile, typename CacheInput>
 void launch_small_t_i8_sm70(const SmallTI8Launch& launch, CacheInput input);

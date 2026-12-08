@@ -205,8 +205,8 @@ bool small_shape(const Weight& w) {
 }
 
 std::size_t small_workspace_bytes(std::int32_t k, std::int32_t tokens) {
-    return tokens <= kSmallDirectTokens ? 0
-                                        : plane_bytes(k, tokens) + beyond_chunk_bytes(k, tokens);
+    if (current_device_pascal() || tokens <= kSmallDirectTokens) { return 0; }
+    return plane_bytes(k, tokens) + beyond_chunk_bytes(k, tokens);
 }
 
 namespace {
@@ -223,7 +223,7 @@ void require_activation(const Tensor& x) {
 
 Activation small_direct(const Tensor& x) {
     require_activation(x);
-    if (x.ne[1] > kSmallDirectTokens) {
+    if (!current_device_pascal() && x.ne[1] > kSmallDirectTokens) {
         throw std::invalid_argument("sm70 small-T: a direct activation is at most eight columns");
     }
     Activation out;
@@ -235,7 +235,7 @@ Activation small_direct(const Tensor& x) {
 
 Activation small_prepare(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
     require_activation(x);
-    if (x.ne[1] <= kSmallDirectTokens) { return small_direct(x); }
+    if (current_device_pascal() || x.ne[1] <= kSmallDirectTokens) { return small_direct(x); }
     Activation out;
     out.k      = x.ne[0];
     out.tokens = x.ne[1];

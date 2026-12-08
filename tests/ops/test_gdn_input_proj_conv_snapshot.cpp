@@ -1203,6 +1203,7 @@ int run_fp8() {
 // honest, and the two data regimes (power-of-two divisor, then 0.1) make sure FP32 rounding
 // really happens in at least one of them.
 int run_nvfp4_snapshot_two_chain_bytes() {
+    if (!ops::detail::unified_linear_routes_here()) { return 0; }
     constexpr std::int32_t kHidden           = 5120;
     constexpr std::int32_t kValueRows        = 6144;
     constexpr std::int32_t kZRows            = 6144;
