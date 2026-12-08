@@ -11,3 +11,8 @@ ninfer_add_test(ninfer_hy4_flash_prompt_staging_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_staging_real.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_hy4_flash_prompt_staging_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_hy4_flash_cached_experts_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cached_experts_real.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_hy4_flash_cached_experts_real_test PROPERTIES SKIP_RETURN_CODE 77)
