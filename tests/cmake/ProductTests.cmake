@@ -82,7 +82,7 @@ ninfer_add_test(ninfer_rerank_test
 
 ninfer_add_test(ninfer_systemone_transport_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone_transport.cpp"
-  LIBRARIES ninfer::httplib Threads::Threads)
+  LIBRARIES ninfer_serve ${NINFER_SYSTEMONE_ZSTD_TARGET} Threads::Threads)
 
 ninfer_add_test(ninfer_systemone_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_systemone.cpp"
