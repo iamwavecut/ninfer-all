@@ -673,6 +673,15 @@ and now:
 | two A40s, `--tensor-parallel` | none | 144.2 / 144.2 | 159.7 / 159.7 |
 |  | DFlash2 | 291.8 / 211.0 | 344.7 / 261.0 |
 
+HC8 on one 24 GB card, 14 prompts of 400 greedy tokens, two passes of each build in turn:
+
+| Card | Drafts | Before | Now |
+|---|---|---:|---:|
+| RTX 3090 | none | 142.4, 147.3 | 155.3, 162.4 |
+|  | automatic MTP | 198.8, 202.3 | 219.7, 226.8 |
+| RTX 4090 | none | 236.0, 235.9 | 250.3, 249.5 |
+|  | automatic MTP | 332.1, 332.5 | 346.4, 348.0 |
+
 The text is not the earlier build's, because the sums add up in another order; on these cards it is
 the same with and without drafts. An RTX 5090 keeps its expert kernels and its answers: over 14
 prompts of 400 greedy tokens it decoded at 430.8 tok/s before and 431.4 now without drafts, and at
@@ -849,7 +858,7 @@ decoding, and other block shapes (more resident blocks took up to 130 µs at eig
 Qwen3.8-Flash-Next's Coder IQ1_M with host experts on the RTX 4090 (14 prompts of 200 greedy tokens,
 the same answers in both builds, alternating passes, 2026-12-08) went from 136.3-136.7 to 139.0-139.2
 tok/s with automatic drafting and every missed expert copied to the GPU (`--expert-dma-share 1`),
-from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 96.8-96.9 without
+from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 96.7-96.9 without
 drafts. Two earlier passes with the measured share, while other tenants loaded the host's CPU, gave
 135.3 and 136.4 after the change against 144.1 and 145.9 before; later passes did not repeat them.
 
