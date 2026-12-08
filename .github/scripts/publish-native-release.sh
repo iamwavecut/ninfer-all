@@ -44,8 +44,8 @@ for filename in sys.argv[1:]:
 if listed != {p.name for pattern in ('*.7z.*', '*.tar.gz.*') for p in pathlib.Path('.').glob(pattern)}:
     raise SystemExit('Archive volumes differ from the checksum manifests')
 PY
-head="$(gh api "repos/$repo/commits/master" --jq .sha)"
-if [[ "$head" != "$GITHUB_SHA" ]]; then
+current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
+if [[ "$current" != true ]]; then
   echo 'Source was superseded on master; packages remain in Actions artifacts.'
   exit 0
 fi
@@ -99,8 +99,8 @@ for path in paths:
     if asset.get('digest') != digest or asset['size'] != path.stat().st_size:
         raise SystemExit(f'Remote asset verification failed: {path}')
 PY
-head="$(gh api "repos/$repo/commits/master" --jq .sha)"
-if [[ "$head" != "$GITHUB_SHA" ]]; then
+current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
+if [[ "$current" != true ]]; then
   echo "Source was superseded during upload; $tag remains a draft."
   exit 0
 fi

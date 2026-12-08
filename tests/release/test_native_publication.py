@@ -7,9 +7,10 @@ import subprocess
 import tempfile
 import unittest
 
+from publication_history import publication_history
+
 SCRIPT = Path(__file__).resolve().parents[2] / '.github/scripts/publish-native-release.sh'
 NOTES = SCRIPT.with_name('render-native-release-notes.py')
-SHA = 'a' * 40
 VARIANTS = tuple(f'{os}-x64-{cuda}' for os in ('windows', 'linux')
                  for cuda in ('cuda12.9-sm70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
 
@@ -30,7 +31,7 @@ if args[0] == 'api':
     if route.endswith('/commits/master'):
         calls = pathlib.Path(os.environ['GH_CALLS']).read_text()
         stale = mode == 'superseded' or (mode == 'superseded-upload' and '"upload"' in calls)
-        print('b' * 40 if stale else os.environ['GITHUB_SHA'])
+        print(os.environ['NEW_SOURCE'] if stale else os.environ['DOCS_HEAD'] if mode == 'docs' else os.environ['GITHUB_SHA'])
     elif route.endswith('/git/matching-refs/tags/'):
         print(json.dumps([[dict(ref='refs/tags/' + os.environ['NINFER_VERSION'])]] if mode == 'taken' else [[]]))
     elif route.endswith('/releases') and '--method' in args:
@@ -68,6 +69,7 @@ class NativePublicationTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.sha, docs, newer = publication_history(self.root)
         self.dist = self.root / 'dist'
         self.dist.mkdir()
         bindir = self.root / 'bin'
@@ -77,11 +79,11 @@ class NativePublicationTest(unittest.TestCase):
         self.calls = self.root / 'calls.jsonl'
         self.notes = self.root / 'notes.md'
         self.env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}',
-                        GITHUB_SHA=SHA, GITHUB_REPOSITORY='test/ninfer',
+                        GITHUB_SHA=self.sha, DOCS_HEAD=docs, NEW_SOURCE=newer, GITHUB_REPOSITORY='test/ninfer',
                         GITHUB_REF='refs/heads/master', GH_CALLS=str(self.calls), GH_NOTES=str(self.notes),
                         NINFER_VERSION='2026-10-23.1')
         for variant in VARIANTS:
-            stem = f'ninfer-{variant}-{SHA[:12]}'
+            stem = f'ninfer-{variant}-{self.sha[:12]}'
             extension = '7z' if variant.startswith('windows-') else 'tar.gz'
             volume = self.dist / f'{stem}.{extension}.001'
             volume.write_bytes(b'archive fixture ' + variant.encode())
@@ -118,6 +120,10 @@ class NativePublicationTest(unittest.TestCase):
         calls = self.run_publish('superseded')
         self.assertFalse(any(c[0] == 'release' for c in calls))
 
+    def test_later_guide_allows_publication_of_built_revision(self):
+        calls = self.run_publish('docs')
+        self.assertTrue(any(c[:2] == ['release', 'edit'] and '--latest' in c for c in calls))
+
     def test_api_failure_does_not_create_release(self):
         calls = self.run_publish('api-failure', success=False)
         self.assertFalse(any(c[0] == 'release' for c in calls))
@@ -152,7 +158,7 @@ class NativePublicationTest(unittest.TestCase):
         self.assertEqual(self.run_publish(success=False), [])
 
     def test_notes_list_every_package_and_its_actual_volumes(self):
-        stem = f'ninfer-linux-x64-cuda12.9-13.4-{SHA[:12]}'
+        stem = f'ninfer-linux-x64-cuda12.9-13.4-{self.sha[:12]}'
         part = self.dist / f'{stem}.tar.gz.002'
         part.write_bytes(b'second volume')
         manifest = self.dist / f'SHA256SUMS-{stem}.txt'
@@ -165,7 +171,7 @@ class NativePublicationTest(unittest.TestCase):
         tag = Path(str(self.notes) + '.created').read_text()
         self.assertEqual(tag, '2026-10-23.1')
         for variant in VARIANTS:
-            name = f'ninfer-{variant}-{SHA[:12]}'
+            name = f'ninfer-{variant}-{self.sha[:12]}'
             extension = '7z' if variant.startswith('windows-') else 'tar.gz'
             self.assertIn(f'[{name}.{extension}.001](https://github.com/test/ninfer/releases/download/{tag}/{name}.{extension}.001)', notes)
             self.assertIn(f'[SHA256SUMS-{name}.txt]', notes)
@@ -194,7 +200,7 @@ class NativePublicationTest(unittest.TestCase):
         metadata = self.root / 'release.json'
         metadata.write_text(json.dumps({'assets': assets}))
         result = subprocess.run(['python3.11', str(NOTES), '--dist', str(self.dist),
-                                 '--repository', 'test/ninfer', '--revision', SHA, '--tag', '2026-10-23.1',
+                                 '--repository', 'test/ninfer', '--revision', self.sha, '--tag', '2026-10-23.1',
                                  '--assets-json', str(metadata), '--output', str(self.notes)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -205,7 +211,7 @@ class NativePublicationTest(unittest.TestCase):
         metadata = self.root / 'release.json'
         metadata.write_text(json.dumps({'assets': []}))
         result = subprocess.run(['python3.11', str(NOTES), '--dist', str(self.dist),
-                                 '--repository', 'test/ninfer', '--revision', SHA, '--tag', '2026-10-23.1',
+                                 '--repository', 'test/ninfer', '--revision', self.sha, '--tag', '2026-10-23.1',
                                  '--assets-json', str(metadata), '--output', str(self.notes)],
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
@@ -215,7 +221,7 @@ class NativePublicationTest(unittest.TestCase):
         metadata = self.root / 'release.json'
         metadata.write_text(json.dumps({'assets': [dict(name=p.name, size=0) for p in self.dist.iterdir()]}))
         result = subprocess.run(['python3.11', str(NOTES), '--dist', str(self.dist),
-                                 '--repository', 'test/ninfer', '--revision', SHA, '--tag', '2026-10-23.1',
+                                 '--repository', 'test/ninfer', '--revision', self.sha, '--tag', '2026-10-23.1',
                                  '--assets-json', str(metadata), '--output', str(self.notes)],
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)

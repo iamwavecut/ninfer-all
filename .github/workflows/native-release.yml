@@ -1,8 +1,7 @@
 name: Native release
 
 on:
-  push:
-    branches: [master]
+  workflow_call:
   workflow_dispatch:
     inputs:
       publish:
@@ -28,7 +27,7 @@ on:
 permissions:
   contents: read
 
-# A newer commit cancels the running build of its branch: building a superseded revision wastes
+# A newer admitted release cancels the running build of its branch: building a superseded revision wastes
 # runners. The cancelled object jobs save what they compiled (and their periodic checkpoints keep
 # the rest), so the newer run starts from those objects; only units in flight compile again.
 # Master compares with the published release, so a cancelled build hides no source change.
@@ -42,9 +41,7 @@ jobs:
     name: Native inputs changed
     runs-on: ubuntu-24.04
     outputs:
-      native: ${{ steps.compare.outputs.native }}
       objects: ${{ steps.compare.outputs.objects }}
-      release_tools: ${{ steps.compare.outputs.release_tools }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,12 +56,10 @@ jobs:
 
   checks:
     needs: changes
-    if: needs.changes.outputs.native == 'true' || needs.changes.outputs.release_tools == 'true'
     uses: ./.github/workflows/build-workflow-checks.yml
 
   validate:
     needs: [changes, checks]
-    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Listing draft releases, whose tags reserve daily numbers, needs write access.
@@ -116,7 +111,7 @@ jobs:
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
   # A change that reaches no CUDA unit and few host units needs no object jobs: the package jobs
-  # compile it over the last build's cache (change-scopes.py, needs_object_jobs).
+  # compile it over the last build's cache (change_scopes.py, needs_object_jobs).
   windows-objects:
     needs: [changes, validate]
     if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
@@ -219,7 +214,7 @@ jobs:
       archs: ${{ matrix.archs }}
       runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
       jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
-      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'full' || 'package' }}
+      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.changes.outputs.objects == 'true' && 'full' || 'package' }}
       shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets: inherit

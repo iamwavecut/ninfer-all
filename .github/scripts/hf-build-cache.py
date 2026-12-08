@@ -376,19 +376,22 @@ def require_cache_writer(family, ref):
     for the branch it builds: master, a ci/ branch, or a pull request's head branch. A pull request
     from a fork receives no bucket credential."""
     workflow = os.environ.get('GITHUB_WORKFLOW_REF', '').split('@')[0]
-    if workflow == 'iamwavecut/ninfer-all/.github/workflows/ci.yml':
+    job = os.environ.get('GITHUB_JOB')
+    master_push = (os.environ.get('GITHUB_WORKFLOW_REF') ==
+                   'iamwavecut/ninfer-all/.github/workflows/master.yml@refs/heads/master'
+                   and os.environ.get('GITHUB_EVENT_NAME') == 'push' and os.environ.get('GITHUB_REF') == MASTER)
+    if workflow == 'iamwavecut/ninfer-all/.github/workflows/ci.yml' or (master_push and job == 'cuda'):
         if (ref != ci_target_ref() or os.environ.get('GITHUB_JOB') != 'cuda' or
                 not family.startswith('ci-linux-cuda-') or
                 not os.environ.get('GITHUB_RUN_ID', '').isdecimal()):
             raise ValueError("CI may save only its own family for the branch it builds")
         return
     bootstrap = workflow == 'iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml'
-    if ((workflow != 'iamwavecut/ninfer-all/.github/workflows/native-release.yml' and not bootstrap) or
+    if ((workflow != 'iamwavecut/ninfer-all/.github/workflows/native-release.yml' and not master_push and not bootstrap) or
             os.environ.get('GITHUB_EVENT_NAME') not in ('push', 'workflow_dispatch') or
             not ref.startswith('refs/heads/') or ref != os.environ.get('GITHUB_REF') or
             not os.environ.get('GITHUB_RUN_ID', '').isdecimal()):
         raise ValueError('Only a native artifact build may save shared caches')
-    job = os.environ.get('GITHUB_JOB')
     if bootstrap and (job != 'linux' or not family.startswith('native-linux-cuda-') or
                       not family.endswith('-shared-v1')):
         raise ValueError('Bootstrap may write only the shared Linux artifact cache')

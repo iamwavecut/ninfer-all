@@ -1,5 +1,6 @@
 """Check build admission with Git history and isolated registry/API responses."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location('change_scopes', ROOT / '.github/scripts/change-scopes.py')
+SPEC = importlib.util.spec_from_file_location('change_scopes', ROOT / '.github/scripts/change_scopes.py')
 SCOPES = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SCOPES)
 
@@ -21,7 +22,7 @@ class ChangeScopesTest(unittest.TestCase):
         result = SCOPES.classify(['.github/scripts/render-native-release-notes.py',
                                   '.github/scripts/publish-native-release.sh',
                                   '.github/workflows/native-release.yml',
-                                  '.github/scripts/change-scopes.py', 'tests/release/test_native_publication.py'])
+                                  '.github/scripts/change_scopes.py', 'tests/release/test_native_publication.py'])
         for scope in ['changed', 'native', 'docker']:
             self.assertFalse(result[scope])
         self.assertTrue(result['release_tools'])
@@ -30,11 +31,20 @@ class ChangeScopesTest(unittest.TestCase):
         for path in ['src/ops/foo.cu', 'include/ninfer/engine.h', 'apps/launcher/main.cpp',
                      'third_party/ggml/a.cpp', 'cmake/NinferRuntime.cmake', 'CMakePresets.json',
                      '.github/scripts/configure-linux-build.sh', '.github/workflows/native-linux.yml',
-                     'scripts/fetch-media-sources.sh', 'cmake/MediaSources.cmake', 'bench/ops/foo.cu']:
+                     'scripts/fetch-media-sources.sh', 'cmake/MediaSources.cmake', 'bench/inference/ninfer_bench.cpp', 'bench/inference/benchmarks.cmake']:
             with self.subTest(path=path):
                 result = SCOPES.classify([path])
                 self.assertTrue(result['native'])
                 self.assertTrue(result['changed'])
+
+    def test_shipped_files_select_packaging_without_object_jobs(self):
+        for path in ['docs/release-archive-linux.md', 'docs/release-archive-windows.md', 'LICENSE',
+                     'configs/model.json', 'scripts/nvidia-application-profile.json', 'scripts/package-release.sh']:
+            with self.subTest(path=path):
+                scopes = SCOPES.classify([path])
+                self.assertTrue(scopes['native'])
+                self.assertFalse(scopes['changed'])
+                self.assertFalse(SCOPES.needs_object_jobs([path], []))
 
     def test_object_jobs_follow_the_include_graph(self):
         includes = [('src/ops/a/kernel.cu', 'ops/a/kernel.cuh'), ('src/ops/a/kernel.cuh', '../common/shape.h'),
@@ -61,11 +71,15 @@ class ChangeScopesTest(unittest.TestCase):
         self.assertFalse(SCOPES.needs_object_jobs(['apps/launcher/selection.h'], includes))
 
     def test_tests_and_python_tools_do_not_repackage_native(self):
-        for path in ['tests/test_sampling.cpp', 'tests/fixtures/media/vp9.mkv']:
+        for path in ['tests/test_sampling.cpp', 'tests/fixtures/media/vp9.mkv', 'tests/cmake/CoreTests.cmake',
+                     'bench/ops/kernel_bench.cu', 'tools/tp_probe.cu']:
             with self.subTest(path=path):
                 result = SCOPES.classify([path])
                 self.assertTrue(result['changed'])
                 self.assertFalse(result['native'])
+        for path in ['scripts/build-native.bat', 'scripts/build.ps1']:
+            self.assertFalse(SCOPES.classify([path])['native'])
+        self.assertFalse(SCOPES.needs_object_jobs(['configs/model.json', 'bench/ops/kernel_bench.cu'], []))
         result = SCOPES.classify(['tools/convert/foo.py', 'tests/convert/test_foo.py'])
         self.assertTrue(result['python'])
         self.assertFalse(result['changed'])
@@ -93,10 +107,24 @@ class BuildInputsTest(unittest.TestCase):
         self.base = self.git('rev-parse', 'HEAD').strip()
         bindir = self.root / 'bin'
         bindir.mkdir()
-        for name in ['docker', 'gh']:
-            path = bindir / name
-            path.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_BASE"\n')
-            path.chmod(0o755)
+        gh = bindir / 'gh'
+        gh.write_text('''#!/usr/bin/env python3.11
+import json, os, sys
+route = next(arg for arg in sys.argv if arg.startswith("repos/"))
+if "/pulls?" in route:
+    sha = route.split("/")[-2]
+    tip = json.loads(os.environ.get("TEST_PRS", "{}")).get(sha)
+    print(json.dumps([[dict(merge_commit_sha=tip, merged_at="now",
+          base=dict(ref="master", repo=dict(full_name="test/ninfer")))]] if tip else [[]]))
+elif route.endswith("/commits/master"):
+    print(os.environ["TEST_HEAD"])
+elif route.endswith("/releases/latest"):
+    print(os.environ["TEST_BASE"])
+else:
+    raise SystemExit("Unexpected API call: " + route)
+''')
+        gh.chmod(0o755)
+        self.git('remote', 'add', 'origin', str(self.root))
         self.env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', TEST_BASE=self.base,
                         GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/master', GITHUB_REPOSITORY='test/ninfer')
 
@@ -109,6 +137,7 @@ class BuildInputsTest(unittest.TestCase):
         file.write_text('changed\n')
         self.git('add', path)
         self.git('commit', '-qm', path)
+        return self.git('rev-parse', 'HEAD').strip()
 
     def scopes(self, native=False):
         p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh'), *(['--native'] if native else [])],
@@ -120,21 +149,54 @@ class BuildInputsTest(unittest.TestCase):
         self.git('commit', '--allow-empty', '-qm', 'empty')
         self.env.update(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/1/merge')
         self.assertEqual(set(self.scopes().values()), {'false'})
-        self.commit('docs/guide.md')
-        self.env.update(GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/master')
-        for native in [False, True]:
-            self.assertEqual(set(self.scopes(native).values()), {'false'})
 
-    def test_unpublished_source_survives_a_later_documentation_push(self):
-        self.commit('src/engine.cpp')
-        built = self.git('rev-parse', 'HEAD').strip()
-        self.commit('README.md')
-        for native in [False, True]:
-            self.assertEqual(self.scopes(native)['changed'], 'true')
-        self.env['TEST_BASE'] = built
-        for native in [False, True]:
-            self.assertEqual(self.scopes(native)['native'], 'false')
-            self.assertEqual(self.scopes(native)['changed'], 'false')
+    def route(self, before, after, prs=None, head=None):
+        env = self.env | dict(TEST_PRS=json.dumps(prs or {}), TEST_HEAD=head or after)
+        run = subprocess.run(['python3.11', str(ROOT / '.github/scripts/master_push.py'),
+                              'route', before, after], cwd=self.root, env=env, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = dict(line.split('=', 1) for line in run.stdout.splitlines())
+        return result['ci'] == 'true', result['release'] == 'true', json.loads(result['scopes'])
+
+    def test_guide_during_code_build_does_not_replace_it(self):
+        code = self.commit('src/kernel.cu')
+        guide = self.commit('docs/guide.md')
+        self.assertEqual(self.route(self.base, code, {code: code}, head=guide)[:2], (False, True))
+        self.assertEqual(self.route(code, guide)[:2], (False, False))
+        config = self.commit('configs/model.json')
+        self.assertEqual(self.route(self.base, code, {code: code}, head=config)[:2], (False, False))
+        self.assertTrue(self.route(guide, config)[1])
+        self.assertEqual(self.scopes(native=True)['objects'], 'true')
+        self.env['TEST_BASE'] = code
+        self.assertEqual(self.scopes(native=True)['objects'], 'false')
+
+    def test_direct_and_rebased_pr_in_one_push(self):
+        direct = self.commit('tools/convert/model.py')
+        first = self.commit('src/kernel.cu')
+        last = self.commit('src/engine.cpp')
+        associations = {first: last, last: last}
+        ci, release, scopes = self.route(self.base, last, associations)
+        self.assertTrue(ci and release and scopes['python'])
+        self.assertFalse(scopes['changed'])
+        self.assertEqual(self.route(direct, last, associations)[:2], (False, True))
+        doc = self.commit('README.md')
+        ci, release, scopes = self.route(direct, doc)  # direct multi-commit push ending in a guide
+        self.assertTrue(ci and release and scopes['changed'])
+
+    def test_merge_and_squash_get_no_second_ci(self):
+        self.git('checkout', '-qb', 'feature')
+        self.commit('tests/ops/test.cpp')
+        self.git('checkout', '-q', '--detach', self.base)
+        self.git('merge', '--no-ff', '-qm', 'custom subject', 'feature')
+        merge = self.git('rev-parse', 'HEAD').strip()
+        self.assertEqual(self.route(self.base, merge, {merge: merge})[:2], (False, False))
+        self.git('checkout', '-q', '--detach', self.base)
+        self.git('merge', '--squash', 'feature')
+        self.git('commit', '-qm', 'custom subject')
+        squash = self.git('rev-parse', 'HEAD').strip()
+        self.assertEqual(self.route(self.base, squash, {squash: squash})[:2], (False, False))
+        self.assertEqual(self.route(self.base, squash)[:2], (True, False))
+        self.assertEqual(self.route(squash, self.base)[:2], (True, False))
 
     def test_manual_dispatch_forces_all_and_missing_base_does_not_build(self):
         self.env['GITHUB_EVENT_NAME'] = 'workflow_dispatch'
