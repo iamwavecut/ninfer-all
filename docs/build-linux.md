@@ -104,7 +104,7 @@ Then install the host compiler and build tools:
 sudo apt-get update
 sudo apt-get install --yes \
   build-essential gcc-13 g++-13 cmake ninja-build pkg-config \
-  meson nasm zlib1g-dev
+  meson nasm zlib1g-dev libzstd-dev
 ```
 
 The build compiles FFmpeg and dav1d (its AV1 decoder) from their release archives and links them
