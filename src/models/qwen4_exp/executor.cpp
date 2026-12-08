@@ -30,6 +30,7 @@
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/cast.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
 #include "ninfer/ops/embedding.h"
@@ -1252,6 +1253,9 @@ struct Executor::Impl {
     std::optional<DFlash2Operands> dflash2_operands;
     MaskedDrafter drafter;
     Projection dflash2_head;
+    std::vector<Projection> dflash2_rank_heads;
+    std::int32_t dflash2_head_columns      = 0;
+    static constexpr int kDFlashCandidates = 16;
     std::unique_ptr<DraftMentions> mentions; // beside a proposal head's rows
     // The rows of the head DFlash2's drafts take and, for the proposal head, the token of each.
     std::int32_t dflash2_head_rows       = 0;
@@ -1375,8 +1379,7 @@ struct Executor::Impl {
     // The columns rank 0's whole head projects at once (run_whole_head): the most, halving from
     // max_logit_rows, that fit in the workspace rank 0 needs anyway, and at least head_columns.
     std::int32_t whole_columns = 0;
-    // The MTP block's read of its stack, from rank 0 to each rank after the first, whose rows of
-    // the head a draft projects too (run_divided_mtp_head).
+    // Rank zero sends the MTP or DFlash2 draft columns to the other vocabulary shards.
     std::vector<StageLink> draft_links;
 
     // Host-resident experts, wide calls: a layer's routed experts that the cache does not hold are
@@ -2352,12 +2355,36 @@ struct Executor::Impl {
             add_mentions(dflash2_head_rows, dflash2_head_ids);
         } else {
             dflash2_head_rows = static_cast<std::int32_t>(config.vocab_size);
-            dflash2_head      = make_projection(
-                std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+            if (tensor()) {
+                const auto& shares = model.weights().head_shares;
+                for (std::size_t r = 0; r < device.size(); ++r) {
+                    RankBinding rank(device, r);
+                    dflash2_rank_heads.push_back(make_projection(
+                        std::vector{model.input(shares[r], "dflash2/final_hidden")}));
+                }
+                dflash2_head_columns =
+                    std::min(head_columns,
+                             static_cast<std::int32_t>((verify_width - 1) * options.sequences));
+            } else {
+                dflash2_head = make_projection(
+                    std::vector{model.input(model.weights().output_head, "dflash2/final_hidden")});
+            }
         }
         assign_taps(c.target_layer_ids);
         tap_reads        = c.dflash2->feature == qwen3_5::DFlash2Config::Feature::AttentionRead;
         dflash2_operands = std::move(p);
+    }
+
+    // Shard-local logits and projection or selection scratch, alongside the exchanged candidates
+    // and (on a receiving rank) the drafter's final hidden columns.
+    [[nodiscard]] std::size_t dflash2_shard_workspace(std::size_t r) const {
+        const auto cols  = dflash2_head_columns;
+        const auto lists = r == 0 ? device.size() : std::size_t(1);
+        return round_up(lists * kDFlashCandidates * cols * sizeof(std::int64_t)) +
+               round_up(head_rows(r) * cols * 2) +
+               (r == 0 ? 0 : round_up(std::uint64_t(config.hidden_size) * cols * 2)) +
+               std::max(projection_workspace(dflash2_rank_heads[r], cols),
+                        ops::candidate_topk_workspace_capacity_bytes(cols));
     }
 
     // The standalone DSpine drafter's head (the text's own use of the whole head on the head
@@ -2790,16 +2817,24 @@ struct Executor::Impl {
                  dspine::Drafter::prepare_workspace_bytes(
                      spine, DType::BF16, s, w, projection_workspace(dflash2_head, prepare))});
         }
+        if (dflash2_head_columns && rank > 0) {
+            bytes = std::max(bytes, dflash2_shard_workspace(rank));
+        }
         if (dflash2_operands && rank == model.head_rank()) {
-            const auto masks = static_cast<std::int32_t>(options.draft_tokens * options.sequences);
-            bytes = std::max(bytes,
-                             DFlash2Drafter::workspace_bytes(
-                                 *dflash2_operands, *model.dflash2_config(), config.hidden_size,
-                                 static_cast<std::uint32_t>(dflash2_head_rows),
-                                 static_cast<std::int32_t>(options.sequences),
-                                 static_cast<std::int32_t>(verify_width),
-                                 static_cast<std::int32_t>(planned_feature_columns()),
-                                 options.max_context, draft_logits_workspace(dflash2_head, masks)));
+            const auto masks = static_cast<std::int32_t>((verify_width - 1) * options.sequences);
+            const auto selection =
+                dflash2_head_columns
+                    ? dflash2_shard_workspace(rank)
+                    : round_up(std::uint64_t(dflash2_head_rows) * masks * 2) +
+                          std::max(draft_logits_workspace(dflash2_head, masks),
+                                   ops::candidate_topk_workspace_capacity_bytes(masks));
+            bytes =
+                std::max(bytes, DFlash2Drafter::workspace_bytes(
+                                    *dflash2_operands, *model.dflash2_config(), config.hidden_size,
+                                    static_cast<std::int32_t>(options.sequences),
+                                    static_cast<std::int32_t>(verify_width),
+                                    static_cast<std::int32_t>(planned_feature_columns()),
+                                    options.max_context, selection));
             if (tap_reads) {
                 // A tap's attention read of its feature columns and their mixed input
                 // (capture_tap).
@@ -3015,12 +3050,16 @@ struct Executor::Impl {
         for (std::size_t r = 1; r < device.size(); ++r) {
             head_links.emplace_back(
                 device, r, 0,
-                StageLinkOptions{.slot_bytes = head_rows(r) * std::size_t(head_columns) * 2});
-            if (mtp) {
+                StageLinkOptions{.slot_bytes = std::max<std::size_t>(
+                                     head_rows(r) * std::size_t(head_columns) * 2,
+                                     std::size_t(dflash2_head_columns) * kDFlashCandidates *
+                                         sizeof(std::int64_t))});
+            if (mtp || dflash2_head_columns) {
                 draft_links.emplace_back(
                     device, 0, r,
-                    StageLinkOptions{.slot_bytes =
-                                         std::size_t(config.hidden_size) * options.sequences * 2});
+                    StageLinkOptions{.slot_bytes = std::size_t(config.hidden_size) * 2 *
+                                                   (mtp ? options.sequences
+                                                        : std::uint32_t(dflash2_head_columns))});
             }
         }
     }
@@ -3643,12 +3682,21 @@ struct Executor::Impl {
             drafter = MaskedDrafter(std::move(spine), std::move(views));
             memory.ranks[head].state_bytes += dspine_table.bytes;
         } else {
+            DFlash2Head draft_head;
+            draft_head.rows = dflash2_head_rows;
+            draft_head.ids  = dflash2_head_ids;
+            if (dflash2_head_columns) {
+                draft_head.select_shards = [this](const Tensor& hidden, Tensor& ids, Tensor& scores,
+                                                  WorkspaceArena& ws, cudaStream_t stream) {
+                    select_dflash2_shards(hidden, ids, scores, ws, stream);
+                };
+            } else {
+                draft_head.project = head_projection;
+            }
             drafter = MaskedDrafter(std::make_unique<DFlash2Drafter>(
                 std::move(*dflash2_operands), *model.dflash2_config(), config.hidden_size,
                 config.vocab_size, domain, std::move(views), options.max_context,
-                DFlash2Head{.project = head_projection,
-                            .rows    = dflash2_head_rows,
-                            .ids     = dflash2_head_ids}));
+                std::move(draft_head)));
             dflash2_operands.reset();
         }
         memory.ranks[head].state_bytes += ring_backing.bytes;
@@ -9546,6 +9594,66 @@ struct Executor::Impl {
             on(0, [&](RankState& rank) {
                 CUDA_CHECK(cudaStreamWaitEvent(rank.stream, ranks[r].join, 0));
             });
+        }
+    }
+
+    // Each rank projects the drafter's final hidden columns through its own vocabulary rows.
+    // Rank zero merges the sixteen best represented scores and global token ids per rank.
+    void select_dflash2_shards(const Tensor& hidden, Tensor& ids, Tensor& scores,
+                               WorkspaceArena& work, cudaStream_t stream) {
+        const int h = hidden.ne[0], columns = hidden.ne[1];
+        const int nr      = static_cast<int>(device.size());
+        const auto select = [&](int r, const Tensor& input, Tensor& list, WorkspaceArena& ws,
+                                cudaStream_t local) {
+            auto temp       = ws.scope();
+            const int rows  = static_cast<int>(head_rows(r));
+            const int begin = static_cast<int>(model.weights().head_rows[r]);
+            Tensor logits   = ws.alloc(DType::BF16, {rows, input.ne[1]});
+            project(dflash2_rank_heads[r], input, logits, ws, local);
+            ops::candidate_topk_shard(logits, begin, std::clamp(domain - begin, 0, rows), list, ws,
+                                      local);
+        };
+        CUDA_CHECK(cudaEventRecord(ranks[0].fork, stream));
+        for (int r = 1; r < nr; ++r) {
+            RankBinding bind(device, r);
+            CUDA_CHECK(cudaStreamWaitEvent(ranks[r].stream, ranks[0].fork, 0));
+        }
+        std::size_t slot = 0;
+        for (int c = 0; c < columns; c += dflash2_head_columns, slot ^= 1U) {
+            auto temp       = work.scope();
+            const int count = std::min(columns - c, dflash2_head_columns);
+            Tensor input(static_cast<std::uint16_t*>(hidden.data) + std::int64_t(c) * h,
+                         DType::BF16, {h, count});
+            Tensor lists = work.alloc(DType::I64, {kDFlashCandidates, count, nr});
+            for (int r = 1; r < nr; ++r) {
+                draft_links[r - 1].send(input.data, input.bytes(), slot, stream);
+                RankBinding bind(device, r);
+                RankState& rank = ranks[r];
+                auto scratch    = rank.workspace->scope();
+                Tensor copy     = rank.workspace->alloc(DType::BF16, {h, count});
+                Tensor list     = rank.workspace->alloc(DType::I64, {kDFlashCandidates, count});
+                draft_links[r - 1].recv(copy.data, copy.bytes(), slot, rank.stream);
+                select(r, copy, list, *rank.workspace, rank.stream);
+                head_links[r - 1].send(list.data, list.bytes(), slot, rank.stream);
+            }
+            Tensor own(lists.data, DType::I64, {kDFlashCandidates, count});
+            select(0, input, own, work, stream);
+            for (int r = 1; r < nr; ++r) {
+                auto* out = static_cast<std::byte*>(lists.data) + r * own.bytes();
+                head_links[r - 1].recv(out, own.bytes(), slot, stream);
+            }
+            const auto offset = std::int64_t(c) * kDFlashCandidates;
+            Tensor id(static_cast<int*>(ids.data) + offset, DType::I32, {kDFlashCandidates, count});
+            Tensor score(static_cast<float*>(scores.data) + offset, DType::FP32,
+                         {kDFlashCandidates, count});
+            ops::candidate_topk_merge(lists, id, score, stream);
+        }
+        for (int r = 1; r < nr; ++r) {
+            {
+                RankBinding bind(device, r);
+                CUDA_CHECK(cudaEventRecord(ranks[r].join, ranks[r].stream));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ranks[r].join, 0));
         }
     }
 
