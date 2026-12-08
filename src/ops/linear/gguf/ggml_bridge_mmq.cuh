@@ -149,15 +149,17 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
     int device = 0;
     check(cudaGetDevice(&device), "device");
     std::call_once(raised[device & 15], [&] {
-        check(cudaFuncSetAttribute(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(launch.shared)),
-              "matrix shared memory");
-        if constexpr (!std::is_same_v<Dst, float>) {
-            check(cudaFuncSetAttribute(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>,
+        if (launch.shared > 48 * 1024) {
+            check(cudaFuncSetAttribute(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        static_cast<int>(launch.shared)),
-                  "matrix partial shared memory");
+                  "matrix shared memory");
+            if constexpr (!std::is_same_v<Dst, float>) {
+                check(cudaFuncSetAttribute(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(launch.shared)),
+                      "matrix partial shared memory");
+            }
         }
     });
     const uint3 blocks_fd   = init_fastdiv_values(k / qk);
@@ -371,10 +373,12 @@ void launch_moe_matrix(const MatrixLaunch& launch, const void* const* experts, i
     int device = 0;
     check(cudaGetDevice(&device), "device");
     std::call_once(raised[device & 15], [&] {
-        check(cudaFuncSetAttribute(moe_mul_mat_q<type, J, async, prec>,
-                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(launch.shared)),
-              "moe matrix shared memory");
+        if (launch.shared > 48 * 1024) {
+            check(cudaFuncSetAttribute(moe_mul_mat_q<type, J, async, prec>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(launch.shared)),
+                  "moe matrix shared memory");
+        }
     });
     constexpr int qk    = ggml_cuda_type_traits<type>::qk;
     constexpr int width = J == 16 ? 0 : J == 32 ? 1 : J == 64 ? 2 : 3;

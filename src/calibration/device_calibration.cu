@@ -2447,9 +2447,9 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     profile.multiprocessors = properties.multiProcessorCount;
     profile.origin          = "calibration";
     Timer timer(options);
-    // The families outside a Volta card's catalog (calibration/route_catalog.cpp) steer routes it
-    // never takes.
-    const bool projections = !ops::current_device_volta();
+    // The families outside a pre-Turing card's catalog (calibration/route_catalog.cpp) steer
+    // routes it never takes.
+    const bool projections = !ops::current_device_pre_turing();
     const bool gguf_only   = options.only.rfind("gguf_", 0) == 0;
     const bool attention   = projections && options.attention && !gguf_only;
     if (projections && options.ternary && !gguf_only) {
@@ -2499,7 +2499,9 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         }
     }
     if (projections && options.nvfp4 && !gguf_only) { calibrate_nvfp4_fused(profile, timer, options); }
-    if (options.linear_attention && !gguf_only) { calibrate_linear_attention(profile, timer, options); }
+    if (options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
+        calibrate_linear_attention(profile, timer, options);
+    }
     if (attention) {
         calibrate_attention(profile, timer, options, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
                             "rk8v4");

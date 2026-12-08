@@ -133,7 +133,7 @@ __device__ __forceinline__ void slice_words(Block& blk, std::uint32_t (&w)[8]) {
 __device__ __forceinline__ int dot8(const std::uint32_t (&w)[8], const int (&a)[8]) {
     int acc = 0;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { acc = __dp4a(int(w[i]), a[i], acc); }
+    for (int i = 0; i < 8; ++i) { acc = ggml_cuda_dp4a(int(w[i]), a[i], acc); }
     return acc;
 }
 

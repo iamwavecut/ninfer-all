@@ -2,6 +2,7 @@
 
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
@@ -173,7 +174,9 @@ __global__ void __launch_bounds__(kSplitThreads)
 __global__ void wait_kernel(Mailbox* box, const std::uint32_t* need) {
     const std::uint32_t sequence = *need;
     if (sequence == 0) { return; }
-    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) { __nanosleep(128); }
+    while (Atomic(box->prepared).load(cuda::memory_order_acquire) != sequence) {
+        core::device_poll_pause(128);
+    }
 }
 
 // A device table entry change of an admission: `expert` now reads `at`.

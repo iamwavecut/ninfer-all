@@ -10,13 +10,13 @@ if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER
   # A cuBLAS kernel without an image of a card's own architecture runs an older one of its major
   # version, so those stay too.
   set(_ninfer_cublas_code "")
-  foreach(_ninfer_architecture IN ITEMS 70 75 80 86 89 120)
+  foreach(_ninfer_architecture IN ITEMS 60 61 70 75 80 86 89 120)
     string(REGEX REPLACE ".$" "" _ninfer_major ${_ninfer_architecture})
     foreach(_ninfer_listed IN LISTS NINFER_ARCHITECTURES)
       string(REGEX REPLACE "a$" "" _ninfer_listed ${_ninfer_listed})
       if(_ninfer_listed MATCHES "^${_ninfer_major}.$" AND
          _ninfer_architecture LESS_EQUAL _ninfer_listed AND
-         NOT (_ninfer_architecture EQUAL 70 AND
+         NOT (_ninfer_architecture LESS_EQUAL 70 AND
               CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13))
         list(APPEND _ninfer_cublas_code
           --generate-code "arch=compute_${_ninfer_architecture},code=sm_${_ninfer_architecture}")

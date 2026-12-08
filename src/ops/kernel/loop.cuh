@@ -31,14 +31,18 @@ inline constexpr int kLowRankThreads = 256;
 inline constexpr int kLowRankRowColumns     = 8;
 inline constexpr int kLowRankNarrowColumns  = 64;
 // A wide product's columns a block, warps a block (each summing its own share of the inputs) and
-// inputs a warp stages at a time; the staging takes dynamic shared memory past the static 48 KiB.
-inline constexpr int kLowRankWideColumns = 32;
-inline constexpr int kLowRankWideWarps   = 16;
-inline constexpr int kLowRankChunk       = 16;
+// inputs a warp stages at a time; sixteen warps take 56 KiB of dynamic shared memory (past the
+// static 48 KiB), while Pascal's eight-warp specialization takes 28 KiB.
+inline constexpr int kLowRankWideColumns    = 32;
+inline constexpr int kLowRankWideWarps      = 16;
+inline constexpr int kLowRankWideWarpsSm60  = 8;
+inline constexpr int kLowRankChunk          = 16;
 inline constexpr int kLowRankWideWarpFloats =
     kLowRankChunk * ((kLowRankRows + 4) + (kLowRankWideColumns + 4));
 inline constexpr int kLowRankWideSharedBytes =
     kLowRankWideWarps * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
+inline constexpr int kLowRankWideSharedBytesSm60 =
+    kLowRankWideWarpsSm60 * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
 // A wide expansion's output rows and columns a block: a thread a row over eight columns.
 inline constexpr int kWideExpandRows    = 64;
 inline constexpr int kWideExpandColumns = 32;
@@ -163,11 +167,10 @@ struct LowRankDowns {
 // w + 16, w + 32, ... in its registers (input k ascending in a chunk, one FMA a product), staging
 // each chunk in its own shared memory while it reads the next; the block adds the sixteen warps'
 // partial tiles in warp order. A column's values do not depend on the other columns.
-template <class Input>
-__launch_bounds__(kLowRankWideWarps * kWarpSize) __global__
+template <class Input, int Warps = kLowRankWideWarps>
+__launch_bounds__(Warps * kWarpSize) __global__
     void lowrank_project_wide_kernel(Input input, LowRankDowns downs, std::int32_t inputs,
                                      std::int32_t columns, float* __restrict__ out) {
-    constexpr int Warps         = kLowRankWideWarps;
     constexpr int Threads       = Warps * kWarpSize;
     constexpr int Chunk         = kLowRankChunk;
     constexpr int APitch        = kLowRankRows + 4;        // [k][r], rows of 16-byte multiples

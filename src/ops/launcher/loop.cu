@@ -2,6 +2,7 @@
 #include "ops/launcher/loop.h"
 
 #include "core/device_launch.h" // CUDA_CHECK
+#include "ops/common/device_tier.h"
 #include "ops/kernel/loop.cuh"
 
 #include <algorithm>
@@ -66,6 +67,12 @@ void project(Input input, const LowRankDowns& downs, std::int32_t inputs, std::i
                         blocks(columns, kLowRankRowColumns));
         lowrank_project_rows_kernel<Input>
             <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
+    } else if (current_device_pascal()) {
+        const dim3 grid(blocks(columns, kLowRankWideColumns),
+                        static_cast<unsigned int>(downs.tile[downs.count]));
+        lowrank_project_wide_kernel<Input, kLowRankWideWarpsSm60>
+            <<<grid, kLowRankWideWarpsSm60 * kWarpSize, kLowRankWideSharedBytesSm60, stream>>>(
+                input, downs, inputs, columns, u);
     } else {
         allow_wide_shared(lowrank_project_wide_kernel<Input>);
         const dim3 grid(blocks(columns, kLowRankWideColumns),

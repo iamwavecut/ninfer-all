@@ -975,7 +975,8 @@ bool tensor_cores_faster(DeviceTier tier) {
         case DeviceTier::Blackwell: return true;
         case DeviceTier::Ampere: return !kByteKeys;
         case DeviceTier::Turing: return !kBf16Tiles;
-        case DeviceTier::Volta: return false;
+        case DeviceTier::Volta:
+        case DeviceTier::Pascal: return false;
         }
         return false;
     } else if constexpr (Group == kMiddleGroup) {
@@ -991,7 +992,8 @@ bool tensor_cores_faster(DeviceTier tier) {
         case DeviceTier::Blackwell:
         case DeviceTier::Ampere: return kSixteenBitKeys;
         case DeviceTier::Turing: return !kBf16Tiles;
-        case DeviceTier::Volta: return false;
+        case DeviceTier::Volta:
+        case DeviceTier::Pascal: return false;
         }
         return false;
     } else if constexpr (Group == kNarrowGroup) {
@@ -1007,7 +1009,8 @@ bool tensor_cores_faster(DeviceTier tier) {
         case DeviceTier::Blackwell: return kHalfTiles;
         case DeviceTier::Ampere: return kHalfTiles || Storage == KvCacheStorage::Bf16Packed;
         case DeviceTier::Turing: return !kBf16Tiles;
-        case DeviceTier::Volta: return false;
+        case DeviceTier::Volta:
+        case DeviceTier::Pascal: return false;
         }
         return false;
     } else {
@@ -1019,7 +1022,8 @@ bool tensor_cores_faster(DeviceTier tier) {
         case DeviceTier::Blackwell:
         case DeviceTier::Ampere: return kHalfTiles;
         case DeviceTier::Turing: return !kBf16Tiles;
-        case DeviceTier::Volta: return false;
+        case DeviceTier::Volta:
+        case DeviceTier::Pascal: return false;
         }
         return false;
     }
