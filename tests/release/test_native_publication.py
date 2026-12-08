@@ -12,7 +12,7 @@ from publication_history import publication_history
 SCRIPT = Path(__file__).resolve().parents[2] / '.github/scripts/publish-native-release.sh'
 NOTES = SCRIPT.with_name('render-native-release-notes.py')
 VARIANTS = tuple(f'{os}-x64-{cuda}' for os in ('windows', 'linux')
-                 for cuda in ('cuda12.9-sm70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
+                 for cuda in ('cuda12.9-sm60-61-70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
 
 GH = r'''#!/usr/bin/env python3.11
 import hashlib, json, os, pathlib, sys
@@ -182,6 +182,7 @@ class NativePublicationTest(unittest.TestCase):
         self.assertIn('7z x ninfer-windows-', notes)
         self.assertIn('glibc 2.41', notes)
         self.assertIn('--cuda-backend 12', notes)
+        self.assertIn('Pascal', notes)
         self.assertIn('Volta', notes)
         self.assertIn('Blackwell', notes)
 

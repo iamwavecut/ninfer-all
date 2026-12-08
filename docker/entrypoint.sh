@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Container entrypoint. Picks the build that matches the GPUs -- sm75 for compute capability 7.5,
-# sm86 for 8.6 and 8.9 (sm_86 cubins run on Ada), sm120a for 12.0 -- and runs one of:
+# Container entrypoint. Picks the build that matches the GPUs -- sm61 for compute capability 6.0
+# and 6.1, sm70 for 7.0, sm75 for 7.5, sm86 for 8.0, 8.6 and 8.9 (sm_86 cubins run on Ada),
+# sm120a for 12.0 -- and runs one of:
 #
 #   run <model> [profile]     scripts/run.sh: the measured serving profiles (default: run qwen38-27b)
 #   download <model>          scripts/download-model.sh into /models
@@ -15,7 +16,7 @@
 # card, which the newer cards run from its PTX: slower there, and compiled at the first start.
 # An image that carries only `multi` runs it on every GPU.
 #
-# NINFER_IMAGE_ARCH=sm75|sm86|sm120a|multi skips detection.
+# NINFER_IMAGE_ARCH=sm61|sm70|sm75|sm86|sm120a|multi skips detection.
 set -euo pipefail
 home=/opt/ninfer
 : "${NINFER_HOST:=0.0.0.0}" "${NINFER_PORT:=8080}"
@@ -23,8 +24,10 @@ home=/opt/ninfer
 # The build of one compute capability, or nothing for an unsupported one.
 build_of() {
   case "${1// /}" in
+    6.0|6.1) printf 'sm61' ;;
+    7.0) printf 'sm70' ;;
     7.5) printf 'sm75' ;;
-    8.6|8.7|8.9) printf 'sm86' ;;
+    8.0|8.6|8.7|8.9) printf 'sm86' ;;
     12.0) printf 'sm120a' ;;
   esac
 }
@@ -46,9 +49,10 @@ select_arch() {
     [[ -n "$capability" ]] || continue
     build="$(build_of "$capability")"
     if [[ -z "$build" ]]; then
-      printf 'Compute capability %s is not supported: NInfer runs on 7.5 (RTX 20, TITAN RTX), 8.6\n' "$capability" >&2
-      printf '(RTX 30), 8.9 (RTX 40) and 12.0 (RTX 50). NINFER_IMAGE_ARCH=sm75|sm86|sm120a|multi\n' >&2
-      printf 'overrides the detection; CUDA_VISIBLE_DEVICES hides a GPU from the container.\n' >&2
+      printf 'Compute capability %s is not supported: NInfer runs on 6.0/6.1 (Pascal), 7.0 (Volta),\n' "$capability" >&2
+      printf '7.5 (Turing), 8.0/8.6 (Ampere), 8.9 (Ada) and 12.0 (Blackwell).\n' >&2
+      printf 'NINFER_IMAGE_ARCH=sm61|sm70|sm75|sm86|sm120a|multi overrides the detection;\n' >&2
+      printf 'CUDA_VISIBLE_DEVICES hides a GPU from the container.\n' >&2
       exit 1
     fi
     builds+=("$build")
@@ -59,7 +63,7 @@ select_arch() {
     printf 'multi'
   elif [[ "$(wc -l <<<"$unique")" -gt 1 ]]; then
     # The oldest card's build also runs on the newer ones.
-    for build in sm75 sm86 sm120a; do
+    for build in sm61 sm70 sm75 sm86 sm120a; do
       grep -qxF "$build" <<<"$unique" && break
     done
     printf 'GPUs of several architectures (%s): running the %s build on all of them; a multiarch\n' \

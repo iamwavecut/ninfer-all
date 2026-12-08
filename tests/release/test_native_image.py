@@ -25,7 +25,7 @@ class NativeImageTest(unittest.TestCase):
         self.source.mkdir()
 
     def artifact(self, revision=REVISION, cuda="13.4", metadata=None):
-        architectures = {"12.9": ["70", "75", "80", "86", "89"],
+        architectures = {"12.9": ["60", "61", "70", "75", "80", "86", "89"],
                          "13.4": ["75", "80", "86", "89", "120a"]}[cuda]
         archive_name = f"ninfer-linux-x64-cuda{cuda}-sm{'-'.join(architectures)}-{REVISION[:12]}"
         info = dict(source_revision=revision, modified_sources=False, cuda=cuda,
@@ -79,11 +79,11 @@ class NativeImageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "metadata"):
             IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
 
-    def test_cuda12_context_includes_volta(self):
+    def test_cuda12_context_includes_pascal_and_volta(self):
         self.artifact(cuda="12.9")
         context = IMAGE.extract(self.source, self.root / "context", REVISION, "12.9")
         info = json.loads((context / "BUILD-INFO.json").read_text())
-        self.assertEqual(info["architectures"], ["70", "75", "80", "86", "89"])
+        self.assertEqual(info["architectures"], ["60", "61", "70", "75", "80", "86", "89"])
         self.assertEqual((context / "ninfer").read_bytes(), b"fixture binary")
 
     def test_wrong_cuda_metadata_is_rejected(self):

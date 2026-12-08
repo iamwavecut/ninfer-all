@@ -13,7 +13,7 @@ function Read-Cache([string]$Name) {
 }
 $Archs = (Read-Cache 'CMAKE_CUDA_ARCHITECTURES').Split(';')
 foreach ($arch in $Archs) {
-    if ($arch -notmatch '^(70|75|80|86|89|120a)$') { throw "Unsupported architecture: $arch" }
+    if ($arch -notmatch '^(60|61|70|75|80|86|89|120a)$') { throw "Unsupported architecture: $arch" }
 }
 $Nvcc = Read-Cache 'CMAKE_CUDA_COMPILER'
 # Use the compiler that produced the build, even when another Toolkit is on PATH.

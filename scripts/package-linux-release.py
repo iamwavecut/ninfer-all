@@ -127,7 +127,7 @@ def main():
         if match:
             cache[match[1]] = match[2]
     arches = cache['CMAKE_CUDA_ARCHITECTURES'].split(';')
-    if not arches or any(a not in ('70', '75', '80', '86', '89', '120a') for a in arches):
+    if not arches or any(a not in ('60', '61', '70', '75', '80', '86', '89', '120a') for a in arches):
         raise RuntimeError(f'Unsupported architectures: {arches}')
     nvcc = Path(cache['CMAKE_CUDA_COMPILER']).resolve()
     cuda_root = nvcc.parent.parent

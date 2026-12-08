@@ -8,7 +8,7 @@ import re
 
 BACKENDS = (
     ('cuda12.9-13.4', 'Dual CUDA 12.9 + 13.4', 'Automatic backend selection for the GPU and driver.'),
-    ('cuda12.9-sm70-75-80-86-89', 'CUDA 12.9', 'Volta/V100, or a driver that supports CUDA 12 but not CUDA 13.'),
+    ('cuda12.9-sm60-61-70-75-80-86-89', 'CUDA 12.9', 'Pascal/Volta (GTX 10, P40/P100, V100), or a driver that supports CUDA 12 but not CUDA 13.'),
     ('cuda13.4-sm75-80-86-89-120a', 'CUDA 13.4', 'Blackwell/RTX 50, or a CUDA 13 installation on the supported GPUs.'),
 )
 
@@ -56,8 +56,8 @@ def render_notes(repository, revision, packages, tag):
         f'Native builds from [{revision}](https://github.com/{repository}/commit/{revision}).',
         '', '## What to download', '',
         '- Choose **one package for your operating system**. Download every numbered part of that package and its SHA-256 manifest.',
-        '- **Default choice: Dual CUDA for your operating system.** It includes both backends and selects CUDA 12 for Volta or CUDA 13 for Blackwell. On overlapping GPU targets, it prefers CUDA 13 when the driver supports it. Use `--cuda-backend 12` or `--cuda-backend 13` to require a backend.',
-        '- **Single CUDA** includes one backend and has a smaller download. Choose CUDA 12.9 for Volta/V100 or a CUDA 12 driver environment. Blackwell/RTX 50 requires the CUDA 13.4 backend and a compatible driver.',
+        '- **Default choice: Dual CUDA for your operating system.** It includes both backends and selects CUDA 12 for Pascal/Volta or CUDA 13 for Blackwell. On overlapping GPU targets, it prefers CUDA 13 when the driver supports it. Use `--cuda-backend 12` or `--cuda-backend 13` to require a backend.',
+        '- **Single CUDA** includes one backend and has a smaller download. Choose CUDA 12.9 for Pascal/Volta (GTX 10, P40/P100, V100) or a CUDA 12 driver environment. Blackwell/RTX 50 requires the CUDA 13.4 backend and a compatible driver.',
         '- CUDA runtime libraries are included. Install a compatible NVIDIA driver; no CUDA Toolkit is needed. Model weights are downloaded separately.',
         '', '## Downloads', '',
         'Sizes are compressed download totals: the sum of all parts, excluding the checksum manifest.',
@@ -94,7 +94,7 @@ def render_notes(repository, revision, packages, tag):
         '- Single-CUDA Linux packages include a Dockerfile that packages these binaries without compilation. The dual Linux package has no Dockerfile.',
         '', '| Backend | CUDA Toolkit used to build | GPU device images |',
         '| --- | --- | --- |',
-        '| CUDA 12 | 12.9.2 | `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` |',
+        '| CUDA 12 | 12.9.2 | `sm_60`, `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` |',
         '| CUDA 13 | 13.4.3 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a` |',
         '', '## Validation', '',
         'CI checks the requested device images, dependency closure, command startup (`--help`), archive contents and uploaded asset sizes and SHA-256 digests. These jobs do not run GPU inference or performance tests. `BUILD-INFO.json` records the source revision, compiler, CUDA version and architectures.',
