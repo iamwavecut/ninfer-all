@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -141,15 +142,83 @@ __global__ void accumulate_fixed_kernel(const float* __restrict__ down,
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const std::int64_t t = i / rows, r = i % rows;
-    long long sum = 0;
+    unsigned long long sum = 0;
     for (int j = 0; j < per_token; ++j) {
         const std::int64_t p = t * per_token + j;
         if (ids[p] < 0) { continue; } // a pair another stage adds
         const float value =
             scales ? down[p * rows + r] * scales[3 * ids[p] + 2] : down[p * rows + r];
-        sum += fixed_product(value, weights[p]);
+        sum += static_cast<unsigned long long>(fixed_product(value, weights[p]));
     }
-    fixed[i] += static_cast<unsigned long long>(sum);
+    fixed[i] += sum;
+}
+
+// Adjacent output rows share each pair's routing metadata. Do not mix the rows'
+// fixed-point sums or move the rounding past the per-pair weighting.
+template <int Top, int V, bool Scaled>
+__global__ void accumulate_fixed_vec_kernel(const float* __restrict__ down,
+                                            const float* __restrict__ weights,
+                                            const std::int32_t* __restrict__ ids, int per_token,
+                                            int rows, std::int64_t count,
+                                            unsigned long long* __restrict__ fixed,
+                                            const float* __restrict__ scales) {
+    const std::int64_t i = V * (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
+    if (i >= count) { return; }
+    const std::int64_t t = i / rows;
+    const int r = int(i % rows);
+    const int top = Top != 0 ? Top : per_token;
+    unsigned long long sum[V] = {};
+    for (int j = 0; j < top; ++j) {
+        const std::int64_t p = t * top + j;
+        const int id = ids[p];
+        if (id < 0) { continue; }
+        const float weight = weights[p];
+        const float* src = down + p * rows + r;
+        float values[V];
+        if constexpr (V == 4) {
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            values[0] = v.x;
+            values[1] = v.y;
+            values[2] = v.z;
+            values[3] = v.w;
+        } else {
+            const float2 v = *reinterpret_cast<const float2*>(src);
+            values[0] = v.x;
+            values[1] = v.y;
+        }
+#pragma unroll
+        for (int x = 0; x < V; ++x) {
+            float value = values[x];
+            if constexpr (Scaled) { value *= scales[3 * id + 2]; }
+            sum[x] += static_cast<unsigned long long>(fixed_product(value, weight));
+        }
+    }
+#pragma unroll
+    for (int x = 0; x < V; ++x) { fixed[i + x] += sum[x]; }
+}
+
+template <int V, int Threads>
+void launch_fixed_vec(const float* down, const float* weights, const std::int32_t* ids,
+                      int per_token, int rows, std::int64_t count, unsigned long long* fixed,
+                      const float* scales, cudaStream_t stream) {
+    const auto blocks = static_cast<unsigned>((count + V * Threads - 1) / (V * Threads));
+    const auto launch = [&]<int Top, bool Scaled>() {
+        accumulate_fixed_vec_kernel<Top, V, Scaled><<<blocks, Threads, 0, stream>>>(
+            down, weights, ids, per_token, rows, count, fixed, scales);
+    };
+    if (per_token == 1 && scales == nullptr) {
+        launch.template operator()<1, false>();
+    } else if (per_token == 8) {
+        if (scales != nullptr) {
+            launch.template operator()<8, true>();
+        } else {
+            launch.template operator()<8, false>();
+        }
+    } else if (scales != nullptr) {
+        launch.template operator()<0, true>();
+    } else {
+        launch.template operator()<0, false>();
+    }
 }
 
 // y[t][r] = the 2^-32 fixed-point sum plus the external products of token t's pairs (each rounded
@@ -439,9 +508,28 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
         down_vector(down_matrix ? split.vector : split.all, gguf::MoeOutput{.f32 = down_p});
     }
     const std::int64_t count = std::int64_t(hidden) * tokens;
-    accumulate_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-        down_p, pair_weights, static_cast<const std::int32_t*>(routing_ids.data), per_token,
-        hidden, count, fixed, scales);
+    const auto* ids = static_cast<const std::int32_t*>(routing_ids.data);
+    char key[96];
+    std::snprintf(key, sizeof(key), "gguf_moe_reduce/%d/%d/%s", hidden, per_token,
+                  scales != nullptr ? "scaled" : "unscaled");
+    const auto route = device_route_schedule(key, tokens);
+    const auto aligned = [&](int width) {
+        return hidden % width == 0 &&
+               reinterpret_cast<std::uintptr_t>(down_p) % (width * sizeof(float)) == 0;
+    };
+    if (route == "vec2" && aligned(2)) {
+        launch_fixed_vec<2, 256>(down_p, pair_weights, ids, per_token, hidden, count, fixed, scales,
+                                 stream);
+    } else if (route == "vec4" && aligned(4)) {
+        launch_fixed_vec<4, 256>(down_p, pair_weights, ids, per_token, hidden, count, fixed, scales,
+                                 stream);
+    } else if (route == "vec4_128" && aligned(4)) {
+        launch_fixed_vec<4, 128>(down_p, pair_weights, ids, per_token, hidden, count, fixed, scales,
+                                 stream);
+    } else {
+        accumulate_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+            down_p, pair_weights, ids, per_token, hidden, count, fixed, scales);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

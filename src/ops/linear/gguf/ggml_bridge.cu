@@ -9,6 +9,7 @@
 
 #include "../../common/device_tier.h"
 #include "../../common/fixed_point.cuh"
+#include "../../common/bf16_lt.h"
 
 #include "ggml-cuda/dequantize.cuh"
 
@@ -1463,30 +1464,35 @@ void quantize_moe_matrix_activation_f32(const MoeMatrixActivation& plan, const f
     detail::check(cudaGetLastError(), "moe matrix activation launch");
 }
 
-std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns) {
+std::size_t matrix_fixup_capacity_bytes() {
+    // When the grid needs a fixup each SM owns at most one 128 x 128 FP32 tile.
+    return std::size_t(multiprocessor_count()) * 128 * 128 * sizeof(float);
+}
+
+std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k) {
     switch (type) {
-    case GgmlType::Q8_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q8_0>(rows, columns);
+    case GgmlType::Q8_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q8_0>(rows, columns, k);
     case GgmlType::Q4_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns, k);
     case GgmlType::Q5_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns, k);
     case GgmlType::Q2_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns);
-    case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns);
-    case GgmlType::Q3_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q3_K>(rows, columns);
-    case GgmlType::Q4_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_K>(rows, columns);
-    case GgmlType::Q5_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_K>(rows, columns);
-    case GgmlType::Q6_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q6_K>(rows, columns);
-    case GgmlType::IQ2_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XXS>(rows, columns);
-    case GgmlType::IQ2_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XS>(rows, columns);
-    case GgmlType::IQ2_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_S>(rows, columns);
-    case GgmlType::IQ3_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_XXS>(rows, columns);
-    case GgmlType::IQ3_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_S>(rows, columns);
-    case GgmlType::IQ1_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ1_S>(rows, columns);
-    case GgmlType::IQ4_NL: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_NL>(rows, columns);
-    case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns);
-    case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns);
-    case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns, k);
+    case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns, k);
+    case GgmlType::Q3_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q3_K>(rows, columns, k);
+    case GgmlType::Q4_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_K>(rows, columns, k);
+    case GgmlType::Q5_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_K>(rows, columns, k);
+    case GgmlType::Q6_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q6_K>(rows, columns, k);
+    case GgmlType::IQ2_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XXS>(rows, columns, k);
+    case GgmlType::IQ2_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XS>(rows, columns, k);
+    case GgmlType::IQ2_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_S>(rows, columns, k);
+    case GgmlType::IQ3_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_XXS>(rows, columns, k);
+    case GgmlType::IQ3_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_S>(rows, columns, k);
+    case GgmlType::IQ1_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ1_S>(rows, columns, k);
+    case GgmlType::IQ4_NL: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_NL>(rows, columns, k);
+    case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns, k);
+    case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns, k);
+    case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns, k);
     case GgmlType::IQ1_M:
     case GgmlType::MXFP4: break;
     }
@@ -1924,6 +1930,9 @@ void dequantized_product(GgmlType type, const void* weight, std::int64_t row_byt
         const int count = std::min(pass, rows - first);
         dequantize_rows(type, static_cast<const char*>(weight) + first * row_bytes, row_bytes, k,
                         nullptr, count, rows_bf16, k, stream);
+        if (ninfer::ops::detail::bf16_lt::try_projection(
+                x, rows_bf16, out + first, columns, count, k,
+                static_cast<int>(out_column_stride), CUDA_R_32F, stream)) { continue; }
         const cublasStatus_t status = cublasGemmEx(
             blas, CUBLAS_OP_T, CUBLAS_OP_N, count, columns, k, &alpha, rows_bf16, CUDA_R_16BF, k,
             x, CUDA_R_16BF, k, &beta, out + first, CUDA_R_32F,

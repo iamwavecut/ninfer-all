@@ -20,6 +20,7 @@
 // `narrow` launches above for its width (read_key); its products keep FP32 operands and sum in
 // another order.
 #include "ninfer/ops/hyper_connection.h"
+#include "ops/common/bf16_lt.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/direct_weight.cuh"
 
@@ -145,18 +146,13 @@ __device__ __forceinline__ void load_f32x8(const float* p, float (&out)[8]) {
 // G::kNormThreads apart): xn = x * rsqrt(mean x^2 + eps) * gain, and its BF16 rounding when asked
 // for. The fused form first writes the block output to the FP32 stack; the register values have
 // that same rounding and feed the norm without reloading.
-template <class G, bool Write, typename Output = float>
-__global__ void __launch_bounds__(G::kNormThreads)
-    hc_norm_kernel(float* __restrict__ stack, const Output* __restrict__ y,
-                   const float* __restrict__ previous_inject, DirectWeight norm, float eps,
-                   bool unit_offset, float* __restrict__ normalized,
-                   __nv_bfloat16* __restrict__ normalized_bf16) {
-    ninfer::pdl::arch_release_wait();
+template <class G, bool Write, typename Output>
+__device__ __forceinline__ void normalize_stream(
+    float* stack, const Output* y, const float* previous_inject, DirectWeight norm, float eps,
+    bool unit_offset, float* normalized, __nv_bfloat16* normalized_bf16, int c, int t,
+    float* partial, float4* staged) {
     constexpr int kVectors  = G::kNormVectors;
-    const int c             = blockIdx.x;
-    const int t             = blockIdx.y;
     const std::int64_t base = (static_cast<std::int64_t>(t) * kStreams + c) * G::kHidden;
-    __shared__ float partial[G::kNormThreads / 32];
     float4 x[kVectors];
 #pragma unroll
     for (int v = 0; v < kVectors; ++v) {
@@ -205,12 +201,25 @@ __global__ void __launch_bounds__(G::kNormThreads)
             make_float4(x[v].x * scale * (offset + g0.x), x[v].y * scale * (offset + g0.y),
                         x[v].z * scale * (offset + g1.x), x[v].w * scale * (offset + g1.y));
         reinterpret_cast<float4*>(normalized + base)[at] = xn;
+        if (staged != nullptr) { staged[at] = xn; }
         if (normalized_bf16 != nullptr) {
             auto* out = reinterpret_cast<__nv_bfloat162*>(normalized_bf16 + base) + 2 * at;
             out[0]    = __floats2bfloat162_rn(xn.x, xn.y);
             out[1]    = __floats2bfloat162_rn(xn.z, xn.w);
         }
     }
+}
+
+template <class G, bool Write, typename Output = float>
+__global__ void __launch_bounds__(G::kNormThreads)
+    hc_norm_kernel(float* __restrict__ stack, const Output* __restrict__ y,
+                   const float* __restrict__ previous_inject, DirectWeight norm, float eps,
+                   bool unit_offset, float* __restrict__ normalized,
+                   __nv_bfloat16* __restrict__ normalized_bf16) {
+    ninfer::pdl::arch_release_wait();
+    __shared__ float partial[G::kNormThreads / 32];
+    normalize_stream<G, Write>(stack, y, previous_inject, norm, eps, unit_offset, normalized,
+                               normalized_bf16, blockIdx.x, blockIdx.y, partial, nullptr);
 }
 
 // One block per (row of [down; inject] from first_row on, column chunk): lowrank + streams rows
@@ -667,6 +676,127 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
     for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) { v += partial[w8][lane]; }
     inject_weights[static_cast<std::int64_t>(t0 + lane) * kStreams + c] =
         2.0f * sigmoid_f(v / kStreams);
+}
+
+// Reuse each FP32 activation vector for two or four inject rows. Per-row dot
+// and warp/block reduction order exactly match hc_inject_q8_kernel.
+template <class G, int Rows>
+__global__ void __launch_bounds__(G::kDownQ8Warps * 32)
+    hc_inject_grouped_q8_kernel(const float* __restrict__ normalized,
+                                const std::uint8_t* __restrict__ inject, int tokens,
+                                float* __restrict__ inject_weights) {
+    __shared__ __align__(16) std::uint8_t staged[G::kDownQ8Warps][Rows][kQ8RunBytes];
+    __shared__ float partial[G::kDownQ8Warps][Rows][kColumnChunk];
+    const int c = blockIdx.x * Rows, t0 = blockIdx.y * kColumnChunk;
+    const int count = min(kColumnChunk, tokens - t0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const auto* row =
+            inject + std::int64_t(c + r) * G::kDownQ8RowBytes + std::int64_t(warp) * kQ8RunBytes;
+        store_q8_run(load_q8_run(row, lane), staged[warp][r], lane);
+    }
+    __syncwarp();
+    float4 w[Rows][8];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int vector = lane + 32 * m;
+            w[r][m]          = decode_q8x4(staged[warp][r] + (vector >> 3) * kQ8Bytes, vector & 7);
+        }
+    }
+    const float* x0 = normalized + warp * 32 * kQ8Values;
+#pragma unroll
+    for (int j = 0; j < kColumnChunk; ++j) {
+        float v[Rows] = {};
+        if (j < count) {
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const float4 x = *reinterpret_cast<const float4*>(
+                    x0 + std::int64_t(t0 + j) * G::kWidth + 4 * (lane + 32 * m));
+#pragma unroll
+                for (int r = 0; r < Rows; ++r) v[r] = dot4(w[r][m], x, v[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float sum = warp_sum(v[r]);
+            if (lane == 0) partial[warp][r][j] = sum;
+        }
+    }
+    __syncthreads();
+    if (warp != 0 || lane >= count) return;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float v = 0.f;
+#pragma unroll
+        for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) v += partial[w8][r][lane];
+        inject_weights[std::int64_t(t0 + lane) * kStreams + c + r] = 2.f * sigmoid_f(v / kStreams);
+    }
+}
+
+// A CTA normalizes the smallest group of adjacent streams that covers whole Q8 runs.
+// A 2,560-value stream needs its neighbor so that no ordered 1,024-value dot crosses CTAs.
+template <class G>
+constexpr int kStreamsPerNormGroup = G::kHidden % (32 * kQ8Values) == 0 ? 1 : 2;
+
+template <class G, bool Write, class Y>
+__global__ void __launch_bounds__(G::kNormThreads)
+    hc_fused_norm_inject_kernel(float* stack, const Y* y, const float* previous, DirectWeight norm,
+                                float eps, bool unit_offset, float* normalized,
+                                __nv_bfloat16* normalized_bf16, const std::uint8_t* inject,
+                                float* parts) {
+    constexpr int kGroupStreams = kStreamsPerNormGroup<G>;
+    constexpr int kGroupValues = kGroupStreams * G::kHidden;
+    constexpr int kRuns = kGroupValues / (32 * kQ8Values);
+    constexpr int kWarps = kStreams * kRuns;
+    static_assert(kRuns * 32 * kQ8Values == kGroupValues && kWarps * 32 <= G::kNormThreads);
+    static_assert(kGroupValues * sizeof(float) + kWarps * kQ8RunBytes +
+                      G::kNormThreads / 32 * sizeof(float) <= 48 * 1024);
+    __shared__ float norm_partial[G::kNormThreads / 32];
+    __shared__ float4 staged_norm[kGroupValues / 4];
+    __shared__ __align__(16) std::uint8_t staged_weight[kWarps][kQ8RunBytes];
+    const int t = blockIdx.y;
+    const int first = blockIdx.x * kGroupStreams;
+#pragma unroll
+    for (int c = 0; c < kGroupStreams; ++c) {
+        normalize_stream<G, Write>(stack, y, previous, norm, eps, unit_offset, normalized,
+                                   normalized_bf16, first + c, t, norm_partial,
+                                   staged_norm + c * G::kHidden / 4);
+        __syncthreads();
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp >= kWarps) { return; }
+    const int row = warp / kRuns, run = warp % kRuns;
+    const int global_run = blockIdx.x * kRuns + run;
+    const auto* src = inject + std::int64_t(row) * G::kDownQ8RowBytes +
+                      std::int64_t(global_run) * kQ8RunBytes;
+    store_q8_run(load_q8_run(src, lane), staged_weight[warp], lane);
+    __syncwarp();
+    float value = 0.0f;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const int vector = lane + 32 * m;
+        const auto w = decode_q8x4(staged_weight[warp] + (vector >> 3) * kQ8Bytes, vector & 7);
+        value = dot4(w, staged_norm[run * 256 + vector], value);
+    }
+    value = warp_sum(value);
+    if (lane == 0) {
+        parts[(std::int64_t(t) * kStreams + row) * G::kDownQ8Warps + global_run] = value;
+    }
+}
+
+template <class G>
+__global__ void hc_finish_inject_kernel(const float* parts, float* out, int tokens) {
+    const auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= std::int64_t(tokens) * kStreams) { return; }
+    float value = 0.0f;
+#pragma unroll
+    for (int w = 0; w < G::kDownQ8Warps; ++w) {
+        value += parts[i * G::kDownQ8Warps + w];
+    }
+    out[i] = 2.0f * sigmoid_f(value / kStreams);
 }
 
 // The wide path's BF16 operand of a Q8_0 matrix: a warp per run of 32 blocks, block i's values
@@ -1234,6 +1364,7 @@ cublasHandle_t blas_handle() {
 // (k x m column-major) and B BF16 k-contiguous per token (k x n column-major).
 void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
                const __nv_bfloat16* b, float* c) {
+    if (detail::bf16_lt::try_projection(b, a, c, n, m, k, m, CUDA_R_32F, stream)) { return; }
     const cublasHandle_t handle = blas_handle();
     check_blas(cublasSetStream(handle, stream), "set stream");
     const float one = 1.0f, zero = 0.0f;
@@ -1455,18 +1586,57 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         };
         const __nv_bfloat16* down_w = operand(weights.down, G::kWidth, G::kLowrank);
         const __nv_bfloat16* up_w   = operand(weights.up, G::kLowrank, G::kWidth);
-        normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
-                     normalized_p, xn16, true, stream);
-        if (has_inject && q8(weights.inject)) {
-            hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
-                normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
-                inject_out);
+        const auto inject_route = has_inject && q8(weights.inject)
+                                      ? device_route_schedule(
+                                            "hyper_connection_prompt/q8_0/" +
+                                                std::to_string(G::kHidden), tokens)
+                                      : std::string_view{};
+        if (inject_route == "fused") {
+            // The wide path's FP32 low-rank plane is free for the ordered injection partials.
+            static_assert(G::kLowrank >= kStreams * G::kDownQ8Warps);
+            const auto launch = [&]<bool Write, class Y>(const Y* y_data) {
+                hc_fused_norm_inject_kernel<G, Write, Y>
+                    <<<dim3(kStreams / kStreamsPerNormGroup<G>, tokens), G::kNormThreads, 0,
+                       stream>>>(static_cast<float*>(stack.data), y_data,
+                                 Write ? static_cast<const float*>(previous_inject->data)
+                                       : nullptr,
+                                 direct_weight(*weights.norm), eps, weights.unit_offset,
+                                 normalized_p, xn16,
+                                 static_cast<const std::uint8_t*>(weights.inject.data),
+                                 static_cast<float*>(low.data));
+            };
+            if (y == nullptr) {
+                launch.template operator()<false>(static_cast<const float*>(nullptr));
+            } else if (y->dtype == DType::FP32) {
+                launch.template operator()<true>(static_cast<const float*>(y->data));
+            } else {
+                launch.template operator()<true>(static_cast<const __nv_bfloat16*>(y->data));
+            }
             CUDA_CHECK(cudaGetLastError());
-        } else if (has_inject) {
-            hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
-                normalized_p, down_w, static_cast<const __nv_bfloat16*>(weights.inject.data),
-                tokens, G::kLowrank, nullptr, inject_out);
+            hc_finish_inject_kernel<G><<<div_up(tokens * kStreams, 256), 256, 0, stream>>>(
+                static_cast<const float*>(low.data), inject_out, tokens);
             CUDA_CHECK(cudaGetLastError());
+        } else {
+            normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
+                         normalized_p, xn16, true, stream);
+            if (inject_route == "grouped") {
+                constexpr int rows = G::kDownQ8Rows;
+                hc_inject_grouped_q8_kernel<G, rows>
+                    <<<dim3(kStreams / rows, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
+                        normalized_p, static_cast<const std::uint8_t*>(weights.inject.data),
+                        tokens, inject_out);
+                CUDA_CHECK(cudaGetLastError());
+            } else if (has_inject && q8(weights.inject)) {
+                hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
+                    normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
+                    inject_out);
+                CUDA_CHECK(cudaGetLastError());
+            } else if (has_inject) {
+                hc_down_kernel<G><<<dim3(kStreams, chunks), kDownWarps * 32, 0, stream>>>(
+                    normalized_p, down_w, static_cast<const __nv_bfloat16*>(weights.inject.data),
+                    tokens, G::kLowrank, nullptr, inject_out);
+                CUDA_CHECK(cudaGetLastError());
+            }
         }
         // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
         // [tokens][streams * hidden] = up . low reuse the same plane.

@@ -593,7 +593,7 @@ struct Executor::Impl {
             gguf::vector_activation_bytes(max_k, max_t),
         });
         d_mat_act = alloc(act_b);
-        d_mat_fixup = alloc(std::size_t(8) << 20);
+        d_mat_fixup = alloc(gguf::matrix_fixup_capacity_bytes());
         const std::size_t max_head_w =
             std::size_t(max_nh) * std::max<std::size_t>(std::size_t(kv_l) * qk_n, std::size_t(v_dim) * kv_l) * 2;
         d_dequant = alloc(std::max<std::size_t>(max_head_w, std::size_t(16) << 20));

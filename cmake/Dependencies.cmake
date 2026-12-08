@@ -57,7 +57,7 @@ if(NINFER_STATIC_CUDA_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT NINFER
   set(NINFER_CUBLAS_TARGET ninfer_cublas)
 elseif(NINFER_STATIC_CUDA_LIBS)
   set(NINFER_CUDART_TARGET CUDA::cudart_static)
-  set(NINFER_CUBLAS_TARGET CUDA::cublas_static)
+  set(NINFER_CUBLAS_TARGET CUDA::cublas_static CUDA::cublasLt_static)
 else()
   if(WIN32)
     set(NINFER_CUDART_TARGET CUDA::cudart_static)
@@ -65,7 +65,7 @@ else()
     set(NINFER_CUDART_TARGET CUDA::cudart)
   endif()
 
-  set(NINFER_CUBLAS_TARGET CUDA::cublas)
+  set(NINFER_CUBLAS_TARGET CUDA::cublas CUDA::cublasLt)
 endif()
 
 # The Windows build takes FFmpeg from vcpkg's CMake packages. Linux builds FFmpeg from its pinned
