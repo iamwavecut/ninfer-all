@@ -324,7 +324,7 @@ tensor cores or >48 KiB shared memory:
   on `sm_61` (and software emulation on `sm_60`).
 - **GGUF projections and FlashAttention**: `sm_61` keeps NInfer's native `dp4a` MMQ/MMVQ routes
   (rather than Volta's FP16 tensor-core GGUF paths). GGUF FlashAttention uses a native <=48 KiB FP32
-  SIMT kernel (`src/ops/linear/gguf/ggml_fattn_sm60.cuh`) across all KV formats and head dimensions
+  SIMT kernel (`src/ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head dimensions
   (`64..512`).
 - **Causal-cache attention**: all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`,
   `rk4v4-e8`, `rk2v4-e8`, `fp8`, `nvfp4`, `k8v4`; `bf16p` is rejected) run on <=48 KiB FP32 SIMT

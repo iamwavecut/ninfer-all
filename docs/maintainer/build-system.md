@@ -114,7 +114,7 @@ libraries (`ninfer_ops_sm60`, `ninfer_causal_cache_sm60`, `ninfer_small_t_i8_sm6
 - Causal-cache prompt and split-KV small-T attention (`ops/softmax_attention/dense/causal_cache/sm60/`)
   across all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`,
   `fp8`, `nvfp4`, `k8v4`; rejects `bf16p`), including `Partial=true` for `--tensor-attention positions`.
-- GGUF FlashAttention (`ops/linear/gguf/ggml_fattn_sm60.cuh`) across all KV formats and head widths
+- GGUF FlashAttention (`ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head widths
   (`64..512`), while `sm_61` GGUF dense/MoE products stay on NInfer's `dp4a` MMQ/MMVQ routes.
 - Out-of-place `<=16 MiB` chunked scratch fallback in `src/artifact/permute_row_split.cu` when a
   panel row exceeds 48 KiB SMEM (such as `Q8_G32_FP16` at `K=17408`).
