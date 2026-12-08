@@ -237,7 +237,7 @@ jobs:
       # builds (whichever 9.x they carry; the minor moves and its asset name with it), laid out as
       # the vcpkg triplet tree cmake/FindFFMPEG.cmake reads, zlib for the native PNG decoder from the
       # runner's vcpkg, and Mbed TLS from its pinned release archive.
-      - name: FFmpeg, zlib and Mbed TLS headers
+      - name: FFmpeg, HTTP codecs and Mbed TLS headers
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -255,8 +255,8 @@ jobs:
           foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
           }
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows
-          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install zlib' }
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the HTTP codecs' }
           $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
           Copy-Item -Path "$zlib\include\zlib.h", "$zlib\include\zconf.h" -Destination "$tree\include"
           # Nothing links: the library only has to exist where src/media/CMakeLists.txt names it.
@@ -292,7 +292,7 @@ jobs:
               -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_EXPORT_COMPILE_COMMANDS=ON `
               -DCMAKE_CXX_USE_RESPONSE_FILE_FOR_INCLUDES=OFF -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES=OFF `
               -DBUILD_TESTING=ON -DNINFER_BUILD_APPS=ON -DNINFER_BUILD_BENCHMARKS=ON `
-              "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT\installed\x64-windows"
+              "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT\installed\x64-windows;$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
             if ($LASTEXITCODE -ne 0) { throw "configure for sm_$arch failed ($LASTEXITCODE)" }
           }
       - name: Run scripts/check-host-compile.py

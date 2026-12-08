@@ -1770,9 +1770,9 @@ for them.
 
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
 the prepared token count and configured context ceiling. A media preprocessing resource rejection,
-such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
-body that exceeds `--max-request-mib` before JSON parsing; it is not used for model-context or media
-resource errors.
+such as prepared patches beyond `--media-live-mib`, returns HTTP 400 `media_budget_exceeded`.
+HTTP 413 `request_too_large` means the body exceeded `--max-request-mib` before JSON parsing.
+For a compressed System One request, the limit applies to both the encoded and decoded body.
 
 ## Raw-prompt completion and the tokenizer
 
@@ -1885,6 +1885,11 @@ opened text block, [Inkling 2](inkling2.md#what-runs)) -- and its answer is read
 reply token's exact log probabilities of
 those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
 startup option is needed; every model family reads the labels exactly.
+
+The System One route (including its `/v1/v1/systemone` alias) accepts plain JSON or a single
+`Content-Encoding` of `gzip`, `x-gzip`, `zstd` or `deflate`. Both the encoded and decoded body
+must fit `--max-request-mib`. An unsupported or stacked coding returns 415. An incomplete or
+invalid compressed body returns 400.
 
 ```bash
 curl http://127.0.0.1:8080/v1/systemone -d '{
