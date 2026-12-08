@@ -17,6 +17,7 @@ constexpr int kMaxDevices = 64;
 __global__ void device_tier_probe() {}
 
 DeviceTier tier_of_ptx(int ptx_version) {
+    if (ptx_version < 70) { return DeviceTier::Pascal; }
     if (ptx_version < 75) { return DeviceTier::Volta; }
     if (ptx_version < 80) { return DeviceTier::Turing; }
     if (ptx_version < 100) { return DeviceTier::Ampere; }
@@ -24,7 +25,8 @@ DeviceTier tier_of_ptx(int ptx_version) {
 }
 
 constexpr DeviceTier only_built_tier() {
-    return kBuildVolta    ? DeviceTier::Volta
+    return kBuildPascal   ? DeviceTier::Pascal
+           : kBuildVolta  ? DeviceTier::Volta
            : kBuildTuring ? DeviceTier::Turing
            : kBuildAmpere ? DeviceTier::Ampere
                           : DeviceTier::Blackwell;

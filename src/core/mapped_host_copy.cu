@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
 
@@ -131,7 +132,7 @@ __global__ void wait_published_kernel(PublishedList* list, const std::uint32_t* 
         return;
     }
     cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system> published(list->request);
-    while (published.load(cuda::memory_order_acquire) != wanted) { __nanosleep(256); }
+    while (published.load(cuda::memory_order_acquire) != wanted) { core::device_poll_pause(256); }
     const std::uint32_t count = list->count;
     header->request           = count == 0 ? 0 : wanted;
     header->count             = count;

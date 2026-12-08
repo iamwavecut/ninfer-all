@@ -611,11 +611,12 @@ struct Executor::Impl {
         // 10.5, 14.8 and 20.3 on an RTX 5090. Volta's SIMT kernel keeps 16.
         const int sms = device.multiprocessor_count();
         const int kv_divisor = std::max(1, kv_heads);
-        const bool volta =
-            ops::kBuildVolta && ops::device_tier(device.rank(0).device) == ops::DeviceTier::Volta;
-        decode_splits_full = volta ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
-                                   : std::clamp(2 * sms / kv_divisor, 1, 512);
-        decode_splits_sliding = volta ? 16 : kernels::window_decode_splits(sms, kv_heads, window);
+        const bool pre_turing = ops::kBuildPreTuring &&
+                                (ops::device_tier(device.rank(0).device) == ops::DeviceTier::Volta ||
+                                 ops::device_tier(device.rank(0).device) == ops::DeviceTier::Pascal);
+        decode_splits_full = pre_turing ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
+                                        : std::clamp(2 * sms / kv_divisor, 1, 512);
+        decode_splits_sliding = pre_turing ? 16 : kernels::window_decode_splits(sms, kv_heads, window);
         // Visit-by-visit prompt spans with host or disk experts (forward_span), unless a drafter
         // keeps a chunk's taps or a visit stores into another's caches (--loop-kv: a chunk's
         // earlier pass reads keys a later pass of the chunk before it writes).

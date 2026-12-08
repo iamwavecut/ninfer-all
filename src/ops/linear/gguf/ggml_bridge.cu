@@ -55,9 +55,12 @@ const DeviceFacts& device_facts() {
     std::call_once(once[device], [&] {
         cudaDeviceProp properties{};
         check(cudaGetDeviceProperties(&properties, device), "device properties");
-        facts[device].cc                     = 100 * properties.major + 10 * properties.minor;
-        facts[device].sm_count               = properties.multiProcessorCount;
-        facts[device].shared_per_block_optin = properties.sharedMemPerBlockOptin;
+        facts[device].cc       = 100 * properties.major + 10 * properties.minor;
+        facts[device].sm_count = properties.multiProcessorCount;
+        // On Pascal (sm_60, sm_61), sharedMemPerBlockOptin is 0; the usable limit is
+        // sharedMemPerBlock (48 KiB).
+        facts[device].shared_per_block_optin =
+            std::max(properties.sharedMemPerBlock, properties.sharedMemPerBlockOptin);
     });
     return facts[device];
 }

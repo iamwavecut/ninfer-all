@@ -8,6 +8,7 @@
 
 #include "core/cuda_host_handshake.h"
 #include "core/device.h"
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 #include "cuda_availability.h"
 
@@ -48,7 +49,7 @@ void set_limit(const char* seconds) {
 
 __global__ void spin_until_set(const unsigned int* flag) {
     cuda::atomic_ref<const unsigned int, cuda::thread_scope_system> released(*flag);
-    while (released.load(cuda::memory_order_acquire) == 0) { __nanosleep(1000); }
+    while (released.load(cuda::memory_order_acquire) == 0) { ninfer::core::device_poll_pause(1000); }
 }
 
 // The device's stream held by spin_until_set until release(): one block, or as many as every

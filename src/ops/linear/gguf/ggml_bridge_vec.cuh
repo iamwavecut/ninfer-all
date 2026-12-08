@@ -2217,7 +2217,8 @@ __device__ __forceinline__ void decode_quantize(const __nv_bfloat16* x, std::int
                 const std::uint32_t t23 = __byte_perm(a2, a3, odd ? 0x7362 : 0x5140);
                 words[0] = int(__byte_perm(t01, t23, 0x5410));
                 words[1] = int(__byte_perm(t01, t23, 0x7632));
-                total_q  = __dp4a(int(lo), 0x01010101, __dp4a(int(hi), 0x01010101, 0));
+                total_q  = ggml_cuda_dp4a(int(lo), 0x01010101,
+                                          ggml_cuda_dp4a(int(hi), 0x01010101, 0));
                 total_q += __shfl_xor_sync(0xFFFFFFFFu, total_q, 1);
                 total_q += __shfl_xor_sync(0xFFFFFFFFu, total_q, 2);
             }

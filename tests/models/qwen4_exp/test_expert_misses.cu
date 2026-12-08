@@ -32,6 +32,7 @@
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/device_poll.cuh"
 #include "core/host_pages.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
@@ -95,7 +96,7 @@ __global__ void busy_kernel(unsigned long long nanoseconds) {
     unsigned long long start = 0, now = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
     do {
-        __nanosleep(100000);
+        ninfer::core::device_poll_pause(100000);
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
     } while (now - start < nanoseconds);
 }

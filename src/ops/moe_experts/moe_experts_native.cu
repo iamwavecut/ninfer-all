@@ -208,7 +208,7 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
             const int words = packed_four<Format, K>(w, row, column, weight_scale);
             if constexpr (A8) {
                 const int input = *reinterpret_cast<const int*>(q + column);
-                sum = fmaf(float(__dp4a(words, input, 0)),
+                sum = fmaf(float(pre_sm80::dp4a_s8(words, input, 0)),
                            weight_scale * x_scales[column / 32], sum);
             } else {
 #pragma unroll

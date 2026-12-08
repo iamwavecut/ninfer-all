@@ -23,7 +23,8 @@ constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
 
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
-    const bool volta         = tier == ops::DeviceTier::Volta;
+    const bool pascal        = tier == ops::DeviceTier::Pascal;
+    const bool pre_turing    = pascal || tier == ops::DeviceTier::Volta;
     const bool turing_shapes = ops::turing_shapes(tier);
     const auto add = [&](std::string key, std::vector<std::string> candidates) {
         catalog.push_back({std::move(key), std::move(candidates)});
@@ -48,7 +49,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread", {"one"}); }
         add(base + "/whole", {"one"});
     }
-    if (!volta && !turing_shapes) {
+    if (!pre_turing && !turing_shapes) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has
         // the routed-expert matrix kernel only.
         for (const char* format :
@@ -71,11 +72,11 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         }
     }
 
-    if (!volta) {
-        // A Volta card runs its own projection, decode-attention and single-row prompt routes
-        // (ops/linear/sm70, small_t_sm70_*.cuh, sm70/prompt.cu), which consult none of the projection
-        // and attention keys below; besides the GGUF load schedules above it calibrates the GDN
-        // prefill switch alone.
+    if (!pre_turing) {
+        // Pascal and Volta run their own projection, decode-attention and prompt routes, which
+        // consult none of the projection and attention keys below; besides the GGUF load schedules
+        // above, Volta calibrates the GDN prefill switch alone and Pascal omits gdn_two_stage as
+        // well (past its 48 KiB per-block shared-memory limit).
 
         // Ternary Bonsai 2 projections: the small-T kernel's row and column tiles per shape, and
         // the small-T kernel against the prefill GEMM per width.
@@ -153,11 +154,14 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         }
     }
 
-    // The two-stage GDN prefill for 48 and 32 value heads.
-    add("gdn_two_stage/h48", {"on"});
-    add("gdn_two_stage/h32", {"on"});
+    // The two-stage GDN prefill for 48 and 32 value heads (exceeds Pascal's 48 KiB shared-memory
+    // limit).
+    if (!pascal) {
+        add("gdn_two_stage/h48", {"on"});
+        add("gdn_two_stage/h32", {"on"});
+    }
 
-    if (!volta) {
+    if (!pre_turing) {
         // Prompt attention switches, measured on rk8v4. A card without the standard INT8 prompt
         // kernel (causal_prompt_i8_standard) has nothing to pack or to compare the fast one
         // against.
@@ -212,9 +216,10 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
 } // namespace
 
 const std::vector<RouteCatalogEntry>& calibration_route_catalog(ops::DeviceTier tier) {
-    static const std::array<std::vector<RouteCatalogEntry>, 4> catalogs = {
-        build_catalog(ops::DeviceTier::Volta), build_catalog(ops::DeviceTier::Turing),
-        build_catalog(ops::DeviceTier::Ampere), build_catalog(ops::DeviceTier::Blackwell)};
+    static const std::array<std::vector<RouteCatalogEntry>, 5> catalogs = {
+        build_catalog(ops::DeviceTier::Pascal), build_catalog(ops::DeviceTier::Volta),
+        build_catalog(ops::DeviceTier::Turing), build_catalog(ops::DeviceTier::Ampere),
+        build_catalog(ops::DeviceTier::Blackwell)};
     return catalogs[static_cast<std::size_t>(tier)];
 }
 
@@ -254,9 +259,10 @@ std::string catalog_digest(ops::DeviceTier tier) {
 } // namespace
 
 const std::string& calibration_route_catalog_digest(ops::DeviceTier tier) {
-    static const std::array<std::string, 4> digests = {
-        catalog_digest(ops::DeviceTier::Volta), catalog_digest(ops::DeviceTier::Turing),
-        catalog_digest(ops::DeviceTier::Ampere), catalog_digest(ops::DeviceTier::Blackwell)};
+    static const std::array<std::string, 5> digests = {
+        catalog_digest(ops::DeviceTier::Pascal), catalog_digest(ops::DeviceTier::Volta),
+        catalog_digest(ops::DeviceTier::Turing), catalog_digest(ops::DeviceTier::Ampere),
+        catalog_digest(ops::DeviceTier::Blackwell)};
     return digests[static_cast<std::size_t>(tier)];
 }
 
