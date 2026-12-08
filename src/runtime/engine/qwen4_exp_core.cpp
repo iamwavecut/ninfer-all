@@ -405,17 +405,18 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     auto instance = std::make_unique<Qwen4ExpInstance>(Qwen4ExpInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path      = options.chat_template_path,
-                                 .architecture            = text.dense()
-                                                                ? models::Architecture::Qwen4
-                                                                : models::Architecture::Qwen4Exp,
-                                 .vision_enabled          = options.enable_vision,
-                                 .max_context             = options.max_context,
-                                 .media_cache_bytes       = options.media_cache_bytes,
-                                 .media_live_bytes        = options.media_live_bytes,
-                                 .thinking_budget_message = options.thinking_budget_message,
-                                 .loop_cd = text.loop && text.loop->looping() &&
-                                            text.loop->cd_omega != 0}),
+            model->resources(),
+            {.chat_template_path = options.chat_template_path,
+             .architecture =
+                 text.dense() ? models::Architecture::Qwen4 : models::Architecture::Qwen4Exp,
+             .vision_enabled           = options.enable_vision,
+             .max_context              = options.max_context,
+             .media_cache_bytes        = options.media_cache_bytes,
+             .media_live_bytes         = options.media_live_bytes,
+             .media_preprocess_threads = options.media_preprocess_threads,
+             .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .thinking_budget_message  = options.thinking_budget_message,
+             .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
