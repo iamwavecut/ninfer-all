@@ -217,9 +217,11 @@ struct Executor::Impl {
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
         std::unique_ptr<WorkspaceArena> workspace;
+        DeviceBuffer grouped; // as Impl::grouped
     };
 
     std::vector<ExpertPeer> expert_peers; // by rank; rank 0's is unused
+    DeviceBuffer grouped; // the decode kernels' state (gguf::MoeGroupedCall) on rank 0
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     DeviceBuffer expert_pack; // a call's packed input, on rank 0
     // The head divided over the ranks for calls of up to kMaxVectorColumns columns
@@ -575,6 +577,7 @@ struct Executor::Impl {
         d_starts    = DeviceBuffer(rows * 4);
         route_done             = DeviceBuffer(4);
         route_done.fill();
+        grouped     = grouped_state();
         h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
         CUDA_CHECK(cudaStreamCreateWithFlags(&branch_stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&branch_fork, cudaEventDisableTiming));
@@ -1223,6 +1226,7 @@ struct Executor::Impl {
             RankBinding bind(device, r);
             CUDA_CHECK(cudaStreamCreateWithFlags(&expert_peers[r].stream, cudaStreamNonBlocking));
             expert_peers[r].workspace = std::make_unique<WorkspaceArena>(expert_part_bytes(t));
+            expert_peers[r].grouped   = grouped_state();
         }
         divide_head();
     }
@@ -1271,6 +1275,19 @@ struct Executor::Impl {
             act, on);
     }
 
+    // Whether a call of t tokens runs block p's experts through the decode kernels.
+    [[nodiscard]] bool grouped_experts(const LayerPlan& p, int t) const {
+        return gguf::moe_grouped_supported(p.gate_up_type, p.down_type, hidden,
+                                           int(config.moe_intermediate_size), t,
+                                           int(config.top_k_experts), gguf::GateActivation::Silu);
+    }
+    [[nodiscard]] DeviceBuffer grouped_state() const {
+        DeviceBuffer state(gguf::moe_grouped_state_bytes(int(config.top_k_experts),
+                                                         int(config.moe_intermediate_size)));
+        state.fill();
+        return state;
+    }
+
     // One rank's part of a MoE call of block `p`: the call's pairs routed to the experts the rank
     // holds (rank `rank` of LayerPlan::expert_held), through its `tables`, weighted into the
     // 2^-32 fixed-point sum `fixed` ([T][H]). Up to 8 tokens read the call's q8_1 activation
@@ -1280,8 +1297,8 @@ struct Executor::Impl {
     // experts each rank holds.
     void expert_part(const LayerPlan& p, std::size_t rank, const void* const* tables,
                      const void* act, const __nv_bfloat16* x, const std::int32_t* ids,
-                     float* weights, int t,
-                     unsigned long long* fixed, WorkspaceArena& space, cudaStream_t on) {
+                     float* weights, int t, unsigned long long* fixed, void* state,
+                     WorkspaceArena& space, cudaStream_t on) {
         auto scope  = space.scope();
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
@@ -1315,17 +1332,29 @@ struct Executor::Impl {
             gguf::MoeOutput out;
             out.weighted = fixed;
             out.weights  = weights;
-            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
-                                    middle, chunk, on);
+            const bool guard   = gguf::vector_activation_f16_sums(p.down_type);
+            const bool decode  = grouped_experts(p, t);
+            const gguf::MoeGroupedCall call{p.gate_up_type, p.down_type, gate, up, down, routing,
+                                            t, k, act, middle, act2, state, weights, fixed};
+            if (decode) {
+                gguf::moe_grouped_up(call, !guard, on);
+            } else {
+                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
+                                        middle, chunk, on);
+            }
             // Every pair's middle is quantized; another rank's pairs are never read.
-            if (gguf::vector_activation_f16_sums(p.down_type)) {
+            if (guard) {
                 const kernels::Q8Rows middle_q{
                     static_cast<std::int8_t*>(act2),
                     reinterpret_cast<half2*>(static_cast<std::byte*>(act2) +
                                              gguf::vector_activation_scales_offset(width, pairs))};
                 kernels::quantize_pairs(middle, pairs, width, weights, middle_q, on);
-            } else {
+            } else if (!decode) {
                 gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, on);
+            }
+            if (decode) {
+                gguf::moe_grouped_down(call, on);
+                return;
             }
             gguf::moe_vector_product(p.down_type, down, routing, max_active, 1, k, act2, pairs, out,
                                      chunk, on);
@@ -1374,13 +1403,13 @@ struct Executor::Impl {
             expert_part(p, r, static_cast<const void* const*>(p.peer_tables[r].p), input, reinterpret_cast<const __nv_bfloat16*>(input),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
                         reinterpret_cast<float*>(input + layout.weights), t,
-                        static_cast<unsigned long long*>(expert_exchange->part(r)), *peer.workspace,
-                        peer.stream);
+                        static_cast<unsigned long long*>(expert_exchange->part(r)), peer.grouped.p,
+                        *peer.workspace, peer.stream);
             expert_exchange->reply(r, part, slot, peer.stream);
         }
         auto* fixed = static_cast<unsigned long long*>(workspace->alloc_bytes(part).data);
         expert_part(p, 0, static_cast<const void* const*>(p.tables.p), act, x,
-                    ids, weights, t, fixed, *workspace, stream);
+                    ids, weights, t, fixed, grouped.p, *workspace, stream);
         shared();
         std::vector<const unsigned long long*> parts;
         for (void* received : expert_exchange->collect(part, slot, stream)) {
@@ -1804,13 +1833,25 @@ struct Executor::Impl {
                 static_cast<std::int8_t*>(act2),
                 reinterpret_cast<half2*>(static_cast<std::byte*>(act2) +
                                          gguf::vector_activation_scales_offset(width, pairs))};
+            const bool decode  = grouped_experts(p, t);
             const auto compute = [&](const gguf::MoeRouting& part) {
-                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
-                                        middle, chunk, stream);
+                const gguf::MoeGroupedCall grouped_call{
+                    p.gate_up_type, p.down_type, gate, up, down, part, t, k, act, middle, act2,
+                    grouped.p, weights, fixed};
+                if (decode) {
+                    gguf::moe_grouped_up(grouped_call, !guard, stream);
+                } else {
+                    gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
+                                            middle, chunk, stream);
+                }
                 if (guard) {
                     kernels::quantize_pairs(middle, pairs, width, weights, middle_q, stream);
-                } else {
+                } else if (!decode) {
                     gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, stream);
+                }
+                if (decode) {
+                    gguf::moe_grouped_down(grouped_call, stream);
+                    return;
                 }
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, stream);
@@ -1818,15 +1859,18 @@ struct Executor::Impl {
             if (call) {
                 // Both stages add to the same exact fixed-point sum, zeroed once above, each over
                 // its experts of the call's sorted routes; the shared expert runs between them,
-                // while the missing experts arrive. Quantization reads every pair: the cached stage
-                // finds the other pairs cleared, the missing stage the cached pairs' middles.
+                // while the missing experts arrive. Quantization reads every pair (the decode
+                // kernels' own only a stage's): the cached stage finds the other pairs cleared, the
+                // missing stage the cached pairs' middles.
                 const auto stage = [&](const std::int32_t* set) {
                     gguf::MoeRouting part = routing;
                     part.active_count     = set;
                     part.active           = set + 1;
                     return part;
                 };
-                CUDA_CHECK(cudaMemsetAsync(middle, 0, std::size_t(pairs) * width * 2, stream));
+                if (!decode || guard) {
+                    CUDA_CHECK(cudaMemsetAsync(middle, 0, std::size_t(pairs) * width * 2, stream));
+                }
                 compute(stage(call->cached_experts));
                 shared();
                 delivery->await(stream);
