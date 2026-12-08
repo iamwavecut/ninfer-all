@@ -3,14 +3,11 @@
 //
 // An NVFP4 weight is an E2M1 code times its sub-block's E4M3 scale: three significant bits times
 // four, so the product is a BF16 value exactly. A thread decodes the weights it owns to BF16 pairs
-// and feeds them to mma.m16n8k16 with the tokens' BF16 inputs as the other operand: no activation
-// is quantized, and each row's sum is an FP32 tensor-core sum of exact products. The product does
-// not care in which order a row's values meet the inputs', so a thread owns whole 64-value blocks
-// of its two rows (block b of a row belongs to the thread with b % 4 == lane % 4) and reads them as
-// stored; the inputs come in the order decode_half pairs the values (nvfp4_tc_prep), the down
-// kernel's from the up kernel's store. RTX 50-series cards convert a code byte to a pair in one
-// instruction; older tensor-core cards place two codes 16 bits apart as BF16 bits and scale them in
-// one BF16 multiplication, exactly, as 2^-9 of the weights, and the sums take the 2^9 back.
+// and feeds them to mma.m16n8k16 with BF16 inputs and FP32 accumulation. Each lane owns whole
+// 64-value blocks of two rows (block b belongs to lane b % 4 within its group). Each MMA operand
+// pair holds the two values of one stored code byte. The input and middle use the same order.
+// Changing the pairing changes how the tensor cores round the sum. On sm_80 through sm_89 the
+// decoder forms exact BF16 weights scaled by 2^-9, and the kernels multiply the sums by 2^9.
 #include "moe_experts_nvfp4_tc.h"
 
 #include "core/device_launch.h"
@@ -214,10 +211,8 @@ __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std
 #    else
 // A code's magnitude bits at [8:6] and its sign at [15] read as BF16 are the E2M1 value times
 // 2^-126, its subnormals included. The scale operand carries 2^117 (2^126 would pass BF16's range),
-// so a weight is 2^-9 of itself, exact, and kSumFold returns the sums. Codes 16 bits apart in a word
-// form a pair at once (pair_value). A code at [9:6] plus 0x7E00 carries its sign bit into [15], or
-// leaves ones that the mask drops: as many instructions as moving the sign by itself, one fewer of
-// them in the multiplier's pipe (the down kernel at eight tokens on an A40: 51.3 us against 59.4).
+// so each decoded weight is scaled by 2^-9. kSumFold restores the sum after the tensor-core
+// product. Adding 0x7E00 carries a code's sign bit into bit 15, and the mask keeps its magnitude.
 __device__ __forceinline__ __nv_bfloat162 bf16_pair(std::uint32_t bits) {
     return *reinterpret_cast<const __nv_bfloat162*>(&bits);
 }
@@ -238,16 +233,12 @@ __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const std::uint32_t v         = words[w] >> (8 * i);
-            const std::uint32_t values[2] = {((v & 0x000F000Fu) * 64u + 0x7E007E00u) & 0x81C081C0u,
-                                             ((v & 0x00F000F0u) * 4u + 0x7E007E00u) & 0x81C081C0u};
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const __nv_bfloat162 value =
-                    __hmul2_rn(bf16_pair(values[j]), w < 2 ? first : second);
-                out[4 * w + 2 * i + j] = *reinterpret_cast<const std::uint32_t*>(&value);
-            }
+        for (int i = 0; i < 4; ++i) {
+            const std::uint32_t byte  = words[w] >> (8 * i);
+            const std::uint32_t codes = (byte & 0x0Fu) | ((byte & 0xF0u) << 12);
+            const std::uint32_t bits  = ((codes << 6) + 0x7E007E00u) & 0x81C081C0u;
+            const __nv_bfloat162 value = __hmul2_rn(bf16_pair(bits), w < 2 ? first : second);
+            out[4 * w + i] = *reinterpret_cast<const std::uint32_t*>(&value);
         }
     }
 }
@@ -268,23 +259,10 @@ __device__ __forceinline__ void mma_frag(const FragW& f, const std::uint32_t (&x
 
 #endif // __CUDA_ARCH__ >= 800
 
-// The order in which decode_half pairs a 16-value sub-block's values: the first value of pair p
-// (the second is kPairStep further), and where value q of the sub-block lies in that order. A code
-// byte holds values j and j + 8: one instruction converts it on sm_100 and newer.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-constexpr int kPairStep  = 8;
 constexpr float kSumFold = 1.0f;
-__device__ __forceinline__ int pair_value(int p) { return p; }
-__device__ __forceinline__ int value_place(int q) { return 2 * (q & 7) + (q >> 3); }
 #else
-constexpr int kPairStep  = 2;
 constexpr float kSumFold = 512.0f;
-__device__ __forceinline__ int pair_value(int p) {
-    return (p & 4) | ((p >> 1) & 1) | ((p & 1) << 3);
-}
-__device__ __forceinline__ int value_place(int q) {
-    return 2 * ((q & 4) | ((q & 1) << 1) | (q >> 3)) + ((q >> 1) & 1);
-}
 #endif
 
 __global__ void nvfp4_tc_prep_kernel(Nvfp4TcPrepArgs p) {
@@ -294,9 +272,9 @@ __global__ void nvfp4_tc_prep_kernel(Nvfp4TcPrepArgs p) {
     const int half    = p.k / 2;
     for (int i = index; i < p.tokens * half; i += threads) {
         const int token = i / half, pair = i % half;
-        const int value = 64 * (pair / 32) + 16 * ((pair % 32) / 8) + pair_value(pair % 8);
+        const int value = 64 * (pair / 32) + 16 * ((pair % 32) / 8) + pair % 8;
         const auto* x   = reinterpret_cast<const std::uint16_t*>(p.m) + std::int64_t(token) * p.k;
-        p.permuted[i]   = std::uint32_t(x[value]) | (std::uint32_t(x[value + kPairStep]) << 16);
+        p.permuted[i]   = std::uint32_t(x[value]) | (std::uint32_t(x[value + 8]) << 16);
     }
     if (p.zero != nullptr) {
         for (int i = index; i < p.zero_count; i += threads) { p.zero[i] = 0; }
@@ -304,7 +282,7 @@ __global__ void nvfp4_tc_prep_kernel(Nvfp4TcPrepArgs p) {
 }
 
 // Where the up kernel stores middle row r.
-__device__ __forceinline__ int permuted_row(int r) { return (r & ~15) | value_place(r & 15); }
+__device__ __forceinline__ int permuted_row(int r) { return (r & ~15) | (2 * (r & 7) + ((r >> 3) & 1)); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
