@@ -828,28 +828,11 @@ struct SequenceState {
     std::int32_t rope_delta = 0;
 };
 
-// The CUDA Graphs of one pass shape of a single sequence, or of a batch of several, which every
-// sequence or batch of that size shares: a graph per segment (a decode step, a verification at one
-// width) or one (a draft chain on one device with every expert there, a draft step). The first run
-// of the shape is eager, so every lazy initialization of the ops it reaches happens outside a
-// capture; the next run captures the graphs for its sequences, and a run of others captures their
-// pass and updates them in place: its nodes are the same kernels and copies over the other
-// sequences' states. They read the
-// tokens, their positions and n-gram rows from the ranks' staged planes, so they stay valid across
-// positions and resets.
-struct PassGraphs {
-    bool eager = false; // never captured: the device had no room
-    std::vector<DecodeGraphExecutable> graphs;
-    const SequenceState* sequence = nullptr; // the sequence a chain's graph runs
-    std::vector<const SequenceState*> batch; // the sequences a pass's graphs run, by row
-    std::uint32_t runs = 0;
-};
-
 // Consecutive layers on one rank, in pass order. The first segment also embeds the tokens, the
 // segment on the head rank after the last layer also runs the final mixer and the head. A rank's
 // first PLE layer starts a segment (`rows`) before which the pass uploads the n-gram rows, so the
 // layers before it run while the rows are read. A run of layers splits into segments of
-// kSegmentLayers layers, then twice as many each time: a captured segment is one CUDA Graph, and
+// kSegmentLayers layers, normally doubling each time: a captured segment is one CUDA Graph, and
 // the device starts a graph only once its launch has submitted every node (about 1.8 us a kernel on
 // a 4090: 2.9 ms for a 44-layer verification), so a short first graph lets the device run while the
 // host launches the rest, and the longer ones after it are launched before it is done.
@@ -857,6 +840,20 @@ struct Segment {
     std::size_t rank  = 0;
     std::size_t begin = 0, end = 0; // layers
     bool embed = false, head = false, rows = false;
+};
+
+// The CUDA Graphs of one pass shape of a single sequence, or of a batch of several, which every
+// sequence or batch of that size shares: a graph per segment (a decode step, a verification at one
+// width) or one (a draft chain on one device with every expert there, a draft step). The first run
+// is eager so lazy Op initialization happens outside capture. Later captures for different
+// sequences update the same graphs, which read the pass inputs from the ranks' staged planes.
+struct PassGraphs {
+    bool eager = false; // never captured: the device had no room
+    std::vector<DecodeGraphExecutable> graphs;
+    std::span<const Segment> segment_plan; // also gives each graph's rank at teardown
+    const SequenceState* sequence = nullptr; // the sequence a chain's graph runs
+    std::vector<const SequenceState*> batch; // the sequences a pass's graphs run, by row
+    std::uint32_t runs = 0;
 };
 
 // One wait for the n-gram rows on the stream of the rank that reads them: `wanted` completes when
@@ -1168,6 +1165,7 @@ struct Executor::Impl {
     // RoPE axes and LoopCD lane.
     static constexpr std::uint64_t kStagedWords = 8;
     std::vector<Segment> segments;
+    std::vector<Segment> short_verify_segments;
     std::vector<RankState> ranks;
     std::vector<SequenceState> sequences;
     ImageFloors image_floors;
@@ -1728,7 +1726,7 @@ struct Executor::Impl {
         }
         const auto reset_segments = [&](PassGraphs& shape) {
             for (std::size_t i = 0; i < shape.graphs.size(); ++i) {
-                RankBinding bind(device, segments[i].rank);
+                RankBinding bind(device, shape.segment_plan[i].rank);
                 shape.graphs[i].reset();
             }
         };
@@ -2593,6 +2591,7 @@ struct Executor::Impl {
     }
 
     void plan_segments() {
+        std::vector<Segment> ranges;
         std::vector<bool> ple_seen(device.size(), false);
         bool first_ple = true;
         Segment current{.rank = 0, .begin = 0, .end = 0, .embed = true};
@@ -2604,37 +2603,43 @@ struct Executor::Impl {
                 if (std::exchange(first_ple, false)) { rows_rank = rank; }
             }
             if (rank != current.rank || rows) {
-                if (current.end > current.begin || current.embed) { segments.push_back(current); }
+                if (current.end > current.begin || current.embed) { ranges.push_back(current); }
                 current = Segment{.rank = rank, .begin = i, .end = i, .rows = rows};
             }
             current.end = i + 1;
         }
         if (current.rank != model.head_rank()) {
-            segments.push_back(current);
+            ranges.push_back(current);
             current =
                 Segment{.rank = model.head_rank(), .begin = layers.size(), .end = layers.size()};
         }
         current.head = true;
-        segments.push_back(current);
+        ranges.push_back(current);
         // Launch-sized pieces; a boundary writes the stack before the next layer reads it, the
         // rounding the fused write-read takes (hyper_connection_write_read).
-        std::vector<Segment> pieces;
-        for (const Segment& segment : segments) {
-            Segment piece    = segment;
-            std::size_t most = kSegmentLayers;
-            while (piece.end - piece.begin > most) {
-                Segment first = piece;
-                first.end     = piece.begin + most;
-                first.head    = false;
-                most *= 2;
-                pieces.push_back(first);
-                piece.begin = first.end;
-                piece.embed = false;
-                piece.rows  = false;
+        const auto split = [&](std::vector<Segment>& pieces, bool grow) {
+            for (Segment piece : ranges) {
+                std::size_t most = kSegmentLayers;
+                while (piece.end - piece.begin > most) {
+                    Segment first = piece;
+                    first.end     = piece.begin + most;
+                    first.head    = false;
+                    pieces.push_back(first);
+                    piece.begin = first.end;
+                    piece.embed = false;
+                    piece.rows  = false;
+                    if (grow) { most *= 2; }
+                }
+                pieces.push_back(piece);
             }
-            pieces.push_back(piece);
+        };
+        split(segments, true);
+        // On one Blackwell device, growing graphs can delay the host service's copies while
+        // another GPU client runs. Keep its verification graphs at most six layers long.
+        if (device.size() == 1 && model.options().experts == ExpertResidency::Host &&
+            ops::device_tier(device.device_ids().front()) == ops::DeviceTier::Blackwell) {
+            split(short_verify_segments, false);
         }
-        segments = std::move(pieces);
     }
 
     // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache
@@ -7336,7 +7341,8 @@ struct Executor::Impl {
     // Whether a pass over `parts`, `t` tokens in all (a decode step, or a verification while
     // `verifying`), runs from the graphs of `shape`, a graph per segment: false at the shape's
     // first run, else they are captured, or updated, for the parts' sequences (PassGraphs).
-    bool bind_segments(PassGraphs& shape, std::span<const Part> parts, std::int32_t t) {
+    bool bind_segments(PassGraphs& shape, std::span<const Segment> plan,
+                       std::span<const Part> parts, std::int32_t t) {
         if (shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) { return false; }
         const auto runs = [](const SequenceState* sequence, const Part& part) {
             return sequence == part.sequence;
@@ -7345,9 +7351,10 @@ struct Executor::Impl {
                                                 parts.begin(), parts.end(), runs)) {
             return true;
         }
-        shape.graphs.resize(segments.size());
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-            const Segment& segment = segments[i];
+        shape.segment_plan = plan;
+        shape.graphs.resize(plan.size());
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const Segment& segment = plan[i];
             RankBinding bind(device, segment.rank);
             DecodeGraphDefinition definition;
             definition.capture(ranks[segment.rank].stream, [&] {
@@ -7451,11 +7458,14 @@ struct Executor::Impl {
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
                             : batched != batch_verify_graphs.end() ? &batched->second
                                                                    : nullptr;
-        const bool replay = shape != nullptr && bind_segments(*shape, parts, t);
-        for (std::size_t i = 0; i < segments.size(); ++i) {
-            const Segment& segment = segments[i];
-            if (i > 0 && segments[i - 1].rank != segment.rank) {
-                cross(segments[i - 1].rank, segment.rank, t);
+        const bool short_verify = verify_graph && !short_verify_segments.empty() &&
+                                  served_by_misses(t) && misses->service_submits(t);
+        const std::span<const Segment> plan = short_verify ? short_verify_segments : segments;
+        const bool replay = shape != nullptr && bind_segments(*shape, plan, parts, t);
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const Segment& segment = plan[i];
+            if (i > 0 && plan[i - 1].rank != segment.rank) {
+                cross(plan[i - 1].rank, segment.rank, t);
             }
             RankBinding bind(device, segment.rank);
             // Under tensor parallelism every rank runs the PLE layer and takes its rows.

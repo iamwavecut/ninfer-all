@@ -743,6 +743,19 @@ thread-block clusters on every Blackwell card: on this card they are slower at o
 [device profile](../device-profiles.md#what-is-calibrated) now names the earlier launches where they
 measured faster. The loss with drafts did not appear on two rented RTX 5070s.
 
+The reporter's [follow-up traces](https://github.com/iamwavecut/ninfer-all/issues/693#issuecomment-7510774309)
+show that copies submitted by the host wait in the CUDA queue during the last verification graph,
+which grew from 3 layers to 21. On a single Blackwell GPU, verification that waits on host-submitted
+expert copies now uses graphs of at most six layers.
+
+On a rented RTX 5070 at 250 W, shorter graphs increased decode throughput under a competing CUDA
+context by 75–81% with DFlash2 and 78–85% with MTP over three prompts. The idle changes were −0.9%
+to +2.4%. On an RTX PRO 6000 Blackwell Server Edition at 600 W, MTP went from 49.8–85.3 to
+79.9–133.6 tok/s under the competing context, a 53–60% gain, and changed by 1.0–1.7% at idle.
+Greedy token IDs matched for each prompt in both graph layouts. The RTX 5070 used GSQ IQ3_XXS and
+a BF16 n-gram table, and the RTX PRO 6000 used Q8_0 for both. The rented-host tests used a CUDA
+workload to compete for GPU time. The reporter's Wayland run used the released graph layout.
+
 ## Send a report
 
 Open an [issue](https://github.com/iamwavecut/ninfer-all/issues) with:
