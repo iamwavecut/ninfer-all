@@ -10,10 +10,12 @@ This guide runs NInfer on Linux from the published container image, or builds it
 | `120a` | RTX 50 series and RTX PRO 6000 Blackwell | CUDA 13.1 or newer except 13.2.0 and 13.2.1 ([CUDA toolkits](#cuda-toolkits)) |
 | `80` | A100 class (GA100), an unmeasured compatibility target | CUDA 12.8 or newer |
 | `70` | Tesla V100 (Volta) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_70`) |
+| `60`, `61` | Tesla P100 (`60`), GTX 10 series / TITAN X / Tesla P40 / Quadro P-series (`61`) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_60`/`sm_61`) |
 | `75` | TITAN RTX and RTX 20 series (Turing), through the [Turing tier](maintainer/build-system.md#turing-tier-75) | CUDA 12.8 or newer |
 
-An `89` or `120a` build does not run on an RTX 3090, only a `70` build runs on a V100, and only
-a `75` build on a Turing card. See [Turing](#turing-sm_75) and [Tesla V100](#tesla-v100-sm_70) for
+An `89` or `120a` build does not run on an RTX 3090, only a `60`/`61` build runs on Pascal, only a
+`70` build runs on a V100, and only a `75` build on a Turing card. See
+[Pascal](#pascal-sm_60-sm_61), [Turing](#turing-sm_75) and [Tesla V100](#tesla-v100-sm_70) for
 what those builds change.
 
 ## CUDA toolkits
@@ -289,6 +291,56 @@ the [measurements](performance/tesla-v100-2026-10.md#models-on-a-16-gb-card).
 
 The V100-SXM2-16GB and V100-SXM2-32GB device route profiles are built in; another V100 part
 calibrates at first start, in about nine seconds (see [device profiles](device-profiles.md)).
+
+## Pascal (sm_60, sm_61)
+
+A `61` build runs on consumer, workstation and data-center Pascal GPUs with native `dp4a`
+(GTX 1080 Ti, GTX 1080, GTX 1070/1070 Ti, TITAN X/Xp, Quadro P4000/P5000/P6000, Tesla P40/P4).
+A `60` build targets GP100 (Tesla P100, Quadro GP100), which has native FP16x2 arithmetic and no
+`dp4a`. Both require CUDA 12.8 or 12.9: CUDA 13 removed `sm_60`/`sm_61` support, and configure
+refuses that combination. Configure with `-DCMAKE_CUDA_ARCHITECTURES=61` (or `60`, or a multiarch
+list such as `60;61;70;75;80;86;89` for heterogeneous pipelines with Volta/Turing/Ampere/Ada cards):
+
+```bash
+cmake -S . -B build-sm61 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+  -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" \
+  -DCMAKE_CUDA_ARCHITECTURES=61 \
+  -DNINFER_BUILD_APPS=ON
+
+cmake --build build-sm61 -j
+```
+
+Pascal has no tensor cores and a fixed 48 KiB per-block shared-memory limit (no >48 KiB dynamic
+shared-memory opt-in), so a Pascal tier build runs dedicated FP32 SIMT routes where Volta uses
+tensor cores or >48 KiB shared memory:
+
+- **Dense projections** of every native format (T2, Q2, Q4, Q5, Q6, Q8, BF16, FP8, NVFP4) up to 64
+  columns run in FP32 SIMT (`src/ops/linear/sm60/sm60_small.cu`) with zero workspace and no FP16
+  saturation; from 65 columns (`NINFER_SM70_CUBLAS_MIN`) they dequantize into 32 MiB slabs and call
+  `cublasGemmEx` with FP32 accumulation. T2 projections at 1–8 columns keep the `dp4a` integer route
+  on `sm_61` (and software emulation on `sm_60`).
+- **GGUF projections and FlashAttention**: `sm_61` keeps NInfer's native `dp4a` MMQ/MMVQ routes
+  (rather than Volta's FP16 tensor-core GGUF paths). GGUF FlashAttention uses a native <=48 KiB FP32
+  SIMT kernel (`src/ops/linear/gguf/ggml_fattn_sm60.cuh`) across all KV formats and head dimensions
+  (`64..512`).
+- **Causal-cache attention**: all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`,
+  `rk4v4-e8`, `rk2v4-e8`, `fp8`, `nvfp4`, `k8v4`; `bf16p` is rejected) run on <=48 KiB FP32 SIMT
+  prompt (26.1 KiB SMEM) and split-KV small-T (17.4–26.4 KiB SMEM) kernels under
+  `src/ops/softmax_attention/dense/causal_cache/sm60/`, including `Partial=true` for
+  `--tensor-attention positions`.
+- **Multi-GPU & heterogeneous rigs**: homogeneous multi-Pascal setups (`--devices`,
+  `--tensor-parallel`, `--tensor-attention positions`) and heterogeneous Pascal +
+  Volta/Turing/Ampere/Ada rigs share the `cuda12.9` multiarch build (`60;61;70;75;80;86;89`).
+  Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
+  process is refused by the launcher because no single CUDA toolkit compiles both targets.
+
+The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 routed keys
+each); other Pascal cards calibrate once at first start (see [device profiles](device-profiles.md)).
+`sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
+compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
 ## Build options
 

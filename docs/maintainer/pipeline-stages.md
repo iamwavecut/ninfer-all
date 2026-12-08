@@ -35,7 +35,7 @@ CI and was run by a contributor, not measured here.
 (`core/device.cu`) checks before any weight is uploaded by loading a kernel on each, and the model
 family checks each device's compute capability. An `86` build therefore pipelines RTX 30 with RTX
 40 cards, and an `80` build, whose sm_80 code also runs on 8.6 and 8.9, an A100 with either. A build
-of several architectures (`70;75;80;86;89`, `75;80;86;89;120a`) pipelines cards of different code
+of several architectures (`60;61;70;75;80;86;89`, `75;80;86;89;120a`) pipelines cards of different code
 tiers, such as a V100 with a TITAN RTX and RTX 30 cards. Each rank runs the code it would run alone:
 its tier's kernels, shapes and routes (`ops/common/device_tier.h`), the weight layout and
 activation permissions of its tier (`apply_device_layouts`, `apply_rank_policies`), and the route

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tarfile
 
-VARIANTS = {'12.9': ['70', '75', '80', '86', '89'],
+VARIANTS = {'12.9': ['60', '61', '70', '75', '80', '86', '89'],
             '13.4': ['75', '80', '86', '89', '120a']}
 COMMANDS = ['ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate',
             'ninfer-perplexity', 'ninfer-ngram-profile']

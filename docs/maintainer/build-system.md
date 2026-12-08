@@ -1,18 +1,18 @@
 # Build system
 
 NInfer builds from its source tree with CMake 3.28+ and C++/CUDA 20.
-`CMAKE_CUDA_ARCHITECTURES` lists one or more of `70`, `75`, `80`, `86` (the default), `89` and
+`CMAKE_CUDA_ARCHITECTURES` lists one or more of `60`, `61`, `70`, `75`, `80`, `86` (the default), `89` and
 `120a` ([several architectures](#builds-of-several-architectures)); configure refuses anything
-else. CUDA 12.8 or newer builds `75` and the `sm_8x` targets, a build with `70` needs CUDA 12.x
-([Tesla V100](../build-linux.md#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
-newer except 13.2.0 and 13.2.1, so `70` and `120a` cannot share a build.
+else. CUDA 12.8 or newer builds `75` and the `sm_8x` targets, a build with `60`, `61` or `70` needs CUDA 12.x
+([Pascal](../build-linux.md#pascal-sm_60-sm_61), [Tesla V100](../build-linux.md#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
+newer except 13.2.0 and 13.2.1, so Pascal/Volta and `120a` cannot share a build.
 
 ## Code tiers
 
-Each architecture of a build belongs to a code tier (`ops/common/device_tier.h`): Volta (`70`),
+Each architecture of a build belongs to a code tier (`ops/common/device_tier.h`): Pascal (`60`, `61`), Volta (`70`),
 Turing (`75`), Ampere (`80`, `86`, `89`) and Blackwell (`120a`). CMake defines `NINFER_TIER_*` for
 each tier the build carries. Device code selects its instructions by `__CUDA_ARCH__`
-(`NINFER_SM70_DEVICE`, `NINFER_SM75_DEVICE`, `NINFER_PRE_SM80_DEVICE`,
+(`NINFER_PASCAL_DEVICE`, `NINFER_SM70_DEVICE`, `NINFER_SM75_DEVICE`, `NINFER_PRE_SM80_DEVICE`,
 `NINFER_PRE_BLACKWELL_DEVICE`). Host code that sizes a launch, picks a kernel variant or picks a
 route asks for the tier of the device it launches on (`device_tier`, `current_device_tier`): a probe
 kernel's `cudaFuncGetAttributes` reports which image CUDA loaded on the device, once per device.
@@ -99,6 +99,26 @@ CTAs an SM (`q8_ksplit/<rows>x<k>` -> `kw4`, `ops/linear/q8/q8_ksplit_config.h`)
 profile does so where `ninfer-calibrate` measured it faster
 ([TITAN RTX measurements](../performance/titan-rtx-2026-10.md)).
 
+### Pascal tier (`60`, `61`)
+
+A Pascal card has no tensor cores and a fixed 48 KiB per-block shared-memory limit (no >48 KiB
+dynamic shared-memory opt-in). It shares the pre-Turing route helpers (`ops/linear/sm70`, chosen by
+`sm70::enabled()` -> `current_device_pre_turing()`), the emulated warp primitives
+(`ops/common/sm70_emulation.cuh`, with `sm_60` software `dp4a` and `sm_61` native `dp4a`), and the
+cuBLAS wide projection path from `cublas_min_tokens()` (65) onward, while replacing Volta's WMMA
+and >48 KiB kernels with dedicated <=48 KiB FP32 SIMT units compiled into Pascal-only object
+libraries (`ninfer_ops_sm60`, `ninfer_causal_cache_sm60`, `ninfer_small_t_i8_sm60`):
+
+- Narrow native dense projections (`ops/linear/sm60/sm60_small.cu`) for all 9 weight formats,
+  `project` and fused `swiglu`, in both `RowSplit` and `RowSplitPanel` layouts with zero workspace.
+- Causal-cache prompt and split-KV small-T attention (`ops/softmax_attention/dense/causal_cache/sm60/`)
+  across all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`,
+  `fp8`, `nvfp4`, `k8v4`; rejects `bf16p`), including `Partial=true` for `--tensor-attention positions`.
+- GGUF FlashAttention (`ops/linear/gguf/ggml_fattn_sm60.cuh`) across all KV formats and head widths
+  (`64..512`), while `sm_61` GGUF dense/MoE products stay on NInfer's `dp4a` MMQ/MMVQ routes.
+- Out-of-place `<=16 MiB` chunked scratch fallback in `src/artifact/permute_row_split.cu` when a
+  panel row exceeds 48 KiB SMEM (such as `Q8_G32_FP16` at `K=17408`).
+
 ### Volta tier (`70`)
 
 A Volta card runs its own projection routes (`ops/linear/sm70`, chosen by `sm70::enabled()`), its
@@ -121,7 +141,7 @@ images of the build (`NINFER_PRE_BLACKWELL_DEVICE`), which no launch reaches.
 ### Builds of several architectures
 
 A build may list several architectures, for a layer pipeline across cards of different tiers in
-one process (`--devices`): for example `70;75;80;86;89` with CUDA 12.8 or `75;80;86;89;120a` with
+one process (`--devices`): for example `60;61;70;75;80;86;89` with CUDA 12.8 or `75;80;86;89;120a` with
 CUDA 13.1. CUDA loads on each card the image of the newest listed architecture that the card runs,
 and the host follows that image's tier for every launch, so each card runs the kernels, routes,
 route catalog and built-in profile of its own single-architecture build. The route catalog and its

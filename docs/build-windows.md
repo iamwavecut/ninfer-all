@@ -11,7 +11,7 @@ this guide is for a checkout.
 build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, the test suite on a
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
 This repository has no Windows test host. CI compiles the host code of every translation unit with
-MSVC 14.44 for `70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
+MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
 to the build inputs (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
@@ -32,7 +32,7 @@ CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
 
 - Windows 11 x64 and a recent NVIDIA driver;
 - Visual Studio 2022 with MSVC 19.44 (toolset 14.44, Visual Studio 17.14) and CUDA 12.8 or newer
-  for `75`, `86` and `89`, or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
+  for `75`, `86` and `89` (and CUDA 12.8 or 12.9 for `60`, `61` and `70`), or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
   ([CUDA toolkits](build-linux.md#cuda-toolkits));
 - CMake, Ninja and [vcpkg](https://github.com/microsoft/vcpkg), which provides FFmpeg through
   `vcpkg.json`; the build compiles Mbed TLS, the TLS library of
@@ -209,7 +209,7 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 
 | Toolkit | Device images available to each executable |
 |---|---|
-| CUDA 12.9.2 | `70;75;80;86;89` (Volta through Ada) |
+| CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
 Each Toolkit compiles its release objects in eight jobs. Every CUDA object retains the complete
