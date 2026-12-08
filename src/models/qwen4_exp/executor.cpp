@@ -165,22 +165,20 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 // out (BF16 [p.rows, T]) <- the projection of x (BF16 [p.k, T]).
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream) {
-    const std::int32_t tokens = x.ne[1];
     if (p.pieces.size() == 1) {
         ops::linear(x, p.pieces.front().weight.weight, out, p.pieces.front().weight.policy,
                     workspace, stream);
         return;
     }
+    std::vector<ops::LinearInto> into;
+    into.reserve(p.pieces.size());
     for (const auto& piece : p.pieces) {
-        auto scope  = workspace.scope();
-        const auto element_bytes = dtype_size(out.dtype);
-        Tensor part              = workspace.alloc(out.dtype, {piece.rows, tokens});
-        ops::linear(x, piece.weight.weight, part, piece.weight.policy, workspace, stream);
-        CUDA_CHECK(cudaMemcpy2DAsync(
-            static_cast<std::byte*>(out.data) + std::size_t(piece.row) * element_bytes,
-            std::size_t(p.rows) * element_bytes, part.data, std::size_t(piece.rows) * element_bytes,
-            std::size_t(piece.rows) * element_bytes, tokens, cudaMemcpyDeviceToDevice, stream));
+        into.push_back({.weight = &piece.weight.weight,
+                        .out    = &out,
+                        .policy = piece.weight.policy,
+                        .row    = piece.row});
     }
+    ops::linear_together(x, into, workspace, stream);
 }
 
 // One of several projections of one input and the BF16 [p.rows, T] it writes (project_together).
@@ -196,12 +194,13 @@ struct ProjectionInto {
 }
 
 // Whether a projection takes a group of a pass's one-token parts in one call: a GGUF projection,
-// which then reads its weights once instead of once a sequence, and a one-operand projection whose
-// kernel does the same (ops::linear_columns_together).
+// which then reads its weights once instead of once a sequence, and a projection whose operands'
+// kernels do the same (ops::linear_columns_together).
 [[nodiscard]] bool columns_together(const Projection& p) {
     if (gguf_projection(p)) { return true; }
-    return p.pieces.size() == 1 &&
-           ops::linear_columns_together(p.pieces.front().weight.weight, kVectorTokens);
+    return std::all_of(p.pieces.begin(), p.pieces.end(), [](const Projection::Piece& piece) {
+        return ops::linear_columns_together(piece.weight.weight, kVectorTokens);
+    });
 }
 
 // More than kVectorTokens decode tokens of a pass in a row (a column each) take such a projection
@@ -2474,6 +2473,7 @@ struct Executor::Impl {
             plan.moe.up              = make_rank_table(model, banks->up, rank);
             plan.moe.down            = make_rank_table(model, banks->down, rank);
             plan.moe.device_resident   = true;
+            plan.moe.nvfp4_tc          = options.nvfp4_tc;
             plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
             plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
@@ -4718,9 +4718,9 @@ struct Executor::Impl {
 
     // Several projections of one input x (BF16 [k, *]) into their planes, over the parts'
     // columns: the GGUF projections share each column group's q8_1 activation (project_together);
-    // the one-operand projections of another format take one linear_together a part, which runs
-    // the BF16 ones that a call of their own runs as a GEMV (a Gated DeltaNet layer's a and b) in
-    // one launch; a projection of several operands takes project_columns of its own.
+    // the operands of the others take one linear_together a part, which runs the BF16 ones that a
+    // call of their own runs as a GEMV (a Gated DeltaNet layer's a and b) in one launch, and so the
+    // Q8 ones of the rows and tile routes (a rank's shares of q, k, v and z).
     struct ColumnsInto {
         const Projection* projection = nullptr;
         void* out                    = nullptr;
@@ -4729,33 +4729,26 @@ struct Executor::Impl {
     static void project_columns(std::initializer_list<ColumnsInto> list, void* x,
                                 std::span<const Part> parts, WorkspaceArena& ws, cudaStream_t s) {
         std::vector<const ColumnsInto*> gguf;
-        std::vector<const ColumnsInto*> single;
+        std::vector<const ColumnsInto*> others;
         gguf.reserve(list.size());
-        single.reserve(list.size());
+        others.reserve(list.size());
         for (const ColumnsInto& into : list) {
-            if (gguf_only(*into.projection)) {
-                gguf.push_back(&into);
-            } else if (into.projection->pieces.size() == 1) {
-                single.push_back(&into);
-            } else {
-                project_columns(*into.projection, x, into.out, parts, ws, s, into.dtype);
-            }
+            (gguf_only(*into.projection) ? gguf : others).push_back(&into);
         }
-        if (!single.empty()) {
-            const std::int32_t k = single.front()->projection->k;
+        if (!others.empty()) {
+            const std::int32_t k = others.front()->projection->k;
             std::vector<Tensor> outs;
             std::vector<ops::LinearInto> into;
-            outs.reserve(single.size());
-            into.reserve(single.size());
+            outs.reserve(others.size());
             const bool together =
-                std::all_of(single.begin(), single.end(), [](const ColumnsInto* c) {
+                std::all_of(others.begin(), others.end(), [](const ColumnsInto* c) {
                     return columns_together(*c->projection);
                 });
             for (const ColumnRun& group : projection_groups(parts, together, kWideColumnsPlain)) {
                 const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
                 outs.clear();
                 into.clear();
-                for (const ColumnsInto* c : single) {
+                for (const ColumnsInto* c : others) {
                     if (c->projection->k != k) {
                         throw std::invalid_argument("projections of one input read its width");
                     }
@@ -4764,9 +4757,12 @@ struct Executor::Impl {
                                           c->dtype, {rows, group.count}));
                 }
                 for (std::size_t i = 0; i < outs.size(); ++i) {
-                    const auto& operand = single[i]->projection->pieces.front().weight;
-                    into.push_back({.weight = &operand.weight, .out = &outs[i],
-                                    .policy = operand.policy});
+                    for (const auto& piece : others[i]->projection->pieces) {
+                        into.push_back({.weight = &piece.weight.weight,
+                                        .out    = &outs[i],
+                                        .policy = piece.weight.policy,
+                                        .row    = piece.row});
+                    }
                 }
                 ops::linear_together(in, into, ws, s);
             }

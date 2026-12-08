@@ -717,6 +717,43 @@ int run_linear_together(std::uint32_t seed) {
                 ++failures;
             }
         }
+        // The same bytes into the problems' rows of one output (LinearInto::row).
+        for (const DType dtype : {DType::BF16, DType::FP32}) {
+            const std::size_t element = dtype == DType::FP32 ? 4 : 2;
+            std::int32_t rows         = 1;
+            std::vector<ops::LinearInto> parts;
+            std::vector<std::size_t> members;
+            for (std::size_t i = 0; i < std::size(problems); ++i) {
+                if (own_out[i].dtype != dtype) { continue; }
+                parts.push_back({.weight = &weights[i], .row = rows});
+                members.push_back(i);
+                rows += problems[i].rows + 1;
+            }
+            DeviceBuffer joined(std::size_t(rows) * t * element);
+            check(cudaMemset(joined.p, 0xff, joined.bytes), "joined fill");
+            Tensor joined_out(joined.p, dtype, {rows, t});
+            for (auto& part : parts) { part.out = &joined_out; }
+            WorkspaceArena space(capacity + joined.bytes + 256);
+            ops::linear_together(x, parts, space, nullptr);
+            check(cudaDeviceSynchronize(), "linear_together parts");
+            std::vector<std::uint8_t> want(joined.bytes, 0xff), got(joined.bytes);
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                std::vector<std::uint8_t> bytes(own[members[i]].bytes);
+                own[members[i]].copy_to_host(bytes.data(), bytes.size());
+                const std::size_t column = std::size_t(problems[members[i]].rows) * element;
+                for (std::size_t j = 0; j < std::size_t(t); ++j) {
+                    std::copy_n(bytes.data() + column * j, column,
+                                want.data() + (j * rows + parts[i].row) * element);
+                }
+            }
+            joined.copy_to_host(got.data(), got.size());
+            if (want != got) {
+                std::cerr << "FAIL linear_together parts T=" << t
+                          << (dtype == DType::FP32 ? " fp32" : " bf16")
+                          << " differ from the problems' own linear calls\n";
+                ++failures;
+            }
+        }
     }
     return failures;
 }

@@ -355,13 +355,13 @@ refused for this family; video is not checked on this model). Disk residency and
 tensor parallelism need GGUF expert banks: the published artifacts, or the
 `qwen3_8_flash_next_q8` recipe.
 
-The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device run a
-decode or verification call of up to eight tokens on the BF16 tensor cores of sm_80 and newer
-cards: the stored weights times the BF16 inputs, no activation quantized
-([GGUF products](gguf.md#products)). `--nvfp4-w4a8-int` runs those calls on the integer vector
-kernels with `q8_1` activations, as host and disk experts always run them, since CPU threads
-reproduce the integer products and not the tensor cores' sums. Prompts take the matrix kernel:
-NVFP4 activations on the RTX 50 series, `q8_1` elsewhere and with `--nvfp4-w4a8-int`.
+The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
+divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight
+tokens on the BF16 tensor cores of sm_80 and newer cards: the stored weights times the BF16 inputs,
+no activation quantized ([GGUF products](gguf.md#products)). `--nvfp4-w4a8-int` runs those calls on
+the integer vector kernels with `q8_1` activations, as host and disk experts always run them, since
+CPU threads reproduce the integer products and not the tensor cores' sums. Prompts take the matrix
+kernel: NVFP4 activations on the RTX 50 series, `q8_1` elsewhere and with `--nvfp4-w4a8-int`.
 
 What differs at hidden 2048:
 
@@ -660,6 +660,33 @@ before (+15%). With automatic MTP it decoded at 166.5 and 174.8 against 153.4 an
 against 10.84 and 10.70), but the text it wrote kept fewer drafts in the first turn (107 of 272
 against 122 of 293).
 
+On older cards than the RTX 50 series the experts' codes decode two to a 32-bit operation, and a
+rank of tensor parallelism takes the same tensor-core experts and reads its shares of a layer's Q8
+projections in one launch. Two A40s (48 GB, 300 W, 2026-12-07), HC8, the same chat, the build before
+and now:
+
+| Cards | Drafts | Before | Now |
+|---|---|---:|---:|
+| one A40 | none | 125.6 / 125.4 | 137.0 / 136.7 |
+|  | automatic MTP | 228.7 / 211.5 | 247.1 / 235.2 |
+|  | DFlash2 | 313.7 / 225.9 | 333.9 / 290.0 |
+| two A40s, `--tensor-parallel` | none | 144.2 / 144.2 | 159.7 / 159.7 |
+|  | DFlash2 | 291.8 / 211.0 | 344.7 / 261.0 |
+
+HC8 on one 24 GB card, 14 prompts of 400 greedy tokens, two passes of each build in turn:
+
+| Card | Drafts | Before | Now |
+|---|---|---:|---:|
+| RTX 3090 | none | 142.4, 147.3 | 155.3, 162.4 |
+|  | automatic MTP | 198.8, 202.3 | 219.7, 226.8 |
+| RTX 4090 | none | 236.0, 235.9 | 250.3, 249.5 |
+|  | automatic MTP | 332.1, 332.5 | 346.4, 348.0 |
+
+The text is not the earlier build's, because the sums add up in another order; on these cards it is
+the same with and without drafts. An RTX 5090 keeps its expert kernels and its answers: over 14
+prompts of 400 greedy tokens it decoded at 430.8 tok/s before and 431.4 now without drafts, and at
+544.7 to 578.7 and 558.3 to 575.7 in three runs each with automatic MTP.
+
 On these conversions a run's text depends on its form: with drafts or without, on tensor cores or
 on the integer kernels, with device or host experts. Host and disk experts wrote the same text in
 both turns; the other forms agreed in some turns and parted in others. The tensor cores' sums
@@ -831,7 +858,7 @@ decoding, and other block shapes (more resident blocks took up to 130 µs at eig
 Qwen3.8-Flash-Next's Coder IQ1_M with host experts on the RTX 4090 (14 prompts of 200 greedy tokens,
 the same answers in both builds, alternating passes, 2026-12-08) went from 136.3-136.7 to 139.0-139.2
 tok/s with automatic drafting and every missed expert copied to the GPU (`--expert-dma-share 1`),
-from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 96.8-96.9 without
+from 143.9-145.9 to 147.0-148.7 with the measured share, and from 90.8-95.4 to 96.7-96.9 without
 drafts. Two earlier passes with the measured share, while other tenants loaded the host's CPU, gave
 135.3 and 136.4 after the change against 144.1 and 145.9 before; later passes did not repeat them.
 

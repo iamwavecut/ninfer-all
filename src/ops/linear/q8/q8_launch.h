@@ -57,6 +57,7 @@ void launch_q8_a16_rows_w4_r4(const Tensor&, const Weight&, Tensor&, cudaStream_
 struct Q8RowsProduct {
     const Weight* weight = nullptr;
     Tensor* out          = nullptr;
+    std::int32_t row     = 0; // the first of out's rows it writes
 };
 
 void launch_q8_a16_rows_together(const Tensor& x, std::span<const Q8RowsProduct> list,
