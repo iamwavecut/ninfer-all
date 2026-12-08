@@ -519,10 +519,11 @@ void shared_prefix_test(const char* artifact) {
 
 // A prompt whose media pass --vision-max-merged is encoded in rounds: three images of 192 merged
 // tokens under a limit of 256 go one a round, the prompt steps stop where each next round starts,
-// and the answer is the one the Engine gives when it encodes all three at once.
+// and the answer is the one the Engine gives when it encodes all three at once; a single image
+// larger than 256 merged tokens is downscaled at preprocessing.
 // NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
 void media_rounds_test(const char* artifact) {
-    auto o = options(artifact, 4);
+    auto o            = options(artifact, 4);
     o.enable_vision   = true;
     o.max_concurrency = 1;
     if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
@@ -530,37 +531,50 @@ void media_rounds_test(const char* artifact) {
         if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
         if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
     }
-    ninfer::ChatMessage user;
-    user.role = ninfer::ChatRole::User;
-    for (int i = 0; i < 3; ++i) {
-        ninfer::MessagePart image;
-        image.kind              = ninfer::MessagePartKind::Media;
-        image.media.kind        = ninfer::MediaKind::Image;
-        image.media.bytes       = gradient_ppm(512, 384, 61 * i);
-        image.media.media_type  = "image/x-portable-pixmap";
-        image.media.source_name = "round" + std::to_string(i) + ".ppm";
-        user.parts.push_back(std::move(image));
-    }
-    user.parts.push_back(ninfer::MessagePart{
-        .kind  = ninfer::MessagePartKind::Text,
-        .text  = "Describe how these three images differ, in two sentences.",
-        .media = {}});
-    ninfer::PromptInput input;
-    input.messages.push_back(std::move(user));
-    input.options.enable_thinking = false;
-    const auto r                  = request(32);
+    const auto make_input = [](int width, int height, int count, const char* question) {
+        ninfer::ChatMessage user;
+        user.role = ninfer::ChatRole::User;
+        for (int i = 0; i < count; ++i) {
+            ninfer::MessagePart image;
+            image.kind              = ninfer::MessagePartKind::Media;
+            image.media.kind        = ninfer::MediaKind::Image;
+            image.media.bytes       = gradient_ppm(width, height, 61 * i);
+            image.media.media_type  = "image/x-portable-pixmap";
+            image.media.source_name = "round" + std::to_string(i) + ".ppm";
+            user.parts.push_back(std::move(image));
+        }
+        user.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = question, .media = {}});
+        ninfer::PromptInput prompt_input;
+        prompt_input.messages.push_back(std::move(user));
+        prompt_input.options.enable_thinking = false;
+        return prompt_input;
+    };
+    const auto input =
+        make_input(512, 384, 3, "Describe how these three images differ, in two sentences.");
+    const auto oversized = make_input(1024, 1024, 1, "Describe this image in one sentence.");
+    const auto r         = request(32);
+
+    struct RunResult {
+        ninfer::GenerationResult multi;
+        ninfer::GenerationResult oversized;
+    };
+
     const auto run = [&](std::uint32_t merged_limit, PromptSteps& steps) {
         auto limited                     = o;
         limited.vision_max_merged_tokens = merged_limit;
         ninfer::Engine engine(limited);
-        auto handle = engine.submit(engine.prepare(input), r,
-                                    ninfer::OutputConsumerMode::Streaming,
+        auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,
                                     {.prompt_progress = true});
-        return handle.wait(&steps);
+        auto multi  = handle.wait(&steps);
+        auto single = engine.generate(engine.prepare(oversized), r);
+        return RunResult{std::move(multi), std::move(single)};
     };
     PromptSteps whole_steps, round_steps;
-    const auto whole  = run(16384, whole_steps);
-    const auto rounds = run(256, round_steps);
+    const auto whole_run = run(16384, whole_steps);
+    const auto round_run = run(256, round_steps);
+    const auto& whole    = whole_run.multi;
+    const auto& rounds   = round_run.multi;
     check(whole.prompt.has_media && whole.generated_token_ids.size() == 32 &&
               rounds.generated_token_ids.size() == 32,
           "media prompts complete with and without rounds");
@@ -570,7 +584,17 @@ void media_rounds_test(const char* artifact) {
           "the prompt steps stop where each next media round starts");
     check(rounds.generated_token_ids == whole.generated_token_ids,
           "a prompt encoded in media rounds answers as one encoded at once");
-    std::cout << "MEDIA_ROUNDS prompt=" << rounds.prompt.prompt_tokens << " whole_steps=";
+    check(whole_run.oversized.prompt.has_media &&
+              whole_run.oversized.generated_token_ids.size() == 32 &&
+              round_run.oversized.prompt.has_media &&
+              round_run.oversized.generated_token_ids.size() == 32,
+          "oversized image completes under both --vision-max-merged limits");
+    check(round_run.oversized.prompt.prompt_tokens < whole_run.oversized.prompt.prompt_tokens,
+          "oversized image is downscaled under --vision-max-merged");
+    std::cout << "MEDIA_ROUNDS prompt=" << rounds.prompt.prompt_tokens
+              << " oversized_whole=" << whole_run.oversized.prompt.prompt_tokens
+              << " oversized_capped=" << round_run.oversized.prompt.prompt_tokens
+              << " whole_steps=";
     for (const auto processed : whole_steps.processed) { std::cout << processed << ','; }
     std::cout << " round_steps=";
     for (const auto processed : round_steps.processed) { std::cout << processed << ','; }
