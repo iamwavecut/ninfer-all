@@ -7,9 +7,10 @@
 // is quantized, and each row's sum is an FP32 tensor-core sum of exact products. The product does
 // not care in which order a row's values meet the inputs', so a thread owns whole 64-value blocks
 // of its two rows (block b of a row belongs to the thread with b % 4 == lane % 4) and reads them as
-// stored; the inputs come in the order the code bytes pair the values (nvfp4_tc_prep), the down
-// kernel's from the up kernel's store. RTX 50-series cards convert codes and multiply BF16 pairs in
-// one instruction each; older tensor-core cards form the same BF16 operands through FP32.
+// stored; the inputs come in the order decode_half pairs the values (nvfp4_tc_prep), the down
+// kernel's from the up kernel's store. RTX 50-series cards convert a code byte to a pair in one
+// instruction; older tensor-core cards place two codes 16 bits apart as BF16 bits and scale them in
+// one BF16 multiplication, exactly, as 2^-9 of the weights, and the sums take the 2^9 back.
 #include "moe_experts_nvfp4_tc.h"
 
 #include "core/device_launch.h"
@@ -62,73 +63,90 @@ struct FragW {
 };
 
 // Loads of stored weights, issued where they are written: a kernel reads its first weights ahead
-// of its grid dependency wait (core/pdl_arch.cuh).
-__device__ __forceinline__ std::uint32_t weight_u32(const void* p) {
+// of its grid dependency wait (core/pdl_arch.cuh). `At` is the instruction's own byte offset.
+template <int At>
+__device__ __forceinline__ std::uint32_t weight_u32(const std::uint8_t* p) {
     std::uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.global.u32 %0, [%1+%2];" : "=r"(v) : "l"(p), "n"(At));
     return v;
 }
 
-__device__ __forceinline__ std::uint32_t weight_u16(const void* p) {
+template <int At>
+__device__ __forceinline__ std::uint32_t weight_u16(const std::uint8_t* p) {
     std::uint16_t v;
-    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    asm volatile("ld.global.u16 %0, [%1+%2];" : "=h"(v) : "l"(p), "n"(At));
     return v;
 }
 
-// A row as stored.
-struct StoredRow {
-    const std::uint8_t* row;
-    __device__ __forceinline__ std::uint32_t u16(int at) const { return weight_u16(row + at); }
-    __device__ __forceinline__ std::uint32_t u32(int at) const { return weight_u32(row + at); }
-};
-
-// A row copied to shared memory.
-struct StagedRow {
-    const std::uint8_t* row;
-    __device__ __forceinline__ std::uint32_t u16(int at) const {
-        return *reinterpret_cast<const std::uint16_t*>(row + at);
+// A half block of a row as stored: its code bytes and its scale bytes.
+struct StoredHalf {
+    const std::uint8_t *codes, *scales;
+    __device__ __forceinline__ StoredHalf(const std::uint8_t* block, int h)
+        : codes(block + 4 + 16 * h), scales(block + 2 * h) {}
+    template <int At>
+    __device__ __forceinline__ std::uint32_t code() const {
+        return weight_u32<At>(codes);
     }
-    __device__ __forceinline__ std::uint32_t u32(int at) const {
-        return *reinterpret_cast<const std::uint32_t*>(row + at);
+    template <int At>
+    __device__ __forceinline__ std::uint32_t scale() const {
+        return weight_u16<At>(scales);
     }
 };
 
-// A row of `Bytes` copied to shared memory `turn` bytes around: its byte b lies at
-// (b + turn) % Bytes. Eight rows a whole number of 128-byte bank cycles apart, each a vector
-// further around than the one before, put the same bytes of the eight in eight banks.
-template <int Bytes>
-struct TurnedRow {
-    std::uint8_t* row;
-    int turn;
-    __device__ __forceinline__ std::uint8_t* at(int byte) const {
-        const int moved = byte + turn;
-        return row + (moved >= Bytes ? moved - Bytes : moved);
+// The same of a row copied to shared memory.
+struct StagedHalf {
+    const std::uint8_t *codes, *scales;
+    __device__ __forceinline__ StagedHalf(const std::uint8_t* block, int h)
+        : codes(block + 4 + 16 * h), scales(block + 2 * h) {}
+    template <int At>
+    __device__ __forceinline__ std::uint32_t code() const {
+        return *reinterpret_cast<const std::uint32_t*>(codes + At);
     }
-    __device__ __forceinline__ std::uint32_t u16(int byte) const {
-        return *reinterpret_cast<const std::uint16_t*>(at(byte));
-    }
-    __device__ __forceinline__ std::uint32_t u32(int byte) const {
-        return *reinterpret_cast<const std::uint32_t*>(at(byte));
+    template <int At>
+    __device__ __forceinline__ std::uint32_t scale() const {
+        return *reinterpret_cast<const std::uint16_t*>(scales + At);
     }
 };
 
-// Half q of lane-in-group t: half q % 2 of block t + 4 (q / 2).
-template <int K, class Row>
-__device__ __forceinline__ void load_weights(FragW& f, const Row& row_a, const Row& row_b, int t,
-                                             int q) {
-    constexpr int kBlocks = K / 64;
-    const int b = t + 4 * (q >> 1), h = q & 1;
-    const bool live = q < kHalves<K> && b < kBlocks;
-    const int at    = kBlockBytes * (live ? b : kBlocks - 1);
-    const std::uint32_t sa = row_a.u16(at + 2 * h);
-    const std::uint32_t sb = row_b.u16(at + 2 * h);
-    f.sa            = live ? sa : 0u;
-    f.sb            = live ? sb : 0u;
-    const int codes = at + 4 + 16 * h;
-#    pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        f.wa[i] = row_a.u32(codes + 4 * i);
-        f.wb[i] = row_b.u32(codes + 4 * i);
+// The half block `At` bytes past a thread's first one, or that block's second half (`H`).
+template <int At, int H = 0, class Half>
+__device__ __forceinline__ void load_weights(FragW& f, const Half& a, const Half& b) {
+    constexpr int kCodes = At + 16 * H;
+    f.sa    = a.template scale<At + 2 * H>();
+    f.sb    = b.template scale<At + 2 * H>();
+    f.wa[0] = a.template code<kCodes>(), f.wb[0] = b.template code<kCodes>();
+    f.wa[1] = a.template code<kCodes + 4>(), f.wb[1] = b.template code<kCodes + 4>();
+    f.wa[2] = a.template code<kCodes + 8>(), f.wb[2] = b.template code<kCodes + 8>();
+    f.wa[3] = a.template code<kCodes + 12>(), f.wb[3] = b.template code<kCodes + 12>();
+}
+
+// Half q of lane-in-group t, half q % 2 of block t + 4 (q / 2), of two rows of K values given at
+// their block t.
+template <int K, int q, class Half>
+__device__ __forceinline__ void load_half(FragW& f, const std::uint8_t* row_a,
+                                          const std::uint8_t* row_b, int t) {
+    constexpr int kBlocks = K / 64, kAt = 4 * (q >> 1) * kBlockBytes;
+    if constexpr (4 * (q >> 1) + 3 < kBlocks) {
+        load_weights<kAt, (q & 1)>(f, Half(row_a, 0), Half(row_b, 0));
+    } else {
+        const int past = t + 4 * (q >> 1) - (kBlocks - 1);
+        const int back = past > 0 ? past * kBlockBytes : 0;
+        load_weights<kAt, (q & 1)>(f, Half(row_a - back, 0), Half(row_b - back, 0));
+        if (past > 0) { f.sa = f.sb = 0u; }
+    }
+}
+
+template <int K, class Half>
+__device__ __forceinline__ void load_halves(FragW (&w)[kHalves<K>], const std::uint8_t* row_a,
+                                            const std::uint8_t* row_b, int t) {
+    load_half<K, 0, Half>(w[0], row_a, row_b, t);
+    load_half<K, 1, Half>(w[1], row_a, row_b, t);
+    load_half<K, 2, Half>(w[2], row_a, row_b, t);
+    load_half<K, 3, Half>(w[3], row_a, row_b, t);
+    if constexpr (kHalves<K> > 4) {
+        static_assert(kHalves<K> == 6);
+        load_half<K, 4, Half>(w[4], row_a, row_b, t);
+        load_half<K, 5, Half>(w[5], row_a, row_b, t);
     }
 }
 
@@ -145,23 +163,19 @@ __device__ __forceinline__ uint4 stage_load(const std::uint8_t* from) {
 #    endif
 }
 
-// The same half of a column's inputs: 32 values, pairs in code-byte order; zeros without a column.
-template <int K>
-__device__ __forceinline__ void load_inputs(std::uint32_t (&out)[16], const std::uint32_t* x, int t,
-                                            int q) {
-    constexpr int kBlocks = K / 64;
-    const int b = t + 4 * (q >> 1), h = q & 1;
-    if (x != nullptr && q < kHalves<K> && b < kBlocks) {
-        const auto* xp = reinterpret_cast<const uint4*>(x + 32 * b + 16 * h);
+// A half block of a column's inputs: 32 values, pairs in code-byte order; zeros when not `live`.
+__device__ __forceinline__ void load_inputs(std::uint32_t (&out)[16], const std::uint32_t* from,
+                                            bool live) {
+#    pragma unroll
+    for (int v = 0; v < 16; ++v) { out[v] = 0u; }
+    if (live) {
+        const auto* xp = reinterpret_cast<const uint4*>(from);
 #    pragma unroll
         for (int v = 0; v < 4; ++v) {
             const uint4 quad = xp[v];
             out[4 * v] = quad.x, out[4 * v + 1] = quad.y, out[4 * v + 2] = quad.z,
                     out[4 * v + 3] = quad.w;
         }
-    } else {
-#pragma unroll
-        for (int v = 0; v < 16; ++v) { out[v] = 0u; }
     }
 }
 
@@ -198,19 +212,42 @@ __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std
     }
 }
 #    else
+// A code's magnitude bits at [8:6] and its sign at [15] read as BF16 are the E2M1 value times
+// 2^-126, its subnormals included. The scale operand carries 2^117 (2^126 would pass BF16's range),
+// so a weight is 2^-9 of itself, exact, and kSumFold returns the sums. Codes 16 bits apart in a word
+// form a pair at once (pair_value). A code at [9:6] plus 0x7E00 carries its sign bit into [15], or
+// leaves ones that the mask drops: as many instructions as moving the sign by itself, one fewer of
+// them in the multiplier's pipe (the down kernel at eight tokens on an A40: 51.3 us against 59.4).
+__device__ __forceinline__ __nv_bfloat162 bf16_pair(std::uint32_t bits) {
+    return *reinterpret_cast<const __nv_bfloat162*>(&bits);
+}
+
+// The scale bytes' seven bits at [10:4] read as BF16 are the E4M3 values times 2^-120, subnormals
+// included: 2^237 in two exact steps.
+__device__ __forceinline__ __nv_bfloat162 scale_pair(std::uint32_t scales) {
+    const std::uint32_t bits = ((scales << 4) & 0x000007F0u) | ((scales << 12) & 0x07F00000u);
+    return __hmul2_rn(__hmul2_rn(bf16_pair(bits), bf16_pair(0x7B807B80u)), bf16_pair(0x7A007A00u));
+}
+
 __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std::uint32_t scales,
                                             std::uint32_t (&out)[16]) {
-    // The table holds each scale's half (llama.cpp's ue4m3 reading of doubled codes).
-    const float first  = 2.0f * kNvfp4E4M3ScaleA16[scales & 0xFFu];
-    const float second = 2.0f * kNvfp4E4M3ScaleA16[(scales >> 8) & 0xFFu];
+    const __nv_bfloat162 both = scale_pair(scales);
+    __nv_bfloat162 first, second;
+    first.x = first.y = both.x;
+    second.x = second.y = both.y;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        const float scale = w < 2 ? first : second;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 code = decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(words[w] >> (8 * i)));
-            const __nv_bfloat162 value = __floats2bfloat162_rn(code.x * scale, code.y * scale);
-            out[4 * w + i] = *reinterpret_cast<const std::uint32_t*>(&value);
+        for (int i = 0; i < 2; ++i) {
+            const std::uint32_t v         = words[w] >> (8 * i);
+            const std::uint32_t values[2] = {((v & 0x000F000Fu) * 64u + 0x7E007E00u) & 0x81C081C0u,
+                                             ((v & 0x00F000F0u) * 4u + 0x7E007E00u) & 0x81C081C0u};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const __nv_bfloat162 value =
+                    __hmul2_rn(bf16_pair(values[j]), w < 2 ? first : second);
+                out[4 * w + 2 * i + j] = *reinterpret_cast<const std::uint32_t*>(&value);
+            }
         }
     }
 }
@@ -231,6 +268,25 @@ __device__ __forceinline__ void mma_frag(const FragW& f, const std::uint32_t (&x
 
 #endif // __CUDA_ARCH__ >= 800
 
+// The order in which decode_half pairs a 16-value sub-block's values: the first value of pair p
+// (the second is kPairStep further), and where value q of the sub-block lies in that order. A code
+// byte holds values j and j + 8: one instruction converts it on sm_100 and newer.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+constexpr int kPairStep  = 8;
+constexpr float kSumFold = 1.0f;
+__device__ __forceinline__ int pair_value(int p) { return p; }
+__device__ __forceinline__ int value_place(int q) { return 2 * (q & 7) + (q >> 3); }
+#else
+constexpr int kPairStep  = 2;
+constexpr float kSumFold = 512.0f;
+__device__ __forceinline__ int pair_value(int p) {
+    return (p & 4) | ((p >> 1) & 1) | ((p & 1) << 3);
+}
+__device__ __forceinline__ int value_place(int q) {
+    return 2 * ((q & 4) | ((q & 1) << 1) | (q >> 3)) + ((q >> 1) & 1);
+}
+#endif
+
 __global__ void nvfp4_tc_prep_kernel(Nvfp4TcPrepArgs p) {
     ninfer::pdl::arch_enter();
     const int threads = int(gridDim.x * blockDim.x);
@@ -238,19 +294,35 @@ __global__ void nvfp4_tc_prep_kernel(Nvfp4TcPrepArgs p) {
     const int half    = p.k / 2;
     for (int i = index; i < p.tokens * half; i += threads) {
         const int token = i / half, pair = i % half;
-        const int value = 64 * (pair / 32) + 16 * ((pair % 32) / 8) + pair % 8;
+        const int value = 64 * (pair / 32) + 16 * ((pair % 32) / 8) + pair_value(pair % 8);
         const auto* x   = reinterpret_cast<const std::uint16_t*>(p.m) + std::int64_t(token) * p.k;
-        p.permuted[i]   = std::uint32_t(x[value]) | (std::uint32_t(x[value + 8]) << 16);
+        p.permuted[i]   = std::uint32_t(x[value]) | (std::uint32_t(x[value + kPairStep]) << 16);
     }
     if (p.zero != nullptr) {
         for (int i = index; i < p.zero_count; i += threads) { p.zero[i] = 0; }
     }
 }
 
-// Where the up kernel stores middle row r: value q of a 16-value group at 2 (q % 8) + q / 8.
-__device__ __forceinline__ int permuted_row(int r) {
-    return (r & ~15) | (2 * (r & 7) + ((r >> 3) & 1));
-}
+// Where the up kernel stores middle row r.
+__device__ __forceinline__ int permuted_row(int r) { return (r & ~15) | value_place(r & 15); }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+// The slots of one expert, as a warp's lanes found them: bit y of three words for slot y.
+struct SlotSet {
+    std::uint32_t a = 0, b = 0, c = 0;
+    // The pair of token `token`, or -1.
+    __device__ __forceinline__ int pair(int token, int per_token) const {
+        const int at            = token * per_token;
+        const std::uint32_t low = at < 32 ? a : at < 64 ? b : c;
+        const std::uint32_t top = at < 32 ? b : at < 64 ? c : 0u;
+        const std::uint32_t own =
+            __funnelshift_rc(low, top, at & 31) & ((1u << per_token) - 1u);
+        return own != 0u ? at + 31 - __clz(own) : -1;
+    }
+};
+
+#endif
 
 // Staged: a block's threads copy its rows to shared memory 16 bytes each (a warp's instruction
 // four whole cache lines), every load of a thread in flight before its first store, and read their
@@ -262,92 +334,85 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
     // read its weights (it waits for this grid before it reads the middles).
     ninfer::pdl::arch_wait_release();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int kIters   = (kHalves<K> + kUpWarps - 1) / kUpWarps;
-    constexpr bool kStaged = Staged;
-    constexpr int kRow     = K / 64 * kBlockBytes; // a row's bytes
-    constexpr int kTile    = kUpRows * kRow / 16;  // the vectors of a matrix's rows
-    static_assert(!kStaged || kRow % 128 == 0, "staged rows are whole bank cycles");
-    __shared__ uint4 stage[kStaged ? 2 * kTile : 1];
-    __shared__ float sums[kStaged ? 1 : kUpWarps][32][4];
-    __shared__ int pair_of[kTokens], expert_shared, owner;
+    static_assert(K / 64 % 4 == 0 && kHalves<K> % kUpWarps == 0, "every half is a thread's");
+    constexpr int kIters     = kHalves<K> / kUpWarps;
+    constexpr int kRow       = K / 64 * kBlockBytes;             // a row's bytes
+    constexpr int kNext      = kUpWarps / 2 * 4 * kBlockBytes;   // between a thread's halves
+    constexpr int kNextInput = kUpWarps / 2 * 4 * 32;            // the same in input pairs
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int slot   = blockIdx.y;
-    const int tokens = p.slots / p.per_token;
-    if (warp == 0) {
-        // The slot serves its expert when no earlier slot holds it; lane n finds token n's pair.
-        const int e = p.ids[slot];
-        bool first  = e >= 0;
-        for (int base = 0; base < slot; base += 32) {
-            const int q = base + lane;
-            if (__any_sync(0xFFFFFFFFu, q < slot && p.ids[q] == e)) { first = false; }
+    const int slot = blockIdx.y, tokens = p.slots / p.per_token;
+    // The slot serves its expert when no earlier slot holds it. Every warp finds the expert's
+    // slots for itself: no thread waits for another warp.
+    int expert = -1;
+    SlotSet set;
+    {
+        std::int32_t id[3] = {-1, -1, -1};
+#    pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            if (lane + 32 * i < p.slots) { id[i] = p.ids[lane + 32 * i]; }
         }
-        int pair = -1;
-        if (first && lane < tokens) {
-            for (int j = 0; j < p.per_token; ++j) {
-                if (p.ids[lane * p.per_token + j] == e) { pair = lane * p.per_token + j; }
-            }
-        }
-        if (lane < kTokens) { pair_of[lane] = pair; }
-        if (lane == 0) {
-            expert_shared = e;
-            owner         = first ? 1 : 0;
-        }
+        expert = __shfl_sync(0xFFFFFFFFu, slot < 32 ? id[0] : slot < 64 ? id[1] : id[2], slot & 31);
+        if (expert < 0) { return; }
+        set.a = __ballot_sync(0xFFFFFFFFu, id[0] == expert);
+        set.b = __ballot_sync(0xFFFFFFFFu, id[1] == expert);
+        set.c = __ballot_sync(0xFFFFFFFFu, id[2] == expert);
+        const std::uint32_t below = (1u << (slot & 31)) - 1u;
+        const std::uint32_t earlier = slot < 32   ? set.a & below
+                                      : slot < 64 ? set.a | (set.b & below)
+                                                  : set.a | set.b | (set.c & below);
+        if (earlier != 0u) { return; }
     }
-    __syncthreads();
-    if (owner == 0) { return; }
-    const int expert = expert_shared;
-    const int row    = blockIdx.x * kUpRows + g;
-    const std::uint32_t* x =
-        g < tokens && pair_of[g] >= 0 ? p.permuted + std::int64_t(g) * (K / 2) : nullptr;
+    // A staged row takes one vector more than its own, which puts the eight rows of a warp's lanes
+    // in eight banks.
+    constexpr int kVectors = kRow / 16, kStride = kVectors + 1;
+    static_assert(!Staged || kRow % 128 == 0, "staged rows are whole bank cycles");
+    __shared__ uint4 stage[Staged ? 2 * kUpRows * kStride : 1];
+    __shared__ float sums[Staged ? 1 : kUpWarps][32][4];
+    const int row   = blockIdx.x * kUpRows + g;
+    const bool live = g < tokens && set.pair(g, p.per_token) >= 0;
+    // A thread's first half block: half warp % 2 of block t + 4 (warp / 2).
+    const int block = t + 4 * (warp >> 1), h = warp & 1;
+    const std::uint32_t* x = p.permuted + std::int64_t(g) * (K / 2) + 32 * block + 16 * h;
     // Every half of the thread's rows is in flight before the first product.
     FragW w[kIters];
     std::uint32_t next[16];
-    // Row g of the staged gate rows lies g vectors around, and so does the up row.
-    const TurnedRow<kRow> gate_staged{reinterpret_cast<std::uint8_t*>(stage) + g * kRow, 16 * g};
-    const TurnedRow<kRow> up_staged{
-        reinterpret_cast<std::uint8_t*>(stage) + (kUpRows + g) * kRow, 16 * g};
-    if constexpr (kStaged) {
-        const std::int64_t first_row = std::int64_t(blockIdx.x) * kUpRows * p.row_bytes;
-        const std::uint8_t* gate_rows = p.gate[expert] + first_row;
-        const std::uint8_t* up_rows   = p.up[expert] + first_row;
+    const auto take = [&](const auto& gate, const auto& up) {
+        load_weights<0>(w[0], gate, up);
+        load_weights<kNext>(w[1], gate, up);
+        load_weights<2 * kNext>(w[2], gate, up);
+        load_weights<3 * kNext>(w[3], gate, up);
+        if constexpr (kIters == 5) { load_weights<4 * kNext>(w[4], gate, up); }
+    };
+    if constexpr (Staged) {
+        constexpr int kTile    = kUpRows * kVectors; // the vectors of a matrix's rows
         constexpr int kThreads = kUpWarps * 32;
         constexpr int kCopies  = (2 * kTile + kThreads - 1) / kThreads;
+        const std::int64_t first_row  = std::int64_t(blockIdx.x) * kUpRows * p.row_bytes;
+        const std::uint8_t* gate_rows = p.gate[expert] + first_row;
+        const std::uint8_t* up_rows   = p.up[expert] + first_row;
         uint4 held[kCopies];
-        const auto place = [&](int v) {
-            const int matrix = v >= kTile ? 1 : 0, u = v - matrix * kTile;
-            const int r = u / (kRow / 16), c = u - r * (kRow / 16);
-            return stage + matrix * kTile + r * (kRow / 16) +
-                   (c + r >= kRow / 16 ? c + r - kRow / 16 : c + r);
-        };
 #    pragma unroll
         for (int j = 0; j < kCopies; ++j) {
             const int v = int(threadIdx.x) + kThreads * j;
             if (v < 2 * kTile) {
-                const std::uint8_t* from =
-                    (v >= kTile ? up_rows + 16 * (v - kTile) : gate_rows + 16 * v);
-                held[j] = stage_load(from);
+                held[j] = stage_load(v >= kTile ? up_rows + 16 * (v - kTile) : gate_rows + 16 * v);
             }
         }
-        load_inputs<K>(next, x, t, warp);
+        load_inputs(next, x, live);
 #    pragma unroll
         for (int j = 0; j < kCopies; ++j) {
             const int v = int(threadIdx.x) + kThreads * j;
-            if (v < 2 * kTile) { *place(v) = held[j]; }
+            if (v < 2 * kTile) { stage[v + v / kVectors] = held[j]; }
         }
         __syncthreads();
-#    pragma unroll
-        for (int it = 0; it < kIters; ++it) {
-            load_weights<K>(w[it], gate_staged, up_staged, t, warp + kUpWarps * it);
-        }
+        const auto* staged = reinterpret_cast<const std::uint8_t*>(stage);
+        take(StagedHalf(staged + 16 * kStride * g + kBlockBytes * block, h),
+             StagedHalf(staged + 16 * kStride * (kUpRows + g) + kBlockBytes * block, h));
     } else {
-        const StoredRow gate_row{p.gate[expert] + std::int64_t(row) * p.row_bytes};
-        const StoredRow up_row{p.up[expert] + std::int64_t(row) * p.row_bytes};
-#    pragma unroll
-        for (int it = 0; it < kIters; ++it) {
-            load_weights<K>(w[it], gate_row, up_row, t, warp + kUpWarps * it);
-        }
-        load_inputs<K>(next, x, t, warp);
+        const std::int64_t at = std::int64_t(row) * p.row_bytes + kBlockBytes * block;
+        take(StoredHalf(p.gate[expert] + at, h), StoredHalf(p.up[expert] + at, h));
+        load_inputs(next, x, live);
     }
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -355,19 +420,20 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
         std::uint32_t current[16];
 #    pragma unroll
         for (int v = 0; v < 16; ++v) { current[v] = next[v]; }
-        if (it + 1 < kIters) { load_inputs<K>(next, x, t, warp + kUpWarps * (it + 1)); }
+        if (it + 1 < kIters) { load_inputs(next, x + (it + 1) * kNextInput, live); }
         mma_frag(w[it], current, d);
     }
     // A staged block keeps a thread's sums where the codes of its first half lay in the gate row:
     // only that thread read them.
-    const auto kept = [&](int of_warp, int v) {
-        return reinterpret_cast<float*>(gate_staged.at(
-            kBlockBytes * (t + 4 * (of_warp >> 1)) + 4 + 16 * (of_warp & 1) + 4 * v));
+    const auto kept = [&](int of_warp) {
+        return reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(stage) + 16 * kStride * g +
+                                        kBlockBytes * (t + 4 * (of_warp >> 1)) + 4 +
+                                        16 * (of_warp & 1));
     };
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
-        if constexpr (kStaged) {
-            *kept(warp, v) = d[v];
+        if constexpr (Staged) {
+            kept(warp)[v] = d[v];
         } else {
             sums[warp][lane][v] = d[v];
         }
@@ -380,8 +446,8 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
     for (int w = 0; w < kUpWarps; ++w) {
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
-            if constexpr (kStaged) {
-                s[v] += *kept(w, v);
+            if constexpr (Staged) {
+                s[v] += kept(w)[v];
             } else {
                 s[v] += sums[w][lane][v];
             }
@@ -390,15 +456,18 @@ __launch_bounds__(kUpWarps * 32, 6) __global__ void nvfp4_tc_up_kernel(Nvfp4TcUp
     const bool scaled      = p.scales != nullptr;
     const float gate_scale = scaled ? p.scales[3 * expert] : 1.0f;
     const float up_scale   = scaled ? p.scales[3 * expert + 1] : 1.0f;
+#pragma unroll
+    for (int v = 0; v < 4; ++v) { s[v] *= kSumFold; }
     const int at           = permuted_row(row);
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
         const int token = 2 * t + c;
-        if (token >= tokens || pair_of[token] < 0) { continue; }
+        const int pair  = token < tokens ? set.pair(token, p.per_token) : -1;
+        if (pair < 0) { continue; }
         // The multipliers and SiLU as swiglu_kernel applies them (moe_experts_gguf).
         const float middle = scaled ? portable_silu(s[c] * gate_scale) * (s[2 + c] * up_scale)
                                     : portable_silu(s[c]) * s[2 + c];
-        p.middle[std::int64_t(pair_of[token]) * p.rows + at] = __float2bfloat16(middle);
+        p.middle[std::int64_t(pair) * p.rows + at] = __float2bfloat16(middle);
     }
 #endif
 }
@@ -421,67 +490,65 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
     using Pair = std::conditional_t<kStaged, signed char, int>;
     __shared__ Id routed[kSlots], experts[kSlots];
     __shared__ Pair pair_of[kSlots][kTokens];
-    __shared__ int unique;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ unsigned serving[(kSlots + 31) / 32];
+    const int thread = int(threadIdx.x), lane = thread & 31, warp = thread >> 5;
     const int g = lane >> 2, t = lane & 3;
-    if (warp == 0) {
-        // The slots that serve an expert, in order, each with its tokens' pairs, as the up kernel
-        // takes them. The ids are the router's: the up kernel released this grid behind its own
-        // wait for them, so they are whole before this grid's wait.
-        for (int y = lane; y < p.slots; y += 32) {
-            int e;
-            asm volatile("ld.global.s32 %0, [%1];" : "=r"(e) : "l"(p.ids + y));
-            routed[y] = static_cast<Id>(e);
-        }
-        __syncwarp();
-        int count = 0;
-        for (int base = 0; base < p.slots; base += 32) {
-            const int y = base + lane;
-            const int e = y < p.slots ? routed[y] : -1;
-            bool first  = e >= 0;
-            for (int q = 0; q < y && first; ++q) {
-                if (routed[q] == e) { first = false; }
-            }
-            const unsigned set = __ballot_sync(0xFFFFFFFFu, first);
-            if (first) {
-                const int at = count + __popc(set & ((1u << lane) - 1u));
-                experts[at]  = static_cast<Id>(e);
-                for (int token = 0; token < kTokens; ++token) {
-                    int pair = -1;
-                    if (token < p.tokens) {
-                        for (int j = 0; j < p.per_token; ++j) {
-                            if (routed[token * p.per_token + j] == e) {
-                                pair = token * p.per_token + j;
-                            }
-                        }
-                    }
-                    pair_of[at][token] = static_cast<Pair>(pair);
-                }
-            }
-            count += __popc(set);
-        }
-        if (lane == 0) { unique = count; }
+    static_assert(kSlots <= kWarps * 32, "a slot is a thread's");
+    // The slots that serve an expert, in order, each with its tokens' pairs, as the up kernel
+    // takes them. The ids are the router's: the up kernel released this grid behind its own wait
+    // for them, so they are whole before this grid's wait.
+    int own = -1;
+    if (thread < p.slots) {
+        asm volatile("ld.global.s32 %0, [%1];" : "=r"(own) : "l"(p.ids + thread));
+        routed[thread] = static_cast<Id>(own);
     }
     __syncthreads();
-    const int count = unique;
-    const int row0  = blockIdx.x * kDownRows;
+    int pairs[kTokens];
+    bool serves = own >= 0;
+#    pragma unroll
+    for (int token = 0; token < kTokens; ++token) {
+        pairs[token] = -1;
+        if (own >= 0 && token < p.tokens) {
+            const int at = token * p.per_token;
+            for (int j = 0; j < p.per_token; ++j) {
+                if (routed[at + j] == own) { pairs[token] = at + j; }
+            }
+            if (pairs[token] >= 0 && pairs[token] < thread) { serves = false; }
+        }
+    }
+    const unsigned set = __ballot_sync(0xFFFFFFFFu, serves);
+    if (lane == 0 && warp < (kSlots + 31) / 32) { serving[warp] = set; }
+    __syncthreads();
+    int count = 0, before = __popc(set & ((1u << lane) - 1u));
+#    pragma unroll
+    for (int w = 0; w < (kSlots + 31) / 32; ++w) {
+        const int n = __popc(serving[w]);
+        count += n;
+        if (w < warp) { before += n; }
+    }
+    if (serves) {
+        experts[before] = static_cast<Id>(own);
+#    pragma unroll
+        for (int token = 0; token < kTokens; ++token) {
+            pair_of[before][token] = static_cast<Pair>(pairs[token]);
+        }
+    }
+    __syncthreads();
+    const int row0 = blockIdx.x * kDownRows;
     // Warp w takes experts w, w + kDownWarps, ... one after another: every half of an expert's
     // rows in flight together, the next expert's behind the current one's products.
-    const int first = warp;
-    const int mine  = count > warp ? (count - warp + kWarps - 1) / kWarps : 0;
+    const int mine = count > warp ? (count - warp + kWarps - 1) / kWarps : 0;
     const auto load = [&](int n, FragW(&w)[Q]) {
-        const StoredRow rows{p.table[experts[first + kWarps * n]] +
-                             std::int64_t(row0 + g) * p.row_bytes};
-        const StoredRow far{rows.row + 8 * p.row_bytes};
-#    pragma unroll
-        for (int q = 0; q < Q; ++q) { load_weights<K>(w[q], rows, far, t, q); }
+        const std::uint8_t* rows = p.table[experts[warp + kWarps * n]] +
+                                   std::int64_t(row0 + g) * p.row_bytes + kBlockBytes * t;
+        load_halves<K, StoredHalf>(w, rows, rows + 8 * p.row_bytes, t);
     };
     // Staged: the warp's expert's sixteen rows, 16 bytes a lane; the lanes then read their halves.
     constexpr int kCopies = kDownRows * kRowVectors / 32;
     uint4 held[kCopies];
     const auto copy = [&](int n) {
         const std::uint8_t* rows =
-            p.table[experts[first + kWarps * n]] + std::int64_t(row0) * p.row_bytes;
+            p.table[experts[warp + kWarps * n]] + std::int64_t(row0) * p.row_bytes;
 #    pragma unroll
         for (int j = 0; j < kCopies; ++j) {
             held[j] = stage_load(rows + 16 * (lane + 32 * j));
@@ -494,11 +561,9 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
             stage[warp][v + v / kRowVectors] = held[j];
         }
         __syncwarp();
-        const auto* bytes = reinterpret_cast<const std::uint8_t*>(stage[warp]);
-        const StagedRow rows{bytes + g * (16 * kStride)};
-        const StagedRow far{bytes + (g + 8) * (16 * kStride)};
-#    pragma unroll
-        for (int q = 0; q < Q; ++q) { load_weights<K>(w[q], rows, far, t, q); }
+        const auto* rows = reinterpret_cast<const std::uint8_t*>(stage[warp]) +
+                           g * (16 * kStride) + kBlockBytes * t;
+        load_halves<K, StagedHalf>(w, rows, rows + 8 * (16 * kStride), t);
         __syncwarp();
     };
     FragW next[Q];
@@ -515,31 +580,19 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
         reinterpret_cast<const std::uint32_t*>(ninfer::pdl::arch_coherent(p.middle));
     const float* const weights  = ninfer::pdl::arch_coherent(p.weights);
     unsigned long long total[4] = {0, 0, 0, 0};
-    const auto products         = [&](int u, const FragW(&w)[Q]) {
-        const int pair         = g < p.tokens ? pair_of[u][g] : -1;
-        const std::uint32_t* x = pair >= 0 ? middle + std::int64_t(pair) * (K / 2) : nullptr;
-        float d[4]             = {0.0f, 0.0f, 0.0f, 0.0f};
-#    pragma unroll
-        for (int q = 0; q < Q; ++q) {
-            std::uint32_t inputs[16];
-            load_inputs<K>(inputs, x, t, q);
-            mma_frag(w[q], inputs, d);
-        }
-        // The expert's rows are whole: lane (g, t) holds rows g and g + 8 of tokens 2 t, 2 t + 1.
-        const bool scaled = p.scales != nullptr;
-        const float scale = scaled ? p.scales[3 * experts[u] + 2] : 1.0f;
-#    pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const int token = 2 * t + (v & 1);
-            const int pv    = token < p.tokens ? pair_of[u][token] : -1;
-            if (pv >= 0) {
-                total[v] += static_cast<unsigned long long>(
-                    fixed_product(scaled ? d[v] * scale : d[v], weights[pv]));
-            }
-        }
-    };
 #    pragma unroll 1
     for (int n = 0; n < mine; ++n) {
+        const int u = warp + kWarps * n;
+        // The first halves' inputs travel beside the weights, each later one two halves ahead.
+        const int pair         = g < p.tokens ? int(pair_of[u][g]) : -1;
+        const std::uint32_t* x = middle + std::int64_t(pair) * (K / 2) + 32 * t;
+        std::uint32_t inputs[Q][16];
+        const auto fetch = [&](int q) {
+            load_inputs(inputs[q], x + 128 * (q >> 1) + 16 * (q & 1),
+                        pair >= 0 && t + 4 * (q >> 1) < K / 64);
+        };
+        fetch(0);
+        fetch(1);
         FragW current[Q];
         if constexpr (kStaged) {
             take(current);
@@ -549,7 +602,25 @@ __launch_bounds__(kDownWarps * 32) __global__ void nvfp4_tc_down_kernel(Nvfp4TcD
             for (int q = 0; q < Q; ++q) { current[q] = next[q]; }
             if (n + 1 < mine) { load(n + 1, next); }
         }
-        products(first + kWarps * n, current);
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#    pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            if (q + 2 < Q) { fetch(q + 2); }
+            mma_frag(current[q], inputs[q], d);
+        }
+        // The expert's rows are whole: lane (g, t) holds rows g and g + 8 of tokens 2 t, 2 t + 1.
+        const bool scaled = p.scales != nullptr;
+        const float scale = scaled ? p.scales[3 * experts[u] + 2] : 1.0f;
+#    pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            d[v] *= kSumFold;
+            const int token = 2 * t + (v & 1);
+            const int pv    = token < p.tokens ? int(pair_of[u][token]) : -1;
+            if (pv >= 0) {
+                total[v] += static_cast<unsigned long long>(
+                    fixed_product(scaled ? d[v] * scale : d[v], weights[pv]));
+            }
+        }
     }
     // A staged block keeps a thread's totals where the codes of its first block lay in its warp's
     // rows: eight words that only it read.

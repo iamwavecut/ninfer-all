@@ -135,11 +135,11 @@ sums](flint.md#f16-activation-sums)).
   are: no activation is quantized, and a row's sum is the tensor cores' FP32 sum of exact
   products. An expert's multipliers, SiLU and the per-pair rounding into the fixed-point sum are
   the integer kernels'. The RTX 50 series converts the codes and multiplies BF16 pairs in one
-  instruction each; sm_80 to sm_89 form the same operands through FP32. CPU threads do not
-  reproduce these sums, so host and disk banks keep the vector kernels and `q8_1`, which
-  `--nvfp4-w4a8-int` selects for device banks too. This form belongs to the Flash-Next expert
-  kernels; Inkling 2's NVFP4 experts and Edge0's latent ones keep their vector kernels
-  ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).
+  instruction each; sm_80 to sm_89 move two codes into BF16 bit positions with each integer
+  operation and multiply BF16 pairs too. CPU threads do not reproduce these sums, so host and disk
+  banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
+  This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
+  ones keep their vector kernels ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).
 - **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and
   Gemma 4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving
   more than eight requests or verifying more than eight draft rows) take the vector kernel in groups

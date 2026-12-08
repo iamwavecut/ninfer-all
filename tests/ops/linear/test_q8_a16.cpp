@@ -192,7 +192,8 @@ int q8_a16_rows() {
 
 // ops::linear_together over Q8 problems writes into every output the bytes of its own linear call,
 // where they share a launch and where they do not: matrices of several widths of one K, one of them
-// into FP32, at every width of the rows and tile routes and past them, eager and captured.
+// into FP32, at every width of the rows and tile routes and past them, eager and captured; and the
+// same bytes into its rows of one wider output (LinearInto::row), whose other rows stay.
 int q8_a16_together() {
     using namespace ninfer;
     using namespace ninfer::test;
@@ -289,6 +290,49 @@ int q8_a16_together() {
                         std::cerr << what << ": differs from its own linear call\n";
                         ++failures;
                     }
+                }
+            }
+            for (const DType dtype : {DType::BF16, DType::FP32}) {
+                // A row of gaps before each problem's rows and after the last.
+                std::int32_t rows = 1;
+                std::vector<ops::LinearInto> parts;
+                std::vector<std::size_t> problems;
+                for (std::size_t i = 0; i < c.problems.size(); ++i) {
+                    if (own_out[i].dtype != dtype) { continue; }
+                    parts.push_back({.weight = &weights[i],
+                                     .policy = ops::LinearPolicy::A16Only,
+                                     .row    = rows});
+                    problems.push_back(i);
+                    rows += c.problems[i].rows + 1;
+                }
+                if (parts.empty()) { continue; }
+                const std::size_t element = dtype_size(dtype);
+                GuardedDeviceBuffer joined(std::size_t(rows) * std::size_t(tokens) * element);
+                joined.fill(0xff);
+                Tensor joined_out(joined.data(), dtype, {rows, tokens});
+                for (auto& part : parts) { part.out = &joined_out; }
+                DeviceArena space(capacity + joined.bytes() + 256);
+                ops::linear_together(x, parts, space, context.stream);
+                cuda_synchronize(context.stream);
+                std::vector<std::uint8_t> want(joined.bytes(), 0xff);
+                for (std::size_t i = 0; i < parts.size(); ++i) {
+                    const auto bytes = from_device<std::uint8_t>(own[problems[i]]->data(),
+                                                                 own[problems[i]]->bytes());
+                    const std::size_t column = std::size_t(parts[i].weight->n) * element;
+                    for (std::int32_t t = 0; t < tokens; ++t) {
+                        std::copy_n(bytes.begin() + std::ptrdiff_t(column * t), column,
+                                    want.begin() + std::ptrdiff_t((std::size_t(t) * rows +
+                                                                   std::size_t(parts[i].row)) *
+                                                                  element));
+                    }
+                }
+                const std::string what = "Q8 linear_together parts K=" + std::to_string(c.k) +
+                                         " T=" + std::to_string(tokens) +
+                                         (dtype == DType::FP32 ? " fp32" : "");
+                failures += joined.verify_guards(what);
+                if (from_device<std::uint8_t>(joined.data(), joined.bytes()) != want) {
+                    std::cerr << what << ": differs from the problems' own linear calls\n";
+                    ++failures;
                 }
             }
         }
