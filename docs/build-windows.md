@@ -104,9 +104,9 @@ Under WSL2 host experts read the same budget through `/dev/dxg`; it does not dep
 WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it
 back. The host images of the families with a context cache of their own (Gemma 4,
 Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
-(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins:
-at startup in parts of 1 GiB, and for Qwen3.8-Flash-Next's family the pages of two images at
-startup and the rest while the Engine idles. A pin the host refuses gives back at least 1 GiB of
+(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins.
+On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
+The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
 the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
 warns how much of it could not be pinned. Every Windows build offers `--wddm-evictable-budget`,
 which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
