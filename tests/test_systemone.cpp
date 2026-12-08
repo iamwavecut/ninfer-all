@@ -154,9 +154,9 @@ void systemone_parsing() {
            "a choice needs two options");
     expect(systemone_refusal(
                R"({"state": "s", "questions": {"q": {"type": "score", "instructions": "i",
-                   "criteria": ["a"]}}})")
+                   "criteria": []}}})")
                    .param == "questions.q.criteria",
-           "a score needs two levels");
+           "a System One score needs at least one level");
     expect(systemone_refusal(
                R"({"state": "s", "questions": {"q": {"type": "predicate", "instructions": "i"}}})")
                    .param == "questions.q.type",
@@ -180,6 +180,10 @@ void systemone_parsing() {
 }
 
 void decisions_parsing() {
+    expect(decisions_refusal(
+               R"({"input":"s","questions":[{"type":"score","instructions":"i",
+                   "levels":[{"label":"only"}]}]})").param == "questions[0].levels",
+           "an OpenAI score still needs two levels");
     const DecisionRequest request = parse_decisions_request(RequestJson::parse(kOpenAI));
     expect(request.dialect == DecisionDialect::OpenAI && request.model == "m",
            "OpenAI dialect and model");
@@ -357,6 +361,40 @@ void prompts() {
            "many options are spanned");
 }
 
+void singleton_score() {
+    const auto request   = parse_systemone_request(RequestJson::parse(
+        R"({"state":"s","runoff":true,"recheck_margin":1,"reasoning_margin":1,
+            "questions":{"q":{"type":"score","instructions":"i","criteria":["only"]}}})"));
+    const auto& question = request.questions.at(0);
+    const auto labels    = decision_labels(question);
+    expect(labels.texts == std::vector<std::string>{"0"}, "one score level has label zero");
+    const auto nodes =
+        decision_read_nodes(labels, [](const std::string& label) { return label == "0" ? 7 : -1; });
+    expect(nodes.size() == 1 && nodes.front().readout == std::vector<ninfer::TokenId>{7},
+           "one score level needs one native label read");
+    const auto prompt = make_decision_read(request, question, nodes.front().readout);
+    expect(user_text(prompt).find("Reply with a single number (0)") != std::string::npos,
+           "the score prompt names the only valid answer");
+    for (const bool exact : {true, false}) {
+        const auto record = exact ? read({std::log(0.25)}, {{9, 0.75}, {7, 0.25}})
+                                  : read({}, {{9, 0.75}, {7, 0.25}});
+        const std::array<const ninfer::TokenLogprob*, 1> records{&record};
+        const std::array answers{read_decision(records, nodes, labels)};
+        const auto body        = Json::parse(make_decision_response(request, answers, 10, 1));
+        const auto& result     = body.at("answers").at("q");
+        const auto& diagnostic = body.at("diagnostics").at("q");
+        expect(result.at("score") == 0 && result.at("margin") == 1 &&
+                   result.at("probabilities") == Json{{"0", 1}} &&
+                   result.at("legend") == Json{{"0", "only"}},
+               "a one-level score has no runner-up and never needs a tie-break");
+        expect(close_to(result.at("confidence").get<double>(), 0.25) &&
+                   close_to(diagnostic.at("label_mass").get<double>(), 0.25) &&
+                   diagnostic.at("argmax_is_label") == false &&
+                   diagnostic.at("readout") == (exact ? "exact" : "top_k"),
+               "one-level confidence and diagnostics still reflect the model's label mass");
+    }
+}
+
 void reading() {
     const DecisionLabels three{.texts = {"A", "B", "C"}, .option = {0, 1, 2}};
     const std::vector<ninfer::TokenId> labels{7, 8, 9};
@@ -366,8 +404,12 @@ void reading() {
                       three, labels);
     expect(exact.exact && close_to(exact.label_mass, 0.9) &&
                close_to(exact.probabilities[0], 0.6 / 0.9) &&
-               close_to(exact.probabilities[2], 0.1 / 0.9) && exact.argmax_is_label,
+               close_to(exact.probabilities[2], 0.1 / 0.9) && close_to(exact.margin, 0.4 / 0.9) &&
+               exact.argmax_is_label,
            "softmax over the exact label log probabilities, their total as the label mass");
+    const auto tie = read_decision(read({std::log(0.4), std::log(0.2), std::log(0.4)}, {{7, 0.4}}),
+                                   three, labels);
+    expect(tie.margin == 0.0, "equal top probabilities still have zero margin");
     const DecisionAnswer other = read_decision(
         read({std::log(0.3), std::log(0.1), std::log(0.1)}, {{5, 0.5}, {7, 0.3}}), three, labels);
     expect(!other.argmax_is_label && close_to(other.label_mass, 0.5),
@@ -817,6 +859,7 @@ int main() {
         prompts();
         media();
         boxes();
+        singleton_score();
         reading();
         responses();
         reasoning();
