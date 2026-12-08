@@ -61,6 +61,8 @@ struct ExecutorOptions {
     // Drafts a speculative round may propose per sequence (0: no assistant); a verification's rows,
     // the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // End the assistant's chain after its first token at or below this probability.
+    float draft_min_p = 0.0F;
     // Drafts of a context lookup a round may verify per sequence (--lookup-draft-tokens), beside
     // the drafter's: the verification and the rings take the wider of the two, the drafter keeps
     // draft_tokens. 0: no lookup.
@@ -235,10 +237,13 @@ public:
     // sequence j is drawn from the assistant's distribution under configs[j] with the key
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
+    // With extents, return each row's length through the first token at or below draft_min_p.
+    // Unused columns of that row contain zero.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::span<std::int32_t> drafts, std::uint32_t steps,
                std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths    = {});
+               std::span<const std::int32_t> lengths = {},
+               std::span<std::uint32_t> extents = {});
     // The DSpine drafter's proposals (ExecutorOptions::dspine): for each of up to eight `sequences`
     // (distinct), the k (1..draft_tokens) greedy drafts after its anchor, the token its next
     // position takes, and each draft's probability under the drafter's refined law;

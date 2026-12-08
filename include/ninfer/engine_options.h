@@ -53,12 +53,12 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
     std::uint32_t draft_tokens = 0;
-    // Qwen3.8-Flash-Next: MTP ends drafting and verification at the first draft whose absolute
-    // probability is at or below this floor; DFlash2 verifies through the first draft whose
+    // Flash-Next and Gemma 4 MTP verify through the first draft whose absolute probability
+    // is at or below this floor. Flash-Next DFlash2 verifies through the first draft whose
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below

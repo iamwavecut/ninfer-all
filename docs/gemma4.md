@@ -466,6 +466,20 @@ sliding block's window, its full-attention block the target's last full-attentio
 the argmax of its head as the draft; the post-projection of its final state is the next step's
 hidden state. The chain runs from one CUDA graph per batch and width.
 
+With `--spec mtp --draft-min-p P`, verification keeps the prefix through the first proposal whose
+absolute probability under the assistant is at most P. For sampled proposals this uses the
+chosen token's probability under the original logits. A single row with a single-device draft head
+in a CUDA graph skips the remaining assistant steps on the GPU. Eager execution, batched rows and
+a divided draft head trim the prefix after drafting. The default floor is zero.
+
+On an RTX 3090 at 350 W, the QAT Q4_0 26B-A4B model served 14 requests, one at a time, of up
+to 400 output tokens with an 8-token context lookup. For two greedy drafts, throughput in the
+order zero / 0.5 / 0.5 / zero was 307.19 / 311.95 / 311.93 / 307.29 tok/s. At four drafts,
+zero and 0.5 gave 285.71 and 309.17 tok/s for greedy decoding, 285.42 and 311.84 tok/s with
+Gumbel sampling (temperature 0.7, top-k 20, top-p 0.95). Each pair produced the same 14 texts.
+Three greedy requests at each width and two sampled requests slowed down. The largest drops
+were 0.6%, 0.4% and 0.8% respectively.
+
 The target then runs the anchor and the drafts of every speculating request as decode rows of one
 pass: a request decoding alone takes the configured drafts, two or three decoding at once take one
 draft each, and four or more decode plainly (see the measurements below). The
