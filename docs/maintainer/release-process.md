@@ -11,7 +11,7 @@ CI builds every target and runs CTest for the same two multiarch CUDA configurat
 
 | Toolkit | Floating tag | Commit tag | NInfer architectures |
 |---|---|---|---|
-| CUDA 12.9.2 | `cuda12.9` | `cuda12.9-<commit12>` | `70;75;80;86;89` |
+| CUDA 12.9.2 | `cuda12.9` | `cuda12.9-<commit12>` | `60;61;70;75;80;86;89` |
 | CUDA 13.4.3 | `cuda13.4` | `cuda13.4-<commit12>` | `75;80;86;89;120a` |
 
 Both images use Debian 13 and the binaries and CUDA runtime libraries from the calling native run.
@@ -41,12 +41,12 @@ Each platform builds two variants from the same source commit:
 
 | Toolkit | Device images |
 | --- | --- |
-| CUDA 12.9.2 | `70;75;80;86;89` |
+| CUDA 12.9.2 | `60;61;70;75;80;86;89` |
 | CUDA 13.4.3 | `75;80;86;89;120a` |
 
 These are the latest CUDA 12 and 13 releases in the
 [NVIDIA archive](https://developer.nvidia.com/cuda-toolkit-archive), checked on 20 October 2026.
-Volta requires CUDA 12. This project's Blackwell kernels require CUDA 13.1 or newer except 13.2.0 and 13.2.1.
+Pascal and Volta require CUDA 12. This project's Blackwell kernels require CUDA 13.1 or newer except 13.2.0 and 13.2.1.
 Windows uses the official NVIDIA network installer, VS 2022, Ninja and pinned vcpkg libraries.
 It imports `vcvars64.bat`; setup-msbuild alone does not provide the compiler environment.
 Linux uses Debian 13. CUDA 13 uses NVIDIA's exact Debian 13 Toolkit metapackage. CUDA 12 uses
@@ -132,7 +132,7 @@ The launcher imports no CUDA library. It reads the selected device ordinals thro
 then checks the available backend's generated `architectures.txt` and minimum Driver API family.
 CUDA 12 requires API 12.0 and CUDA 13 requires API 13.0. Selection prefers CUDA 13 on overlapping
 architectures. `--cuda-backend auto|12|13` overrides the choice. The launcher never loads a second
-backend after the first one fails. One process cannot mix a Volta-only and Blackwell-only backend.
+backend after the first one fails. One process cannot mix a Pascal/Volta-only and Blackwell-only backend.
 Router mode reads the existing model catalog and checks the union of its GPU ordinals, respecting
 command-line precedence over presets. The n-gram profiler is a CPU command and does not query GPU
 compatibility. Persisted prefix caches identify the module that owns inference code, including its

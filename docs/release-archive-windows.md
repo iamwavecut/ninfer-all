@@ -17,7 +17,7 @@ checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted f
 - Windows 11 x64
 - an NVIDIA GPU covered by the device images in `BUILD-INFO.json`, with a driver compatible with
   the package's CUDA version
-  - CUDA 12.9 CI package: Volta, Turing, Ampere (including A100), Ada
+  - CUDA 12.9 CI package: Pascal, Volta, Turing, Ampere (including A100), Ada
   - CUDA 13.4 CI package: Turing, Ampere (including A100), Ada, consumer Blackwell
   - local packages carry the architectures selected by their builder
 - Microsoft Visual C++ 2022 runtime
@@ -37,7 +37,7 @@ Model artifacts are **not** included — they are 17–21 GB each. The downloade
 
 ## Backend selection
 
-The universal package selects CUDA 12 for Volta and CUDA 13 for consumer Blackwell. On overlapping
+The universal package selects CUDA 12 for Pascal and Volta, and CUDA 13 for consumer Blackwell. On overlapping
 architectures it prefers CUDA 13 when the driver supports it, otherwise CUDA 12. Use
 `--cuda-backend auto|12|13` to override the choice. The minimum Driver API family is 12.0 or 13.0,
 respectively. Admission does not establish GPU correctness on every driver release.

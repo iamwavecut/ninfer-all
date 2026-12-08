@@ -17,12 +17,12 @@ cd "$name"
 sha256sum -c SHA256SUMS.txt
 ```
 
-CUDA 12.9 packages contain `sm_70`, `sm_75`, `sm_80`, `sm_86` and `sm_89`.
+CUDA 12.9 packages contain `sm_60`, `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86` and `sm_89`.
 CUDA 13.4 packages contain `sm_75`, `sm_80`, `sm_86`, `sm_89` and `sm_120a`.
-The universal package selects CUDA 12 for Volta and CUDA 13 for consumer Blackwell. On overlapping
+The universal package selects CUDA 12 for Pascal and Volta, and CUDA 13 for consumer Blackwell. On overlapping
 targets it prefers CUDA 13 if the driver supports it, otherwise CUDA 12. Use `--cuda-backend 12`
 or `--cuda-backend 13` to require one backend. Every GPU in `--devices` must fit that backend.
-V100 plus Blackwell cannot share a process with these sets. Install a compatible NVIDIA driver
+Pascal or Volta plus Blackwell cannot share a process with these sets. Install a compatible NVIDIA driver
 on the host. The minimum Driver API family is 12.0 for CUDA 12 and 13.0 for CUDA 13. This is a
 compatibility admission check, not GPU qualification of every driver release.
 The CUDA 12 build applies a glibc 2.41 exception-declaration patch to NVIDIA headers;

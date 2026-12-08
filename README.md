@@ -5,7 +5,7 @@ their fine-tunes, Ternary Bonsai 2 and 2.5 and the 27B looped by Jason Titus's a
 Qwen3.8-Flash-Next (also looped by his adapter) with dense Qwen4, Qwen4-35B-A3B (also looped by his
 adapter) and Edge0's latent-MoE models built on it,
 Gemma 4 26B-A4B and 31B, Recursive's Flint, DeepSeek-V4.1-Flash (also looped by his adapter),
-Tencent's Hy4-Flash and Thinking Machines' looped Inkling 2 Mini, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of
+Tencent's Hy4-Flash and Thinking Machines' looped Inkling 2 Mini, on NVIDIA GPUs from Pascal to consumer Blackwell, from 8 GB of
 memory. It serves the
 OpenAI, Anthropic and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
 answers [typed decisions](docs/serving.md#typed-decisions): choice, yes/no and score questions about
@@ -34,7 +34,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-12-08:** Faster [GGUF expert decode](docs/gguf.md#products) and [Qwen4 speculative decode](docs/qwen4-35b-a3b.md#dflash2-drafting), [distributed draft heads](docs/qwen4-35b-a3b.md#tensor-parallel-draft-heads), and Gemma 4 [automatic and confidence-limited drafting](docs/gemma4.md#speculative-decoding-with-the-assistant).
+- **2026-12-08:** [Pascal](docs/build-linux.md#pascal-sm_60-sm_61); faster [GGUF expert decode](docs/gguf.md#products) and [Qwen4 speculative decode](docs/qwen4-35b-a3b.md#dflash2-drafting), [distributed draft heads](docs/qwen4-35b-a3b.md#tensor-parallel-draft-heads), and Gemma 4 [automatic and confidence-limited drafting](docs/gemma4.md#speculative-decoding-with-the-assistant).
 - **2026-12-07:** Qwen4-35B-A3B [GSQ-RCO IQ3_XXS Uncensored](docs/qwen4-35b-a3b.md#gsq-rco-iq3_xxs-uncensored) and [NVFP4 Abliterated](docs/qwen4-35b-a3b.md#an-nvfp4-checkpoint), [published](#qwen4-35b-a3b); a Qwen4-35B-A3B [BF16 n-gram table](docs/qwen4-35b-a3b.md#the-n-gram-tables), [published](#n-gram-tables); Qwen's [new MTP block](docs/qwen4-35b-a3b.md#published-artifacts) in every Qwen4-35B-A3B model; faster [Qwen4-35B-A3B drafting](docs/qwen4-35b-a3b.md#drafted-rounds); faster [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md#weight-read-ahead), [Qwen3.8-Flash-Next](docs/qwen3-8-flash-next.md#weight-read-ahead), [Gemma 4](docs/gemma4.md#what-runs), [Flint](docs/flint.md#what-runs), [Inkling 2](docs/inkling2.md#what-runs) and [Qwen3.6-35B-A3B](docs/maintainer/qwen3_5-model.md#prefill-decode-and-mtp) decode; serving with [no waiting requests](docs/serving.md#no-waiting-requests).
 - **2026-12-06:** Qwen4-35B-A3B [GSQ-RCO IQ2_S and IQ3_S](docs/qwen4-35b-a3b.md#published-artifacts), [published](#qwen4-35b-a3b); Qwen4-35B-A3B [NVFP4 checkpoints](docs/qwen4-35b-a3b.md#from-a-modelopt-nvfp4-checkpoint); [Tess-4.5-26B-A3B-Prime-heretic](docs/inkling2.md#tess-45-prime-heretic), [published](#inkling-2-mini); faster [Flash-Next-family decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-5090); [shared host image pages](docs/serving.md#shared-pages).
 - **2026-12-05:** [Looped Qwen4-35B-A3B](docs/looped-qwen.md#looped-qwen4-35b-a3b), [published](#looped-qwen4-35b-a3b); faster [Qwen4-35B-A3B and Flash-Next decoding](docs/qwen4-35b-a3b.md#speed-on-an-rtx-3090) and [DFlash2 drafting](docs/qwen4-35b-a3b.md#dflash2-drafting); Qwen4-35B-A3B [long contexts with device experts](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts); Flash-Next's [host token embedding](docs/qwen3-8-flash-next.md#run); a [context lookup width](docs/cli.md#common-options) of its own; [context lookup by default](docs/qwen4-35b-a3b.md#context-lookup) for Qwen4-35B-A3B and Flint; Flash-Next and Qwen4 [Vision overlay](docs/qwen3-8-flash-next.md#sequences-kv-and-the-context-cache).
@@ -141,13 +141,13 @@ how to make one.
 
 ## Supported GPUs
 
-NVIDIA GPUs from Volta (compute capability 7.0) to consumer Blackwell (12.0), from 8 GB of memory:
+NVIDIA GPUs from Pascal (compute capability 6.0 / 6.1) to consumer Blackwell (12.0), from 8 GB of memory:
 Ternary Bonsai 2 27B runs on an 8 GB RTX 3060 Ti, and Qwen3.8-Flash-Next streams its experts from
 host memory or disk through 8 GB. The two [Docker images](#docker) each contain all NInfer targets
-for their CUDA version in a shared runtime: CUDA 12.9 includes Volta, and CUDA 13.4 includes Blackwell.
+for their CUDA version in a shared runtime: CUDA 12.9 includes Pascal and Volta, and CUDA 13.4 includes Blackwell.
 The native release pipeline also assembles a portable Windows or Linux package with **both** CUDA
 backends: `ninfer-<os>-x64-cuda12.9-13.4-<commit12>`. Its small command executables share one
-runtime per CUDA family. The launcher selects CUDA 12 for Volta, CUDA 13 for consumer Blackwell,
+runtime per CUDA family. The launcher selects CUDA 12 for Pascal and Volta, CUDA 13 for consumer Blackwell,
 and prefers CUDA 13 on overlapping targets when the driver supports it. All selected `--devices`
 must fit one backend. Use `--cuda-backend auto|12|13` to select it explicitly. No CUDA Toolkit
 installation is needed. Keep `backends/` and `help/` beside the executables. Linux also needs the
@@ -159,7 +159,7 @@ Every card by name, with what has run on it:
 *Click a section to expand it.*
 
 <details>
-<summary><b>Architectures and builds</b> — six architectures, two CUDA variants</summary>
+<summary><b>Architectures and builds</b> — seven architectures, two CUDA variants</summary>
 
 | Architecture | Compute capability | Build | CUDA | Docker tags | Status |
 |---|---|---|---|---|---|
@@ -169,7 +169,8 @@ Every card by name, with what has run on it:
 | Ampere, A100 class | 8.0 | `80` | 12.8 or newer | both | built-in device profiles; not benchmarked |
 | Turing | 7.5 | `75` | 12.8 or newer | both | measured; built-in device profiles |
 | Volta | 7.0 | `70` | 12.8 or 12.9 | `cuda12.9` | measured; built-in device profiles |
-| Hopper; data-center Blackwell; GB10; Pascal and older | | none | | | no build |
+| Pascal | 6.0, 6.1 | `60`, `61` | 12.8 or 12.9 | `cuda12.9` | `sm_61` measured (built-in profiles); `sm_60` compile-verified |
+| Hopper; data-center Blackwell; GB10; Maxwell and older | | none | | | no build |
 
 </details>
 
@@ -192,18 +193,17 @@ Every card by name, with what has run on it:
 <summary><b>Device profiles and limits</b> — how a card gets its kernel routes</summary>
 
 - **Device profiles.** A profile picks the kernel route of every operation and width. The binary
-  carries profiles measured on 67 GPU models, from the Tesla V100 and RTX 2060 Super to the RTX PRO
+  carries profiles measured on 69 GPU models, from the GTX 1080 Ti, Tesla P40 and Tesla V100 to the RTX PRO
   6000 (the Profile column of [supported GPUs](docs/gpus.md#cards)); a built-in profile applies to
   the same GPU name, compute capability and SM count. Any other card is calibrated once at first
   start, which takes from 12 seconds on a Tesla V100 to about six minutes on the smallest cards,
   and the result is stored for later starts; `ninfer-calibrate` measures again after a driver or
-  clock change ([device profiles](docs/device-profiles.md)). The `70` build runs its own
-  routes, so the V100 profiles hold only the GDN prefill switch, the GGUF load schedules and, for
-  the SXM2 32 GB card, the Q8 MoE prefill frontier.
-- **Architecture limits.** NVFP4 expert weights need a `120a` build. The Turing and Volta builds
+  clock change ([device profiles](docs/device-profiles.md)). The `60`/`61` and `70` builds run their own
+  routes, so the Pascal and V100 profiles hold only the routes active on those tiers.
+- **Architecture limits.** NVFP4 expert weights need a `120a` build. The Pascal, Turing and Volta builds
   replace instructions their GPUs lack and reshape kernels to their shared memory
-  ([Turing](docs/build-linux.md#turing-sm_75), [Tesla V100](docs/build-linux.md#tesla-v100-sm_70)).
-  Configure accepts no other target, so Pascal and older, Hopper and data-center Blackwell have no
+  ([Pascal](docs/build-linux.md#pascal-sm_60-sm_61), [Turing](docs/build-linux.md#turing-sm_75), [Tesla V100](docs/build-linux.md#tesla-v100-sm_70)).
+  Configure accepts no other target, so Maxwell and older, Hopper and data-center Blackwell have no
   build.
 - **Speed per card.** [Performance](docs/performance.md) lists the measured rates of every card.
 
@@ -825,10 +825,10 @@ The image build does not compile NInfer again.
 
 | Image tag | Toolkit | Embedded GPU architectures |
 |---|---|---|
-| `ghcr.io/iamwavecut/ninfer-all:cuda12.9` | CUDA 12.9.2 | `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` |
+| `ghcr.io/iamwavecut/ninfer-all:cuda12.9` | CUDA 12.9.2 | `sm_60`, `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` |
 | `ghcr.io/iamwavecut/ninfer-all:cuda13.4` | CUDA 13.4.3 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a` |
 
-Choose `cuda12.9` for Volta and `cuda13.4` for Blackwell. Both cover Turing, Ampere and Ada.
+Choose `cuda12.9` for Pascal and Volta, and `cuda13.4` for Blackwell. Both cover Turing, Ampere and Ada.
 Both support a layer pipeline (`--devices`) across different architectures included in that image.
 The host needs a compatible NVIDIA driver and the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
@@ -872,7 +872,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
 
 [compose.yaml](compose.yaml) wires the GPU, the port and the volumes for the same:
 `docker compose run --rm ninfer download qwen38-27b`, then `docker compose up -d`.
-`NINFER_CUDA_TAG=cuda12.9 docker compose up -d` selects the Volta-capable image; Compose defaults
+`NINFER_CUDA_TAG=cuda12.9 docker compose up -d` selects the Pascal/Volta-capable image; Compose defaults
 to `cuda13.4`. The published images use their multiarch binary automatically.
 `docker build -t ninfer .` builds a separate Ubuntu image from source (`--build-arg ARCHS=86` for one architecture,
 `--build-arg 'ARCHS=75;86;120a'` for the multi-architecture build).
@@ -897,7 +897,7 @@ for a pipeline across cards of different architectures
 <summary><b>Toolchains and options</b> — CUDA versions per target, guides</summary>
 
 `120a` runs the `mma.sync` compatibility path, which the ternary route needs. CUDA 12.8 or newer builds
-`75`, `80`, `86` and `89`, and `70` needs CUDA 12.8 or 12.9. A `120a` build needs CUDA 13.1 or newer except
+`75`, `80`, `86` and `89`, while `60`, `61` and `70` need CUDA 12.8 or 12.9. A `120a` build needs CUDA 13.1 or newer except
 13.2.0 and 13.2.1: those releases, 12.8 and 12.9 miscompile sm_120a kernels, and configure refuses them
 ([CUDA toolkits](docs/build-linux.md#cuda-toolkits)). The [Linux](docs/build-linux.md)
 and [Windows](docs/build-windows.md) guides cover dependencies, the opt-in build options and the

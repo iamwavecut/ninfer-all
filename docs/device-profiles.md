@@ -18,10 +18,12 @@ Up to three layers answer, per route key:
 1. **Your profile file.** `$NINFER_DEVICE_PROFILES`, else `$XDG_CACHE_HOME/ninfer/device-profiles.json`,
    else `~/.cache/ninfer/device-profiles.json` (`%LOCALAPPDATA%\ninfer\device-profiles.json` on
    Windows). `--device-profile-path` names another file.
-2. **The built-in table.** Profiles measured on 67 GPU models ship inside the binary
+2. **The built-in table.** Profiles measured on 69 GPU models ship inside the binary
    (`src/runtime/engine/device_profiles.json`); the Profile column of the [card
    tables](gpus.md#cards) shows which. Each desktop, workstation and data-center entry was measured
-   at the card's default power limit. 48 entries were measured on November 23, 2026 by the release
+   at the card's default power limit. Two Pascal entries (GTX 1080 Ti at 250 W and Tesla P40 at
+   250 W, 55 routed keys each) were measured on December 8, 2026 by a `61` build on CUDA 12.8.
+   48 entries were measured on November 23, 2026 by the release
    image of master 5342f9f, whose one executable serves every card (`cuda13.4` with
    `75;80;86;89;120a`; `cuda12.9` with `70` for the Tesla V100-SXM2-32GB), with that build's route
    catalog. 11 were measured on November 24, 2026 the same way by the release image of master

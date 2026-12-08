@@ -9,7 +9,7 @@ each card are on the [performance](performance.md) page.
 A build targets one architecture (`CMAKE_CUDA_ARCHITECTURES`), or several for a layer pipeline across
 cards of different architectures ([several architectures](build-linux.md#cards-of-several-architectures-in-one-pipeline));
 configure refuses any other target.
-The Docker pipeline packages two multiarch images: `cuda12.9` contains `70;75;80;86;89`, and
+The Docker pipeline packages two multiarch images: `cuda12.9` contains `60;61;70;75;80;86;89`, and
 `cuda13.4` contains `75;80;86;89;120a`. Each uses one executable for all included architectures,
 including a pipeline across different GPU families. See [Docker](../README.md#docker) for tags
 and verification status.
@@ -22,8 +22,9 @@ and verification status.
 | Ampere, A100 class | 8.0 | `80` | 12.8 or newer | both | measured; built-in device profiles |
 | Turing | 7.5 | `75` | 12.8 or newer | both | measured; built-in device profiles |
 | Volta | 7.0 | `70` | 12.8 or 12.9 | `cuda12.9` | measured; built-in device profiles |
+| Pascal | 6.0, 6.1 | `60`, `61` | 12.8 or 12.9 | `cuda12.9` | `sm_61` measured (built-in device profiles); `sm_60` compile-verified |
 | Hopper; data-center Blackwell; GB10 | 9.0; 10.x; 12.1 | none | | | no build |
-| Pascal and older | 6.x and older | none | | | no build |
+| Maxwell and older | 5.x and older | none | | | no build |
 
 - **Device profiles.** A profile picks the kernel route of every operation and width. The binary
   carries a profile measured on every card the Profile column of the [card tables](#cards) marks; a
@@ -31,8 +32,9 @@ and verification status.
   these architectures calibrates once at first start and stores the result
   ([device profiles](device-profiles.md)).
 - **Architecture limits.** NVFP4 expert weights (the Qwen3.6-35B-A3B NVFP4 artifact) need a `120a`
-  build. The Turing and Volta builds replace the instructions their GPUs lack and shape kernels to
-  their shared memory ([Turing](build-linux.md#turing-sm_75),
+  build. The Pascal, Turing and Volta builds replace the instructions their GPUs lack and shape kernels to
+  their shared memory ([Pascal](build-linux.md#pascal-sm_60-sm_61),
+  [Turing](build-linux.md#turing-sm_75),
   [Tesla V100](build-linux.md#tesla-v100-sm_70)).
 
 ## What fits by memory
@@ -202,6 +204,21 @@ means the card calibrates once at its first start.
 | ✅ | Tesla V100-FHHL | 16 GB | Data center | ✓ | Bonsai 2.5 |
 | ⬜ | Tesla V100 PCIe | 16 GB | Data center | | |
 | ⬜ | Tesla V100S PCIe | 32 GB | Data center | | |
+
+### Pascal (6.0 / 6.1, build `60` or `61` with CUDA 12.8 or 12.9)
+
+| | GPU | Memory | Line | Profile | Models run |
+|:-:|---|---:|---|---|---|
+| ✅ | GTX 1080 Ti | 11 GB | GeForce | ✓ | Ternary Bonsai 2 27B (`rk4v4` and `int8`, with and without MTP) |
+| ⬜ | GTX 1080 | 8 GB | GeForce | | |
+| ⬜ | GTX 1070 Ti | 8 GB | GeForce | | |
+| ⬜ | GTX 1070 | 8 GB | GeForce | | |
+| ⬜ | TITAN Xp / TITAN X (Pascal) | 12 GB | GeForce | | |
+| ⬜ | Quadro P6000 | 24 GB | Workstation | | |
+| ⬜ | Quadro P5000 | 16 GB | Workstation | | |
+| ⬜ | Quadro P4000 | 8 GB | Workstation | | |
+| ✅ | Tesla P40 | 24 GB | Data center | ✓ | Ternary Bonsai 2 27B (single GPU, 2x pipeline stages, 2x tensor parallel and position-split attention without P2P) |
+| ⬜ | Tesla P100 (`sm_60`) | 16 / 12 GB | Data center | | compile-verified only (no CUDA 12.8+ `sm_60` test host) |
 
 The RTX 3060 also ran the Windows test suite for a contributor
 ([Windows build](build-windows.md)).
