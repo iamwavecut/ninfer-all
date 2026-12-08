@@ -1671,7 +1671,8 @@ images had taken the host pages pinned at startup (about 1.9 GB here), so storin
 pinned more pages while the request waited; run before the media conversation, it took 1.72-1.89 s
 in all three (one start each). The store pins pages only until it holds its budget (8 GiB by
 default) and reuses them after; `d6a658b8a` stored no media images. No request left the Engine the
-50 ms of idle time after which it pins free pages back.
+50 ms of idle time after which it pins free pages back on native Linux. Windows and WSL2 pin
+pages on demand to leave shared GPU memory available for inference.
 
 Another RTX 4090 (450 W) host with an EPYC 9334 ran the same chat on 2026-11-08 against
 `e38464e9b` and this build, which pins free pages back while it is idle, with the client pausing

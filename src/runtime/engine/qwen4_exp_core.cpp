@@ -7,6 +7,7 @@
 #include "core/device_wait.h"
 #include "core/host_pages.h"
 #include "core/file_read_error.h"
+#include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -958,12 +959,11 @@ struct Qwen4ExpCore::Impl {
     // The pages stay pinned once the store has needed them: pinning is slow where the experts and
     // the page cache fill the host's memory (1.1 s for the image of a 32K-token prompt on an RTX
     // 4090 host, while the next prompt waited; pageable memory faulted in as slowly, and huge
-    // pages took minutes), so later images reuse the pages of those the store let go. Startup
-    // pins a reserve; while the worker has nothing to run, the store pins more a chunk at a time,
-    // up to its budget (pin_ahead), so later requests seldom pin their own. Pinning starts once
-    // the worker has been idle for the grace period, so a client that sends its next request at
-    // once does not wait. On Windows and WSL2 the budget keeps only what shared GPU memory has
-    // room for (pin_reserve), and the pins leave some of it for the process's later ones.
+    // pages took minutes), so later images reuse the pages of those the store let go. On native
+    // Linux, startup pins a reserve and the idle worker pins more a chunk at a time, up to the
+    // budget. The worker waits a grace period before pinning so an immediate request can run.
+    // On Windows and WSL2, only images pin pages and the store keeps room in shared GPU memory
+    // for the process's later pins.
     using Store = ContextImageStore<models::qwen4_exp::SequenceImage, FlashNextImageHeader>;
     Store store;
     // Each sequence's host pages that its state still holds (--host-cache-sharing).
@@ -1086,6 +1086,9 @@ struct Qwen4ExpCore::Impl {
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
         const ContextCacheOptions& cache = options.context_cache;
+        // WDDM charges pinned host memory to each adapter. Leave unused image pages unpinned
+        // there so startup, warm-up and the first request can use that memory.
+        const bool pin_images_ahead = !serialized_copy_queue();
         if (reuse_prefixes) {
             // An automatic budget is sized here, once the experts are pinned.
             const ContextCacheOptions sized = resolve_auto_host_cache_now(
@@ -1099,8 +1102,10 @@ struct Qwen4ExpCore::Impl {
             // its sequence ended, what a new request stores first), within a quarter of the
             // budget, pinned now rather than while the request that displaces them waits. Without
             // the memory, the store pins its pages as it needs them.
-            const std::uint64_t reserve = std::min<std::uint64_t>(
-                budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)));
+            const std::uint64_t reserve = pin_images_ahead
+                ? std::min<std::uint64_t>(
+                      budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
+                : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
@@ -1121,10 +1126,10 @@ struct Qwen4ExpCore::Impl {
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
-        worker = std::thread([this] {
+        worker = std::thread([this, pin_images_ahead] {
             const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
-            loop();
+            loop(pin_images_ahead);
         });
     }
 
@@ -1292,14 +1297,14 @@ struct Qwen4ExpCore::Impl {
         queue_cv.notify_all();
     }
 
-    void loop() {
+    void loop(bool pin_images_ahead) {
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex);
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && store.pins_ahead() &&
+                if (!ready() && pin_images_ahead && store.pins_ahead() &&
                     !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
                     lock.unlock();
                     store.pin_ahead();
