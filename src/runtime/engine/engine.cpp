@@ -301,8 +301,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const bool latent = flash_next && text.contains("latent_moe");
     const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
                      text.value("hidden_size", std::int64_t{0}) == 2048;
-    const bool device_drafts =
-        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+    // Qwen4-35B-A3B and Gemma 4 serving one request on one device.
+    const bool lone = (a3b || !flash_next) && options.max_concurrency == 1 && options.devices.size() <= 1;
+    const bool device_drafts = lone || (latent && options.max_concurrency == 1);
     if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
@@ -323,7 +324,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = a3b && options.expert_residency == ExpertResidency::Device
+    speculative.draft_tokens = lone && options.expert_residency == ExpertResidency::Device
                                    ? SpeculativeOptions::kAutomaticDeviceDraftTokens
                                    : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless

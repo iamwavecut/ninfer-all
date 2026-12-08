@@ -70,6 +70,7 @@ struct MoeVecArgs {
     const std::int32_t* active_count;
     int column_group;
     int per_token;
+    int pairs;             // the call's routed pairs
     const std::int8_t* qs; // [columns][k]
     const half2* ds;       // [columns][k / 32]
     __nv_bfloat16* out_bf16;

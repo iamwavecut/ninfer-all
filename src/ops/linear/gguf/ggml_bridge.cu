@@ -994,6 +994,7 @@ detail::MoeVecArgs moe_args(const MoeTable& first, const MoeTable* second,
     args.active_count = routing.active_count;
     args.column_group = column_group;
     args.per_token    = per_token;
+    args.pairs        = columns * column_group;
     args.qs           = reinterpret_cast<const std::int8_t*>(base);
     args.ds = reinterpret_cast<const half2*>(base + detail::vec_scales_offset(first.k, columns));
     return args;
@@ -1031,7 +1032,8 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 }
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream) {
-    if (args.m == nullptr || args.gate == nullptr || args.up == nullptr || args.middle == nullptr) {
+    if ((args.m == nullptr && args.qs == nullptr) || args.gate == nullptr || args.up == nullptr ||
+        args.middle == nullptr) {
         throw std::invalid_argument("gguf moe decode: invalid up arguments");
     }
     detail::decode_launcher<detail::DecodeLaunch<MoeDecodeUpArgs>, detail::PickUp>(type)(args, chunk,
@@ -1060,6 +1062,79 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
 bool moe_decode_transposed(GgmlType type) {
     // Decoder<type>::kTransposed of ggml_bridge_vec.cuh.
     return type == GgmlType::Q2_0;
+}
+
+namespace {
+
+int grouped_chunk(int tokens) { return tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8; }
+
+// A call's records, then the up kernel's counts.
+MoeDecodeRecord* grouped_records(const MoeGroupedCall& call) {
+    return static_cast<MoeDecodeRecord*>(call.state);
+}
+
+} // namespace
+
+bool moe_grouped_supported(GgmlType gate_up_type, GgmlType down_type, int k, int width,
+                           int tokens, int per_token, GateActivation gate_activation) {
+    if (tokens < 2 || tokens > kMaxVectorColumns) { return false; }
+    // The down kernel holds up to 10 pairs a token.
+    if (per_token > 10 || moe_decode_transposed(gate_up_type) || moe_decode_transposed(down_type)) {
+        return false;
+    }
+    // kDecodeHidden, kDecodeWidth and kDecodeActivation of ggml_bridge_vec.cuh.
+    if (k == 2048 && width == 512) { return gate_activation == GateActivation::Silu; }
+    return k == 2816 && width == 704 && gate_activation == GateActivation::GeluTanh &&
+           gate_up_type == GgmlType::Q4_0 && down_type == GgmlType::Q4_0;
+}
+
+std::size_t moe_grouped_state_bytes(int per_token, int width) {
+    return std::size_t(kMaxVectorColumns) * per_token *
+           (sizeof(MoeDecodeRecord) + std::size_t(width / QK8_1) * sizeof(unsigned int));
+}
+
+void moe_grouped_up(const MoeGroupedCall& call, bool quantize, cudaStream_t stream) {
+    const int pairs = call.tokens * call.per_token, k = call.gate.k, width = call.gate.rows;
+    MoeDecodeUpArgs up;
+    up.k         = k;
+    up.rows      = width;
+    up.slots     = pairs;
+    up.per_token = call.per_token;
+    up.gate      = reinterpret_cast<const std::uint8_t* const*>(call.gate.experts);
+    up.up        = reinterpret_cast<const std::uint8_t* const*>(call.up.experts);
+    up.row_bytes = call.gate.row_bytes;
+    up.middle    = call.middle;
+    up.qs        = static_cast<const std::int8_t*>(call.activation);
+    up.ds        = reinterpret_cast<const half2*>(up.qs + vector_activation_scales_offset(k, call.tokens));
+    up.routed    = call.routing;
+    if (quantize) {
+        up.middle_qs  = static_cast<std::int8_t*>(call.middle_activation);
+        up.middle_ds  = reinterpret_cast<half2*>(up.middle_qs + vector_activation_scales_offset(width, pairs));
+        up.group_done = reinterpret_cast<unsigned int*>(grouped_records(call) +
+                                                        kMaxVectorColumns * call.per_token);
+    }
+    up.write_records = grouped_records(call);
+    up.record_source = 0;
+    moe_decode_up(call.gate_up_type, up, grouped_chunk(call.tokens), stream);
+}
+
+void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream) {
+    const int pairs = call.tokens * call.per_token, width = call.down.k;
+    MoeDecodeDownArgs down;
+    down.rows      = call.down.rows;
+    down.k         = width;
+    down.slots     = pairs;
+    down.per_token = call.per_token;
+    down.table_a   = reinterpret_cast<const std::uint8_t* const*>(call.down.experts);
+    down.row_bytes = call.down.row_bytes;
+    down.middle    = call.middle;
+    down.weights   = call.weights;
+    down.fixed     = call.fixed;
+    down.tokens    = call.tokens;
+    down.records   = grouped_records(call);
+    down.qs        = static_cast<const std::int8_t*>(call.middle_activation);
+    down.ds        = reinterpret_cast<const half2*>(down.qs + vector_activation_scales_offset(width, pairs));
+    moe_decode_down(call.down_type, down, grouped_chunk(call.tokens), stream);
 }
 
 
