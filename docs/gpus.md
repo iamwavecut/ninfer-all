@@ -121,7 +121,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 4070 Super | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 4070 | 12 GB | GeForce | ✓ | |
 | ✅ | RTX 4060 Ti | 16 / 8 GB | GeForce | ✓ | Inkling 2 Mini on the 16 GB card (experts in host memory) |
-| ⬜ | RTX 4060 | 8 GB | GeForce | ✓ | |
+| ⬜ | RTX 4060 | 8 GB | GeForce | ✓ | Gemma 4 26B with a GTX 1080 Ti in a [field report](performance/field-reports.md#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | ⬜ | RTX 4080 Laptop GPU | 12 GB | GeForce laptop | ✓ | |
 | ✅ | RTX 6000 Ada | 48 GB | Workstation | ✓ | Inkling 2 Mini |
 | ⬜ | RTX 5880 Ada | 48 GB | Workstation | ✓ | |
@@ -209,7 +209,7 @@ means the card calibrates once at its first start.
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | GTX 1080 Ti | 11 GB | GeForce | ✓ | Ternary Bonsai 2 27B (`rk4v4` and `int8`, with and without MTP) |
+| ✅ | GTX 1080 Ti | 11 GB | GeForce | ✓ | Ternary Bonsai 2 27B (`rk4v4` and `int8`, with and without MTP). Gemma 4 26B with an RTX 4060 in a [field report](performance/field-reports.md#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | ⬜ | GTX 1080 | 8 GB | GeForce | | |
 | ⬜ | GTX 1070 Ti | 8 GB | GeForce | | |
 | ⬜ | GTX 1070 | 8 GB | GeForce | | |
