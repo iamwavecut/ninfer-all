@@ -6,6 +6,7 @@
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/qtype.h"
+#include "ops/common/device_tier.h"
 #include "ops/direct_bf16_weight.h"
 #include "ops/op_tester.h"
 
@@ -341,14 +342,11 @@ int run_general_bf16_linear() {
 
 // The GEMV form gives each column the bits a one-token call on that column gives it, at every
 // width it takes (1..16), into BF16 and FP32 outputs: a verification's columns and a decode step
-// read the same products. sm_70 takes BF16 projections on its own route (ops/linear/sm70).
+// read the same products. Pre-Turing cards take BF16 projections on their own route
+// (ops/linear/sm70).
 int run_gemv_column_identity() {
     int failures = 0;
-    int device = 0, major = 0, minor = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
-    if (major == 7 && minor == 0) { return 0; }
+    if (ops::current_device_pre_turing()) { return 0; }
     for (const auto& [n, k] : std::vector<std::pair<int, int>>{{1024, 5120}, {5120, 512}, {640, 2560}}) {
         DeviceWeight weight(make_patterned(n, k, 433U));
         // The caller's question (ops::linear_columns_alone) has the answer this case checks.
