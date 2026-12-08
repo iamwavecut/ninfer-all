@@ -1601,6 +1601,13 @@ drafts, 256.27 → 257.13 with MTP and 262.22 → 267.29 with DFlash2. The first
 5.95 → 5.80 s for the long prompt. A native build shared the 4090 host's CPU for part
 of this second comparison. All 14 outputs matched in each mode on both cards.
 
+For a whole Q8_0 shared expert, the RTX 3090 and 4090 profiles quantize the BF16 SwiGLU
+output once for two to eight columns. The down projection reuses its codes and scales.
+Eight columns use 4,608 bytes for these values and 512 bytes for completion counters.
+On the same 14 greedy DFlash2 prompts, this change alone took the 350 W 3090 from
+268.43 to 273.59 tokens/s and the 450 W 4090 from 343.25 to 345.03. All answers matched.
+Each prompt ran faster on the 3090. On the 4090, 13 ran faster and one slowed by 0.57%.
+
 With device experts on one GPU or over pipeline stages, a round of two to eight DFlash2 requests
 drafts every token and verifies one width for all of them, which the engine picks each round: the
 width with the most expected tokens a second. It expects a draft to survive with the drafter's

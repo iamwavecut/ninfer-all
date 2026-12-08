@@ -12,6 +12,7 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -664,12 +665,17 @@ bool shared_decodes(const GgufMoeWeights& banks) {
            down_fits(banks.shared_down, g.width);
 }
 
+bool shared_q8_shape(const Shape& g, int tokens) {
+    return g.hidden == kMoeA3B.hidden && tokens >= 2 && tokens <= kVectorTokens;
+}
+
 // The words of a decode call's sum, zeroed by its preparation: the fixed-point sum
 // [tokens][hidden], a completion counter, then the up launches' counts of every pair's middle
-// groups [pairs][width / 32] (32-bit, two to a word).
+// groups [pairs][width / 32] (32-bit, two to a word), then the shared expert's groups when prepared.
 std::int32_t sum_words(std::int32_t hidden, std::int32_t width, std::int32_t pairs,
-                       std::int32_t tokens) {
-    return hidden * tokens + 1 + (pairs * (width / 32) + 1) / 2;
+                       std::int32_t tokens, bool prepare_shared) {
+    const int columns = pairs + (prepare_shared ? tokens : 0);
+    return hidden * tokens + 1 + (columns * (width / 32) + 1) / 2;
 }
 
 unsigned int* group_counts(unsigned long long* fixed, std::int32_t hidden, std::int32_t tokens) {
@@ -679,6 +685,11 @@ unsigned int* group_counts(unsigned long long* fixed, std::int32_t hidden, std::
 // The prepared inputs of a decode call: q8_1 values, (d, sum) and integer sums per 32 values.
 std::int32_t prepared_bytes(std::int32_t k, std::int32_t columns) {
     return columns * (k + (k / 32) * std::int32_t(sizeof(half2) + sizeof(int)));
+}
+
+// Shared Q8_0 down rows use the codes and scales, with no integer sums.
+std::int32_t shared_q8_bytes(int width, int tokens) {
+    return tokens * (width + (width / 32) * std::int32_t(sizeof(half2)));
 }
 
 struct Prepared {
@@ -720,11 +731,15 @@ std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden, std::in
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {g.width, tokens * g.top});
     (void)layout.alloc(DType::BF16, {g.width, tokens});
-    (void)layout.alloc(DType::I64, {sum_words(g.hidden, g.width, tokens * g.top, tokens)});
+    (void)layout.alloc(DType::I64, {sum_words(g.hidden, g.width, tokens * g.top, tokens,
+                                           shared_q8_shape(g, tokens))});
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(gguf::MoeDecodeRecord)) *
                                    tokens * g.top});
     (void)layout.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)});
     (void)layout.alloc(DType::U8, {prepared_bytes(g.width, tokens * g.top)});
+    if (shared_q8_shape(g, tokens)) {
+        (void)layout.alloc(DType::U8, {shared_q8_bytes(g.width, tokens)});
+    }
     // The tensor-core form's inputs take less than the two prepared planes it leaves out.
     // A shared expert on the generic path: its activation, ids and the bank pass's workspace.
     (void)layout.alloc(
@@ -764,10 +779,16 @@ void run_shared_up(const Tensor& m, const GgufMoeWeights& banks, const GgufMoeDe
     shared_up.up        = table_of(banks.shared_up);
     shared_up.row_bytes = banks.shared_gate.row_bytes;
     shared_up.middle    = static_cast<__nv_bfloat16*>(out.shared_middle);
+    if (out.shared_q8 != nullptr) {
+        const Prepared saved = prepared_at(out.shared_q8, g.width, tokens);
+        shared_up.middle_qs = saved.qs;
+        shared_up.middle_ds = saved.ds;
+        shared_up.group_done = group_counts(out.fixed, g.hidden, tokens) + tokens * g.top * (g.width / 32);
+    }
     gguf::moe_decode_up(detail::gguf_type(banks.shared_gate.format), shared_up, chunk, stream);
 }
 
-// Its down rows over those middles (which it quantizes itself), weighted into the sum.
+// Its down rows reuse the prepared middles when available and weight the result into the sum.
 void run_shared_down(const Tensor& shared, const GgufMoeWeights& banks, const GgufMoeDecode& out,
                      int chunk, cudaStream_t stream) {
     const std::int32_t tokens = out.tokens;
@@ -784,6 +805,11 @@ void run_shared_down(const Tensor& shared, const GgufMoeWeights& banks, const Gg
     down.weights   = static_cast<const float*>(shared.data);
     down.fixed     = out.fixed;
     down.tokens    = tokens;
+    if (out.shared_q8 != nullptr) {
+        const Prepared saved = prepared_at(out.shared_q8, g.width, tokens);
+        down.qs = saved.qs;
+        down.ds = saved.ds;
+    }
     gguf::moe_decode_down(detail::gguf_type(banks.shared_down.format), down, chunk, stream);
 }
 
@@ -821,17 +847,25 @@ GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, const GgufMoeW
     const std::int32_t pairs = tokens * g.top;
     out.middle        = workspace.alloc(DType::BF16, {g.width, pairs}).data;
     out.shared_middle = workspace.alloc(DType::BF16, {g.width, tokens}).data;
-    const std::int32_t words = sum_words(g.hidden, g.width, pairs, tokens);
+    out.tensor_core = tensor_core(banks);
+    const bool prepare_shared =
+        shared_q8_shape(g, tokens) && !out.tensor_core && banks.shared_width == g.width &&
+        banks.shared_gate.format == QType::GGUF_Q8_0 && banks.shared_up.format == QType::GGUF_Q8_0 &&
+        banks.shared_down.format == QType::GGUF_Q8_0 &&
+        device_route_schedule("gguf_shared_middle/q8_0/2048", tokens) == "prepared";
+    const std::int32_t words = sum_words(g.hidden, g.width, pairs, tokens, prepare_shared);
     out.fixed = static_cast<unsigned long long*>(workspace.alloc(DType::I64, {words}).data);
     out.records = workspace.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(gguf::MoeDecodeRecord)) *
                                               pairs}).data;
-    out.tensor_core = tensor_core(banks);
     if (out.tensor_core) {
         out.permuted = workspace.alloc(DType::BF16, {g.hidden, tokens}).data;
         return out;
     }
     out.inputs  = workspace.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)}).data;
     out.middles = workspace.alloc(DType::U8, {prepared_bytes(g.width, pairs)}).data;
+    if (prepare_shared) {
+        out.shared_q8 = workspace.alloc(DType::U8, {shared_q8_bytes(g.width, tokens)}).data;
+    }
     return out;
 }
 
@@ -849,7 +883,7 @@ void prepare(const Tensor& m, const std::int32_t* ids, const GgufMoeWeights& ban
         prep.tokens     = out.tokens;
         prep.permuted   = static_cast<std::uint32_t*>(out.permuted);
         prep.zero       = out.fixed;
-        prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens);
+        prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens, false);
         detail::nvfp4_tc_prep(prep, stream);
         return;
     }
@@ -866,7 +900,7 @@ void prepare(const Tensor& m, const std::int32_t* ids, const GgufMoeWeights& ban
     prep.ds         = inputs.ds;
     prep.qsum       = inputs.qsum;
     prep.zero       = out.fixed;
-    prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens);
+    prep.zero_count = sum_words(g.hidden, g.width, pairs, out.tokens, out.shared_q8 != nullptr);
     gguf::moe_decode_prep(detail::gguf_type(banks.gate.format), prep, stream);
 }
 
