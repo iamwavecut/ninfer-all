@@ -1731,3 +1731,32 @@ each). SIMT time over tensor-core time, above 1 where tensor cores are faster:
 Ampere and Blackwell cards take tensor cores for `bf16`, `fp16` and `bf16p`; Turing cards for every
 storage that the kernel decodes to FP16 tiles (all but `bf16` and `bf16p`, whose BF16 MMAs Turing
 emulates). Volta emulates every MMA and keeps the SIMT kernel. The RTX 5080's `bf16p` margin is 3%.
+
+## Streamed KV with tensor parallelism
+
+With Qwen4-35B-A3B on two tensor-parallel devices, the default (`--kv-resident auto`)
+and `--kv-resident all` keep KV resident as before. An explicit smaller position
+budget enables the same sparse-attention streaming algorithm as on one device.
+Each rank owns its own host backing, block map and resident pool for its local KV
+heads. The head rank also sizes its staging buffer for the unsharded MTP block.
+The budget counts positions represented by the pool, not a fixed suffix of the
+context. It rounds up to a complete block and to the minimum for the verification
+width; if the rounded budget covers the entire context, KV stays resident.
+
+The initial TP streaming policy requires INT8 KV, one sequence, device-resident
+experts, and ordinary decode or MTP with up to 15 draft tokens. Masked drafters,
+lookup drafting, sampled drafts, latent experts and loop adapters are not
+supported in this mode. Flash-Next TP streaming is not enabled because its model geometry and weights have not been qualified on this path.
+The existing single-device behavior remains unchanged. As with other streamed
+KV paths, branches use the existing snapshot fallback rather than packed branch
+attention. Restore and reset invalidate each rank's resident map and staging tag.
+This is a memory-placement tradeoff: host backing and temporary prompt staging
+also consume memory, and a smaller device pool need not improve throughput.
+
+For example, on a suitable A3B artifact:
+
+```sh
+ninfer-serve --model MODEL.ninfer --devices 0,1 --tensor-parallel \
+  --expert-residency device --max-context 65536 --max-concurrency 1 \
+  --kv-dtype int8 --kv-resident 16384 --spec mtp --draft-tokens 2
+```
