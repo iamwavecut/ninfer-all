@@ -101,6 +101,13 @@ constexpr std::int32_t kTensorPieceColumns = 1024;
 constexpr std::uint32_t kMaxChunk = 4096;
 static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
               TensorParallelExchange::kPieces);
+// With device experts, bound indexer scores to those of 1,024 queries over 262,144 positions,
+// whatever the KV residency. Longer contexts use fewer queries per span through the native
+// window. Spans keep each query's scoring route and selection. Host and disk experts score the
+// whole call at once.
+constexpr std::size_t kDeviceExpertSelectKeyBytes =
+    std::size_t(1024) * (262144 / 4 + 1) * sizeof(std::int32_t);
+
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
 // latent MoE's (Edge0), whose experts route as they were trained for it.
 constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
@@ -1391,14 +1398,7 @@ struct Executor::Impl {
     // 393 MiB at 204,800 positions, of which the rest of startup took 160 MiB (233 MiB free after
     // it), and 258 MiB at 215,040 (79 MiB after), which streams with this headroom.
     static constexpr std::uint64_t kResidentHeadroom = 320ULL << 20;
-    // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
-    // scores every query of a call at once. kSelectKeyBytes holds a 1,024-token prompt chunk's at
-    // 262,144 positions (256 MiB); at 1,048,576 its spans leave 768 MiB to a streamed prompt's
-    // history span and its expert groups (add_history_span). With host experts, where the memory
-    // would go to the expert cache, spans cost 3.7% of the prompt speed at 1,048,098 tokens on an
-    // RTX 3090 and gained no decode speed.
-    static constexpr std::size_t kSelectKeyBytes = std::size_t(1024) * (262144 / 4 + 1) * 4;
-    std::size_t select_key_bytes = 0;
+    const std::size_t select_key_bytes;
     std::uint32_t max_logit_rows = 0;
     // A verification takes at most kMaximumSpeculativeRows sequences; more decode in plain steps.
     [[nodiscard]] std::uint32_t speculative_rows() const noexcept {
@@ -1605,7 +1605,9 @@ struct Executor::Impl {
         : model(m), device(d), options(std::move(o)), config(m.config()),
           // Dense Qwen4 without PLE has no n-gram hash: its constants stay empty.
           ngram(config.ple_embed_dim != 0 ? derive_ngram_hash_constants(config.ngram)
-                                          : NgramHashConstants{}) {
+                                          : NgramHashConstants{}),
+          select_key_bytes(m.options().experts == ExpertResidency::Device ? kDeviceExpertSelectKeyBytes
+                                                                         : 0) {
         if (options.prefill_chunk == 0 || options.prefill_chunk > kMaxChunk || options.sequences == 0 ||
             options.max_context == 0) {
             throw std::invalid_argument("qwen4_exp executor: chunk must be in [1, 4096]");
@@ -1719,10 +1721,6 @@ struct Executor::Impl {
             const bool tight = verify_width > 0 && kv > free &&
                                keys + 2 * stage + pool + 3 * recurrent + kResidentHeadroom > free;
             const bool short_of_memory = tight || (verify_width > 0 && 2 * indexer > free);
-            // Where it streams, or the drafter is short of memory, the indexer scores a call's
-            // queries in spans whose scores take at most kSelectKeyBytes, and the memory goes to
-            // the prompt's history span and its expert groups (add_history_span) or the drafter.
-            if (short_of_memory || kv > free) { select_key_bytes = kSelectKeyBytes; }
             fit_pool = true;
             if (short_of_memory) {
                 auto_positions = small_pool;
