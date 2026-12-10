@@ -712,8 +712,9 @@ struct LoraPlan {
     [[nodiscard]] std::int32_t rank() const noexcept { return down.ne[1]; }
 };
 
-// The shared expert of a visit with updates of it, outside the routed call: its gate, up and down
-// projections (a tensor-parallel rank's run of it).
+// A shared expert outside the routed call: its gate, up and down projections (a tensor-parallel
+// rank's run of it), for a visit with updates of it or a shared expert stored in another format
+// than GGUF blocks.
 struct SharedExpertPlan {
     Projection gate, up, down;
 };
@@ -768,15 +769,22 @@ struct LayerPlan {
     std::optional<PlePlan> ple;
     MoePlan moe;                    // empty where `dense` is set
     std::optional<DensePlan> dense; // dense Qwen4
-    // A layer the loop adapter updates: its shared expert's projections.
+    // A layer the loop adapter updates, or one with shared_projections: its shared expert's
+    // projections.
     std::optional<SharedExpertPlan> shared_expert;
+    // The shared expert's weights are not GGUF blocks (BF16 beside an Unsloth UD-Q8_K_XL
+    // release's Q8_0 experts), which the expert kernels do not read: every call runs it through
+    // its projections after the routed experts (add_shared_expert).
+    bool shared_projections = false;
     // A looping run's visit with work of the adapter's.
     std::optional<VisitPlan> loop;
 
     [[nodiscard]] const LoraPlan* update(LoopLoraRole role) const noexcept {
         return loop ? loop->update(role) : nullptr;
     }
-    [[nodiscard]] bool own_shared() const noexcept { return loop && loop->shared_updates(); }
+    [[nodiscard]] bool own_shared() const noexcept {
+        return shared_projections || (loop && loop->shared_updates());
+    }
 };
 
 // One plane of a sparse-attention layer's paged KV, [leading, 64, heads, pages]: device memory,
@@ -2102,11 +2110,12 @@ struct Executor::Impl {
     }
 
     // Stored layer `layer`'s plan on `rank`: its index and, where the adapter updates its shared
-    // expert, that expert's projections (the rank's run of it).
+    // expert, that expert's projections (the rank's run of it; make_layer_plan made them already
+    // for shared_projections).
     void finish_layer_plan(LayerPlan& plan, std::uint32_t layer, std::size_t rank) {
         plan.layer = layer;
-        if (!config.loop || !config.loop->looping() || layer < config.loop->core_begin ||
-            layer >= config.loop->coda_end) {
+        if (plan.shared_expert || !config.loop || !config.loop->looping() ||
+            layer < config.loop->core_begin || layer >= config.loop->coda_end) {
             return;
         }
         const LoopLayerWeights& adapter =
@@ -2500,9 +2509,7 @@ struct Executor::Impl {
             plan.moe.down            = make_rank_table(model, banks->down, rank);
             plan.moe.device_resident   = true;
             plan.moe.nvfp4_tc          = options.nvfp4_tc;
-            plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
-            plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
-            plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
+            plan_shared_expert(plan, lw.moe);
             if (lw.moe.latent) {
                 plan.moe.group_begin = lw.moe.latent->group_begin;
                 plan.moe.group_end   = lw.moe.latent->group_end;
@@ -2543,10 +2550,33 @@ struct Executor::Impl {
         plan.moe.device_resident   = model.options().experts != ExpertResidency::Host;
         plan.moe.nvfp4_tc =
             options.nvfp4_tc && model.options().experts == ExpertResidency::Device;
-        plan.moe.shared_gate_table = make_table(model, std::span(&lw.moe.shared_gate, 1));
-        plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
-        plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
+        plan_shared_expert(plan, lw.moe);
         return plan;
+    }
+
+    // The shared expert beside GGUF routed experts (the rank's run of it under tensor
+    // parallelism): GGUF blocks join the routed call's tables; another format (BF16 rows) runs
+    // through its projections after every routed call, which leaves it out (shared_projections).
+    void plan_shared_expert(LayerPlan& plan, const MoeWeights& moe) const {
+        const std::array<WeightId, 3> ids{moe.shared_gate, moe.shared_up, moe.shared_down};
+        const bool blocks = std::all_of(ids.begin(), ids.end(), [&](WeightId id) {
+            return is_gguf(native_weight(model.weight(id).view).qtype);
+        });
+        if (blocks) {
+            plan.moe.shared_gate_table = make_table(model, std::span(&moe.shared_gate, 1));
+            plan.moe.shared_up_table   = make_table(model, std::span(&moe.shared_up, 1));
+            plan.moe.shared_down_table = make_table(model, std::span(&moe.shared_down, 1));
+            return;
+        }
+        // The latent calls always add the shared expert from their tables.
+        if (moe.latent) {
+            throw std::invalid_argument(model.weight(moe.shared_gate).name +
+                                        ": a latent MoE's shared expert takes GGUF block banks");
+        }
+        plan.shared_expert      = SharedExpertPlan{make_projection(model, {moe.shared_gate}),
+                                                   make_projection(model, {moe.shared_up}),
+                                                   make_projection(model, {moe.shared_down})};
+        plan.shared_projections = true;
     }
 
     // Dense Qwen4's MLP operands on the layer's device (DensePlan).
@@ -2766,7 +2796,11 @@ struct Executor::Impl {
                      ops::ple_inject_workspace_bytes(static_cast<std::int32_t>(config.hidden_size),
                                                      t)});
             }
-            if (plan.loop) { bytes = std::max(bytes, loop_workspace(plan, t)); }
+            if (plan.loop) {
+                bytes = std::max(bytes, loop_workspace(plan, t));
+            } else if (plan.own_shared()) {
+                bytes = std::max(bytes, shared_expert_workspace(*plan.shared_expert, t, 0));
+            }
         }
         if (tensor()) {
             // A gather's columns of the rank's head rows, of the text or of a draft; rank 0 places
@@ -2878,16 +2912,21 @@ struct Executor::Impl {
                            loop_delta_scale()));
         }
         if (plan.own_shared()) {
-            const SharedExpertPlan& p   = *plan.shared_expert;
-            const std::uint64_t planes = 2 * round_up(std::uint64_t(p.gate.rows) * t * 4) +
-                                         round_up(std::uint64_t(p.gate.rows) * t * 2) +
-                                         round_up(std::uint64_t(p.down.rows) * t * 4);
-            bytes = std::max<std::size_t>(
-                bytes, planes + std::max<std::size_t>({projection_workspace(p.gate, t, true),
-                                                       projection_workspace(p.up, t, true),
-                                                       projection_workspace(p.down, t, true), u}));
+            bytes = std::max(bytes, shared_expert_workspace(*plan.shared_expert, t, u));
         }
         return bytes;
+    }
+
+    // add_shared_expert's workspace over `t` columns: its planes, beside its projections' or an
+    // update's u of `updates` bytes.
+    [[nodiscard]] static std::size_t shared_expert_workspace(const SharedExpertPlan& p,
+                                                             std::int32_t t, std::size_t updates) {
+        const std::uint64_t planes = 2 * round_up(std::uint64_t(p.gate.rows) * t * 4) +
+                                     round_up(std::uint64_t(p.gate.rows) * t * 2) +
+                                     round_up(std::uint64_t(p.down.rows) * t * 4);
+        return planes + std::max<std::size_t>({projection_workspace(p.gate, t, true),
+                                               projection_workspace(p.up, t, true),
+                                               projection_workspace(p.down, t, true), updates});
     }
 
     void allocate_ranks() {
@@ -3757,8 +3796,19 @@ struct Executor::Impl {
     // The text model's expert layers: its stored layers.
     [[nodiscard]] std::size_t text_experts() const noexcept { return config.num_hidden_layers; }
 
-    // The layers whose experts the expert cache and the expert stream serve, by expert layer: the
-    // stored text layers (each one's first visit's plan), then the MTP block's.
+    // Whether the MTP block's experts are one of the expert layers: always but for native experts
+    // beside GGUF text experts (Unsloth's UD-Q8_K_XL: BF16 beside Q8_0), which the model keeps on
+    // the device under every placement (bind_mtp) and the block runs there.
+    [[nodiscard]] bool mtp_expert_layer() const {
+        if (!mtp) { return false; }
+        if (!mtp->layer.moe.native) { return true; }
+        return std::any_of(layers.begin(), layers.end(),
+                           [](const LayerPlan& plan) { return plan.moe.native.has_value(); });
+    }
+
+    // The layers whose experts the expert cache, the expert stream, the staged misses and the
+    // hybrid experts serve, by expert layer: the stored text layers (each one's first visit's
+    // plan), then the MTP block's (mtp_expert_layer).
     [[nodiscard]] std::vector<std::pair<const LayerPlan*, const MoeWeights*>>
     expert_layers() const {
         std::vector<std::pair<const LayerPlan*, const MoeWeights*>> out;
@@ -3766,7 +3816,7 @@ struct Executor::Impl {
             const std::size_t visit = config.loop ? config.loop->first_visit_of(i) : i;
             out.emplace_back(&layers.at(visit), &model.weights().layers[i].moe);
         }
-        if (mtp) { out.emplace_back(&mtp->layer, &model.mtp_weights()->layer.moe); }
+        if (mtp_expert_layer()) { out.emplace_back(&mtp->layer, &model.mtp_weights()->layer.moe); }
         return out;
     }
 
@@ -6097,10 +6147,11 @@ struct Executor::Impl {
         return u;
     }
 
-    // A visit with updates of its shared expert: that expert of the MoE input `mixed` (BF16
-    // [hidden, T] contiguous), with the updates, times its gate `score` (FP32 [T]), added to `y`
-    // (FP32 [hidden, T] contiguous) after the routed call, which left it out. Its gate and up and
-    // their updates in FP32, the activation in BF16, the down and its update in FP32
+    // A plan that runs its shared expert itself (LayerPlan::own_shared: a visit with updates of
+    // it, or shared_projections): that expert of the MoE input `mixed` (BF16 [hidden, T]
+    // contiguous), with the visit's updates, times its gate `score` (FP32 [T]), added to `y` (FP32
+    // [hidden, T] contiguous) after the routed call, which left it out. Its gate and up and their
+    // updates in FP32, the activation in BF16, the down and its update in FP32
     // (ops::moe_experts_add_scaled).
     void add_shared_expert(const LayerPlan& plan, RankState& rank, const Tensor& mixed,
                            const Tensor& score, Tensor& y) {
@@ -6176,8 +6227,8 @@ struct Executor::Impl {
                           Tensor(rank.route_shared, DType::FP32, {t}), y);
     }
 
-    // The call's routing and routed experts into rank.y, with the shared expert unless the visit
-    // computes its own (add_shared_expert).
+    // The call's routing and routed experts into rank.y, with the shared expert unless the plan
+    // runs its own (add_shared_expert).
     void run_routed(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
         const MoePlan& m     = plan.moe;
         WorkspaceArena& ws   = *rank.workspace;
@@ -6576,7 +6627,11 @@ struct Executor::Impl {
         add_hc(plan.mlp_hc.up);
         if (!plan.dense && !plan.moe.latent && !plan.moe.native) {
             add(plan.moe.router.data, std::int64_t(plan.moe.router.bytes()));
-            if (plan.moe.device_resident) {
+            if (plan.shared_projections) {
+                add_projection(plan.shared_expert->gate);
+                add_projection(plan.shared_expert->up);
+                add_projection(plan.shared_expert->down);
+            } else if (plan.moe.device_resident) {
                 add_table(plan.moe.shared_gate_table);
                 add_table(plan.moe.shared_up_table);
                 add_table(plan.moe.shared_down_table);
@@ -7318,7 +7373,7 @@ struct Executor::Impl {
         route_call(plan, mixed, rank, ids, weights, shared);
         Tensor y(partial + std::size_t(h) * std::size_t(run.column), DType::FP32, {h, n});
         {
-            // A visit that computes its shared expert itself adds its run of it after the part.
+            // A plan that runs its shared expert itself adds its run of it after the part.
             const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
             auto scope   = ws.scope();
             Tensor fixed = ws.alloc(DType::I64, {h, n});
@@ -7885,7 +7940,7 @@ struct Executor::Impl {
         add_group_shared(plan, rank, chunks, first, last);
     }
 
-    // A group's visit that computes its shared expert itself: each chunk's into its rows of
+    // A group's plan that runs its shared expert itself: each chunk's into its rows of
     // span_y, as run_moe() adds a chunk's.
     void add_group_shared(const LayerPlan& plan, RankState& rank, std::span<const SpanChunk> chunks,
                           std::size_t first, std::size_t last) {
@@ -9308,8 +9363,9 @@ struct Executor::Impl {
     // the block's sparse-attention layer advances the stacks in the head rank's stack plane.
     // Drafting cells run the indexer on the sequences' scratch tails. A catch-up (not drafting)
     // keeps only what the cells leave in the sequences' state, the layer's KV, pooled keys and
-    // indexer tail, which its attention input determines: with an expert cache it also runs the
-    // attention and the router, whose routes the cache counts, but no expert; else neither.
+    // indexer tail, which its attention input determines: with an expert cache of the block's
+    // experts it also runs the attention and the router, whose routes the cache counts, but no
+    // expert; else neither.
     // A catch-up over a media prompt's images or video takes their Vision embeddings (`media`)
     // and rotates its cells at the three-axis positions in mtp_axes (`axes`); the cells' 1-D RoPE
     // positions are at `rope`.
@@ -9318,7 +9374,7 @@ struct Executor::Impl {
                   std::span<const MediaRun> media = {}, bool axes = false) {
         RankState& rank       = ranks[model.head_rank()];
         const LayerPlan& plan = mtp->layer;
-        const bool kv_only    = !drafting && !cache;
+        const bool kv_only    = !drafting && !(cache && mtp_expert_layer());
         mtp_enter(ids, n, drafting, media);
         // The target pass's rotation state, which the cells' replaces until their attention ends.
         const bool target_axes          = std::exchange(mrope, axes);
@@ -9354,9 +9410,9 @@ struct Executor::Impl {
     }
 
     // The MTP layer's routes for the expert cache, gathered over the passes between two target
-    // passes (beyond a chunk of them the rest go uncounted).
+    // passes (beyond a chunk of them the rest go uncounted), when the cache serves the block.
     void record_mtp_routes(std::int32_t n) {
-        if (!cache || warming || capturing_draft ||
+        if (!cache || !mtp_expert_layer() || warming || capturing_draft ||
             mtp_routes + std::uint32_t(n) > options.prefill_chunk) {
             return;
         }

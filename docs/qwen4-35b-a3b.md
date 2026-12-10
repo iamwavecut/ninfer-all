@@ -213,7 +213,13 @@ writes the IQ4_NL or Q8_0 table.
 
 `--proposal` adds the proposal head: the rows of the output head for the tokens that the
 repository's frequency ranking lists first ([Speculative decoding](cli.md#speculative-decoding)),
-in the GGUF's blocks. Unsloth's other sizes were not converted.
+in the GGUF's blocks.
+
+UD-Q8_K_XL stores Q8_0 routed experts beside BF16 shared experts, and the MTP block's routed
+experts in BF16. The converter keeps them as stored. The GGUF expert kernels read only GGUF blocks,
+so the engine runs a BF16 shared expert as its own gate, up and down products after each routed
+call. This works on one GPU, with host or disk experts and on every tensor-parallel rank
+([checks](#ud-q8_k_xl)). Unsloth's other sizes were not converted.
 
 ISTA-DASLab's GSQ-RCO GGUFs convert with the same command: `--source gguf=` names the build's
 `Qwen4-35B-A3B-GSQ-RCO-<ID>-00001-of-00002.gguf`, `--source ngram=` the repository's
@@ -580,6 +586,61 @@ Bursts of N chat requests on the RTX 5090 without drafts (`--max-concurrency 64 
 | Requests | 1 | 8 | 16 | 32 | 48 | 64 |
 |---|---:|---:|---:|---:|---:|---:|
 | tok/s | 363.2 | 825.9 | 927.2 | 1,124.8 | 1,253.5 | 1,414.3 |
+
+### UD-Q8_K_XL
+
+Unsloth's UD-Q8_K_XL (revision `3260a77d`) converted with the [GGUF recipe](#from-unsloths-ggufs)
+and its MTP block: Q8_0 routed experts, BF16 shared experts and BF16 routed experts in the MTP
+block. It is not published. Checks on 2x A100-SXM4-80GB (RunPod, 400 W, the default limit; driver
+595.112.07, CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-10), the Q8_0 table, BF16 KV,
+one run per cell. The published Q8_0 artifact, whose shared experts are Q8_0 blocks, is the
+baseline, with the same build and with release 2026-12-10.1. Perplexity ran with an earlier build,
+before the MTP placement described below and the A100's 15 newer [profile](device-profiles.md) keys:
+
+| Check | UD-Q8_K_XL | Q8_0 |
+|---|---|---|
+| `ninfer-perplexity`, the first 40 KB of `wikitext/00.txt` (9,234 targets, context 4,096, stride 2,048), experts on the GPU | 6.508296 | 6.513860, the release's windows exactly |
+| The same with experts in host memory, on disk, in host memory with half of the decode misses on the CPU, and over two pipeline stages | 6.508296 in all four, the same windows | not run |
+| The same over two tensor-parallel GPUs | 6.512862 | 6.523983, the release's windows exactly |
+| Mean NLL of the 10 NInfer windows that match `llama-perplexity -c 4096` chunks (2ed8d09, the same GGUF and the Q8_0 table) over the first 200 KB | 1.8645 in both engines (perplexity 6.4527 and 6.4529); the windows differ by −0.0067 to +0.0051 nats, NInfer higher in 4 of 10 | not run |
+
+Greedy decoding of 256 tokens after the first 6,000 bytes of `wikitext/00.txt` and a request for a
+five-sentence summary, tokens a round in parentheses:
+
+| Placement | Drafts | UD-Q8_K_XL, tok/s | Q8_0, tok/s |
+|---|---|---:|---:|
+| One GPU | none | 137.8 | 150.9 |
+|  | automatic: MTP, 2 drafts, and context lookup | 233.5 (2.36) | 268.7 (2.49) |
+|  | MTP, 3 drafts | 256.4 (2.89) | 294.1 (3.04) |
+| Experts in host memory | none | 120.6 | not run |
+|  | automatic: MTP, 3 drafts, and context lookup | 247.9 (2.85) | 275.1 (3.00) |
+|  | the same, half of the decode misses on the CPU | 248.2 (2.85) | not run |
+|  | MTP, 3 drafts | 250.6 (2.89) | not run |
+| Experts on disk | none, the automatic choice | 91.5 | not run |
+|  | MTP, 3 drafts | 174.7 (2.89) | not run |
+| Two tensor-parallel GPUs | none, the automatic choice | 156.6 | not run |
+|  | MTP, 3 drafts | 306.6 (3.10) | not run |
+
+Weights on the GPU without and with the MTP block: 35.9 and 37.8 GiB on one GPU (Q8_0: 34.7 and
+35.8), 4.07 and 5.93 GiB with experts in host memory or on disk (Q8_0 in host memory: 3.15 with
+it), 18.9 and 20.8 GiB on the first tensor-parallel GPU. The prompt ran at 7.25k tok/s on one GPU
+(Q8_0: 5.83k), 0.94k-0.99k with experts in host memory, 0.69k-0.77k on disk and 7.82k-8.11k over
+two GPUs. Every form on one GPU, with any placement, wrote the text of decoding without drafts, as
+the earlier build did; every tensor-parallel form wrote the text of its own decoding without
+drafts, which differs from one GPU's, as the perplexities do. Q8_0 wrote one text in every form,
+the release's too.
+
+Interleaved runs, one text in each set: Q8_0 with the earlier build against the release, 263.8,
+263.9 and 264.9 tok/s against 264.6, 263.2 and 264.2 automatic, 287.2, 285.7 and 286.9 against
+287.1, 287.1 and 286.8 with MTP's 3 drafts; UD-Q8_K_XL with MTP's 3 drafts, the table's build
+against the earlier one, 256.2, 256.1 and 256.1 against 253.5, 252.6 and 253.3. Between those two
+builds only the A100's profile keys and the MTP placement changed, and the placement does not apply
+to experts on the GPU. Against the release, the table's build decoded Q8_0 at 275.1 against 267.3
+tok/s in host memory and 294.1 against 287.2 with MTP's 3 drafts, one run each.
+
+Decoding without drafts is 9% slower than Q8_0's: the GGUF expert kernels run a Q8_0 shared expert
+in the routed call, and a BF16 one runs as three products after it. With experts in host memory or
+on disk, the MTP block's BF16 routed experts stay on the GPU (1.5 GiB of its 1.86).
 
 ### An NVFP4 checkpoint
 

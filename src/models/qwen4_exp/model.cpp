@@ -1019,6 +1019,23 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     // The MTP block keeps the base model's experts.
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
+    // Host and disk placements serve every expert layer as GGUF banks or, when the text experts
+    // are native, every one as native host banks. Native MTP experts beside GGUF text experts
+    // (Unsloth's UD-Q8_K_XL: BF16 beside Q8_0, 1.5 GiB) stay on the device, where the block runs
+    // them (Executor's mtp_expert_layer).
+    const auto& reader  = b.binder.reader();
+    const auto in_blocks = [&](const std::string& name) {
+        const auto found = reader.directory().bindings.find(name);
+        if (found == reader.directory().bindings.end()) { return false; }
+        const auto& parts = found->second.parts;
+        return std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
+            return is_gguf(reader.geometry(part.object).format);
+        });
+    };
+    if (residency != ExpertResidency::Device && in_blocks("text/layers/0/moe/experts/0/gate") &&
+        !in_blocks(p + "moe/experts/0/gate")) {
+        residency = ExpertResidency::Device;
+    }
     out.layer.moe       = bind_moe(b, experts, p, residency, split);
     out.final_mixer     = bind_hc(b, c, "mtp/final_mixer/", false);
     return out;
