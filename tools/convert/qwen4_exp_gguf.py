@@ -664,7 +664,10 @@ def validate_mtp(gguf: GGUFFile, experts: int, config: dict | None = None) -> No
         raise ValueError(f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra})")
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]
-        if info.shape != shape or not _stored(info, kind):
+        # A vector may be stored as a one-row matrix, as in the text layers (Unsloth's UD-Q8_K_XL
+        # stores the MTP block's ffn_gate_inp_shexp so).
+        vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
+        if (info.shape != shape and not vector) or not _stored(info, kind):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")

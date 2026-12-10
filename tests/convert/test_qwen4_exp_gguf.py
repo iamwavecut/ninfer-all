@@ -352,9 +352,10 @@ def _a3b_like_config():
     }
 
 
-def _a3b_like_gguf(path, config, fused: bool):
+def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False):
     """The model's two layers and its MTP block (block 2) in one GGUF, as Unsloth's Qwen4 releases
-    store them; `fused` writes llama.cpp's concatenated matrices from the same values."""
+    store them; `fused` writes llama.cpp's concatenated matrices from the same values, and
+    `row_vectors` the shared-expert gate vectors as one-row matrices (as UD-Q8_K_XL stores them)."""
 
     kv = {
         "general.architecture": "qwen4exp", "qwen4exp.block_count": 3,
@@ -391,6 +392,10 @@ def _a3b_like_gguf(path, config, fused: bool):
                 if a in values:
                     values[f"blk.{block}.{merged}.weight"] = np.concatenate(
                         [values.pop(a), values.pop(b)])
+    if row_vectors:
+        for name in values:
+            if name.endswith("ffn_gate_inp_shexp.weight"):
+                values[name] = values[name].reshape(1, -1)
     tensors = []
     for name, array in values.items():
         if name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
@@ -408,6 +413,26 @@ def _logical_values(found):
         out[name] = (source.read_encoded(0, source.shape[0]).codes if encoded
                      else source.values(0, numel))
     return out
+
+
+def test_shared_gate_vectors_stored_as_one_row_matrices(tmp_path):
+    # Unsloth's UD-Q8_K_XL stores ffn_gate_inp_shexp as a (1, hidden) matrix, the MTP block's too:
+    # both validators accept it, and every parameter reads as from the GGUF that stores vectors.
+    config = _a3b_like_config()
+    found = {}
+    for rows in (False, True):
+        path = tmp_path / f"rows-{rows}.gguf"
+        _a3b_like_gguf(path, config, False, row_vectors=rows)
+        with GGUFFile(path) as gguf:
+            assert gguf.tensors["blk.2.ffn_gate_inp_shexp.weight"].shape == ((1, 32) if rows else (32,))
+            qwen4_exp_gguf.validate(gguf, config)
+            qwen4_exp_gguf.validate_mtp(gguf, 4, config)
+            found[rows] = _logical_values(
+                qwen4_exp_gguf.text_sources(gguf, config)
+                | qwen4_exp_gguf.mtp_sources(gguf, 4, config=config))
+    assert set(found[True]) == set(found[False])
+    for name, expected in found[False].items():
+        assert torch.equal(found[True][name], expected), name
 
 
 def test_llama_cpp_concatenated_matrices_read_as_their_parts(tmp_path):
