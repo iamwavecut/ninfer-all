@@ -106,7 +106,7 @@ RUN for build in /opt/ninfer/sm* /opt/ninfer/multi; do \
         ln -s ninfer-multicall "$build/$name"; \
       done; \
     done
-COPY scripts/run.sh scripts/download-model.sh /opt/ninfer/
+COPY scripts/run.sh scripts/download-model.sh scripts/model-catalog.txt /opt/ninfer/
 COPY configs/ /opt/ninfer/configs/
 COPY docker/entrypoint.sh /usr/local/bin/ninfer-entrypoint
 # GeForce cards keep CUDA processes at P2 memory clocks; this driver application profile gives

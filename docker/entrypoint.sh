@@ -3,8 +3,9 @@
 # and 6.1, sm70 for 7.0, sm75 for 7.5, sm86 for 8.0, 8.6 and 8.9 (sm_86 cubins run on Ada),
 # sm120a for 12.0 -- and runs one of:
 #
-#   run <model> [profile]     scripts/run.sh: the measured serving profiles (default: run qwen38-27b)
-#   download <model>          scripts/download-model.sh into /models
+#   run <model> [profile]     scripts/run.sh: the measured serving profiles (default: run qwen38-27b),
+#                             or a key of model-catalog.txt with its launch configuration
+#   download <key>|--list     scripts/download-model.sh into /models
 #   ninfer | serve | perplexity | calibrate | ngram-profile [args]   the binary itself; serve
 #                             listens on NINFER_HOST:NINFER_PORT unless the arguments or their
 #                             --config files give host and port

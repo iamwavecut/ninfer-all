@@ -76,6 +76,15 @@ For the Qwen3.6-35B-A3B MoE instead, which serves more lanes:
 .\run.bat qwen36-35b-a3b               # two lanes sharing 262,144 tokens, MTP3 + draft head, vision
 ```
 
+Every model of the README works the same way. `.\download-model.bat --list` prints the keys, a key
+brings what it needs (a model its n-gram table, an adapter its base model), and `run.bat` serves the
+model with its file in `configs\`; options after `--` go to the server:
+
+```powershell
+.\download-model.bat qwen4-35b-a3b-ud-iq4_xs
+.\run.bat qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
+```
+
 The endpoint is OpenAI-compatible, so anything that speaks `/v1/chat/completions` works. Leave the
 API key blank.
 
@@ -91,7 +100,8 @@ API key blank.
 | `help/*.txt` | command help without loading CUDA |
 | `ninfer-calibrate.exe`, `ninfer-perplexity.exe`, `ninfer-ngram-profile.exe` | calibration, scoring and n-gram tools |
 | `download-model.bat` | pinned, resumable artifact downloads with verification |
-| `run.bat` | serving profiles: `run.bat <model> [profile]`, or double-click it to pick a model |
+| `run.bat` | serving profiles: `run.bat <model> [profile]`, any other model with its launch configuration, or double-click it to pick a model |
+| `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter at a pinned revision, with its size, SHA-256 and launch configuration |
 | `configs\*.ini` | [launch configuration files](cli.md#launch-configuration-files) of the [launch recipes](recipes.md): `ninfer-serve.exe --config configs\<file>.ini` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
@@ -111,7 +121,7 @@ profiles read more:
 | `run.bat qwen38-27b` | `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_DTYPE`, `NINFER_SPEC` (`dflash2`, `mtp`, `none`), `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_VISION`, `NINFER_VISION_RESIDENCY`, `NINFER_HOST_STATE_SLOTS`, `NINFER_FALLBACK` (`off` turns the automatic step-down off) |
 | `run.bat qwen36-35b-a3b` | the same, except `NINFER_SPEC` is `mtp` or `none` |
 | `run.bat qwen38-27b int8`, `run.bat qwen38-27b c8` | nothing further; every serving flag is fixed |
-| `download-model.bat <model>` | `NINFER_MODEL_DIR` |
+| `download-model.bat <key>` | `NINFER_MODEL_DIR` |
 
 > `NINFER_HOST=0.0.0.0` exposes the server to your network **unauthenticated**. The launchers bind
 > `127.0.0.1` for that reason. If you set it, put something in front of it.

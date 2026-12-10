@@ -134,7 +134,8 @@ class LinuxPackageTest(unittest.TestCase):
         (self.build / 'CMakeCache.txt').write_text(
             f'CMAKE_CUDA_COMPILER:FILEPATH={self.cuda}/bin/nvcc\n'
             'CMAKE_CUDA_ARCHITECTURES:STRING=75;120a\nNINFER_SHARED_RUNTIME:BOOL=ON\n')
-        for name in ('LICENSE', 'docs/release-archive-linux.md', 'scripts/run.sh', 'scripts/download-model.sh'):
+        for name in ('LICENSE', 'docs/release-archive-linux.md', 'scripts/run.sh', 'scripts/download-model.sh',
+                     'scripts/model-catalog.txt'):
             (self.repo / name).write_text('fixture')
         (self.repo / 'configs').mkdir()
         (self.repo / 'configs/model.ini').write_text('model = models/model.ninfer\n')
@@ -223,6 +224,8 @@ class LinuxPackageTest(unittest.TestCase):
             self.assertTrue(archive.getmember(prefix + '/backends/cuda13/libninfer-runtime.so').isfile())
             self.assertIn(prefix + '/Dockerfile', names)
             self.assertIn(prefix + '/configs/model.ini', names)
+            # run.sh and download-model.sh read their models from it.
+            self.assertIn(prefix + '/model-catalog.txt', names)
             # The runtime Dockerfile installs it as the driver's application profile.
             self.assertIn(prefix + '/nvidia-application-profile.json', names)
             info = json.load(archive.extractfile(prefix + '/BUILD-INFO.json'))
