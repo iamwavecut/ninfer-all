@@ -4621,7 +4621,7 @@
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
         "gguf_moe_columns/q8_0/whole": [[8, ""]]
      }},
-    {"hardware_class": "nvidia-a40-sm86", "multiprocessors": 84, "origin": "built in: A40 at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28; gguf_matrix, moe_dense_rows, t2_i8_small keys at 300 W, 2026-12-07; 2048 Q6 head, BF16 router, 2026-12-08",
+    {"hardware_class": "nvidia-a40-sm86", "multiprocessors": 84, "origin": "built in: A40 at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; ternary small-T 33-64 columns at 300 W, 2026-11-28; gguf_matrix, moe_dense_rows, t2_i8_small keys at 300 W, 2026-12-07; 2048 Q6 head, BF16 router, 2026-12-08; gguf_projection keys at 300 W, 2026-12-10",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "4x2x32e"], [1048576, "4x2x32"]],
@@ -4788,7 +4788,16 @@
         "gguf_matrix/ptq1_0": [[32, ""], [64, "async"], [65, ""], [128, "async"], [129, ""], [4096, "async"]],
         "moe_dense_rows/bf16": [[16384, ""]],
         "moe_dense_rows/mxfp8": [[16384, ""]],
-        "t2_i8_small/248320x5120": [[16, ""]]
+        "t2_i8_small/248320x5120": [[16, ""]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[5, "aligned_r2"], [6, "static_k"], [7, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[5, "aligned_r4"], [6, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x2048": [[6, "aligned_r2"], [7, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "static_k"], [4, "aligned_r2"], [5, "aligned_r4"], [6, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[3, "aligned_r2"], [4, "static_k"], [5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/512x2048": [[5, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28",
      "routes": {
