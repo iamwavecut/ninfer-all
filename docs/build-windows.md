@@ -186,9 +186,11 @@ The other build options are in the [Linux guide](build-linux.md#build-options).
 ## Run
 
 `scripts\download-model.bat qwen38-27b` fetches the pinned official Qwen3.8-27B artifact and checks
-its size and SHA-256 (`qwen36-27b` and `qwen36-35b-a3b` work the same way), and
-`scripts\run.bat qwen38-27b` serves it with the measured profile; the profiles and their overrides
-are in [launcher profiles](maintainer/launcher-profiles.md). Any other artifact starts with
+its size and SHA-256, and `scripts\run.bat qwen38-27b` serves it with the measured profile; the
+profiles and their overrides are in [launcher profiles](maintainer/launcher-profiles.md). Every key
+of `scripts\model-catalog.txt` (`download-model.bat --list`) downloads the same way with what it
+needs, and `run.bat` serves any of its models with its file in `configs\`, options after `--`
+going to the server. Any other artifact starts with
 `ninfer-serve.exe` and the flags the [launch recipes](recipes.md) give for it, on the command line
 or from their file in `configs\`, for example:
 

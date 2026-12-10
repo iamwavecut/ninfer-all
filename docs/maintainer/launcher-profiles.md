@@ -1,16 +1,27 @@
 # Launcher profiles
 
-`scripts/run.sh` and `scripts/run.bat` serve one of the official artifacts that
-`scripts/download-model.{sh,bat}` fetches, on one 24 GB card:
+`scripts/run.sh` and `scripts/run.bat` serve a model that `scripts/download-model.{sh,bat}`
+fetches. `scripts/model-catalog.txt` lists every key both pairs know: the README's Supported Models,
+their n-gram tables and the official upstream artifacts, each with its pinned revision, size, sha256,
+the keys it needs and its launch configuration.
 
 ```
-run.sh <model> [profile]
+run.sh <model> [profile] [-- server options]
+download-model.sh <key> | --list
 ```
+
+The two official artifacts below have profiles tuned on one 24 GB card:
 
 | model | profiles | default profile on Linux | on Windows |
 |---|---|---|---|
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, 262,144 tokens | DFlash2, one lane, 172,032 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool | MTP3, two lanes, 262,144-token pool |
+
+Every other model or adapter key starts `ninfer-serve <model> --config configs/<its file>` with
+`--ngram-table` for the table it needs and, for an adapter, `--loop-adapter` over its base model
+([launch recipes](../recipes.md)); a key without a configuration starts the server's defaults.
+`download-model <key>` fetches the key and what it needs: a model's table, an adapter's base model.
+Tables and drafters are fetched, not served by themselves.
 
 The Docker image's `run <model> [profile]` command runs `run.sh` inside the container
 ([README](../../README.md#docker)). Started that way with driver 580.159.03, `run qwen38-27b` took

@@ -202,6 +202,42 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   carry.
 - **Images and video.** `--vision` adds the Vision tower (0.9 GB on the GPU).
 
+## Qwen4-35B-A3B
+
+Every expert on one 24 GB GPU, or in pinned host memory.
+
+```bash
+hf download WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3 \
+  Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
+  Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
+
+# Every expert on one 24 GB GPU: 262,144 tokens of INT8 KV, the sparse-attention KV that does not
+# fit streaming from pinned host memory; one request at a time drafts with the MTP block.
+ninfer-serve --config configs/qwen4-35b-a3b.ini
+
+# One 24 GB GPU, Q8_0: the experts in pinned host memory, the most used of them cached on the GPU.
+hf download WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3 \
+  Qwen4-35B-A3B-Q8_0-ninfer-v3.ninfer --local-dir models
+ninfer-serve --config configs/qwen4-35b-a3b-host.ini
+```
+
+- **Other releases.** The other conversions take the same files with their own artifact on the
+  command line (`ninfer-serve models/<file>.ninfer --config ...`) and the same table: the first for
+  UD-IQ1_S, GSQ-RCO IQ2_S, IQ3_XXS Uncensored and IQ3_S, and for the NVFP4 builds on a 32 GB RTX 50
+  series card; the second for UD-Q4_K_M.
+  [Published artifacts](qwen4-35b-a3b.md#published-artifacts) lists them, and the
+  [measurements](qwen4-35b-a3b.md#long-contexts-with-device-experts) show an RTX 3090 decoding
+  UD-IQ4_XS at 135.9 tok/s without drafts and 179.6 with MTP after a 261,666-token prompt.
+- **Memory.** Host experts pin 34 GB of RAM for Q8_0. The GPU expert cache takes what is free after
+  startup, or `--expert-cache-mib`.
+- **The n-gram table.** These files name the BF16 table (41.0 GB); the Q8_0 (21.8 GB) and IQ4_NL
+  (11.5 GB) tables of the same repository fit the same models
+  ([the n-gram tables](qwen4-35b-a3b.md#the-n-gram-tables)). The rows are read from the file unless
+  `--ngram-residency ram` loads them.
+- **The launchers.** `run.sh <key>` and `run.bat <key>` start these files with the model and table
+  that `download-model.sh <key>` and `download-model.bat <key>` fetch: `--list` shows the keys.
+
 ## Edge0-145B and Edge0-120B
 
 Converted from Edge0's release folders ([convert](edge0.md#convert)) and published: each model

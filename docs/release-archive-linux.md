@@ -91,10 +91,22 @@ workflow packages both Native release archives as `cuda12.9` and `cuda13.4`, wit
 ## Start a model
 
 ```bash
+./download-model.sh qwen38-27b
 ./run.sh qwen38-27b
 ```
 
-The launcher downloads the selected model on first use. Set `NINFER_MODEL_DIR` to choose storage,
+`./download-model.sh --list` prints every key of `model-catalog.txt`: the README's models, their
+n-gram tables and the official artifacts. A key brings what it needs (a model its n-gram table, an
+adapter its base model). `run.sh` serves `qwen38-27b` and `qwen36-35b-a3b` with their
+[measured profiles](maintainer/launcher-profiles.md) and any other model or adapter key with its
+file in `configs/`; options after `--` go to the server:
+
+```bash
+./download-model.sh qwen4-35b-a3b-ud-iq4_xs
+./run.sh qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
+```
+
+Set `NINFER_MODEL_DIR` to choose storage,
 `NINFER_MODEL` to use an existing artifact, and `NINFER_HOST`/`NINFER_PORT` for the server address.
 `configs/` holds the [launch recipes](recipes.md) as
 [launch configuration files](cli.md#launch-configuration-files):

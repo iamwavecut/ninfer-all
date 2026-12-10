@@ -374,20 +374,25 @@ At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchr
 
 `scripts/` holds the download script, the launcher and the packager, each with a Windows twin.
 The download script saves models under `scripts/models` by default and checks their size and
-SHA-256:
+SHA-256. Its keys are in `scripts/model-catalog.txt` (`--list` prints them): the README's models,
+their n-gram tables and the official artifacts, each at a pinned revision. A key brings what it
+needs: a model its n-gram table, an adapter its base model.
 
 ```bash
+./scripts/download-model.sh --list
 ./scripts/download-model.sh qwen38-27b
-./scripts/download-model.sh qwen36-35b-a3b
-./scripts/download-model.sh qwen36-27b
+./scripts/download-model.sh qwen4-35b-a3b-ud-iq4_xs
 ```
 
-Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves either model, and
+Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves `qwen38-27b` and
+`qwen36-35b-a3b` with their measured profiles, and any other model or adapter key with its
+[launch recipe](recipes.md) from `configs/`; options after `--` go to the server.
 `NINFER_MODEL` points it at a model path anywhere:
 
 ```bash
 ./scripts/run.sh qwen38-27b
 ./scripts/run.sh qwen36-35b-a3b
+./scripts/run.sh qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
 NINFER_MODEL=/path/to/qwen3_8_27b.ninfer ./scripts/run.sh qwen38-27b int8
 ```
 
