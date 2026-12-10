@@ -783,6 +783,7 @@ struct EngineOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video = false;
     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.

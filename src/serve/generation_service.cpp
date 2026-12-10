@@ -319,6 +319,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     options.prompt_routes.apply(engine_options);
     engine_options.vision_residency         = options.vision_residency;
     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
+    engine_options.vision_adaptive_video = options.vision_adaptive_video;
     engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
     engine_options.lm_head_q4               = options.lm_head_q4;

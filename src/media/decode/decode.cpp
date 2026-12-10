@@ -533,6 +533,7 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
 struct VideoScan {
     ImageInfo first_frame;
     int sampled_frames = 0;
+    int decoded_frames = 0;
 };
 
 template <typename Retain>
@@ -571,6 +572,7 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
         }
     }
     scan.sampled_frames = static_cast<int>(wanted);
+    scan.decoded_frames = decoded;
     return scan;
 }
 
@@ -685,10 +687,17 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
 
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
                         double target_fps, int min_frames, int max_frames, FrameSpacing spacing) {
+    return inspect_video(bytes, policy, target_fps, min_frames, max_frames, spacing, nullptr);
+}
+
+VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
+                        double target_fps, int min_frames, int max_frames, FrameSpacing spacing,
+                        int* planned_samples) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
     VideoPlan plan =
         make_video_plan(bytes, policy, target_fps, min_frames, max_frames, spacing);
+    if (planned_samples) { *planned_samples = static_cast<int>(plan.indices.size()); }
     const VideoScan scan = scan_video(bytes, policy, plan, [](Decoder&, const AVFrame*, int) {});
     VideoInfo out;
     out.width          = scan.first_frame.width;
@@ -698,6 +707,12 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
     out.fps            = plan.fps;
     out.duration =
         plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
+    // When the duration/FPS estimate overstates the actual frame count, never attach
+    // a timestamp for a frame that was not decoded. Keep the existing sample selection.
+    if (planned_samples && static_cast<std::size_t>(scan.sampled_frames) < plan.indices.size()) {
+        out.total_frames = scan.decoded_frames;
+        plan.indices.resize(static_cast<std::size_t>(scan.sampled_frames));
+    }
     out.indices = std::move(plan.indices);
     return out;
 }
@@ -731,10 +746,18 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
 }
 
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames, FrameSpacing spacing) {
+                   int min_frames, int max_frames, FrameSpacing spacing,
+                   const std::function<void(Image&)>& transform) {
+    return decode_video(bytes, policy, target_fps, min_frames, max_frames, spacing, transform, nullptr);
+}
+
+Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                   int min_frames, int max_frames, FrameSpacing spacing,
+                   const std::function<void(Image&)>& transform, int* planned_samples) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
     VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames, spacing);
+    if (planned_samples) { *planned_samples = static_cast<int>(plan.indices.size()); }
     Video out;
     out.total_frames = plan.total_frames;
     out.fps          = plan.fps;
@@ -743,10 +766,18 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
     out.frames.reserve(plan.indices.size());
     const VideoScan scan = scan_video(
         bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-            out.frames.push_back(decoder.rgb(frame, orientation, true));
+            Image image = decoder.rgb(frame, orientation, true);
+            if (transform) { transform(image); }
+            out.frames.push_back(std::move(image));
         });
     out.width   = scan.first_frame.width;
     out.height  = scan.first_frame.height;
+    // When the duration/FPS estimate overstates the actual frame count, never attach
+    // a timestamp for a frame that was not decoded. Keep the existing sample selection.
+    if (planned_samples && static_cast<std::size_t>(scan.sampled_frames) < plan.indices.size()) {
+        out.total_frames = scan.decoded_frames;
+        plan.indices.resize(static_cast<std::size_t>(scan.sampled_frames));
+    }
     out.indices = std::move(plan.indices);
     return out;
 }

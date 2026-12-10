@@ -1757,14 +1757,27 @@ tower has run, so together they take at most `--media-live-mib` (2 GiB holds abo
 Qwen tokens). There is no fixed image/video item-count limit: item count is admitted through
 aggregate source-byte, decoded-pixel, context and live-memory budgets.
 
+`--vision-adaptive-video` (off by default) enables resource-bounded native video geometry on
+Qwen4 and Qwen3.8-Flash-Next. It keeps the checkpoint's sampling and timestamps, scales the
+spatial area on the 32-pixel grid, and caps each two-frame group at half of
+`--vision-max-merged`. The clip's merged-token budget is also bounded by 75% of the configured
+context and the live-media capacity; aggregate request admission still applies. Selected frames
+are resized before retaining them, and immutable patch-buffer views split the clip into native
+execution items that fit the existing Vision workspace. The sampled source-work limit for this
+mode is 8 Gi-pixels; encoded-media and HTTP limits stay unchanged. Images and other model
+families retain their existing preprocessing. This option changes spatial detail and token
+counts; it does not promise identical model output to checkpoint geometry.
+
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
-pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media
+pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality and applicable
+preprocessing settings (including the adaptive video geometry policy), so repeated media
 in later requests reuses the exact immutable BF16 patch input; concurrent identical misses use one
 single-flight build. `--media-cache-mib` bounds LRU-retained payloads, while
 `--media-live-mib` bounds every cache-, request-, or runtime-referenced payload. Cache eviction does
 not invalidate a request reference, and live bytes are returned only when the final reference is
 released. Requests preparing media hold, in arrival order, the most patch bytes their parts may take
-(each image at its resize bound, each video at one item's), together at most `--media-live-mib`, so
+(each image at its resize bound, each video at its clip budget in adaptive mode or one item's
+budget otherwise), together at most `--media-live-mib`, so
 concurrent partial builds cannot deadlock the memory account. A prompt without media does not wait
 for them.
 
@@ -2859,6 +2872,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--vision-residency resident\|overlay\|cpu` | `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)) | `resident` |
 | `--vision-cpu` | `--vision` with `--vision-residency cpu` | off |
 | `--vision-max-merged N` | merged-token budget of one media item, `[64, 16384]`; larger images and video frame pairs are downscaled at preprocessing instead of being rejected, and the overlay window is sized for it. Gemma 4 (at least 70): the most soft tokens an image or video frame takes, rounded down to its budgets 70, 140, 280, 560, 1120; an image takes 280 (70 at `detail: low`, this bound at `detail: high`), a video frame 70 | 16384 |
+| `--vision-adaptive-video` | opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Vision window, context and live media bytes | off |
 | `--no-cuda-graph` | disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve | graphs on, except host or disk experts under WDDM |
 | `--cuda-graph` | CUDA Graph decode also where it is off by default: Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 with host or disk experts on Windows and under WSL2, where such graphs hung ([Windows](build-windows.md#build)) | see `--no-cuda-graph` |
 | `--gpu-clock-floor MHZ` | hold the graphics clock of the model's GPUs at MHZ or more while requests run and for 2 s after the last one (NVML locked clocks; an idle card then returns to the driver's clocks and idle power), so the stages of a layer pipeline do not wait at idle clocks (four RTX 3060 under Windows idled at 210 MHz between stages; two RTX 4090 under Linux kept their boost clocks without it, and decode stayed within 0.6 %). Giving the clocks back resets the cards' locked clocks, including a lock set before the start; a killed process leaves them locked until `nvidia-smi -rgc`. Needs administrator rights on Windows and root on Linux (a container usually lacks them); without them the start reports it and keeps the driver's clocks | off |

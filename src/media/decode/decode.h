@@ -29,7 +29,7 @@ private:
 };
 
 struct Policy {
-    std::size_t max_bytes                  = 256ULL << 20;
+    std::size_t max_bytes                  = 4ULL << 30;
     std::uint64_t max_decoded_pixels       = 64ULL * 1024ULL * 1024ULL;
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
@@ -86,9 +86,20 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
                         double target_fps, int min_frames, int max_frames,
                         FrameSpacing spacing = FrameSpacing::Span);
 
+// The planned sample count is available before RGB conversion and stays stable
+// if a container's duration estimate overstates the actual decoded frame count.
+VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
+                        double target_fps, int min_frames, int max_frames,
+                        FrameSpacing spacing, int* planned_samples);
+
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames, FrameSpacing spacing = FrameSpacing::Span);
+                   int min_frames, int max_frames, FrameSpacing spacing = FrameSpacing::Span,
+                   const std::function<void(Image&)>& transform = {});
+Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                   int min_frames, int max_frames, FrameSpacing spacing,
+                   const std::function<void(Image&)>& transform, int* planned_samples);
+
 
 enum class LibraryLogSeverity {
     Error,

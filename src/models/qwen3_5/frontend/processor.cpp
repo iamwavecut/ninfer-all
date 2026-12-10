@@ -136,6 +136,62 @@ Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pix
     return {h, w};
 }
 
+Size qwen_video_size(int frames, int height, int width, const ProcessorOptions& options) {
+    if (options.video_group_tokens == 0) {
+        return smart_resize_video(frames, height, width, options.video_min_pixels,
+                                  options.video_max_pixels);
+    }
+    if (height <= 0 || width <= 0 ||
+        static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
+        throw std::invalid_argument("invalid Qwen4 video geometry");
+    }
+    // Per-clip balanced policy: reserve one quarter of configured context for text,
+    // wrappers and output. Stable across conversation growth; aggregate request
+    // admission remains authoritative for multiple media items.
+    const std::uint64_t groups = (std::uint64_t(std::max(frames, 1)) + kTemporal - 1) / kTemporal;
+    constexpr std::uint64_t bytes_per_token = kMerge * kMerge * kPatchFeatures * sizeof(std::uint16_t);
+    const auto clip_tokens = std::min({options.max_vision_tokens - options.max_vision_tokens / 4,
+                                      options.max_raw_patches / (kMerge * kMerge),
+                                      options.max_patch_bytes / bytes_per_token});
+    const auto group_tokens = std::min<std::uint64_t>(options.video_group_tokens, clip_tokens / groups);
+    if (!group_tokens) {
+        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
+                             "video temporal groups exceed available media budget");
+    }
+    // Scale by area rather than landscape/portrait bounds, retaining the native aspect ratio
+    // up to patch alignment.
+    const double scale = std::min(1.0, std::sqrt(
+        double(group_tokens) * kFactor * kFactor / (double(height) * width)));
+    const double ideal_h = height * scale / kFactor;
+    const double ideal_w = width * scale / kFactor;
+    int h_cells = std::max(1, std::min(int(std::round(ideal_h)), height / kFactor));
+    int w_cells = std::max(1, std::min(int(std::round(ideal_w)), width / kFactor));
+    // When rounding both dimensions exceeds the area budget, shrink the axis
+    // that minimizes the resulting change in aspect ratio. No frame tiling.
+    while (std::uint64_t(h_cells) * w_cells > group_tokens) {
+        const auto error = [&](int h, int w) {
+            return std::abs(std::log((double(w) * height) / (double(h) * width)));
+        };
+        if (height == width && h_cells == w_cells && h_cells > 1) {
+            // Keep a square source square rather than stretch it by one patch.
+            --h_cells;
+            --w_cells;
+        } else if (w_cells > 1 && (h_cells == 1 ||
+                                   error(h_cells, w_cells - 1) < error(h_cells - 1, w_cells) ||
+                                   (w_cells >= h_cells &&
+                                    error(h_cells, w_cells - 1) == error(h_cells - 1, w_cells)))) {
+            --w_cells;
+        } else if (h_cells > 1) {
+            --h_cells;
+        } else {
+            throw std::logic_error("video group exceeds Vision workspace");
+        }
+    }
+    const int h = h_cells * kFactor;
+    const int w = w_cells * kFactor;
+    return {h, w};
+}
+
 double cubic(double x) {
     // Torchvision's antialiased bicubic path uses the Keys/Pillow coefficient.
     constexpr double a = -0.5;
@@ -401,7 +457,7 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
 }
 
 void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorOptions& options);
-void enforce_media_item_resource_limits(const PreprocessStats& stats);
+void enforce_media_item_resource_limits(const PreprocessStats& stats, bool segmented_video = false);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 
 // A request's cache hits, and its miss builders, which run concurrently, claim their extent before
@@ -477,11 +533,21 @@ std::vector<double> video_timestamps(std::span<const int> indices, int temporal_
 Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
                        const media::decode::Policy& policy, MediaPreprocessCache& cache,
                        ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
+    std::optional<Size> frame_size;
+    int planned_samples = 0;
+    std::function<void(media::decode::Image&)> transform;
+    if (options.video_group_tokens != 0) {
+        transform = [&](media::decode::Image& frame) {
+            if (!frame_size) { frame_size = qwen_video_size(planned_samples, frame.height, frame.width, options); }
+            resize_bicubic(frame, *frame_size, control);
+        };
+    }
     media::decode::Video video = media::decode::decode_video(
-        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
-    const Size size =
-        smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
-                           options.video_min_pixels, options.video_max_pixels);
+        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames,
+        media::decode::FrameSpacing::Span, transform,
+        options.video_group_tokens != 0 ? &planned_samples : nullptr);
+    const Size size = frame_size ? *frame_size : qwen_video_size(
+        static_cast<int>(video.frames.size()), video.height, video.width, options);
     const bool pad_temporal = video.frames.size() % kTemporal != 0;
     const int gt            = static_cast<int>((video.frames.size() + kTemporal - 1) / kTemporal);
     const int gh            = size.h / kPatch;
@@ -491,11 +557,13 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     out.item.grid     = {gt, gh, gw};
     PreprocessStats item_stats;
     add_budget(item_stats, out.item, options);
-    enforce_media_item_resource_limits(item_stats);
+    enforce_media_item_resource_limits(item_stats, options.video_group_tokens != 0);
     request_budget.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * kPatchFeatures;
     out.payload                = cache.allocate_payload(elements, control);
-    for (media::decode::Image& frame : video.frames) { resize_bicubic(frame, size, control); }
+    if (!transform) {
+        for (media::decode::Image& frame : video.frames) { resize_bicubic(frame, size, control); }
+    }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
     out.item.timestamps = video_timestamps(video.indices, gt, video.fps);
     std::size_t cursor  = 0;
@@ -954,6 +1022,20 @@ Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
         keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
         return sha256(std::string_view(keyed));
     }
+    if (part.kind == ChatPartKind::Video && options.video_group_tokens != 0) {
+        // Old fixed-resolution representations must not alias the area-based policy
+        // in either the media cache or the persistent prefix cache.
+        std::string keyed = "ninfer qwen4 video area v2 " +
+                            std::to_string(options.video_group_tokens) + " " +
+                            std::to_string(options.max_vision_tokens) + " " +
+                            std::to_string(options.max_raw_patches) + " " +
+                            std::to_string(options.max_patch_bytes) + " " +
+                            std::to_string(std::bit_cast<std::uint64_t>(options.video_fps)) + " " +
+                            std::to_string(options.video_min_frames) + " " +
+                            std::to_string(options.video_max_frames) + "\n";
+        keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
+        return sha256(std::string_view(keyed));
+    }
     if (part.kind != ChatPartKind::Image || part.media.image_detail != ImageDetail::Low) {
         return bytes_digest;
     }
@@ -1016,10 +1098,13 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
 
 VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
                               const media::decode::Policy& policy) {
+    int planned_samples = 0;
     const media::decode::VideoInfo video = media::decode::inspect_video(
-        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
-    const Size size = smart_resize_video(video.sampled_frames, video.height, video.width,
-                                         options.video_min_pixels, options.video_max_pixels);
+        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames,
+        media::decode::FrameSpacing::Span,
+        options.video_group_tokens != 0 ? &planned_samples : nullptr);
+    const Size size = qwen_video_size(options.video_group_tokens ? planned_samples : video.sampled_frames,
+                                      video.height, video.width, options);
     const int gt    = (video.sampled_frames + kTemporal - 1) / kTemporal;
     VisionItem item;
     item.modality   = Modality::Video;
@@ -1216,7 +1301,8 @@ void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorO
                                          "vision attention pairs");
 }
 
-void enforce_media_item_resource_limits(const PreprocessStats& stats) {
+void enforce_media_item_resource_limits(const PreprocessStats& stats, bool segmented_video) {
+    if (segmented_video) { return; } // full clip is bounded by the request; execution splits on native groups.
     if (stats.raw_patches > kMaximumVisionItemRawPatches) {
         throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                              "single media item raw patches exceed Vision execution capacity");
@@ -1247,6 +1333,12 @@ std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const Processo
     std::uint64_t total              = 0;
     for (const ChatPart* part : parts) {
         std::uint64_t patches = item_patches;
+        if (part->kind == ChatPartKind::Video && options.video_group_tokens != 0) {
+            patches = std::min({options.max_vision_tokens - options.max_vision_tokens / 4,
+                options.max_raw_patches / per_token, options.max_patch_bytes / (per_token * patch_bytes),
+                std::uint64_t(options.video_group_tokens) * ((options.video_max_frames + 1) / 2)}) *
+                per_token;
+        }
         if (part->kind == ChatPartKind::Image) {
             patches =
                 options.inkling ? inkling_part_budget(*part, *options.inkling) * per_token
@@ -1760,7 +1852,8 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
                                   : inspect_video_item(part->media.bytes, options, policy);
             PreprocessStats item_stats;
             add_budget(item_stats, item, options_);
-            enforce_media_item_resource_limits(item_stats);
+            enforce_media_item_resource_limits(item_stats,
+                item.modality == Modality::Video && options_.video_group_tokens != 0);
             add_budget(stats, item, options_);
             enforce_media_resource_limits(stats, options_);
             items.push_back(std::move(item));
@@ -1942,7 +2035,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         try {
             PreprocessStats item_stats;
             add_budget(item_stats, item, options_);
-            enforce_media_item_resource_limits(item_stats);
+            enforce_media_item_resource_limits(item_stats,
+                item.modality == Modality::Video && options_.video_group_tokens != 0);
             add_budget(stats, item, options_);
             enforce_media_resource_limits(stats, options_);
         } catch (...) {

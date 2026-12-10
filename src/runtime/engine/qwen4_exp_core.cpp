@@ -416,6 +416,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .vision_adaptive_video = options.vision_adaptive_video,
              .thinking_budget_message  = options.thinking_budget_message,
              .loop_cd = text.loop && text.loop->looping() && text.loop->cd_omega != 0}),
         .executor = nullptr,
@@ -727,6 +728,8 @@ struct Qwen4ExpCore::Request {
     // Where the media the executor holds let the prompt prefill to; at it, the next round of
     // media is encoded (Executor::set_media).
     std::uint32_t media_ready = 0;
+    // Geometry validation is cheap once; position arrays are needed only for a live round.
+    std::optional<models::qwen3_5::VisionControlPlan> vision_control_plan;
     ResolvedRequestOptions options;
     OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
@@ -2318,11 +2321,18 @@ struct Qwen4ExpCore::Impl {
             // at a time, so this one is done first.
             const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             const auto& vision = *instance.model->vision_config();
+            if (!r.vision_control_plan) {
+                r.vision_control_plan = models::qwen3_5::plan_vision_control(data, vision);
+            }
+            const auto selection = models::qwen3_5::select_vision_round(
+                *r.vision_control_plan, executor.position(r.slot),
+                executor.options().vision_max_merged_tokens, prompt_n);
             const auto control = models::qwen3_5::build_vision_control(
-                data, models::qwen3_5::plan_vision_control(data, vision), 0);
+                data, *r.vision_control_plan, selection.begin, selection.end);
             std::vector<models::qwen4_exp::MediaItem> items;
+            items.reserve(control.items.size());
             for (std::size_t i = 0; i < control.items.size(); ++i) {
-                items.push_back({.patches = data.media_payloads.at(i)->span(),
+                items.push_back({.patches = data.media_payloads.at(selection.begin + i)->span(),
                                  .control = &control.items[i]});
             }
             const auto vision_start = Clock::now();
@@ -2332,7 +2342,7 @@ struct Qwen4ExpCore::Impl {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);
                 r.streamed_bytes += round.streamed_bytes;
             }
-            r.media_ready = round.ready;
+            r.media_ready = std::min(round.ready, selection.ready);
         }
         const PromptStep step = prompt_step(r, cuts);
         if (opens_branches(r, step.tokens)) {
