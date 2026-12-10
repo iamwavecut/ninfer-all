@@ -6265,7 +6265,7 @@
         "gguf_moe_columns/q8_0/spread": [[8, "one"]],
         "gguf_moe_columns/q8_0/whole": [[8, "one"]]
      }},
-    {"hardware_class": "nvidia-a100-sxm4-80gb-sm80", "multiprocessors": 108, "origin": "built in: A100-SXM4-80GB at 400 W, 2026-11-23; MoE vector columns at 400 W, 2026-11-24; ternary small-T 33-64 columns at 400 W, 2026-11-28",
+    {"hardware_class": "nvidia-a100-sxm4-80gb-sm80", "multiprocessors": 108, "origin": "built in: A100-SXM4-80GB at 400 W, 2026-11-23; MoE vector columns at 400 W, 2026-11-24; ternary small-T 33-64 columns at 400 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 400 W, 2026-12-10",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[65536, "8x2x32p"], [1048576, "4x2x32q"]],
         "attn_i8_small/h24/int8/w2": [[8192, ""], [65536, "4x2x32e"], [1048576, "2x2x32q"]],
@@ -6426,7 +6426,22 @@
         "gguf_moe_columns/q6_k/spread": [[8, "one"]],
         "gguf_moe_columns/q6_k/whole": [[2, ""], [8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, "one"]],
-        "gguf_moe_columns/q8_0/whole": [[8, "one"]]
+        "gguf_moe_columns/q8_0/whole": [[8, "one"]],
+        "gguf_matrix/ptq1_0": [[17, ""], [64, "async"], [65, ""], [128, "async"], [129, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, "static_k"], [6, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[3, "static_k"], [4, "aligned_r2"], [6, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x2048": [[3, ""], [5, "static_k"], [6, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "static_k"], [4, "aligned_r2"], [6, "static_k"], [7, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x6144": [[4, "aligned_r2"], [6, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/256x2048": [[7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/512x2048": [[8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [5, "static_k"], [8, "aligned_r2"]],
+        "moe_dense_rows/bf16": [[512, "mma"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[256, ""], [512, "mma"], [16384, ""]],
+        "moe_route/bf16/2048": [[8, "two_columns"]],
+        "moe_route/bf16/2560": [[8, "two_columns"]],
+        "q6_head/248320x2048": [[8, "small_t"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-2060-super-sm75", "multiprocessors": 34, "origin": "built in: RTX 2060 SUPER at 175 W, 2026-11-23; MoE vector columns at 175 W, 2026-11-24; ternary small-T 33-64 columns at 184 W, 2026-11-28",
      "routes": {
