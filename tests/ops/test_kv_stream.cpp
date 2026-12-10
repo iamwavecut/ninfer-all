@@ -21,6 +21,7 @@
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -392,6 +393,82 @@ int run(KvCacheStorage storage, const Plan& plan, std::uint32_t seed) {
     return failures;
 }
 
+// The selective copy keeps the union, not the whole prefix. Every storage is
+// checked across two calls with different unions and a repeated selection.
+int run_selective_stage(KvCacheStorage storage, std::uint32_t seed) {
+    Layer layer(storage, 4096, ops::kv_stream_minimum_slots(1));
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::mt19937 random(seed);
+    for (std::size_t i = 0; i < layer.host.size(); ++i) {
+        auto* bytes = static_cast<std::uint8_t*>(layer.host[i]->data());
+        const std::size_t size = row_bytes(layer.specs[i]) * kPage * kKvHeads * layer.pages;
+        for (std::size_t b = 0; b < size; ++b) { bytes[b] = static_cast<std::uint8_t>(random()); }
+    }
+    constexpr int tokens = 3;
+    DeviceBuffer selected_buf(std::size_t(kTop) * tokens * sizeof(std::int32_t));
+    DeviceBuffer count_buf(tokens * sizeof(std::int32_t));
+    DeviceBuffer first_buf(sizeof(std::int32_t));
+    DeviceBuffer visited(ops::kv_stream_visited_bytes(layer.pages));
+    const Tensor selected(selected_buf.p, DType::I32, {kTop, tokens});
+    const Tensor counts(count_buf.p, DType::I32, {tokens});
+    const Tensor first(first_buf.p, DType::I32, {1});
+    int failures = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto& plane : layer.resident) { plane->fill(0x5a); }
+        const int position = pass == 0 ? 4030 : 3890;
+        const std::array<std::vector<std::int32_t>, tokens> blocks =
+            pass == 0 ? std::array<std::vector<std::int32_t>, tokens>{
+                            std::vector<std::int32_t>{0, 112, 512, 112},
+                            std::vector<std::int32_t>{1007}, std::vector<std::int32_t>{}}
+                      : std::array<std::vector<std::int32_t>, tokens>{
+                            std::vector<std::int32_t>{16, 31}, std::vector<std::int32_t>{},
+                            std::vector<std::int32_t>{512, 513}};
+        std::vector<std::int32_t> selection(std::size_t(kTop) * tokens, 0);
+        std::array<std::int32_t, tokens> count{};
+        std::set<int> expected;
+        for (int q = 0; q < tokens; ++q) {
+            count[q] = static_cast<std::int32_t>(blocks[q].size());
+            std::copy(blocks[q].begin(), blocks[q].end(), selection.begin() + q * kTop);
+            for (int block : blocks[q]) { expected.insert(block * kBlock / kPage); }
+            const int p = position + q;
+            if ((p + 1) % kBlock != 0) { expected.insert(p / kPage); }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(selected_buf.p, selection.data(), selected_buf.bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(count_buf.p, count.data(), count_buf.bytes,
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(first_buf.p, &position, sizeof(position),
+                                   cudaMemcpyHostToDevice, stream));
+        ops::kv_stream_stage_selected(first, selected, counts, layer.host_view,
+                                      layer.resident_view, visited.p, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (std::size_t i = 0; i < layer.specs.size(); ++i) {
+            const std::size_t page_bytes = row_bytes(layer.specs[i]) * kPage * kKvHeads;
+            const auto staged = from_device<std::uint8_t>(layer.resident[i]->data(),
+                                                         page_bytes * layer.pages);
+            const auto* host = static_cast<const std::uint8_t*>(layer.host[i]->data());
+            for (int page = 0; page < layer.pages; ++page) {
+                const std::size_t base = std::size_t(page) * page_bytes;
+                const bool equal = expected.count(page) != 0
+                    ? std::memcmp(staged.data() + base, host + base, page_bytes) == 0
+                    : std::all_of(staged.begin() + base, staged.begin() + base + page_bytes,
+                                  [](std::uint8_t byte) { return byte == 0x5a; });
+                if (!equal) {
+                    std::cerr << "selective staging " << storage_name(storage)
+                              << " pass " << pass << " plane " << i << " page " << page << '\n';
+                    ++failures;
+                }
+            }
+            failures += layer.resident[i]->verify_guards("selective staging");
+        }
+    }
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    std::cout << "selective staging " << storage_name(storage) << ": "
+              << (failures == 0 ? "ok" : "FAILED") << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -415,6 +492,7 @@ int main() {
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
           KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16,
           KvCacheStorage::Float16}) {
+        failures += run_selective_stage(storage, seed++);
         for (const Plan& plan : plans) { failures += run(storage, plan, seed++); }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_stream\n";

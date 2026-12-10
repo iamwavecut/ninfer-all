@@ -208,6 +208,24 @@ The GGUF tile keys also apply to other model families where their projections re
 fixed-point reduction keys apply to Flash-Next, Qwen4 and Edge0 GGUF expert banks where those Ops
 materialize the down products; decode and CPU expert products keep their own routes.
 
+## Experimental page-selective Qwen4 KV staging
+
+For a Qwen4 / Flash-Next streamed KV layer, a narrow prompt or verification
+call above the residency pool width can read only the 64-position pages
+selected by QSA rather than stage the entire host prefix. Enable the
+candidate with `NINFER_KV_SELECTIVE_STAGE=1` before starting the process.
+The compiled contiguous stage stays the default. Calls above 1,024 tokens,
+non-512-block-budget models, tensor-parallel execution and the existing
+narrow residency pool retain their current paths. This candidate does not
+change KV precision or require a GPU hardware unlock.
+
+The earlier RTX 4090 fork's three order-balanced pairs at 200,000 history
+tokens and a 64-token increment measured 563.8 / 530.3 / 530.5 ms with the
+contiguous stage and 515.1 / 498.8 / 494.7 ms with the selective stage
+(median paired latency reduction 6.8%). This is prior fork evidence,
+not a performance claim for this upstream port. Wide prefill did not
+show a reproducible gain. See the PR for validation status.
+
 ## SparseMoe policy keys
 
 SparseMoe, with resident or streamed experts, reads two optional keys outside automatic
