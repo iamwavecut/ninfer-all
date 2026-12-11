@@ -1,8 +1,10 @@
-# Only an unmerged close discards the PR's outstanding checks.
+# Only an unmerged close discards the PR's outstanding checks. The trigger is pull_request:
+# GitHub blocks pull_request_target in public repositories by default (enforced 2026-12-02). A
+# fork's close gets a read-only token, so its runs stay; the job then logs "could not cancel".
 name: Cancel abandoned PR checks
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
