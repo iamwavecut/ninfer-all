@@ -796,7 +796,7 @@ int run_tests() {
          {std::vector<std::string>{"--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-draft-tokens", "5"},
-          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "32"}}) {
         failures += check(rejects([&] {
                               std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
                                                             "hello"};

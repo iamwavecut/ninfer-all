@@ -96,6 +96,11 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 // sm_70's FP16 route is not one of them.
 bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
                 const WorkspaceArena* workspace) {
+    // A GGUF weight under detail::GgufColumnsAlone keeps the vector kernel's bits.
+    if (is_gguf(w.qtype) && w.qtype != QType::GGUF_PTQ1_0 && detail::gguf_columns_alone() &&
+        x.ne[1] <= gguf::kWideVectorColumns) {
+        return false;
+    }
     return policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, x.ne[1]) &&
            (workspace != nullptr || detail::sm70::direct_tokens(x.ne[1]));
 }

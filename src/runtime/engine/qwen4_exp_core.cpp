@@ -284,7 +284,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // A lookup's rounds verify as many drafts as it proposes, up to a width of its own; the
     // drafter's rounds keep --draft-tokens.
     const std::uint32_t lookup_drafts = runtime::lookup_round_width(
-        speculative, 15, SpeculativeOptions::kAutomaticLookupDraftTokens, family);
+        speculative, models::qwen4_exp::kMaxLookupDrafts,
+        SpeculativeOptions::kAutomaticLookupDraftTokens, family);
     if (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !drafts) {
         throw std::invalid_argument("--adaptive-mtp requires --spec mtp, dflash2 or dspine");
     }
@@ -427,6 +428,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.sequences       = options.max_concurrency;
     executor.draft_tokens    = drafts ? speculative.draft_tokens : 0;
     executor.lookup_tokens   = lookup_drafts;
+    executor.widen_lookup    = lookup_drafts != 0 && speculative.lookup_draft_tokens == 0;
     executor.dflash2         = dflash2;
     executor.dspine          = dspine;
     executor.draft_min_p     = speculative.draft_min_p.value_or(0.0F);
@@ -640,7 +642,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         if (lookup_drafts != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "%s: context lookup, %u-token match, up to %u drafts a round",
-                               family.c_str(), speculative.lookup_ngram, lookup_drafts);
+                               family.c_str(), speculative.lookup_ngram,
+                               instance->executor->options().lookup_tokens);
         }
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

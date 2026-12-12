@@ -114,8 +114,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         throw OptionConflict({"ngram-draft-tokens", "spec"},
                              "ngram drafting requires --spec mtp|dflash|dflash2|dspine");
     }
-    if (options.lookup_draft_tokens > 15) {
-        throw std::invalid_argument("--lookup-draft-tokens takes 1..15");
+    if (options.lookup_draft_tokens > 31) {
+        throw std::invalid_argument("--lookup-draft-tokens takes 1..31");
     }
     if (options.lookup_draft_tokens != 0 && options.lookup_ngram == 0) {
         throw OptionConflict({"lookup-draft-tokens", "lookup-ngram"},
