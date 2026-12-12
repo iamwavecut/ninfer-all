@@ -108,7 +108,10 @@ Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their b
 On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
 The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
 the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
-warns how much of it could not be pinned. Every Windows build offers `--wddm-evictable-budget`,
+warns how much of it could not be pinned. Windows also charges pinned memory to the commit limit
+(the RAM plus the pagefile), so a small or system-managed pagefile can refuse a pin while RAM is
+free; the error then names the commit limit, and a larger fixed pagefile raises it. Every Windows
+build offers `--wddm-evictable-budget`,
 which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
 instead of what is free at startup, and commits the device arenas at startup. Another process that
 later takes memory makes WDDM page some of this process's memory out, which slows generation until
