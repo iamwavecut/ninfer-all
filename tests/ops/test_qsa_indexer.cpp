@@ -473,6 +473,15 @@ int main() {
     failures += selection_case(64, 576, 2200);
     failures += selection_case(80, 576, 2200);
     failures += selection_case(5, 512, 2047);
+    // A scalar CTA's queries on both sides of 512 visible blocks, and calls whose last CTA takes
+    // fewer queries than the others, over spans of several passes.
+    failures += selection_case(9, 700, 2045);
+    failures += selection_case(13, 6000, 23900);
+    failures += selection_case(27, 20000, 79000);
+    // Positions far below the capacity, whose plan gives a CTA fewer queries and passes than the
+    // capacity's plan would.
+    failures += selection_case(3, 40000, 8000);
+    failures += selection_case(16, 32768, 2400);
     failures += selection_case(5, 700, 2400, true);
     failures += selection_case(128, 700, 2400, true);
     // Ties kept across the selection's per-warp segments, and a row that ends mid-warp.
