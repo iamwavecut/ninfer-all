@@ -352,6 +352,26 @@ def dequantize_q4_0(blocks: np.ndarray) -> np.ndarray:
     return (codes * d).reshape(rows, -1)
 
 
+def quantize_q4_0(values: np.ndarray) -> np.ndarray:
+    """ggml quantize_row_q4_0_ref over rows of whole blocks, in FP32: per 32 values the value m of
+    the largest magnitude (the first such), d = m / -8 stored as binary16, and codes
+    min(15, floor(x / d + 8.5)) from the FP32 d; value j's code is the low nibble of byte j for
+    j < 16 and the high nibble of byte j - 16 after. Returns [rows, row bytes]."""
+
+    rows = values.shape[0]
+    blocks = np.ascontiguousarray(values, dtype=np.float32).reshape(rows, -1, 32)
+    first = np.abs(blocks).argmax(axis=-1)
+    m = np.take_along_axis(blocks, first[..., None], axis=-1)[..., 0]
+    d = m / np.float32(-8.0)
+    inverse = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=d != 0)
+    scaled = blocks * inverse[..., None] + np.float32(8.5)
+    codes = np.minimum(np.floor(scaled), np.float32(15.0)).astype(np.uint8)
+    out = np.empty((rows, blocks.shape[1], 18), dtype=np.uint8)
+    out[..., :2] = d.astype("<f2")[..., None].view(np.uint8)
+    out[..., 2:] = codes[..., :16] | (codes[..., 16:] << 4)
+    return out.reshape(rows, -1)
+
+
 # ggml's E2M1 code values, doubled (kvalues_mxfp4), and UE4M3 scale bytes halved to match.
 _NVFP4_VALUES = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
                          dtype=np.float32)

@@ -1681,6 +1681,15 @@ prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prom
 artifact, and it loses on sampled prose and, with device experts, on prompts of 3,965 to 65,130
 tokens ([prompt length](#prompt-length)), so the block keeps the default.
 
+`--matrix-format q4_0` stores the projections as Q4_0 blocks, 134 MB less than Q8_0, for cards
+short of memory. On an RTX 3060 12 GB (170 W, driver 580.95.05, 2026-12-12) with UD-IQ1_S, the
+IQ4_NL table read from its file, BF16 KV and a context of 8,192, `--spec dflash2 --draft-tokens 4
+--draft-min-p 0.7`, 384 tokens of the code, explanation and story prompts greedy and the story at
+temperature 0.7 (seed 5), twice each, Q4_0 left 881 MiB free after startup against Q8_0's 753 and
+decoded 200.5, 143.0, 104.7 and 120.3 tok/s against 195.9, 145.3, 102.0 and 118.6 (+1.2% in sum;
+the explanation 1.6% slower, its rounds keeping 196 of 748 drafts against 204 of 716), with the same
+tokens.
+
 One RTX 3090 (350 W, CUDA 13.4.3, 2026-12-04), UD-IQ4_XS with the IQ4_NL table, BF16 KV and a
 context of 8,192, one run per cell: AIME 2026 problem 1
 (`examples/cli/messages/long_decode_aime26_01.json`) with thinking, the repository's code and prose

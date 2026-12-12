@@ -567,3 +567,43 @@ def test_nvfp4_blocks_keep_the_values_of_pair_packed_rows():
             nvfp4_blocks(codes, refused)
     with pytest.raises(ValueError, match="multiple of 64"):
         nvfp4_blocks(codes[:, :8], scales[:, :1])
+
+
+def _q4_0_reference(values: np.ndarray) -> bytes:
+    """ggml quantize_row_q4_0_ref, value by value in FP32."""
+
+    out = bytearray()
+    for block in np.asarray(values, dtype=np.float32).reshape(-1, 32):
+        amax, m = np.float32(0.0), np.float32(0.0)
+        for v in block:
+            if amax < abs(v):
+                amax, m = abs(v), v
+        d = np.float32(m / np.float32(-8.0))
+        inverse = np.float32(1.0) / d if d != 0 else np.float32(0.0)
+        out += np.float16(d).tobytes()
+        for j in range(16):
+            low = min(15, int(np.float32(block[j] * inverse) + np.float32(8.5)))
+            high = min(15, int(np.float32(block[j + 16] * inverse) + np.float32(8.5)))
+            out.append(low | (high << 4))
+    return bytes(out)
+
+
+def test_q4_0_blocks_are_ggml_reference_quantization():
+    rng = np.random.default_rng(7)
+    values = rng.standard_normal((3, 96)).astype(np.float32) * np.float32(0.02)
+    values[1, :32] = 0.0
+    values[2, 32:64] = np.linspace(-1.0, 1.0, 32, dtype=np.float32)
+    values[2, 64:96] = 0.5
+    values[2, 70] = -0.75
+    values[2, 80] = 0.75
+    encoded = gguf_blocks.quantize_q4_0(values)
+    assert encoded.shape == (3, 3 * 18)
+    for row in range(3):
+        assert encoded[row].tobytes() == _q4_0_reference(values[row])
+    decoded = gguf_blocks.dequantize_q4_0(encoded)
+    d = np.abs(encoded.reshape(3, 3, 18)[..., :2].copy().view("<f2").astype(np.float32))[..., 0]
+    error = np.abs(decoded - values).reshape(3, 3, 32).max(axis=-1)
+    # Within half a step, or one step for a value of the other sign that the top code clips, plus
+    # the binary16 rounding of d over up to eight steps.
+    assert np.all(error <= d * np.float32(1.0 + 1.0 / 128))
+    assert decoded[2, 70] == np.float32(-0.75) and decoded[2, 80] == np.float32(0.65625)
