@@ -208,6 +208,21 @@ The GGUF tile keys also apply to other model families where their projections re
 fixed-point reduction keys apply to Flash-Next, Qwen4 and Edge0 GGUF expert banks where those Ops
 materialize the down products; decode and CPU expert products keep their own routes.
 
+## Selective KV staging
+
+The manual policy key `kv_stream/selected/int8/h2` uses the number of preceding positions
+as its axis. A band of `on` lets a streamed Qwen4 or Flash-Next layer with two INT8 KV heads
+stage the 64-position pages its sparse attention reads. The built-in RTX 4090 profile sets
+it from 196,608 through 262,144 positions. It needs no hardware modification.
+
+This applies to a partial prompt chunk of 64 to 257 queries with a 512-block budget, outside
+the residency pool and without a reusable contiguous stage. A full chunk keeps the contiguous
+copy. Tensor parallelism keeps resident KV. For a paired measurement,
+`NINFER_KV_SELECTIVE_STAGE=0` forces the contiguous copy and `1` forces the page copy on
+eligible partial chunks without consulting the profile, storage or history band.
+
+See the [request measurements](qwen3-8-flash-next.md#selective-kv-staging).
+
 ## SparseMoe policy keys
 
 SparseMoe, with resident or streamed experts, reads two optional keys outside automatic
