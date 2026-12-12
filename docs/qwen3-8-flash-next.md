@@ -732,10 +732,30 @@ block the queries read, claims the missing ones, gives each a pool slot by a CLO
 call uses is never taken), copies them across the bus from the host copy and re-points the table;
 the blocks the call wrote are copied again when it reads them, so no slot holds bytes older than the
 host copy. A prompt chunk reads its layer's whole history from a device staging copy, refreshed from
-the host copy once per span of chunks. The attention reads the same bytes either way: a streamed and
+the host copy once per span of chunks. With GGUF experts on one GPU, the expert phase can
+use the staging key plane as scratch after attention finishes. The next attention stages its
+history again. This leaves the resident pool and explicit KV limits intact. A single sequence
+without a block drafter can group small chunks into spans of up to 4,096 tokens when memory
+permits after startup. The attention reads the same bytes either way: a streamed and
 a resident sequence give the same logits. The device memory saved goes to the expert cache with host
 or disk experts, and lets a longer context fit beside device experts. The residency scheme follows
 Strata's `kv_stream` (MIT).
+
+On an RTX 4090 (450 W, CUDA 12.9.2), Qwen4-35B-A3B UD-IQ4_XS, BF16 table on disk,
+INT8 KV, one sequence at a context of 1,048,576 and Vision overlay, these are single
+100,000-token prompts after warmup. The time covers prefill. The two configurations
+in each row gave the same 64 output tokens with greedy decoding. The MTP and plain
+rows use different chunk sizes and gave different tokens. The resident KV capacity
+stayed at 30,116 positions per layer with MTP and 32,768 without it.
+
+| Drafts | Chunk | Span in tokens, separate / shared scratch | Time in seconds, separate / shared | Free MiB, separate / shared |
+|---|---:|---:|---:|---:|
+| Automatic MTP | 128 | 1,024 / 4,096 | 22.50 / 18.71 | 225 / 177 |
+| None | 1,024 | 2,048 / 2,048 | 16.33 / 12.38 | 147 / 131 |
+
+With MTP, shared scratch also lets the sequence take a longer span. Without MTP it
+lets the experts process several chunks together in the same span. The BF16 table
+can be warmer on the second run, so the times include that effect.
 
 On one GPU with device experts, when startup has already selected a streamed pool before it
 allocates the text workspace, the streamed Vision tower can use the space of that workspace and
@@ -828,10 +848,12 @@ together, and 34 stop. Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
-one chunk, or on one GPU a span of up to eight chunks of the prompt (with host or disk experts
-sixteen under `--max-concurrency 1`, where no other prompt waits behind a step; with device
-experts eight, four or two, as the memory left at startup beside the snapshots and holds allows), media
-or not (see [Execution](#execution)); while other requests decode, a span is two chunks at most,
+one chunk or, on one GPU, a span of chunks. With host or disk experts the limit is eight
+chunks, or sixteen at `--max-concurrency 1`. With device experts, spans usually hold two,
+four or eight chunks depending on the memory left after snapshots and holds. A single
+sequence with streamed KV can group more small chunks as described above. These limits
+apply with or without media (see [Execution](#execution)). While other requests decode,
+a span is two chunks at most,
 since they wait for the whole step. Before a step, while requests are decoding, they run
 `--decode-rounds-per-prefill` rounds (by default the chunk size over 64, 16 at the default chunk)
 for each chunk's worth of prompt the step computes, at least one, so a short prompt gets in after
@@ -1281,10 +1303,12 @@ not.
   memory then free less 1 GiB or a quarter of it, and with none, every prompt step is one chunk.
   Streamed KV copies each layer's history to the device once per span
   ([streamed KV](#streamed-sparse-attention-kv)), so there the span with that workspace is eight
-  chunks or none. With none, the rest of startup runs first, and the span is then the widest of
-  eight, four and two chunks whose planes (38 KiB a token for Qwen4-35B-A3B) leave 128 MiB free,
-  with the widest expert groups that leave it too: all of the span's tokens, or a half or a
-  quarter of them, at least two chunks. A group's chunks run their experts in one call; without a
+  chunks or none. With none, the rest of startup runs first. The executor then tries eight
+  chunks, or more for a single sequence with small chunks, GGUF experts and no block drafter
+  (up to 4,096 tokens for the longer span). It halves the number until the planes leave
+  128 MiB free, down to two chunks. It groups as many tokens of the span as fit that margin,
+  halving the group down to two chunks. A group can use the staging key plane for scratch
+  after attention. A group's chunks run their experts in one call; without a
   group each chunk runs its own (at 1,048,576 positions on an RTX 3090, eight chunks in groups of
   four took 709 MiB).
 - A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
