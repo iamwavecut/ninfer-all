@@ -51,14 +51,15 @@ std::size_t page_bytes() noexcept {
 #endif
 }
 
-// Rewrites a byte of every page in [first, last) on several threads, which faults in the pages
-// nobody wrote; a page a writer filled keeps its bytes. Registration would fault them in on its
-// one thread.
+// Rewrites a byte of every page in [first, last) on several threads, one per 8 MiB up to 16, which
+// faults in the pages nobody wrote; a page a writer filled keeps its bytes. Registration would
+// fault them in on its one thread. An 80 MiB block faults in in 8 ms on ten threads and 51 ms on
+// one (RTX 3090 host).
 void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
     const std::size_t page  = page_bytes();
     const std::size_t begin = first / page, pages = (last + page - 1) / page - begin;
     const std::size_t count = std::clamp<std::size_t>(
-        std::min<std::size_t>(std::thread::hardware_concurrency(), (last - first) >> 26U), 1, 16);
+        std::min<std::size_t>(std::thread::hardware_concurrency(), (last - first) >> 23U), 1, 16);
     const auto touch = [&](std::size_t from, std::size_t to) {
         for (std::size_t index = begin + from; index < begin + to; ++index) {
             auto* const byte = reinterpret_cast<volatile unsigned char*>(data + index * page);
