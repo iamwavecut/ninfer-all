@@ -844,8 +844,9 @@ Once the Engine has had nothing to run for 50 ms, it pins more pages in 64 MiB c
 whole budget is pinned (on Windows and WSL2, while shared GPU memory keeps 1 GiB for later pins;
 the budget shrinks to the pages that pinned, [Windows](build-windows.md#build)); a request that
 arrives meanwhile waits for the chunk in progress (about 32 ms,
-[measured](#media-conversations-on-one-rtx-4090)), and the store pins pages itself only when the
-free ones fall short. Pinning while a request waits is slow where the
+[measured](#media-conversations-on-one-rtx-4090)). As images take pages from the startup reserve, a
+thread of the store pins pages back to it, 8 MiB at a time, while requests run; the store pins pages
+itself only when the free ones fall short. Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
 pinning the two images of a 32K-token prompt held a short prompt after it for 2.3 s, and faulting
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the

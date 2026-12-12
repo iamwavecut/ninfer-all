@@ -963,8 +963,9 @@ struct Qwen4ExpCore::Impl {
     // the page cache fill the host's memory (1.1 s for the image of a 32K-token prompt on an RTX
     // 4090 host, while the next prompt waited; pageable memory faulted in as slowly, and huge
     // pages took minutes), so later images reuse the pages of those the store let go. On native
-    // Linux, startup pins a reserve and the idle worker pins more a chunk at a time, up to the
-    // budget. The worker waits a grace period before pinning so an immediate request can run.
+    // Linux, startup pins a reserve, a thread of the store pins it back a page at a time as images
+    // take it, and the idle worker pins more a chunk at a time, up to the budget. The worker waits
+    // a grace period before pinning so an immediate request can run.
     // On Windows and WSL2, only images pin pages and the store keeps room in shared GPU memory
     // for the process's later pins.
     using Store = ContextImageStore<models::qwen4_exp::SequenceImage, FlashNextImageHeader>;
@@ -1121,6 +1122,9 @@ struct Qwen4ExpCore::Impl {
                 {});
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
+            if (pin_images_ahead) {
+                store.pin_behind([this] { device.bind_to_current_thread(); });
+            }
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
             cache_save     = cache.hybrid.persistent_save;

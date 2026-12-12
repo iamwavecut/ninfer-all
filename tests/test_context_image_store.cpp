@@ -162,6 +162,62 @@ void check_pin_ahead() {
           "stored images take the pinned pages");
 }
 
+void check_pin_behind() {
+    // An image takes the reserve (4 pages); pin_behind()'s thread pins it back within a 10-page
+    // budget, and the next image takes those pages.
+    const auto a = prompt(100), b = prompt(200), c = prompt(300);
+    const auto bind = [] {
+        if (cudaSetDevice(0) != cudaSuccess) { throw std::runtime_error("cudaSetDevice"); }
+    };
+    {
+        Store store;
+        configure(store, 10, {}, false);
+        store.pin_behind(bind);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.settle_pins();
+        check(store.host_used() == 4 * kPage && store.host_pinned() == 8 * kPage,
+              "the store's thread pins the reserve back");
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.settle_pins();
+        check(store.host_used() == 8 * kPage && store.host_pinned() == 10 * kPage,
+              "the store's thread pins no further than the budget");
+        (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3));
+        store.settle_pins();
+        check(store.host_pinned() == 10 * kPage && !store.index(a, {}).has_value() &&
+                  loads(store, b, 200, 2) && loads(store, c, 300, 3),
+              "a full budget reuses the pages of the images it drops");
+    }
+    {
+        // Gone while its thread pins: the store stops and joins it.
+        Store store;
+        configure(store, 10, {}, false);
+        store.pin_behind(bind);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+    }
+    {
+        // Shared GPU memory loses its room after startup: the thread is asked for nothing, and
+        // the budget shrinks to the pinned pages.
+        constexpr std::uint64_t kKept = std::uint64_t(1) << 30;
+        std::uint64_t segment         = kKept + 64 * kPage;
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget  = 21 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.pinnable     = [&segment, held = &store] {
+            return std::optional<std::uint64_t>(segment - held->host_pinned());
+        };
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        check(store.pin_reserve() == 0, "a budget with room keeps all of it");
+        store.pin_behind(bind);
+        segment = kKept + 4 * kPage;
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.settle_pins();
+        check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
+                  !store.pins_ahead() && loads(store, a, 100, 1),
+              "without room the store's thread pins nothing and the budget shrinks");
+    }
+}
+
 // Where the platform reports what shared GPU memory can still lock (Windows and WSL2), the store
 // pins only what leaves 1 GiB of it for the process's later pins, and its budget keeps only what
 // it could pin.
@@ -637,6 +693,7 @@ int main() {
         check_steps();
         check_host_budget();
         check_pin_ahead();
+        check_pin_behind();
         check_pinnable_room();
         check_disk_tier(root);
         check_records(root);
