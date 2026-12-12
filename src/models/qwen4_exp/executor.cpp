@@ -1678,16 +1678,16 @@ struct Executor::Impl {
             // more than half the free memory and a drafter runs (A3B's 917,504 positions on a 24 GB
             // card; 786,432 fit as they are), half as many positions leave room for the drafter
             // beside the workspace.
-            std::uint64_t states = verify_width > 0 && !masked ? 1 : 0;
+            std::uint64_t gdn_layers = 0;
             for (std::uint32_t i = 0; i < config.visits(); ++i) {
-                states += config.layer_types[config.visit_layer(i)] == MixerKind::SparseAttention;
+                gdn_layers += config.layer_types[config.visit_layer(i)] == MixerKind::GatedDeltaNet;
             }
-            const std::uint64_t indexer =
-                states * options.sequences * config.indexer_head_dim * pooled_slots * 4 +
-                ops::qsa_indexer_select_workspace_bytes(
-                    static_cast<std::int32_t>(options.prefill_chunk),
-                    static_cast<std::int32_t>(pooled_slots));
-            const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
+            const auto states = config.visits() - gdn_layers + (verify_width > 0 && !masked);
+            const auto keys = states * options.sequences * config.indexer_head_dim * pooled_slots *
+                              sizeof(float);
+            const auto indexer = keys + ops::qsa_indexer_select_workspace_bytes(
+                                            static_cast<std::int32_t>(options.prefill_chunk),
+                                            static_cast<std::int32_t>(pooled_slots));
             // Every position's KV, which more than the free memory cannot keep on the device.
             std::uint64_t kv = 0;
             for (std::size_t i = 0; i < kv_planes().size(); ++i) {
@@ -1695,21 +1695,28 @@ struct Executor::Impl {
             }
             const auto stage = kv;
             kv *= states * options.sequences;
+            // Count the FP32 Gated DeltaNet matrices in the live state, snapshot and hold
+            // (snapshot_reserve). They take 180 MiB for one A3B sequence. Without them the
+            // 1,024-token chunk left 63 MiB for 123 MiB of snapshots on a 24 GiB RTX 3090.
+            // A small explicit chunk reduces the score workspace but still needs this pool
+            // planned before the text and streamed Vision workspaces are allocated.
+            constexpr auto small_pool = kDefaultKvResidentPositions / 2;
+            const auto pool = kv / pages * (small_pool / kPagedKVPageSize);
+            const auto recurrent = gdn_layers * options.sequences * config.linear_num_value_heads *
+                                   config.linear_key_head_dim * config.linear_value_head_dim *
+                                   sizeof(float);
+            // Budget a second stage for the text activations and scratch.
+            const bool tight = verify_width > 0 && kv > free &&
+                               keys + 2 * stage + pool + 3 * recurrent + kResidentHeadroom > free;
+            const bool short_of_memory = tight || (verify_width > 0 && 2 * indexer > free);
             // Where it streams, or the drafter is short of memory, the indexer scores a call's
             // queries in spans whose scores take at most kSelectKeyBytes, and the memory goes to
             // the prompt's history span and its expert groups (add_history_span) or the drafter.
             if (short_of_memory || kv > free) { select_key_bytes = kSelectKeyBytes; }
             fit_pool = true;
             if (short_of_memory) {
-                auto_positions = kDefaultKvResidentPositions / 2;
-                // The text call needs its activations and scratch beside a full stage.
-                // Budget a second stage for them. At a million positions on a 24 GiB
-                // A3B, 256 columns left too little for the graphs even without Vision.
-                const auto keys = states * options.sequences * config.indexer_head_dim *
-                                  pooled_slots * sizeof(float);
-                const auto pool = kv / pages * (auto_positions / kPagedKVPageSize);
-                if (options.fit_prefill_chunk && kv > free &&
-                    keys + 2 * stage + pool + kResidentHeadroom > free) {
+                auto_positions = small_pool;
+                if (options.fit_prefill_chunk && tight) {
                     const auto minimum = verify_width * speculative_rows();
                     options.prefill_chunk = std::min(options.prefill_chunk, std::max(128U, minimum));
                     max_logit_rows = std::min(options.prefill_chunk, 512U);
