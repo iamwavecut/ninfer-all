@@ -302,7 +302,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--ngram-ram-mib N` | `disk`: cached rows and their index (default `0`, off); `ram-hot`: resident profile rows and their index (default 4096 MiB) |
 | `--ngram-lock` | `ram`, `ram-hot`: lock the resident rows in physical memory (`mlock`, `VirtualLock`; needs the memlock limit or the privilege) |
 | `--no-ngram-table` | run without the n-gram table: see [below](#without-the-n-gram-table) |
-| `--kv-resident N\|all\|auto` | positions of each sparse-attention layer's KV a sequence keeps in device memory; a longer `--max-context` streams those layers ([streamed KV](#streamed-sparse-attention-kv)). `auto` (default): 32,768 with host or disk experts; with device experts all, or 32,768 on one GPU where every position's KV would take more than half the memory free after the weights, 16,384 where a drafter runs and the indexer would take more than half that memory |
+| `--kv-resident N\|all\|auto` | positions of each sparse-attention layer's KV a sequence keeps in device memory; a longer `--max-context` streams those layers ([streamed KV](#streamed-sparse-attention-kv)). `auto` (default): 32,768 with host or disk experts; with device experts all, or on one GPU 32,768 where every position's KV would leave less than 320 MiB beside the sequences' snapshots once the rest is allocated, 16,384 where a drafter runs and the indexer would take more than half the memory free after the weights |
 | `--embedding-residency device\|host` | the input token embedding in the GPU's weight arena (default) or in pinned host memory mapped into the GPU, which each step's gather reads over the bus; one device or pipeline stages, not `--tensor-parallel`. On an RTX 3090 Qwen4-35B-A3B UD-IQ4_XS kept 19.0 GiB of weights on the GPU instead of 19.3 and wrote the same tokens at 166.3-166.5 tok/s without drafts against 166.2-166.6, and 248.3-249.0 and 206.6-207.0 with automatic drafting on code and prose against 248.5-248.7 and 206.9-207.1; startup took 8.5 s instead of 7.2 |
 | `--rope-yarn`, `--rope-yarn-factor F` | YaRN past the native 262,144 positions, as for the Qwen3.5 family: at `--max-context` / 262,144 once the window passes it, or at a fixed factor `F` (`1..4`) for every position. It reaches every rotation the model makes, the sparse-attention layers', their indexer's and the MTP block's, and changes every answer, short ones too. Without it positions past 262,144 rotate unscaled. `--rope-scaling-factor` is not available for this model. The startup log names the factor, and the request log's `server_start` record reports the resolved rotation (`engine.rope`) |
 | `--devices A,B,...` | one pipeline stage per GPU; layers are split so that every stage holds about the same stored bytes (`--stage-layers` overrides); with host or disk experts each GPU copies and caches the experts of its own stage's layers ([measured](#host-and-disk-experts-over-two-rtx-4090s)) |
@@ -723,9 +723,9 @@ length, so BF16 stays the default.
 Each query of a sparse-attention layer reads 512 blocks of four positions that the indexer selects
 and its own incomplete block, so most of a long context's KV sits unread at each step. With
 `--kv-resident N` below `--max-context` (by default 32,768 positions with host or disk experts, and
-with device experts on one GPU where every position's KV would take more than half the memory free
-after the weights, 16,384 where the indexer would take more than half that memory beside a drafter,
-below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
+with device experts on one GPU where every position's KV would leave less than 320 MiB beside the
+sequences' snapshots once the rest is allocated, 16,384 where the indexer would take more than half
+the memory free after the weights beside a drafter, below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
 GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each token of a
 verification window). Before each decode or verification call's attention, a kernel looks up every
 block the queries read, claims the missing ones, gives each a pool slot by a CLOCK sweep (a slot the
