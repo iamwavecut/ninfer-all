@@ -771,13 +771,18 @@ measured on this model yet.
 its own KV and recurrent state, so every sequence costs device memory (the KV of `--max-context`
 positions, 24 KiB a position in BF16 and less in a quantized `--kv-dtype`, plus 74 MiB of recurrent
 state and 74 MiB for the snapshot of it that the context cache and branched reads take, allocated
-at startup). Requests are admitted
+at startup, and another 74 MiB for a hold, below). The startup line reports the snapshots and holds
+as `snapshots N MiB`; a `--max-concurrency` whose snapshots and holds a device lacks the memory for
+stops at startup and says about how many sequences fit. Qwen4-35B-A3B's take 62 MiB each: on an
+RTX 3090, GSQ-RCO IQ3_S at 64 sequences of 2,048 positions would need 7,897 MiB of them beside
+871 MiB free and stops with `about 33 sequences fit`; 33 start and decode a burst of 33 requests
+together, and 34 stop. Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
 one chunk, or on one GPU a span of up to eight chunks of the prompt (with host or disk experts
 sixteen under `--max-concurrency 1`, where no other prompt waits behind a step; with device
-experts eight, four or two, as the memory left at startup holds), media
+experts eight, four or two, as the memory left at startup beside the snapshots and holds allows), media
 or not (see [Execution](#execution)); while other requests decode, a span is two chunks at most,
 since they wait for the whole step. Before a step, while requests are decoding, they run
 `--decode-rounds-per-prefill` rounds (by default the chunk size over 64, 16 at the default chunk)
@@ -1339,7 +1344,11 @@ the others), the n-gram table as the separate artifact, one run per row:
 - **Prompt spans.** With host or disk experts a prompt longer than a chunk prefills in spans of up
   to eight chunks (sixteen now for one request at a time, below), so a layer's missing experts
   cross the host link once per span rather than once per chunk; the chunk still sets each call's
-  width. The CLI with 1,024-token chunks and MTP drafts
+  width. With experts on the device a prompt takes a span where memory allows: with expert groups,
+  or, where KV streams and the whole span does not fit, a narrower one without them that copies
+  each layer's history to the device once per span. The startup line names the span (`prompt
+  chunks of 1024 tokens in spans of 8192 (N MiB)`, with `, expert groups` where its chunks share
+  expert calls). The CLI with 1,024-token chunks and MTP drafts
   on the 7,680-token needle prompt with Q2_0 disk experts, 16 greedy tokens, this build
   against one that ran disk experts chunk by chunk with the MTP block's experts in the text layers'
   slots, interleaved on the same hosts, two runs each:

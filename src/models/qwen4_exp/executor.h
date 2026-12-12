@@ -191,6 +191,11 @@ struct ExecutorMemory {
     bool streamed_kv            = false;
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
+    // A prompt span's tokens (0 without spans) and its planes' bytes, in workspace_bytes, with
+    // its expert groups' where `span_groups`.
+    std::uint32_t span_tokens = 0;
+    std::uint64_t span_bytes  = 0;
+    bool span_groups          = false;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;
@@ -284,6 +289,11 @@ public:
     [[nodiscard]] std::uint64_t graph_bytes() const;
     // Gives `out` the device buffers snapshot() fills for a sequence, unless it has them.
     void size_snapshot(SequenceSnapshot& out);
+    // The device bytes those buffers take, by device rank.
+    [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
+    // The device bytes of one sequence's own state (recurrent state, indexer keys, KV or its
+    // streamed pool, MTP state), by device rank: what one sequence fewer gives back.
+    [[nodiscard]] std::vector<std::uint64_t> sequence_bytes() const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
 
     // Prompt tokens one forward() may take: prefill_chunk, or with layer-major spans (one stage,

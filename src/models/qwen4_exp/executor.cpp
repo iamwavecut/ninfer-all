@@ -3482,18 +3482,10 @@ struct Executor::Impl {
                     whole += kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
                 }
             });
-            // The snapshot and the hold of every sequence's recurrent state that the Engine sizes
-            // once the executor is in (size_snapshot).
+            // The snapshots and holds of every rank, against the first device's free memory as
+            // `whole` is.
             std::uint64_t snapshots = 0;
-            for (std::size_t i = 0; i < layers.size(); ++i) {
-                each_part(sequences.front(), i,
-                          [&](std::size_t, const LayerPlan&, const LayerState& state) {
-                              for (const auto& [data, bytes] : recurrent_regions(state)) {
-                                  if (data != nullptr) { snapshots += bytes; }
-                              }
-                          });
-            }
-            snapshots *= 2 * sequences.size();
+            for (std::size_t r = 0; r < device.size(); ++r) { snapshots += snapshot_reserve(r); }
             RankBinding bind(device, 0);
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -3501,7 +3493,7 @@ struct Executor::Impl {
                 stream_kv(kDefaultKvResidentPositions);
             }
             if (fit_pool && stream_slots != 0) {
-                fit_stream_pool(free, snapshots + kResidentHeadroom);
+                fit_stream_pool(free, snapshots, kResidentHeadroom);
             }
         }
         each_attention_state([&](LayerState& state, std::size_t rank, std::uint32_t heads) {
@@ -3513,11 +3505,11 @@ struct Executor::Impl {
 
     // A streamed layer's pool with fit_pool: the most positions whose pools, beside the staging
     // copy (allocate_staging), the maps and the widest history span (add_history_span), leave
-    // `keep` of the `free` bytes, where that is more than stream_slots holds. Where the pool of
-    // stream_slots leaves allocate_device_span the room for a span with its expert groups, the
-    // pool leaves that span and its reserve instead, so a larger pool never takes a prompt's
-    // groups. On one device, so one staging copy.
-    void fit_stream_pool(std::uint64_t free, std::uint64_t keep) {
+    // `snapshots` and `headroom` of the `free` bytes, where that is more than stream_slots holds.
+    // Where the pool of stream_slots leaves allocate_device_span the room for a span with its
+    // expert groups beside the snapshots, the pool leaves that span and its reserve instead, so a
+    // larger pool never takes a prompt's groups. On one device, so one staging copy.
+    void fit_stream_pool(std::uint64_t free, std::uint64_t snapshots, std::uint64_t headroom) {
         // cudaMalloc rounds each buffer up to this.
         constexpr std::uint64_t kGranule = 2ULL << 20;
         const auto blocks = static_cast<std::int32_t>(
@@ -3540,18 +3532,19 @@ struct Executor::Impl {
             fixed += kv_plane_bytes(i, kPagedKVPageSize, pages) + kGranule;
         }
         if (slot == 0) { return; }
-        std::uint64_t beside = keep + history_span_bytes();
+        std::uint64_t beside = snapshots + headroom + history_span_bytes();
         const std::uint64_t groups = device_span_bytes();
         const std::uint64_t base   = fixed + slot * std::uint64_t(stream_slots);
-        if (groups != 0 && free > base) {
-            const std::uint64_t left    = free - base;
+        if (groups != 0 && free > base + snapshots) {
+            const std::uint64_t left    = free - base - snapshots;
             const std::uint64_t reserve = std::max<std::uint64_t>(kDeviceSpanReserve, left / 4);
             if (left > reserve && groups <= left - reserve) {
-                // allocate_device_span keeps the larger of kDeviceSpanReserve and a quarter of
-                // what it sees free; the margin covers its buffers' rounding.
+                // allocate_device_span keeps the snapshots and the larger of kDeviceSpanReserve
+                // and a quarter of what it sees free beside them; the margin covers its buffers'
+                // rounding.
                 const std::uint64_t span = std::max<std::uint64_t>(
                     groups + kDeviceSpanReserve, groups + (groups + 2) / 3);
-                beside = std::max(beside, span + 16 * kGranule);
+                beside = std::max(beside, snapshots + span + 16 * kGranule);
             }
         }
         if (free <= beside + fixed) { return; }
@@ -8123,16 +8116,22 @@ struct Executor::Impl {
 
     // Device experts' span, once the caches and the drafter are in: the widest of kSpanChunks,
     // half and a quarter as many chunks whose planes, group planes and expert-call workspace fit
-    // the memory free then, less kDeviceSpanReserve or a quarter of it (for the graphs and what
-    // the Engine allocates later). None fits: no span, and every prompt call runs alone as it did.
-    // Streamed KV copies a layer's whole history to the device once per span, so there a narrower
-    // span gives way to a wider one without groups (add_history_span).
+    // the memory free then, less the Engine's snapshots and holds (snapshot_reserve) and
+    // kDeviceSpanReserve or a quarter of the rest (for the graphs and what else the Engine
+    // allocates later). Without the snapshots, GSQ-RCO IQ3_S at 32 sequences of 2,048 positions
+    // on an RTX 3090 took a 280 MiB span and the snapshots then lacked 15 MiB. None fits: no
+    // span, and every prompt call runs alone as it did. Streamed KV copies a layer's whole history
+    // to the device once per span, so there a narrower span gives way to a wider one without
+    // groups (add_history_span).
     void allocate_device_span() {
         const std::uint32_t planned = planned_span_tokens();
         if (planned == 0 || !device_groups()) { return; }
         RankBinding bind(device, 0);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t snapshots = snapshot_reserve(0);
+        if (free <= snapshots) { return; }
+        free -= snapshots;
         const std::size_t reserve = std::max<std::size_t>(kDeviceSpanReserve, free / 4);
         if (free <= reserve) { return; }
         for (std::uint32_t chunks = span_chunks; chunks >= 2; chunks /= 2) {
@@ -8145,6 +8144,7 @@ struct Executor::Impl {
             if (call > 0) {
                 group_arena = std::make_unique<DeviceArena>(call);
                 memory.ranks[0].workspace_bytes += call;
+                memory.span_bytes += call;
             }
             return;
         }
@@ -8242,6 +8242,9 @@ struct Executor::Impl {
             bytes += span_ids.bytes + span_weights.bytes + span_shared.bytes + span_y.bytes;
         }
         memory.ranks[0].workspace_bytes += bytes;
+        memory.span_tokens = tokens;
+        memory.span_bytes  = bytes;
+        memory.span_groups = group > 0;
     }
 
     // One chunk of a prompt span: `count` tokens of `sequence` from its position `first`, kept from
@@ -11206,6 +11209,61 @@ struct Executor::Impl {
         }
     }
 
+    // What size_snapshot gives a snapshot of sequence 0, by rank.
+    std::vector<std::uint64_t> snapshot_bytes() {
+        std::vector<std::uint64_t> bytes(device.size(), 0);
+        const SequenceState& sequence = sequences.at(0);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
+                for (const auto& [data, size] : recurrent_regions(state)) {
+                    if (data != nullptr) { bytes.at(r) += size; }
+                }
+            });
+        }
+        if (mtp) {
+            bytes.at(model.head_rank()) += sequence.mtp.tail.bytes + sequence.mtp_pending.bytes;
+        }
+        if (drafter) {
+            const auto lane = ring->slot_view(0);
+            bytes.at(model.head_rank()) += (lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers;
+        }
+        return bytes;
+    }
+
+    // What the Engine's snapshot and hold of every sequence take on `rank` (size_snapshot),
+    // which it sizes once the executor is in: room that a span or resident KV sized before them
+    // leaves free. The hold, which only the context cache and structured output take, counts
+    // always.
+    [[nodiscard]] std::uint64_t snapshot_reserve(std::size_t rank) {
+        return 2 * std::uint64_t(sequences.size()) * snapshot_bytes().at(rank);
+    }
+
+    // The device bytes of sequence 0's own state, by rank: its recurrent state, indexer keys, KV
+    // (or streamed pool and map) and MTP state, which a sequence fewer gives back.
+    std::vector<std::uint64_t> sequence_bytes() {
+        std::vector<std::uint64_t> bytes(device.size(), 0);
+        const auto add = [&](std::size_t r, const LayerState& state) {
+            for (const auto& [data, size] : recurrent_regions(state)) {
+                if (data != nullptr) { bytes.at(r) += size; }
+            }
+            bytes.at(r) += state.pooled.bytes + state.map_memory.bytes;
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                bytes.at(r) += state.kv[i].device.bytes + state.pool[i].bytes;
+            }
+        };
+        const SequenceState& sequence = sequences.at(0);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
+                add(r, state);
+            });
+        }
+        if (mtp) {
+            add(model.head_rank(), sequence.mtp);
+            bytes.at(model.head_rank()) += sequence.mtp_pending.bytes;
+        }
+        return bytes;
+    }
+
     void restore(std::uint32_t s, const SequenceSnapshot& from) {
         if (from.layers.size() != state_count()) {
             throw std::invalid_argument("qwen4_exp restore: the snapshot holds no state");
@@ -11623,6 +11681,10 @@ std::uint64_t Executor::graph_bytes() const { return impl_->graph_bytes; }
 void Executor::size_snapshot(SequenceSnapshot& out) {
     impl_->size_snapshot(impl_->sequences.at(0), out);
 }
+
+std::vector<std::uint64_t> Executor::snapshot_bytes() const { return impl_->snapshot_bytes(); }
+
+std::vector<std::uint64_t> Executor::sequence_bytes() const { return impl_->sequence_bytes(); }
 
 void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
     impl_->settle_mtp();
