@@ -27,7 +27,9 @@ attaches Jason Titus's loop adapter, which runs blocks 24-35 a second time a tok
   and the later blocks rank only inside those: once a query sees more than 2,048 blocks they read
   and score only the kept blocks' keys and select among their scores (four consecutive prompt
   positions share one list of the blocks any of them keeps), which gives the selection of scoring
-  every position. The MoE routes each token to 6 of 384 experts
+  every position. Where a decode call's rows leave the card's multiprocessors idle, a row's
+  selection runs in parts of its own CTAs, the last to finish choosing among the parts' best (the
+  same blocks one CTA per row chooses). The MoE routes each token to 6 of 384 experts
   (sqrt-softplus scores, SwiGLU of width 2304 with its gate clamped at 10 and its up projection
   within ±10) beside a shared expert. Blocks 1 and 14 add Engram rows, the 2- to 4-grams ending
   at each position hashed into a table and gated by the stream. A 129,280-token head.
@@ -1049,6 +1051,25 @@ every visible position, and now score only the blocks that block 20 keeps; a cel
   0.4%: scoring the whole context was a small part of a prompt chunk's time.
 - **Decode** after the long prompts rose by 0.3 to 4.2% per run. The short answer never sees more
   than 2,048 blocks, so its difference of -1.1 to +2.0% between the builds is the spread of runs.
+- **Outputs.** Both builds produced the same tokens in every run.
+
+December 12, 2026, one RTX 3090 (RunPod, CUDA 13.4 build), the Coder IQ2_XXS build with experts in
+pinned RAM, `--no-ngram-table`, `--max-context 262144`, greedy, a 195,159-token prompt and its
+159-token summary; one CTA a row (a lab switch) against the selections in parts, a cold run and two
+from the prefix cache:
+
+| selection of a decode row | prefill | decode, cold | decode, cached |
+|---|---:|---:|---:|
+| one CTA | 1,355.6 tok/s | 29.98 tok/s | 35.42, 36.71 tok/s |
+| in parts | 1,355.3 tok/s | 31.23 tok/s | 36.80, 38.36 tok/s |
+
+- **Decode** rose by 3.9 to 4.5%; prefill, whose rows fill the card, did not change.
+- **The selections alone** (the same card, one query): block 20's 2,048 candidate blocks of 25,000
+  (200,000 positions) 102.3 → 70.7 µs, of 125,000 (1,000,000 positions) 474.1 → 122.9 µs; its 512
+  of 200,000 positions 390.1 → 79.9 µs, of 1,000,000 1,640.4 → 132.1 µs; the later blocks' 512 of
+  their 16,384 listed positions 42.0 → 35.8 µs. A row that would split into fewer than three parts
+  stays one CTA: block 20's candidates at 65,536 positions took 47.1 µs in two parts against
+  38.9 µs in one.
 - **Outputs.** Both builds produced the same tokens in every run.
 
 ### Coder build

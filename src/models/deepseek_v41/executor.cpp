@@ -398,7 +398,7 @@ struct Executor::Impl {
     std::uint32_t exact_rows = 0, tail_rows = 0, complete_rows = 0;
     std::vector<std::uint32_t> decoder_from;
     std::vector<std::uint8_t> decoder_behind;
-    DeviceBuffer d_tokens, d_positions, d_sequences;
+    DeviceBuffer d_tokens, d_positions, d_sequences, d_select_done;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
     DeviceBuffer logits_bf16;
@@ -774,6 +774,9 @@ struct Executor::Impl {
         d_tokens    = DeviceBuffer(rows * 4);
         d_positions = DeviceBuffer(rows * 4);
         d_sequences = DeviceBuffer(rows * 4);
+        // A split selection's counters (index_block), zero between its kernels.
+        d_select_done = DeviceBuffer(std::size_t(std::max(sms, 1)) * 4);
+        CUDA_CHECK(cudaMemset(d_select_done.p, 0, std::size_t(std::max(sms, 1)) * 4));
         h_staging   = std::make_unique<PinnedHostBuffer>(3 * rows * 4);
         staged      = std::make_unique<CudaCompletionEvent>(device);
         logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
@@ -2147,6 +2150,8 @@ struct Executor::Impl {
             // indexer
             t * std::size_t(index_heads) * kIndexDim * 4, t * std::size_t(index_heads) * kIndexDim * 2,
             t * std::size_t(index_heads) * 4, scores, maxima,
+            // a split selection's choices (index_block), for the most rows that split
+            sms / 2 > 0 ? select_choice_ints(sms / 2, capacity_rows, capacity_rows) * 4 : 0,
             // a chunk's listed candidate blocks, four rows a group
             (t + 3) * listed * 4, t * 4, partial,
             // a loop visit's u: the query latent's and key/value's, the queries', the groups' and
@@ -2850,6 +2855,22 @@ struct Executor::Impl {
         return std::min((chunk ? 4 : 1) * candidate_keep, blocks);
     }
 
+    // The ints of a split selection's choices (kernels::SelectSplit) for `rows` rows of an index
+    // source: the larger of its top-k's over `columns` and, with `width` (a candidate source's
+    // positions, else 0), its candidate blocks'; 0 where neither splits.
+    [[nodiscard]] std::size_t select_choice_ints(int rows, int columns, int width) const {
+        const int topk_parts = kernels::select_parts(columns, index_topk, rows, sms);
+        const int block_parts =
+            width > 0 && candidate_keep > 0
+                ? kernels::select_parts((width + candidate_block - 1) / candidate_block,
+                                        candidate_keep, rows, sms)
+                : 1;
+        const std::size_t ints =
+            std::max(topk_parts > 1 ? std::size_t(topk_parts) * index_topk : 0,
+                     block_parts > 1 ? std::size_t(block_parts) * candidate_keep : 0);
+        return std::size_t(rows) * ints;
+    }
+
     // An index source: each row's index_topk compressed positions (topk), and at the candidate
     // source the candidate blocks the later index sources keep to. Where the rows see more blocks
     // than they keep (listed_capacity), a later index source scores only the blocks its rows' group
@@ -2883,6 +2904,13 @@ struct Executor::Impl {
             sub = std::max(4, sub / 4 * 4);
         }
         auto* scores = alloc<float>(std::size_t(std::min(sub, t)) * columns);
+        // A split selection's choices and counters, for rows few enough to split (select_parts).
+        const int split_rows = std::min({sub, t, sms / 2});
+        const std::size_t choices =
+            split_rows > 0 ? select_choice_ints(split_rows, columns, p.candidate_source ? width : 0)
+                           : 0;
+        auto* chosen = choices != 0 ? alloc<std::int32_t>(choices) : nullptr;
+        auto* done   = static_cast<unsigned*>(d_select_done.p);
         // The candidate source's block maxima: a row for each row of scores, as many as the blocks
         // of the positions this pass sees (not the whole context's mask).
         const int maxima_stride =
@@ -2938,9 +2966,15 @@ struct Executor::Impl {
             kernels::index_scores(a, stream);
             if (p.candidate_source) {
                 std::uint32_t* mask = candidates + std::int64_t(r0) * candidate_words;
+                const kernels::SelectSplit blocks{
+                    .parts  = chosen != nullptr ? kernels::select_parts(
+                                                      maxima_stride, candidate_keep, n, sms)
+                                                : 1,
+                    .chosen = chosen,
+                    .done   = done};
                 kernels::select_candidates(scores, width, n, pos + r0, p.ratio, candidate_block,
                                            candidate_keep, mask, candidate_words, maxima,
-                                           maxima_stride, stream);
+                                           maxima_stride, stream, blocks);
                 // A decode or verification pass lists its rows' blocks once, for every later
                 // index source.
                 if (!s.chunk && s.candidate_list != nullptr && capacity > 0) {
@@ -2949,8 +2983,12 @@ struct Executor::Impl {
                                              s.candidate_counts + r0, stream);
                 }
             }
+            const kernels::SelectSplit parts{
+                .parts  = chosen != nullptr ? kernels::select_parts(columns, index_topk, n, sms) : 1,
+                .chosen = chosen,
+                .done   = done};
             kernels::select_topk(scores, columns, n, pos + r0, p.ratio, index_topk, rows,
-                                 topk + std::int64_t(r0) * index_topk, stream);
+                                 topk + std::int64_t(r0) * index_topk, stream, parts);
         }
     }
 
