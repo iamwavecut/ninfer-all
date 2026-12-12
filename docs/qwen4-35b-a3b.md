@@ -87,6 +87,21 @@ the recommendation rests on how the authors quantized the models.
 0.0352 with BF16 and with Q8_0 and 0.0375 with IQ4_NL on UD-Q4_K_XL, and 33% more with IQ4_NL on
 UD-Q8_K_XL.
 
+Read from its file through the page cache, the BF16 table runs within 1.7% of the table in RAM.
+UD-IQ4_XS on an RTX 3090 (350 W, driver 595.112.13, EPYC 7763, 2026-12-12), every expert on the GPU,
+INT8 KV, a context of 32,768, the automatic drafting, greedy, one run each: a five-sentence summary
+of 7,767 tokens of WikiText, then a code prompt and a short Russian story (384 tokens). Tok/s:
+
+| BF16 table | Prompt 8K | Its summary | Code | Story |
+|---|---:|---:|---:|---:|
+| in RAM (`--ngram-residency ram`) | 5,028.7 | 253.8 | 290.8 | 231.5 |
+| its file through the page cache (the default; the startup read had filled it) | 4,987.5 | 249.6 | 286.3 | 228.6 |
+| its file, direct I/O (`--ngram-io direct`) | 4,608.2 | 247.2 | 285.6 | 226.9 |
+| its file, direct I/O and an 8 GiB row cache (`--ngram-ram-mib 8192`) | 3,450.0 | 242.3 | 281.0 | 221.2 |
+
+Every configuration wrote the same tokens. The row cache started empty and took the cold prompt 25%
+below direct reads alone; repeated prompts, which it serves, were not measured.
+
 Each model reads any of the three tables
 ([another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape)) and warns at
 startup when it is not the one it names, as with the BF16 table, which no published model names. The
@@ -227,6 +242,17 @@ ISTA-DASLab's GSQ-RCO GGUFs convert with the same command: `--source gguf=` name
 then names, and `--source vision=` Unsloth's `mmproj-BF16.gguf`.
 The Q2_K_XL build was not converted, and IQ3_XXS only as
 [IQ3_XXS Uncensored](#gsq-rco-iq3_xxs-uncensored).
+
+A fine-tune without PLE converts the same way and needs no table: gr0010's
+[Qwen4-35B-A3B-TableFree](https://huggingface.co/gr0010/Qwen4-35B-A3B-TableFree) with `--model` its
+release files, `--components text,mtp --proposal` and `--source gguf=` its
+`wolle-one-checkpoint-Q3_K_XL.gguf` (a 15,060 MiB artifact; the startup line reads `n-gram table
+not used (no PLE layers)`). On an RTX 4090 (450 W, driver 595.112.07, 2026-12-12), INT8 KV, a
+context of 262,144, greedy, 384 tokens, two runs each, the automatic drafting decoded a code prompt
+at 346.3 and 351.1 tok/s, an explanation at 345.9 and 345.7 and a short story at 295.5 and 294.0,
+and the edit of a 3,248-token script ([DFlash2 drafting](#dflash2-drafting)) at 1,054.7, against
+249.7-255.3 without drafts, with the same tokens. A 126,811-token prompt ran at
+9.59k tok/s (10.07k without drafts) and its summary decoded at 296.0 (226.6).
 
 ### From the safetensors checkpoint
 
@@ -1032,6 +1058,18 @@ not established; the release build measured 224.1 and 265.0 on the same host. Th
 more workspace, 20 MiB more CUDA graphs and 0.8 s more graph capture at startup (1.7 s against
 0.9 s).
 
+An RTX 5090 (575 W, its default limit, driver 595.112.13, CUDA 13.4, 2026-12-12) ran the same
+prompts and settings once each:
+
+| Drafting | Copy 2K | Copy script | Edit script | Story | Summary 8K |
+|---|---:|---:|---:|---:|---:|
+| none | 363.3 | 360.8 | 362.3 | 372.4 | 360.6 |
+| MTP, 2 drafts, and lookup 8, 7 drafts | 1,162.2 | 1,237.3 | 1,234.1 | 449.1 | 520.0 |
+| MTP, 2 drafts, and lookup 8, 31 drafts (automatic) | 1,450.1 | 1,589.7 | 1,587.9 | 448.8 | 521.6 |
+
+There 31 lookup drafts copied 1.25-1.29 times as fast as seven, the story and the summary within
+0.3%, and every text and log-probability equaled decoding without drafts.
+
 On the script copy a round of 32 columns took 3.4 times the GPU time of a round of 8 and committed
 3.7 times the tokens (nsys on this card, 1,500 tokens: 51 rounds of 46.9 ms of kernels against 191
 rounds of 13.9 ms). Every kernel's time grows with the columns: the routed experts' products take
@@ -1687,6 +1725,32 @@ fast as the block on the RTX 5090 and 0.999-1.20 times on the RTX 3090 with UD-I
 0.99 and 0.93 times. The [prompt-length](#prompt-length) runs put four DFlash2 drafts behind the
 block from 3,965 to 65,130 tokens with device experts on all four cards, so the engine keeps the
 block without `--spec`.
+
+With the MTP block of 2026-12-07 the comparison holds on agent-like and long prompts. GSQ-RCO IQ3_S
+(which carries the Q8_0 drafter), the BF16 table in RAM, INT8 KV and a context of 262,144 on an RTX
+4090 (450 W, driver 595.112.07) and an RTX 5090 (575 W, driver 595.112.13), 2026-12-12, greedy,
+thinking off: a code prompt, an explanation and a short Russian story (384 tokens, two runs), the
+edit of a 3,248-token script that renames three identifiers (3,205 tokens) and a five-sentence
+summary of 126,811 tokens of WikiText, cold and then from the context cache. Tok/s:
+
+| Card | Drafts | Code | Explanation | Story | Script edit | Summary 127K |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 4090 | none | 267.3, 268.2 | 268.5, 268.5 | 268.4, 268.4 | 262.4 | 239.7, 239.6 |
+| | automatic (MTP, 2 drafts, and lookup) | 391.0, 384.4 | 363.0, 366.8 | 322.2, 323.8 | 1,059.8 | 323.9, 325.0 |
+| | DFlash2, 4, floor 0.7 | 492.8, 508.3 | 372.9, 373.1 | 256.5, 257.5 | 526.9 | 290.4, 284.4 |
+| | DFlash2, 4, floor 0.7, and lookup 8 | 417.7, 365.4 | 371.4, 373.1 | 257.0, 255.7 | 884.4 | 287.6, 288.2 |
+| RTX 5090 | none | 337.4, 381.1 | 330.8, 381.6 | 339.8, 381.0 | 370.5 | 331.0, 336.9 |
+| | automatic (MTP, 2 drafts, and lookup) | 519.6, 503.0 | 519.2, 523.1 | 471.6, 468.9 | 1,353.8 | 493.3, 490.1 |
+| | DFlash2, 4, floor 0.7 | 723.2, 530.8 | 545.9, 554.3 | 362.0, 362.9 | 790.3 | 406.4, 414.1 |
+| | DFlash2, 4, floor 0.7, and lookup 8 | 545.0, 492.5 | 541.8, 553.8 | 359.6, 356.6 | 1,377.1 | 398.2, 397.9 |
+
+Against the automatic drafting, DFlash2 decoded code 1.29 (RTX 4090) and 1.23 (RTX 5090) times as
+fast on average and explanations 1.02 and 1.06 times, but the story 0.80 and 0.77 times, the script
+edit 0.50 and 0.58 times and the long summary 0.89 and 0.83 times. Its lookup brought the edit back
+to 0.83 and 1.02 times and took code down to 0.78 and 0.83 of DFlash2 alone. Every run wrote the
+tokens of decoding without drafts on its card. The first three runs without drafts on the RTX 5090,
+the first requests after its start, decoded 11-13% slower than the second three, for a reason not
+established.
 
 A drafter layer's projections that read the same input run as one call, the GGUF ones in shared
 launches of the vector kernel, and the candidate selector keeps each column's best tokens in
