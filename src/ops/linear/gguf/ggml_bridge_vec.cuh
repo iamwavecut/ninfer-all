@@ -928,8 +928,12 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // slice 32 full + i % rem, which lane i % 32 computes and hands to lane i % rem, the lane that
 // reads that slice in the plain loop, after its whole 32s. A lane's sum adds the same products in
 // the same order, so every row's sum keeps its bits.
+// Wide: the product has p.columns columns, more than T; a warp takes its rows' columns T at a time,
+// each group as a launch of T columns takes it (the last group's missing columns read the last
+// column and store nothing), so every column keeps the bits of a call of up to T columns and the
+// weight rows come from memory once.
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative, int Rows = 2,
-          class D = Decoder<type>>
+          class D = Decoder<type>, bool Wide = false>
 __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks,
                                          const std::uint32_t* table) {
     constexpr int kPerBlock = D::kBlockElems / 32;
@@ -954,6 +958,8 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
                 rowb[r] = p.weight + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes;
             }
         }
+        const int width = Wide ? p.columns : T;
+        for (int col0 = 0; col0 < width; col0 += T) {
         float acc[kRows][T];
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
@@ -964,10 +970,11 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
         const auto activations = [&](int s, int (&a)[T][8], float (&d)[T], float (&sum)[T]) {
 #pragma unroll
             for (int j = 0; j < T; ++j) {
-                const float2 ds = __half22float2(p.ds[std::int64_t(j) * slices + s]);
+                const std::int64_t c = Wide ? min(col0 + j, width - 1) : j;
+                const float2 ds = __half22float2(p.ds[c * slices + s]);
                 d[j]            = ds.x;
                 sum[j]          = ds.y;
-                const auto* q   = reinterpret_cast<const int4*>(p.qs + std::int64_t(j) * k + 32 * s);
+                const auto* q   = reinterpret_cast<const int4*>(p.qs + c * k + 32 * s);
                 const int4 v0 = q[0], v1 = q[1];
                 a[j][0] = v0.x; a[j][1] = v0.y; a[j][2] = v0.z; a[j][3] = v0.w;
                 a[j][4] = v1.x; a[j][5] = v1.y; a[j][6] = v1.z; a[j][7] = v1.w;
@@ -1043,16 +1050,26 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
         if (lane == 0) {
             if constexpr (Fused) {
 #pragma unroll
-                for (int j = 0; j < T; ++j) { vec_store(p.out, row0, j, vec_gate(acc[0][j], p.out.activation) * acc[1][j]); }
+                for (int j = 0; j < T; ++j) {
+                    if (!Wide || col0 + j < width) {
+                        vec_store(p.out, row0, col0 + j,
+                                  vec_gate(acc[0][j], p.out.activation) * acc[1][j]);
+                    }
+                }
             } else {
 #pragma unroll
                 for (int r = 0; r < kRows; ++r) {
                     if (row0 + r < p.rows) {
 #pragma unroll
-                        for (int j = 0; j < T; ++j) { vec_store(p.out, row0 + r, j, acc[r][j]); }
+                        for (int j = 0; j < T; ++j) {
+                            if (!Wide || col0 + j < width) {
+                                vec_store(p.out, row0 + r, col0 + j, acc[r][j]);
+                            }
+                        }
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1082,7 +1099,7 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>>
+          class D = Decoder<type>, bool Wide = false>
 __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
     if (p.prefetch) { prefetch_first_rows<Fused, Rows>(p, int(blockIdx.x)); }
     ninfer::pdl::arch_enter();
@@ -1093,12 +1110,12 @@ __launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
         for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
-    vec_rows<type, T, Fused, KS, Cooperative, Rows, D>(p, blockIdx.x, gridDim.x, table);
+    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide>(p, blockIdx.x, gridDim.x, table);
 }
 
 // Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
 // [p.first[j], p.first[j + 1]) take product j's rows as kernel() takes a product's.
-template <ggml_type type, int T, int KS, bool Cooperative, int Rows>
+template <ggml_type type, int T, int KS, bool Cooperative, int Rows, bool Wide = false>
 __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     using D              = Decoder<type>;
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1126,16 +1143,18 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
     }
     if (job.prefetch) { prefetch_first_rows<false, Rows>(job, b - first); }
     ninfer::pdl::arch_enter();
-    vec_rows<type, T, false, KS, Cooperative, Rows>(job, b - first, last - first, table);
+    vec_rows<type, T, false, KS, Cooperative, Rows, Decoder<type>, Wide>(job, b - first,
+                                                                        last - first, table);
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>>
+          class D = Decoder<type>, bool Wide = false>
 void launch(const VecArgs& args, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D>, kVecWarps * 32, 0),
+                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide>, kVecWarps * 32,
+                  0),
               "vector occupancy");
         return std::max(blocks, 1);
     }();
@@ -1145,7 +1164,7 @@ void launch(const VecArgs& args, cudaStream_t stream) {
     VecArgs a           = args;
     a.prefetch          = prefetch_dependent(stream);
     ninfer::pdl::launch_arch(blocks, kVecWarps * 32, 0, stream,
-                             kernel<type, T, Fused, KS, Cooperative, Rows, D>, a);
+                             kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide>, a);
     check(cudaGetLastError(), "vector product launch");
 }
 
@@ -1164,26 +1183,27 @@ inline bool static_k(int k) {
     }
 }
 
-template <int T, int K>
+template <int T, int K, bool Wide = false>
 bool launch_q8_projection(const VecArgs& args, std::string_view schedule, cudaStream_t stream) {
     if (schedule == "static_k") {
-        launch<GGML_TYPE_Q8_0, T, false, K>(args, stream);
+        launch<GGML_TYPE_Q8_0, T, false, K, false, 2, Decoder<GGML_TYPE_Q8_0>, Wide>(args, stream);
     } else if (schedule == "aligned_r2") {
-        launch<GGML_TYPE_Q8_0, T, false, K, false, 2, AlignedQ8>(args, stream);
+        launch<GGML_TYPE_Q8_0, T, false, K, false, 2, AlignedQ8, Wide>(args, stream);
     } else if (schedule == "aligned_r4") {
-        launch<GGML_TYPE_Q8_0, T, false, K, false, 4, AlignedQ8>(args, stream);
+        launch<GGML_TYPE_Q8_0, T, false, K, false, 4, AlignedQ8, Wide>(args, stream);
     } else {
         return false;
     }
     return true;
 }
 
-template <ggml_type type, int T, bool Fused, bool Cooperative = false>
+template <ggml_type type, int T, bool Fused, bool Cooperative = false, bool Wide = false>
 void launch_k(const VecArgs& args, cudaStream_t stream) {
+    using D = Decoder<type>;
     if constexpr (!Fused && T >= 3 && type == GGML_TYPE_Q5_K) {
         if (args.k == 2048 && args.rows == 12288 &&
             device_route_schedule("gguf_projection/q5_k/12288x2048", T) == "static_k") {
-            return launch<type, T, false, 2048, Cooperative>(args, stream);
+            return launch<type, T, false, 2048, Cooperative, 2, D, Wide>(args, stream);
         }
     }
     if constexpr (!Fused && T >= 3 && type == GGML_TYPE_Q8_0) {
@@ -1193,16 +1213,16 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
             if (route.empty()) { break; }
             switch (args.k) {
             case 2048:
-                if (launch_q8_projection<T, 2048>(args, route, stream)) { return; }
+                if (launch_q8_projection<T, 2048, Wide>(args, route, stream)) { return; }
                 break;
             case 4096:
-                if (launch_q8_projection<T, 4096>(args, route, stream)) { return; }
+                if (launch_q8_projection<T, 4096, Wide>(args, route, stream)) { return; }
                 break;
             case 6144:
-                if (launch_q8_projection<T, 6144>(args, route, stream)) { return; }
+                if (launch_q8_projection<T, 6144, Wide>(args, route, stream)) { return; }
                 break;
             case 10240:
-                if (launch_q8_projection<T, 10240>(args, route, stream)) { return; }
+                if (launch_q8_projection<T, 10240, Wide>(args, route, stream)) { return; }
                 break;
             }
             break;
@@ -1210,14 +1230,14 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
     }
     if constexpr (kVecStaticK<type>) {
         switch (static_k(args.k) ? args.k : 0) {
-        case 5120: return launch<type, T, Fused, 5120, Cooperative>(args, stream);
-        case 6144: return launch<type, T, Fused, 6144, Cooperative>(args, stream);
-        case 10240: return launch<type, T, Fused, 10240, Cooperative>(args, stream);
-        case 17408: return launch<type, T, Fused, 17408, Cooperative>(args, stream);
+        case 5120: return launch<type, T, Fused, 5120, Cooperative, 2, D, Wide>(args, stream);
+        case 6144: return launch<type, T, Fused, 6144, Cooperative, 2, D, Wide>(args, stream);
+        case 10240: return launch<type, T, Fused, 10240, Cooperative, 2, D, Wide>(args, stream);
+        case 17408: return launch<type, T, Fused, 17408, Cooperative, 2, D, Wide>(args, stream);
         default: break;
         }
     }
-    launch<type, T, Fused, 0, Cooperative>(args, stream);
+    launch<type, T, Fused, 0, Cooperative, 2, D, Wide>(args, stream);
 }
 
 template <ggml_type type, bool Fused, bool Cooperative = false>
@@ -1233,7 +1253,12 @@ void launch_columns(const VecArgs& args, int columns, cudaStream_t stream) {
     case 8: return launch_k<type, 8, Fused, Cooperative>(args, stream);
     default: break;
     }
-    throw std::invalid_argument("gguf vector product: columns must be 1..8");
+    if (columns > 8 && columns <= kWideVectorColumns) {
+        VecArgs wide = args;
+        wide.columns = columns;
+        return launch_k<type, 8, Fused, Cooperative, true>(wide, stream);
+    }
+    throw std::invalid_argument("gguf vector product: columns must be 1..64");
 }
 
 // Blocks per SM that one launch of several products may hold. More of them at once stream slower:
@@ -1246,12 +1271,12 @@ inline constexpr int kVecJobsBlocksPerSm = 10;
 
 // One launch of products [begin, end) of `args`, each warp `Rows` rows: past the resident blocks
 // each keeps its share of them, at least one block.
-template <ggml_type type, int T, int KS, bool Cooperative, int Rows>
+template <ggml_type type, int T, int KS, bool Cooperative, int Rows, bool Wide = false>
 void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, jobs_kernel<type, T, KS, Cooperative, Rows>, kVecWarps * 32, 0),
+                  &blocks, jobs_kernel<type, T, KS, Cooperative, Rows, Wide>, kVecWarps * 32, 0),
               "vector occupancy");
         return std::max(blocks, 1);
     }();
@@ -1274,7 +1299,7 @@ void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t str
         part.first[i + 1] = part.first[i] + blocks;
     }
     ninfer::pdl::launch_arch(part.first[part.count], kVecWarps * 32, 0, stream,
-                             jobs_kernel<type, T, KS, Cooperative, Rows>, part);
+                             jobs_kernel<type, T, KS, Cooperative, Rows, Wide>, part);
     check(cudaGetLastError(), "vector products launch");
 }
 
@@ -1284,7 +1309,7 @@ void jobs_launch_range(const VecJobs& args, int begin, int end, cudaStream_t str
 // launches: products that share a launch ran faster than apart, and four rows a little slower than
 // two (Qwen4-35B-A3B's automatic MTP, Q5_K q/k/v beside z: on an RTX 3090 grouped, on an RTX 5090
 // grouped already). Every row's sum keeps its bits at any count.
-template <ggml_type type, int T, int KS, bool Cooperative>
+template <ggml_type type, int T, int KS, bool Cooperative, bool Wide = false>
 void jobs_launch(const VecJobs& args, cudaStream_t stream) {
     const int budget = kVecJobsBlocksPerSm * device_facts().sm_count;
     // The end of the launch from `begin` at `rows` rows a warp.
@@ -1308,7 +1333,7 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
     };
     for (int begin = 0; begin < args.count;) {
         const int end = group_end(begin, 2);
-        if constexpr (T == 3) {
+        if constexpr (T == 3 && !Wide) {
             const int wide = end < args.count ? group_end(begin, 4) : end;
             if (wide > end && launches(wide) < launches(end)) {
                 jobs_launch_range<type, T, KS, Cooperative, 4>(args, begin, wide, stream);
@@ -1317,9 +1342,9 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
             }
         }
         if (end - begin == 1) {
-            launch<type, T, false, KS, Cooperative>(args.job[begin], stream);
+            launch<type, T, false, KS, Cooperative, 2, Decoder<type>, Wide>(args.job[begin], stream);
         } else {
-            jobs_launch_range<type, T, KS, Cooperative, 2>(args, begin, end, stream);
+            jobs_launch_range<type, T, KS, Cooperative, 2, Wide>(args, begin, end, stream);
         }
         begin = end;
     }
@@ -1327,22 +1352,22 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
 
 // A static K (the 27B text matrices') keeps the unrolled kernel: the 5120-wide inputs, which feed
 // several products of a layer, share launches as a runtime K does; the others launch per product.
-template <ggml_type type, int T, bool Cooperative>
+template <ggml_type type, int T, bool Cooperative, bool Wide = false>
 void jobs_k(const VecJobs& args, cudaStream_t stream) {
     if constexpr (kVecStaticK<type>) {
         switch (static_k(args.job[0].k) ? args.job[0].k : 0) {
-        case 5120: return jobs_launch<type, T, 5120, Cooperative>(args, stream);
+        case 5120: return jobs_launch<type, T, 5120, Cooperative, Wide>(args, stream);
         case 6144:
         case 10240:
         case 17408:
             for (int i = 0; i < args.count; ++i) {
-                launch_k<type, T, false, Cooperative>(args.job[i], stream);
+                launch_k<type, T, false, Cooperative, Wide>(args.job[i], stream);
             }
             return;
         default: break;
         }
     }
-    jobs_launch<type, T, 0, Cooperative>(args, stream);
+    jobs_launch<type, T, 0, Cooperative, Wide>(args, stream);
 }
 
 template <ggml_type type, bool Cooperative>
@@ -1358,7 +1383,12 @@ void jobs_columns(const VecJobs& args, int columns, cudaStream_t stream) {
     case 8: return jobs_k<type, 8, Cooperative>(args, stream);
     default: break;
     }
-    throw std::invalid_argument("gguf vector product: columns must be 1..8");
+    if (columns > 8 && columns <= kWideVectorColumns) {
+        VecJobs wide = args;
+        for (int i = 0; i < wide.count; ++i) { wide.job[i].columns = columns; }
+        return jobs_k<type, 8, Cooperative, true>(wide, stream);
+    }
+    throw std::invalid_argument("gguf vector product: columns must be 1..64");
 }
 
 
@@ -3089,7 +3119,9 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
-        if (vec::cooperative_loads<type>(columns)) { return launch.template operator()<true>(); }
+        if (vec::cooperative_loads<type>(std::min(columns, 8))) {
+            return launch.template operator()<true>();
+        }
     }
     launch.template operator()<false>();
 }

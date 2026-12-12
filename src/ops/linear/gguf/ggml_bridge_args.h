@@ -21,6 +21,11 @@ enum class Epilogue : int {
     GateProduct, // out = act(gate) * y, gate read from a float plane
 };
 
+// The most columns of the vector kernel's wide form (every type but PTQ1_0): past eight
+// (kMaxVectorColumns), each warp takes its rows' columns eight at a time, every column with the
+// bits of a call of up to eight columns, the weight read once.
+inline constexpr int kWideVectorColumns = 64;
+
 // The activation a gated product applies to its gate: SiLU (SwiGLU) or tanh-approximated GELU
 // (GeGLU, Gemma 4).
 enum class GateActivation : int {

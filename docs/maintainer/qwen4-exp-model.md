@@ -16,7 +16,7 @@
      transcription and its pitfalls list.
   Where they disagree this document says so and follows (1).
 - **Abbreviations:** `H` = 2560 hidden, `HC` = 4 streams, `R` = the residual stack `(HC, H)`, `LR` = 320, `E` = 512
-  experts, `K` = 10 routed per token, `I` = 640 expert width, `T` = tokens in a step (1 decode, ≤ 16 verify, chunk
+  experts, `K` = 10 routed per token, `I` = 640 expert width, `T` = tokens in a step (1 decode, ≤ 32 verify, chunk
   for prefill).
 
 ## Implementation status

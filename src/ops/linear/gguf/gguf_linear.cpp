@@ -247,7 +247,22 @@ bool transposed(const Weight& w, std::int32_t t) {
     return gguf::vector_activation_transposed(gguf_type(w.qtype), t);
 }
 
+thread_local bool columns_alone = false;
+
+// Whether a call of `t` columns of these types takes the vector kernel's wide form.
+bool wide_vector(std::int32_t t, std::int32_t vector, auto&& types) {
+    if (!columns_alone || t <= vector || t > gguf::kWideVectorColumns) { return false; }
+    for (const QType q : types) {
+        if (q == QType::GGUF_PTQ1_0) { return false; }
+    }
+    return true;
+}
+
 } // namespace
+
+GgufColumnsAlone::GgufColumnsAlone(bool on) : previous_(columns_alone) { columns_alone = on; }
+GgufColumnsAlone::~GgufColumnsAlone() { columns_alone = previous_; }
+bool gguf_columns_alone() { return columns_alone; }
 
 gguf::GgmlType gguf_type(QType format) {
     switch (format) {
@@ -325,8 +340,10 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     for (const GgufShape& shape : shapes) {
         vector = std::min(vector, gguf::vector_columns(gguf_type(shape.qtype)));
     }
-    if (min_tokens <= vector) {
-        const std::int32_t t = std::min(max_tokens, vector);
+    // A scope of GgufColumnsAlone takes up to gguf::kWideVectorColumns columns on the vector
+    // kernel.
+    if (min_tokens <= gguf::kWideVectorColumns) {
+        const std::int32_t t = std::min(max_tokens, std::max(vector, gguf::kWideVectorColumns));
         WorkspaceLayoutBuilder layout;
         for (std::size_t i = 0; i < activations; ++i) {
             (void)layout.alloc_bytes(gguf::vector_activation_bytes(k, t));
@@ -449,13 +466,16 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     const std::int32_t t = x.ne[1];
     const auto* xb       = static_cast<const __nv_bfloat16*>(x.data);
     auto scope           = workspace.scope();
+    std::vector<QType> types;
+    for (const auto& p : products) { types.push_back(p.weight->qtype); }
+    const bool wide = wide_vector(t, vector_columns(products), types);
 
-    if (current_device_volta() && detail::sm70::takes(t)) {
+    if (!wide && current_device_volta() && detail::sm70::takes(t)) {
         sm70_project(x, products, workspace, stream);
         return;
     }
 
-    if (t <= vector_columns(products)) {
+    if (t <= vector_columns(products) || wide) {
         struct Activation {
             const std::int32_t* columns;
             bool transposed;
@@ -630,7 +650,9 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     Weight up_rows;
     if (up == nullptr) {
         if (gate.n != 2 * rows) { throw std::invalid_argument("gguf swiglu: parent is not [gate; up]"); }
-        if (t <= gguf::vector_columns(gguf_type(gate.qtype))) {
+        const QType type[] = {gate.qtype};
+        if (t <= gguf::vector_columns(gguf_type(gate.qtype)) ||
+            wide_vector(t, gguf::vector_columns(gguf_type(gate.qtype)), type)) {
             const void* vector_input = quantized_x;
             if (vector_input == nullptr || gate.input_columns != nullptr) {
                 void* own = workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;

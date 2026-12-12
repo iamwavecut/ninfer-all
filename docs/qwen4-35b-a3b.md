@@ -339,8 +339,8 @@ The smaller tables are for machines short of disk space, and IQ4_NL is not for t
 
 Serving one request at a time on one GPU with every expert, the engine drafts with the MTP block,
 two tokens a round, each round ending at the first draft at or below probability 0.5, and where
-the last eight tokens appeared earlier in the sequence it verifies up to seven tokens of what
-followed them instead ([Context lookup](#context-lookup)); with host
+the last eight tokens appeared earlier in the sequence it verifies up to 31 tokens of what
+followed them instead, seven with host experts ([Context lookup](#context-lookup)); with host
 experts it drafts three tokens a round, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
@@ -945,11 +945,11 @@ automatic two-draft, 0.5-floor setting on the 4090 measured 331.9 and 334.0 toke
 
 Without `--spec`, a request served alone on one device (`--max-concurrency 1`) drafts with the MTP
 block and a context lookup (`--lookup-ngram 8`), with device or host experts: where its last eight
-tokens appeared earlier in the sequence, the round verifies up to seven tokens of what followed
-them (`--lookup-draft-tokens 7`) in place of the MTP block's drafts (two with device experts,
-three with host experts). Copying text from the prompt then commits several tokens a round;
-elsewhere the lookup rarely proposes. `--spec mtp` drafts without the lookup unless
-`--lookup-ngram` is given.
+tokens appeared earlier in the sequence, the round verifies up to 31 tokens of what followed them
+with device-resident GGUF experts and up to seven elsewhere (`--lookup-draft-tokens`, which sets
+the width explicitly) in place of the MTP block's drafts (two with device experts, three with host
+experts). Copying text from the prompt then commits several tokens a round; elsewhere the lookup
+rarely proposes. `--spec mtp` drafts without the lookup unless `--lookup-ngram` is given.
 
 Another RTX 3090 (350 W, its default limit, PCIe 4.0 x16, driver 595.91.07, EPYC 7502, CUDA 13.4.3,
 the build for `75;80;86;89;120a`, 2026-12-05), UD-IQ4_XS with the IQ4_NL table held in RAM
@@ -974,12 +974,52 @@ the 2K text with "Repeat the text above word for word" (400), and six short prom
 The lookup of eight tokens copied 1.86 times as fast as MTP alone and decoded the other prompts
 within 0.8% of it (MTP alone varied by up to 0.7% between its two runs). Shorter matches proposed
 more text the answer did not repeat, which cost up to 13% on the 8K summary. Every text with seven
-lookup drafts or fewer equals decoding without drafts. A verification of more than eight tokens
-runs other GGUF kernels than plain decoding's (the decode kernels take at most eight columns),
-whose sums can round differently: fifteen lookup drafts changed the text on 9 of 11 prompts and
-decoded no faster, as MTP chains of eight and fifteen drafts without a floor changed the text
-where seven did not. `--lookup-draft-tokens` takes up to 15 on this family. With a DFlash2 drafter,
-the target can verify one anchor and 15 lookup tokens while the drafter proposes at most seven.
+lookup drafts or fewer equals decoding without drafts. These runs predate the wide verifications
+below: a verification of more than eight tokens ran other GGUF kernels than plain decoding's (the
+decode kernels take at most eight columns), whose sums can round differently, and fifteen lookup
+drafts changed the text on 9 of 11 prompts and decoded no faster, as MTP chains of eight and
+fifteen drafts without a floor changed the text where seven did not. That still holds with host
+experts, several requests at once, several devices or a loop adapter, where
+`--lookup-draft-tokens` takes up to 15. With a DFlash2 drafter, the target can verify one anchor
+and 15 lookup tokens while the drafter proposes at most seven.
+
+#### Wide verifications
+
+One request on one device with device-resident GGUF experts and no loop adapter verifies up to 32
+tokens with decoding's bits: the mixture of experts, its router, the hyper-connections and the
+sparse attention take the columns in groups of eight on the kernels a decode step runs, and the GGUF
+projections run every column with the vector kernel's arithmetic, so each column of a round equals
+the decode step at its position. The lookup there proposes up to 31 tokens by default.
+
+An RTX 3090 (350 W, its default limit, PCIe 4.0 x16, driver 595.112.13, EPYC 7763, CUDA 13.4,
+2026-12-12), UD-IQ4_XS with the IQ4_NL table in RAM, INT8 KV, a context of 32,768, greedy, thinking
+off, log-probabilities on: a copy of 2,019 tokens of WikiText ("Repeat the text above word for
+word", 400 tokens), a 3,218-token Python script repeated exactly (1,500) and repeated with every
+"request" replaced by "query" (1,500), a 400-word story (400) and a five-sentence summary of 7,767
+tokens of WikiText (206). Decode tok/s, the range of two or three runs where given:
+
+| Drafting | Copy 2K | Copy script | Edit script | Story | Summary 8K |
+|---|---:|---:|---:|---:|---:|
+| none | 166.0-169.0 | 155.7-168.3 | 166.5-166.7 | 166.7-170.6 | 157.5-167.1 |
+| MTP, 2 drafts, and lookup 8, 7 drafts | 583.3-586.6 | 602.1-604.2 | 600.6-603.8 | 208.1-222.4 | 227.8-266.1 |
+| MTP, 2 drafts, and lookup 8, 15 drafts | 624.4 | 646.7 | 647.2 | 223.7 | 266.8 |
+| MTP, 2 drafts, and lookup 8, 31 drafts (automatic) | 642.5-647.1 | 669.8-673.3 | 669.0-673.5 | 222.9-224.3 | 266.3-268.0 |
+| the same with the KV of 4,096 positions resident | 645.7-648.2 | 670.0-671.5 | 673.0-673.2 | 224.2 | 267.5-267.6 |
+| MTP, 12 drafts | 415.4 | 393.1 | 378.0 | 77.8 | 122.9 |
+
+Every text and every token's log-probability equal decoding without drafts, twelve MTP drafts and
+the streamed KV included. Thirty-one lookup drafts copied 1.10-1.12 times as fast as seven, and
+decoded the story and the summary within 0.5% of seven in the same run. One run of seven drafts
+decoded the story and the summary 7% and 14% slower than the other (208.1 and 227.8), for a reason
+not established; the release build measured 224.1 and 265.0 on the same host. The width takes 21 MiB
+more workspace, 20 MiB more CUDA graphs and 0.8 s more graph capture at startup (1.7 s against
+0.9 s).
+
+On the script copy a round of 32 columns took 3.4 times the GPU time of a round of 8 and committed
+3.7 times the tokens (nsys on this card, 1,500 tokens: 51 rounds of 46.9 ms of kernels against 191
+rounds of 13.9 ms). Every kernel's time grows with the columns: the routed experts' products take
+22.5 ms of the wide round, the hyper-connections 7.3 ms, the GGUF projections and the output head
+most of the rest.
 
 With host experts (`--expert-residency host`, the CPU computing a share of the cache's misses) on
 the same card and prompts, the automatic three-draft MTP decoded the copy at 243.3-245.4 tok/s and

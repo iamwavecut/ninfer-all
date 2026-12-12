@@ -43,6 +43,12 @@
 
 namespace ninfer::models::qwen4_exp {
 
+// The most drafts a context lookup proposes a round (ExecutorOptions::lookup_tokens): a
+// verification of 32 columns, the widest the convolution's small-T kernel takes. More than 15 need
+// one sequence of device-resident GGUF experts on one device, where every column of the wider
+// verification keeps a decode step's bits.
+inline constexpr std::uint32_t kMaxLookupDrafts = 31;
+
 struct ExecutorOptions {
     std::uint32_t max_context = 32768;
     // Tokens per forward call: a prompt is fed in calls of at most this many.
@@ -70,9 +76,10 @@ struct ExecutorOptions {
     static constexpr std::uint64_t kAutoExpertCache = ~std::uint64_t{0};
     std::uint64_t expert_cache_bytes                = kAutoExpertCache;
     HybridExpertOptions hybrid_experts;
-    // Decode steps (one token), verifications of up to eight tokens and draft chains of a single
-    // sequence of device- and host-resident experts replay CUDA Graphs, a graph per segment of
-    // consecutive layers on one device, which the sequences share.
+    // Decode steps (one token), verifications of up to eight tokens (and a context lookup's widest
+    // round past fifteen drafts) and draft chains of a single sequence of device- and host-resident
+    // experts replay CUDA Graphs, a graph per segment of consecutive layers on one device, which
+    // the sequences share.
     bool cuda_graphs = true;
     // A model loaded with its Vision tower: the most merged tokens of the media one prompt encodes
     // (those past the prefix it resumes from), which sizes the encoder's workspace and the
@@ -101,10 +108,14 @@ struct ExecutorOptions {
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
     std::uint32_t draft_tokens = 0;
-    // The most drafts a context lookup proposes a round (0..15, with draft_tokens): a
-    // verification checks up to the wider of the two, while the drafter's rounds keep
-    // draft_tokens.
+    // The most drafts a context lookup proposes a round (0..kMaxLookupDrafts, with draft_tokens;
+    // more than 15 where wide verifications keep decode bits): a verification checks up to the
+    // wider of the two, while the drafter's rounds keep draft_tokens.
     std::uint32_t lookup_tokens = 0;
+    // lookup_tokens is the automatic width: the executor widens it to kMaxLookupDrafts where a
+    // verification of that many columns keeps every column's decode bits (one sequence on one
+    // device, device-resident GGUF experts, no loop adapter); options() reports the width chosen.
+    bool widen_lookup = false;
     // The drafts come from the DFlash2 drafter the model was loaded with (one masked block over
     // a context ring of the target's features) instead of the MTP block.
     bool dflash2 = false;

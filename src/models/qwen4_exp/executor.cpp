@@ -164,9 +164,37 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
     return bytes;
 }
 
-// out (BF16 [p.rows, T]) <- the projection of x (BF16 [p.k, T]).
+[[nodiscard]] bool gguf_projection(const Projection& p);
+
+// The most columns of one call of a projection that is not all GGUF which give every column the
+// bits of a call of that column alone (ops::linear_columns_alone), at most kVectorTokens.
+[[nodiscard]] std::int32_t alone_columns(const Projection& p) {
+    for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
+        if (std::all_of(p.pieces.begin(), p.pieces.end(), [&](const Projection::Piece& piece) {
+                return ops::linear_columns_alone(piece.weight.weight, n);
+            })) {
+            return n;
+        }
+    }
+    return 1;
+}
+
+// out (BF16 [p.rows, T]) <- the projection of x (BF16 [p.k, T]). In an exact wide verification
+// (ops::detail::GgufColumnsAlone), where a GGUF projection's columns keep a decode step's bits at
+// any width, a projection of another format takes calls of alone_columns.
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream) {
+    const std::int32_t t = x.ne[1];
+    if (t > kVectorTokens && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
+        const std::int32_t step = alone_columns(p);
+        for (std::int32_t c = 0; c < t; c += step) {
+            const std::int32_t n = std::min(step, t - c);
+            const Tensor xc = x.slice(1, c, n);
+            Tensor oc       = out.slice(1, c, n);
+            project(p, xc, oc, workspace, stream);
+        }
+        return;
+    }
     if (p.pieces.size() == 1) {
         ops::linear(x, p.pieces.front().weight.weight, out, p.pieces.front().weight.policy,
                     workspace, stream);
@@ -1142,7 +1170,7 @@ struct Executor::Impl {
     // early. The warm-up captures every shape the options allow, and the device memory they took
     // on the rank that gave the most.
     PassGraphs decode_graphs;
-    std::array<PassGraphs, 17> verify_graphs;
+    std::array<PassGraphs, kMaxLookupDrafts + 2> verify_graphs;
     // Verifications of several sequences at one width, by the sequences and the width.
     std::map<std::pair<std::size_t, std::int32_t>, PassGraphs> batch_verify_graphs;
     // Executor::batch_widths by batch size (plan_batch_widths).
@@ -1188,6 +1216,11 @@ struct Executor::Impl {
     std::uint32_t active_verify_width = 0;
     std::int32_t domain        = 0;
     bool verifying             = false;
+    // Whether a verification of more than kVectorTokens columns of one sequence can give every
+    // column a decode step's bits (wide_columns_exact), which context lookups of more than 15
+    // drafts need; and whether the pass under way is one (verify).
+    bool wide_exact_ready      = false;
+    bool exact_wide            = false;
     // The pool slot of each column of the pass under way (gdn_recurrences).
     std::vector<std::int32_t> pass_slots;
     // A pass of `forward`: a prompt chunk, whose tensor-parallel exchanges take the prompt
@@ -1561,8 +1594,10 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp: drafts need a model loaded with its MTP "
                                             "block");
             }
-            if (options.draft_tokens > 15 || options.lookup_tokens > 15) {
-                throw std::invalid_argument("qwen4_exp: a speculative round drafts 1 to 15 tokens");
+            if (options.draft_tokens > 15 || options.lookup_tokens > kMaxLookupDrafts) {
+                throw std::invalid_argument("qwen4_exp: a speculative round drafts 1 to 15 tokens, "
+                                            "a context lookup 1 to " +
+                                            std::to_string(kMaxLookupDrafts));
             }
             if (options.dspine &&
                 options.draft_tokens + 1 > model.dspine()->config().block_size) {
@@ -1596,6 +1631,14 @@ struct Executor::Impl {
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
+        // The automatic lookup width: verifications of kMaxLookupDrafts + 1 columns keep the
+        // decode bits here and copy text faster than those of 8 (docs/qwen4-35b-a3b.md).
+        if (options.widen_lookup && options.lookup_tokens != 0 && wide_columns_exact() &&
+            (kMaxLookupDrafts + 1) * speculative_rows() <= options.prefill_chunk) {
+            options.lookup_tokens = std::max(options.lookup_tokens, kMaxLookupDrafts);
+            verify_width          = std::max(options.draft_tokens, options.lookup_tokens) + 1;
+            max_logit_rows        = std::max(max_logit_rows, verify_width * speculative_rows());
+        }
         lone_tokens = widest_lone_chunk();
         if (verify_width > 0 && options.dflash2) {
             plan_dflash2();
@@ -1651,6 +1694,14 @@ struct Executor::Impl {
                 "and tensor-parallel devices would each route by their own cache)");
         }
         plan_segments();
+        wide_exact_ready = wide_columns_exact();
+        if (options.lookup_tokens > 15 && !wide_exact_ready) {
+            throw std::invalid_argument(
+                "qwen4_exp: a context lookup of more than 15 drafts needs one sequence on one "
+                "device, device-resident GGUF experts and no loop adapter");
+        }
+        // Its verifications resolve kVectorTokens queries a call (qsa_part_wide).
+        if (wide_exact_ready && stream_slots != 0) { stream_kv(options.kv_resident); }
         if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
             !model.tensor_parallel()) {
             std::uint64_t whole = 0;
@@ -1837,6 +1888,25 @@ struct Executor::Impl {
 
     // A loop adapter that runs more than one pass, and LoopCD-Hidden on its last.
     [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
+
+    // Whether a verification of more than kVectorTokens columns of one sequence can give each
+    // column the bits a decode step gives it (exact_wide): on one device, without a loop adapter's
+    // visits, with every MoE layer's routed experts GGUF banks in device memory whose decode
+    // kernels take kVectorTokens columns. Its calls of the
+    // routes that change with the width are then those of verifications of up to kVectorTokens
+    // columns, and a GGUF projection takes every column on the vector kernel.
+    [[nodiscard]] bool wide_columns_exact() const {
+        if (tensor() || device.size() != 1 || options.sequences != 1 || config.loop ||
+            model.options().experts != ExpertResidency::Device) {
+            return false;
+        }
+        return std::all_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+            if (plan.dense) { return true; }
+            const MoePlan& m = plan.moe;
+            return !m.native && !m.latent && m.banks().device_resident &&
+                   ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens);
+        });
+    }
     [[nodiscard]] bool contrasts() const noexcept { return loops() && config.loop->cd_omega != 0; }
 
     // The rows of a pass's mixer products (VisitPlan::Entry::mixer_rank), the most of any pass.
@@ -3292,8 +3362,11 @@ struct Executor::Impl {
 
     // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
     // at least what one decode, verification or MTP call reads at once, stay below max_context.
+    // An exact wide verification reads kVectorTokens queries' blocks a call (qsa_part_wide).
     void stream_kv(std::uint32_t resident) {
-        const std::uint32_t width = std::max<std::uint32_t>(verify_width, 1);
+        const std::uint32_t width = std::max<std::uint32_t>(
+            wide_exact_ready ? std::min<std::uint32_t>(verify_width, kVectorTokens) : verify_width,
+            1);
         const std::uint32_t slots = std::max<std::uint32_t>(
             (resident + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
             std::uint32_t(ops::kv_stream_minimum_slots(std::int32_t(width))));
@@ -4819,6 +4892,24 @@ struct Executor::Impl {
 
     [[nodiscard]] static bool gguf_only(const Projection& p) { return gguf_projection(p); }
 
+    // In an exact wide verification (ops::detail::GgufColumnsAlone), `groups` with each run wider
+    // than kVectorTokens cut into runs of `step` columns, which keep a decode step's bits.
+    [[nodiscard]] static std::vector<ColumnRun> exact_runs(std::vector<ColumnRun> groups,
+                                                           std::int32_t step) {
+        if (!ops::detail::gguf_columns_alone()) { return groups; }
+        std::vector<ColumnRun> out;
+        for (const ColumnRun& group : groups) {
+            if (group.count <= kVectorTokens) {
+                out.push_back(group);
+                continue;
+            }
+            for (std::int32_t c = 0; c < group.count; c += step) {
+                out.push_back({.column = group.column + c, .count = std::min(step, group.count - c)});
+            }
+        }
+        return out;
+    }
+
     // The parts' columns of `out` (output_type [p.rows, *]) <- p's projection of those of `x` (BF16
     // [p.k, *]), a call per group of projection_groups.
     static void project_columns(const Projection& p, void* x, void* out,
@@ -4861,7 +4952,12 @@ struct Executor::Impl {
                 std::all_of(others.begin(), others.end(), [](const ColumnsInto* c) {
                     return columns_together(*c->projection);
                 });
-            for (const ColumnRun& group : projection_groups(parts, together, kWideColumnsPlain)) {
+            std::int32_t alone = kVectorTokens;
+            for (const ColumnsInto* c : others) {
+                alone = std::min(alone, alone_columns(*c->projection));
+            }
+            for (const ColumnRun& group :
+                 exact_runs(projection_groups(parts, together, kWideColumnsPlain), alone)) {
                 const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
                 outs.clear();
                 into.clear();
@@ -5518,11 +5614,14 @@ struct Executor::Impl {
             static_cast<int>(float(d) * config.partial_rotary_factor) == 64;
         const bool separate = mrope || yarn.active() || share || config.fp32_direct ||
                               !config.norm_unit_offset || kv_type == DType::FP32 || !fused_rotation;
+        // An exact wide verification enters kVectorTokens columns a call (qsa_part_wide).
+        const std::int32_t entering =
+            exact_wide ? std::min(parts.front().count, kVectorTokens) : parts.front().count;
         if (!separate && attends && with_output && parts.size() == 1 && stream_width == 0 &&
             branch_capture == nullptr &&
             ops::sparse_attention_enters(
                 kv_view([](std::size_t) { return nullptr; }, kPagedKVPageSize, 1, nullptr, 1, nk),
-                nq, parts.front().count)) {
+                nq, entering)) {
             rank.raw_attention = true; // qsa_part joins them with the append
             return;
         }
@@ -5657,6 +5756,17 @@ struct Executor::Impl {
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
+        if (exact_wide && n > kVectorTokens && !kv_only) {
+            PagedKVLayerView read = cache;
+            if (streamed) {
+                if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
+                read = kv_view([&](std::size_t i) { return state.pool[i].p; },
+                               ops::kKvStreamPageTokens, static_cast<std::int32_t>(stream_slots),
+                               state.map.table, state.map.blocks);
+            }
+            qsa_part_wide(a, state, rank, part, t, in, cache, read, streamed, ko, v3, index);
+            return;
+        }
         if (!rank.raw_attention) {
             ops::kv_cache_append(ko, v3, positions, cache, s);
         } else {
@@ -5736,13 +5846,73 @@ struct Executor::Impl {
         }
     }
 
+    // An exact wide verification's part (exact_wide), as verifications of kVectorTokens columns
+    // compute it: the KV appends into `cache` (with the query's norm and rotation where a decode
+    // step joins them, qsa_project), the indexer's pooling of every column, whose blocks pool
+    // alike at any width, then the selection and attention of kVectorTokens queries a call over
+    // `read` (a `streamed` layer's pool, which each call resolves from `cache`), each
+    // taking the output gate where a decode step's attention does (qsa_side).
+    void qsa_part_wide(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
+                       std::int32_t t, const AttentionInputs& in, const PagedKVLayerView& cache,
+                       const PagedKVLayerView& read, bool streamed, const Tensor& ko,
+                       const Tensor& v3, const Tensor& index) {
+        const cudaStream_t s = rank.stream;
+        const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
+        const auto n         = part.count;
+        const auto d         = static_cast<std::int32_t>(config.head_dim);
+        const auto nk        = a.kv_heads;
+        const auto nq        = query_heads(a);
+        auto* const positions = const_cast<std::int32_t*>(in.positions);
+        if (std::exchange(rank.raw_attention, false)) {
+            hc_columns(n, [&](std::int32_t c, std::int32_t m) {
+                const std::int32_t column = part.column + c;
+                const Tensor q(columns(p.q, d * nq, column, 2), DType::BF16, {d, nq, m});
+                const Tensor k(columns(p.k, d * nk, column, 2), DType::BF16, {d, nk, m});
+                Tensor qo(columns(p.qo, d * nq, column, 2), DType::BF16, {d, nq, m});
+                const Tensor v    = v3.slice(2, c, m);
+                const Tensor line(const_cast<std::int32_t*>(in.rope) + c, DType::I32, {m});
+                const Tensor at(positions + c, DType::I32, {m});
+                ops::sparse_attention_enter({.rope_positions = &line,
+                                             .positions      = &at,
+                                             .q_norm         = &a.query_norm,
+                                             .k_norm         = &a.key_norm,
+                                             .q              = &q,
+                                             .k              = &k,
+                                             .v              = &v},
+                                            cache, qo, s);
+            });
+        } else {
+            ops::kv_cache_append(ko, v3, Tensor(positions, DType::I32, {n}), cache, s);
+        }
+        const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
+        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        const Tensor tail(in.tail, DType::FP32,
+                          {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
+        const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
+                                        config.norm_unit_offset};
+        ops::qsa_indexer_pool(index, Tensor(positions, DType::I32, {1}), iw, config.rms_norm_eps,
+                              options.rope_yarn, tail, pooled, s);
+        const bool gated = qsa_side(a, 1, nullptr, true) != 0;
+        hc_columns(n, [&](std::int32_t c, std::int32_t m) {
+            const Part sub{.sequence = part.sequence,
+                           .column   = part.column + c,
+                           .count    = m,
+                           .offset   = part.offset + std::uint32_t(c)};
+            qsa_attend(a, state, rank, sub, t, index.slice(1, c, m),
+                       Tensor(positions + c, DType::I32, {1}), read, streamed ? &cache : nullptr,
+                       gated);
+        });
+    }
+
     // The selection and attention of one part's queries, whose rotated rows are in the pass's
     // plane, over the KV in `read` (a streamed layer's pool, resolved from `host`) and the pooled
     // keys, which hold the part's positions; `index` is the part's indexer projection and `first`
-    // its first position on the device.
+    // its first position on the device. `gated`: the attention takes the output gate of the
+    // part's columns (qsa_part_wide).
     void qsa_attend(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
                     std::int32_t t, const Tensor& index, const Tensor& first,
-                    const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr) {
+                    const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr,
+                    bool gated = false) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -5780,6 +5950,9 @@ struct Executor::Impl {
         if ((rank.side_gate || gate_here) && n == t && n <= kVectorTokens) {
             gate            = {.data = p.gate, .ready = gate_here ? nullptr : rank.side.join};
             rank.side_gate  = false;
+            rank.gate_taken = true;
+        } else if (gated) {
+            gate = {.data = columns(p.gate, d * nq, part.column, 2), .ready = nullptr};
             rank.gate_taken = true;
         }
         const float scale = 1.0F / std::sqrt(float(d));
@@ -6108,8 +6281,14 @@ struct Executor::Impl {
                     (!prompt_pass || options.hybrid_experts.route_bias_prompts)
                 ? misses->route_bias(expert_of(index), bias)
                 : ExpertRouteBias{};
-        route_call(plan, Tensor(rank.mixed, DType::BF16, {h, t}), rank, ids, weights, shared, held,
-                   early);
+        // An exact wide verification routes kVectorTokens columns a call, as a decode step's
+        // fused route does.
+        hc_columns(t, [&](std::int32_t c, std::int32_t n) {
+            Tensor ids_part = ids.slice(1, c, n), weights_part = weights.slice(1, c, n),
+                   shared_part = shared.slice(0, c, n);
+            route_call(plan, Tensor(rank.mixed, DType::BF16, {h, t}).slice(1, c, n), rank,
+                       ids_part, weights_part, shared_part, held, early);
+        });
     }
 
     // The low-rank updates `list` of the projections of one input, from its u: one launch per run
@@ -6192,6 +6371,25 @@ struct Executor::Impl {
         ops::moe_experts_add_scaled(expert, score, y, s);
     }
 
+    // The most columns of a call of `d` that give each of `t` columns the bits of a call of its own:
+    // all of them when its weights are GGUF (ops::detail::GgufColumnsAlone), else as project.
+    [[nodiscard]] static std::int32_t dense_columns(const DensePlan& d, std::int32_t t) {
+        std::vector<const Weight*> weights{&d.gate_up.weight, &d.down.weight};
+        if (d.up) { weights.push_back(&d.up->weight); }
+        if (std::all_of(weights.begin(), weights.end(),
+                        [](const Weight* w) { return is_gguf(w->qtype); })) {
+            return t;
+        }
+        for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
+            if (std::all_of(weights.begin(), weights.end(), [&](const Weight* w) {
+                    return ops::linear_columns_alone(*w, n);
+                })) {
+                return n;
+            }
+        }
+        return 1;
+    }
+
     // Dense Qwen4's MLP of `mixed` (BF16 [hidden, n] on the rank) into `y` (FP32 [hidden, n]):
     // the SwiGLU of gate and up into plane a, then down. Under tensor parallelism `y` is the
     // rank's partial: the products of its run of the middle rows.
@@ -6215,8 +6413,16 @@ struct Executor::Impl {
     void run_moe(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
         if (plan.dense) {
             const auto h = static_cast<std::int32_t>(config.hidden_size);
+            const Tensor mixed(rank.mixed, DType::BF16, {h, t});
             Tensor y(rank.y, DType::FP32, {h, t});
-            run_dense(*plan.dense, rank, Tensor(rank.mixed, DType::BF16, {h, t}), y);
+            // An exact wide verification takes an MLP that is not all GGUF in calls whose every
+            // column keeps the bits of a call of its own (project).
+            const std::int32_t step = exact_wide ? dense_columns(*plan.dense, t) : t;
+            for (std::int32_t c = 0; c < t; c += step) {
+                const std::int32_t n = std::min(step, t - c);
+                Tensor part          = y.slice(1, c, n);
+                run_dense(*plan.dense, rank, mixed.slice(1, c, n), part);
+            }
             return;
         }
         run_routed(plan, rank, t, index);
@@ -6407,6 +6613,49 @@ struct Executor::Impl {
         }
     }
 
+    // The hyper-connections of a pass's `t` columns: f(first, count) over the calls. An exact wide
+    // verification (exact_wide) takes them kVectorTokens columns a call, each column on a decode
+    // step's route (a wider call multiplies BF16 activations on the tensor cores).
+    template <typename F>
+    void hc_columns(std::int32_t t, F&& f) const {
+        if (!exact_wide || t <= kVectorTokens) {
+            f(0, t);
+            return;
+        }
+        for (std::int32_t c = 0; c < t; c += kVectorTokens) {
+            f(c, std::min(kVectorTokens, t - c));
+        }
+    }
+
+    // ops::hyper_connection_write of a stack [h, hc, t] over hc_columns.
+    void hc_write(const Tensor& stack, const Tensor& y, const Tensor& inject,
+                  cudaStream_t s) const {
+        hc_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
+            Tensor part = stack.slice(2, c, n);
+            ops::hyper_connection_write(part, y.slice(1, c, n), inject.slice(1, c, n), s);
+        });
+    }
+
+    // ops::hyper_connection_read of a stack [h, hc, t] into `mixed`, after the pending write of
+    // `y` with `inject`'s old values when given (ops::hyper_connection_write_read, which needs
+    // `inject`), over hc_columns.
+    void hc_read(const Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
+                 WorkspaceArena& ws, Tensor& mixed, Tensor* inject, cudaStream_t s) const {
+        hc_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
+            Tensor part = stack.slice(2, c, n);
+            Tensor out  = mixed.slice(1, c, n);
+            std::optional<Tensor> inject_part;
+            if (inject != nullptr) { inject_part = inject->slice(1, c, n); }
+            Tensor* const into = inject_part ? &*inject_part : nullptr;
+            if (y != nullptr) {
+                ops::hyper_connection_write_read(part, y->slice(1, c, n), inject_part.value(),
+                                                 weights, config.rms_norm_eps, ws, out, into, s);
+            } else {
+                ops::hyper_connection_read(part, weights, config.rms_norm_eps, ws, out, into, s);
+            }
+        });
+    }
+
     // Queues one segment of the pass for the parts' `t` tokens on its rank's stream; with `head`,
     // the logits of the last `logit_rows` tokens (none for 0). In a K/V-only pass the last layer
     // ends after its appends (kv_only_pass).
@@ -6472,12 +6721,12 @@ struct Executor::Impl {
             const bool ahead      = reads_ahead && !kv_only && read_ahead(i);
             // The loop adapter works on the completed stack.
             if (loop_enters(plan)) {
-                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 loop_enter(plan, rank, rank.stack, t, rank.loop);
             }
             if (plan.ple) {
-                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 for (std::size_t k = 0; k < parts.size(); ++k) {
                     LayerState& state = parts[k].sequence->layers[i];
@@ -6492,15 +6741,9 @@ struct Executor::Impl {
             }
             {
                 auto scope = rank.workspace->scope();
-                if (pending) {
-                    ops::hyper_connection_write_read(
-                        stack, moe_out, inject, plan.attn_hc.weights(prompt_weights()),
-                        config.rms_norm_eps, *rank.workspace, mixed, &inject, rank.stream);
-                } else {
-                    ops::hyper_connection_read(stack, plan.attn_hc.weights(prompt_weights()),
-                                               config.rms_norm_eps, *rank.workspace, mixed, &inject,
-                                               rank.stream);
-                }
+                hc_read(stack, pending ? &moe_out : nullptr,
+                        plan.attn_hc.weights(prompt_weights()), *rank.workspace, mixed, &inject,
+                        rank.stream);
                 pending = false;
             }
             run_mixer(
@@ -6510,10 +6753,9 @@ struct Executor::Impl {
             if (kv_only) { break; }
             {
                 auto scope = rank.workspace->scope();
-                ops::hyper_connection_write_read(stack, Tensor(rank.y, DType::BF16, {h, t}), inject,
-                                                 plan.mlp_hc.weights(prompt_weights()),
-                                                 config.rms_norm_eps, *rank.workspace, mixed,
-                                                 &inject, rank.stream);
+                const Tensor mixer_y(rank.y, DType::BF16, {h, t});
+                hc_read(stack, &mixer_y, plan.mlp_hc.weights(prompt_weights()), *rank.workspace,
+                        mixed, &inject, rank.stream);
             }
             // The MoE's tensor-core kernels read their rows the way that suits the read-ahead, in
             // a call of one token. A call of several ran no faster that way on an RTX 5090
@@ -6524,19 +6766,19 @@ struct Executor::Impl {
             rank.side.read_ahead = false;
             pending              = true;
             if (loop_exits(plan)) {
-                ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
+                hc_write(stack, moe_out, inject, rank.stream);
                 pending = false;
                 loop_exit(plan, rank, rank.stack, t, rank.loop, pass_lanes(rank, 0, t));
             }
             if (taps(i)) {
                 // The DFlash2 tap reads the completed stack, which takes the deferred write's
                 // rounding now.
-                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 capture_tap(rank, rank.stack, i);
             }
         }
-        if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
+        if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
         for (std::size_t lane = 0; lane < rank.ahead.size(); ++lane) {
             // A capture ends with every stream it forked joined.
             if (!ahead_forked[lane]) { continue; }
@@ -6798,8 +7040,7 @@ struct Executor::Impl {
         const Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
         Tensor head_mixed(rank.mixed, DType::BF16, {h, n});
         auto scope = rank.workspace->scope();
-        ops::hyper_connection_read(last, mixer.weights(), config.rms_norm_eps, *rank.workspace,
-                                   head_mixed, nullptr, rank.stream);
+        hc_read(last, nullptr, mixer.weights(), *rank.workspace, head_mixed, nullptr, rank.stream);
         return head_mixed;
     }
 
@@ -7494,8 +7735,12 @@ struct Executor::Impl {
         const bool decode_graph = options.cuda_graphs && t == 1 && host_free && !verifying &&
                                   branch_origin == nullptr && !kv_only_pass &&
                                   !(config.hc_prefill_inject && prompt_pass);
-        const bool verify_graph = options.cuda_graphs && verifying && parts.size() == 1 &&
-                                  host_free && t <= kVectorTokens && branch_origin == nullptr;
+        // An exact wide verification replays the graphs of the widest round (a lookup's long
+        // match proposes as many drafts as it may); a narrower one past kVectorTokens is eager.
+        const bool verify_graph =
+            options.cuda_graphs && verifying && parts.size() == 1 && host_free &&
+            (t <= kVectorTokens || (exact_wide && std::uint32_t(t) == verify_width)) &&
+            branch_origin == nullptr;
         // Several sequences verified at one width replay the graphs of the widths that
         // plan_batch_widths() captured.
         const auto batched = options.cuda_graphs && verifying && parts.size() > 1 &&
@@ -8718,6 +8963,10 @@ struct Executor::Impl {
             if (!drafting) { return; }
             for (std::uint32_t w = 1; w <= (first ? verify_width : widest); ++w) {
                 verify(std::span(&sequence, 1), std::span(tokens).first(w));
+            }
+            // An exact wide verification's widest round has its graphs too (pass).
+            if (!first && wide_exact_ready && verify_width > widest) {
+                verify(std::span(&sequence, 1), std::span(tokens).first(verify_width));
             }
             if (first) {
                 const std::uint32_t kept = 1;
@@ -10496,8 +10745,15 @@ struct Executor::Impl {
         // The verification graphs capture every column's DFlash2 features; commit() takes the
         // kept ones into the ring.
         capture = {.first = 0, .count = drafter ? static_cast<std::int32_t>(tokens.size()) : 0};
+        // A context lookup's verification of more than kVectorTokens columns gives each column a
+        // decode step's bits (wide_columns_exact).
+        exact_wide = wide_exact_ready && b == 1 && w > std::uint32_t(kVectorTokens);
         try {
-            pass(parts, tokens, static_cast<std::uint32_t>(tokens.size()));
+            {
+                const ops::detail::GgufColumnsAlone alone(exact_wide);
+                pass(parts, tokens, static_cast<std::uint32_t>(tokens.size()));
+            }
+            exact_wide = false;
             if (draft_prefetch && !(b == 1 && followable(*verified.front(), w))) {
                 RankBinding bind(device, model.head_rank());
                 RankState& rank = ranks[model.head_rank()];
@@ -10516,8 +10772,9 @@ struct Executor::Impl {
                 verification_prefetch_pending = true;
             }
         } catch (...) {
-            capture   = {};
-            verifying = false;
+            capture    = {};
+            verifying  = false;
+            exact_wide = false;
             verified.clear();
             throw;
         }

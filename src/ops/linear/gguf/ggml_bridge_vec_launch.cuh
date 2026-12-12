@@ -55,6 +55,9 @@ struct VecArgs {
     // Set by the launch: the launch is a programmatic dependent (core/pdl_arch.cuh), whose blocks
     // read their first rows' weight into L2 before they wait.
     bool prefetch = false;
+    // Set by a launch of more than 8 columns (vec_rows' wide form, ggml_bridge_vec.cuh): the
+    // product's columns.
+    int columns = 0;
 };
 
 // The vector kernel's MoE form (ggml_bridge_vec.cuh moe_kernel).
