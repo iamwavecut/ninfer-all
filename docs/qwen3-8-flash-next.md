@@ -1045,7 +1045,7 @@ With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds nex
 earlier in its sequence proposes what followed them then, up to its own width
 (`--lookup-draft-tokens`: by default 31 at `--max-concurrency 1` on one device with
 device-resident GGUF experts, where a verification of any width keeps the text of decoding without
-drafts, and 7 elsewhere; at most 31 there and 15 elsewhere, see
+drafts, and 7 elsewhere; at most 63 there and 15 elsewhere, see
 [Context lookup](qwen4-35b-a3b.md#context-lookup))
 whatever the MTP round drafts (`--draft-tokens`, or with
 `--adaptive-mtp` the width the controller chose), in place of the MTP block's drafts; the MTP block drafts the other requests of the round, and none when every

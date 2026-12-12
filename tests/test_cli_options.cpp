@@ -780,10 +780,10 @@ int run_tests() {
     // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
     const ninfer::cli::Options lookup_only =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--lookup-ngram", "4",
-               "--lookup-draft-tokens", "12"});
+               "--lookup-draft-tokens", "63"});
     failures += check(lookup_only.speculative.backend == ninfer::SpeculativeBackend::None &&
                           lookup_only.speculative.lookup_ngram == 4 &&
-                          lookup_only.speculative.lookup_draft_tokens == 12 &&
+                          lookup_only.speculative.lookup_draft_tokens == 63 &&
                           lookup_only.speculative.draft_tokens == 0,
                       "CLI refused or lost a context lookup's --lookup-draft-tokens");
     const ninfer::cli::Options lookup_beside =
@@ -796,7 +796,7 @@ int run_tests() {
          {std::vector<std::string>{"--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
           std::vector<std::string>{"--lookup-draft-tokens", "5"},
-          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "32"}}) {
+          std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "64"}}) {
         failures += check(rejects([&] {
                               std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
                                                             "hello"};

@@ -871,6 +871,7 @@ struct Qwen4ExpCore::Request {
     // Its last accepted token, which the progress watchdog measures a decoding request from.
     Clock::time_point progress;
     runtime::LookupIndex lookup_index;
+    models::qwen4_exp::CopyWindow copy_window;
     bool decoding           = false;
     bool penalties          = false;
     bool post_thinking      = false;
@@ -2975,6 +2976,7 @@ struct Qwen4ExpCore::Impl {
     void complete_words_rewind(Request& r) {
         const std::uint32_t to = *r.words_rewind;
         r.lookup_index.reset();
+        r.copy_window = {};
         r.words_rewind.reset();
         auto& executor = *instance.executor;
         Slot& slot     = slots[r.slot];
@@ -3027,6 +3029,7 @@ struct Qwen4ExpCore::Impl {
     // Without one it keeps its live state, which no later prompt continues.
     void rewind_to_hold(Request& r) {
         r.lookup_index.reset();
+        r.copy_window = {};
         r.stop_rewind = false;
         Slot& slot    = slots[r.slot];
         if (slot.hold_tokens == 0 || slot.hold_tokens > slot.fed.size()) { return; }
@@ -3464,9 +3467,13 @@ struct Qwen4ExpCore::Impl {
                 const std::uint32_t room =
                     std::min(lookup_steps, max_context - batch[j]->position - 1);
                 ledger.push_back(anchors[j]);
-                const std::uint32_t found = runtime::lookup_draft(
+                auto& cursor = slots[batch[j]->slot].lookup_cursor;
+                const auto matched = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index);
+                    cursor, &batch[j]->lookup_index);
+                const auto found = batch[j]->copy_window.limit(
+                    matched, lookup_steps, ledger.size() - cursor.lag, batch[j]->prompt_tokens.size());
+                if (found == 0) { batch[j]->copy_window = {}; }
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;
@@ -3774,6 +3781,7 @@ struct Qwen4ExpCore::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
+                r.copy_window.observe(draft_extents[j], std::uint32_t(drafts_n));
             } else if (mtp_controller) {
                 r.mtp_signal.observe(std::min<std::uint32_t>(draft_extents[j], steps),
                                      std::uint32_t(drafts_n));

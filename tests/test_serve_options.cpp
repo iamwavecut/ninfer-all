@@ -261,16 +261,16 @@ int main() {
     {
         // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
         const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
-                                   "--lookup-draft-tokens", "12"}).speculative;
+                                   "--lookup-draft-tokens", "63"}).speculative;
         failures += check(lookup.backend == ninfer::SpeculativeBackend::None &&
-                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 12 &&
+                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 63 &&
                               lookup.draft_tokens == 0,
                           "server refused or lost a context lookup's --lookup-draft-tokens");
         for (const std::vector<std::string>& args :
              {std::vector<std::string>{"--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-draft-tokens", "5"},
-              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "32"}}) {
+              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "64"}}) {
             std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
             full.insert(full.end(), args.begin(), args.end());
             bool rejected = false;
@@ -673,11 +673,11 @@ int main() {
                       "the cuBLAS prefill route or context lookup is on by default in serving");
     const ServeOptions route =
         parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
-               "--lookup-ngram", "5", "--lookup-draft-tokens", "12", "--prefill-cublas",
+               "--lookup-ngram", "5", "--lookup-draft-tokens", "63", "--prefill-cublas",
                "--no-prefill-cublas-projections"});
     const ninfer::EngineOptions route_engine = make_engine_options(route);
     failures += check(route_engine.speculative.lookup_ngram == 5 &&
-                          route_engine.speculative.lookup_draft_tokens == 12 &&
+                          route_engine.speculative.lookup_draft_tokens == 63 &&
                           route_engine.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route_engine.speculative.draft_tokens == 3,
                       "--lookup-ngram or its width did not reach the Engine options next to --spec");

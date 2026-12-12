@@ -18,4 +18,24 @@ inline constexpr std::int32_t kVectorTokens = 8;
     return columns > 1 ? std::min(limit, columns - 1) : 0;
 }
 
+// The automatic limit stays at 31. Only explicit wider lookups can earn a longer
+// round, and only while they copy full rounds from the prompt.
+inline constexpr std::uint32_t kAutomaticLookupDrafts = 31;
+
+struct CopyWindow {
+    bool copying = false;
+
+    [[nodiscard]] std::uint32_t limit(std::uint32_t found, std::uint32_t width,
+                                      std::size_t source, std::size_t prompt) const {
+        if (copying && found == width && source <= prompt && found <= prompt - source) {
+            return found;
+        }
+        return std::min(found, kAutomaticLookupDrafts);
+    }
+
+    void observe(std::uint32_t proposed, std::uint32_t accepted) {
+        copying = proposed >= kAutomaticLookupDrafts && accepted == proposed;
+    }
+};
+
 } // namespace ninfer::models::qwen4_exp
