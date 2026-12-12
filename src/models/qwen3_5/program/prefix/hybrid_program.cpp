@@ -1512,6 +1512,7 @@ void ProgramImpl::stop_hold_rewind(std::uint32_t lane) {
                             state_store->physical_slot(sequence.state.write), compute_streams);
     // The token that began the match stays the ledger's last one, sampled and not read, as after
     // any round.
+    requests[sequence.lane].lookup_index.reset();
     sequence.ledger.resize(frontier + 1U);
     sequence.prefix_identity.truncate(frontier + 1U);
     sequence.prefix_digests.truncate(frontier + 1U);

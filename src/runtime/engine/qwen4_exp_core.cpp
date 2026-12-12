@@ -870,6 +870,7 @@ struct Qwen4ExpCore::Request {
     std::int32_t awaiting_purpose = 0;
     // Its last accepted token, which the progress watchdog measures a decoding request from.
     Clock::time_point progress;
+    runtime::LookupIndex lookup_index;
     bool decoding           = false;
     bool penalties          = false;
     bool post_thinking      = false;
@@ -2973,6 +2974,7 @@ struct Qwen4ExpCore::Impl {
     // it has committed the tokens before the hold.
     void complete_words_rewind(Request& r) {
         const std::uint32_t to = *r.words_rewind;
+        r.lookup_index.reset();
         r.words_rewind.reset();
         auto& executor = *instance.executor;
         Slot& slot     = slots[r.slot];
@@ -3024,6 +3026,7 @@ struct Qwen4ExpCore::Impl {
     // goes back to the state kept where the match began, which the visible text continues.
     // Without one it keeps its live state, which no later prompt continues.
     void rewind_to_hold(Request& r) {
+        r.lookup_index.reset();
         r.stop_rewind = false;
         Slot& slot    = slots[r.slot];
         if (slot.hold_tokens == 0 || slot.hold_tokens > slot.fed.size()) { return; }
@@ -3463,7 +3466,7 @@ struct Qwen4ExpCore::Impl {
                 ledger.push_back(anchors[j]);
                 const std::uint32_t found = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    slots[batch[j]->slot].lookup_cursor);
+                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index);
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;

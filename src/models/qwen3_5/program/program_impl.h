@@ -589,6 +589,7 @@ struct SharedPrefixSlot {
 // Request/round control is not retained with a reusable SequenceState. A later concurrent Engine
 // gives every occupied request slot its own instance of this state.
 struct RequestControl {
+    runtime::LookupIndex lookup_index;
     std::unique_ptr<NgramProposer> ngram;
     // The build of `ngram` until its first proposal takes it.
     std::shared_ptr<NgramIndexBuild> ngram_build;
@@ -687,6 +688,7 @@ struct RequestControl {
     // the request survives into the lane's next one: its grammar and its logprob switch belong to
     // the request, whichever admission path installs the next.
     void retire() noexcept {
+        lookup_index.reset();
         prefill.reset();
         lifecycle            = Lifecycle::Empty;
         pending              = {};

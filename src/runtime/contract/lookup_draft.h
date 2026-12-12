@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::runtime {
 
@@ -99,9 +101,71 @@ inline constexpr std::uint32_t kLookupHotNgram = 4;
 inline constexpr std::size_t kLookupHotWindow  = 64;
 inline constexpr std::size_t kLookupHotSpan    = 64;
 
+// A request only indexes complete n-grams before its tail, so a temporary last
+// token cannot enter the chains. Reset before replacing any committed prefix,
+// even if the replacement has the same length.
+class LookupIndex {
+public:
+    void reset() noexcept { *this = {}; }
+
+    template<class Matches>
+    std::size_t latest(std::span<const TokenId> ledger, std::size_t n, Matches matches) {
+        const auto count = ledger.size() - n;
+        if (count < previous_.size() || n != ngram_) {
+            reset();
+            ngram_ = n;
+        }
+        // Avoid allocating on short histories and copies that keep their source.
+        // Build only after two full scans, and fall back to scanning on memory pressure.
+        if (count >= kMinimum && count <= UINT32_MAX && misses_ == 2 && prepare(count)) {
+            const auto bucket = [&](std::size_t i) {
+                const auto key = std::uint32_t(ledger[i]) * 0x9e3779b1U +
+                                 std::uint32_t(ledger[i + n - 1]) * 0x85ebca77U;
+                return (key ^ (key >> 16)) & (kBuckets - 1);
+            };
+            // One-based links, newest first. Compare every token even on a hash hit.
+            for (auto i = previous_.size(); i < count; ++i) {
+                auto& head = heads_[bucket(i)];
+                previous_.push_back(head);
+                head = static_cast<std::uint32_t>(i + 1);
+            }
+            for (auto link = heads_[bucket(count)]; link; link = previous_[link - 1]) {
+                if (matches(link - 1, n)) { return link - 1; }
+            }
+            return count;
+        }
+        for (auto i = count; i-- > 0;) {
+            if (matches(i, n)) { return i; }
+        }
+        if (count >= kMinimum && misses_ < 2) { ++misses_; }
+        return count;
+    }
+
+private:
+    static constexpr std::size_t kMinimum = 16384;
+    static constexpr std::size_t kBuckets = 16384;
+    std::vector<std::uint32_t> heads_, previous_;
+    std::size_t ngram_ = 0;
+    unsigned misses_   = 0;
+
+    bool prepare(std::size_t count) {
+        try {
+            if (heads_.empty()) { heads_.resize(kBuckets); }
+            if (count > previous_.capacity()) {
+                previous_.reserve(std::max(count + 4096, previous_.capacity() * 2));
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            reset();
+            return false;
+        }
+    }
+};
+
 [[nodiscard]] inline std::uint32_t lookup_draft(std::span<const TokenId> ledger,
                                                 std::uint32_t ngram, std::uint32_t max_drafts,
-                                                TokenId* out, LookupCursor& cursor) {
+                                                TokenId* out, LookupCursor& cursor,
+                                                LookupIndex* index = nullptr) {
     if (ngram == 0 || max_drafts == 0 || out == nullptr) { return 0; }
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
@@ -145,10 +209,13 @@ inline constexpr std::size_t kLookupHotSpan    = 64;
         }
     }
 
-    // Backwards, so the most recent occurrence wins: in repetitive text the nearest copy is the one
-    // most likely to continue the same way.
-    for (std::size_t start = size - ngram; start-- > 0;) {
-        if (matches(start, ngram)) { return propose(start + ngram); }
+    if (index != nullptr) {
+        const auto start = index->latest(ledger, ngram, matches);
+        if (start < size - ngram) { return propose(start + ngram); }
+    } else {
+        for (std::size_t start = size - ngram; start-- > 0;) {
+            if (matches(start, ngram)) { return propose(start + ngram); }
+        }
     }
     if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
     return 0;
