@@ -9,6 +9,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
+| RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
 | RTX 4090, 24 GB | Windows | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | Qwen Code sessions with DFlash2 5 and 7 | [RTX 4090: DFlash2](#rtx-4090-qwen-code-with-dflash2) |
 | RTX 4090, 24 GB | Windows | Swift Qwen3.8 GSQ-RCO IQ3_S | agent traffic with MTP 3, four lanes and the hybrid prefix cache | [RTX 4090: MTP 3](#rtx-4090-agent-traffic-with-mtp-3-and-the-hybrid-prefix-cache) |
 | RTX 4080 and RTX 4090 | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S | Hermes Desktop | [RTX 4080 and 4090](#rtx-4080-and-rtx-4090-windows-11) |
@@ -154,6 +155,33 @@ started. The reporter puts WSL2's pinned-memory ceiling at about 13 to 14 GiB, w
 [PR #559](https://github.com/iamwavecut/ninfer-all/pull/559) a part the host refuses gives up to
 4 GiB of the experts' pins back, and the context cache keeps what it could pin
 ([Windows build](../build-windows.md#build)).
+
+## RTX 4090 Qwen4 Heretic V2
+
+Reported by @spk-c in [#675](https://github.com/iamwavecut/ninfer-all/issues/675), December 2026.
+The reporter used an unlocked RTX 4090 and experimental SM89 kernels on Windows. The results
+describe that fork and hardware configuration. They do not isolate a change in a stock build.
+
+With UD-IQ4_XS, INT8 KV, CUDA 13.4, a Ryzen 9 9950X3D, 64 GB DDR5-6000 and a 450 W limit,
+all four variants passed the same three coding tasks at xhigh reasoning effort.
+
+| Drafter | Decode (tok/s) | Time (s) |
+|---|---:|---:|
+| Original MTP Q5_K | 235.1 | 43.47 |
+| MTP1207 Q5_K | 259.3 | 40.25 |
+| MTP1207 Q8_0 | 255.3 | 40.50 |
+| DFlash2 K6 | 306.8 | 34.38 |
+
+In a separate context sweep with two MTP drafts and min-p 0.9, the new Q5_K head decoded
+2.3% slower at 16K and 0.4% to 3.6% faster at 64K, 128K and 200K. With device experts and
+DFlash2 the two MTP versions gave 488.9 and 488.7 tok/s.
+
+For GSQ-RCO IQ3_S, DFlash2 Q8_0 K6, a Q8_0 table, INT8 KV and device experts, the reporter
+compared 450 W and 500 W in separate sessions. Across 10K, 50K, 100K, 150K and 200K, mean
+prefill rose from 9,171.9 to 9,385.4 tok/s and mean decode from 606.0 to 616.6 tok/s. Decode
+fell from 676.4 to 673.6 tok/s at 100K. An append to a cached 200K context took 641 and
+578 ms. All 15 pairs matched output tokens and acceptance. Sampled power averaged 425.2 and
+453.8 W with different sampling intervals.
 
 ## RTX 4090: Qwen Code with DFlash2
 
