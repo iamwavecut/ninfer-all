@@ -1172,7 +1172,9 @@ sequences' snapshots once the rest of the engine is allocated (`--kv-resident au
 more than half the memory free after the weights, which then also scores a prompt chunk's queries in
 spans ([streamed KV](qwen3-8-flash-next.md#streamed-sparse-attention-kv)). On an RTX 3090 with MTP,
 204,800 positions of UD-IQ4_XS stay on the device (2,608 MiB of state, 233 MiB left free) and a
-summary after 190,322 tokens decoded at 229.3 tok/s, the same text as streamed KV; with one query a
+summary after 190,322 tokens decoded at 230.6 tok/s (234.5 and 235.9 from the context cache), the
+same text as streamed KV; with the indexer's selection reading its keys from global memory at each
+pass, 226.8 (231.8 and 232.6), and with one query a
 block of threads in the indexer's scoring, 216.2 resident and 204.7 streamed (194.4 from the context
 cache). 215,040 positions and longer stream.
 The longer contexts then run with every expert on the device. Another RTX 3090 (350 W; Ryzen 9 7945HX,
