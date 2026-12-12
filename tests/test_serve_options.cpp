@@ -270,14 +270,14 @@ int main() {
              {std::vector<std::string>{"--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-draft-tokens", "5"},
-              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "32"}}) {
             std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
             full.insert(full.end(), args.begin(), args.end());
             bool rejected = false;
             try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "server accepted --draft-tokens without --spec, "
                                         "--lookup-draft-tokens without --lookup-ngram or a lookup "
-                                        "width past 15");
+                                        "width past 31");
         }
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).embedding_residency ==
