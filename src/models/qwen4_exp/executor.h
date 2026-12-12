@@ -43,11 +43,9 @@
 
 namespace ninfer::models::qwen4_exp {
 
-// The most drafts a context lookup proposes a round (ExecutorOptions::lookup_tokens): a
-// verification of 32 columns, the widest the convolution's small-T kernel takes. More than 15 need
-// one sequence of device-resident GGUF experts on one device, where every column of the wider
-// verification keeps a decode step's bits.
-inline constexpr std::uint32_t kMaxLookupDrafts = 31;
+// The verification kernel takes up to 63 drafts at one sequence. More than 15
+// require wide_columns_exact() so each column keeps the bits of a decode step.
+inline constexpr std::uint32_t kMaxLookupDrafts = 63;
 
 struct ExecutorOptions {
     std::uint32_t max_context = 32768;
@@ -113,7 +111,7 @@ struct ExecutorOptions {
     // more than 15 where wide verifications keep decode bits): a verification checks up to the
     // wider of the two, while the drafter's rounds keep draft_tokens.
     std::uint32_t lookup_tokens = 0;
-    // lookup_tokens is the automatic width: the executor widens it to kMaxLookupDrafts where a
+    // lookup_tokens is the automatic width: the executor widens it to the automatic limit where a
     // verification of that many columns keeps every column's decode bits (one sequence on one
     // device, device-resident GGUF experts, no loop adapter); options() reports the width chosen.
     bool widen_lookup = false;

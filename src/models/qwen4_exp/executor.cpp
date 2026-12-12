@@ -1727,11 +1727,11 @@ struct Executor::Impl {
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
-        // The automatic lookup width: verifications of kMaxLookupDrafts + 1 columns keep the
+        // The automatic lookup width: verifications of 32 columns keep the
         // decode bits here and copy text faster than those of 8 (docs/qwen4-35b-a3b.md).
         if (options.widen_lookup && options.lookup_tokens != 0 && wide_columns_exact() &&
-            (kMaxLookupDrafts + 1) * speculative_rows() <= options.prefill_chunk) {
-            options.lookup_tokens = std::max(options.lookup_tokens, kMaxLookupDrafts);
+            (kAutomaticLookupDrafts + 1) * speculative_rows() <= options.prefill_chunk) {
+            options.lookup_tokens = std::max(options.lookup_tokens, kAutomaticLookupDrafts);
             verify_width          = std::max(options.draft_tokens, options.lookup_tokens) + 1;
             max_logit_rows        = std::max(max_logit_rows, verify_width * speculative_rows());
         }
@@ -7970,11 +7970,13 @@ struct Executor::Impl {
         const bool decode_graph = options.cuda_graphs && t == 1 && host_free && !verifying &&
                                   branch_origin == nullptr && !kv_only_pass &&
                                   !(config.hc_prefill_inject && prompt_pass);
-        // An exact wide verification replays the graphs of the widest round (a lookup's long
-        // match proposes as many drafts as it may); a narrower one past kVectorTokens is eager.
+        // Long copies use the widest round. Capture the ordinary copy width too, so a
+        // short match or a rejection does not switch the next full round to eager execution.
         const bool verify_graph =
             options.cuda_graphs && verifying && parts.size() == 1 && host_free &&
-            (t <= kVectorTokens || (exact_wide && std::uint32_t(t) == verify_width)) &&
+            (t <= kVectorTokens ||
+             (exact_wide && (std::uint32_t(t) == verify_width ||
+                             std::uint32_t(t) == kAutomaticLookupDrafts + 1))) &&
             branch_origin == nullptr;
         // Several sequences verified at one width replay the graphs of the widths that
         // plan_batch_widths() captured.
@@ -9327,6 +9329,10 @@ struct Executor::Impl {
             }
             // An exact wide verification's widest round has its graphs too (pass).
             if (!first && wide_exact_ready && verify_width > widest) {
+                if (verify_width > kAutomaticLookupDrafts + 1) {
+                    verify(std::span(&sequence, 1),
+                           std::span(tokens).first(kAutomaticLookupDrafts + 1));
+                }
                 verify(std::span(&sequence, 1), std::span(tokens).first(verify_width));
             }
             if (first) {

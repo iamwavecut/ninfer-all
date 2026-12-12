@@ -21,5 +21,19 @@ int main() {
         std::fputs("Verification ignored the requested width\n", stderr);
         return 1;
     }
+    ninfer::models::qwen4_exp::CopyWindow window;
+    if (window.limit(63, 63, 0, 100) != 31) { return 1; }
+    window.observe(31, 31);
+    if (window.limit(63, 63, 37, 100) != 63 || window.limit(63, 63, 38, 100) != 31 ||
+        window.limit(45, 63, 0, 100) != 31 || window.limit(9, 63, 0, 100) != 9 ||
+        window.limit(31, 31, 0, 100) != 31) {
+        std::fputs("Copy crossed the prompt, ignored a limit or missed a full round\n", stderr);
+        return 1;
+    }
+    window.observe(63, 62);
+    if (window.limit(63, 63, 0, 100) != 31) {
+        std::fputs("Copy stayed wide after rejection\n", stderr);
+        return 1;
+    }
     return 0;
 }

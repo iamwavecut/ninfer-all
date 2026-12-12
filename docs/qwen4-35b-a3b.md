@@ -1049,11 +1049,31 @@ copied unchanged (698.3 and 707.2 against 696.4 and 685.3), with one word replac
 
 #### Wide verifications
 
-One request on one device with device-resident GGUF experts and no loop adapter verifies up to 32
+One request on one device with device-resident GGUF experts and no loop adapter verifies up to 64
 tokens with decoding's bits: the mixture of experts, its router, the hyper-connections and the
 sparse attention take the columns in groups of eight on the kernels a decode step runs, and the GGUF
 projections run every column with the vector kernel's arithmetic, so each column of a round equals
 the decode step at its position. The lookup there proposes up to 31 tokens by default.
+With `--lookup-draft-tokens 32` through `63`, it starts at 31. After it accepts at least
+31 drafts without a rejection, it proposes the requested width if the entire match fits
+inside the original prompt. A miss or rejection resets the limit to 31. The wider verifier
+needs extra memory for its graphs and state even on prompts that never produce a copy.
+
+On one RTX 4090 (450 W, CUDA 12.9.2), UD-IQ4_XS with the BF16 table on disk, INT8 KV,
+a context of 106,496, MTP with two drafts, lookup 8 and greedy decoding, these are the
+decode times in ms for one request each after warmup. The output IDs matched at both
+widths. Free memory at startup fell from 991 to 923 MiB. The wider window helps copies
+but can cost time on new text, so the default stays at 31.
+
+| Prompt | Output tokens | 31 drafts | Up to 63 drafts |
+|---|---:|---:|---:|
+| Copy code | 768 | 631 | 581 |
+| Copy code and rename a function | 768 | 646 | 598 |
+| Write new text | 768 | 2592 | 2640 |
+| Copy a passage and continue | 640 | 739 | 728 |
+| Copy code after 17,001 extra tokens | 640 | 596 | 555 |
+| Rename after the same length of added context, both outputs kept the old name | 640 | 596 | 557 |
+| Write after the same length of added context | 640 | 2227 | 2225 |
 
 An RTX 3090 (350 W, its default limit, PCIe 4.0 x16, driver 595.112.13, EPYC 7763, CUDA 13.4,
 2026-12-12), UD-IQ4_XS with the IQ4_NL table in RAM, INT8 KV, a context of 32,768, greedy, thinking
