@@ -313,7 +313,8 @@ of three chunks prefills with `--tensor-parallel` over those devices and decodes
 first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
 experts refuse tensor parallelism; the test then reports the refusal.
 `NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
-on GPU 0 with host experts; `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
+on GPU 0 with host experts (with Qwen4-35B-A3B also one with device experts, which must take their
+own automatic width and floor and draft); `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
 whose rows verify at their own widths (with logprobs, at the round's width), with host experts when
 `NINFER_FLASH_NEXT_DEVICES` names one device and resident on two. Each request is reported as SAME
 or DIFF against plain batched decoding: with host experts a verification of more than eight columns
