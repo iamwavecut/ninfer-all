@@ -63,6 +63,9 @@ constexpr int kTensorMinTokens = 80;
 // A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
 // query's last CTA selects 512 of those, where one CTA read every block four to six times.
 constexpr int kPartBlocks = 4096;
+// The keys a split selection's CTA holds in shared memory (32 KiB): a part's 4,096, or the
+// candidates of up to 16 parts (65,536 blocks); more candidates are read from global memory.
+constexpr int kSelectCache = 8192;
 // Each query's keys take four bytes a block, and queries are selected independently, so a call past
 // the caller's key budget runs span after span of a multiple of this many queries in it.
 constexpr int kSelectSpan = 256;
@@ -744,16 +747,20 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // CTA (x, y): part x of query y's visible blocks, [4096 x, 4096 x + 4096). Its best 512 (all of
-// a shorter last part) go to the query's candidates at 512 x in increasing block order; the last
-// part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512 among them, ranked
-// as one CTA ranks the whole row: a block of the 512 best is among its part's 512 best, and the
-// candidates run in block order, so ties keep the lower block. A query of at most 4,096 blocks is
-// selected whole by its first CTA.
+// a shorter last part) go to the query's candidates at 512 x in increasing block order, each with
+// its key; the last part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512
+// among them, ranked as one CTA ranks the whole row: a block of the 512 best is among its part's
+// 512 best, and the candidates run in block order, so ties keep the lower block. A part's keys,
+// and the candidates' keys while they fit, are read once into shared memory for the radix passes
+// (an RTX 3090 took 0.55-0.91 of the time that reading them from global memory each pass took,
+// 1 to 63 queries over 2 to 64 parts). A query of at most 4,096 blocks is selected whole by its
+// first CTA.
 __global__ void __launch_bounds__(kThreads)
     qsa_split_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
-                            int* candidates, unsigned* __restrict__ done,
+                            int* candidates, unsigned* candidate_keys, unsigned* __restrict__ done,
                             int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
+    __shared__ unsigned cache[kSelectCache];
     __shared__ bool last;
     pdl::arch_enter_glue();
     first          = pdl::arch_coherent(first);
@@ -768,23 +775,34 @@ __global__ void __launch_bounds__(kThreads)
         return;
     }
     if (part >= parts) return;
-    int* row         = candidates + static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
-    int* mine        = row + part * kTopBlocks;
-    const int lo     = part * kPartBlocks;
-    const int length = min(blocks - lo, kPartBlocks);
+    const std::int64_t row_offset = static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
+    int* row                      = candidates + row_offset;
+    unsigned* row_keys            = candidate_keys + row_offset;
+    int* mine                     = row + part * kTopBlocks;
+    unsigned* mine_keys           = row_keys + part * kTopBlocks;
+    const int lo                  = part * kPartBlocks;
+    const int length              = min(blocks - lo, kPartBlocks);
     if (length <= kTopBlocks) {
-        for (int i = tid; i < length; i += kThreads) mine[i] = lo + i;
+        for (int i = tid; i < length; i += kThreads) {
+            mine[i]      = lo + i;
+            mine_keys[i] = keys[lo + i];
+        }
     } else {
-        const auto key_at = [keys, lo](int i, bool& valid) {
+        for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
+        __syncthreads();
+        const auto key_at = [](int i, bool& valid) {
             valid = true;
-            return keys[lo + i];
+            return cache[i];
         };
         unsigned threshold = 0;
         int keep_equal     = 0;
         radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
                                          keep_equal);
         (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
-                                             [mine, lo](int i, int slot) { mine[slot] = lo + i; });
+                                             [mine, mine_keys, lo](int i, int slot) {
+                                                 mine[slot]      = lo + i;
+                                                 mine_keys[slot] = cache[i];
+                                             });
     }
     // Every thread's candidates before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
@@ -797,17 +815,29 @@ __global__ void __launch_bounds__(kThreads)
     // Every part but the last holds 512 candidates (4,096 > 512 blocks each).
     const int total =
         (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
-    const auto key_at = [keys, row](int i, bool& valid) {
-        valid = true;
-        return keys[__ldcg(row + i)];
+    const auto select = [&](auto key_at) {
+        unsigned threshold = 0;
+        int keep_equal     = 0;
+        radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        const int taken = radix_select_compact<kThreads>(
+            key_at, total, threshold, keep_equal, storage,
+            [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
+        if (tid == 0) counts[t] = taken;
     };
-    unsigned threshold = 0;
-    int keep_equal     = 0;
-    radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold, keep_equal);
-    const int taken = radix_select_compact<kThreads>(
-        key_at, total, threshold, keep_equal, storage,
-        [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
-    if (tid == 0) counts[t] = taken;
+    if (total <= kSelectCache) {
+        for (int i = tid; i < total; i += kThreads) cache[i] = __ldcg(row_keys + i);
+        __syncthreads();
+        select([](int i, bool& valid) {
+            valid = true;
+            return cache[i];
+        });
+    } else {
+        select([row_keys](int i, bool& valid) {
+            valid = true;
+            return __ldcg(row_keys + i);
+        });
+    }
 }
 
 void require(bool condition, const char* message) {
@@ -1013,8 +1043,9 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         if (n >= kTileMinTokens && capacity > kTopBlocks) {
             (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
         }
-        // A split selection's candidates and finished parts.
+        // A split selection's candidates, their keys and finished parts.
         if (split_selection(n, capacity)) {
+            (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
             (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
             (void)layout.alloc(DType::I32, {n});
         }
@@ -1066,10 +1097,12 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     }
     Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
     const bool split            = split_selection(tokens, capacity);
-    Tensor candidates, done;
+    Tensor candidates, candidate_keys, done;
     if (split) {
         candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
-        done       = workspace.alloc(DType::I32, {tokens});
+        candidate_keys =
+            workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
+        done = workspace.alloc(DType::I32, {tokens});
     }
     if (capacity > kTopBlocks) {
         const ScoreRoute route = score_route(tokens, capacity);
@@ -1119,7 +1152,9 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         static_cast<unsigned>(tokens));
         pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first,
                          static_cast<const unsigned*>(keys.data), capacity,
-                         static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
+                         static_cast<int*>(candidates.data),
+                         static_cast<unsigned*>(candidate_keys.data),
+                         static_cast<unsigned*>(done.data),
                          static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     } else {
         pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_select_kernel,
