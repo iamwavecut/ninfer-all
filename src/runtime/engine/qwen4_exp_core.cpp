@@ -578,9 +578,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     std::string spans;
     if (const models::qwen4_exp::ExecutorMemory& m = instance->executor->memory();
         m.span_tokens > 0) {
-        char line[96];
+        char groups[48] = "";
+        if (m.span_group_tokens >= m.span_tokens) {
+            std::snprintf(groups, sizeof(groups), ", expert groups");
+        } else if (m.span_group_tokens > 0) {
+            std::snprintf(groups, sizeof(groups), ", expert groups of %u", m.span_group_tokens);
+        }
+        char line[128];
         std::snprintf(line, sizeof(line), " in spans of %u (%.0f MiB%s)", m.span_tokens,
-                      double(m.span_bytes) / 1048576.0, m.span_groups ? ", expert groups" : "");
+                      double(m.span_bytes) / 1048576.0, groups);
         spans = line;
     }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

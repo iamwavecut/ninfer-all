@@ -1293,6 +1293,23 @@ Decode kept its speed (128.4 against 128.5 and 128.7 tok/s at 523,810 tokens), a
 configurations wrote the same tokens there. A prompt of 1,048,098 tokens still finishes sooner with
 host experts.
 
+The span's chunks now also share expert calls, in groups of all of them or of a half or a quarter
+where the memory left holds those, and where the KV streams the indexer scores a chunk's queries in
+spans, as beside a drafter short of memory, which leaves that memory to the groups. A fourth RTX 3090
+(350 W; 2× EPYC 7763, PCIe 4.0 x16, driver 595.112.13), UD-IQ4_XS with the BF16 table in RAM, INT8
+KV, greedy, one cold prompt and two cached repeats of the decode, tok/s against the build before:
+
+| Prompt tokens | Positions | Drafts | Span before | Span now | Prompt | Decode, cold and cached |
+|---:|---:|---|---|---|---:|---|
+| 992,028 | 1,048,576 | none | 8 chunks, no groups (297 MiB) | 8 chunks, groups of 4 (709 MiB) | 2.52k → 2.91k | 116.8, 118.3, 115.5 → 118.8, 119.3, 119.3 |
+| 252,351 | 262,144 | MTP | 8 chunks, no groups (297 MiB) | 8 chunks, one group (1,120 MiB) | 3.38k → 3.92k | 221.8, 239.0, 239.1 → 217.9, 233.9, 234.3 |
+
+Both builds wrote the same tokens. At 262,144 positions with MTP the group takes memory the KV pool
+held, 67,276 positions on the device instead of 141,208, so decode ran 1.8-2.1% slower beside a
+prompt 15.8% faster. At 1,048,576 positions MTP's block still leaves no room for a span (1.64k tok/s
+prompt, 178.0 decode, 179.5 and 184.3 cached), and host experts still finish the 1M prompt sooner
+than device experts without drafts (3.18k tok/s on this card).
+
 The MTP block and the DFlash2 drafter ran out of memory at startup with device experts at 917,504
 and 1,048,576 positions on an RTX 3090 until the 16,384-position pool and the indexer's spans. A
 third RTX 3090 (380 W; Core i5-12400F, PCIe 4.0 x16, driver 595.91.07) ran them there (INT8 KV,
@@ -1310,8 +1327,9 @@ MTP decoded 19% faster than without drafts and 13% faster than with host experts
 ran at 1.62k tok/s with its block, which leaves 79 MiB free and so no room for a span, so host
 experts still finish a 1,048,098-token prompt with 256 tokens sooner (368 seconds instead of
 649). At 917,504 positions the 32,768-position pool also fits beside MTP and decoded 120.8 tok/s
-with the same tokens; at 786,432 positions MTP starts without either measure, and runs without
-drafts take neither. Every run at 1,048,098 tokens wrote the tokens of the run without drafts.
+with the same tokens; at 786,432 positions MTP starts without the smaller pool. The indexer's spans
+now apply wherever the KV streams, with or without drafts. Every run at 1,048,098 tokens wrote the
+tokens of the run without drafts.
 
 ## Speed on an RTX 5090
 
