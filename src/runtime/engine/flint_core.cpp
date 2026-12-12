@@ -488,7 +488,7 @@ struct FlintCore::Impl {
         std::vector<TokenId> fed;
         std::vector<TokenId> anchor;
         // runtime::lookup_draft's copy source, as its distance from the end of `fed`.
-        std::size_t lookup_lag = 0;
+        runtime::LookupCursor lookup_cursor;
         models::flint::SequenceSnapshot snapshot;
         // What `anchor` is: the prompt's turn closure, or its end where a next turn keeps it
         // (the rewrite checkpoint's response replay).
@@ -2392,7 +2392,7 @@ struct FlintCore::Impl {
     std::uint32_t lookup(const Request& r, std::uint32_t steps, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
-        const std::uint32_t found = runtime::lookup_draft(ledger, lookup_ngram, steps, out, slots[r.slot].lookup_lag);
+        const std::uint32_t found = runtime::lookup_draft(ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor);
         ledger.pop_back();
         return found;
     }

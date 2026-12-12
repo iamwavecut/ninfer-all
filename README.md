@@ -726,8 +726,9 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   1.86 times as fast as plain decoding on an RTX 5090, where DFlash2 reaches 3.29 and 2.05
   ([measurements](docs/performance.md#dspine-on-qwen38-27b)).
 - Context lookup (`--lookup-ngram N`) proposes what followed the last N tokens' earlier occurrence
-  (the one the sequence was already copying while it still matches, else the newest), up to
-  `--lookup-draft-tokens` drafts a round apart from the drafter's (7, or 3 on Inkling 2,
+  (the one the sequence was already copying while it still matches, for 64 tokens past an edit the
+  nearest occurrence of its last four tokens within 64 positions of that copy, else the newest), up
+  to `--lookup-draft-tokens` drafts a round apart from the drafter's (7, or 3 on Inkling 2,
   DeepSeek-V4.1-Flash and Hy4-Flash), verified in one pass of decode rows: beside the drafter of
   Flash-Next and Gemma 4, and alone on Flint, which has no drafter, DeepSeek-V4.1-Flash without
   `--spec` and Inkling 2. Without `--spec`, Flint and Qwen4-35B-A3B's MTP serving one request match

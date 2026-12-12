@@ -990,6 +990,16 @@ experts, several requests at once, several devices or a loop adapter, where
 `--lookup-draft-tokens` takes up to 15. With a DFlash2 drafter, the target can verify one anchor
 and 15 lookup tokens while the drafter proposes at most seven.
 
+After an edit the lookup returns to the copy it was making: for 64 tokens past its last match it
+looks for its last four tokens within 64 positions of where that copy stood before it searches the
+whole sequence for the last eight. On an RTX 3090 (350 W, CUDA 13.4, 2026-12-12) with UD-IQ4_XS, an
+int8 KV cache, a context of 32,768 and the automatic drafts, a source file of about 3,200 tokens
+written back with three renames decoded at 596.5 and 596.9 tok/s against 577.7 and 575.5
+without the nearby search (3,045 of 3,479 drafts accepted against 3,023 of 3,494); the same file
+copied unchanged (698.3 and 707.2 against 696.4 and 685.3), with one word replaced throughout
+(703.2 and 705.8 against 700.6 and 649.8) and a 400-word story (231.9 and 231.3 against 226.2 and
+231.1) drafted as before. Every text was the same.
+
 #### Wide verifications
 
 One request on one device with device-resident GGUF experts and no loop adapter verifies up to 32
