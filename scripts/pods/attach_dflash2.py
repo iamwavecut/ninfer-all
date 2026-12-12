@@ -7,8 +7,8 @@ BF16, become BF16 words (a value that is not BF16 is refused). The selector read
 as Q4_0 rows or BF16 words; ``--codebooks-gguf`` takes them from a Q4_0 GGUF of the same drafter
 where ``--gguf`` stores another type (Q8_0). From an SGLang safetensors release
 (``--safetensors``, RadixArk's Qwen4-35B-A3B drafter), every tensor keeps its BF16 words, or
-``--matrix-format q8_0`` stores the projections as ggml Q8_0 blocks (quantize_row_q8_0_ref); the
-selector's codebooks stay BF16 either way. Each layer's context K/V projections share the block's
+``--matrix-format q8_0`` or ``q4_0`` stores the projections as ggml Q8_0 or Q4_0 blocks
+(quantize_row_q8_0_ref, quantize_row_q4_0_ref); the selector's codebooks stay BF16 either way. Each layer's context K/V projections share the block's
 own K/V objects, as in the official recipe, and the drafter invokes the target's output head with
 the activation contract the target declares for its own final hidden state. The component's config
 is the release's ``config.json``, checked against the target's text geometry, with the feature the
@@ -30,7 +30,7 @@ from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
 from tools.artifact.formats import GGUF_Q4_0, GGUF_Q8_0
-from tools.convert.gguf_blocks import quantize_q8_0
+from tools.convert.gguf_blocks import quantize_q4_0, quantize_q8_0
 from tools.convert.qwen3_5 import draft_config
 from tools.convert.sources.gguf import BLOCK_FORMATS, TYPE_F32, GGUFFile
 
@@ -199,13 +199,13 @@ class Encoded:
 
 class SafetensorsEncoded:
     """The drafter's objects from an SGLang safetensors release: BF16 words as stored, or the
-    projections as Q8_0 blocks (``matrix_format="q8_0"``)."""
+    projections as Q8_0 or Q4_0 blocks (``matrix_format="q8_0"`` or ``"q4_0"``)."""
 
     bf16_projections = True
 
     def __init__(self, path, matrix_format="bf16"):
-        if matrix_format not in ("bf16", "q8_0"):
-            raise ValueError(f"matrix format {matrix_format!r}: expected bf16 or q8_0")
+        if matrix_format not in ("bf16", "q8_0", "q4_0"):
+            raise ValueError(f"matrix format {matrix_format!r}: expected bf16, q8_0 or q4_0")
         self.path, self.matrix_format, self.objects = Path(path), matrix_format, {}
         with self.path.open("rb") as stream:
             size = int.from_bytes(stream.read(8), "little")
@@ -232,11 +232,12 @@ class SafetensorsEncoded:
         info = self.header[tensor]
         if info["dtype"] != "BF16" or tuple(info["shape"]) != tuple(shape):
             raise ValueError(f"{tensor}: {info['dtype']} {info['shape']}, expected BF16 {shape}")
-        if projection and self.matrix_format == "q8_0":
+        if projection and self.matrix_format != "bf16":
             if shape[-1] % 32:
-                raise ValueError(f"{tensor}: rows are not whole Q8_0 blocks")
-            self.objects[object_id] = ("q8_0", tensor, shape)
-            return TensorSpec(object_id, tuple(shape), GGUF_Q8_0.name, "gguf_blocks_v1")
+                raise ValueError(f"{tensor}: rows are not whole {self.matrix_format} blocks")
+            self.objects[object_id] = (self.matrix_format, tensor, shape)
+            block = GGUF_Q8_0 if self.matrix_format == "q8_0" else GGUF_Q4_0
+            return TensorSpec(object_id, tuple(shape), block.name, "gguf_blocks_v1")
         self.objects[object_id] = ("bf16", tensor, shape)
         return TensorSpec(object_id, tuple(shape), "bf16", "contiguous_le_v1")
 
@@ -249,9 +250,10 @@ class SafetensorsEncoded:
                 yield data[begin:begin + (8 << 20)]
             return
         rows = words.reshape(shape[0], -1)
+        quantize = quantize_q8_0 if kind == "q8_0" else quantize_q4_0
         for begin in range(0, shape[0], 4096):
             values = (rows[begin:begin + 4096].astype("<u4") << 16).view("<f4")
-            yield quantize_q8_0(values).tobytes()
+            yield quantize(values).tobytes()
 
 
 def plan(base, encoded, raw_config, target_feature=None):
@@ -383,8 +385,8 @@ def main():
     parser.add_argument("--codebooks-gguf", type=Path,
                         help="the selector's two codebooks from this GGUF of the same drafter "
                              "(Q4_0), the other tensors from --gguf")
-    parser.add_argument("--matrix-format", choices=("bf16", "q8_0"), default="bf16",
-                        help="safetensors projections: BF16 as released, or Q8_0 blocks")
+    parser.add_argument("--matrix-format", choices=("bf16", "q8_0", "q4_0"), default="bf16",
+                        help="safetensors projections: BF16 as released, or Q8_0 or Q4_0 blocks")
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
                         help="what the drafter reads at its taps (default: stream_mean from "

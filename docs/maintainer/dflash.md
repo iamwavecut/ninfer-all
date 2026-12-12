@@ -417,7 +417,8 @@ geometry:
   | Block l's own attention read | 1.91 | 3.06 |
 
 - `scripts/pods/attach_dflash2.py --safetensors` keeps every tensor's BF16 words, or with
-  `--matrix-format q8_0` stores the projections as Q8_0 blocks (ggml's reference rounding); the
+  `--matrix-format q8_0` or `q4_0` stores the projections as Q8_0 or Q4_0 blocks (ggml's reference
+  rounding; `tests/convert/test_gguf_blocks.py` holds Q4_0 to a transcription of ggml's); the
   selector's codebooks stay BF16 rows, which the selector reads as stored. It writes
   `target_feature` `attention_read` for an SGLang release unless `--target-feature` names another.
 
