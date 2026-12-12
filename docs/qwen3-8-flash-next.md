@@ -738,6 +738,17 @@ a resident sequence give the same logits. The device memory saved goes to the ex
 or disk experts, and lets a longer context fit beside device experts. The residency scheme follows
 Strata's `kv_stream` (MIT).
 
+On one GPU with device experts, when startup has already selected a streamed pool before it
+allocates the text workspace, the streamed Vision tower can use the space of that workspace and
+the staging copy together. The next text chunk reloads its history from the host. The KV pool,
+the host copy and the encoded image embeddings keep their own storage.
+
+With automatic KV placement and a drafter, the Engine can also reduce the automatic prompt
+chunk to 128 tokens, or the verification batch size if larger. This applies when the indexer
+would take more than half the free memory after the weights, resident KV exceeds that memory,
+and the pooled keys, the minimum pool, twice the staging copy and 320 MiB would exceed it too. Shorter chunks can
+reduce prompt throughput. An explicit `--prefill-chunk` keeps its size.
+
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
 query in the workspace, beside each attention layer's pooled keys (512 bytes a block). A block of 256
 threads scores up to eight queries over up to eight passes of 64 blocks: the most of both that still

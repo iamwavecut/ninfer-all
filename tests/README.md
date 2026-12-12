@@ -298,7 +298,9 @@ encoded, and the three again beside a text prompt of four chunks;
 `NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
 places the experts and
 `NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
-(stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
+(stages otherwise). On one device `NINFER_FLASH_NEXT_VISION_STREAM_KV=1` compares the towers
+with 16,384 resident KV positions at a 32,768 context. The streamed tower shares the staging
+copy's storage with device experts. `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
 for checks that compare two runs of one model.
 `NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
 last but one): a second conversation with the first one's 1,100-token system message resumes from

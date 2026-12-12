@@ -1034,6 +1034,9 @@ struct RankState {
     // device copy (the four planes, every page), which holds `kv_staged`'s positions before
     // `kv_staged_end`; the layers of a span's attention phase keep it across the span's chunks.
     std::array<DeviceBuffer, 4> kv_staging;
+    std::array<void*, 4> stage_planes{};
+    // When the Vision window shares the text scratch and stage, this arena owns both.
+    std::unique_ptr<DeviceArena> media_workspace;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
     // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
@@ -1662,6 +1665,59 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
                                         "the devices (no --kv-resident)");
         }
+        // Fix the chunk before planning any of its buffers. The exact verification width
+        // becomes known after the weight plans, so size the pool then.
+        std::uint32_t auto_positions = 0;
+        if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
+            !model.tensor_parallel()) {
+            RankBinding bind(device, 0);
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            // The indexer's device memory that grows with the context: every attention state's
+            // pooled keys and a prompt chunk's scores of every pooled block. Where it would take
+            // more than half the free memory and a drafter runs (A3B's 917,504 positions on a 24 GB
+            // card; 786,432 fit as they are), half as many positions leave room for the drafter
+            // beside the workspace.
+            std::uint64_t states = verify_width > 0 && !masked ? 1 : 0;
+            for (std::uint32_t i = 0; i < config.visits(); ++i) {
+                states += config.layer_types[config.visit_layer(i)] == MixerKind::SparseAttention;
+            }
+            const std::uint64_t indexer =
+                states * options.sequences * config.indexer_head_dim * pooled_slots * 4 +
+                ops::qsa_indexer_select_workspace_bytes(
+                    static_cast<std::int32_t>(options.prefill_chunk),
+                    static_cast<std::int32_t>(pooled_slots));
+            const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
+            // Every position's KV, which more than the free memory cannot keep on the device.
+            std::uint64_t kv = 0;
+            for (std::size_t i = 0; i < kv_planes().size(); ++i) {
+                kv += kv_plane_bytes(i, kPagedKVPageSize, pages);
+            }
+            const auto stage = kv;
+            kv *= states * options.sequences;
+            // Where it streams, or the drafter is short of memory, the indexer scores a call's
+            // queries in spans whose scores take at most kSelectKeyBytes, and the memory goes to
+            // the prompt's history span and its expert groups (add_history_span) or the drafter.
+            if (short_of_memory || kv > free) { select_key_bytes = kSelectKeyBytes; }
+            fit_pool = true;
+            if (short_of_memory) {
+                auto_positions = kDefaultKvResidentPositions / 2;
+                // The text call needs its activations and scratch beside a full stage.
+                // Budget a second stage for them. On the 24 GiB A3B with a streamed
+                // tower, 256 columns still lost the last snapshot at a million positions.
+                const auto keys = states * options.sequences * config.indexer_head_dim *
+                                  pooled_slots * sizeof(float);
+                const auto pool = kv / pages * (auto_positions / kPagedKVPageSize);
+                if (options.fit_prefill_chunk && model.vision_overlay() && kv > free &&
+                    keys + 2 * stage + pool + kResidentHeadroom > free) {
+                    const auto minimum = verify_width * speculative_rows();
+                    options.prefill_chunk = std::min(options.prefill_chunk, std::max(128U, minimum));
+                    max_logit_rows = std::min(options.prefill_chunk, 512U);
+                }
+            } else {
+                fit_residency = true;
+            }
+        }
         memory.ranks.resize(device.size());
         plan_span_chunks();
         plan_weights();
@@ -1736,41 +1792,7 @@ struct Executor::Impl {
         }
         // Its verifications resolve kVectorTokens queries a call (qsa_part_wide).
         if (wide_exact_ready && stream_slots != 0) { stream_kv(options.kv_resident); }
-        if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
-            !model.tensor_parallel()) {
-            RankBinding bind(device, 0);
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            // The indexer's device memory that grows with the context: every attention state's
-            // pooled keys and a prompt chunk's scores of every pooled block. Where it would take
-            // more than half the free memory and a drafter runs (A3B's 917,504 positions on a 24 GB
-            // card; 786,432 fit as they are), half as many positions leave room for the drafter
-            // beside the workspace.
-            std::uint64_t states = mtp ? 1 : 0;
-            for (const LayerPlan& plan : layers) { states += plan.qsa ? 1 : 0; }
-            const std::uint64_t indexer =
-                states * options.sequences * config.indexer_head_dim * pooled_slots * 4 +
-                ops::qsa_indexer_select_workspace_bytes(
-                    static_cast<std::int32_t>(options.prefill_chunk),
-                    static_cast<std::int32_t>(pooled_slots));
-            const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
-            // Every position's KV, which more than the free memory cannot keep on the device.
-            std::uint64_t kv = 0;
-            for (std::size_t i = 0; i < kv_planes().size(); ++i) {
-                kv += kv_plane_bytes(i, kPagedKVPageSize, pages);
-            }
-            kv *= states * options.sequences;
-            // Where it streams, or the drafter is short of memory, the indexer scores a call's
-            // queries in spans whose scores take at most kSelectKeyBytes, and the memory goes to
-            // the prompt's history span and its expert groups (add_history_span) or the drafter.
-            if (short_of_memory || kv > free) { select_key_bytes = kSelectKeyBytes; }
-            fit_pool = true;
-            if (short_of_memory) {
-                stream_kv(kDefaultKvResidentPositions / 2);
-            } else {
-                fit_residency = true;
-            }
-        }
+        if (auto_positions != 0) { stream_kv(auto_positions); }
         plan_vision();
         allocate_ranks();
         allocate_loop();
@@ -2777,7 +2799,8 @@ struct Executor::Impl {
     // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache
     // has given back what it borrows (lent_workspace): a span's wide expert calls and a streamed
     // Vision item's window.
-    [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool lent = true) const {
+    [[nodiscard]] std::size_t workspace_bytes(std::size_t rank, bool lent = true,
+                                               bool include_vision = true) const {
         const std::int32_t t = static_cast<std::int32_t>(options.prefill_chunk);
         const std::uint32_t chunks = lent && rank == 0 ? planned_group_chunks() : 1;
         std::size_t bytes    = ops::hyper_connection_read_workspace_bytes(
@@ -2800,7 +2823,7 @@ struct Executor::Impl {
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
-        if (lent && rank == 0) { bytes = std::max(bytes, vision_window); }
+        if (include_vision && lent && rank == 0) { bytes = std::max(bytes, vision_window); }
         std::vector<const LayerPlan*> planned;
         for (const auto& plan : layers) {
             if (plan.rank == rank) { planned.push_back(&plan); }
@@ -3119,7 +3142,29 @@ struct Executor::Impl {
                 rank.mixer_out = nullptr;
             }
             if (!contrasts()) { rank.lanes = nullptr; }
-            rank.workspace = std::make_unique<DeviceArena>(workspace_bytes(r));
+            // The streamed tower finishes before the text calls. Its window may overwrite
+            // the staging copy, never the canonical host KV or the device residency pool.
+            // Keep the text arena bounded so even a graph replay cannot cross into the stage.
+            if (vision_window && stream_slots && device.size() == 1 &&
+                model.options().experts == ExpertResidency::Device) {
+                const auto text = round_up(workspace_bytes(r, true, false));
+                std::size_t bytes = text;
+                for (std::size_t i = 0; i < rank.stage_planes.size(); ++i) {
+                    bytes += round_up(kv_plane_bytes(i, kPagedKVPageSize, pages));
+                }
+                rank.media_workspace = std::make_unique<DeviceArena>(
+                    std::max<std::size_t>(bytes, vision_window));
+                const auto scope = rank.media_workspace->scope();
+                rank.workspace = std::make_unique<DeviceArena>(rank.media_workspace->alloc_bytes(text));
+                for (std::size_t i = 0; i < rank.stage_planes.size(); ++i) {
+                    const auto plane = kv_plane_bytes(i, kPagedKVPageSize, pages);
+                    if (plane != 0) {
+                        rank.stage_planes[i] = rank.media_workspace->alloc_bytes(plane).data;
+                    }
+                }
+            } else {
+                rank.workspace = std::make_unique<DeviceArena>(workspace_bytes(r));
+            }
             if (r == 0 && rank.workspace->capacity() > round_up(workspace_bytes(r, false))) {
                 workspace_lend_from = round_up(workspace_bytes(r, false));
             }
@@ -3175,7 +3220,7 @@ struct Executor::Impl {
                 rank.ahead_turn.fill(0);
             }
             memory.ranks[r].workspace_bytes +=
-                total + rank.workspace->capacity() +
+                total + (rank.media_workspace ? rank.media_workspace : rank.workspace)->capacity() +
                 (rank.rows_workspace ? rank.rows_workspace->capacity() : 0);
             ranks.push_back(std::move(rank));
         }
@@ -3276,7 +3321,12 @@ struct Executor::Impl {
         if (bytes > vision_window) {
             throw std::invalid_argument("qwen4_exp: a Vision item exceeds the overlay window budget");
         }
-        DeviceArena& arena = *ranks[0].workspace;
+        RankState& rank = ranks[0];
+        if (rank.media_workspace) {
+            rank.kv_staged = nullptr;
+            rank.kv_staged_end = 0;
+        }
+        DeviceArena& arena = rank.media_workspace ? *rank.media_workspace : *rank.workspace;
         if (pools_lent && workspace_lend_from > 0 && arena.used() + bytes > workspace_lend_from) {
             settle_routes();
             forget_prefetches();
@@ -3542,9 +3592,11 @@ struct Executor::Impl {
             slot += 5 * sizeof(std::int32_t);
             fixed += ops::kv_stream_map_bytes(blocks, 1) + kGranule;
         });
-        for (std::size_t i = 0; i < planes.size(); ++i) {
-            if (planes[i].first == 0) { continue; }
-            fixed += kv_plane_bytes(i, kPagedKVPageSize, pages) + kGranule;
+        if (!ranks[0].media_workspace) {
+            for (std::size_t i = 0; i < planes.size(); ++i) {
+                if (planes[i].first == 0) { continue; }
+                fixed += kv_plane_bytes(i, kPagedKVPageSize, pages) + kGranule;
+            }
         }
         if (slot == 0) { return; }
         std::uint64_t beside = snapshots + headroom + history_span_bytes();
@@ -3618,8 +3670,9 @@ struct Executor::Impl {
             RankBinding bind(device, rank.rank);
             const auto planes = kv_planes();
             for (std::size_t i = 0; i < planes.size(); ++i) {
-                if (planes[i].first == 0) { continue; }
+                if (planes[i].first == 0 || rank.media_workspace) { continue; }
                 rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages));
+                rank.stage_planes[i] = rank.kv_staging[i].p;
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
         }
@@ -3634,7 +3687,7 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < state.kv.size(); ++i) {
             const KvPlane& plane = state.kv[i];
             if (plane.p == nullptr || used == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p, plane.bytes / pages * used,
+            CUDA_CHECK(cudaMemcpyAsync(rank.stage_planes[i], plane.p, plane.bytes / pages * used,
                                        cudaMemcpyDefault, rank.stream));
         }
         rank.kv_staged = &state;
@@ -5955,7 +6008,7 @@ struct Executor::Impl {
                     if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
-                        kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
+                        kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
                                 kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
@@ -5979,7 +6032,7 @@ struct Executor::Impl {
                            state.map.blocks);
         } else if (streamed) {
             stage(state, rank, in.first);
-            read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
+            read = kv_view([&](std::size_t i) { return rank.stage_planes[i]; }, kPagedKVPageSize,
                            paged_count, rank.block_table.p, paged_count);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
