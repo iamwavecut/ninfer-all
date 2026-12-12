@@ -102,13 +102,21 @@ sums](flint.md#f16-activation-sums)).
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
-  evenly, and each decodes four rows of an expert once for all of its tokens. Qwen4-35B-A3B's, Qwen3.8-Flash-Next's and, in calls of 2 to 8 tokens, Gemma 4
+  evenly, and each decodes four rows of an expert once for all of its tokens. On sm_80 and newer,
+  `NVFP4` rows reach the warp through shared memory: while a warp decodes four rows, `cp.async`
+  copies its next four into a two-slot ring, 16 bytes a lane, where the format's 36-byte blocks
+  leave the words of a lane unaligned for wide loads in place. Its down products of one token take
+  this form too, where the ring fits the block's shared memory. Qwen4-35B-A3B's, Qwen3.8-Flash-Next's and, in calls of 2 to 8 tokens, Gemma 4
   26B-A4B's and Flint's device experts take grouped kernels that also quantize their middles once
-  ([expert kernels by width](qwen4-35b-a3b.md#expert-kernels-by-width)). One token's products of the
-  other families keep a block per expert: even shares decoded Inkling 2 at 112.9 tok/s against 116.0
-  on an RTX 3090, and Gemma 4 26B-A4B at 451.6 against 457.9 and Flint at 444.7 against 451.6 on an
-  RTX 5090. The sums keep their bits in every form. One layer's gate and up + down products on an A40 (300 W, December 8,
-  2026), µs, before and after the even shares:
+  ([expert kernels by width](qwen4-35b-a3b.md#expert-kernels-by-width)). One token's other products
+  keep a block per expert: even shares decoded Gemma 4 26B-A4B at 451.6 tok/s against 457.9 and
+  Flint at 444.7 against 451.6 on an RTX 5090, and Gemma 4 26B-A4B at 207.7 against 210.1 on an RTX
+  3090 with its rows through the ring. The sums keep their bits in every form. Inkling 2's down
+  products on an RTX 3090 (December 12, 2026), µs, before and after the ring: 24.4 and 22.4 at one
+  token, 34.5 and 31.2 at two, 50.2 and 46.5 at four; it decoded 118.2 tok/s and 119.4 without
+  drafts, 169.3 and 170.2 with DSpark. `IQ4_NL`'s products at four tokens kept their time through
+  the ring (48.8 and 48.9), so the other formats load in place. One layer's gate and up + down
+  products on an A40 (300 W, December 8, 2026), µs, before and after the even shares:
 
   | Tokens | Inkling 2's widths, NVFP4 | DeepSeek-V4.1's widths, IQ1_M and IQ2_XXS |
   |---|---:|---:|
