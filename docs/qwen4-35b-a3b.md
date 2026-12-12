@@ -252,7 +252,13 @@ context of 262,144, greedy, 384 tokens, two runs each, the automatic drafting de
 at 346.3 and 351.1 tok/s, an explanation at 345.9 and 345.7 and a short story at 295.5 and 294.0,
 and the edit of a 3,248-token script ([DFlash2 drafting](#dflash2-drafting)) at 1,054.7, against
 249.7-255.3 without drafts, with the same tokens. A 126,811-token prompt ran at
-9.59k tok/s (10.07k without drafts) and its summary decoded at 296.0 (226.6).
+9.59k tok/s (10.07k without drafts) and its summary decoded at 296.0 (226.6). Its perplexity
+(`ninfer-perplexity`, BF16 KV, windows of 4,096 positions at a stride of 2,048; RTX 3090, 350 W,
+driver 595.112.13) was 4.861 on `ninfer-ppl-1m-v1` with `--quick` (261,161 targets) against 4.710
+for UD-IQ4_XS with the BF16 table: 6.273 against 5.735 on the Chinese reference, 7.874 against
+7.842 on the English long form, 6.666 against 6.553 on the English reference and 1.681 against
+1.656 on code. The weights' formats differ (Q3_K_XL against IQ4_XS), so these numbers mix the
+fine-tune with its quantization.
 
 ### From the safetensors checkpoint
 
