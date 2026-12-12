@@ -654,6 +654,45 @@ rounds, which this delay does not count. The console's done line adds
 `bad_words N rewinds, D dropped, T` when a request rewound, and [Metrics](#metrics) sum the three
 over completed requests.
 
+### Banned scripts
+
+`banned_scripts` (an NInfer field) lists Unicode scripts whose letters the generated text never
+contains. The endpoints that take `bad_words` take it too:
+
+```json
+{
+  "model": "your-model-id",
+  "messages": [{"role": "user", "content": "Ответь по-русски: что такое KV-кэш?"}],
+  "banned_scripts": ["CJK"]
+}
+```
+
+A script is a value of the Unicode Script property (Unicode 17): its long name (`Han`, `Hiragana`,
+`Katakana`, `Hangul`, `Cyrillic`, `Arabic`) or its four-letter code (`Hani`, `Cyrl`), in any case,
+with spaces or hyphens for underscores. `CJK` names Han, Hiragana, Katakana, Hangul and Bopomofo,
+and `Katakana_Or_Hiragana` names Hiragana and Katakana. The field is an array of at most 32
+entries, or `null`; an unknown name, `Common`, `Inherited` or `Unknown` fails with HTTP 400
+`invalid_banned_scripts`. A request without the field bans the scripts of the server's
+`--banned-script` options (repeatable; none by default), and `[]` bans none. The bans use the
+structured-output token masks, so they need `--structured-output`; without it a request that bans
+a script fails with HTTP 400 `banned_scripts_not_supported`, and `--banned-script` refuses to
+start.
+
+A sign that several scripts share belongs to the Common or Inherited script and stays allowed:
+digits, punctuation (CJK punctuation such as `、` and `。` too), the long vowel mark `ー`, fullwidth
+forms, emoji and combining marks. The text is the bytes of the generated tokens, reasoning and
+tool-call text included; a special token has none. A token is banned when its bytes hold a letter
+of a banned script, or end inside a character that bytes after them could make a letter of a
+banned script: byte-level pieces of characters count. So a character of another script that
+begins with the same bytes as a banned letter is written only by tokens that end past those bytes.
+
+The bans do not depend on the text before a token, so the masks of every position and every
+speculative column keep the same tokens out: a draft that holds one is rejected, and a request
+never goes back as it does for a banned word. A request with only banned scripts or words keeps
+its drafts, and its masks fill on the engine thread with no mask thread. The first request with a
+new list builds the list's mask over the vocabulary; the last eight lists are kept. The engine's
+first request with banned scripts also reads the bytes of every token of the vocabulary once.
+
 ## Stop the server
 
 Press Ctrl+C twice to stop the server. The first press only shows a prompt on the console's bottom
@@ -1245,6 +1284,8 @@ The endpoint supports:
   honor it;
 - vLLM's `bad_words`, strings that the reply never contains, with `--structured-output` (see
   [Banned words](#banned-words));
+- NInfer's `banned_scripts`, Unicode scripts whose letters the reply never contains, with
+  `--structured-output` (see [Banned scripts](#banned-scripts));
 - `n:1` and text-only `modalities`;
 - `response_format` of type `text`, `json_object`, or `json_schema` (`name`, optional
   `description`, `schema` and `strict`), and the vLLM and llama.cpp constraint fields
@@ -1793,7 +1834,8 @@ curl http://127.0.0.1:8080/v1/completions -d '{"prompt": "The capital of France 
 
 Both accept `temperature` (below zero samples greedily), `top_k` (zero or below is the widest
 candidate set, 64), `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `seed` (negative for
-a random one), `stop` (a string or up to 32 strings), [`bad_words`](#banned-words), `ignore_eos`,
+a random one), `stop` (a string or up to 32 strings), [`bad_words`](#banned-words),
+[`banned_scripts`](#banned-scripts), `ignore_eos`,
 `stream`, `timings_per_token`,
 `response_format`, the vLLM and llama.cpp constraint fields of [Structured
 output](#structured-output) (`grammar` among them), and llama.cpp's `cache_prompt` (`false` keeps
@@ -2179,6 +2221,7 @@ wire response contains typed `output` Items.
 | `lora` | llama.cpp's [LoRA adapter scales](#lora-adapters-and-control-vectors), or `null`; also accepted by input token count |
 | `thinking_budget` | NInfer extension: positive per-request [thinking cap](#openai-chat-completions), or `null`; rejected by input token count, which does not generate |
 | `bad_words` | vLLM's [banned words](#banned-words), or `null`; needs `--structured-output`; rejected by input token count |
+| `banned_scripts` | NInfer extension: [banned scripts](#banned-scripts), or `null`; needs `--structured-output`; rejected by input token count |
 | `text.format` | `text`, `json_object`, or flat `json_schema`; see [structured output](#structured-output) |
 | `tools` | direct function definitions or namespace groups containing function definitions; see below |
 | `tool_choice` | `auto`, `none`, a named function, `required` over a single callable tool, or function-only `allowed_tools` in either mode; a namespaced selection carries both `namespace` and `name` |
@@ -2491,7 +2534,7 @@ explicitly.
 [default output limit](#default-output-limit); a positive
 value is the complete output budget. `max_tokens:0` is rejected because NInfer does not expose a
 completed zero-output cache-prewarm lifecycle. `temperature` (`0` or more, past Anthropic's `1`),
-`top_p`, `top_k` (clamped to 64 like the OpenAI endpoints), `stop_sequences` and vLLM's [`bad_words`](#banned-words) enter Engine
+`top_p`, `top_k` (clamped to 64 like the OpenAI endpoints), `stop_sequences`, vLLM's [`bad_words`](#banned-words) and NInfer's [`banned_scripts`](#banned-scripts) enter Engine
 execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
 `model_context_window_exceeded`.
@@ -2847,6 +2890,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--webui-mcp-proxy` | relay the WebUI's MCP traffic at `/cors-proxy` (http and https targets) | off |
 | `--ui-config-file PATH` | a JSON object of WebUI settings, reported as `/props` `ui_settings` ([WebUI](#webui)) | none |
 | `--structured-output` | enforce response formats (JSON, JSON Schema, regex, choice, GBNF) and strict tool arguments (see [Structured output](#structured-output)) | off |
+| `--banned-script NAME` | a Unicode script whose letters the reply to a request without `banned_scripts` never contains, repeatable; needs `--structured-output` (see [Banned scripts](#banned-scripts)) | none |
 | `--unconstrained-response-format` | without `--structured-output`, generate a constrained request or strict tools unconstrained instead of refusing them | off |
 | `--no-structured-output-instruction` | keep a constrained request's messages as sent, without the format instruction; the grammar alone enforces the format (see [Structured output](#structured-output)) | instruction added |
 | `--assistant-prefill` | continue a Chat Completions request's trailing assistant message in place, as `/v1/messages` does | off |

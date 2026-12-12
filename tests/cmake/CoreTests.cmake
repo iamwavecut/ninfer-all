@@ -177,6 +177,10 @@ ninfer_add_test(ninfer_bad_words_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_bad_words.cpp"
   LIBRARIES ninfer_text)
 
+ninfer_add_test(ninfer_banned_scripts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_banned_scripts.cpp"
+  LIBRARIES ninfer_text)
+
 ninfer_add_test(ninfer_unicode_scalar_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_unicode_scalar_output.cpp"
   LIBRARIES ninfer_text ninfer::json)

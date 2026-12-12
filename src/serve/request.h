@@ -252,6 +252,9 @@ struct GenerationRequest {
     // vLLM's bad_words, normalized (ninfer::ExecutionOptions::bad_words; needs
     // --structured-output).
     std::vector<std::string> bad_words;
+    // NInfer's banned_scripts, normalized (ninfer::ExecutionOptions::banned_scripts; needs
+    // --structured-output); nullopt takes the server's --banned-scripts.
+    std::optional<std::vector<std::string>> banned_scripts;
     // Benchmark/serving extension shared with vLLM, SGLang and llama.cpp: suppress the
     // checkpoint's default stop tokens so generation runs to the requested token budget.
     // Caller-supplied stop tokens and stop strings still apply.

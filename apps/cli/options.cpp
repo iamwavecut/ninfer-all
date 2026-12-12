@@ -13,6 +13,7 @@
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
 
 #include <cerrno>
 #include <cmath>
@@ -410,6 +411,9 @@ std::string usage_text(const char* argv0) {
            "  --json-schema FILE            enforce a supported JSON schema\n"
            "  --bad-word TEXT               never write this text anywhere in the reply\n"
            "                                (vLLM's bad_words); repeatable\n"
+           "  --banned-script NAME          never write a letter of this Unicode script\n"
+           "                                (Han, Hiragana, Katakana, Hangul, CJK, ...);\n"
+           "                                repeatable\n"
            "  --raw-output                  print the raw generated text without framing\n"
            "  --print-token-ids             also print the generated token ids\n"
            "\n"
@@ -732,6 +736,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.stop_token_ids.push_back(static_cast<TokenId>(token));
         } else if (arg == "--bad-word") {
             options.bad_words.push_back(value(arg));
+        } else if (arg == "--banned-script") {
+            options.banned_scripts.push_back(value(arg));
         } else if (arg == "--stop" || arg == "--reasoning-stop") {
             std::string text = value(arg);
             if (text.empty()) {
@@ -856,6 +862,13 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             (void)text::normalize_bad_words(options.bad_words);
         } catch (const std::invalid_argument& e) {
             throw std::invalid_argument(std::string("--bad-word: ") + e.what());
+        }
+    }
+    if (!options.banned_scripts.empty()) {
+        try {
+            options.banned_scripts = text::normalize_banned_scripts(options.banned_scripts);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--banned-script: ") + e.what());
         }
     }
     if (options.structured_output.kind != StructuredOutputKind::None) {

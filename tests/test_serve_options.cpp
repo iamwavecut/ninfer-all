@@ -270,14 +270,14 @@ int main() {
              {std::vector<std::string>{"--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
               std::vector<std::string>{"--lookup-draft-tokens", "5"},
-              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "32"}}) {
             std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
             full.insert(full.end(), args.begin(), args.end());
             bool rejected = false;
             try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "server accepted --draft-tokens without --spec, "
                                         "--lookup-draft-tokens without --lookup-ngram or a lookup "
-                                        "width past 15");
+                                        "width past 31");
         }
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).embedding_residency ==
@@ -1691,6 +1691,7 @@ int main() {
                                         "--auto-long-anchors",
                                         "--auto-prefix-grid",
                                         "--auto-save-evicted",
+                                        "--banned-script",
                                         "--branch-anchors",
                                         "--cache-tap-ladder",
                                         "--cache-tap-min-gap",
@@ -2298,6 +2299,23 @@ int main() {
         } catch (const std::invalid_argument&) { unconstrained_with_structured_rejected = true; }
         failures += check(unconstrained_with_structured_rejected,
                           "--unconstrained-response-format was accepted with --structured-output");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--structured-output",
+                                 "--banned-script", "cjk", "--banned-script", "Cyrl"})
+                                  .banned_scripts ==
+                              std::vector<std::string>{"Bopomofo", "Cyrillic", "Han", "Hangul",
+                                                       "Hiragana", "Katakana"},
+                          "--banned-script was not normalized");
+        for (const std::vector<std::string>& refused :
+             {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--banned-script", "Han"},
+              std::vector<std::string>{"ninfer-serve", "model.ninfer", "--structured-output",
+                                       "--banned-script", "Common"}}) {
+            bool rejected = false;
+            try {
+                (void)parse(refused);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "--banned-script accepted without --structured-output "
+                                        "or with Common");
+        }
         failures += check(parse({"ninfer-serve", "model.ninfer", "--structured-output"})
                                   .structured_output_instruction &&
                               !parse({"ninfer-serve", "model.ninfer", "--structured-output",

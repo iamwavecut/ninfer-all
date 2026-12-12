@@ -478,7 +478,10 @@ generated token IDs in diagnostics. Repeat `--bad-word TEXT` to ban text from th
 included, as vLLM's `bad_words` does: a reply that completes a banned string goes back to where the
 string began and writes something else there. The CLI then starts the Engine with structured-output
 masks ([banned words](serving.md#banned-words)), and its report adds the rewinds, the tokens they
-dropped and the delay they added when the reply rewound.
+dropped and the delay they added when the reply rewound. Repeat `--banned-script NAME` to keep the
+letters of a Unicode script (`Han`, `Hiragana`, `Katakana`, `Hangul`, `CJK` for all four and
+Bopomofo) out of the reply, as a request's [`banned_scripts`](serving.md#banned-scripts) does; it
+also starts the Engine with structured-output masks.
 
 Run `./build/apps/ninfer --help` for the exact option contract.
 

@@ -100,6 +100,9 @@ struct Options {
     std::vector<StopString> stop_strings;
     // --bad-word: text the reply never contains (ExecutionOptions::bad_words).
     std::vector<std::string> bad_words;
+    // --banned-script: scripts whose letters the reply never contains
+    // (ExecutionOptions::banned_scripts), normalized.
+    std::vector<std::string> banned_scripts;
 
     // Omitted fields are resolved from the loaded model and rendered prompt mode by Engine.
     SamplingOverrides sampling;

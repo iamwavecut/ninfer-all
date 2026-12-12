@@ -30,6 +30,8 @@ struct ResolvedExecutionOptions {
     StructuredOutputOptions structured_output;
     // ExecutionOptions::bad_words as text::normalize_bad_words() returns them.
     std::vector<std::string> bad_words;
+    // ExecutionOptions::banned_scripts as text::normalize_banned_scripts() returns them.
+    std::vector<std::string> banned_scripts;
     std::shared_ptr<text::GrammarState> grammar;
     ResolvedSamplingParameters sampling;
     // Applied once the model closes its reasoning block.
