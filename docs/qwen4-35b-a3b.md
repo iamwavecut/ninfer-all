@@ -364,7 +364,8 @@ The smaller tables are for machines short of disk space, and IQ4_NL is not for t
 ([the n-gram tables](#the-n-gram-tables)).
 
 Serving one to eight requests at once on one GPU with every expert, the engine drafts with the MTP
-block, two tokens a round, each round ending at the first draft at or below probability 0.5; a
+block, two tokens a round, each round ending at the first draft at or below probability 0.8
+([MTP with a confidence floor on one GPU](#mtp-with-a-confidence-floor-on-one-gpu)); a
 step of several requests runs plain while plain steps of that many requests decode faster, which
 the engine measures as it serves ([Adaptive MTP](serving.md#adaptive-mtp)). On an RTX 3090
 (UD-IQ4_XS, INT8 KV, greedy 300-word stories, medians of five waves) 1, 2, 4 and 8 requests at once
@@ -374,7 +375,7 @@ profile showed 1.5% more GPU time a token, in the block's catch-up and prompt pa
 rounds that verify drafts once fewer requests remain. Serving one request at
 a time, where the last eight tokens appeared earlier in the sequence it verifies up to 31 tokens of
 what followed them instead, seven with host experts ([Context lookup](#context-lookup)); with host
-experts it drafts three tokens a round, as Flash-Next does
+experts it drafts three tokens a round at the floor 0.5, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
 go through the artifact's proposal head when it stores one, beside the rare tokens of the text itself
@@ -471,11 +472,11 @@ RTX 3090:
 | Artifact | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
 |---|---|---:|---:|---:|---:|---:|---:|
 | IQ2_S | none | 178.0 | 180.9 | 179.9 | 181.6 | 181.2 | 180.9 |
-|  | automatic: MTP, 2 drafts, floor 0.5 | 291.3 (2.62) | 264.2 (2.36) | 196.6 (1.65) | 259.2 (2.28) | 227.5 (1.93) | 204.1 (1.68) |
+|  | MTP, 2 drafts, floor 0.5 (then automatic) | 291.3 (2.62) | 264.2 (2.36) | 196.6 (1.65) | 259.2 (2.28) | 227.5 (1.93) | 204.1 (1.68) |
 |  | DFlash2, 4 drafts, floor 0.7 | 376.1 (4.06) | 296.3 (3.04) | 189.4 (1.67) | 282.0 (2.78) | 233.1 (2.10) | 198.5 (1.72) |
 |  | DFlash2, 6 drafts, floor 0.6 | 410.0 (5.06) | 303.4 (3.40) | 184.7 (1.68) | 283.3 (3.07) | 237.2 (2.24) | 195.2 (1.75) |
 | IQ3_S | none | 173.8 | 174.1 | 174.2 | 174.0 | 174.3 | 173.6 |
-|  | automatic: MTP, 2 drafts, floor 0.5 | 271.3 (2.61) | 254.3 (2.41) | 190.9 (1.67) | 241.6 (2.24) | 210.7 (1.92) | 197.5 (1.74) |
+|  | MTP, 2 drafts, floor 0.5 (then automatic) | 271.3 (2.61) | 254.3 (2.41) | 190.9 (1.67) | 241.6 (2.24) | 210.7 (1.92) | 197.5 (1.74) |
 |  | DFlash2, 4 drafts, floor 0.7 | 348.0 (4.06) | 299.8 (3.36) | 179.6 (1.65) | 261.0 (2.71) | 212.4 (2.00) | 183.1 (1.72) |
 |  | DFlash2, 6 drafts, floor 0.6 | 390.3 (5.11) | 309.0 (3.92) | 175.9 (1.69) | 259.1 (2.90) | 209.2 (2.09) | 178.8 (1.75) |
 
@@ -484,11 +485,11 @@ RTX 5090:
 | Artifact | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
 |---|---|---:|---:|---:|---:|---:|---:|
 | IQ2_S | none | 298.5 | 294.7 | 295.3 | 298.2 | 298.2 | 299.7 |
-|  | automatic: MTP, 2 drafts, floor 0.5 | 511.2 (2.62) | 463.6 (2.32) | 350.3 (1.64) | 445.3 (2.17) | 405.7 (1.96) | 341.4 (1.61) |
+|  | MTP, 2 drafts, floor 0.5 (then automatic) | 511.2 (2.62) | 463.6 (2.32) | 350.3 (1.64) | 445.3 (2.17) | 405.7 (1.96) | 341.4 (1.61) |
 |  | DFlash2, 4 drafts, floor 0.7 | 690.5 (4.15) | 525.3 (3.06) | 316.0 (1.59) | 491.8 (2.66) | 415.5 (2.12) | 320.8 (1.61) |
 |  | DFlash2, 6 drafts, floor 0.6 | 804.6 (5.49) | 512.8 (3.22) | 310.6 (1.60) | 504.3 (2.89) | 423.7 (2.29) | 313.3 (1.63) |
 | IQ3_S | none | 289.5 | 289.1 | 288.1 | 289.0 | 288.2 | 287.3 |
-|  | automatic: MTP, 2 drafts, floor 0.5 | 504.1 (2.64) | 431.1 (2.27) | 355.4 (1.72) | 404.9 (2.07) | 380.5 (1.89) | 359.2 (1.74) |
+|  | MTP, 2 drafts, floor 0.5 (then automatic) | 504.1 (2.64) | 431.1 (2.27) | 355.4 (1.72) | 404.9 (2.07) | 380.5 (1.89) | 359.2 (1.74) |
 |  | DFlash2, 4 drafts, floor 0.7 | 664.9 (4.06) | 500.2 (2.95) | 343.3 (1.78) | 440.9 (2.39) | 386.5 (2.02) | 327.3 (1.67) |
 |  | DFlash2, 6 drafts, floor 0.6 | 778.6 (5.21) | 495.4 (3.14) | 343.5 (1.80) | 456.2 (2.58) | 392.9 (2.15) | 318.4 (1.68) |
 
@@ -580,7 +581,7 @@ limit; driver 620.73.04, Xeon W-2133, PCIe 3.0 x16):
 | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
 |---|---:|---:|---:|---:|---:|---:|
 | none | 170.2 | 162.5 | 162.3 | 161.9 | 161.8 | 154.2 |
-| automatic: MTP, 2 drafts, floor 0.5 | 265.8 (2.66) | 222.7 (2.36) | 179.8 (1.73) | 255.6 (2.45) | 211.9 (1.97) | 170.3 (1.64) |
+| MTP, 2 drafts, floor 0.5 (then automatic) | 265.8 (2.66) | 222.7 (2.36) | 179.8 (1.73) | 255.6 (2.45) | 211.9 (1.97) | 170.3 (1.64) |
 | DFlash2, 4 drafts, floor 0.7 | 323.5 (4.12) | 262.2 (3.07) | 164.2 (1.65) | 288.0 (3.36) | 213.5 (2.09) | 168.0 (1.67) |
 | DFlash2, 6 drafts, floor 0.6 | 374.7 (5.32) | 254.8 (3.27) | 173.6 (1.66) | 304.9 (3.79) | 203.1 (2.22) | 175.5 (1.71) |
 
@@ -589,7 +590,7 @@ RTX 5090 (575 W, its default limit; driver 595.99.02, Ryzen 7 9800X3D, PCIe 5.0 
 | Drafts | AIME, thinking | Code | Greedy prose | Code, thinking | Prose, thinking | Sampled prose |
 |---|---:|---:|---:|---:|---:|---:|
 | none | 365.6 | 366.8 | 360.1 | 355.6 | 364.9 | 364.1 |
-| automatic: MTP, 2 drafts, floor 0.5 | 572.7 (2.63) | 525.6 (2.42) | 390.7 (1.66) | 500.4 (2.24) | 437.9 (1.88) | 403.3 (1.70) |
+| MTP, 2 drafts, floor 0.5 (then automatic) | 572.7 (2.63) | 525.6 (2.42) | 390.7 (1.66) | 500.4 (2.24) | 437.9 (1.88) | 403.3 (1.70) |
 | DFlash2, 4 drafts, floor 0.7 | 725.8 (3.99) | 665.6 (3.64) | 379.8 (1.73) | 589.3 (3.02) | 429.4 (1.95) | 360.7 (1.66) |
 | DFlash2, 6 drafts, floor 0.6 | 796.6 (4.91) | 726.2 (4.47) | 379.3 (1.77) | 622.0 (3.45) | 448.9 (2.13) | 363.1 (1.68) |
 
@@ -972,7 +973,21 @@ second. The sampled runs used temperature 0.75, Gumbel sampling and seed 72341.
 | 3, 1, sampled | 275.3 → 301.4 | 418.3 → 463.7 |
 
 For all five settings, each build returned the same reasoning and answer for each prompt. The
-automatic two-draft, 0.5-floor setting on the 4090 measured 331.9 and 334.0 tokens per second.
+two-draft, 0.5-floor setting, then the automatic one, on the 4090 measured 331.9 and 334.0 tokens
+per second.
+
+The automatic two drafts with device experts stop at the floor 0.8. Against 0.5 (UD-IQ4_XS, the
+IQ4_NL table in RAM, INT8 KV, a 32,768-token context, 384 tokens of code, an explanation and a story
+in Russian at temperatures 0, 0.7 and 1, each twice, 2026-12-12), the sum of the 18 decode rates rose
+0.86% on an RTX 3090 (13 of 18 faster, -0.8% to +4.4%), 1.51% on an RTX 4090 (16 faster; code at
+0.7 lost 1.7% and 3.2%) and 2.43% on an RTX 5090 (15 faster, -1.1% to +11.8%). On the 5090 the
+floors 0.9 and 0.95 summed within 0.1% of 0.8, and four requests at once (`--max-concurrency 4`,
+greedy stories, three waves) decoded 672, 704 and 679 tok/s against 634, 667 and 672 (+4.3%). After
+a 252,351-token prompt (RTX 3090, 262,144 positions, 256 greedy tokens) the floors 0.8 and 0.5
+decoded 219.2 and 219.3 tok/s, and 234.3 to 234.7 and 233.5 from the cached prompt. With
+host experts, whose rounds draft three tokens, 0.8 decoded code 15% and 9% slower than 0.5 on the
+5090 (greedy and at temperature 1) and the explanation and story within -9% to +4%, so host
+experts keep 0.5.
 
 ### Context lookup
 
@@ -1704,7 +1719,7 @@ a context of 16,384, `ninfer-serve` with one request at a time, one run per cell
 code and prose prompts of `scripts/pods/serve_ab.py` without and with thinking, an AIME 2006 problem
 (ordered pairs summing to 1,000 without a zero digit) with thinking, greedy, and the prose prompt at
 the release's sampling (seed 7), up to 512 tokens. Prose ended at 340, 323 and 302 tokens, sampled
-prose at 317, 364 and 254. Automatic drafting is the MTP block's two drafts at the floor 0.5 beside
+prose at 317, 364 and 254. Automatic drafting was then the MTP block's two drafts at the floor 0.5 beside
 the context lookup. Tok/s:
 
 | Card, artifact | Drafts | Code | Prose | Code, thinking | Prose, thinking | AIME, thinking | Sampled prose |

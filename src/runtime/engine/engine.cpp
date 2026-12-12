@@ -336,9 +336,15 @@ EngineOptions with_family_speculation(EngineOptions options) {
                                    ? SpeculativeOptions::kAutomaticDeviceDraftTokens
                                    : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
-    // --draft-min-p sets the floor.
+    // --draft-min-p sets the floor. Qwen4-35B-A3B's two drafts with device experts stop at a
+    // higher floor: against 0.5, 0.8 decoded three prompts at three temperatures 0.9%, 1.5% and
+    // 2.4% faster on an RTX 3090, 4090 and 5090 (0.9 and 0.95 as fast as 0.8 on the 5090), and
+    // four requests at once 4.3% faster on the 5090; with host experts' three drafts it decoded
+    // code 9-15% slower there.
     if (flash_next && !speculative.draft_min_p) {
-        speculative.draft_min_p = SpeculativeOptions::kAutomaticDraftMinP;
+        speculative.draft_min_p = a3b && options.expert_residency == ExpertResidency::Device
+                                      ? SpeculativeOptions::kAutomaticDeviceDraftMinP
+                                      : SpeculativeOptions::kAutomaticDraftMinP;
     }
     // Qwen4-35B-A3B serving one request on one device also verifies a context lookup, up to
     // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,

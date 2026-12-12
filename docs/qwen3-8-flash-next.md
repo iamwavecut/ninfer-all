@@ -953,7 +953,9 @@ The first draft at or below the floor participates in verification. Eager chains
 the confidence on the host between steps. Verification widths up to 8 have their own CUDA Graphs. A round of several requests runs without
 graphs; the graphs of a single request's passes are captured at startup and shared by the
 sequences. The floor is part of the disk context-cache profile. `--spec mtp` keeps the full window
-unless `--draft-min-p` is set; the automatic drafting uses 0.5 unless `--draft-min-p` sets another
+unless `--draft-min-p` is set; the automatic drafting uses 0.5 (0.8 for Qwen4-35B-A3B's two
+drafts with device experts, [MTP with a confidence
+floor](qwen4-35b-a3b.md#mtp-with-a-confidence-floor-on-one-gpu)) unless `--draft-min-p` sets another
 floor (0 keeps the full window). On an RTX 4090 with the IQ3_S release's
 host experts (EPYC 7V13, 32-CPU quota, 64K context; 256 greedy tokens after a code prompt, a prose
 prompt and a 31,865-token document, once per `--kv-dtype` format) three drafts with the floor 0.5

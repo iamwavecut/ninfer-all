@@ -58,7 +58,8 @@ struct SpeculativeOptions {
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses Flash-Next MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic; kAutomaticDeviceDraftMinP for
+    // Qwen4-35B-A3B's device experts), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
@@ -114,7 +115,8 @@ struct SpeculativeOptions {
     // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
-    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round, with its MTP block
+    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round ending at the first
+    // draft at or below kAutomaticDeviceDraftMinP, with its MTP block
     // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
     // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
     // them unless lookup_ngram is set; Flint at max_concurrency
@@ -129,6 +131,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticDeviceDraftTokens = 2;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
+    static constexpr float kAutomaticDeviceDraftMinP           = 0.8F;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
