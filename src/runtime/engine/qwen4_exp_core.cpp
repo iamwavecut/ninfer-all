@@ -620,9 +620,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
-                           "of its blocks on the device",
+                           "of its blocks on the device (%u positions a layer)",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
-                           double(memory.kv_bytes) / 1048576.0);
+                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions);
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

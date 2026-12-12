@@ -1178,7 +1178,8 @@ device experts at 65,130.
 With device experts on one GPU, the sparse-attention KV streams from pinned host memory, as with
 host experts, where every position's KV would leave less than 320 MiB of device memory beside the
 sequences' snapshots once the rest of the engine is allocated (`--kv-resident auto`, the default):
-32,768 positions' blocks stay on the device, 16,384 where a drafter runs and the indexer would take
+each layer keeps as many positions' blocks on the device as leave that room beside a layer's staging
+copy and the prompt span, at least 32,768, or 16,384 where a drafter runs and the indexer would take
 more than half the memory free after the weights, which then also scores a prompt chunk's queries in
 spans ([streamed KV](qwen3-8-flash-next.md#streamed-sparse-attention-kv)). On an RTX 3090 with MTP,
 204,800 positions of UD-IQ4_XS stay on the device (2,608 MiB of state, 233 MiB left free) and a
@@ -1187,6 +1188,16 @@ same text as streamed KV; with the indexer's selection reading its keys from glo
 pass, 226.8 (231.8 and 232.6), and with one query a
 block of threads in the indexer's scoring, 216.2 resident and 204.7 streamed (194.4 from the context
 cache). 215,040 positions and longer stream.
+At 262,144 positions the RTX 3090 with MTP keeps 141,208 positions' blocks a layer (1,564 MiB; 227
+MiB free after startup). After a prompt of 252,351 tokens a summary of 256 tokens decoded at 219.5
+and 223.4 tok/s in two runs, then 235.3 to 239.9 from the context cache, against 219.7, 229.8 and
+230.3 with a pool of 32,768 positions; pools set by hand decoded 219.1, 233.1 and 233.8 at 65,536
+and 221.3, 238.6 and 239.2 at 131,072, and 196,608 ran out of memory at startup. The prompt ran at
+3.39k and 3.50k tok/s (3.40k with 32,768), and every run wrote the same tokens. Without drafts at
+524,288 positions the fixed pool also leaves room for the prompt span, which the pool keeps: it
+grows only to 37,944 positions (382 MiB, 949 MiB free), and four cold prompts of 252,351 tokens ran
+at 3.82k to 4.19k tok/s against 3.54k to 4.21k in three with 32,768, the decode 142.2 to 151.2 tok/s
+against 137.8 to 151.2.
 The longer contexts then run with every expert on the device. Another RTX 3090 (350 W; Ryzen 9 7945HX,
 PCIe 4.0 x16, driver 610.57.04) and another RTX 5090 (575 W; Ryzen 9 9950X3D, PCIe 5.0 x16, driver
 595.112.07) ran the prompts above, at 1,048,098 tokens also with host experts on the same host:
