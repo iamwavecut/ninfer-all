@@ -1252,6 +1252,14 @@ void vision_residency_test(const char* artifact) {
         auto placed             = o;
         placed.vision_residency = residency;
         const bool streamed     = residency == ninfer::VisionResidency::Overlay;
+        // The second prompt crosses the media limit. Its tower reuses the storage
+        // of a KV stage that text filled in the preceding round.
+        if (const char* kv = std::getenv("NINFER_FLASH_NEXT_VISION_STREAM_KV");
+            kv && std::string_view(kv) == "1") {
+            placed.max_context = 32768;
+            placed.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(32768);
+            placed.kv_resident_positions = 16384;
+        }
         ninfer::Engine engine(placed);
         for (const auto& input : prompts) {
             const auto start  = std::chrono::steady_clock::now();
