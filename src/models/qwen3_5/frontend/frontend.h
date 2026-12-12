@@ -154,7 +154,8 @@ public:
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
-                        std::span<const std::string> bad_words    = {}) const;
+                        std::span<const std::string> bad_words    = {},
+                        std::span<const std::string> banned_scripts = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence

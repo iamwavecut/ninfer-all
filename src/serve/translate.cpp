@@ -481,6 +481,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
         }
     }
     options.execution.bad_words      = request.bad_words;
+    options.execution.banned_scripts = request.banned_scripts.value_or(server.banned_scripts);
     options.execution.logprobs       = request.logprobs;
     options.execution.readout_tokens = request.readout_tokens;
     options.execution.speculative_drafting = request.speculative_drafting;

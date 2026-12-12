@@ -231,6 +231,9 @@ struct ServeOptions {
     // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
     std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
+    // --banned-script (repeatable): the scripts whose letters the reply to a request that names
+    // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
+    std::vector<std::string> banned_scripts;
     bool concurrent_prefill = false; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;

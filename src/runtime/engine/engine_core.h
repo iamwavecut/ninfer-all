@@ -324,6 +324,10 @@ public:
                 throw std::invalid_argument(
                     "bad_words require an Engine started with structured_output");
             }
+            if (!member.options.execution.banned_scripts.empty() && !structured_output_) {
+                throw std::invalid_argument(
+                    "banned_scripts require an Engine started with structured_output");
+            }
             if (member.pending_deadline == Clock::time_point{}) {
                 member.pending_deadline = submitted + pending_timeout_;
             }
@@ -384,7 +388,8 @@ public:
                     instance_.frontend.thinking_control_token_count());
                 auto output = instance_.frontend.make_output_session(
                     member.prompt, options.stop, options.output, options.execution.thinking,
-                    options.execution.structured_output, options.execution.bad_words);
+                    options.execution.structured_output, options.execution.bad_words,
+                    options.execution.banned_scripts);
                 // Strict tool arguments bring a grammar without a structured final format.
                 if (output.grammar_state() && !structured_output_) {
                     throw std::invalid_argument(
