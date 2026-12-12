@@ -103,8 +103,7 @@ struct ExecutorOptions {
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
     // blocks as leave that room beside the staging copy and the widest prompt span with its expert
     // groups, at least kDefaultKvResidentPositions, or half as many where a drafter runs and the
-    // indexer's pooled keys and a prompt chunk's scores of every pooled block would take more than
-    // half the device memory free after the weights.
+    // indexer needs over half the free memory or the streamed prompt budget exceeds it.
     bool kv_resident_when_short = false;
     bool fit_prefill_chunk = false; // The Engine may narrow its automatic prompt chunk.
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
