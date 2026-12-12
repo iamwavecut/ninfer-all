@@ -15,7 +15,9 @@
 //    positions, nothing for the rows that complete no group.
 //  - index_scores of decode rows and of a chunk's rows in fours, with and without candidate blocks;
 //    select_topk and select_candidates with ties (both zeros among them), -inf and NaN scores,
-//    fewer selectable positions or blocks than chosen, and rows over several 1024-value chunks;
+//    fewer selectable positions or blocks than chosen, and rows over several 1024-value chunks,
+//    in one CTA a row and split into parts (rows of several lengths under one grid, parts with
+//    few or no selectable values), the split counters back at zero;
 //    select_candidates' block maxima in rows of the blocks a row sees, under masks of a
 //    1,000,000-position context, and its refusal of a shorter scratch row.
 //    candidate_lists against each group's union of masks; index_scores and select_topk over listed
@@ -1183,8 +1185,32 @@ std::vector<float> score_row(int n, int pattern, std::mt19937& rng) {
     return v;
 }
 
+// A split selection's choices and counters for t rows of `parts` parts of `count` (none for one
+// part); the counters start at zero and must end there.
+struct SplitScratch {
+    DeviceBuffer chosen, done;
+    k::SelectSplit split;
+    SplitScratch(int t, int parts, int count)
+        : chosen(std::size_t(t) * std::max(parts, 1) * count * 4), done(std::size_t(t) * 4) {
+        chosen.fill(0x7F);
+        done.fill(0);
+        split = {.parts  = parts,
+                 .chosen = parts > 1 ? as<std::int32_t>(chosen) : nullptr,
+                 .done   = parts > 1 ? as<unsigned>(done) : nullptr};
+    }
+    // Counters left nonzero after the call.
+    std::size_t stray(int t) {
+        const auto left = download<std::uint32_t>(done, std::size_t(t));
+        return std::size_t(std::count_if(left.begin(), left.end(), [](std::uint32_t v) { return v != 0; }));
+    }
+};
+
+std::string split_name(int parts) {
+    return parts > 1 ? ", " + std::to_string(parts) + " parts" : std::string();
+}
+
 void select_topk(const std::vector<int>& positions, int ratio, int count, int pattern,
-                 std::mt19937& rng) {
+                 std::mt19937& rng, int parts = 1) {
     const int t = int(positions.size());
     std::vector<int> n(static_cast<std::size_t>(t));
     for (int r = 0; r < t; ++r) { n[std::size_t(r)] = (positions[std::size_t(r)] + 1) / ratio; }
@@ -1197,11 +1223,12 @@ void select_topk(const std::vector<int>& positions, int ratio, int count, int pa
     }
     DeviceBuffer ds = upload(scores), dp = upload(ints(positions)), out(std::size_t(t) * count * 4);
     out.fill(0x7F);
-    k::select_topk(as<float>(ds), width, t, as<std::int32_t>(dp), ratio, count,
-                   as<std::int32_t>(out), nullptr);
+    SplitScratch scratch(t, parts, count);
+    k::select_topk(as<float>(ds), width, t, as<std::int32_t>(dp), ratio, count, k::ListedRows{},
+                   as<std::int32_t>(out), nullptr, scratch.split);
     sync("select_topk");
     const auto got    = download<std::int32_t>(out, std::size_t(t) * count);
-    std::size_t wrong = 0;
+    std::size_t wrong = scratch.stray(t);
     for (int r = 0; r < t; ++r) {
         const float* row = scores.data() + std::size_t(r) * width;
         std::vector<int> order;
@@ -1219,14 +1246,15 @@ void select_topk(const std::vector<int>& positions, int ratio, int count, int pa
     std::string sizes;
     for (const int v : n) { sizes += (sizes.empty() ? "" : ",") + std::to_string(v); }
     report(wrong == 0, "select_topk " + std::to_string(count) + " of " + sizes + " (pattern " +
-                           std::to_string(pattern) + "): " + std::to_string(wrong) + " wrong");
+                           std::to_string(pattern) + split_name(parts) + "): " +
+                           std::to_string(wrong) + " wrong");
 }
 
 // `context` > 0 sizes the masks for a context of that many positions, far past the rows' own (a
 // chunk's rows early in a long context); the block maxima then still take one row of the blocks
 // the rows see, followed by a guard the kernel must not write.
 void select_candidates(const std::vector<int>& positions, int ratio, int keep, int pattern,
-                       std::mt19937& rng, int context = 0) {
+                       std::mt19937& rng, int context = 0, int parts = 1) {
     constexpr int block = 8;
     const int t         = int(positions.size());
     std::vector<int> n(static_cast<std::size_t>(t));
@@ -1256,12 +1284,14 @@ void select_candidates(const std::vector<int>& positions, int ratio, int keep, i
                  scratch((std::size_t(t) * stride + kGuard) * 4);
     mask.fill(0xFF);
     scratch.fill(0x5A);
+    SplitScratch split(t, parts, keep);
     k::select_candidates(as<float>(ds), width, t, as<std::int32_t>(dp), ratio, block, keep,
-                         as<std::uint32_t>(mask), words, as<float>(scratch), stride, nullptr);
+                         as<std::uint32_t>(mask), words, as<float>(scratch), stride, nullptr,
+                         split.split);
     sync("select_candidates");
     const auto got    = download<std::uint32_t>(mask, std::size_t(t) * words);
     const auto tail   = download<std::uint32_t>(scratch, std::size_t(t) * stride + kGuard);
-    std::size_t wrong = 0;
+    std::size_t wrong = split.stray(t);
     for (std::size_t i = std::size_t(t) * stride; i < tail.size(); ++i) {
         wrong += tail[i] != 0x5A5A5A5AU ? 1 : 0;
     }
@@ -1293,7 +1323,7 @@ void select_candidates(const std::vector<int>& positions, int ratio, int keep, i
                            " (pattern " + std::to_string(pattern) +
                            (context > 0 ? ", masks of " + std::to_string(context) + " positions"
                                         : std::string()) +
-                           "): " + std::to_string(wrong) + " wrong words");
+                           split_name(parts) + "): " + std::to_string(wrong) + " wrong words");
 }
 
 // A scratch stride below the blocks of a row's width is refused before any launch.
@@ -1311,7 +1341,8 @@ void select_candidates_stride() {
 // (bit for bit, -inf where a row does not keep a listed block) and select_topk over the listed rows
 // against select_topk over the whole rows (the same positions).
 void listed_index(const std::string& name, const std::vector<int>& positions,
-                  const std::vector<int>& sequences, int group, int keep, std::mt19937& rng) {
+                  const std::vector<int>& sequences, int group, int keep, std::mt19937& rng,
+                  int parts = 1) {
     constexpr int block = 8;
     const int t         = int(positions.size());
     const bool chunk    = sequences.empty();
@@ -1413,17 +1444,18 @@ void listed_index(const std::string& name, const std::vector<int>& positions,
     }
     k::select_topk(as<float>(whole), width, t, as<std::int32_t>(dp), 1, 512,
                    as<std::int32_t>(top_whole), nullptr);
+    SplitScratch split(t, parts, 512);
     k::select_topk(as<float>(listed), capacity * block, t, as<std::int32_t>(dp), 1, 512,
                    k::ListedRows{.list     = as<std::int32_t>(dlist),
                                  .counts   = as<std::int32_t>(dcounts),
                                  .capacity = capacity,
                                  .group    = group,
                                  .block    = block},
-                   as<std::int32_t>(top_listed), nullptr);
+                   as<std::int32_t>(top_listed), nullptr, split.split);
     sync("select_topk listed");
     const auto want_top = download<std::int32_t>(top_whole, std::size_t(t) * 512);
     const auto got_top  = download<std::int32_t>(top_listed, std::size_t(t) * 512);
-    std::size_t wrong_top = 0;
+    std::size_t wrong_top = split.stray(t);
     for (std::size_t i = 0; i < want_top.size(); ++i) { wrong_top += got_top[i] != want_top[i] ? 1 : 0; }
     report(wrong_lists == 0 && differ == 0 && compared > 0 && wrong_top == 0,
            "listed index " + name + ": " + std::to_string(wrong_lists) + " wrong list entries, " +
@@ -2642,6 +2674,20 @@ int main() {
         listed_index("decode rows", {40000, 16500, 70001}, {0, 1, 2}, 1, 2048, rng);
         listed_index("a chunk's rows in fours", range(30000, 14), {}, 4, 2048, rng);
         listed_index("a small keep", range(9000, 9), {}, 4, 64, rng);
+        // Split selections: rows of several lengths under one grid (parts past a row's own
+        // unused), parts of a few or no selectable values, more parts than a row has values for.
+        select_topk({0, 98, 1023, 8999, 70000, 199999}, 1, 512, 0, rng, 19);
+        select_topk({1999, 6001, 300000}, 2, 512, 1, rng, 17);
+        select_topk({3000, 90000}, 1, 512, 2, rng, 13);
+        select_topk({9000, 120000}, 1, 512, 3, rng, 15);
+        select_topk({49999}, 1, 1024, 1, rng, 6);
+        select_topk({262143}, 1, 512, 0, rng, 22);
+        select_candidates({99, 39999, 16391, 199999}, 1, 2048, 0, rng, 0, 3);
+        select_candidates({0, 1, 20001, 400001}, 2, 300, 1, rng, 0, 8);
+        select_candidates({29999, 99999}, 1, 2048, 2, rng, 0, 2);
+        select_candidates({0, 2047, 4095, 8191, 999999}, 1, 2048, 0, rng, 1000000, 7);
+        listed_index("decode rows, split", {40000, 16500, 70001}, {0, 1, 2}, 1, 2048, rng, 5);
+        listed_index("a small keep, split", range(9000, 9), {}, 4, 64, rng, 3);
 
         sparse_attention({"window only", {0, 50, 3000}, {0, 1, 2}, 0, kRing, 0, 2, 1}, rng);
         sparse_attention({"window only", {0, 50, 3000}, {0, 1, 2}, 0, kRing, 0, 2, 8}, rng);
