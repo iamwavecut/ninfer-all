@@ -3214,7 +3214,10 @@ but are rounded and are not the aggregation source. Console lines use local
 prefixed `engine |` that `--log-level` filters: the device route profile the Engine installs and a
 calibration it runs are `info`; an ignored or unsaved profile, recovery from out of memory or,
 with `--recover-invariant-failures`, from a broken invariant, and context stores rebuilt after it
-are warnings; a worker crash or repeated recoveries that fail every pending request are errors. OpenAI Responses, OpenAI Chat, and Anthropic
+are warnings; a worker crash or repeated recoveries that fail every pending request are errors.
+When startup stops because the device runs out of memory while the runtime initializes or prepares
+CUDA graphs, a second error line names the options that size the requests' state, KV and workspace
+(`--max-concurrency` and `--max-context`; `ninfer` names `--max-context`). OpenAI Responses, OpenAI Chat, and Anthropic
 generation requests receive a request ID when they enter synchronous preparation. Successful
 preparation produces `request_start`; a preparation failure produces `request_rejected` without a
 matching start. Later generation failures produce `request_error`. Schema/model validation
