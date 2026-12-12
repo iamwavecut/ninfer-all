@@ -1357,6 +1357,15 @@ struct Executor::Impl {
     // stream_slots pages of 4 positions on the device, from which calls of at most stream_width
     // tokens read; wider calls read the rank's staging copy. Zero: every layer resident.
     std::uint32_t stream_slots = 0, stream_width = 0;
+    // --kv-resident auto with device experts: the KV stays on the device when it fits there
+    // beside everything else, the sequences' snapshots and kResidentHeadroom, decided once the
+    // rest is in (allocate_attention_kv), and streams otherwise.
+    bool fit_residency = false;
+    // What a resident KV leaves free beside the snapshots for the CUDA Graphs, the kernels loaded
+    // at first use and the Engine's later allocations: Qwen4-35B-A3B with MTP on an RTX 3090 left
+    // 393 MiB at 204,800 positions, of which the rest of startup took 160 MiB (233 MiB free after
+    // it), and 258 MiB at 215,040 (79 MiB after), which streams with this headroom.
+    static constexpr std::uint64_t kResidentHeadroom = 320ULL << 20;
     // The workspace bytes a call's indexer scores may take at once (ops::qsa_indexer_select); 0
     // scores every query of a call at once.
     std::size_t select_key_bytes = 0;
@@ -1704,19 +1713,6 @@ struct Executor::Impl {
         if (wide_exact_ready && stream_slots != 0) { stream_kv(options.kv_resident); }
         if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
             !model.tensor_parallel()) {
-            std::uint64_t whole = 0;
-            for (const LayerPlan& plan : layers) {
-                if (!plan.qsa) { continue; }
-                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
-                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages,
-                                            static_cast<std::uint64_t>(plan.qsa->kv_heads));
-                }
-            }
-            if (mtp) {
-                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
-                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages);
-                }
-            }
             RankBinding bind(device, 0);
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -1734,12 +1730,12 @@ struct Executor::Impl {
                     static_cast<std::int32_t>(options.prefill_chunk),
                     static_cast<std::int32_t>(pooled_slots));
             const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
-            const std::uint64_t kv = whole * options.sequences;
-            if (kv > free / 2) {
-                stream_kv(short_of_memory ? kDefaultKvResidentPositions / 2
-                                          : kDefaultKvResidentPositions);
+            if (short_of_memory) {
+                stream_kv(kDefaultKvResidentPositions / 2);
+                select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4;
+            } else {
+                fit_residency = true;
             }
-            if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
         }
         plan_vision();
         allocate_ranks();
@@ -1747,10 +1743,11 @@ struct Executor::Impl {
         allocate_exchange();
         allocate_vision();
         allocate_sequences();
-        allocate_staging();
         if (verify_width > 0) { allocate_speculation(); }
         allocate_span();
         if (dflash2_operands || (verify_width > 0 && options.dspine)) { allocate_drafter(); }
+        allocate_attention_kv();
+        allocate_staging();
         allocate_device_span();
         allocate_cache();
         require_wide_route();
@@ -3419,10 +3416,81 @@ struct Executor::Impl {
         return cache;
     }
 
-    // A sparse-attention layer's per-sequence state: paged KV (one plane per K or V vector and
-    // per scale, each [leading, page, head, page]), pooled keys and the indexer's tail. A
-    // streamed layer keeps the paged KV in pinned host memory, and its pool and map on the device.
-    void allocate_attention_state(LayerState& state, std::size_t rank, std::uint32_t heads = 0) {
+    // A sparse-attention layer's per-sequence state before its KV (allocate_attention_kv): the
+    // indexer's pooled keys and tail.
+    void allocate_attention_state(LayerState& state, std::size_t rank) {
+        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
+        state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
+                                    (config.indexer_compress_ratio - 1) * 4);
+        memory.ranks[rank].state_bytes += state.pooled.bytes + state.tail.bytes;
+    }
+
+    // Every sparse-attention state of every sequence, with its rank and KV heads (0: the
+    // model's).
+    template <class Visit>
+    void each_attention_state(Visit&& visit) {
+        for (SequenceState& sequence : sequences) {
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                if (layers[i].qsa) {
+                    visit(sequence.layers[i], layers[i].rank,
+                          static_cast<std::uint32_t>(layers[i].qsa->kv_heads));
+                }
+            }
+            for (std::size_t r = 0; r < rank_layers.size(); ++r) {
+                for (std::size_t i = 0; i < rank_layers[r].size(); ++i) {
+                    const LayerPlan& plan = rank_layers[r][i];
+                    if (plan.qsa) {
+                        visit(sequence.rank_layers[r][i], plan.rank,
+                              static_cast<std::uint32_t>(plan.qsa->kv_heads));
+                    }
+                }
+            }
+            if (mtp) { visit(sequence.mtp, model.head_rank(), 0U); }
+        }
+    }
+
+    // The sparse-attention layers' paged KV, once everything else a sequence and a round need is
+    // in: with fit_residency, on the device when every position's KV leaves kResidentHeadroom
+    // free there (Qwen4-35B-A3B with MTP at 204,800 positions on an RTX 3090: 2,269 MiB, which
+    // decoded 1.06-1.11 times as fast as streamed after 190,322 tokens), else streamed.
+    void allocate_attention_kv() {
+        if (fit_residency) {
+            std::uint64_t whole = 0;
+            each_attention_state([&](LayerState&, std::size_t, std::uint32_t heads) {
+                for (std::size_t i = 0; i < kv_planes().size(); ++i) {
+                    whole += kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
+                }
+            });
+            // The snapshot and the hold of every sequence's recurrent state that the Engine sizes
+            // once the executor is in (size_snapshot).
+            std::uint64_t snapshots = 0;
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                each_part(sequences.front(), i,
+                          [&](std::size_t, const LayerPlan&, const LayerState& state) {
+                              for (const auto& [data, bytes] : recurrent_regions(state)) {
+                                  if (data != nullptr) { snapshots += bytes; }
+                              }
+                          });
+            }
+            snapshots *= 2 * sequences.size();
+            RankBinding bind(device, 0);
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (whole + snapshots + kResidentHeadroom > free) {
+                stream_kv(kDefaultKvResidentPositions);
+            }
+        }
+        each_attention_state([&](LayerState& state, std::size_t rank, std::uint32_t heads) {
+            RankBinding bind(device, rank);
+            allocate_attention_kv(state, rank, heads);
+        });
+        for (SequenceState& sequence : sequences) { forget_streamed_kv(sequence); }
+    }
+
+    // A sparse-attention state's paged KV (one plane per K or V vector and per scale, each
+    // [leading, page, head, page]); a streamed layer keeps it in pinned host memory, and its pool
+    // and map on the device.
+    void allocate_attention_kv(LayerState& state, std::size_t rank, std::uint32_t heads) {
         std::uint64_t device_kv = 0, bytes = 0;
         const auto planes       = kv_planes();
         for (std::size_t i = 0; i < planes.size(); ++i) {
@@ -3450,10 +3518,7 @@ struct Executor::Impl {
             state.map         = ops::kv_stream_map(state.map_memory.p, blocks, slots);
             bytes += state.map_memory.bytes;
         }
-        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
-        state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
-                                    (config.indexer_compress_ratio - 1) * 4);
-        memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
+        memory.ranks[rank].state_bytes += device_kv + bytes;
         memory.kv_bytes += device_kv;
     }
 
@@ -3542,10 +3607,7 @@ struct Executor::Impl {
                 state.ssm       = ranks[plan.rank].gdn->recurrent_slot(gdn_local[i], slot);
                 state.conv      = ranks[plan.rank].gdn->conv_slot(gdn_local[i], slot);
             }
-            if (plan.qsa) {
-                allocate_attention_state(state, plan.rank,
-                                         static_cast<std::uint32_t>(plan.qsa->kv_heads));
-            }
+            if (plan.qsa) { allocate_attention_state(state, plan.rank); }
             if (plan.ple) {
                 state.history = DeviceBuffer(width * (config.ple_conv_kernel_size - 1) *
                                              config.ngram.ngram_size * 4);

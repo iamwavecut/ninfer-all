@@ -1159,10 +1159,14 @@ device experts at 65,130.
 ### Long contexts with device experts
 
 With device experts on one GPU, the sparse-attention KV streams from pinned host memory, as with
-host experts, where every position's KV would take more than half the device memory free after the
-weights (`--kv-resident auto`, the default): 32,768 positions' blocks stay on the device, 16,384
-where a drafter runs and the indexer would take more than half that memory, which then also scores
-a prompt chunk's queries in spans ([streamed KV](qwen3-8-flash-next.md#streamed-sparse-attention-kv)).
+host experts, where every position's KV would leave less than 320 MiB of device memory beside the
+sequences' snapshots once the rest of the engine is allocated (`--kv-resident auto`, the default):
+32,768 positions' blocks stay on the device, 16,384 where a drafter runs and the indexer would take
+more than half the memory free after the weights, which then also scores a prompt chunk's queries in
+spans ([streamed KV](qwen3-8-flash-next.md#streamed-sparse-attention-kv)). On an RTX 3090 with MTP,
+204,800 positions of UD-IQ4_XS stay on the device (2,608 MiB of state, 233 MiB left free) and a
+summary after 190,322 tokens decoded at 216.0 tok/s, the same text as streamed KV at 204.7 (194.4
+from the context cache); 215,040 positions and longer stream.
 The longer contexts then run with every expert on the device. Another RTX 3090 (350 W; Ryzen 9 7945HX,
 PCIe 4.0 x16, driver 610.57.04) and another RTX 5090 (575 W; Ryzen 9 9950X3D, PCIe 5.0 x16, driver
 595.112.07) ran the prompts above, at 1,048,098 tokens also with host experts on the same host:
