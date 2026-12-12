@@ -53,33 +53,64 @@ namespace ninfer::runtime {
 // **A copy keeps its source.** When the text occurs several times (two versions of a file, a passage
 // quoted twice), the newest occurrence of the last N tokens is often not the one the output is
 // copying: the newest version wins every tie and the round fails at each place the versions differ.
-// `lag` remembers the copy a sequence followed, as the distance from the ledger's end to the copy's
-// next source token. While that source still matches the last N tokens it is proposed again, and the
-// newest occurrence only when it does not. A wrong lag costs nothing: the source is compared before it
-// is proposed, so a stale value from another request, a rewound ledger or a rejected round finds no
-// match and falls back to the scan. Simulated with the Qwen3.5 tokenizer and greedy acceptance on six
-// of this repository's files, each shown as two versions (three identifiers renamed, small numbers
-// changed) and then copied again, 400 tokens each; rounds newest-first / keeping the copy / an oracle
-// that takes the best of every occurrence (an n-gram tree's ceiling):
+// The cursor's `lag` remembers the copy a sequence followed, as the distance from the ledger's end
+// to the copy's next source token. While that source still matches the last N tokens it is proposed
+// again, and the newest occurrence only when it does not. A wrong lag costs nothing: the source is
+// compared before it is proposed, so a stale value from another request, a rewound ledger or a
+// rejected round finds no match and falls back to the scan. Simulated with the Qwen3.5 tokenizer and
+// greedy acceptance on six of this repository's files, each shown as two versions (three
+// identifiers renamed, small numbers changed) and then copied again, 400 tokens each; rounds
+// newest-first / keeping the copy / an oracle that takes the best of every occurrence (an n-gram
+// tree's ceiling):
 //
 //   N, drafts           two versions       one file, one identifier renamed
 //   4, 7                381 / 312 / 306    461 / 438 / 430
 //   8, 7                363 / 331 / 330    581 / 581 / 578
 //   8, 15               208 / 185 / 180    457 / 454 / 453
 //
+// **An edit does not end the copy.** Output that copies its input with changes (renamed
+// identifiers, changed lines, a few inserted or deleted ones) breaks the N-gram at every change, and
+// the scan finds the source again only once N tokens past the change match. `cursor` keeps the copy's
+// source through such misses for kLookupHotSpan tokens past its last match, and re-acquires it as
+// soon as the last kLookupHotNgram tokens match within kLookupHotWindow positions of where the source
+// would be: a changed token or line resumes the copy four tokens past it instead of N. Simulated with
+// greedy acceptance on six of this repository's files split into words, spaces and punctuation (not
+// the model's tokens), each copied with three identifiers renamed, six lines changed, two short
+// insertions and two deletions (12,171 tokens), N = 8, rounds without and with the re-acquisition:
+//
+//   drafts       7              15             31
+//   rounds    2,558 / 2,258  1,873 / 1,557  1,537 / 1,214   (-12%, -17%, -21%)
+//
+// with 23 / 28, 18 / 24 and 15 / 21 proposals that the first token already refuted.
+//
 // Returns the number of drafts written, and zero when the n-gram has not been seen before -- which
-// the round already treats as a plain decode step. `lag` is the sequence's own; zero is "none".
+// the round already treats as a plain decode step. `cursor` is the sequence's own; a default one is
+// "none".
+struct LookupCursor {
+    // The distance from the ledger's end to the copy's next source token; zero: no copy.
+    std::size_t lag = 0;
+    // The ledger's size when the copy's source last matched.
+    std::size_t matched = 0;
+};
+
+// The re-acquisition of a copy after an edit (see above): the tokens that must match near the copy's
+// source, how far from it they may, and for how many tokens past its last match.
+inline constexpr std::uint32_t kLookupHotNgram = 4;
+inline constexpr std::size_t kLookupHotWindow  = 64;
+inline constexpr std::size_t kLookupHotSpan    = 64;
+
 [[nodiscard]] inline std::uint32_t lookup_draft(std::span<const TokenId> ledger,
                                                 std::uint32_t ngram, std::uint32_t max_drafts,
-                                                TokenId* out, std::size_t& lag) {
+                                                TokenId* out, LookupCursor& cursor) {
     if (ngram == 0 || max_drafts == 0 || out == nullptr) { return 0; }
     const std::size_t size = ledger.size();
     if (size <= ngram) { return 0; }
 
-    // The n-gram to match is the tail of the ledger, whose last token is the one just committed.
-    const TokenId* const tail = ledger.data() + (size - ngram);
-    const auto matches = [&](std::size_t start) {
-        for (std::uint32_t j = 0; j < ngram; ++j) {
+    // Whether the n tokens from `start` are the ledger's last n, whose last token is the one just
+    // committed.
+    const auto matches = [&](std::size_t start, std::size_t n) {
+        const TokenId* const tail = ledger.data() + (size - n);
+        for (std::size_t j = 0; j < n; ++j) {
             if (ledger[start + j] != tail[j]) { return false; }
         }
         return true;
@@ -89,24 +120,37 @@ namespace ninfer::runtime {
         const auto count =
             static_cast<std::uint32_t>(available < max_drafts ? available : max_drafts);
         for (std::uint32_t j = 0; j < count; ++j) { out[j] = ledger[follow + j]; }
-        lag = size - follow;
+        cursor.lag     = size - follow;
+        cursor.matched = size;
         return count;
     };
 
-    // The copy this sequence followed, where its source has advanced with the ledger.
-    if (lag > 0 && lag < size) {
-        const std::size_t follow = size - lag;
-        if (follow >= ngram && matches(follow - ngram)) {
-            return propose(follow);
+    // The copy this sequence followed, where its source has advanced with the ledger, else near it.
+    if (cursor.lag > 0 && cursor.lag < size && cursor.matched <= size) {
+        const std::size_t follow = size - cursor.lag;
+        if (follow >= ngram && matches(follow - ngram, ngram)) { return propose(follow); }
+        if (ngram > kLookupHotNgram && size - cursor.matched <= kLookupHotSpan) {
+            const std::size_t hot = kLookupHotNgram;
+            for (std::size_t d = 0; d <= kLookupHotWindow; ++d) {
+                // Ahead of the source first (a deletion), then behind it (an insertion).
+                if (const std::size_t e = follow + d; e >= hot && e < size && matches(e - hot, hot)) {
+                    return propose(e);
+                }
+                if (d > 0 && d <= follow) {
+                    if (const std::size_t e = follow - d; e >= hot && matches(e - hot, hot)) {
+                        return propose(e);
+                    }
+                }
+            }
         }
     }
 
     // Backwards, so the most recent occurrence wins: in repetitive text the nearest copy is the one
     // most likely to continue the same way.
     for (std::size_t start = size - ngram; start-- > 0;) {
-        if (matches(start)) { return propose(start + ngram); }
+        if (matches(start, ngram)) { return propose(start + ngram); }
     }
-    lag = 0;
+    if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
     return 0;
 }
 

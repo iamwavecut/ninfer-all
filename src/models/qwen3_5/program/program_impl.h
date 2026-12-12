@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/contract/grammar_masks.h"
+#include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "models/qwen3_5/program/internal.h"
 
@@ -544,7 +545,7 @@ struct SequenceState {
     std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};
     std::uint32_t mtp_draft_count = 0;
     // runtime::lookup_draft's copy source, as its distance from the end of `ledger`.
-    std::size_t lookup_lag = 0;
+    runtime::LookupCursor lookup_cursor;
     // The initial drafts are still on their way from the device (settle_initial_drafts).
     bool mtp_drafts_pending       = false;
     bool tail_hidden_valid        = false;

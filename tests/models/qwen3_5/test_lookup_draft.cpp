@@ -22,7 +22,7 @@ void require(bool condition, const char* message) {
 }
 
 void continues_the_earlier_occurrence() {
-    std::size_t lag = 0;
+    LookupCursor lag;
     const std::vector<TokenId> ledger{1, 2, 3, 4, 1, 2};
     TokenId out[8]{};
     // The earlier "1 2" was followed by "3 4", then by the tail itself.
@@ -31,7 +31,7 @@ void continues_the_earlier_occurrence() {
 }
 
 void a_miss_reports_zero() {
-    std::size_t lag = 0;
+    LookupCursor lag;
     const std::vector<TokenId> ledger{1, 2, 3, 4, 5, 6};
     TokenId out[8]{};
     // No earlier "5 6": the round must see zero and fall back to a plain step.
@@ -39,7 +39,7 @@ void a_miss_reports_zero() {
 }
 
 void the_most_recent_occurrence_wins() {
-    std::size_t lag = 0;
+    LookupCursor lag;
     // Two earlier "9 9" runs. The nearer one was followed by 7, the older by 5; in repetitive text
     // the nearer copy is the better guess, so the scan runs backwards.
     const std::vector<TokenId> ledger{9, 9, 5, 9, 9, 7, 0, 9, 9};
@@ -49,7 +49,7 @@ void the_most_recent_occurrence_wins() {
 }
 
 void a_proposal_never_runs_past_the_ledger() {
-    std::size_t lag = 0;
+    LookupCursor lag;
     const std::vector<TokenId> ledger{4, 5, 6, 4, 5};
     TokenId out[8]{};
     // Only three tokens followed the earlier "4 5", however many were asked for.
@@ -58,7 +58,7 @@ void a_proposal_never_runs_past_the_ledger() {
 }
 
 void degenerate_arguments_are_refused() {
-    std::size_t lag = 0;
+    LookupCursor lag;
     const std::vector<TokenId> ledger{1, 2, 3};
     TokenId out[4]{};
     require(lookup_draft(ledger, 0, 4, out, lag) == 0, "a zero n-gram matches everything; refuse it");
@@ -75,7 +75,7 @@ void a_copy_keeps_its_source() {
     // older one, which only the token before "10" tells apart.
     std::vector<TokenId> ledger{5, 10, 11, 12, 13, 7, 10, 11, 12, 14, 8, 5, 10};
     TokenId out[8]{};
-    std::size_t lag = 0;
+    LookupCursor lag;
     require(lookup_draft(ledger, 2, 3, out, lag) == 3 && out[0] == 11 && out[2] == 13,
             "the only occurrence of \"5 10\" starts the copy");
     // "10 11" and then "11 12" occur in both versions; the newer one would win a scan.
@@ -84,7 +84,7 @@ void a_copy_keeps_its_source() {
             "the copy left its source for the newer version");
     ledger.push_back(12);
     require(lookup_draft(ledger, 2, 1, out, lag) == 1 && out[0] == 13, "the copy lost its source");
-    std::size_t fresh = 0;
+    LookupCursor fresh;
     require(lookup_draft(ledger, 2, 1, out, fresh) == 1 && out[0] == 14,
             "without a copy the newest occurrence wins");
 }
@@ -94,15 +94,52 @@ void a_stale_source_falls_back_to_the_scan() {
     TokenId out[8]{};
     // Beyond the ledger (another request's value), and an earlier position whose tokens differ.
     for (const std::size_t stale : {std::size_t{1000}, std::size_t{9}, std::size_t{6}}) {
-        std::size_t lag = stale;
+        LookupCursor lag{.lag = stale};
         require(lookup_draft(ledger, 2, 2, out, lag) == 2 && out[0] == 7 && out[1] == 0,
                 "a stale copy source was proposed");
-        require(lag == 4, "the scan's occurrence is the new copy source");
+        require(lag.lag == 4, "the scan's occurrence is the new copy source");
     }
-    // A miss forgets the source.
-    const std::vector<TokenId> unique{1, 2, 3, 4, 5, 6};
-    std::size_t lag = 3;
-    require(lookup_draft(unique, 2, 4, out, lag) == 0 && lag == 0, "a miss must forget the source");
+    // A miss keeps the source for kLookupHotSpan tokens past its last match, then forgets it.
+    std::vector<TokenId> unique{1, 2, 3, 4, 5, 6};
+    LookupCursor lag{.lag = 3, .matched = 6};
+    require(lookup_draft(unique, 2, 4, out, lag) == 0 && lag.lag == 3, "a miss forgot the source");
+    for (TokenId t = 100; unique.size() <= 6 + kLookupHotSpan; ++t) { unique.push_back(t); }
+    require(lookup_draft(unique, 2, 4, out, lag) == 0 && lag.lag == 0,
+            "a miss past the span must forget the source");
+    // A source matched in a longer ledger (another request's, a rewound one) is forgotten too.
+    LookupCursor rewound{.lag = 3, .matched = 50};
+    const std::vector<TokenId> shorter{1, 2, 3, 4, 5, 6};
+    require(lookup_draft(shorter, 2, 4, out, rewound) == 0 && rewound.lag == 0,
+            "a source from a longer ledger must be forgotten");
+}
+
+// An edit inside a copy: the copy resumes near its source once the last kLookupHotNgram tokens
+// match there, before the N-gram matches again and before a newer occurrence elsewhere.
+void an_edit_resumes_the_copy() {
+    // The source: 20..39. A later, unrelated occurrence of 33..36 followed by 90 91.
+    std::vector<TokenId> ledger;
+    for (TokenId t = 20; t < 40; ++t) { ledger.push_back(t); }
+    ledger.insert(ledger.end(), {7, 33, 34, 35, 36, 90, 91, 7});
+    // The output copies 20..27 (an 8-gram), so the copy's source is position 8.
+    for (TokenId t = 20; t < 28; ++t) { ledger.push_back(t); }
+    TokenId out[8]{};
+    LookupCursor cursor;
+    require(lookup_draft(ledger, 8, 4, out, cursor) == 4 && out[0] == 28, "the copy starts");
+    // The output changes 28 to 128 and goes on with 29 30 31: three tokens past the change the
+    // last four do not match yet.
+    ledger.insert(ledger.end(), {128, 29, 30});
+    require(lookup_draft(ledger, 8, 4, out, cursor) == 0, "too few tokens past the change");
+    // Four tokens past the change (29 30 31 32 at the source), the copy resumes at 33.
+    ledger.insert(ledger.end(), {31, 32});
+    require(lookup_draft(ledger, 8, 4, out, cursor) == 4 && out[0] == 33 && out[3] == 36,
+            "the copy did not resume past the change");
+    // An inserted token: the source stays behind the output by one, and is found again.
+    ledger.insert(ledger.end(), {33, 34, 77, 35, 36, 37, 38});
+    require(lookup_draft(ledger, 8, 2, out, cursor) == 2 && out[0] == 39 && out[1] == 7,
+            "the copy did not resume past an insertion");
+    // Without a copy, the four tokens 35 36 37 38 alone never propose: N stays 8.
+    LookupCursor none;
+    require(lookup_draft(ledger, 8, 2, out, none) == 0, "a cold lookup took a short n-gram");
 }
 
 // A lookup's width a round: its own option within the family's widest verification, else the
@@ -146,6 +183,7 @@ int main() {
         degenerate_arguments_are_refused();
         a_copy_keeps_its_source();
         a_stale_source_falls_back_to_the_scan();
+        an_edit_resumes_the_copy();
         a_lookup_round_has_its_own_width();
         std::printf("lookup draft checks passed\n");
         return 0;
