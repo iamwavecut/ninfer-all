@@ -18,6 +18,8 @@
 #include "../../common/device_multiprocessors.h"
 
 #include <algorithm>
+#include <array>
+#include <mutex>
 #include <string_view>
 #include <type_traits>
 
@@ -38,6 +40,36 @@ inline constexpr bool kVecStaticK =
 inline constexpr int kVecWarps = 4;
 
 namespace vec {
+
+// Asynchronous global-to-shared copies (cp.async, sm_80+); older cards copy synchronously.
+template <int Bytes>
+__device__ __forceinline__ void stage_copy(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    if constexpr (Bytes == 16) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src) : "memory");
+    } else {
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(s), "l"(src) : "memory");
+    }
+#else
+    if constexpr (Bytes == 16) {
+        *static_cast<int4*>(dst) = *static_cast<const int4*>(src);
+    } else {
+        *static_cast<int*>(dst) = *static_cast<const int*>(src);
+    }
+#endif
+}
+__device__ __forceinline__ void stage_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void stage_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
+}
 
 enum class VectorFamily { Dense, Moe, MoeUp };
 
@@ -1887,13 +1919,14 @@ struct MoeShare {
     int begin, n; // the expert's pairs: sorted[begin .. begin + n)
 };
 
-template <ggml_type type, int T>
+template <ggml_type type, int T, bool Staged = false>
 __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs p) {
     ninfer::pdl::arch_enter();
     using D                 = Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
     constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int R         = kMoeRows;
+    extern __shared__ __align__(16) std::uint8_t stage_mem[];
     __shared__ MoeShare shares[kSharePairs];
     __shared__ int pairs[kSharePairs];
     __shared__ unsigned long long totals[kShareWarps][R][kShareTokens];
@@ -1936,11 +1969,50 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
         }
         __syncwarp();
     };
+    // Staged: a unit's R rows (contiguous, R * row_bytes a multiple of 16, rows a multiple of R) go
+    // to this warp's half of a two-slot ring by cp.async while the warp decodes the unit before.
+    [[maybe_unused]] const int span      = R * int(p.row_bytes);
+    [[maybe_unused]] std::uint8_t* stage = stage_mem + std::int64_t(warp) * 2 * span;
+    [[maybe_unused]] const auto fetch    = [&](int unit, int slot) {
+        const std::uint8_t* src =
+            shares[unit % experts].rows + std::int64_t(unit / experts * R) * p.row_bytes;
+        std::uint8_t* dst = stage + slot * span;
+        if ((reinterpret_cast<std::uintptr_t>(src) & 15) == 0) {
+            for (int c = lane * 16; c < span; c += 32 * 16) { stage_copy<16>(dst + c, src + c); }
+        } else {
+            for (int c = lane * 4; c < span; c += 32 * 4) { stage_copy<4>(dst + c, src + c); }
+        }
+        stage_commit();
+    };
+    if constexpr (Staged) {
+        if (begin < end) { fetch(begin, 0); }
+    }
 #pragma unroll 1
     for (int unit = begin; unit < end; ++unit) {
         const int i = unit % experts, row0 = unit / experts * R;
         if (i == 0 && unit > begin && p.weighted != nullptr) { add(unit / experts - 1); }
         const MoeShare share = shares[i];
+        const std::uint8_t* staged = nullptr;
+        if constexpr (Staged) {
+            __syncwarp();
+            if (unit + 1 < end) {
+                fetch(unit + 1, (unit + 1 - begin) & 1);
+                stage_wait<1>();
+            } else {
+                stage_wait<0>();
+            }
+            __syncwarp();
+            staged = stage + ((unit - begin) & 1) * span;
+        }
+        // Row r of the unit: in the ring when staged (whole units), else in place, clamped to the
+        // last row.
+        const auto row_at = [&](int r) -> const std::uint8_t* {
+            if constexpr (Staged) {
+                return staged + std::int64_t(r) * p.row_bytes;
+            } else {
+                return share.rows + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes;
+            }
+        };
         const auto run       = [&]<int C>(int c0, int n) {
             int column[C];
 #pragma unroll
@@ -1964,8 +2036,7 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
             for (int v = 0; v < R * C; ++v) { acc[v] = 0.0f; }
             const auto weights = [&](int r, int it, Slice& sl) {
                 decode_words<D, false>(
-                    share.rows + std::int64_t(min(row0 + r, p.rows - 1)) * p.row_bytes +
-                        lane_offset + std::int64_t(32 / kPerBlock) * it * D::kBlockBytes,
+                    row_at(r) + lane_offset + std::int64_t(32 / kPerBlock) * it * D::kBlockBytes,
                     sub, table, sl);
             };
             for (int it = 0; it < full; ++it) {
@@ -2014,9 +2085,7 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
                 if (item < items) {
                     const int s = 32 * full + item % rem;
                     Slice sl;
-                    decode_words<D, false>(share.rows +
-                                               std::int64_t(min(row0 + item / rem, p.rows - 1)) *
-                                                   p.row_bytes +
+                    decode_words<D, false>(row_at(item / rem) +
                                                std::int64_t(s / kPerBlock) * D::kBlockBytes,
                                            s % kPerBlock, table, sl);
 #pragma unroll
@@ -2075,9 +2144,9 @@ __launch_bounds__(kShareWarps * 32) __global__ void moe_shares_kernel(MoeVecArgs
 // A call of two to kShareTokens tokens and at most kSharePairs pairs takes moe_shares_kernel for
 // its weighted (down) products, and for its gate and up products but Q8_0's, which memory bounds
 // (466 us before, 483 after at eight tokens on an A40), and IQ4_NL's past four tokens (249 and 257
-// us). One token's products keep moe_rows1_kernel (without drafts Inkling 2 decoded 116.0 tok/s
-// instead of 112.9 on an RTX 3090, Gemma 4 26B 457.9 instead of 451.6 and Flint 451.6 instead of
-// 444.7 on an RTX 5090).
+// us). One token's products keep a block per expert (Gemma 4 26B decoded 457.9 tok/s instead of
+// 451.6 and Flint 451.6 instead of 444.7 on an RTX 5090; with staged rows Gemma 4 26B 210.1
+// instead of 207.7 on an RTX 3090), but NVFP4's weighted ones where the ring fits (below).
 template <ggml_type type, int T>
 bool moe_shares(const MoeVecArgs& args) {
     constexpr bool kRows = type != GGML_TYPE_Q8_0 && (T <= 4 || type != GGML_TYPE_IQ4_NL);
@@ -2086,14 +2155,63 @@ bool moe_shares(const MoeVecArgs& args) {
            (kRows || args.weighted != nullptr);
 }
 
+// NVFP4's rows go through the ring of moe_shares_kernel (Staged): its 36-byte blocks leave a lane's
+// words unaligned for wide loads, and 16-byte cp.async copies of whole units are not. On an RTX 3090
+// Inkling 2's down products took 22.4 us instead of 24.4 at one token (moe_rows1_kernel before),
+// 31.2 instead of 34.5 at two and 46.5 instead of 50.2 at four; without drafts it decoded 119.4
+// tok/s instead of 118.2, with DSpark 170.2 instead of 169.3. IQ4_NL's products at four tokens kept
+// their time (48.9 us and 48.8), so the other formats load in place. The ring's bytes for a call
+// when the device can stage its rows, else 0: cp.async (sm_80 and later), whole units of kMoeRows
+// rows of 16-byte multiples, and two of them a warp within the block's shared memory beside the
+// kernel's own.
+template <ggml_type type, int T>
+std::size_t moe_shares_ring(const MoeVecArgs& args) {
+    static_assert(type == GGML_TYPE_NVFP4);
+    const DeviceFacts& facts = device_facts();
+    const std::size_t span   = std::size_t(kMoeRows) * args.row_bytes;
+    if (facts.cc < 800 || args.rows % kMoeRows != 0 || span % 16 != 0) { return 0; }
+    static std::array<std::size_t, 16> room{};
+    static std::array<std::once_flag, 16> once;
+    int device = 0;
+    check(cudaGetDevice(&device), "device");
+    std::call_once(once[std::size_t(device)], [&] {
+        cudaFuncAttributes attributes{};
+        check(cudaFuncGetAttributes(&attributes, moe_shares_kernel<type, T, true>),
+              "moe staged attributes");
+        const std::size_t limit = facts.shared_per_block_optin - attributes.sharedSizeBytes;
+        check(cudaFuncSetAttribute(moe_shares_kernel<type, T, true>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, int(limit)),
+              "moe staged shared memory");
+        room[std::size_t(device)] = limit;
+    });
+    const std::size_t bytes = std::size_t(kShareWarps) * 2 * span;
+    return bytes <= room[std::size_t(device)] ? bytes : 0;
+}
+
+template <ggml_type type, int T>
+void moe_shares_launch(const MoeVecArgs& args, cudaStream_t stream) {
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        if (const std::size_t ring = moe_shares_ring<type, T>(args); ring != 0) {
+            ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, ring, stream,
+                                     moe_shares_kernel<type, T, true>, args);
+            check(cudaGetLastError(), "moe product launch");
+            return;
+        }
+    }
+    ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, 0, stream,
+                             moe_shares_kernel<type, T>, args);
+    check(cudaGetLastError(), "moe product launch");
+}
+
 template <ggml_type type, int T, bool Fused, bool Cooperative = false>
 void moe_launch_chunk(const MoeVecArgs& args, int max_active, cudaStream_t stream) {
     if constexpr (!Fused && !Cooperative && T > 1) {
-        if (moe_shares<type, T>(args)) {
-            ninfer::pdl::launch_arch(device_facts().sm_count, kShareWarps * 32, 0, stream,
-                                     moe_shares_kernel<type, T>, args);
-            check(cudaGetLastError(), "moe product launch");
-            return;
+        if (moe_shares<type, T>(args)) { return moe_shares_launch<type, T>(args, stream); }
+    }
+    if constexpr (!Fused && !Cooperative && T == 1 && type == GGML_TYPE_NVFP4) {
+        if (args.weighted != nullptr && moe_shares<type, T>(args) &&
+            moe_shares_ring<type, T>(args) != 0) {
+            return moe_shares_launch<type, T>(args, stream);
         }
     }
     // Where K leaves a remainder of slices, moe_rows_kernel keeps every lane busy on it, T columns

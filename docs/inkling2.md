@@ -94,7 +94,10 @@ tokenization, the chat template, output parsing and the serving protocols.
   RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
   108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
   DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
-  in each comparison.
+  in each comparison. Their `NVFP4` down products, and those of one token, read their rows through
+  a [shared-memory ring](gguf.md#products) on sm_80 and newer: on an RTX 3090 (`mxfp8` KV, a
+  2,825-token prompt and 256 greedy tokens, December 12, 2026) decode went from 118.2 to 119.4
+  tok/s without drafts and from 169.3 to 170.2 with DSpark, with the same tokens.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
