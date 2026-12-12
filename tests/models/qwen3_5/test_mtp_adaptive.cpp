@@ -2,8 +2,8 @@
 // width. What these checks defend is the choice: the survival estimate, the measured cost model,
 // that the controller widens under full acceptance and settles low under none, and that a packed
 // round's plan spends its rows where drafts survive, that a masked drafter's round keeps the
-// width whose drafts repay its measured cost, and that the speculation gate runs whichever of rounds
-// and plain steps commits tokens faster.
+// width whose drafts repay its measured cost, and that the speculation gates run whichever of rounds
+// and plain steps commits tokens faster, for a lone request and for each count of requests.
 
 #include "runtime/contract/mtp_adaptive.h"
 
@@ -18,6 +18,7 @@
 
 namespace {
 
+using ninfer::runtime::BatchSpeculationGate;
 using ninfer::runtime::BatchWidthPlanner;
 using ninfer::runtime::DraftYield;
 using ninfer::runtime::MaskedWidthController;
@@ -285,6 +286,71 @@ void the_gate_runs_the_faster_mode() {
     require(losing.speculates() && losing.switches() == 0, "a reset gate did not speculate");
 }
 
+// Steps of `rows` requests under the batch gate: a round commits `round_tokens` (whole tokens
+// around that mean) in `round_seconds`, a plain step a token a request in `plain_seconds`.
+double batch_rate(BatchSpeculationGate& gate, std::size_t rows, int steps, double round_tokens,
+                  double round_seconds, double plain_seconds) {
+    double tokens = 0.0, seconds = 0.0;
+    for (int step = 0; step < steps; ++step) {
+        if (gate.speculates(rows)) {
+            const auto whole = static_cast<std::uint32_t>(
+                std::floor(round_tokens + (step % 2 == 0 ? 0.5 : 0.0)));
+            gate.observe(rows, whole, round_seconds);
+            tokens += whole;
+            seconds += round_seconds;
+        } else {
+            gate.observe(rows, static_cast<std::uint32_t>(rows), plain_seconds);
+            tokens += static_cast<double>(rows);
+            seconds += plain_seconds;
+        }
+    }
+    return tokens / seconds;
+}
+
+void the_batch_gate_keeps_a_mode_per_request_count() {
+    // Qwen4-35B-A3B over two RTX 5060 Ti, tok/s with MTP drafts and without: one request 173 and
+    // 159, four 245 and 392, eight 315 and 523. A round commits 2.5 tokens a request.
+    BatchSpeculationGate gate;
+    const double one   = batch_rate(gate, 1, 4000, 2.5, 2.5 / 173.0, 1.0 / 159.0);
+    const double four  = batch_rate(gate, 4, 4000, 10.0, 10.0 / 245.0, 4.0 / 392.0);
+    const double eight = batch_rate(gate, 8, 4000, 20.0, 20.0 / 315.0, 8.0 / 523.0);
+    require(gate.speculates(1) && gate.switches(1) == 0, "a lone request gave up faster rounds");
+    require(!gate.speculates(4) && !gate.speculates(8), "slower rounds of four or eight kept running");
+    require(gate.switches(2) == 0 && gate.speculates(2), "an unmeasured count left its rounds");
+    require(one > 0.99 * 173.0, "probes cost a lone request more than 1%");
+    // The first run of rounds and the probes while their run doubles: within 5% of plain steps over
+    // the first 4,000 steps, within 1.5% over the next 4,000.
+    require(four > 0.95 * 392.0 && eight > 0.95 * 523.0, "the gate stayed below plain steps");
+    // Rounds far behind (245 tok/s against 392) quadruple the runs between their probes.
+    require(batch_rate(gate, 4, 4000, 10.0, 10.0 / 245.0, 4.0 / 392.0) > 0.995 * 392.0,
+            "probes of slower rounds cost more than 0.5%");
+    require(gate.speculates(0) && gate.speculates(9), "counts the gates do not hold lost their drafts");
+    // A count no step has reached starts in plain steps past a count that runs them (six requests
+    // after four), else in the mode of the nearest count that has run (three requests: four's).
+    // Six requests then pay no first run of rounds, only the probes (rounds 290 tok/s, plain
+    // steps 470).
+    require(!gate.speculates(6) && !gate.speculates(3), "a new count ignored the other counts' modes");
+    const double six = batch_rate(gate, 6, 4000, 15.0, 15.0 / 290.0, 6.0 / 470.0);
+    require(!gate.speculates(6) && gate.switches(6) == 0 && six > 0.97 * 470.0,
+            "a count past plain counts paid a first run of rounds");
+
+    // Rounds that win at four requests (copied text: 20 tokens a round) win at two as well.
+    BatchSpeculationGate copying;
+    (void)batch_rate(copying, 4, 400, 20.0, 0.030, 0.010);
+    require(copying.speculates(4) && copying.speculates(2) && copying.speculates(6),
+            "a new count ignored rounds that win at another count");
+
+    // Qwen4-35B-A3B on an RTX 3090, eight requests first: a round 38.5 ms for 13.6 tokens, a plain
+    // step 15.52 ms. The first run of rounds and the probes cost under 2% of the first 1,650 steps
+    // and under 0.5% of the next 4,000; seven requests then start in plain steps.
+    BatchSpeculationGate fresh;
+    require(batch_rate(fresh, 8, 1650, 13.6, 0.0385, 0.01552) > 0.98 * 8.0 / 0.01552,
+            "the first count's rounds cost more than 2%");
+    require(!fresh.speculates(7), "seven requests ignored eight requests' plain steps");
+    require(batch_rate(fresh, 8, 4000, 13.6, 0.0385, 0.01552) > 0.995 * 8.0 / 0.01552,
+            "the probes of eight requests' rounds cost more than 0.5%");
+}
+
 void the_batch_width_follows_drafts_and_cost() {
     BatchWidthPlanner planner;
     const std::array<std::uint32_t, 3> widths{2, 4, 7};
@@ -321,12 +387,13 @@ int main() {
         the_masked_width_follows_survival_and_cost();
         the_packed_plan_spends_rows_on_survival();
         the_gate_runs_the_faster_mode();
+        the_batch_gate_keeps_a_mode_per_request_count();
         the_batch_width_follows_drafts_and_cost();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
     }
     std::puts("adaptive MTP: survival, costs, width selection, masked widths, packed plans, the "
-              "speculation gate and batch widths ok");
+              "speculation gates and batch widths ok");
     return 0;
 }

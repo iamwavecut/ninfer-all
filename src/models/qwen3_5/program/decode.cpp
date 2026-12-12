@@ -1370,11 +1370,20 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         // A speculative round holds at most kMaximumSpeculativeRows rows; wider rounds are
-        // ordinary rounds that keep the MTP KV aligned.
+        // ordinary rounds that keep the MTP KV aligned, and so are the rounds of a row count whose
+        // ordinary rounds the batch gate has measured committing tokens faster.
         if (lanes.size() > kMaximumSpeculativeRows) {
             return decode_ordinary_batch(lanes, budgets, failed_timing);
         }
-        return decode_mtp_batch(lanes, budgets, failed_timing);
+        runtime::BatchedGeneratedRound round =
+            batch_gate.speculates(lanes.size()) ? decode_mtp_batch(lanes, budgets, failed_timing)
+                                                : decode_ordinary_batch(lanes, budgets, failed_timing);
+        std::uint32_t tokens = 0;
+        for (const std::int32_t count : round.row_counts) {
+            tokens += static_cast<std::uint32_t>(std::max(count, 0));
+        }
+        batch_gate.observe(lanes.size(), tokens, static_cast<double>(round.timing.elapsed_ns()) * 1e-9);
+        return round;
     }
     return decode_dflash_batch(lanes, budgets, failed_timing);
 }
