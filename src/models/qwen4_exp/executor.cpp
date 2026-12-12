@@ -1703,12 +1703,12 @@ struct Executor::Impl {
             if (short_of_memory) {
                 auto_positions = kDefaultKvResidentPositions / 2;
                 // The text call needs its activations and scratch beside a full stage.
-                // Budget a second stage for them. On the 24 GiB A3B with a streamed
-                // tower, 256 columns still lost the last snapshot at a million positions.
+                // Budget a second stage for them. At a million positions on a 24 GiB
+                // A3B, 256 columns left too little for the graphs even without Vision.
                 const auto keys = states * options.sequences * config.indexer_head_dim *
                                   pooled_slots * sizeof(float);
                 const auto pool = kv / pages * (auto_positions / kPagedKVPageSize);
-                if (options.fit_prefill_chunk && model.vision_overlay() && kv > free &&
+                if (options.fit_prefill_chunk && kv > free &&
                     keys + 2 * stage + pool + kResidentHeadroom > free) {
                     const auto minimum = verify_width * speculative_rows();
                     options.prefill_chunk = std::min(options.prefill_chunk, std::max(128U, minimum));
