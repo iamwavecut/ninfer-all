@@ -744,14 +744,17 @@ threads scores up to eight queries over up to eight passes of 64 blocks: the mos
 leaves every SM a block of threads, chosen on the device from the blocks the call sees, so a graph
 replayed at any position keeps the SMs busy. The keys are those of one query a block of threads, bit
 for bit; on an RTX 3090 the scoring took 0.19-0.98 of that form's time at 11 points between 1 and 32
-queries and 2,048 and 262,144 blocks, and a 190,322-token summary decoded 6.1% faster. Where a
-drafter runs with device experts on one GPU and the pooled keys and a prompt chunk's scores would
-take more than half the memory free after the weights, the pool keeps at least 16,384 positions, and a call
-whose scores would take more than those of a 1,024-token prompt chunk at 262,144 positions
-(256 MiB) scores its queries in spans of a multiple of 256 within that amount: at 1,048,576
-positions, four spans of 256 instead of 1 GiB at once. On an RTX 3090 that lets Qwen4-35B-A3B's MTP
-block and DFlash2 drafter start at 917,504 and 1,048,576 positions, where they ran out of memory;
-at 786,432 positions, and without drafts, nothing changes
+queries and 2,048 and 262,144 blocks, and a 190,322-token summary decoded 6.1% faster. With device
+experts on one GPU and `--kv-resident auto`, where the KV streams, or where a drafter runs and the
+pooled keys and a prompt chunk's scores would take more than half the memory free after the
+weights, a call whose scores would take more than those of a 1,024-token prompt chunk at 262,144
+positions (256 MiB) scores its queries in spans of a multiple of 256 within that amount: at
+1,048,576 positions, four spans of 256 instead of 1 GiB at once. Beside a drafter short of memory
+the pool also keeps at least 16,384 positions. The memory goes to the drafter, or to the prompt's
+history span and its expert groups ([execution](#execution)). On an RTX 3090 that lets
+Qwen4-35B-A3B's MTP block and DFlash2 drafter start at 917,504 and 1,048,576 positions, where they
+ran out of memory, and without drafts gives a 992,028-token prompt a span with expert groups: 2.91k
+tok/s instead of 2.52k, the same tokens
 ([measured](qwen4-35b-a3b.md#long-contexts-with-device-experts)). With host experts, where the
 memory goes to the expert cache, spans cost 3.7% of the prompt speed at 1,048,098 tokens and gained
 no decode speed, so they stay off there.
@@ -1227,8 +1230,11 @@ not.
   Streamed KV copies each layer's history to the device once per span
   ([streamed KV](#streamed-sparse-attention-kv)), so there the span with that workspace is eight
   chunks or none. With none, the rest of startup runs first, and the span is then the widest of
-  eight, four and two chunks whose planes alone (38 KiB a token for Qwen4-35B-A3B) leave 128 MiB
-  free; each of its chunks runs its experts in a call of its own.
+  eight, four and two chunks whose planes (38 KiB a token for Qwen4-35B-A3B) leave 128 MiB free,
+  with the widest expert groups that leave it too: all of the span's tokens, or a half or a
+  quarter of them, at least two chunks. A group's chunks run their experts in one call; without a
+  group each chunk runs its own (at 1,048,576 positions on an RTX 3090, eight chunks in groups of
+  four took 709 MiB).
 - A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
   call's chunks before its first scored position) runs the last layer, a sparse attention layer,
   only up to its key/value and indexer-key appends. In a span, the last layer's expert calls run
@@ -1345,10 +1351,11 @@ the others), the n-gram table as the separate artifact, one run per row:
   to eight chunks (sixteen now for one request at a time, below), so a layer's missing experts
   cross the host link once per span rather than once per chunk; the chunk still sets each call's
   width. With experts on the device a prompt takes a span where memory allows: with expert groups,
-  or, where KV streams and the whole span does not fit, a narrower one without them that copies
-  each layer's history to the device once per span. The startup line names the span (`prompt
-  chunks of 1024 tokens in spans of 8192 (N MiB)`, with `, expert groups` where its chunks share
-  expert calls). The CLI with 1,024-token chunks and MTP drafts
+  or, where KV streams and the whole span does not fit, a narrower one whose chunks share expert
+  calls in smaller groups or not at all, and which copies each layer's history to the device once
+  per span. The startup line names the span (`prompt chunks of 1024 tokens in spans of 8192
+  (N MiB)`, with `, expert groups` where all its chunks share expert calls and `, expert groups of
+  N` where groups of N tokens do). The CLI with 1,024-token chunks and MTP drafts
   on the 7,680-token needle prompt with Q2_0 disk experts, 16 greedy tokens, this build
   against one that ran disk experts chunk by chunk with the MTP block's experts in the text layers'
   slots, interleaved on the same hosts, two runs each:

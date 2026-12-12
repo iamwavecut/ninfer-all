@@ -101,10 +101,10 @@ struct ExecutorOptions {
     // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
     // KV stays on the device when, once everything else is allocated, it leaves room for the
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
-    // blocks as leave that room beside the staging copy and the widest prompt span, at least
-    // kDefaultKvResidentPositions, or half as many where a drafter runs and the indexer's pooled
-    // keys and a prompt chunk's scores would take more than half the device memory free after the
-    // weights, where the indexer also scores a chunk's queries in spans.
+    // blocks as leave that room beside the staging copy and the widest prompt span with its expert
+    // groups, at least kDefaultKvResidentPositions, or half as many where a drafter runs and the
+    // indexer's pooled keys and a prompt chunk's scores of every pooled block would take more than
+    // half the device memory free after the weights.
     bool kv_resident_when_short = false;
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.
@@ -192,10 +192,10 @@ struct ExecutorMemory {
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
     // A prompt span's tokens (0 without spans) and its planes' bytes, in workspace_bytes, with
-    // its expert groups' where `span_groups`.
-    std::uint32_t span_tokens = 0;
-    std::uint64_t span_bytes  = 0;
-    bool span_groups          = false;
+    // those of its expert groups of up to span_group_tokens tokens (0 without groups).
+    std::uint32_t span_tokens       = 0;
+    std::uint64_t span_bytes        = 0;
+    std::uint32_t span_group_tokens = 0;
     // A streamed Vision tower's window (--vision-residency overlay): the start of rank 0's
     // workspace, in workspace_bytes, which one item's blocks and encode take.
     std::uint64_t vision_window_bytes = 0;
