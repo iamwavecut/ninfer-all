@@ -15,6 +15,7 @@
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
+#include "models/qwen4_exp/verification.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -939,6 +940,7 @@ struct Qwen4ExpCore::Impl {
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
+    const bool device_mtp;
     // The verification columns a round of two to four DFlash2 requests with device experts keeps
     // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
     // host or disk experts) for no limit.
@@ -1046,6 +1048,8 @@ struct Qwen4ExpCore::Impl {
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
+          device_mtp(options.speculative.backend == SpeculativeBackend::Mtp &&
+                     options.expert_residency == ExpertResidency::Device),
           round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
                                 options.expert_residency == ExpertResidency::Device
                             ? 8
@@ -3165,6 +3169,9 @@ struct Qwen4ExpCore::Impl {
     // round within round_columns. More than kMaximumSpeculativeRows requests decode without drafts.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t b, std::uint32_t widest) const {
         if (b > kMaximumSpeculativeRows) { return 0; }
+        // The same cap applies to copies mixed with MTP. With no room beyond the
+        // anchors, decode_step takes an ordinary step and keeps the MTP state current.
+        if (device_mtp) { return models::qwen4_exp::device_mtp_drafts(b, widest); }
         if (b == 0) { return widest; }
         if (round_tokens != 0) {
             const auto width = round_tokens / static_cast<std::uint32_t>(b);
