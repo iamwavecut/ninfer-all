@@ -770,6 +770,34 @@ tok/s instead of 2.52k, the same tokens
 memory goes to the expert cache, spans cost 3.7% of the prompt speed at 1,048,098 tokens and gained
 no decode speed, so they stay off there.
 
+#### Selective KV staging
+
+A short append can load just the 64-position pages that contain a selected four-position
+block or an incomplete block. The host copy already includes the append. The next full
+stage reloads the history. The [device profile](device-profiles.md#selective-kv-staging)
+selects this path for 64 to 257 queries in a partial chunk with two INT8 KV heads on an
+RTX 4090, from 196,608 through 262,144 preceding positions. A whole chunk can reuse the
+full stage across a span. Copying selected pages for every chunk took 28.11 s for the
+cold prompt below against 22.59 s with the full stage.
+
+One RTX 4090 at 450 W, Linux, CUDA 13.4.3, Qwen4-35B-A3B UD-IQ4_XS, device experts,
+BF16 table in RAM, INT8 KV, 262,144 positions with 16,384 resident, 1,024-token chunks,
+one request at a time, no drafting. A warm-up of 1,024 tokens, then a 200,000-token code
+prompt and four appends to the previous prompt and its answer. The server processes the
+last token again. Each request generated 16 greedy tokens. One pass with each setting.
+The built-in profile ran first. All 80 generated token IDs matched.
+
+| Prompt tokens processed | Full stage, prefill ms | Profile, prefill ms | Full stage, request ms | Profile, request ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 200,000 | 22,522.79 | 22,507.82 | 22,641.81 | 22,649.85 |
+| 65 | 126.59 | 67.90 | 281.53 | 219.82 |
+| 257 | 151.86 | 111.61 | 275.71 | 228.91 |
+| 1,025 | 253.10 | 252.10 | 408.25 | 369.12 |
+| 76 | 126.90 | 74.26 | 279.46 | 198.95 |
+
+The cold prompt and the 1,025-token append use the same path in both runs. Request time
+includes the local HTTP client sending the entire prefix and reading the answer.
+
 ### Sequences, KV and the context cache
 
 `--kv-dtype` stores the KV cache of the 12 sparse-attention layers in any of the ten formats the
