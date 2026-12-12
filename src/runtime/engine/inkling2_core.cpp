@@ -638,6 +638,7 @@ struct Inkling2Core::Request {
     std::uint32_t reused       = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
+    runtime::LookupIndex lookup_index;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -2558,6 +2559,7 @@ struct Inkling2Core::Impl {
     // it has committed the tokens before the hold.
     void complete_words_rewind(Request& r) {
         const std::uint32_t to = *r.words_rewind;
+        r.lookup_index.reset();
         r.words_rewind.reset();
         auto& executor = *instance.executor;
         Slot& slot     = slots[r.slot];
@@ -2599,6 +2601,7 @@ struct Inkling2Core::Impl {
     // hold that position's window. Otherwise it keeps its live state, which no later prompt
     // continues.
     void rewind_to_hold(Request& r) {
+        r.lookup_index.reset();
         r.stop_rewind = false;
         Slot& slot    = slots[r.slot];
         if (!r.hold_fed || *r.hold_fed >= slot.fed.size()) { return; }
@@ -2744,10 +2747,11 @@ struct Inkling2Core::Impl {
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
     // output exact. The count proposed, 0 without a match.
-    std::uint32_t lookup(const Request& r, std::uint32_t steps, TokenId* out) {
+    std::uint32_t lookup(Request& r, std::uint32_t steps, TokenId* out) {
         std::vector<TokenId>& ledger = slots[r.slot].fed;
         ledger.push_back(r.feed.front());
-        const std::uint32_t found = runtime::lookup_draft(ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor);
+        const std::uint32_t found = runtime::lookup_draft(
+            ledger, lookup_ngram, steps, out, slots[r.slot].lookup_cursor, &r.lookup_index);
         ledger.pop_back();
         return found;
     }

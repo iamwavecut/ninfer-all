@@ -567,6 +567,7 @@ struct Gemma4Core::Request {
     std::uint32_t reused       = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
+    runtime::LookupIndex lookup_index;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -2471,6 +2472,7 @@ struct Gemma4Core::Impl {
     // it has committed the tokens before the hold.
     void complete_words_rewind(Request& r) {
         const std::uint32_t to = *r.words_rewind;
+        r.lookup_index.reset();
         r.words_rewind.reset();
         auto& executor = *instance.executor;
         Slot& slot     = slots[r.slot];
@@ -2514,6 +2516,7 @@ struct Gemma4Core::Impl {
     // hold that position's window. Otherwise it keeps its live state, which no later prompt
     // continues.
     void rewind_to_hold(Request& r) {
+        r.lookup_index.reset();
         r.stop_rewind = false;
         Slot& slot    = slots[r.slot];
         if (!r.hold_fed || *r.hold_fed >= slot.fed.size()) { return; }
@@ -2909,7 +2912,7 @@ struct Gemma4Core::Impl {
                     lookup_steps, max_context - batch[j]->position - 1);
                 const std::uint32_t found = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    slots[batch[j]->slot].lookup_cursor);
+                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index);
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;

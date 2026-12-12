@@ -172,10 +172,68 @@ void a_lookup_round_has_its_own_width() {
     require(refused, "a width without a lookup must be refused");
 }
 
+void replacement_and_rewind_drop_old_links() {
+    LookupIndex index;
+    LookupCursor cursor;
+    TokenId out[8]{};
+    std::vector<TokenId> ledger(20000, 0);
+    const auto lookup = [&] { return lookup_draft(ledger, 3, 8, out, cursor, &index); };
+    for (int generation = 1; generation <= 2; ++generation) {
+        index.reset();
+        cursor = {};
+        std::fill(ledger.begin(), ledger.end(), 0);
+        const auto at = std::size_t(generation * 100);
+        for (auto i : {at, at + 50}) {
+            ledger[i] = 3;
+            ledger[i + 1] = 4;
+            ledger[i + 2] = 5;
+            ledger[i + 3] = static_cast<TokenId>(i);
+        }
+        ledger[at + 90] = 3;
+        ledger[at + 91] = 9;
+        ledger[at + 92] = 5; // Same endpoints, different middle.
+        for (int i = 1; i <= 3; ++i) {
+            ledger.back() = 50 + i;
+            require(lookup() == 0, "indexed miss proposed tokens");
+        }
+        ledger.insert(ledger.end(), {3, 4, 5});
+        require(lookup() == 8 && out[0] == static_cast<TokenId>(at + 50),
+                "lookup lost the newest match after replacing a prefix");
+    }
+    ledger.resize(18000);
+    cursor = {};
+    ledger[190] = 6;
+    ledger[191] = 7;
+    ledger[192] = 8;
+    ledger[193] = 9;
+    ledger.insert(ledger.end(), {6, 7, 8});
+    require(lookup() == 8 && out[0] == 9, "a rewind left an indexed suffix");
+}
+
+void indexed_proposals_match_the_scan() {
+    LookupIndex index;
+    for (const std::uint32_t n : {1U, 4U, 8U, 16U}) {
+        index.reset();
+        LookupCursor scan, fast;
+        std::vector<TokenId> ledger;
+        for (int i = 0; i < 65537; ++i) { ledger.push_back((i * 53 + i / 11) % 211); }
+        for (int i = 0; i < 300; ++i) {
+            ledger.push_back(i < 5 || i % 53 == 0 ? 300 + i : ledger[i * 3 / 149 * 311 + i]);
+            TokenId a[31]{}, b[31]{};
+            const auto m = lookup_draft(ledger, n, 31, a, scan);
+            const auto k = lookup_draft(ledger, n, 31, b, fast, &index);
+            require(m == k && std::equal(a, a + m, b) && scan.lag == fast.lag &&
+                        scan.matched == fast.matched, "lookup differs after indexing");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        indexed_proposals_match_the_scan();
+        replacement_and_rewind_drop_old_links();
         continues_the_earlier_occurrence();
         a_miss_reports_zero();
         the_most_recent_occurrence_wins();
