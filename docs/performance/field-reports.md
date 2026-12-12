@@ -22,7 +22,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
 | Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
-| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
+| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | host experts, CUDA Graphs and a second card with prefix reuse | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 
@@ -717,6 +717,19 @@ gives ranges over their requests, without prompt lengths:
 |---|---|---:|---:|
 | 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
 | 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
+
+### RTX 3060 and RTX A2000 with prefix reuse
+
+In [#628](https://github.com/iamwavecut/ninfer-all/issues/628), @brettcampbell22 also ran the
+RTX 3060 with an RTX A2000 (8 GB, PCIe x4) without peer access. Release 2026-12-05.1 failed on
+the first request with a device allocation error. After [#725](https://github.com/iamwavecut/ninfer-all/pull/725),
+the reporter tested 2026-12-10.4 with UD-IQ4_XS, a 40,960-token context, `--devices 0,1`,
+experts in host memory, the IQ4_NL table in RAM, MTP with two drafts and prefix reuse on.
+
+All seven requests (25 to 33K prompt tokens) completed at 440 to 495 prompt tok/s and 64 to
+73 decode tok/s. After 60 seconds idle, the server reused 14,313 of 14,319 tokens and returned
+the first token in 0.76 s against 29 s cold. A different question on the same document reused
+13,568 tokens. The reporter saw no allocation or host-unregister errors in this run.
 
 ## RTX 5070: Qwen4-35B-A3B with host experts
 
