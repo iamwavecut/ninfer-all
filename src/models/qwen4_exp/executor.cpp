@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/executor.h"
+#include "models/qwen4_exp/verification.h"
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
@@ -86,8 +87,6 @@ namespace ninfer::models::qwen4_exp {
 namespace {
 
 constexpr std::int32_t kAlign = 256;
-// Calls wider than this run their experts through the matrix kernel, from device memory.
-constexpr std::int32_t kVectorTokens = 8;
 // The most sequences whose verifications run from graphs together (plan_batch_widths).
 constexpr std::size_t kBatchGraphRows = kMaximumSpeculativeRows;
 // Tensor parallelism: a prompt chunk wider than this runs in pieces of this many columns from its

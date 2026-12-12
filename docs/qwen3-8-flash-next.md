@@ -1082,6 +1082,13 @@ against 154 of 400, so it ran 2.5% slower on rounds that were 8% shorter.
 
 #### MTP with several requests
 
+With device-resident experts, an MTP verification of several requests uses at most eight
+columns in total. Each request needs one column for its last token. Two requests can draft
+up to three tokens each, three or four can draft one each, and five or more take plain
+steps. This keeps verification on the same vector arithmetic as a decode step. The limit
+also applies when one of the requests copies from its context. A lone request keeps its
+configured width. The limit does not apply to DFlash2 or DSpine.
+
 A round of several requests verifies their anchors and drafts in one pass. With host experts and a
 CPU share, the CPU computes missing experts of a pass of up to eight tokens, and of a pass of up to
 64 tokens those with at most eight pairs ([the CPU share](#the-cpu-share)); a wider pass copies
