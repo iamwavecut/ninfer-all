@@ -245,11 +245,13 @@ EngineOptions with_family_attention(EngineOptions options) {
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
 // once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
-// with its MTP block with device experts too when it serves one request on one device, two drafts
-// a round ending at the first draft at or below 0.5, through the proposal head of the published
+// with its MTP block with device experts too when it serves up to eight requests on one device, two
+// drafts a round ending at the first draft at or below 0.5, through the proposal head of the published
 // artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) 1.35-1.40 times as fast on code, 1.14-1.19 on
 // greedy prose and 1.09-1.15 on prose at the release's sampling; three drafts without the floor
-// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. It keeps the block where the
+// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. Under the batch gate, 1, 2, 4
+// and 8 greedy story requests at once decoded 214.2, 269.6, 359.8 and 472.5 tok/s against 170.8,
+// 250.9, 363.5 and 481.6 without drafts (UD-IQ4_XS, RTX 3090). It keeps the block where the
 // artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
 // drafts, the floor 0.7, BF16 or Q8_0 projections) decoded an AIME problem with thinking 1.21-1.23
 // times as fast as the block and code without thinking 1.06-1.07 times, but code with thinking
@@ -305,7 +307,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
                      text.value("hidden_size", std::int64_t{0}) == 2048;
     const bool gemma_moe = !flash_next && text.value("enable_moe_block", false);
     const bool single = options.max_concurrency == 1 && options.devices.size() <= 1;
-    const bool two_drafts = single && (a3b || gemma_moe);
+    // Qwen4-35B-A3B drafts with up to kMaximumSpeculativeRows requests on one device: the Engine's
+    // batch gate runs plain steps for the counts of requests whose plain steps commit faster.
+    const bool few = options.max_concurrency <= kMaximumSpeculativeRows && options.devices.size() <= 1;
+    const bool two_drafts = (single && gemma_moe) || (few && a3b);
     const bool device_drafts = two_drafts || (latent && options.max_concurrency == 1);
     if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {

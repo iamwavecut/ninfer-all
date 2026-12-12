@@ -19,6 +19,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/target_logprobs.h"
+#include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
@@ -539,6 +540,8 @@ struct FlintCore::Impl {
     bool failed             = false;
     std::uint64_t next_id   = 1;
 
+    // Whether a step of that many requests, all drafting, runs a round or a plain step.
+    runtime::BatchSpeculationGate batch_gate;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -2478,6 +2481,26 @@ struct FlintCore::Impl {
             deferred.empty()) {
             return;
         }
+        // The decoding requests alone, every one drafting: a step the batch gate times, plain while
+        // plain steps of that many requests commit tokens faster than rounds.
+        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
+                                 speculative.size() + drafting.size() == decoding;
+        if (batch_gated && !batch_gate.speculates(decoding)) {
+            batch.insert(batch.end(), speculative.begin(), speculative.end());
+            batch.insert(batch.end(), drafting.begin(), drafting.end());
+            drafting.clear();
+            speculative.clear();
+            proposals.clear();
+            looked_up.clear();
+        }
+        std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
+        if (batch_gated) {
+            for (const auto* group : {&batch, &speculative, &drafting}) {
+                for (const auto& request : *group) {
+                    gated_from.emplace_back(request, request->generated.size());
+                }
+            }
+        }
         const auto start = Clock::now();
         if (!drafting.empty()) {
             auto drafted = drafter_proposals(drafting, steps);
@@ -2515,10 +2538,18 @@ struct FlintCore::Impl {
         }
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
+        const double step_seconds = seconds(start, Clock::now());
+        if (batch_gated) {
+            std::size_t tokens = 0;
+            for (const auto& [request, before] : gated_from) {
+                tokens += request->generated.size() > before ? request->generated.size() - before : 0;
+            }
+            batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
         stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
-        stats.decode_seconds_total += seconds(start, Clock::now());
+        stats.decode_seconds_total += step_seconds;
     }
 
     // Keeps logits row `row` of `source` for the request until its grammar mask is ready.

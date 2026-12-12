@@ -1107,6 +1107,8 @@ public:
     // Present under adaptive MTP with a masked drafter: picks the width of each round without a
     // copy, the draft window or its half.
     std::optional<MaskedWidthController> masked_controller;
+    // Under MTP: whether a round of that many rows drafts or runs as an ordinary round.
+    runtime::BatchSpeculationGate batch_gate;
     TokenId* host_tokens = nullptr;
     // The round's logprob records, [row, column]; a returned round's span points here until the
     // Engine commits it. The host copy of the device gather lands in logprobs_host, and

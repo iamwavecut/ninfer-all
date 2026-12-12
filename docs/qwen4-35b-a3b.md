@@ -337,10 +337,17 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
 The smaller tables are for machines short of disk space, and IQ4_NL is not for the GSQ-RCO builds
 ([the n-gram tables](#the-n-gram-tables)).
 
-Serving one request at a time on one GPU with every expert, the engine drafts with the MTP block,
-two tokens a round, each round ending at the first draft at or below probability 0.5, and where
-the last eight tokens appeared earlier in the sequence it verifies up to 31 tokens of what
-followed them instead, seven with host experts ([Context lookup](#context-lookup)); with host
+Serving one to eight requests at once on one GPU with every expert, the engine drafts with the MTP
+block, two tokens a round, each round ending at the first draft at or below probability 0.5; a
+step of several requests runs plain while plain steps of that many requests decode faster, which
+the engine measures as it serves ([Adaptive MTP](serving.md#adaptive-mtp)). On an RTX 3090
+(UD-IQ4_XS, INT8 KV, greedy 300-word stories, medians of five waves) 1, 2, 4 and 8 requests at once
+decoded 214.2, 269.6, 359.8 and 472.5 tok/s, and 170.8, 250.9, 363.5 and 481.6 without drafts: at
+four and eight requests 1.0% and 1.9% slower than plain steps throughout. At eight, an nsys
+profile showed 1.5% more GPU time a token, in the block's catch-up and prompt passes and in the
+rounds that verify drafts once fewer requests remain. Serving one request at
+a time, where the last eight tokens appeared earlier in the sequence it verifies up to 31 tokens of
+what followed them instead, seven with host experts ([Context lookup](#context-lookup)); with host
 experts it drafts three tokens a round, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts

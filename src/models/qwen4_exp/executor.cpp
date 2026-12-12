@@ -1261,6 +1261,21 @@ struct Executor::Impl {
     DeviceBuffer mtp_draft_configs, mtp_draft_keys;
     std::unique_ptr<PinnedHostBuffer> mtp_draft_staging;
     cudaEvent_t mtp_staged = nullptr;
+    // Plain decode steps of several sequences defer the MTP block's catch-up (decode): each
+    // step's final stacks wait in deferred_stacks, in a block of `slots` steps for each column of
+    // the run, until settle_mtp() runs one catch-up over all of the run's cells, before anything
+    // else reads or advances the block's state. A sequence reset since drops its cells.
+    struct DeferredRun {
+        std::vector<std::uint32_t> batch;              // the run's sequences, by column
+        std::vector<std::uint32_t> first;              // each one's position before the run
+        std::vector<std::vector<std::int32_t>> tokens; // the tokens the run fed each one
+        std::vector<char> dropped;
+        std::uint32_t steps = 0;
+        std::uint32_t slots = 0;
+    };
+    DeviceBuffer deferred_stacks;
+    std::uint32_t deferred_cells = 0;
+    DeferredRun deferred;
 
     // follow()'s operands on the head rank: its cells' and steps' ids, positions and keys
     // (FollowPlanes), the indexer projection of its cells (BF16 [640, cells]), a stack plane and a
@@ -3707,6 +3722,11 @@ struct Executor::Impl {
             mtp_axes      = DeviceBuffer(cells * 3 * 4);
             mtp_scatter   = DeviceBuffer(cells * 4);
             mtp_staging   = std::make_unique<PinnedHostBuffer>(cells * 7 * 4);
+            // Sixteen plain steps of up to eight sequences, more steps of fewer.
+            deferred_cells = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                options.prefill_chunk, 16 * std::min<std::uint64_t>(options.sequences, 8)));
+            deferred_stacks = DeviceBuffer(stack_width * deferred_cells * 4);
+            memory.ranks[head].workspace_bytes += deferred_stacks.bytes;
             if (options.draft_min_p > 0) {
                 mtp_logprobs =
                     DeviceBuffer(std::uint64_t(options.draft_tokens) * options.sequences * 4);
@@ -4538,6 +4558,9 @@ struct Executor::Impl {
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
         if (followed.sequence == &sequence) { followed = {}; }
+        for (std::size_t j = 0; j < deferred.batch.size(); ++j) {
+            if (deferred.batch[j] == s) { deferred.dropped[j] = 1; }
+        }
         sequence.position = 0;
         image_floors.lower(s, 0);
         sequence.context  = ngram.order != 0
@@ -8972,6 +8995,10 @@ struct Executor::Impl {
             runs.push_back({part.sequence, part.column,
                             part.sequence->drafter_follows ? 1 : 0, part.sequence->position});
         }
+        // The MTP block's catch-up waits for the run of steps of the same sequences to end
+        // (DeferredRun), unless the deferred stacks cannot hold two of its steps.
+        const bool defers = mtp && 2 * parts.size() <= deferred_cells;
+        if (deferred.steps != 0 && !(defers && continues_run(batch))) { settle_mtp(); }
         // The decode graphs capture every column's DFlash2 features.
         capture = {.first = 0, .count = drafter ? static_cast<std::int32_t>(parts.size()) : 0};
         try {
@@ -8982,7 +9009,72 @@ struct Executor::Impl {
         }
         capture = {};
         if (drafter) { dflash2_context(runs, features.p, 1); }
-        if (mtp) { mtp_catch_up(committed); }
+        if (!mtp) { return; }
+        if (!defers) {
+            mtp_catch_up(committed);
+            return;
+        }
+        // The step's final stacks, column j's into its block of the deferred stacks.
+        RankBinding bind(device, model.head_rank());
+        RankState& rank   = ranks[model.head_rank()];
+        const auto bytes  = std::size_t(config.hc_count) * config.hidden_size * 4;
+        if (deferred.steps == 0) {
+            deferred.batch.assign(batch.begin(), batch.end());
+            deferred.first.clear();
+            for (const Committed& c : committed) { deferred.first.push_back(c.position); }
+            deferred.tokens.assign(batch.size(), {});
+            deferred.dropped.assign(batch.size(), 0);
+            deferred.slots = deferred_cells / static_cast<std::uint32_t>(batch.size());
+        }
+        for (std::size_t j = 0; j < batch.size(); ++j) { deferred.tokens[j].push_back(tokens[j]); }
+        CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(deferred_stacks.p) +
+                                         std::size_t(deferred.steps) * bytes,
+                                     std::size_t(deferred.slots) * bytes, rank.stack, bytes, bytes,
+                                     batch.size(), cudaMemcpyDeviceToDevice, rank.stream));
+        if (++deferred.steps == deferred.slots) { settle_mtp(); }
+    }
+
+    // Whether a decode step of `batch` continues the deferred run: the same sequences in the same
+    // columns, none reset since, each where the run left it, and a step's room left.
+    [[nodiscard]] bool continues_run(std::span<const std::uint32_t> batch) const {
+        if (deferred.steps >= deferred.slots || batch.size() != deferred.batch.size()) {
+            return false;
+        }
+        for (std::size_t j = 0; j < batch.size(); ++j) {
+            if (batch[j] != deferred.batch[j] || deferred.dropped[j] != 0 ||
+                sequences.at(batch[j]).position != deferred.first[j] + deferred.steps) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Runs the catch-up the deferred run's steps put off: each sequence's cells from its position
+    // before the run, their stacks in its block of the deferred stacks, as one catch-up does over
+    // a pass that committed them all.
+    void settle_mtp() {
+        if (deferred.steps == 0) { return; }
+        DeferredRun run = std::exchange(deferred, DeferredRun{});
+        std::vector<Committed> committed;
+        for (std::size_t j = 0; j < run.batch.size(); ++j) {
+            if (run.dropped[j] != 0) { continue; }
+            committed.push_back({&sequences.at(run.batch[j]),
+                                 static_cast<std::int32_t>(j * run.slots),
+                                 static_cast<std::int32_t>(run.steps), run.first[j],
+                                 run.tokens[j]});
+        }
+        if (committed.empty()) { return; }
+        RankBinding bind(device, model.head_rank());
+        RankState& rank        = ranks[model.head_rank()];
+        float* const own_stack = rank.stack;
+        rank.stack             = static_cast<float*>(deferred_stacks.p);
+        try {
+            mtp_catch_up(committed);
+        } catch (...) {
+            rank.stack = own_stack;
+            throw;
+        }
+        rank.stack = own_stack;
     }
 
     void warm_up() {
@@ -11376,9 +11468,13 @@ bool Executor::loop_cd_off(std::uint32_t sequence) const {
     return impl_->sequences.at(sequence).loop_cd_off;
 }
 
-void Executor::warm_up() { impl_->warm_up(); }
+void Executor::warm_up() {
+    impl_->settle_mtp();
+    impl_->warm_up();
+}
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }
 void Executor::grow_expert_cache(std::uint64_t keep_free_bytes) {
+    impl_->settle_mtp();
     impl_->grow_expert_cache(keep_free_bytes);
 }
 
@@ -11389,10 +11485,12 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const std::int32_t> next,
                        PromptCut cut, std::uint32_t state_at) {
+    impl_->settle_mtp();
     impl_->forward(sequence, tokens, logit_rows, next, cut, state_at);
 }
 
 void Executor::add_history_span(std::uint64_t keep_free_bytes) {
+    impl_->settle_mtp();
     impl_->add_history_span(keep_free_bytes);
 }
 
@@ -11410,18 +11508,21 @@ std::uint32_t Executor::narrow_prompt_tokens() const noexcept {
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces,
                               std::span<const std::int32_t> next) {
+    impl_->settle_mtp();
     impl_->forward_pieces(pieces, next);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, const SequenceSnapshot& at,
                                 std::span<const std::int32_t> tokens,
                                 std::span<const std::uint32_t> lengths) {
+    impl_->settle_mtp();
     impl_->forward_branches(sequence, at, tokens, lengths);
 }
 
 void Executor::forward_prompt_branches(std::uint32_t sequence, std::uint32_t prompt,
                                        SequenceSnapshot& at, std::span<const std::int32_t> tokens,
                                        std::span<const std::uint32_t> lengths) {
+    impl_->settle_mtp();
     impl_->forward_prompt_branches(sequence, prompt, at, tokens, lengths);
 }
 
@@ -11435,6 +11536,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
 }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
+    impl_->settle_mtp();
     impl_->snapshot(sequence, out);
 }
 
@@ -11445,6 +11547,7 @@ void Executor::size_snapshot(SequenceSnapshot& out) {
 }
 
 void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
+    impl_->settle_mtp();
     impl_->restore(sequence, from);
 }
 
@@ -11463,17 +11566,20 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
                                    std::span<std::byte* const> pages, std::size_t page_bytes,
                                    std::size_t first_page) {
+    impl_->settle_mtp();
     return impl_->save_image(sequence, at, pages, page_bytes, first_page);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes) {
+    impl_->settle_mtp();
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 
 MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                                std::vector<std::int32_t> rope_positions,
                                std::int32_t rope_delta) {
+    impl_->settle_mtp();
     return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta);
 }
 
@@ -11500,6 +11606,7 @@ bool Executor::can_draft(std::uint32_t sequence) const { return impl_->can_draft
 
 bool Executor::follow(std::uint32_t sequence, const Tensor& licensed, const Tensor& count,
                       std::int32_t length, const ops::SamplingConfig* sampler) {
+    impl_->settle_mtp();
     return impl_->follow(sequence, licensed, count, length, sampler);
 }
 
@@ -11512,16 +11619,19 @@ std::uint32_t Executor::draft(std::span<const std::uint32_t> sequences,
                               std::span<std::uint32_t> extents, std::uint32_t steps,
                               std::span<const ops::SamplingConfig> configs,
                               std::span<const std::int32_t> lengths) {
+    impl_->settle_mtp();
     return impl_->draft(sequences, anchors, out, extents, steps, configs, lengths);
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
+    impl_->settle_mtp();
     impl_->verify(sequences, tokens, widths);
 }
 
 void Executor::commit(std::span<const std::uint32_t> sequences,
                       std::span<const std::uint32_t> columns) {
+    impl_->settle_mtp();
     impl_->commit(sequences, columns);
 }
 

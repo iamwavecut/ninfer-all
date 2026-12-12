@@ -902,6 +902,8 @@ struct Qwen4ExpCore::Impl {
     std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
     runtime::MtpPackedPlanner packed_planner;
     runtime::BatchWidthPlanner width_planner; // rounds of several block-drafted requests
+    // Whether a step of that many requests, all able to draft, runs a round or a plain step.
+    runtime::BatchSpeculationGate batch_gate;
 
     mutable std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -3169,7 +3171,12 @@ struct Qwen4ExpCore::Impl {
                 (request->feed.size() == 1 ? batch : alone).push_back(request);
             }
         }
-        if (!speculative.empty() && round_drafts(speculative.size(), drafts) == 0) {
+        const bool drafts_fit = speculative.empty() || round_drafts(speculative.size(), drafts) != 0;
+        // The decoding requests alone, every one able to draft: a step the batch gate times, plain
+        // while plain steps of that many requests commit tokens faster than rounds.
+        const std::size_t gated =
+            drafts_fit && batch.empty() && alone.empty() && deferred.empty() ? speculative.size() : 0;
+        if (!speculative.empty() && (!drafts_fit || !batch_gate.speculates(gated))) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             speculative.clear();
         }
@@ -3208,15 +3215,20 @@ struct Qwen4ExpCore::Impl {
         }
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative); }
+        const double step_seconds = seconds(start, Clock::now());
         {
             std::lock_guard lock(stats_mutex);
             stats.decode_rounds += 1;
             stats.decode_row_rounds += batch.size() + alone.size() + speculative.size();
-            stats.decode_seconds_total += seconds(start, Clock::now());
+            stats.decode_seconds_total += step_seconds;
         }
         std::uint64_t fed = 0;
         for (const auto& [request, position] : fed_from) {
             fed += request->position > position ? request->position - position : 0;
+        }
+        if (gated != 0) {
+            batch_gate.observe(gated, static_cast<std::uint32_t>(std::min<std::uint64_t>(fed, UINT32_MAX)),
+                               step_seconds);
         }
         return fed_from.empty() ? 1.0 : std::max(1.0, double(fed) / double(fed_from.size()));
     }
