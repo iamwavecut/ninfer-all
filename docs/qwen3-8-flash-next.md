@@ -744,10 +744,11 @@ the staging copy together. The next text chunk reloads its history from the host
 the host copy and the encoded image embeddings keep their own storage.
 
 With automatic KV placement and a drafter, the Engine can also reduce the automatic prompt
-chunk to 128 tokens, or the verification batch size if larger. This applies when the indexer
-would take more than half the free memory after the weights, resident KV exceeds that memory,
-and the pooled keys, the minimum pool, twice the staging copy and 320 MiB would exceed it too. Shorter chunks can
-reduce prompt throughput. An explicit `--prefill-chunk` keeps its size.
+chunk to 128 tokens, or the verification batch size if larger, with or without Vision.
+This applies when the indexer would take more than half the free memory after the weights,
+resident KV exceeds that memory, and the pooled keys, the minimum pool, twice the staging
+copy and 320 MiB would exceed it too. Shorter chunks can reduce prompt throughput.
+An explicit `--prefill-chunk` keeps its size.
 
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
 query in the workspace, beside each attention layer's pooled keys (512 bytes a block). A block of 256
