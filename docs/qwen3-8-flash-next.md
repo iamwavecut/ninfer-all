@@ -738,7 +738,12 @@ or disk experts, and lets a longer context fit beside device experts. The reside
 Strata's `kv_stream` (MIT).
 
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
-query in the workspace, beside each attention layer's pooled keys (512 bytes a block). Where a
+query in the workspace, beside each attention layer's pooled keys (512 bytes a block). A block of 256
+threads scores up to eight queries over up to eight passes of 64 blocks: the most of both that still
+leaves every SM a block of threads, chosen on the device from the blocks the call sees, so a graph
+replayed at any position keeps the SMs busy. The keys are those of one query a block of threads, bit
+for bit; on an RTX 3090 the scoring took 0.19-0.98 of that form's time at 11 points between 1 and 32
+queries and 2,048 and 262,144 blocks, and a 190,322-token summary decoded 6.1% faster. Where a
 drafter runs with device experts on one GPU and the pooled keys and a prompt chunk's scores would
 take more than half the memory free after the weights, the pool keeps 16,384 positions, and a call
 whose scores would take more than those of a 1,024-token prompt chunk at 262,144 positions
