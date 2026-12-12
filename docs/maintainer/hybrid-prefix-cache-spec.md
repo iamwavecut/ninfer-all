@@ -945,6 +945,12 @@ Device copy. A larger Host tier backs more tails, which this list consumes first
 of conversations resuming from slot snapshots reused fewer prompt tokens with 4 GiB than with
 2 GiB (the numbers are in §9.3).
 
+Only request admission can reclaim the last pages held by slot images. Its quote counts unpinned
+slot tails alongside the two lists and excludes the path and tail it will pin. After both lists
+are empty, admission releases an unpinned slot image with its tail, preferring a superseded image,
+then one whose image and tail both have Host copies, then the least valuable remaining image.
+Copying a new tap tail does not displace a slot image this way.
+
 ### 9.2 Device snapshot slots
 
 Slots hold at most `D` images. A sequence about to snapshot past its previous snapshot (the one
