@@ -310,9 +310,8 @@ void test_round_layout() {
             expect(rejected, "invalid narrowed frame width rejected");
         }
     }
-    // MTP past eight requests: speculative frames of eight rows beside an ordinary frame of every
-    // row with the MTP layer's aligning column; a block drafter stops at eight.
-    for (const std::uint32_t rows : {8U, 9U, 64U}) {
+    // The gate can switch to an ordinary round at any batch size. Above eight it must.
+    for (const std::uint32_t rows : {1U, 4U, 8U, 9U, 64U}) {
         ninfer::LayoutBuilder wide_builder;
         auto wide_layout = q36::begin_round_state_layout(
             wide_builder, {.hidden         = 32,
@@ -326,20 +325,16 @@ void test_round_layout() {
         auto address = reinterpret_cast<std::uintptr_t>(storage.data());
         address      = (address + 255) & ~std::uintptr_t(255);
         q36::RoundState wide({reinterpret_cast<void*>(address), bytes}, wide_layout);
-        const bool ordinary = rows > ninfer::kMaximumSpeculativeRows;
-        expect(wide.ordinary.has_value() == ordinary,
-               "MTP keeps an ordinary frame exactly past eight rows");
+        expect(wide.ordinary.has_value(), "MTP can probe ordinary decode at every batch size");
         expect(wide.mtp_decode && wide.mtp_decode->next_drafts.ne[0] == std::min(int(rows), 8) &&
                    wide.mtp_decode->target_hidden.ne[2] == std::min(int(rows), 8),
                "MTP speculative frames hold at most eight rows");
-        if (ordinary) {
-            expect(wide.ordinary->hidden.ne[1] == int(rows) &&
-                       wide.ordinary->mtp_hidden.ne[0] == 32 &&
-                       wide.ordinary->mtp_hidden.ne[1] == int(rows) &&
-                       wide.ordinary->mtp_kv_table_rows.ne[0] == int(rows) &&
-                       wide.ordinary->mtp_valid_columns.ne[0] == int(rows),
-                   "the ordinary frame under MTP aligns every row's MTP column");
-        }
+        expect(wide.ordinary->hidden.ne[1] == int(rows) &&
+                   wide.ordinary->mtp_hidden.ne[0] == 32 &&
+                   wide.ordinary->mtp_hidden.ne[1] == int(rows) &&
+                   wide.ordinary->mtp_kv_table_rows.ne[0] == int(rows) &&
+                   wide.ordinary->mtp_valid_columns.ne[0] == int(rows),
+               "the ordinary frame under MTP aligns every row's MTP column");
     }
     {
         bool rejected = false;
