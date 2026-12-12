@@ -4799,7 +4799,7 @@
         "gguf_projection/q8_0/512x2048": [[5, "aligned_r2"], [8, "static_k"]],
         "gguf_projection/q8_0/6144x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28",
+    {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 170 W, 2026-12-12",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, ""], [65536, "4x2x32"], [1048576, "4x2x32e"]],
@@ -4960,7 +4960,22 @@
         "gguf_moe_columns/q6_k/spread": [[2, ""], [4, "one"], [8, ""]],
         "gguf_moe_columns/q6_k/whole": [[2, ""], [8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[8, ""]]
+        "gguf_moe_columns/q8_0/whole": [[8, ""]],
+        "gguf_matrix/ptq1_0": [[32, ""], [64, "async"], [65, ""], [2048, "async"], [4096, ""]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, "static_k"], [4, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[4, "aligned_r2"], [7, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x2048": [[4, "aligned_r2"], [6, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "aligned_r4"], [6, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "aligned_r4"], [4, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[3, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[3, "aligned_r2"], [4, "static_k"], [5, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[4, "aligned_r2"], [5, "static_k"], [6, "aligned_r4"], [7, "static_k"], [8, "aligned_r2"]],
+        "moe_dense_rows/bf16": [[256, ""], [512, "mma"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[16384, ""]],
+        "moe_route/bf16/2048": [[4, ""], [6, "two_columns"], [8, ""]],
+        "moe_route/bf16/2560": [[8, ""]],
+        "q6_head/248320x2048": [[8, "small_t"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-3060-ti-sm86", "multiprocessors": 38, "origin": "built in: RTX 3060 Ti at 220 W, 2026-11-23; MoE vector columns at 200 W, 2026-11-24; ternary small-T 33-64 columns at 200 W, 2026-11-28",
      "routes": {
