@@ -1376,6 +1376,9 @@ struct Executor::Impl {
     // beside everything else, the sequences' snapshots and kResidentHeadroom, decided once the
     // rest is in (allocate_attention_kv), and streams otherwise.
     bool fit_residency = false;
+    // --kv-resident auto with device experts on one device: a streamed layer's pool holds as many
+    // positions as fit once the rest is in (fit_stream_pool), at least the fixed default.
+    bool fit_pool = false;
     // What a resident KV leaves free beside the snapshots for the CUDA Graphs, the kernels loaded
     // at first use and the Engine's later allocations: Qwen4-35B-A3B with MTP on an RTX 3090 left
     // 393 MiB at 204,800 positions, of which the rest of startup took 160 MiB (233 MiB free after
@@ -1745,6 +1748,7 @@ struct Executor::Impl {
                     static_cast<std::int32_t>(options.prefill_chunk),
                     static_cast<std::int32_t>(pooled_slots));
             const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
+            fit_pool                   = true;
             if (short_of_memory) {
                 stream_kv(kDefaultKvResidentPositions / 2);
                 select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4;
@@ -1766,7 +1770,8 @@ struct Executor::Impl {
         allocate_device_span();
         allocate_cache();
         require_wide_route();
-        memory.streamed_kv = stream_slots != 0;
+        memory.streamed_kv       = stream_slots != 0;
+        memory.kv_pool_positions = stream_slots * ops::kKvStreamPageTokens;
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
             memory.workspace_bytes += rank.workspace_bytes;
@@ -3467,9 +3472,10 @@ struct Executor::Impl {
     // The sparse-attention layers' paged KV, once everything else a sequence and a round need is
     // in: with fit_residency, on the device when every position's KV leaves kResidentHeadroom
     // free there (Qwen4-35B-A3B with MTP at 204,800 positions on an RTX 3090: 2,269 MiB, which
-    // decoded 1.06-1.11 times as fast as streamed after 190,322 tokens), else streamed.
+    // decoded 1.06-1.11 times as fast as streamed after 190,322 tokens), else streamed, with
+    // fit_pool in the largest pool that leaves the same room (fit_stream_pool).
     void allocate_attention_kv() {
-        if (fit_residency) {
+        if (fit_residency || fit_pool) {
             std::uint64_t whole = 0;
             each_attention_state([&](LayerState&, std::size_t, std::uint32_t heads) {
                 for (std::size_t i = 0; i < kv_planes().size(); ++i) {
@@ -3491,8 +3497,11 @@ struct Executor::Impl {
             RankBinding bind(device, 0);
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (whole + snapshots + kResidentHeadroom > free) {
+            if (fit_residency && whole + snapshots + kResidentHeadroom > free) {
                 stream_kv(kDefaultKvResidentPositions);
+            }
+            if (fit_pool && stream_slots != 0) {
+                fit_stream_pool(free, snapshots + kResidentHeadroom);
             }
         }
         each_attention_state([&](LayerState& state, std::size_t rank, std::uint32_t heads) {
@@ -3500,6 +3509,57 @@ struct Executor::Impl {
             allocate_attention_kv(state, rank, heads);
         });
         for (SequenceState& sequence : sequences) { forget_streamed_kv(sequence); }
+    }
+
+    // A streamed layer's pool with fit_pool: the most positions whose pools, beside the staging
+    // copy (allocate_staging), the maps and the widest history span (add_history_span), leave
+    // `keep` of the `free` bytes, where that is more than stream_slots holds. Where the pool of
+    // stream_slots leaves allocate_device_span the room for a span with its expert groups, the
+    // pool leaves that span and its reserve instead, so a larger pool never takes a prompt's
+    // groups. On one device, so one staging copy.
+    void fit_stream_pool(std::uint64_t free, std::uint64_t keep) {
+        // cudaMalloc rounds each buffer up to this.
+        constexpr std::uint64_t kGranule = 2ULL << 20;
+        const auto blocks = static_cast<std::int32_t>(
+            std::uint64_t(pages) * (kPagedKVPageSize / ops::kKvStreamPageTokens));
+        const auto planes = kv_planes();
+        // A slot's bytes in every state's pool planes and map (five words a slot), and what the
+        // states take beside them: each map at one slot, each buffer's rounding.
+        std::uint64_t slot = 0, fixed = 0;
+        each_attention_state([&](LayerState&, std::size_t, std::uint32_t heads) {
+            for (std::size_t i = 0; i < planes.size(); ++i) {
+                if (planes[i].first == 0) { continue; }
+                slot += kv_plane_bytes(i, ops::kKvStreamPageTokens, 1, heads);
+                fixed += kGranule;
+            }
+            slot += 5 * sizeof(std::int32_t);
+            fixed += ops::kv_stream_map_bytes(blocks, 1) + kGranule;
+        });
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            if (planes[i].first == 0) { continue; }
+            fixed += kv_plane_bytes(i, kPagedKVPageSize, pages) + kGranule;
+        }
+        if (slot == 0) { return; }
+        std::uint64_t beside = keep + history_span_bytes();
+        const std::uint64_t groups = device_span_bytes();
+        const std::uint64_t base   = fixed + slot * std::uint64_t(stream_slots);
+        if (groups != 0 && free > base) {
+            const std::uint64_t left    = free - base;
+            const std::uint64_t reserve = std::max<std::uint64_t>(kDeviceSpanReserve, left / 4);
+            if (left > reserve && groups <= left - reserve) {
+                // allocate_device_span keeps the larger of kDeviceSpanReserve and a quarter of
+                // what it sees free; the margin covers its buffers' rounding.
+                const std::uint64_t span = std::max<std::uint64_t>(
+                    groups + kDeviceSpanReserve, groups + (groups + 2) / 3);
+                beside = std::max(beside, span + 16 * kGranule);
+            }
+        }
+        if (free <= beside + fixed) { return; }
+        const std::uint64_t positions = (free - beside - fixed) / slot * ops::kKvStreamPageTokens;
+        if (positions > std::uint64_t(stream_slots) * ops::kKvStreamPageTokens) {
+            stream_kv(static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(positions, options.max_context)));
+        }
     }
 
     // A sparse-attention state's paged KV (one plane per K or V vector and per scale, each
@@ -8110,6 +8170,24 @@ struct Executor::Impl {
             memory.workspace_bytes += memory.ranks[0].workspace_bytes - before;
             return;
         }
+    }
+
+    // The planes of the widest span add_history_span() would take (device experts).
+    [[nodiscard]] std::uint64_t history_span_bytes() const {
+        const std::uint32_t planned = planned_span_tokens();
+        if (planned == 0 || !device_groups()) { return 0; }
+        const std::uint32_t tokens = std::min(span_chunks * options.prefill_chunk, planned);
+        return tokens > options.prefill_chunk ? span_plane_bytes(tokens, 0) : 0;
+    }
+
+    // What allocate_device_span() takes with streamed KV, where it takes a span: the whole
+    // planned span's planes, group planes and expert-call workspace.
+    [[nodiscard]] std::uint64_t device_span_bytes() const {
+        const std::uint32_t planned = planned_span_tokens();
+        if (planned == 0 || !device_groups()) { return 0; }
+        const std::uint32_t tokens = std::min(span_chunks * options.prefill_chunk, planned);
+        if (tokens <= options.prefill_chunk || tokens < planned) { return 0; }
+        return span_plane_bytes(tokens, tokens) + (gguf_experts() ? group_workspace(tokens) : 0);
     }
 
     // The bytes allocate_span_planes() takes for a span of `tokens` and groups of `group`.
