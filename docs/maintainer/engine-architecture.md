@@ -406,9 +406,9 @@ Scheduler 保证：
   `prefill_chunk` 时并入同一次 pass（`Program::prefill_batch`），随后各 lane 按 lane 顺序各自
   完成 prefill step。分支读取（`Engine::submit_branches`）的 step 总以这种 pass 运行，但 pass
   只含它自己的 segment（前缀的最后一段与分支块），不并入其它 lane，因此它的答案不取决于同时
-  运行的其它请求。lane 在其 staged prefill 完成、settle 或 cancel 时从集合中清除。默认情况下
-  staged prefill 期间不进行 admission，除非每个 staged prefill 都只剩可共享的最后一段：此时新
-  request 被接纳并可加入同一次 pass。启用 `concurrent_prefill`（`--concurrent-prefill`）后，由于
+  运行的其它请求。lane 在其 staged prefill 完成、settle 或 cancel 时从集合中清除。默认启用
+  `concurrent_prefill`（`--concurrent-prefill`）。用 `--no-concurrent-prefill` 关闭后，staged
+  prefill 期间不进行 admission，除非每个 staged prefill 都只剩可共享的最后一段。启用时，由于
   prefill 不持有 resource transaction，admission 可以在其它 request prefill 期间进行（仍受 open
   global topology transition 与 decode 连续性的门控），多个 request 可以同时处于 staged-prefill
   状态。admission 门打开时，一个 boundary 接纳所有能立即进入空闲 lane 的等待 request，使同时

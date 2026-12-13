@@ -200,6 +200,9 @@ int main() {
                           scheduler.choose_execution(true, false, 0, 0) == ExecutionAction::Decode,
                       "admission and GPU-unit fairness gates changed");
     scheduler.set_prefill_lane(0);
+    failures += check(scheduler.should_attempt_admission(true, true, true, true, false),
+                      "a staged prefill blocked admission by default");
+    scheduler.allow_concurrent_prefill(false);
     failures += check(!scheduler.should_attempt_admission(true, true, true, true, false) &&
                           scheduler.should_attempt_admission(true, true, true, true, false, true) &&
                           !scheduler.should_attempt_admission(true, true, true, false, false, true),
