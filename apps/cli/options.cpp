@@ -343,6 +343,13 @@ std::string usage_text(const char* argv0) {
            "  --no-prefill-a8               return full prefill tiles to their A16 routes,\n"
            "                                which is how the integer routes are measured on\n"
            "                                a whole request\n"
+           "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
+           "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
+           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
+           "                                cards where their shape is registered; a load with\n"
+           "                                it set refuses a build without the sm_89 A8 unit\n"
+           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
+           "                                neither Blackwell nor sm_89\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8): the\n"
            "                                stored E2M1 codes feed an s8 MMA mainloop, prefill\n"
            "                                and decode alike; the route band picks MMQ (own)\n"
@@ -631,6 +638,12 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.mlp_a8_decode = on; })) {
         } else if (product::switch_option(arg, "prefill-a8",
                                           [&](bool on) { options.prefill_a8 = on; })) {
+        } else if (product::switch_option(arg, "fp8-fuse-rmsnorm",
+                                          [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
+        } else if (product::switch_option(arg, "fp8-fuse-gated-norm",
+                                          [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
+        } else if (product::switch_option(arg, "ada-fp8",
+                                          [&](bool on) { options.ada_fp8 = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",

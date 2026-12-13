@@ -338,6 +338,9 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
                            const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+// Fused clamped_swiglu + quantize_vector_activation (non-transposed planar q8_1) for decode.
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].

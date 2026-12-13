@@ -228,6 +228,16 @@ void logical_data_and_instances() {
     require(query_policy(qwen::plan_load(reader, {}, {}, {ops::DeviceTier::Blackwell})) ==
                 (ops::kBuildBlackwell ? ops::LinearPolicy::AllowA4 : ops::LinearPolicy::A16Only),
             "a rank running the 120a code lost an A4 permission");
+    const auto ada_plan = [&](int cc) {
+        return qwen::plan_load(reader, {.ada_fp8 = true}, {}, {ops::DeviceTier::Ampere}, {cc});
+    };
+    rejects<std::invalid_argument>([&] { (void)ada_plan(86); }, "sm_86 admitted Ada FP8");
+#if defined(NINFER_SM89_FP8)
+    require(query_policy(ada_plan(89)) == ops::LinearPolicy::A16Only,
+            "Ada FP8 enabled an NVFP4 A4 permission");
+#else
+    rejects<std::invalid_argument>([&] { (void)ada_plan(89); }, "an A16-only Ada build accepted --ada-fp8");
+#endif
     const auto capacity = plan.materialization().device_capacity(0);
     require(!plan.weights().vision && plan.resources().preprocessor_config_json.empty(),
             "unused Vision was required");

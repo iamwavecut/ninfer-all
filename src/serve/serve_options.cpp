@@ -311,6 +311,13 @@ std::string serve_usage_text(const char* argv0) {
            "                                GDN input projections off that route\n"
            "  --no-prefill-a8               prefill every projection on the A16 routes\n"
            "                                instead of the integer-activation ones\n"
+           "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
+           "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
+           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
+           "                                cards where their shape is registered; a load with\n"
+           "                                it set refuses a build without the sm_89 A8 unit\n"
+           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
+           "                                neither Blackwell nor sm_89\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
@@ -1811,6 +1818,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "fp8-fuse-rmsnorm", [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "fp8-fuse-gated-norm", [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {

@@ -42,37 +42,37 @@ include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm_rope/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sparse_moe/sources.cmake")
 
+set(_ninfer_fp8_archs "")
+if(NINFER_ARCH_ADA AND NINFER_SM89_FP8)
+  list(APPEND _ninfer_fp8_archs 89-real)
+endif()
+if(NINFER_ARCH_BLACKWELL)
+  list(APPEND _ninfer_fp8_archs 120a-real)
+endif()
+set(_ninfer_fp8_pattern "/fp8/[^/]+(_a8(_unified)?|_fused_norm_quantize)\\.cu$")
 if(NINFER_COMPAT_PATH)
-  # NVFP4 W4A4 uses mma.sync...kind::mxf4nvf4.block_scale; FP8 A8 uses
-  # mma.sync...kind::f8f6f4. Both qualifiers are Blackwell-only, and sm_80/86/89 have no FP8 or FP4
-  # tensor-core path to fall back to, so a build without 120a leaves the owning translation units
-  # out. The A16 dequantizing routes for both formats are kept and remain fully functional. A build
-  # with 120a on this path keeps both (NINFER_SM120_FP8, NINFER_SM120_NVFP4).
   if(NOT NINFER_ARCH_BLACKWELL)
     get_target_property(ninfer_ops_sources ninfer_ops SOURCES)
     list(FILTER ninfer_ops_sources EXCLUDE REGEX "nvfp4/.+_(w4a4|a4)\\.cu$")
-    list(FILTER ninfer_ops_sources EXCLUDE REGEX "fp8/.+_a8(_unified)?\\.cu$")
+    if(NOT _ninfer_fp8_archs)
+      list(FILTER ninfer_ops_sources EXCLUDE REGEX "${_ninfer_fp8_pattern}")
+      list(APPEND ninfer_ops_sources "${CMAKE_CURRENT_LIST_DIR}/fp8_sm86_stubs.cpp")
+    endif()
+    list(APPEND ninfer_ops_sources "${CMAKE_CURRENT_LIST_DIR}/nvfp4_sm86_stubs.cpp")
     set_property(TARGET ninfer_ops PROPERTY SOURCES ${ninfer_ops_sources})
-    target_sources(ninfer_ops PRIVATE
-      "${CMAKE_CURRENT_LIST_DIR}/nvfp4_sm86_stubs.cpp"
-      "${CMAKE_CURRENT_LIST_DIR}/fp8_sm86_stubs.cpp")
   endif()
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM8X_COMPAT=1)
 endif()
 if(NINFER_ARCH_BLACKWELL)
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
 endif()
+if(NINFER_ARCH_ADA AND NINFER_SM89_FP8)
+  target_compile_definitions(ninfer_ops PUBLIC NINFER_SM89_FP8=1)
+endif()
 
-# In a build of several architectures, a route family whose kernels only one tier's cards launch
-# compiles for that tier's architecture alone. The FP8 A8 and NVFP4 W4A4/A4 entry points refuse,
-# and the fast NVFP4 prompt route declines, every card that does not run the 120a code
-# (ops/common/blackwell_routes.h; prompt_nvfp4_fast() in causal_softmax_attention.cpp); the Volta
-# projections decline every card but sm_70 (sm70::enabled() in ops/linear/sm70/sm70_gemm.h). Each
-# does so before a kernel is launched, so the other images would hold only kernels that no launch
-# reaches. A build without 70 compiles the Volta units for its first architecture: they must link
-# and never run. None of these units carries PTX: no other card may run their kernels. The units stay in ninfer_ops's archive through an object library with its own
-# architectures, and the tier definitions remain those of the whole build (device_tier.h), so every
-# gate decides as before.
+# Compile each specialized kernel only for devices that can launch it. Legacy FP8 A8
+# supports Ada and Blackwell. TMA and NVFP4 require Blackwell. Keep these units in the
+# archive without PTX, and retain the tier definitions of the whole build.
 # CUDA 13 gives every translation unit its own host stub of a template kernel
 # (-static-global-template-stub), so each unit launches its own module's copy. CUDA 12 merges the
 # stubs of identical instantiations, and the runtime may then look a kernel up in the module of the
@@ -97,8 +97,10 @@ endfunction()
 
 list(LENGTH NINFER_ARCHITECTURES _ninfer_ops_architecture_count)
 if(_ninfer_ops_architecture_count GREATER 1)
+  if(_ninfer_fp8_archs)
+    ninfer_ops_route_family(fp8_a8 "${_ninfer_fp8_archs}" "${_ninfer_fp8_pattern}")
+  endif()
   if(NINFER_ARCH_BLACKWELL)
-    ninfer_ops_route_family(fp8_a8 120a-real "/fp8/[^/]+_a8(_unified)?\\.cu$")
     ninfer_ops_route_family(nvfp4_a4 120a-real
       "/nvfp4/[^/]+_(w4a4|a4)\\.cu$|/causal_cache/nvfp4/prompt_fast\\.cu$")
   endif()
