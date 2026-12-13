@@ -108,6 +108,8 @@ struct ServeOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts;
     NgramTableOptions ngram_table;
+    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    std::uint32_t kv_page_budget_mib = 0;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

@@ -6,6 +6,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
+#include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
@@ -274,6 +275,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.kv_cache      = options.kv_cache;
+    executor.paged_kv_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.loop_kv       = options.loop_kv;
     executor.loop_cd_omega = options.loop_depth.cd_omega.value_or(0.0F);
     executor.loop_cd_mode  = options.loop_depth.cd_mode;
@@ -1273,6 +1275,7 @@ struct Inkling2Core::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
+            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
@@ -1524,6 +1527,42 @@ struct Inkling2Core::Impl {
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
+    // A speculative round can write beyond the last returned token. Cover that round too.
+    std::uint32_t grant(const Request& r) const {
+        const auto prompt = std::uint32_t(r.prompt_tokens.size());
+        const auto output = effective_output_capacity(r.options.execution.requested_output_tokens,
+                                                      max_context, prompt);
+        return std::uint32_t(std::min<std::uint64_t>(std::uint64_t(max_context) + 1,
+                                                     std::uint64_t(prompt) + output + drafts));
+    }
+
+    // Only busy lanes have irrevocable leases. An idle lane can move to the prefix store.
+    bool fits(const Request& r) const {
+        const auto& executor = *instance.executor;
+        const auto pages     = executor.memory().kv_pages;
+        std::uint64_t needed = (std::uint64_t(grant(r)) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        for (std::uint32_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].request) { needed += executor.held_pages(i); }
+        }
+        return needed <= pages;
+    }
+
+    // Called after dropping queue_mutex. Retire only enough idle lanes to honor the grant.
+    void grant_pages(std::uint32_t s, const Request& r) {
+        auto& executor = *instance.executor;
+        const auto tokens = grant(r);
+        while (!executor.reserve_pages(s, tokens)) {
+            std::optional<std::uint32_t> victim;
+            for (std::uint32_t i = 0; i < slots.size(); ++i) {
+                if (i == s || slots[i].request || executor.held_pages(i) == 0) { continue; }
+                if (!victim || slots[i].last_used < slots[*victim].last_used) { victim = i; }
+            }
+            if (!victim) { throw std::logic_error("Inkling 2: inconsistent KV page grant"); }
+            if (reuse_prefixes) { retire(*victim); }
+            clear_session(*victim);
+        }
+    }
+
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit() {
         bool moved = false;
@@ -1548,6 +1587,10 @@ struct Inkling2Core::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
+                    !fits(*pending.front())) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1575,6 +1618,7 @@ struct Inkling2Core::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
+        if (executor.paged_kv()) { grant_pages(s, r); }
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1629,12 +1673,15 @@ struct Inkling2Core::Impl {
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
-            executor.reset(s);
+            executor.reset(s, /*keep_pages=*/true);
             slot.fed.clear();
             slot.anchor.clear();
             slot.media.clear();
             slot.anchor_media.clear();
         }
+        // retire() and restore_stored() have finished reading the former prefix.
+        // Return any surplus now, while this request holds only its own grant.
+        if (executor.paged_kv()) { executor.trim_pages(s, grant(r)); }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
@@ -1991,6 +2038,11 @@ struct Inkling2Core::Impl {
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held   = slots.at(r.slot);
+        auto& executor = *instance.executor;
+        if (executor.paged_kv()) {
+            executor.trim_pages(r.slot, static_cast<std::uint32_t>(
+                                             std::max(held.fed.size(), held.anchor.size())));
+        }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -3819,6 +3871,12 @@ MemorySummary Inkling2Core::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
+    if (memory.kv_pages != 0) {
+        out.kv_capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            out.kv_capacity, std::uint64_t(memory.kv_pages) * kPagedKVPageSize));
+        out.kv_capacity_page_groups     = memory.kv_pages;
+        out.kv_capacity_max_page_groups = memory.kv_pages;
+    }
     out.kv_cache    = impl_->kv_cache;
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;
@@ -3832,7 +3890,8 @@ MemorySummary Inkling2Core::memory_summary() const {
     const std::uint64_t model_weights =
         stats.device_capacity_by_rank.empty() ? 0 : stats.device_capacity_by_rank[0];
     out.weights   = arena(model_weights + drafter_weights);
-    out.sequence  = {memory.kv_bytes, memory.kv_backed_bytes, memory.kv_backed_bytes};
+    out.sequence  = {memory.kv_bytes, memory.kv_backed_bytes,
+                     memory.kv_pages ? memory.kv_peak_bytes : memory.kv_backed_bytes};
     out.workspace = arena(memory.workspace_bytes + memory.experts.bank_bytes +
                           memory.experts.metadata_bytes);
     out.kv_payload_bytes              = memory.kv_bytes;

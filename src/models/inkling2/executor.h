@@ -66,6 +66,8 @@ struct ExecutorOptions {
     std::uint32_t max_context   = 32768;
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
+    // A nonzero limit pools the full visits' quantized KV in groups of 64 positions.
+    std::uint64_t paged_kv_budget_bytes = 0;
     bool cuda_graphs            = true;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
@@ -134,6 +136,9 @@ struct ExecutorMemory {
     // bytes backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // Shared pool capacity in 64-token groups. Zero for separate sequence buffers.
+    std::uint32_t kv_pages = 0;
+    std::uint64_t kv_peak_bytes = 0;
     // The short convolutions' histories (and their checkpoints), inside kv_bytes.
     std::uint64_t history_bytes   = 0;
     std::uint64_t workspace_bytes = 0;
@@ -187,9 +192,16 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    // Admission runs on the engine thread. Grant all the positions the request can
+    // write, including verification, before any work on the lane. A busy pool returns false.
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // Retain the live prefix and its checkpoint when a shorter request replaces a long one.
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     // Logit rows of a column: the unpadded vocabulary.
     [[nodiscard]] std::uint32_t vocab() const noexcept;
-    void reset(std::uint32_t sequence);
+    void reset(std::uint32_t sequence, bool keep_pages = false);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();

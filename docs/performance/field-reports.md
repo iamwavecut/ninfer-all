@@ -26,6 +26,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | host experts, CUDA Graphs and a second card with prefix reuse | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
+| RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -822,6 +823,25 @@ These are single runs on the same host, binary, artifact and requests. The singl
 a fixed 768 MiB expert cache. The two-GPU run used automatic expert caches and workspace reuse.
 The times measure the complete configurations. The Pascal path in this test was local to the
 reporter's build.
+
+## Inkling 2 on RTX 3090 and RTX 5090
+
+@volkermauel reported the admission limit and measured a prototype in
+[#449](https://github.com/iamwavecut/ninfer-all/issues/449) and
+[#487](https://github.com/iamwavecut/ninfer-all/pull/487#issuecomment-7203968340).
+The 32 GiB RTX 5090 ran CUDA 13.x with driver 595.71. With Inkling 2 Mini UD-IQ4_XS,
+`rk4v4`, DSpark, eight slots and a 131,072-token context, the separate caches and drafter
+needed 16,351 MiB plus 512 MiB of workspace and graphs. Only 16,543 MiB was free.
+
+With paging, eight rounds of eight requests finished on the RTX 5090. The workload used
+275 of 16,416 groups. With speculation off, the reporter measured 1.2%, 2.8% and 4.2% less
+throughput than separate caches at one, four and eight clients, and 3.9% faster long prefill.
+
+On the contributor's four-slot build, one client decoded at 115.3 tokens/s with separate
+caches and 114.5 with paging on the RTX 3090, and at 193.2 and 201.8 on the RTX 5090. The
+reporter put the latter difference within run variation. Seven prompts gave identical output
+bytes on each card. These measurements cover the contributor's builds. The integrated
+[shared pool](../inkling2.md#shared-kv-page-pool) uses a single budget and the engine's queue.
 
 ## Send a report
 

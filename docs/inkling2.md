@@ -432,6 +432,34 @@ tok/s in all five. On this text `rk8v4` raised the NLL less than MXFP8 in a smal
 `int8` no more than MXFP8 in the same 16.5 KiB; MXFP8 stays the default because the release
 trained with it.
 
+### Shared KV page pool
+
+`ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
+keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
+caches. Use the pool with MXFP8 (the default), `int8`, `rk8v4` or `rk4v4`. F16 requires separate
+caches. The pool uses the same quantization and attention arithmetic as the separate caches.
+
+```sh
+ninfer-serve Inkling-2-Mini-UD-IQ4_XS.ninfer --max-context 131072 --max-concurrency 8 \
+  --kv-dtype rk4v4 --kv-page-budget 1152 --spec none
+```
+
+A page group holds 64 positions across all full-attention visits that own a cache. The engine
+rounds the budget down to whole groups and limits it to the capacity of the separate caches.
+It must fit one complete sequence, including the extra position and alignment. The example
+gives eight slots a total of 2,106 groups (134,784 positions). Each request still has a limit
+of 131,072 tokens. Window rings, checkpoints, convolution state, execution tables, drafter
+caches and workspace take additional memory. With host or disk experts the fixed pool also
+takes that memory out of the elastic expert cache at startup.
+
+Before starting a request the engine reserves pages for its prompt, output limit and any
+verification rows up to the context bound. Idle prefixes can move to the host prefix store.
+If active requests hold too many pages, the next request waits in FIFO order. The usual
+[`--pending-timeout-ms`](serving.md) applies. A smaller output limit can let more requests
+run together. The pool returns unused pages when a request ends and retains the live prefix
+for reuse. Moving prefixes and waiting for pages can add latency. A change in the batch can
+also change greedy output.
+
 ### Shared loop KV
 
 `--loop-kv` chooses which keys and values the three passes of the looped core keep. `per-pass`, the

@@ -11,7 +11,8 @@
 // for the far field, a decode step, a verification of four rows kept up to its second, and a
 // decode step after it. Then the shared mode's images: they hold four of the eight full-attention
 // visits' rows a position (LastAll also 20 of the 40 rings), and a sequence loaded from one decodes
-// as the sequence it came from.
+// as the sequence it came from. For each quantized format, compare paged and dense per-pass
+// logits on the same calls, including a partial page, a rejected suffix and image restore.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -162,6 +163,8 @@ ink::ExecutorOptions executor_options(KvCacheStorage storage, LoopKvCache mode) 
 
 void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorage storage,
                    const char* format, LoopKvCache mode) {
+    // With no shared loop visits the second executor uses a shared page pool.
+    const bool paged = mode == LoopKvCache::PerPass;
     const std::vector<std::int32_t> first = tokens(1500, 1), second = tokens(700, 2),
                                     more = tokens(8, 3);
     // The calls: each returns its logits.
@@ -204,19 +207,28 @@ void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorag
         reference.warm_up();
         reference.reset(0);
         for (std::size_t i = 0; i < calls.size(); ++i) {
-            if (i > 0) { transplant(model, storage, reference, 0, mode); }
+            if (!paged && i > 0) { transplant(model, storage, reference, 0, mode); }
             expected.push_back(calls[i].second(reference));
         }
     }
-    ink::Executor shared_store(model, device, executor_options(storage, mode));
+    auto options = executor_options(storage, mode);
+    if (paged) { options.paged_kv_budget_bytes = 80ULL << 20; }
+    ink::Executor shared_store(model, device, options);
     shared_store.warm_up();
     shared_store.reset(0);
+    if (paged) {
+        shared_store.reset(1);
+        expect(shared_store.reserve_pages(0, 4096), "one full lane fits");
+        shared_store.trim_pages(0, 1500);
+        expect(shared_store.held_pages(0) == 24, "trim retains the partial last page");
+        expect(shared_store.reserve_pages(1, 1500), "the second lane can take returned pages");
+        expect(shared_store.reserve_pages(0, 2210), "grow a lane across a gap in its page IDs");
+    }
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const auto got = calls[i].second(shared_store);
-        expect(got == expected[i], std::string(format) + ", " + mode_name(mode) + ": " +
-                                       calls[i].first +
-                                       " reads the last pass's past as the per-pass reference "
-                                       "does, bit for bit");
+        expect(got == expected[i], std::string(format) + ", " +
+                                     (paged ? "paged" : mode_name(mode)) + ": " +
+                                     calls[i].first + " matches the reference bit for bit");
     }
     // A sequence loaded from the shared mode's image decodes as the sequence it came from.
     const std::uint32_t at    = shared_store.position(0);
@@ -309,6 +321,9 @@ int main() {
     };
     for (const auto& [storage, name] : formats) {
         compare_calls(*model, device, storage, name, LoopKvCache::LastFull);
+        if (ink::kv_format(storage).quantized()) {
+            compare_calls(*model, device, storage, name, LoopKvCache::PerPass);
+        }
     }
     compare_calls(*model, device, KvCacheStorage::Mxfp8, "mxfp8", LoopKvCache::LastAll);
 
