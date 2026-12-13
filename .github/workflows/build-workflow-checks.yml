@@ -50,4 +50,5 @@ jobs:
           if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
       - run: python -m unittest discover -s tests/release -p test_build_lifecycle.py -v
       - run: python -m unittest discover -s tests/release -p test_windows_kernel_dll.py -v
+      - run: python -m unittest discover -s tests/release -p test_windows_launcher.py -v
       - run: python -m unittest discover -s tests/release -p test_portable_runtime.py -v
