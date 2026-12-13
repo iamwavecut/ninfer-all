@@ -15,6 +15,7 @@
 
 namespace ninfer::ops {
 
+
 // The segment of invariant reductions for an engine whose calls see at most `max_context` keys:
 // the fewest keys, a multiple of the 64-key page, that keep every window within the small-T
 // launch's split capacity.

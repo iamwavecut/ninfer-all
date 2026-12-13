@@ -2916,6 +2916,9 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-prefill-cublas-projections` | with `--prefill-cublas`, keep the attention and GDN input projections off that route | projections on |
 | `--no-prefill-a8` | prefill every projection on the A16 routes instead of the integer-activation ones | integer routes |
 | `--mlp-a8-decode` | integer-activation MLP gate_up at decode and verify widths | off |
+| `--ada-fp8` | Allow stored A8 permissions for registered Qwen3.5-family FP8 projections on Ada. Requires `NINFER_SM89_FP8=ON` and an sm_89 or Blackwell GPU on each rank. Other shapes use A16 on Ada. See [measurements](performance/rtx-4090-fp8-a8-2026-11.md) and [quality](maintainer/quality-trade-experiments.md#ada-fp8-activations-sm_89). | off |
+| `--fp8-fuse-rmsnorm` | Fuse attention and MLP input normalization with FP8 A8 quantization on eligible projections. | off |
+| `--fp8-fuse-gated-norm` | Fuse the GDN output norm with FP8 A8 quantization on eligible projections. | off |
 | `--lm-head-q4`, `--lm-head-q6` | store the output head as Q4 or Q6 while loading (Q4 costs +0.69% perplexity, Q6 +0.01%) | off |
 | `--embedding-q4`, `--embedding-q6` | store the token embedding as Q4 or Q6 while loading | off |
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: store the MTP layer's routed experts in the text layers' formats | off |
