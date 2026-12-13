@@ -150,7 +150,7 @@ same card in any build that runs it on the same tier. `DeviceContext` admits ran
 compute capabilities when each runs the build's code (`docs/maintainer/pipeline-stages.md`).
 Compile time and binary size grow with the number of architectures.
 
-Objects carry machine code for every listed architecture, with one exception. A card of `sm_89`
+Most objects carry machine code for each listed architecture. A card of `sm_89`
 runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel
 converts FP8 values: one instruction on `sm_89`, a software routine on `sm_86` that makes an FP8
 kernel up to eight times as long. A build that lists both 86 and 89 therefore compiles `sm_89` code
@@ -185,6 +185,13 @@ stub of a template kernel (`-static-global-template-stub`). CUDA 12 merges the s
 instantiations, and the runtime may then look a kernel up in the module that has fewer
 architectures, so under CUDA 12 (the Volta family) a kernel template that such a unit instantiates
 must not be launched on another tier's card from any other unit.
+
+In multi-tier builds with PTX off and CUDA 12.9 or later, the unified-only Q4, Q5, Q8 and
+BF16 Linear and fused projection units omit images for Pascal and Turing. Both routers select
+legacy schedules on those cards, even when a caller forces the unified table. The other tiers
+keep their images. CUDA 12.9 sets `--static-global-template-stub=true` on these units to keep
+their template launches local. NVFP4 retains its images because its INT8 policy can reach
+unified launches from legacy schedules.
 
 Windows releases enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
 and the INT8-family small-T attention units use a shared library, `ninfer_kernels`, with the same

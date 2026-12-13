@@ -1,12 +1,15 @@
 #!/usr/bin/env python3.11
 """Select build and check scopes from changed repository paths."""
+import json
+from pathlib import Path
 import posixpath
 import subprocess
 import sys
 
 SCOPES = ('objects', 'changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
 COMPILER_INPUTS = {
-    'CMakeLists.txt', 'CMakePresets.json', '.gitmodules', 'vcpkg.json', 'scripts/fetch-webui.sh',
+    '.github/scripts/linux-toolchain.sh', '.github/linux-toolchain/CMakeLists.txt',
+    '.github/linux-toolchain/Dockerfile', 'CMakeLists.txt', 'CMakePresets.json', '.gitmodules', 'vcpkg.json', 'scripts/fetch-webui.sh',
     '.github/scripts/configure-linux-build.sh', '.github/scripts/patch-cuda12-glibc.py',
     '.github/scripts/install-linux-release-tools.sh', 'scripts/fetch-media-sources.sh',
     '.github/workflows/native-linux.yml', '.github/workflows/native-windows.yml',
@@ -15,15 +18,18 @@ COMPILER_INPUTS = {
 RUNTIME_INPUTS = {
     'scripts/run.sh', 'scripts/run.bat', 'scripts/download-model.sh',
     'scripts/download-model.bat', 'scripts/package-release.ps1',
-    'scripts/package-linux-release.py', 'scripts/assemble-universal-release.py',
+    'scripts/package-linux-release.py', 'scripts/release_archive.py', 'scripts/assemble-universal-release.py',
     'docker/release.Dockerfile', 'docker/entrypoint.sh', 'scripts/package-release.sh',
     'LICENSE', 'docs/release-archive-linux.md', 'docs/release-archive-windows.md',
     'scripts/nvidia-application-profile.json', '.github/scripts/fetch-cuda-license.py',
 }
 
-# The package jobs compile a change that reaches no CUDA unit and at most this many host units
-# themselves, in less time than the object jobs take to start from their caches.
-PACKAGE_HOST_UNITS = 40
+# Compiler-seconds, before parallelism. Host weights come from Ninja logs. An unmeasured
+# file costs the median of those samples. A small change is cheaper in the four link jobs.
+HOST_WEIGHTS = json.loads(Path(__file__).with_name('host-weights.json').read_text())
+DEFAULT_HOST_SECONDS = sorted(HOST_WEIGHTS.values())[len(HOST_WEIGHTS) // 2]
+PACKAGE_SECONDS = 480
+FULL_SHARDS = 8
 PRODUCT_ROOTS = ('src/', 'include/', 'apps/', 'third_party/', 'cmake/')
 SOURCE_ROOTS = (*PRODUCT_ROOTS, 'bench/inference/')
 CUDA_SOURCES = ('.cu', '.cuh', '.cu.in')
@@ -46,9 +52,9 @@ def include_lines():
         yield path, name[:min((i for i in (name.find('"'), name.find('>')) if i >= 0), default=len(name))]
 
 
-def needs_object_jobs(paths, includes):
-    """Whether the change reaches a CUDA unit, a build input or more host units than the package
-    jobs compile. An include counts for every file whose path ends with the included name, so a
+def object_shards(paths, includes):
+    """Choose shards per toolkit from the affected host work. CUDA and toolchain edits
+    use the full matrix. An include counts for every file whose path ends with the included name, so a
     unit that might read a changed header counts as one that does."""
     includers = {}
     for path, name in includes:
@@ -63,24 +69,29 @@ def needs_object_jobs(paths, includes):
             continue
         path = HOST_DATA.get(path, path)
         if path in COMPILER_INPUTS or path.startswith(('cmake/', 'third_party/')):
-            return True
+            return FULL_SHARDS
         if not path.startswith(SOURCE_ROOTS):
             continue
         if not path.endswith((*CUDA_SOURCES, *HOST_UNITS, '.h', '.hpp')):
             if path.startswith(('bench/', 'tools/')) and not path.endswith('/CMakeLists.txt'):
                 continue
-            return True
+            return FULL_SHARDS
         pending.append(path)
     while pending:
         path = pending.pop()
         if path in reached:
             continue
         if path.endswith(CUDA_SOURCES):
-            return True
+            return FULL_SHARDS
         reached.add(path)
         pending += [includer for target, includer in includers.get(posixpath.basename(path), ())
                     if path == target or path.endswith('/' + target)]
-    return sum(path.endswith(HOST_UNITS) for path in reached) > PACKAGE_HOST_UNITS
+    seconds = sum(HOST_WEIGHTS.get(path, DEFAULT_HOST_SECONDS)
+                  for path in reached if path.endswith(HOST_UNITS))
+    for count in (1, 2, 4):
+        if seconds <= PACKAGE_SECONDS * count:
+            return 0 if count == 1 else count
+    return FULL_SHARDS
 
 
 def classify(paths):
@@ -117,6 +128,10 @@ if __name__ == '__main__':
         result = dict.fromkeys(SCOPES, True)
     else:
         result = classify(paths)
-        result['objects'] = result['native'] and needs_object_jobs(paths, include_lines())
+    count = FULL_SHARDS if '--force' in sys.argv else (
+        object_shards(paths, include_lines()) if result['native'] else 0)
+    result['objects'] = count > 0
+    print(f'shard_count={count}')
+    print(f'shards={json.dumps(list(range(max(1, count))))}')
     for key, value in result.items():
         print(f'{key}={str(value).lower()}')

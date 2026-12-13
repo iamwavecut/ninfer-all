@@ -44,7 +44,7 @@ class ChangeScopesTest(unittest.TestCase):
                 scopes = SCOPES.classify([path])
                 self.assertTrue(scopes['native'])
                 self.assertFalse(scopes['changed'])
-                self.assertFalse(SCOPES.needs_object_jobs([path], []))
+                self.assertFalse(SCOPES.object_shards([path], []))
 
     def test_object_jobs_follow_the_include_graph(self):
         includes = [('src/ops/a/kernel.cu', 'ops/a/kernel.cuh'), ('src/ops/a/kernel.cuh', '../common/shape.h'),
@@ -57,18 +57,21 @@ class ChangeScopesTest(unittest.TestCase):
                 (['cmake/runtime_dispatch.cpp.in'], True), (['CMakeLists.txt'], True),
                 (['third_party/ggml-quants/a.h'], True)]:
             with self.subTest(paths=paths):
-                self.assertEqual(SCOPES.needs_object_jobs(paths, includes), needed)
+                self.assertEqual(SCOPES.object_shards(paths, includes), 8 if needed else 0)
 
-    def test_many_host_units_need_object_jobs(self):
-        count = SCOPES.PACKAGE_HOST_UNITS
-        includes = [(f'src/serving/{index}.cpp', 'ninfer/engine.h') for index in range(count + 1)]
-        self.assertTrue(SCOPES.needs_object_jobs(['include/ninfer/engine.h'], includes))
-        self.assertFalse(SCOPES.needs_object_jobs(['include/ninfer/engine.h'], includes[:count]))
+    def test_host_work_uses_the_smallest_matrix_with_capacity(self):
+        for multiple, expected in [(1, 0), (2, 2), (4, 4), (5, 8)]:
+            count = SCOPES.PACKAGE_SECONDS * multiple // SCOPES.DEFAULT_HOST_SECONDS
+            includes = [(f'src/serving/{index}.cpp', 'ninfer/engine.h') for index in range(count)]
+            self.assertEqual(SCOPES.object_shards(['include/ninfer/engine.h'], includes), expected)
+        heavy = sorted(SCOPES.HOST_WEIGHTS, key=SCOPES.HOST_WEIGHTS.get, reverse=True)
+        self.assertEqual(SCOPES.object_shards(heavy, []), 2)
+        self.assertEqual(SCOPES.object_shards(heavy + ['src/ops/a.cu'], []), 8)
 
     def test_repository_include_graph_reaches_cuda_units(self):
         includes = list(SCOPES.include_lines())
-        self.assertTrue(SCOPES.needs_object_jobs(['src/ops/common/device_route.h'], includes))
-        self.assertFalse(SCOPES.needs_object_jobs(['apps/launcher/selection.h'], includes))
+        self.assertTrue(SCOPES.object_shards(['src/ops/common/device_route.h'], includes))
+        self.assertFalse(SCOPES.object_shards(['apps/launcher/selection.h'], includes))
 
     def test_tests_and_python_tools_do_not_repackage_native(self):
         for path in ['tests/test_sampling.cpp', 'tests/fixtures/media/vp9.mkv', 'tests/cmake/CoreTests.cmake',
@@ -79,7 +82,7 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertFalse(result['native'])
         for path in ['scripts/build-native.bat', 'scripts/build.ps1']:
             self.assertFalse(SCOPES.classify([path])['native'])
-        self.assertFalse(SCOPES.needs_object_jobs(['configs/model.json', 'bench/ops/kernel_bench.cu'], []))
+        self.assertFalse(SCOPES.object_shards(['configs/model.json', 'bench/ops/kernel_bench.cu'], []))
         result = SCOPES.classify(['tools/convert/foo.py', 'tests/convert/test_foo.py'])
         self.assertTrue(result['python'])
         self.assertFalse(result['changed'])
@@ -148,7 +151,10 @@ else:
     def test_empty_pr_and_documentation_skip_all_jobs(self):
         self.git('commit', '--allow-empty', '-qm', 'empty')
         self.env.update(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/1/merge')
-        self.assertEqual(set(self.scopes().values()), {'false'})
+        outputs = self.scopes()
+        self.assertEqual(outputs.pop('shard_count'), '0')
+        self.assertEqual(json.loads(outputs.pop('shards')), [0])
+        self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'false'))
 
     def route(self, before, after, prs=None, head=None):
         env = self.env | dict(TEST_PRS=json.dumps(prs or {}), TEST_HEAD=head or after)
@@ -200,7 +206,10 @@ else:
 
     def test_manual_dispatch_forces_all_and_missing_base_does_not_build(self):
         self.env['GITHUB_EVENT_NAME'] = 'workflow_dispatch'
-        self.assertEqual(set(self.scopes().values()), {'true'})
+        outputs = self.scopes()
+        self.assertEqual(outputs.pop('shard_count'), '8')
+        self.assertEqual(json.loads(outputs.pop('shards')), list(range(8)))
+        self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'true'))
         self.env.update(GITHUB_EVENT_NAME='push', TEST_BASE='')
         p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh'), '--native'],
                            cwd=self.root, env=self.env, text=True, capture_output=True)

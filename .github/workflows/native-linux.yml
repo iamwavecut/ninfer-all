@@ -3,6 +3,9 @@ name: Native Linux build
 on:
   workflow_call:
     inputs:
+      image:
+        type: string
+        default: debian:13-slim
       cuda:
         type: string
         required: true
@@ -39,12 +42,13 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   linux:
     name: Linux Debian 13 CUDA ${{ inputs.cuda }} (${{ inputs.archs }})${{ inputs.phase == 'objects' && format(' objects {0}/{1}', inputs.shard, inputs.count) || '' }}
     runs-on: ${{ inputs.runner }}
-    container: ${{ inputs.runner == 'ubuntu-24.04' && fromJSON('{"image":"debian:13-slim","volumes":["/usr/share/dotnet:/host-tools/dotnet","/usr/local/lib/android:/host-tools/android","/opt/hostedtoolcache:/host-tools/toolcache","/opt/ghc:/host-tools/ghc"]}') || '' }}
+    container: ${{ inputs.runner == 'ubuntu-24.04' && fromJSON(format('{{"image":"{0}","volumes":["/usr/share/dotnet:/host-tools/dotnet","/usr/local/lib/android:/host-tools/android","/opt/hostedtoolcache:/host-tools/toolcache","/opt/ghc:/host-tools/ghc"]}}', inputs.image)) || '' }}
     timeout-minutes: 350
     # Each cache family has one writer, including temporary bootstrap runs: a shard writes its own,
     # the package or full build the aggregate. Shard 0 is a false value in an expression, so the
@@ -89,7 +93,10 @@ jobs:
             echo "Free disk without the preinstalled toolchains: $(( $(df -B1 --output=avail /__w | tail -1) >> 30 )) GiB"
           fi
       - name: Install checkout tools
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+        run: |
+          if [[ -z "${NINFER_CI_MEDIA:-}" ]]; then
+            apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+          fi
       - name: Check the compiler-cache environment
         run: |
           . /etc/os-release
@@ -105,7 +112,12 @@ jobs:
         run: .github/scripts/install-linux-release-tools.sh
       - id: compiler-cache
         name: Install pinned object cache
-        run: python3.11 .github/scripts/install-compiler-cache.py
+        run: |
+          if [[ -n "${NINFER_CI_MEDIA:-}" ]]; then
+            ccache --version
+          else
+            python3.11 .github/scripts/install-compiler-cache.py
+          fi
       - name: Install HF bucket client
         run: python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
       - name: Restore completed objects from HF
@@ -140,7 +152,7 @@ jobs:
         timeout-minutes: 10
         run: python3.11 .github/scripts/check-compiler-cache.py
       - name: Configure release products
-        run: .github/scripts/configure-linux-build.sh OFF
+        run: .github/scripts/configure-linux-build.sh ${{ inputs.phase == 'objects' && 'objects' || 'OFF' }}
       - name: Check compiler resource budget
         id: capacity
         run: python3.11 .github/scripts/check-build-capacity.py --jobs ${{ inputs.jobs }}
@@ -183,7 +195,7 @@ jobs:
         with:
           name: native-linux-cuda-${{ inputs.cuda }}
           path: |
-            dist/*.tar.gz.*
+            dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0

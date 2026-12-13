@@ -52,8 +52,14 @@ It imports `vcvars64.bat`; setup-msbuild alone does not provide the compiler env
 Linux uses Debian 13. CUDA 13 uses NVIDIA's exact Debian 13 Toolkit metapackage. CUDA 12 uses
 NVIDIA's official runfile installer, with only the Toolkit selected. Debian 13 rejects the SHA-1
 binding in NVIDIA's Debian 12 APT key; the workflow does not relax signature verification.
-FFmpeg, dav1d and Mbed TLS come from the release archives that `cmake/MediaSources.cmake` pins,
-which `scripts/fetch-media-sources.sh` downloads before configure (on Windows, Mbed TLS alone). CUDA 12.9 also needs matching
+[Linux build environments](../../.github/workflows/linux-toolchain.yml) builds one GHCR image per
+Toolkit on master when the inputs change. Its tag includes a hash of the Dockerfile, installers,
+patches, media versions and build options. Hosted CI and native jobs use the matching image with
+the Toolkit, build tools, ccache and static FFmpeg, dav1d and Mbed TLS libraries. The image retains
+the pinned source archives for licensing and packaging. Publication runs independently of the
+release. Forks, temporary runners and jobs without a matching image use the Debian installer and
+build the libraries from the archives that `cmake/MediaSources.cmake` pins. Windows builds only
+Mbed TLS from these archives. CUDA 12.9 also needs matching
 `noexcept(true)` declarations for `sinpi`, `cospi`, `sinpif` and `cospif` with glibc 2.41.
 A version-guarded script patches those declarations and inline helper signatures, without changing
 function bodies. `BUILD-INFO.json` records the patch. The pre-build probe compiles CUDA headers
@@ -76,7 +82,8 @@ reports another tag. A run that will not publish builds `untagged` binaries.
 3. Package checksums, source metadata, launchers and licences. Windows includes runtime DLLs.
    Linux includes the CUDA runtime libraries and their EULA, records the required system packages,
    and includes a Dockerfile that installs those packages and copies the prebuilt binaries.
-4. Test the archives and split them into volumes no larger than 1900 MiB. Keep Actions artifacts
+4. Use `tar.zst` (`zstd -9 -T4`) on Linux and 7-Zip on Windows. Test the archives and split
+   them into volumes no larger than 1900 MiB. Keep Actions artifacts
    for seven days. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
    `BUILD-INFO.json` records the version, which is not part of the name.
 5. Assemble one universal package per OS from the two verified single-CUDA archives. Require matching
@@ -146,8 +153,8 @@ Existing HF snapshots remain available. Windows keeps the original CUDA object c
 
 ## Build caches
 
-GitHub-hosted runners compile the Linux release objects in eight shards per Toolkit, as Windows
-does (see below); a final job per Toolkit links, packages and saves the aggregate. On 12 November
+Hosted Linux and Windows builds use up to eight object jobs per Toolkit. A final job per
+Toolkit links, packages and saves the aggregate. On 12 November
 2026 one hosted job per Toolkit compiled 16-18 of 41 invalidated attention units in its five
 hours, while the eight Windows shards per Toolkit finished the same change in 2 hours 41 minutes.
 
@@ -179,12 +186,12 @@ different locale variables require one rebuild; the resulting entries can then b
 
 Manual runs can select `platforms: linux` or `windows` for a targeted build without publication.
 After all Windows object shards have succeeded, select `platforms: windows` and
-`windows_phase: package` to retry only the two final jobs. Each final job requires all eight HF
-shard snapshots, verifies their archives, and builds against the selected source revision before
-packaging. Missing snapshots fail restoration; changed inputs rebuild through ccache normally.
+`windows_phase: package` to retry only the two final jobs. Set `windows_package_shards` to the
+original shard count per Toolkit (default 8, or 0 for only the aggregate). Each final job verifies
+the required HF snapshots and builds against the selected source revision before packaging. Missing snapshots fail restoration; changed inputs rebuild through ccache normally.
 The default `windows_phase: full` builds the shards first.
 Publication requires `platforms: all`; a `windows_phase: package` run with `platforms: all` and
-`publish: true` builds Linux too and publishes without the shard jobs. A new native run on the
+`publish: true` builds Linux too and skips only the Windows shard jobs. A new native run on the
 same branch cancels the running one, including its other platform.
 
 Native Windows, Debian and CUDA CI use pinned ccache 4.14.2. Native release and its Linux artifact bootstrap write the native compiler
@@ -218,8 +225,13 @@ that differ from the native snapshot it restored: the restore records each nativ
 Result files are named by their content and a ccache manifest grows when it gains an entry, so a
 file of the recorded size is still the native one, also after a hit renewed its time. A CI run
 checkpoints the family every ten minutes and saves it when the run stops. A subsequent run reads
-master's family and then the branch's own. CI objects never enter the native families. Broader test builds can take
-longer on a cold cache.
+master's family and then the branch's own. CI objects never enter the native families.
+
+After a same-repository PR merges into master, Build cache retention can copy each Toolkit's
+completed CI delta into master's CI family. It checks on both master push and successful PR CI
+completion, since either can occur first. Only the final save after a successful CTest records the
+PR head. The job checks that head against the merged PR, verifies the archive size and SHA-256,
+and preserves the source run ID so an older result cannot replace a newer snapshot.
 
 Each native or CI variant has an 8 GiB local compiler-cache limit. It does not bound a restored
 cache: snapshots omit ccache's counters, and a cleanup decides from the counters it finds before it
@@ -244,7 +256,7 @@ snapshots produce a warning and allow a cold CI build. Fork PRs receive no repos
 A renamed family reads its predecessor through `--fallback-family` until it has a snapshot of its
 own; retention then removes the predecessor, which no longer receives writes.
 
-Each platform uses eight object shards per Toolkit, each with a separate family:
+Each platform uses up to eight object shards per Toolkit, each with a separate family:
 `native-linux-cuda-<toolkit>-shared-v1-shard-<index>` and
 `native-windows-cuda-<toolkit>-host-v2-shard-<index>`. A shard takes its objects from the compile
 database of `ninfer`, `ninfer-serve` and `ninfer_bench` (`build-object-shard.py`). The objects that
@@ -557,13 +569,14 @@ can rebuild native packages without repeating the independent CI CUDA build. Mis
 metadata fails the decision job without admitting builds. Manual dispatch explicitly enables every
 scope and supports an initial build before a published comparison revision exists.
 
-The native release skips its object jobs when the change since the published release needs none of
-them (`needs_object_jobs` in `change_scopes.py`): no changed file is a CUDA source, a CMake file or
-another compiler input, no CUDA source includes a changed header, directly or through others, and at
-most 40 host units do. The package jobs then restore only the aggregate cache, which holds every
-object of the last finished build, and compile those host units themselves. Of the last 300 merges
-to master before December 7, 2026, 248 published a release, and 77 of those changes meet these
-conditions. A manual dispatch always runs the object jobs.
+The native release compares the checkout with the published release. `object_shards` in
+`change_scopes.py` follows includes to estimate host work in compiler-seconds. It uses Linux
+Ninja timings from `host-weights.json` for both platforms and the median for unmeasured units.
+Regenerate the estimates with `--host-output .github/scripts/host-weights.json` on the
+`object-weights.py` command above. These thresholds guide scheduling, not cache validity.
+Up to 480 seconds the package jobs compile the changes over the required aggregate. Through
+960 seconds each Toolkit uses two shards, through 1920 four, and above that eight. Changes that
+reach CUDA, build definitions or third-party sources use eight, as do manual full builds.
 
 CI still has a separate CUDA compilation/CTest matrix when its compiled inputs change. Moving CTest
 into the native build tree to compile once is a separate, unimplemented change.

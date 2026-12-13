@@ -51,7 +51,7 @@ def archive(api, manifest, revision, run_id, ref):
     files = [(manifest, manifest.name), (metadata, "BUILD-INFO.json")]
     for line in manifest.read_text().splitlines():
         expected, filename = line.split("  ", 1)
-        if not re.fullmatch(re.escape(name) + r"\.tar\.gz\.[0-9]{3}", filename):
+        if not re.fullmatch(re.escape(name) + r"\.tar\.zst\.[0-9]{3}", filename):
             raise ValueError("Unexpected Linux archive volume")
         path = manifest.parent / filename
         if digest(path) != expected:

@@ -400,7 +400,8 @@ The launcher uses `build-linux/apps/ninfer-serve` when the executable is not bes
 Set `NINFER_SERVER` to select another executable. Profiles and the measurements behind them are in
 [launcher profiles](maintainer/launcher-profiles.md).
 
-`scripts/package-release.sh` creates split Linux `tar.gz` volumes; `scripts/package-release.ps1`
+Install `zstd` to package a Linux build.
+`scripts/package-release.sh` creates split Linux `tar.zst` volumes. `scripts/package-release.ps1`
 creates Windows 7-Zip volumes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages

@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
 SPEC = importlib.util.spec_from_file_location('linux_package', ROOT / 'scripts/package-linux-release.py')
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
@@ -211,12 +212,12 @@ class LinuxPackageTest(unittest.TestCase):
     def test_archive_roundtrip_and_runtime_docker_context(self):
         PACKAGE.main()
         dist = self.repo / 'dist'
-        volume = next(dist.glob('*.tar.gz.001'))
+        volume = next(dist.glob('*.tar.zst.001'))
         self.assertNotIn('undefined', volume.name)
-        self.assertIn('-aaaaaaaaaaaa.tar.gz.001', volume.name)
+        self.assertIn('-aaaaaaaaaaaa.tar.zst.001', volume.name)
         manifest = next(dist.glob('SHA256SUMS-*.txt')).read_text()
         self.assertEqual(manifest, f'{hashlib.sha256(volume.read_bytes()).hexdigest()}  {volume.name}\n')
-        with tarfile.open(volume, 'r:gz') as archive:
+        with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', volume]))) as archive:
             names = archive.getnames()
             self.assertFalse(any('libcuda.so' in name for name in names))
             prefix = names[0]

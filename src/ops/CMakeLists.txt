@@ -136,6 +136,23 @@ if(_ninfer_ops_architecture_count GREATER 1)
   endif()
 endif()
 
+# The pure and fused Linear routers select only legacy schedules on Pascal and Turing,
+# including forced schedules. Keep shared general launches and NVFP4 (the INT8 policy
+# also calls unified implementations from legacy routes) in the full architecture set.
+# CUDA 12.9 can give the narrower units private template stubs, as CUDA 13 does by
+# default. Without them the linker can redirect a legacy launch to a narrower module.
+if(NOT NINFER_CUDA_PTX AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9
+    AND (NINFER_ARCH_PASCAL OR NINFER_ARCH_TURING)
+    AND (NINFER_ARCH_VOLTA OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL))
+  set(_ninfer_unified_archs ${CMAKE_CUDA_ARCHITECTURES})
+  list(FILTER _ninfer_unified_archs EXCLUDE REGEX "^(60|61|75)-real$")
+  ninfer_ops_route_family(unified_linear "${_ninfer_unified_archs}"
+    "/linear/q8/shapes/unified/[^/]+[.]cu$|/(q4|q5|q8|q4_q5|bf16)/[^/]+_unified[.]cu$|/linear/bf16/shapes/[^/]+_unified[.]cu$|/linear_topk/q[48](_m64)?_unified[.]cu$")
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
+    target_compile_options(ninfer_ops_unified_linear PRIVATE --static-global-template-stub=true)
+  endif()
+endif()
+
 # The units that convert FP8 values: FP8 weights, the FP8 scales of NVFP4 rows and experts, and the
 # KV formats with FP8 or NVFP4 planes. The families above are no longer among these sources.
 ninfer_cuda_fp8_units(ninfer_ops "/fp8/.+\\.cu$|/linear_topk/fp8[^/]*\\.cu$")

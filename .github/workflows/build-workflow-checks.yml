@@ -12,6 +12,7 @@ on:
       - '.github/workflows/linux-cache-bootstrap.yml'
       - 'scripts/package-release.ps1'
       - 'scripts/package-linux-release.py'
+      - 'scripts/release_archive.py'
       - 'scripts/assemble-universal-release.py'
       - 'apps/launcher/**'
       - 'cmake/NinferRuntime.cmake'
@@ -32,7 +33,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - run: sudo apt-get update && sudo apt-get install -y patchelf ccache
+      - run: sudo apt-get update && sudo apt-get install -y patchelf ccache zstd
       - run: python -m unittest discover -s tests/release -v
   windows-lifecycle:
     runs-on: windows-2022
