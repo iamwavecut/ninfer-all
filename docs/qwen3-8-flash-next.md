@@ -406,8 +406,11 @@ bounded pinned staging. Use `--max-concurrency 1` for native host execution. Und
 and WSL2, recognised by `/dev/dxg`) a device's copies may queue behind one another whatever their
 streams, so the tables, the CPU/GPU partition and the CPU's sum that a decode graph takes after it
 waited for the host reach the device through mapped host memory and a copy kernel; a queued copy
-there would hold back the expert copies that end the wait. The bytes are the same either way. For
-the same reason the staged misses of GGUF host experts reach the device there by a copy kernel
+there would hold back the expert copies that end the wait. For native experts the host publishes
+the list of missing weights before the layer runs and any adaptive admission after its last read.
+The compute stream copies both lists in order. Each rank reads mapped registered weights directly
+or uses additional pinned staging for at most one call's distinct experts in one layer.
+For the same reason the staged misses of GGUF host experts reach the device there by a copy kernel
 that reads them in place, not by the copy engine: a decode or verification call's misses and
 admissions, while a replayed layer waits for them; prompt chunks keep the copy engine. The service
 only lists such a call's copies: after the call's cached experts a kernel waits on the device until
