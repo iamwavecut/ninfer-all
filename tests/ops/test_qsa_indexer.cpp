@@ -15,6 +15,7 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -357,6 +358,65 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     return failures;
 }
 
+int spanned_selection_case() {
+    // Qwen4-35B-A3B: four 128-wide query heads, one key and four positions per block.
+    constexpr int tokens = 257, first = 4097, capacity = (first + tokens) / 4 + 1;
+    constexpr std::size_t key_bytes = std::size_t(256) * capacity * sizeof(std::int32_t);
+    std::vector<float> queries(std::size_t(tokens) * kProjection);
+    std::vector<float> keys(std::size_t(capacity) * kDim);
+    fill_uniform(queries, 9120, -2.0f, 2.0f);
+    fill_uniform(keys, 9121, -2.0f, 2.0f);
+    // A near tie at the last query's cutoff makes it sensitive to falling back to scalar
+    // scoring. It uses only unrotated dimensions. Tiled scoring can lose the small term
+    // before the 1 and -1 cancel; the scalar warp reduction cancels them first.
+    float* last = queries.data() + std::size_t(tokens - 1) * kProjection;
+    std::fill_n(last, kProjection, 0.0f);
+    last[64] = last[68] = last[80] = last[100] = 1.0f;
+    for (int b = 0; b < capacity; ++b) {
+        float* key = keys.data() + std::size_t(b) * kDim;
+        key[64] = key[68] = key[80] = 0.0f;
+        key[100] = 0x1p-12f;
+    }
+    keys[kTop * kDim + 64] = 1.0f;
+    keys[kTop * kDim + 68] = 0x1p-30f;
+    keys[kTop * kDim + 80] = -1.0f;
+
+    const auto bits = encode_bf16(queries);
+    GuardedDeviceBuffer d_projection(bits.size() * 2), d_norm(kDim * 2),
+        d_pooled(keys.size() * 4), d_first(4), d_selected(std::size_t(tokens) * kTop * 4),
+        d_counts(tokens * 4);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    CUDA_CHECK(cudaMemset(d_norm.data(), 0, d_norm.bytes()));
+    d_pooled.copy_from_host(keys.data(), d_pooled.bytes());
+    d_first.copy_from_host(&first, sizeof(first));
+    Tensor projection(d_projection.data(), DType::BF16, {kProjection, tokens});
+    Tensor norm(d_norm.data(), DType::BF16, {kDim});
+    Tensor position(d_first.data(), DType::I32, {1});
+    Tensor pooled(d_pooled.data(), DType::FP32, {kDim, capacity});
+    Tensor selected(d_selected.data(), DType::I32, {kTop, tokens});
+    Tensor counts(d_counts.data(), DType::I32, {tokens});
+    const ops::QsaIndexerWeights weights{&norm, nullptr};
+    const auto select = [&](std::size_t budget) {
+        WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(tokens, capacity, budget));
+        CUDA_CHECK(cudaMemset(d_selected.data(), 0xff, d_selected.bytes()));
+        CUDA_CHECK(cudaMemset(d_counts.data(), 0xff, d_counts.bytes()));
+        ops::qsa_indexer_select(projection, position, weights, kEps, {}, pooled, workspace,
+                               selected, counts, nullptr, budget);
+        std::vector<int> ids = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
+        std::vector<int> sizes = from_device<int>(d_counts.data(), tokens);
+        return std::pair{std::move(ids), std::move(sizes)};
+    };
+    const auto whole = select(0);
+    const auto spanned = select(key_bytes);
+    if (whole != spanned || !std::all_of(spanned.second.begin(), spanned.second.end(),
+                                         [](int count) { return count == kTop; })) {
+        std::cerr << "qsa selection: spanned and unspanned results differ or lack a full top-k\n";
+        return 1;
+    }
+    return d_selected.verify_guards("qsa spanned block ids") +
+           d_counts.verify_guards("qsa spanned block counts");
+}
+
 // Rounds of a verification: qsa_indexer_pool over a round's columns leaves the tail, and
 // qsa_indexer_advance moves the tails of 35 indexers (two launches) over the columns the round
 // keeps, as a host count or a device word. The pooled keys of the blocks kept columns complete
@@ -498,10 +558,10 @@ int main() {
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
-    // Within a key budget (the executor's, short of memory: the scores of 1,024 queries over 65,537
+    failures += spanned_selection_case();
+    // Within a key budget (the executor's: the scores of 1,024 queries over 65,537
     // blocks) a call selects at once if its scores fit, else span by span: 768 + 256 queries one
-    // block past the budget; 256 + 256 + 88 and 256 + 1 (a span of one query that selects split)
-    // over a 1,048,576-token context's blocks.
+    // block past the budget; 256 + 256 + 88 and 256 + 1 over a 1,048,576-token context's blocks.
     const std::size_t budget = std::size_t(1024) * 65537 * 4;
     failures += selection_case(1024, 16385, 61000, true, {}, 0, budget);
     failures += selection_case(1024, 65538, 0, false, {}, 0, budget);

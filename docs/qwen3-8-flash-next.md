@@ -788,11 +788,12 @@ leaves every SM a block of threads, chosen on the device from the blocks the cal
 replayed at any position keeps the SMs busy. The keys are those of one query a block of threads, bit
 for bit; on an RTX 3090 the scoring took 0.19-0.98 of that form's time at 11 points between 1 and 32
 queries and 2,048 and 262,144 blocks, and a 190,322-token summary decoded 6.1% faster. With device
-experts on one GPU and `--kv-resident auto`, where the KV streams, or where a drafter runs and the
-pooled keys and a prompt chunk's scores would take more than half the memory free after the
-weights, a call whose scores would take more than those of a 1,024-token prompt chunk at 262,144
-positions (256 MiB) scores its queries in spans of a multiple of 256 within that amount: at
-1,048,576 positions, four spans of 256 instead of 1 GiB at once. Beside a drafter short of memory
+experts at any KV residency, the indexer budgets the scores of 1,024 queries over 262,144
+positions (about 256 MiB). A larger call scores a multiple of 256 queries at a time, at least
+256 except for the last span. Every span keeps the scoring and selection routes of the full
+call, including a one-query remainder. At 1,048,576 positions, 1,024 queries take four spans
+instead of 1 GiB at once. The automatic KV placement estimate still uses the full chunk.
+Beside a drafter short of memory
 the pool also keeps at least 16,384 positions. The memory goes to the drafter, or to the prompt's
 history span and its expert groups ([execution](#execution)). On an RTX 3090 that lets
 Qwen4-35B-A3B's MTP block and DFlash2 drafter start at 917,504 and 1,048,576 positions, where they

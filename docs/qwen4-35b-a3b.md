@@ -1266,7 +1266,9 @@ sequences' snapshots once the rest of the engine is allocated (`--kv-resident au
 each layer keeps as many positions' blocks on the device as leave that room beside a layer's staging
 copy and the prompt span, at least 32,768. With a drafter, the minimum falls to 16,384 when
 the indexer needs over half the free memory or the [streamed prompt budget](qwen3-8-flash-next.md#streamed-sparse-attention-kv)
-exceeds it. The indexer then scores the queries in spans. On an RTX 3090 with MTP,
+exceeds it. With device experts, the [indexer](qwen3-8-flash-next.md#streamed-sparse-attention-kv)
+scores large calls in spans even with explicit `--kv-resident` or fully resident KV.
+On an RTX 3090 with MTP,
 204,800 positions of UD-IQ4_XS stay on the device (2,608 MiB of state, 233 MiB left free) and a
 summary after 190,322 tokens decoded at 230.6 tok/s (234.5 and 235.9 from the context cache), the
 same text as streamed KV; with the indexer's selection reading its keys from global memory at each
