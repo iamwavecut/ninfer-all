@@ -375,6 +375,83 @@ void gemm(int m, int n, int depth, std::mt19937& rng) {
                               std::to_string(n) + " rows: worst " + num(worst));
 }
 
+void swiglu_vector_q8() {
+    std::mt19937 rng(4118);
+    for (const int width : {32, 288, kWidth}) {
+        constexpr int pairs = 2 * kTopK;
+        const int stride    = 2 * width + 4;
+        std::vector<float> input(stride * pairs);
+        std::uniform_real_distribution<float> draw(-12.0f, 12.0f);
+        for (float& v : input) { v = draw(rng); }
+        DeviceBuffer x = upload(input), scale = upload(std::vector<float>{1.0f, 4.0f});
+        const auto bytes = gguf::vector_activation_bytes(width, pairs);
+        DeviceBuffer mid(width * pairs * sizeof(bf16)), ref(bytes), fused(bytes);
+        for (bool scaled : {false, true}) {
+            const float* sc = scaled ? as<float>(scale) : nullptr;
+            k::clamped_swiglu(as<float>(x), stride, pairs, width, 7.0f, sc, kTopK, as<bf16>(mid),
+                              width, nullptr);
+            gguf::quantize_vector_activation(as<bf16>(mid), width, pairs, nullptr, ref.p, nullptr);
+            k::clamped_swiglu_vector(as<float>(x), stride, pairs, width, 7.0f, sc, kTopK, fused.p,
+                                     nullptr);
+            sync("clamped_swiglu_vector");
+            report(download<std::uint8_t>(ref, bytes) == download<std::uint8_t>(fused, bytes),
+                   "SwiGLU q8_1 width=" + std::to_string(width) +
+                       (scaled ? " scaled" : " unscaled"));
+        }
+    }
+}
+
+void local_vector_routes() {
+    constexpr int begin = 7;
+    for (int experts : {1, 127, kExperts, 512}) {
+        for (int pairs : {1, 6, 48, 64}) {
+            std::vector<std::int32_t> ids(pairs);
+            for (int i = 0; i < pairs; ++i) {
+                ids[i] = i % 5 == 0   ? begin - 1
+                         : i % 5 == 1 ? begin + experts
+                         : i % 5 == 2 ? begin + experts - 1
+                                      : begin + (i * 17) % experts;
+            }
+            auto input = upload(ids);
+            DeviceBuffer local(pairs * sizeof(std::int32_t)), ref(pairs * sizeof(std::int32_t));
+            gguf::moe_local_experts(as<std::int32_t>(input), pairs, begin, begin + experts,
+                                    as<std::int32_t>(ref), nullptr);
+            DeviceBuffer space(gguf::moe_routing_bytes(experts, pairs));
+            const auto r =
+                gguf::moe_local_sort_vector(as<std::int32_t>(input), pairs, begin, begin + experts,
+                                            as<std::int32_t>(local), space.p, nullptr);
+            sync("moe_local_sort_vector");
+            const auto read = [](const std::int32_t* src, int count) {
+                std::vector<std::int32_t> out(count);
+                if (count) {
+                    check(cudaMemcpy(out.data(), src, count * sizeof(*src), cudaMemcpyDeviceToHost),
+                          "read routing");
+                }
+                return out;
+            };
+            std::vector<std::int32_t> active, sorted, bounds{0};
+            for (int e = 0; e < experts; ++e) {
+                for (int i = 0; i < pairs; ++i) {
+                    if (ids[i] == begin + e) { sorted.push_back(i); }
+                }
+                if (int(sorted.size()) != bounds.back()) { active.push_back(e); }
+                bounds.push_back(int(sorted.size()));
+            }
+            // Atomic scatter does not define the order within one expert.
+            auto got = read(r.sorted, bounds.back());
+            for (int e : active) {
+                std::sort(got.begin() + bounds[e], got.begin() + bounds[e + 1]);
+            }
+            report(download<std::int32_t>(local, pairs) == download<std::int32_t>(ref, pairs) &&
+                       read(r.bounds, experts + 1) == bounds &&
+                       read(r.active_count, 1)[0] == int(active.size()) &&
+                       read(r.active, int(active.size())) == active && got == sorted,
+                   "local vector routes experts=" + std::to_string(experts) +
+                       " pairs=" + std::to_string(pairs));
+        }
+    }
+}
+
 void hyper_connections(int tokens, int iterations, std::mt19937& rng) {
     constexpr int S = kStreams, H = kHidden, M = (2 + S) * S;
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -2622,6 +2699,8 @@ int main() {
             gemm(24, 2, 5200, own);
         }
 
+        swiglu_vector_q8();
+        local_vector_routes();
         hyper_connections(3, 20, rng);
         hyper_connections(1, 1, rng);
         hyper_connections(9, 3, rng);

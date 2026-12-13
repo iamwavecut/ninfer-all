@@ -230,6 +230,11 @@ void moe_keep_experts(const std::int32_t* ids, int pairs, const std::int32_t* he
 // The same with each kept id less `begin`: ids into tables of the device's experts alone.
 void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, std::int32_t* out,
                        cudaStream_t stream);
+// Fused local-expert filter + fast vector-only route sort (pairs <= 64, experts = end - begin <=
+// 512): computes bounds, sorted, active, active_count in one 128-thread block without matrix tile
+// scans. Also writes the same per-pair local IDs (or -1) as moe_local_experts.
+MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, int end,
+                                 std::int32_t* local, void* workspace, cudaStream_t stream);
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
                        int per_token, int row_values, unsigned long long* fixed,
                        cudaStream_t stream);
