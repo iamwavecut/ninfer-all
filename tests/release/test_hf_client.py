@@ -102,8 +102,8 @@ class ProgressLogTests(unittest.TestCase):
     def test_bars_show_at_most_once_per_interval_and_their_last_state_at_close(self):
         for second in range(0, 95):
             self.now = float(second)
-            self.log.write(self.bar('...tar.gz.001', second))
-            self.log.write(self.bar('...tar.gz.002', second // 2))
+            self.log.write(self.bar('...tar.zst.001', second))
+            self.log.write(self.bar('...tar.zst.002', second // 2))
         self.log.close()
         lines = self.out.getvalue().splitlines()
         self.assertEqual([line.split(':')[1].split('%')[0].strip() for line in lines],

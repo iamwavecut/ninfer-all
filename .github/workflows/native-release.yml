@@ -18,6 +18,11 @@ on:
         type: choice
         options: [full, package]
         default: full
+      windows_package_shards:
+        description: Windows object jobs per Toolkit to restore for a package retry (0 uses the aggregate alone)
+        type: choice
+        options: ['0', '2', '4', '8']
+        default: '8'
       linux_runner:
         description: Linux runner (configured follows the NINFER_LINUX_RUNNER repository variable; the temporary runner must already provide Debian 13)
         type: choice
@@ -26,6 +31,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 # A newer admitted release cancels the running build of its branch: building a superseded revision wastes
 # runners. The cancelled object jobs save what they compiled (and their periodic checkpoints keep
@@ -41,7 +47,10 @@ jobs:
     name: Native inputs changed
     runs-on: ubuntu-24.04
     outputs:
+      images: ${{ steps.images.outputs.images }}
       objects: ${{ steps.compare.outputs.objects }}
+      shards: ${{ steps.compare.outputs.shards }}
+      shard_count: ${{ steps.compare.outputs.shard_count }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,6 +62,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/build-inputs.sh --native >> "$GITHUB_OUTPUT"
+
+      - id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
 
   checks:
     needs: changes
@@ -111,7 +126,7 @@ jobs:
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
   # A change that reaches no CUDA unit and few host units needs no object jobs: the package jobs
-  # compile it over the last build's cache (change_scopes.py, needs_object_jobs).
+  # compile it over the last build's cache (change_scopes.py, object_shards).
   windows-objects:
     needs: [changes, validate]
     if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
@@ -119,7 +134,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
         toolkit:
           - cuda: '12.9.2'
             archs: '60;61;70;75;80;86;89'
@@ -132,6 +147,7 @@ jobs:
       cuda: ${{ matrix.toolkit.cuda }}
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
+      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
       phase: objects
       shard: ${{ matrix.shard }}
       version: ${{ needs.validate.outputs.version }}
@@ -161,12 +177,13 @@ jobs:
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
       phase: package
-      shards: ${{ needs.changes.outputs.objects == 'true' }}
+      count: ${{ fromJSON(inputs.windows_phase == 'package' && inputs.windows_package_shards || needs.changes.outputs.shard_count) }}
+      shards: ${{ inputs.windows_phase == 'package' && inputs.windows_package_shards != '0' || inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
-  # Hosted runners compile the objects in eight shards per Toolkit, as Windows does; a rented
+  # Hosted runners compile the objects in up to eight shards per Toolkit, as Windows does; a rented
   # runner (the validate job's linux_runner) compiles, links and packages in one job.
   linux-objects:
     needs: [changes, validate]
@@ -177,7 +194,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
         toolkit:
           - cuda: '12.9.2'
             archs: '60;61;70;75;80;86;89'
@@ -185,8 +202,10 @@ jobs:
             archs: '75;80;86;89;120a'
     uses: ./.github/workflows/native-linux.yml
     with:
+      image: ${{ fromJSON(needs.changes.outputs.images)[matrix.toolkit.cuda] || 'debian:13-slim' }}
       cuda: ${{ matrix.toolkit.cuda }}
       archs: ${{ matrix.toolkit.archs }}
+      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
       phase: objects
       shard: ${{ matrix.shard }}
       version: ${{ needs.validate.outputs.version }}
@@ -210,11 +229,13 @@ jobs:
             archs: '75;80;86;89;120a'
     uses: ./.github/workflows/native-linux.yml
     with:
+      image: ${{ fromJSON(needs.changes.outputs.images)[matrix.cuda] || 'debian:13-slim' }}
       cuda: ${{ matrix.cuda }}
       archs: ${{ matrix.archs }}
       runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
       jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
       phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.changes.outputs.objects == 'true' && 'full' || 'package' }}
+      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
       shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets: inherit
@@ -261,7 +282,7 @@ jobs:
           name: native-linux-universal
           path: |
             dist/*.7z.*
-            dist/*.tar.gz.*
+            dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
@@ -311,7 +332,7 @@ jobs:
           name: native-windows-universal
           path: |
             dist/*.7z.*
-            dist/*.tar.gz.*
+            dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0

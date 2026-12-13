@@ -75,7 +75,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     outputs:
+      images: ${{ steps.images.outputs.images }}
       changed: ${{ steps.compare.outputs.changed }}
       calculator: ${{ steps.compare.outputs.calculator }}
       host: ${{ steps.compare.outputs.host }}
@@ -105,6 +107,12 @@ jobs:
           else
             .github/scripts/build-inputs.sh >> "$GITHUB_OUTPUT"
           fi
+      - id: images
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
       # A pull request below the top of a stack (github.event.pull_request.stack) skips the builds.
       - id: stack
         env:
@@ -394,15 +402,16 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       needs.build-inputs.outputs.changed == 'true' && needs.build-inputs.outputs.stack_top == 'true'
+    permissions:
+      contents: read
+      packages: read
     runs-on: ${{ needs.build-inputs.outputs.linux_runner }}
     # A temporary runner provides Debian 13 itself; on a hosted runner the job runs in a container.
     container: >-
-      ${{ needs.build-inputs.outputs.linux_runner == 'ubuntu-24.04' && fromJSON('{"image": "debian:13-slim",
+      ${{ needs.build-inputs.outputs.linux_runner == 'ubuntu-24.04' && fromJSON(format('{{"image": "{0}",
       "volumes": ["/usr/share/dotnet:/host-tools/dotnet", "/usr/local/lib/android:/host-tools/android",
-      "/opt/hostedtoolcache:/host-tools/toolcache", "/opt/ghc:/host-tools/ghc"]}') || '' }}
+      "/opt/hostedtoolcache:/host-tools/toolcache", "/opt/ghc:/host-tools/ghc"]}}', fromJSON(needs.build-inputs.outputs.images)[matrix.cuda] || 'debian:13-slim')) || '' }}
     timeout-minutes: 350
-    permissions:
-      contents: read
     defaults:
       run:
         shell: bash
@@ -448,7 +457,10 @@ jobs:
             echo "Free disk without the preinstalled toolchains: $(( $(df -B1 --output=avail /__w | tail -1) >> 30 )) GiB"
           fi
       - name: Install checkout tools
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+        run: |
+          if [[ -z "${NINFER_CI_MEDIA:-}" ]]; then
+            apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+          fi
       - uses: actions/checkout@v7
       # Checkout trusts the mounted tree only under its own HOME.
       - name: Trust the mounted checkout for subsequent Git commands
@@ -459,7 +471,12 @@ jobs:
         run: .github/scripts/install-linux-release-tools.sh
       - id: compiler-cache
         name: Install pinned object cache
-        run: python3.11 .github/scripts/install-compiler-cache.py
+        run: |
+          if [[ -n "${NINFER_CI_MEDIA:-}" ]]; then
+            ccache --version
+          else
+            python3.11 .github/scripts/install-compiler-cache.py
+          fi
       - name: Install cache client and CTest Python dependency
         run: python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0 jinja2
       - name: Read available native and CI snapshots (optional)
@@ -500,6 +517,7 @@ jobs:
           HF_CACHE_BASELINE: build-cache-baseline.tsv
         run: python3.11 .github/scripts/run-cached-build.py --timeout-seconds 18000 --deadline-env BUILD_DEADLINE --log build-release/build.log --cache-stats build-release/cache-progress.jsonl --checkpoint-family "$CI_CACHE_FAMILY" -- cmake --build build-release -j ${{ steps.capacity.outputs.jobs }}
       - name: Run CTest
+        id: tests
         timeout-minutes: 15
         run: |
           # The stub lets binaries load without a driver; GPU tests skip with exit 77.
@@ -523,6 +541,7 @@ jobs:
         run: >-
           python3.11 .github/scripts/hf-build-cache.py save --directory .cache/objects
           --family "$CI_CACHE_FAMILY" --exclude-baseline build-cache-baseline.tsv
+          --completed-head "${{ steps.tests.outcome == 'success' && github.event.pull_request.head.sha || '' }}"
       - name: Preserve build diagnostics
         if: always()
         uses: actions/upload-artifact@v7

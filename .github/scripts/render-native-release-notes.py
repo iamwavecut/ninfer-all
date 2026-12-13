@@ -23,7 +23,7 @@ def load_packages(dist, revision, remote_assets=None):
         sizes = {asset['name']: asset['size'] for asset in remote_assets['assets']}
     packages = []
     for platform, label in (('windows', 'Windows x64'), ('linux', 'Debian 13 x64')):
-        extension = '7z' if platform == 'windows' else 'tar.gz'
+        extension = '7z' if platform == 'windows' else 'tar.zst'
         for backend, title, purpose in BACKENDS:
             stem = f'ninfer-{platform}-x64-{backend}-{revision[:12]}'
             manifest = f'SHA256SUMS-{stem}.txt'
@@ -84,12 +84,12 @@ def render_notes(repository, revision, packages, tag):
         else:
             parts = ' '.join(filename for filename, _ in p['volumes'])
             lines += ['Concatenate the parts in this order and extract the archive.', '', '```bash',
-                      f"sha256sum -c {p['manifest']}", f'cat {parts} | tar -xz', '```']
+                      f"sha256sum -c {p['manifest']}", f'cat {parts} | tar --zstd -x', '```']
         lines += ['', '</details>', '']
     lines += [
         '## Requirements and package contents', '',
         f'- **Windows x64:** install the Microsoft Visual C++ x64 runtime and a compatible NVIDIA driver. Runtime DLLs are included. [Windows instructions]({source}/docs/build-windows.md).',
-        f'- **Linux x64:** built on Debian 13 with glibc 2.41. Install the system packages listed in `packages/multi.txt` after extraction. Other distributions also need the recorded library SONAMEs; newer glibc alone is insufficient. [Linux instructions]({source}/docs/release-archive-linux.md).',
+        f'- **Linux x64:** extract with GNU tar and zstd. Built on Debian 13 with glibc 2.41. Install the system packages listed in `packages/multi.txt` after extraction. Other distributions also need the recorded library SONAMEs; newer glibc alone is insufficient. [Linux instructions]({source}/docs/release-archive-linux.md).',
         '- Each package includes six command launchers, its CUDA backend libraries, saved help, launch scripts, licences, `BUILD-INFO.json` and internal `SHA256SUMS.txt`. Keep `backends/` and `help/` beside the launchers.',
         '- Single-CUDA Linux packages include a Dockerfile that packages these binaries without compilation. The dual Linux package has no Dockerfile.',
         '', '| Backend | CUDA Toolkit used to build | GPU device images |',

@@ -169,14 +169,14 @@ def current(api, base, work):
     return item
 
 
-def save(api, directory, family, ref, verify=False, baseline=None):
+def save(api, directory, family, ref, verify=False, baseline=None, completed_head=None, source_run=None):
     if not directory.is_dir():
         raise ValueError('Cache directory is missing')
     base = prefix(family, ref)
     with writer_lock(directory), tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
         work = Path(temporary)
         previous = current(api, base, work)
-        run_id = os.environ.get('GITHUB_RUN_ID', 'local')
+        run_id = source_run or os.environ.get('GITHUB_RUN_ID', 'local')
         if previous and run_id.isdecimal() and str(previous.get('run_id', '')).isdecimal() and \
                 int(previous['run_id']) > int(run_id):
             print('A newer native run already saved this family; skipping stale writer.', flush=True)
@@ -192,6 +192,10 @@ def save(api, directory, family, ref, verify=False, baseline=None):
                 'archive': f'{base}/{sha256}.tar', 'sha256': sha256,
                 'bytes': archive.stat().st_size, 'files': count,
                 'created_ns': time.time_ns(), 'run_id': run_id}
+        if completed_head:
+            if not re.fullmatch('[a-f0-9]{40}', completed_head):
+                raise ValueError('Invalid CI source revision')
+            item['completed_head'] = completed_head
         print(json.dumps({'state': 'uploading', 'family': family, 'bytes': item['bytes'], 'files': count}), flush=True)
         # Archives are named by content: an unchanged cache only republishes its manifest.
         stored = list(api.get_bucket_paths_info(BUCKET, [item['archive']]))
@@ -221,6 +225,31 @@ def save(api, directory, family, ref, verify=False, baseline=None):
         except Exception as error:
             print(f'::warning::The replaced cache archive remains ({type(error).__name__}); the next save removes it.', flush=True)
         return True
+
+
+def promote_ci(api, family, ref, head):
+    """Copy the finished CI delta of a merged revision. Never promote a periodic checkpoint."""
+    if not re.fullmatch(r'ci-linux-cuda-[0-9.]+-v1', family) or ref == MASTER:
+        raise ValueError('Only a branch CI snapshot can be promoted')
+    with tempfile.TemporaryDirectory() as temporary:
+        work = Path(temporary)
+        source = current(api, prefix(family, ref), work)
+        if not source or source.get('completed_head') != head or not source['files']:
+            print(f'No completed snapshot for {family} at {head}')
+            return False
+        previous = current(api, prefix(family, MASTER), work)
+        if previous and int(previous['run_id']) >= int(source['run_id']):
+            return False
+        # Read this exact archive. A later branch build may already have replaced it.
+        archive = work / 'source.tar'
+        api.download_bucket_files(BUCKET, files=[(source['archive'], archive)], raise_on_missing_files=True)
+        if archive.stat().st_size != source['bytes'] or digest(archive) != source['sha256']:
+            raise ValueError('CI snapshot checksum differs')
+        directory = work / 'objects'
+        directory.mkdir()
+        unpack(archive, directory)
+        return save(api, directory, family, MASTER, verify=True, completed_head=head,
+                    source_run=source['run_id'])
 
 
 def fetch(api, base, item, directory, work, over=None):
@@ -415,6 +444,10 @@ def main():
     for command in (writer, reader):
         command.add_argument('--directory', type=Path, required=True)
         command.add_argument('--family', required=True)
+    promote = actions.add_parser('promote-ci')
+    promote.add_argument('--branch', required=True)
+    promote.add_argument('--head', required=True)
+    writer.add_argument('--completed-head')
     writer.add_argument('--verify-upload', action='store_true')
     writer.add_argument('--target-ref', default=os.environ.get('HF_CACHE_TARGET_REF') or None,
                         help="Branch whose snapshot to write; defaults to the run's own ref")
@@ -440,7 +473,11 @@ def main():
     cleaner.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     optional = args.action == 'restore' and args.optional
-    if args.action == 'prune':
+    if args.action == 'promote-ci':
+        require_retention_job()
+        if os.environ.get('GITHUB_JOB') != 'promote' or not re.fullmatch('[0-9a-f]{40}', args.head):
+            raise ValueError('Invalid CI promotion')
+    elif args.action == 'prune':
         require_retention_job()
         live_refs = [line.strip() for line in args.live_refs.read_text().splitlines() if line.strip()]
         if any(not ref.startswith('refs/heads/') for ref in live_refs):
@@ -466,7 +503,10 @@ def main():
             raise ValueError('Build cache bucket must be private')
         if args.action == 'save':
             baseline = read_baseline(args.exclude_baseline) if args.exclude_baseline else None
-            save(api, args.directory, args.family, ref, args.verify_upload, baseline)
+            save(api, args.directory, args.family, ref, args.verify_upload, baseline, args.completed_head)
+        elif args.action == 'promote-ci':
+            for cuda in ('12.9.2', '13.4.3'):
+                promote_ci(api, f'ci-linux-cuda-{cuda}-v1', f'refs/heads/{args.branch}', args.head)
         elif args.action == 'restore':
             over = read_baseline(args.over_baseline) if args.over_baseline else None
             restore(api, args.directory, args.family, ref, args.required, args.fallback_family, extra_refs, over)

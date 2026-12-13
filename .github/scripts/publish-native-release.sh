@@ -15,7 +15,7 @@ for variant in {windows,linux}-x64-cuda12.9-sm60-61-70-75-80-86-89 {windows,linu
   manifests=(SHA256SUMS-ninfer-"$variant-${GITHUB_SHA:0:12}.txt")
   [[ ${#manifests[@]} == 1 && -f "${manifests[0]}" ]] || { echo "Missing package: $variant" >&2; exit 1; }
 done
-assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.gz.*)
+assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.zst.*)
 [[ ${#assets[@]} -ge 4 ]] || { echo 'Missing archive volumes' >&2; exit 1; }
 # Refuse extra, unverified volumes and manifests with paths outside this directory.
 python3.11 - "${checksums[@]}" <<'PY'
@@ -29,9 +29,9 @@ for filename in sys.argv[1:]:
     if not lines:
         raise SystemExit(f'Empty manifest: {filename}')
     stem = filename.removeprefix('SHA256SUMS-').removesuffix('.txt')
-    extension = '7z' if stem.startswith('ninfer-windows-') else 'tar.gz'
+    extension = '7z' if stem.startswith('ninfer-windows-') else 'tar.zst'
     for index, line in enumerate(lines, 1):
-        match = re.fullmatch(r'([0-9a-f]{64})  (ninfer-[A-Za-z0-9._-]+\.(?:7z|tar\.gz)\.[0-9]{3,})', line)
+        match = re.fullmatch(r'([0-9a-f]{64})  (ninfer-[A-Za-z0-9._-]+\.(?:7z|tar\.zst)\.[0-9]{3,})', line)
         if not match or match[2] != f'{stem}.{extension}.{index:03d}':
             raise SystemExit(f'Invalid volume entry: {line}')
         path = pathlib.Path(match[2])
@@ -41,7 +41,7 @@ for filename in sys.argv[1:]:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != match[1]:
                 raise SystemExit(f'Checksum mismatch: {path}')
         listed.add(path.name)
-if listed != {p.name for pattern in ('*.7z.*', '*.tar.gz.*') for p in pathlib.Path('.').glob(pattern)}:
+if listed != {p.name for pattern in ('*.7z.*', '*.tar.zst.*') for p in pathlib.Path('.').glob(pattern)}:
     raise SystemExit('Archive volumes differ from the checksum manifests')
 PY
 current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
@@ -89,7 +89,7 @@ import hashlib
 import json
 import pathlib
 assets = {a['name']: a for a in json.loads(pathlib.Path('assets.json').read_text())['assets']}
-paths = [*pathlib.Path('.').glob('*.7z.*'), *pathlib.Path('.').glob('*.tar.gz.*'), *pathlib.Path('.').glob('SHA256SUMS-*.txt')]
+paths = [*pathlib.Path('.').glob('*.7z.*'), *pathlib.Path('.').glob('*.tar.zst.*'), *pathlib.Path('.').glob('SHA256SUMS-*.txt')]
 if set(assets) != {p.name for p in paths}:
     raise SystemExit('Remote assets differ from the prepared release')
 for path in paths:

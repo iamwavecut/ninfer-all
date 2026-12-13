@@ -217,8 +217,9 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 | CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
-Each Toolkit compiles its release objects in eight jobs. Every CUDA object retains the complete
-architecture set above. Jobs checkpoint separate HF cache families; a final job restores them,
+Each Toolkit uses up to eight object jobs, depending on the affected sources. The backend
+supports the full architecture set above. Individual kernels need images only for the cards
+that can launch them. Jobs checkpoint separate HF cache families. A final job restores them,
 links the executables and verifies the package. At most eight object jobs run together across
 both Toolkits. Each runner uses two compiler processes with two nvcc optimization threads each,
 to limit the memory pressure observed on the four-CPU Windows runners. This does not establish

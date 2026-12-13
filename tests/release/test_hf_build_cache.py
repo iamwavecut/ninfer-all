@@ -282,6 +282,37 @@ class CheckpointTests(unittest.TestCase):
         self.assertTrue(CACHE.restore(self.bucket, target, self.family, self.ref, required=True))
         self.assertEqual(list(target.iterdir()), [])
 
+    def test_only_completed_matching_ci_snapshot_seeds_later_branches(self):
+        family = 'ci-linux-cuda-12.9.2-v1'
+        head = 'a' * 40
+        (self.source / 'test-object').write_text('built')
+        with patch.dict(os.environ, GITHUB_RUN_ID='32'):
+            CACHE.save(self.bucket, self.source, family, self.ref)
+            self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+            CACHE.save(self.bucket, self.source, family, self.ref, completed_head=head)
+            self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, 'b' * 40))
+            self.assertTrue(CACHE.promote_ci(self.bucket, family, self.ref, head))
+        target = self.root / 'next-pr'
+        CACHE.restore(self.bucket, target, family, 'refs/heads/another', required=True)
+        self.assertEqual((target / 'test-object').read_text(), 'built')
+        self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+        with self.assertRaises(ValueError):
+            CACHE.promote_ci(self.bucket, 'native-linux-cuda-12.9.2-shared-v1', self.ref, head)
+
+    def test_promotion_rejects_corruption_and_stale_branch(self):
+        family = 'ci-linux-cuda-13.4.3-v1'
+        head = 'c' * 40
+        (self.source / 'test-object').write_text('built')
+        with patch.dict(os.environ, GITHUB_RUN_ID='22'):
+            CACHE.save(self.bucket, self.source, family, self.ref, completed_head=head)
+        archive = next(f for f in self.family_files(family) if f.endswith('.tar'))
+        self.bucket.files[archive] = b'partial'
+        with self.assertRaisesRegex(ValueError, 'checksum'):
+            CACHE.promote_ci(self.bucket, family, self.ref, head)
+        with patch.dict(os.environ, GITHUB_RUN_ID='25'):
+            CACHE.save(self.bucket, self.source, family, CACHE.MASTER)
+        self.assertFalse(CACHE.promote_ci(self.bucket, family, self.ref, head))
+
     def test_extra_ref_adds_a_merged_branch_snapshot_to_master(self):
         manifest = self.source / 'manifest'
         manifest.write_text('master headers')

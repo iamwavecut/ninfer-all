@@ -52,7 +52,7 @@ if args[0] == 'api':
             sys.exit(0)
         assets = []
         for p in pathlib.Path('.').iterdir():
-            if '.7z.' in p.name or '.tar.gz.' in p.name or p.name.startswith('SHA256SUMS-'):
+            if '.7z.' in p.name or '.tar.zst.' in p.name or p.name.startswith('SHA256SUMS-'):
                 digest = hashlib.sha256(p.read_bytes()).hexdigest()
                 assets.append(dict(name=p.name, size=p.stat().st_size,
                                    digest='sha256:' + ('0'*64 if mode == 'bad-remote' else digest)))
@@ -84,7 +84,7 @@ class NativePublicationTest(unittest.TestCase):
                         NINFER_VERSION='2026-10-23.1')
         for variant in VARIANTS:
             stem = f'ninfer-{variant}-{self.sha[:12]}'
-            extension = '7z' if variant.startswith('windows-') else 'tar.gz'
+            extension = '7z' if variant.startswith('windows-') else 'tar.zst'
             volume = self.dist / f'{stem}.{extension}.001'
             volume.write_bytes(b'archive fixture ' + variant.encode())
             digest = hashlib.sha256(volume.read_bytes()).hexdigest()
@@ -159,7 +159,7 @@ class NativePublicationTest(unittest.TestCase):
 
     def test_notes_list_every_package_and_its_actual_volumes(self):
         stem = f'ninfer-linux-x64-cuda12.9-13.4-{self.sha[:12]}'
-        part = self.dist / f'{stem}.tar.gz.002'
+        part = self.dist / f'{stem}.tar.zst.002'
         part.write_bytes(b'second volume')
         manifest = self.dist / f'SHA256SUMS-{stem}.txt'
         with manifest.open('a') as stream:
@@ -172,13 +172,13 @@ class NativePublicationTest(unittest.TestCase):
         self.assertEqual(tag, '2026-10-23.1')
         for variant in VARIANTS:
             name = f'ninfer-{variant}-{self.sha[:12]}'
-            extension = '7z' if variant.startswith('windows-') else 'tar.gz'
+            extension = '7z' if variant.startswith('windows-') else 'tar.zst'
             self.assertIn(f'[{name}.{extension}.001](https://github.com/test/ninfer/releases/download/{tag}/{name}.{extension}.001)', notes)
             self.assertIn(f'[SHA256SUMS-{name}.txt]', notes)
         self.assertIn(f'[{part.name}]', notes)
         total = len(b'archive fixture linux-x64-cuda12.9-13.4') + len(b'second volume')
         self.assertIn(f'2 parts | 0.00 GiB ({total:,} bytes)', notes)
-        self.assertIn(f'cat {stem}.tar.gz.001 {stem}.tar.gz.002 | tar -xz', notes)
+        self.assertIn(f'cat {stem}.tar.zst.001 {stem}.tar.zst.002 | tar --zstd -x', notes)
         self.assertIn('7z x ninfer-windows-', notes)
         self.assertIn('glibc 2.41', notes)
         self.assertIn('--cuda-backend 12', notes)

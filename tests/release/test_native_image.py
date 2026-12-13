@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -47,15 +48,15 @@ class NativeImageTest(unittest.TestCase):
         files["SHA256SUMS.txt"] = "".join(
             f"{hashlib.sha256(value).hexdigest()}  {name}\n" for name, value in files.items()).encode()
         output = io.BytesIO()
-        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        with tarfile.open(fileobj=output, mode="w") as archive:
             for name, value in files.items():
                 info = tarfile.TarInfo(archive_name + "/" + name)
                 info.size = len(value)
                 archive.addfile(info, io.BytesIO(value))
-        data = output.getvalue()
+        data = subprocess.check_output(["zstd", "-qc"], input=output.getvalue())
         manifest = []
         for index, start in enumerate(range(0, len(data), 97), 1):
-            name = f"{archive_name}.tar.gz.{index:03d}"
+            name = f"{archive_name}.tar.zst.{index:03d}"
             chunk = data[start:start + 97]
             (self.source / name).write_bytes(chunk)
             manifest.append(f"{hashlib.sha256(chunk).hexdigest()}  {name}\n")
@@ -69,7 +70,7 @@ class NativeImageTest(unittest.TestCase):
 
     def test_corrupt_volume_is_rejected_before_extraction(self):
         self.artifact()
-        (self.source / f"{NAME}.tar.gz.001").write_bytes(b"corrupt")
+        (self.source / f"{NAME}.tar.zst.001").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
             IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
         self.assertFalse((self.root / "context").exists())
