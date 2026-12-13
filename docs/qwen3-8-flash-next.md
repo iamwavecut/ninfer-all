@@ -251,6 +251,9 @@ runtime derives them again from the model's configuration and refuses a table th
 
 ## Run
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 # One GPU with room for every expert (48 GB for Q2_0, the 96 GB RTX PRO 6000 for IQ3_S).
 ./build/apps/ninfer-serve models/flash-next-q2_0.ninfer --ngram-table models/flash-next-ngram-table.ninfer \

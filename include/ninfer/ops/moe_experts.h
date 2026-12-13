@@ -38,7 +38,8 @@ void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
  * The same experts over GGUF block banks (an imported GSQ-RCO release), reached through tables of
  * expert base pointers, so an expert may sit in a device bank, a cache slot or mapped host memory.
  * Two geometries are implemented, chosen by GgufMoeWeights::hidden: Qwen3.8-Flash-Next's (hidden
- * H 2560, experts W 640 wide, K 10 a token) and Qwen4-35B-A3B's (H 2048, W 512, K 8); m is
+ * H 2560, experts W 640 wide, default K 10) and Qwen4-35B-A3B's (H 2048, W 512, default K 8).
+ * Each token selects K routed experts (1..16). The input m is
  * [H, tokens], ids and weights [K, tokens], y [H, tokens]. `gate` and `up` hold each expert's W
  * rows of H values, `down` its H rows of W; the routed tables have `experts` entries (up to 512),
  * the shared expert's tables one. Every entry
@@ -104,12 +105,12 @@ struct GgufMoeWeights {
     bool iq1m_matrix = true;
     // Device FP32 [experts, 3]: gate/up before SwiGLU, down after its product; null means ones.
     const float* expert_scales = nullptr;
-    // The geometry: 2560 (Qwen3.8-Flash-Next) or 2048 (Qwen4-35B-A3B), the experts' width and
-    // top-k following from it. The decode form implements 2560 only.
+    // Hidden width selects the projection sizes. Route count is independent.
     std::int32_t hidden = 2560;
     // NVFP4 routed banks of a decode call may run on the BF16 tensor cores (see the decode form):
     // the engine's permission, given to device banks only and withdrawn by --nvfp4-w4a8-int.
     bool tensor_core = false;
+    std::int32_t top = 0; // 1..16, zero uses the trained count for this geometry
 };
 
 // `hidden` selects the geometry as GgufMoeWeights::hidden does, and `experts` is the most experts
@@ -117,7 +118,7 @@ struct GgufMoeWeights {
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden,
                                                            std::int32_t experts,
                                                            std::int32_t tokens,
-                                                           bool scaled = false);
+                                                           bool scaled = false, std::int32_t top = 0);
 // A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
 // adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
@@ -144,7 +145,7 @@ struct GgufMoeStage {
 };
 
 [[nodiscard]] GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
-                                                  cudaStream_t stream);
+                                                  cudaStream_t stream, std::int32_t top = 0);
 void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tensor& ids,
                           const Tensor& weights, const Tensor* shared,
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
@@ -169,7 +170,7 @@ struct GgufMoeSide {
 
 /**
  * The decode form, up to eight tokens over banks of hidden 2560 (Qwen3.8-Flash-Next: experts 640
- * wide, ten a token) or 2048 (Qwen4-35B-A3B: 512 wide, eight a token) whose gate and up share a
+ * wide) or 2048 (Qwen4-35B-A3B: 512 wide) whose gate and up share a
  * block type and whose down rows split into whole blocks: the same sum in a few launches instead of
  * a sort, memsets, activation passes and a store per bank, with every row's arithmetic unchanged
  * (moe_experts_gguf takes it whenever it applies). begin runs the pairs whose `ids` entry is
@@ -217,7 +218,7 @@ struct GgufMoeDecode {
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden,
-                                                                  std::int32_t tokens);
+                                                                  std::int32_t tokens, std::int32_t top = 0);
 [[nodiscard]] GgufMoeDecode
 moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights& banks,
                              WorkspaceArena& workspace, cudaStream_t stream,
@@ -254,7 +255,7 @@ void moe_experts_gguf_decode_finish(const GgufMoeDecode& state, const Tensor& id
 [[nodiscard]] std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden,
                                                                 std::int32_t experts,
                                                                 std::int32_t tokens,
-                                                                bool scaled = false);
+                                                                bool scaled = false, std::int32_t top = 0);
 void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weights,
                            const Tensor* shared, const GgufMoeWeights& banks,
                            std::int32_t expert_begin, std::int32_t expert_end,
@@ -302,8 +303,8 @@ void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& 
  * BF16 before its q8_1 quantization, and S and y are 2^-32 fixed-point sums as in
  * moe_experts_gguf, so y does not depend on the order or placement in which the pairs run.
  * edge0-strata applies U to each pair's q8_1(s_down * down_e . q8_1(h_p)) before the weighted sum;
- * the two agree in exact arithmetic, and the group sum needs at most 8 U products per token
- * instead of 10. A group no pair of a token routes to costs no D or U work.
+ * the two agree in exact arithmetic. The group sum needs at most min(8, K) U products per token.
+ * A group no pair of a token routes to costs no D or U work.
  *
  * Up to eight tokens run the vector products; a wider call needs `device_resident` banks and runs
  * D, U and each routed projection on the matrix kernel where the block type has one (the routed
@@ -345,7 +346,7 @@ inline constexpr std::int32_t kGgufLatentSliceTokens = 2048;
 // A call of `tokens` tokens through the staged form; moe_latent_gguf needs that of
 // min(tokens, kGgufLatentSliceTokens).
 [[nodiscard]] std::size_t moe_latent_gguf_workspace_bytes(std::int32_t tokens, std::int32_t width,
-                                                          std::int32_t groups);
+                                                          std::int32_t groups, std::int32_t top = 10);
 void moe_latent_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
                      const Tensor& shared, const GgufLatentWeights& banks,
                      WorkspaceArena& workspace, Tensor& y, cudaStream_t stream);
@@ -362,7 +363,7 @@ void moe_latent_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
  * one add) give exactly the single call's sum.
  *
  * In a call of up to kGgufMoeSplitTokens tokens `inputs` holds the latent activations of every
- * pair as the vector kernel reads them (planar q8_1, [tokens * 10][width]), so a CPU product of a
+ * pair as the vector kernel reads them (planar q8_1, [tokens * K][width]), so a CPU product of a
  * pair reads the GPU's quantized input; wider calls leave it null.
  */
 // The layout of GgufLatentStage::inputs over `pairs` pairs: int8 codes [pairs][width] from byte 0,
@@ -378,7 +379,8 @@ void moe_latent_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
 
 struct GgufLatentStage {
     std::int32_t tokens          = 0;
-    std::int32_t pairs           = 0;    // routed pairs: tokens * 10
+    std::int32_t top             = 0;
+    std::int32_t pairs           = 0;    // routed pairs: tokens * top
     unsigned long long* fixed    = nullptr; // [tokens][2560]
     unsigned long long* latent   = nullptr; // S [tokens * groups][width]
     float* encoded               = nullptr; // xl [tokens * groups][width]
@@ -442,11 +444,11 @@ struct NativeMoeWeights {
 
 [[nodiscard]] Weight prepare_native_expert(const WeightInput& input, std::int32_t rows,
                                            std::int32_t columns, bool integer_a8);
-[[nodiscard]] std::size_t moe_experts_native_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t moe_experts_native_workspace_bytes(std::int32_t tokens, std::int32_t top = 10);
 
 /**
- * Residual-free Flash-Next experts with the same represented inputs, top-10 routing and FP32
- * output as moe_experts_bf16, or Qwen4-35B-A3B's (H 2048, W 512, top-8; m's width selects one).
+ * Residual-free Flash-Next or Qwen4-35B-A3B (H 2048, W 512) experts with K routes per token
+ * (1..16) and FP32 output. The width of m selects the geometry.
  * Routed banks have `experts` entries (K..512), shared banks one; gate/up have W rows of H values,
  * down H rows of W (Flash-Next W 640, H 2560). Each projection keeps its own format and compute
  * profile. Each call supports 1..65535 tokens and enqueues without host synchronization.

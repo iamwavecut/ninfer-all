@@ -108,6 +108,7 @@ enum class VisionPlacement : std::uint8_t {
 
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     // Binds the artifact's `mtp` component, which must then exist.
     bool assistant = false;
     // Binds the artifact's `vision` component, which must then exist, in this placement.

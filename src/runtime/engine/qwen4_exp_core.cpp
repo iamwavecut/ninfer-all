@@ -370,6 +370,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     install_device_route_profile_for(options, device);
     models::qwen4_exp::LoadOptions load;
     load.artifact     = options.artifact_path;
+    load.experts_per_token = options.hybrid_experts.experts_per_token;
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
@@ -464,6 +465,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
     executor.hybrid_experts = options.hybrid_experts;
+    if (options.hybrid_experts.token_alpha) {
+        executor.normalization_top = static_cast<std::int32_t>(text.num_experts_per_tok);
+    }
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
     executor.image_blocks             = options.context_cache.host_cache_sharing.value();

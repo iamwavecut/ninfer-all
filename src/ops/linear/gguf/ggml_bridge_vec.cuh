@@ -3044,8 +3044,9 @@ void moe_decode_up_chunk(const MoeDecodeUpArgs& args, cudaStream_t stream) {
 
 template <ggml_type type, int T, int W>
 void moe_decode_down_chunk(const MoeDecodeDownArgs& args, cudaStream_t stream) {
-    if (args.records != nullptr && args.qs != nullptr && args.y == nullptr) {
-        if (args.slots > kDownSlots) { throw std::invalid_argument("gguf moe decode: too many slots"); }
+    // Wider experimental routes use the per-slot kernel below, with no shared slot array.
+    if (args.records != nullptr && args.qs != nullptr && args.y == nullptr &&
+        args.slots <= kDownSlots) {
         // A pair's quantized middle, its slices' scales and sums.
         constexpr std::size_t kPlanes =
             W + W / 32 * (sizeof(half2) + (transposed<Decoder<type>>::value ? sizeof(int) : 0));

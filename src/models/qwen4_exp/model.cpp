@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/qwen4_exp/model.h"
 
 #include "artifact/binder.h"
@@ -1442,6 +1443,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    override_experts_per_token(config.num_experts_per_tok, config.num_experts,
+                               options.experts_per_token);
     const std::string family = family_name(config);
     if (options.ranks == 0 || options.ranks != device.size()) {
         throw std::invalid_argument(family + " stages must match the device ranks");

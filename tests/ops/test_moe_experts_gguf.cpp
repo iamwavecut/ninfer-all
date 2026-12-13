@@ -337,7 +337,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                         kWidth,
                                         true,
                                         static_cast<const float*>(d_scales.p),
-                                        kHidden};
+                                        kHidden, false, kTopK};
         std::normal_distribution<float> normal(0.0f, 1.0f);
         std::uniform_real_distribution<float> unit(0.05f, 1.0f);
         std::vector<__nv_bfloat16> m(std::size_t(kHidden) * tokens);
@@ -367,7 +367,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
         WorkspaceArena workspace(
-            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled));
+            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled, kTopK));
         ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -525,7 +525,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
                     ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
-                                                               c.scaled));
+                                                               c.scaled, kTopK));
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = ends[p], end = ends[p + 1];
                     tables.push_back(gate.range_table(begin, end));
@@ -548,7 +548,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                                          kWidth,
                                                          true,
                                                          static_cast<const float*>(d_scales.p),
-                                                         kHidden};
+                                                         kHidden, false, kTopK};
                     fixed.emplace_back(std::size_t(kHidden) * tokens * 8);
                     parts.push_back(Tensor(fixed.back().p, DType::I64, {kHidden, tokens}));
                     ops::moe_experts_gguf_part(t_m, t_ids, t_w, p == at ? &t_s : nullptr,
@@ -590,7 +590,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
                     ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
-                                                               c.scaled));
+                                                               c.scaled, kTopK));
                 const auto table_of = [&](const DeviceBuffer& run) {
                     DeviceBuffer table(sizeof(void*));
                     table.copy_from_host(&run.p, sizeof(void*));
@@ -651,7 +651,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                         width,
                         true,
                         static_cast<const float*>(d_scales.p),
-                        kHidden};
+                        kHidden, false, kTopK};
                     buffers.push_back(std::move(gate_run));
                     buffers.push_back(std::move(up_run));
                     buffers.push_back(std::move(down_run));
@@ -699,7 +699,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             };
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr);
+                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
                 ops::moe_experts_gguf_add(stage, t_m, t_ids, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_finish(stage, t_y, nullptr);
             }
@@ -746,7 +746,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr);
+                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
                 ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
                                           nullptr);
@@ -845,7 +845,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const Tensor t_second(d_second.p, DType::I32, {kTopK, tokens});
                 {
                     auto scope       = workspace.scope();
-                    const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr);
+                    const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
                     ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace,
                                               nullptr);
                     ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
@@ -1296,6 +1296,14 @@ int main() {
         for (const int tail : {ops::kGgufMoeSplitTokens + 1, 119}) {
             failures += wide_call("a3b q4_k/q6_k span", QType::GGUF_Q4_K, QType::GGUF_Q6_K, seed++,
                                   1224 + tail, 1224);
+        }
+        // Eight tokens at K=16 cross the 80-slot row kernel and the third NVFP4 ballot.
+        for (int top : {1, 16}) {
+            kTopK = top;
+            for (Case c : {a3b.front(), a3b.back()}) {
+                c.tokens = {1, 8, 9};
+                failures += run_case(c, seed++);
+            }
         }
         use_geometry(2560);
         failures += wide_call("iq3_xxs/iq4_nl span", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL,

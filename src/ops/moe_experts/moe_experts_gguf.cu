@@ -7,6 +7,7 @@
 // through the integer tensor-core matrix kernel where the block type has one; up to
 // kGgufMoeSplitTokens tokens, an expert with at most kGgufMoeVectorPairs pairs keeps the vector
 // kernel.
+#include "ninfer/expert_limits.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include "core/device_launch.h"
@@ -61,10 +62,12 @@ void require(bool condition, const char* message) {
 
 bool known(std::int64_t hidden) { return hidden == kFlashNext.hidden || hidden == kMoeA3B.hidden; }
 
-Shape shape_of(std::int64_t hidden) {
-    if (hidden == kFlashNext.hidden) { return kFlashNext; }
-    if (hidden == kMoeA3B.hidden) { return kMoeA3B; }
-    throw std::invalid_argument("moe_experts_gguf: hidden 2560 or 2048 is the implemented width");
+Shape shape_of(std::int64_t hidden, int top = 0) {
+    require(known(hidden), "hidden must be 2560 or 2048");
+    require(top >= 0 && top <= kMaxExpertsPerToken, "expected 1..16 routes per token");
+    Shape g = hidden == kFlashNext.hidden ? kFlashNext : kMoeA3B;
+    if (top) { g.top = top; }
+    return g;
 }
 
 bool shaped(const Tensor& tensor, DType dtype, std::int32_t n0, std::int32_t n1) {
@@ -591,9 +594,9 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
 } // namespace
 
 std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden, std::int32_t experts,
-                                             std::int32_t tokens, bool scaled) {
+                                             std::int32_t tokens, bool scaled, std::int32_t top) {
     require(tokens > 0 && experts > 0, "tokens and experts must be positive");
-    const Shape g            = shape_of(hidden);
+    const Shape g            = shape_of(hidden, top);
     const std::int32_t pairs = tokens * g.top;
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(
@@ -634,12 +637,12 @@ std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden, std::int32_t e
         (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
                                           gguf::vector_activation_bytes(g.width, pairs))});
     }
-    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(hidden, tokens));
+    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(hidden, tokens, top));
 }
 
 namespace {
 void require_shared_width(const GgufMoeWeights& banks) {
-    const Shape g = shape_of(banks.hidden);
+    const Shape g = shape_of(banks.hidden, banks.top);
     require(banks.shared_width > 0 && banks.shared_width <= g.width && banks.shared_width % 32 == 0,
             "the shared expert's width must be a multiple of 32 up to the experts' width");
 }
@@ -647,7 +650,7 @@ void require_shared_width(const GgufMoeWeights& banks) {
 // The call's geometry (banks.hidden), with m, ids and weights in it.
 Shape check_stage_inputs(const Tensor& m, const Tensor& ids, const Tensor& weights,
                          const GgufMoeWeights& banks) {
-    const Shape g             = shape_of(banks.hidden);
+    const Shape g             = shape_of(banks.hidden, banks.top);
     const std::int32_t tokens = m.ne[1];
     require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
             "m must be BF16 [hidden, tokens]");
@@ -658,9 +661,9 @@ Shape check_stage_inputs(const Tensor& m, const Tensor& ids, const Tensor& weigh
 } // namespace
 
 GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, std::int32_t top) {
     const std::int32_t tokens = m.ne[1];
-    const Shape g             = shape_of(m.ne[0]);
+    const Shape g             = shape_of(m.ne[0], top);
     require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
             "m must be BF16 [hidden, tokens]");
     GgufMoeStage stage;
@@ -683,7 +686,7 @@ void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tens
                           const GgufMoeWeights& banks, WorkspaceArena& workspace,
                           cudaStream_t stream) {
     const Shape g = check_stage_inputs(m, ids, weights, banks);
-    require(m.ne[1] == stage.tokens && stage.fixed != nullptr && stage.hidden == g.hidden,
+    require(m.ne[1] == stage.tokens && stage.fixed != nullptr && stage.hidden == g.hidden && stage.top == g.top,
             "the stage began with other tokens");
     require(banks.experts >= g.top && banks.experts <= kExperts,
             "experts must be in [top-k, 512]");
@@ -748,7 +751,7 @@ bool down_fits(const GgufExpertTable& table, int width) {
 // block type and its down rows split into whole blocks; otherwise the generic vector path.
 bool shared_decodes(const GgufMoeWeights& banks) {
     if (!known(banks.hidden)) { return false; }
-    const Shape g = shape_of(banks.hidden);
+    const Shape g = shape_of(banks.hidden, banks.top);
     return banks.shared_width == g.width && fusable(banks.shared_gate, banks.shared_up) &&
            down_fits(banks.shared_down, g.width);
 }
@@ -811,11 +814,12 @@ bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks, std::int32_t
                                                            banks.up.format == QType::GGUF_NVFP4 &&
                                                            banks.down.format == QType::GGUF_NVFP4);
     return known(banks.hidden) && scales && tokens > 0 && tokens <= kVectorTokens &&
-           fusable(banks.gate, banks.up) && down_fits(banks.down, shape_of(banks.hidden).width);
+           fusable(banks.gate, banks.up) && down_fits(banks.down, shape_of(banks.hidden, banks.top).width);
 }
 
-std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden, std::int32_t tokens) {
-    const Shape g = shape_of(hidden);
+std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden, std::int32_t tokens,
+                                                   std::int32_t top) {
+    const Shape g = shape_of(hidden, top);
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {g.width, tokens * g.top});
     (void)layout.alloc(DType::BF16, {g.width, tokens});
@@ -848,7 +852,7 @@ namespace {
 void run_shared_up(const Tensor& m, const GgufMoeWeights& banks, const GgufMoeDecode& out,
                    int chunk, cudaStream_t stream) {
     const std::int32_t tokens = out.tokens;
-    const Shape g             = shape_of(banks.hidden);
+    const Shape g             = shape_of(banks.hidden, banks.top);
     gguf::MoeDecodeUpArgs shared_up;
     if (out.inputs != nullptr &&
         gguf::moe_decode_transposed(detail::gguf_type(banks.shared_gate.format)) ==
@@ -880,7 +884,7 @@ void run_shared_up(const Tensor& m, const GgufMoeWeights& banks, const GgufMoeDe
 void run_shared_down(const Tensor& shared, const GgufMoeWeights& banks, const GgufMoeDecode& out,
                      int chunk, cudaStream_t stream) {
     const std::int32_t tokens = out.tokens;
-    const Shape g             = shape_of(banks.hidden);
+    const Shape g             = shape_of(banks.hidden, banks.top);
     gguf::MoeDecodeDownArgs down;
     down.rows      = g.hidden;
     down.k         = g.width;
@@ -962,7 +966,7 @@ GgufMoeDecode decode_buffers(std::int32_t tokens, const Shape& g, const GgufMoeW
 // tensor-core form reorders the inputs instead, and its up blocks always list the pairs.
 void prepare(const Tensor& m, const std::int32_t* ids, const GgufMoeWeights& banks,
              const GgufMoeDecode& out, cudaStream_t stream) {
-    const Shape g            = shape_of(banks.hidden);
+    const Shape g            = shape_of(banks.hidden, banks.top);
     const std::int32_t pairs = out.tokens * g.top;
     if (out.tensor_core) {
         detail::Nvfp4TcPrepArgs prep;
@@ -1000,14 +1004,14 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
                            const GgufMoeDecode* opened) {
     const std::int32_t tokens = m.ne[1];
     require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
-    const Shape g = shape_of(banks.hidden);
+    const Shape g = shape_of(banks.hidden, banks.top);
     require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
     require(shaped(ids, DType::I32, g.top, tokens), "ids must be I32 [top, tokens]");
     require(shared == nullptr || (shared->dtype == DType::FP32 && shared->numel() == tokens),
             "shared must be FP32 [tokens]");
     if (shared != nullptr) { require_shared_width(banks); }
     require(opened == nullptr || (opened->tokens == tokens && opened->hidden == g.hidden &&
-                                  opened->prepared != nullptr),
+                                  opened->top == g.top && opened->prepared != nullptr),
             "decode form: the opened state must be the call's");
     require(opened == nullptr || !opened->shared_begun || (shared != nullptr && side != nullptr),
             "decode form: the opened state began the shared expert");
@@ -1100,7 +1104,7 @@ GgufMoeDecode moe_experts_gguf_decode_open(const Tensor& m, const GgufMoeWeights
                                            const GgufMoeSide& side, bool shared) {
     const std::int32_t tokens = m.ne[1];
     require(moe_experts_gguf_decode_supported(banks, tokens), "decode form: unsupported banks");
-    const Shape g = shape_of(banks.hidden);
+    const Shape g = shape_of(banks.hidden, banks.top);
     require(shaped(m, DType::BF16, g.hidden, tokens), "decode form: m must be BF16 [hidden, 1..8]");
     GgufMoeDecode out = decode_buffers(tokens, g, banks, workspace);
     out.read_ahead    = side.read_ahead;
@@ -1132,7 +1136,7 @@ cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
                                     unsigned long long* fixed, cudaStream_t stream,
                                     const GgufMoeSide* side) {
     const std::int32_t tokens = m.ne[1];
-    const Shape g             = shape_of(banks.hidden);
+    const Shape g             = shape_of(banks.hidden, banks.top);
     require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
             "m must be BF16 [hidden, tokens]");
     require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.numel() == tokens,
@@ -1342,7 +1346,7 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
                                        nullptr, nullptr, y, stream);
         return;
     }
-    const auto stage  = moe_experts_gguf_begin(m, workspace, stream);
+    const auto stage  = moe_experts_gguf_begin(m, workspace, stream, g.top);
     moe_experts_gguf_add(stage, m, ids, weights, shared, banks, workspace, stream);
     moe_experts_gguf_finish(stage, y, stream);
 }
@@ -1377,12 +1381,12 @@ void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& 
 }
 
 std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden, std::int32_t experts,
-                                                  std::int32_t tokens, bool scaled) {
+                                                  std::int32_t tokens, bool scaled, std::int32_t top) {
     require(tokens > 0, "tokens must be positive");
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::I32, {shape_of(hidden).top, tokens});
+    (void)layout.alloc(DType::I32, {shape_of(hidden, top).top, tokens});
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(moe_experts_gguf_workspace_bytes(
-                                      hidden, experts, tokens, scaled))});
+                                      hidden, experts, tokens, scaled, top))});
     return layout.peak_bytes(1);
 }
 
@@ -1413,7 +1417,7 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
             cudaMemcpyAsync(fixed.data, state.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
         return;
     }
-    const auto stage = moe_experts_gguf_begin(m, workspace, stream);
+    const auto stage = moe_experts_gguf_begin(m, workspace, stream, g.top);
     moe_experts_gguf_add(stage, m, kept, weights, shared, banks, workspace, stream);
     CUDA_CHECK(cudaMemcpyAsync(fixed.data, stage.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
 }

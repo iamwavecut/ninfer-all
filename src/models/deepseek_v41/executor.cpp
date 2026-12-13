@@ -2047,7 +2047,8 @@ struct Executor::Impl {
     std::size_t plan_workspace(std::uint32_t span) const {
         const std::size_t t = options.prefill_chunk, n = span, h = hidden, s = streams;
         const std::size_t latent_rows = std::size_t(heads) * kLatent;
-        const std::size_t pairs = t * top_k, w = width;
+        const std::size_t w = width;
+        std::size_t pairs = t * top_k;
         std::size_t gguf_scratch = 0;
         const auto product = [&](const Weight& m) {
             const ops::detail::GgufShape shape{m.qtype, m.n, m.k};
@@ -2077,6 +2078,8 @@ struct Executor::Impl {
         };
         if (drafter) {
             for (const LayerPlan& p : drafter->layers) {
+                // DSpark shares this workspace but keeps its own routing width.
+                pairs = std::max(pairs, t * p.top_k);
                 if (!p.stq) {
                     block_products(p);
                     continue;

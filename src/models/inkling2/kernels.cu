@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/inkling2/kernels.h"
 
 #include "core/device_launch.h"
@@ -2547,10 +2548,10 @@ __global__ void route_kernel(RouteArgs a) {
     ninfer::pdl::arch_enter_glue();
     zero_sums(a);
     const int t = blockIdx.x, e = threadIdx.x;
-    __shared__ float cand[kRouteThreads / 32 * 8];
-    __shared__ int cand_id[kRouteThreads / 32 * 8];
-    __shared__ int chosen[8];
-    __shared__ float chosen_p[8];
+    __shared__ float cand[kRouteThreads / 32 * kMaxExpertsPerToken];
+    __shared__ int cand_id[kRouteThreads / 32 * kMaxExpertsPerToken];
+    __shared__ int chosen[kMaxExpertsPerToken];
+    __shared__ float chosen_p[kMaxExpertsPerToken];
     const float logit = e < a.experts ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
     const float p     = sigmoidf(logit);
     const float selection =
@@ -2595,11 +2596,11 @@ __global__ void __launch_bounds__(kSortedRouteRows * kSortedRouteExperts)
     zero_sums(a);
     constexpr int E = kSortedRouteExperts;
     const int t = int(threadIdx.x) / E, e = int(threadIdx.x) % E;
-    __shared__ float cand[kSortedRouteRows][E / 32 * 8];
-    __shared__ int cand_id[kSortedRouteRows][E / 32 * 8];
+    __shared__ float cand[kSortedRouteRows][E / 32 * kMaxExpertsPerToken];
+    __shared__ int cand_id[kSortedRouteRows][E / 32 * kMaxExpertsPerToken];
     __shared__ int pick[kSortedRouteRows][E]; // the choice's k, -1 when not chosen
-    __shared__ int chosen[kSortedRouteRows][8];
-    __shared__ float chosen_p[kSortedRouteRows][8];
+    __shared__ int chosen[kSortedRouteRows][kMaxExpertsPerToken];
+    __shared__ float chosen_p[kSortedRouteRows][kMaxExpertsPerToken];
     __shared__ int warp_total[E / 32];
     const bool expert = e < a.experts;
     const float logit = expert ? a.logits[std::int64_t(t) * a.experts + e] : 0.0f;
@@ -3643,8 +3644,8 @@ void keep_history(const float* x, std::int64_t stride, int channels, const std::
 }
 
 void route(const RouteArgs& args, cudaStream_t stream) {
-    if (args.top_k > 8 || args.top_k > args.experts || args.experts > kRouteThreads) {
-        throw std::invalid_argument("inkling2 route: at most 8 of 256 experts");
+    if (args.top_k > kMaxExpertsPerToken || args.top_k > args.experts || args.experts > kRouteThreads) {
+        throw std::invalid_argument("inkling2 route: at most 16 of 256 experts");
     }
     if (args.tokens <= 0) { return; }
     if (args.sorted.bounds != nullptr) {

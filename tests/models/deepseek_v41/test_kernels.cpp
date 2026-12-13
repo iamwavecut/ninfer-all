@@ -1763,7 +1763,7 @@ void attention_output(bool token_major, std::mt19937& rng) {
 // The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
 // e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
 // With `images`, every third row is an image's, which selects by the image routing bias.
-void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
+void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
@@ -1781,14 +1781,14 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
     }
     const float scale = 1.5f;
     DeviceBuffer dl = upload(logits), db = upload(bias), di = upload(image_bias),
-                 dm = upload(image), ids(std::size_t(tokens) * kTopK * 4),
-                 weights(std::size_t(tokens) * kTopK * 4);
-    k::route(as<float>(dl), as<float>(db), tokens, kExperts, kTopK, scale, as<std::int32_t>(ids),
+                 dm = upload(image), ids(std::size_t(tokens) * top * 4),
+                 weights(std::size_t(tokens) * top * 4);
+    k::route(as<float>(dl), as<float>(db), tokens, kExperts, top, scale, as<std::int32_t>(ids),
              as<float>(weights), nullptr, images ? as<float>(di) : nullptr,
              images ? as<std::uint8_t>(dm) : nullptr);
     sync("route");
-    const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * kTopK);
-    const auto got_w   = download<float>(weights, std::size_t(tokens) * kTopK);
+    const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * top);
+    const auto got_w   = download<float>(weights, std::size_t(tokens) * top);
     std::size_t wrong = 0, close = 0;
     double worst = 0.0;
     for (int t = 0; t < tokens; ++t) {
@@ -1806,16 +1806,16 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
         // Choices within FP32's reach of each other may fall either way: those rows' ids are not
         // judged, unless they are the exact ties of equal inputs.
         bool ambiguous = false;
-        for (int i = 0; !ties && i < kTopK; ++i) {
+        for (int i = 0; !ties && i < top; ++i) {
             ambiguous = ambiguous || sel[std::size_t(order[std::size_t(i)])] -
                                              sel[std::size_t(order[std::size_t(i) + 1])] <
                                          1e-5;
         }
         close += ambiguous ? 1 : 0;
         double sum = 0.0;
-        for (int i = 0; i < kTopK; ++i) { sum += s[std::size_t(order[std::size_t(i)])]; }
-        for (int i = 0; i < kTopK; ++i) {
-            const std::size_t at = std::size_t(t) * kTopK + i;
+        for (int i = 0; i < top; ++i) { sum += s[std::size_t(order[std::size_t(i)])]; }
+        for (int i = 0; i < top; ++i) {
+            const std::size_t at = std::size_t(t) * top + i;
             if (!ambiguous) { wrong += got_ids[at] != order[std::size_t(i)] ? 1 : 0; }
             const double want = s[std::size_t(order[std::size_t(i)])] / (sum + 1e-20) * scale;
             if (!ambiguous) { worse(worst, std::fabs(got_w[at] - want) / want); }
@@ -2731,6 +2731,7 @@ int main() {
         route(1, true, rng);
         route(9, true, rng);
         route(9, false, rng, true);
+        route(9, false, rng, true, 16);
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);

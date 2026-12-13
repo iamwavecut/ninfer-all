@@ -349,13 +349,16 @@ public:
     FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
         const auto& moe = std::get<MoeWeights>(w);
-        if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
-            throw std::invalid_argument("SparseMoe implements top-8 routing");
+        const int top = int(std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok);
+        if (top != 8 && !model_.options().experts_per_token) {
+            throw std::invalid_argument("SparseMoe expects eight trained routes");
         }
         if (moe.delivery_layer) {
             const auto& source = model_.expert_sources().layers.at(*moe.delivery_layer);
             const std::array router{model_.input(moe.router), model_.input(moe.shared_score)};
             ops::SparseMoeWeights out;
+            out.top = top;
+            out.token_alpha = model_.options().expert_token_alpha;
             out.router_shared_gate = ops::prepare_linear_weight(router).weight;
             out.shared_gate_up = ops::prepare_linear_swiglu_weight(
                 model_.input(moe.shared.gate), model_.input(moe.shared.up)).weight;
@@ -437,6 +440,8 @@ public:
                 out.weights = ops::prepare_sparse_moe_share_weights(
                     model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
                     held(0), held(1), held(2));
+                out.weights.top = top;
+                out.weights.token_alpha = model_.options().expert_token_alpha;
                 out.share = {.expert_begin  = static_cast<std::int32_t>(moe.share->expert_begin),
                              .expert_count  = static_cast<std::int32_t>(moe.experts.size()),
                              .shared_expert = moe.share->shared_expert,
@@ -447,10 +452,13 @@ public:
             });
         }
         return with_context(model_.weight(moe.router).name, [&] {
-            return ops::prepare_sparse_moe_weights(
+            auto weights = ops::prepare_sparse_moe_weights(
                 model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
                 model_.input(moe.shared.gate), model_.input(moe.shared.up),
                 model_.input(moe.shared.down));
+            weights.top = top;
+            weights.token_alpha = model_.options().expert_token_alpha;
+            return weights;
         });
     }
 

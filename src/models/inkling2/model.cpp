@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/inkling2/model.h"
 
 #include "artifact/binder.h"
@@ -208,6 +209,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not Inkling2ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (int(options.dspark) + int(options.dflash2) + int(!options.dspine.empty()) > 1) {
         throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark or DFlash2 "
                                     "drafter or a DSpine drafter");

@@ -211,6 +211,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::inkling2::LoadOptions load{.artifact          = options.artifact_path,
+                                    .experts_per_token = hybrid.experts_per_token,
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
                                     .vision            = vision,

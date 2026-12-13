@@ -354,6 +354,9 @@ selector settings and refuses a tensor stored other than BF16.
 
 ## Running
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 # A chat server over 64K-token contexts; one request at a time drafts with DSpark.
 ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini \

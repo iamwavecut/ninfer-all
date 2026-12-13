@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/gemma4/model.h"
 
 #include "artifact/binder.h"
@@ -186,6 +187,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not Gemma4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (!options.dspine.empty()) {
         if (options.assistant) {
             throw std::invalid_argument("Gemma 4 drafts with one drafter: its assistant or a DSpine "

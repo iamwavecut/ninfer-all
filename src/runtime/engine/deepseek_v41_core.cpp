@@ -263,6 +263,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     auto model = models::deepseek_v41::load_model(
         reader,
         {.artifact = options.artifact_path,
+         .experts_per_token = hybrid.experts_per_token,
          .experts  = options.expert_residency,
          .expert_host_bytes = options.hybrid_experts.host_bytes,
          .dspark   = dspark,

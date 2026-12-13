@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/engine_options.h"
+#include "ninfer/expert_limits.h"
 #include "product/option_layers.h"
 
 #include <charconv>
@@ -12,6 +13,10 @@
 namespace ninfer::product {
 
 inline constexpr const char* kHybridExpertHelp =
+    "  --experts-per-token N        experimental: force 1..16 routed experts per token\n"
+    "                                on supported MoE models (default: model setting)\n"
+    "  --expert-token-alpha         normalize by the trained top-k with --experts-per-token\n"
+    "                                (Qwen MoE only, experimental)\n"
     "  Host and disk expert options (--expert-residency host|disk):\n"
     "  --expert-dma-share F|auto     GPU share of a decode or verification call's cache\n"
     "                                misses, 0..1; the CPU computes the rest (GGUF and\n"
@@ -49,7 +54,7 @@ inline constexpr const char* kHybridExpertHelp =
     "                                the bus inside the expert kernels\n"
     "  --expert-tail-skip N          GGUF host experts: leave out of a decode or verification\n"
     "                                call each uncached expert that all its tokens rank past\n"
-    "                                place N (1..9) of their top ten; changes results\n"
+    "                                place N (1..9, below the route count); changes results\n"
     "  --expert-prefill-buffers 1|2  GGUF host experts: device buffers for a long prompt's\n"
     "                                uncached experts; 2 copies the next layer's while this one\n"
     "                                runs (default 2 with the automatic cache, which holds them\n"
@@ -59,7 +64,19 @@ inline constexpr const char* kHybridExpertHelp =
 
 template<class Value>
 bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& out, Value&& value) {
-    if (option == "--expert-dma-share") {
+    if (switch_option(option, "expert-token-alpha", [&](bool on) { out.token_alpha = on; })) {
+        return true;
+    }
+    if (option == "--experts-per-token") {
+        const std::string text(value());
+        std::uint32_t top = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), top);
+        if (error != std::errc{} || end != text.data() + text.size() ||
+            top == 0 || top > kMaxExpertsPerToken) {
+            throw std::invalid_argument("--experts-per-token takes an integer in 1..16");
+        }
+        out.experts_per_token = top;
+    } else if (option == "--expert-dma-share") {
         const std::string text(value());
         if (text == "auto") {
             out.dma_share.reset();

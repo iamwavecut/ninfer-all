@@ -138,6 +138,7 @@ struct DSparkWeights {
 
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.

@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/flint/kernels.h"
 
 #include "core/device_launch.h"
@@ -714,8 +715,8 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
                                   ExpertRouteBias held) {
     ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
-    __shared__ float chosen[8];
-    __shared__ int chosen_id[8];
+    __shared__ float chosen[kMaxExpertsPerToken];
+    __shared__ int chosen_id[kMaxExpertsPerToken];
     const int t = blockIdx.x, e = threadIdx.x;
     const float logit = e < experts ? ops::route_order(logits[std::int64_t(t) * experts + e]) : 0.0f;
     if (e < experts) { v[e] = route_selection(logit, e, held); }
@@ -752,10 +753,10 @@ __device__ void select_routes(const float* logits, int tokens, int experts, int 
                               std::int32_t* __restrict__ active_count,
                               const ExpertRouteBias& held) {
     constexpr int kWarps = kTopkMaxExperts / 32;
-    __shared__ float cand[kRouteTokens][kWarps * 8];
-    __shared__ int cand_id[kRouteTokens][kWarps * 8];
-    __shared__ float chosen[kRouteTokens * 8];
-    __shared__ int chosen_id[kRouteTokens * 8];
+    __shared__ float cand[kRouteTokens][kWarps * kMaxExpertsPerToken];
+    __shared__ int cand_id[kRouteTokens][kWarps * kMaxExpertsPerToken];
+    __shared__ float chosen[kRouteTokens * kMaxExpertsPerToken];
+    __shared__ int chosen_id[kRouteTokens * kMaxExpertsPerToken];
     __shared__ int cursor[kTopkMaxExperts];
     __shared__ int warp_total[kWarps][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
@@ -1140,8 +1141,8 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
            float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
            const ExpertRouteBias& held, bool decode) {
-    if (top_k > 8 || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
-        throw std::invalid_argument("flint route: at most 8 of 256 experts over whole float4s");
+    if (top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
+        throw std::invalid_argument("flint route: at most 16 of 256 experts over whole float4s");
     }
     if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
         const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
@@ -1163,9 +1164,9 @@ void route_select(const float* x, int hidden, int tokens, const float* router, i
                   std::int32_t* sorted, std::int32_t* active, std::int32_t* active_count,
                   std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held,
                   unsigned long long* clear) {
-    if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
+    if (tokens > kRouteTokens || top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
-        throw std::invalid_argument("flint route_select: at most 8 tokens, 8 of 256 experts");
+        throw std::invalid_argument("flint route_select: at most 8 tokens, 16 of 256 experts");
     }
     ninfer::pdl::launch_arch(experts, kTopkMaxExperts, 0, stream, route_decode_kernel, x, hidden,
                              tokens, router, experts, top_k, logits, ids, weights, bounds, sorted,

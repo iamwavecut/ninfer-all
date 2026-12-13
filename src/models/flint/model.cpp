@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/flint/model.h"
 
 #include "artifact/binder.h"
@@ -155,6 +156,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not FlintForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (!options.dspine.empty()) {
         dspine::check_target(dspine::read_config(options.dspine), config.hidden_size,
                              config.vocab_size, config.num_hidden_layers, "Flint");

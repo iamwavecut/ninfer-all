@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
@@ -1517,7 +1518,7 @@ __global__ void attention_output_kernel(const __nv_bfloat16* __restrict__ o, int
 // ---- Routing and experts ------------------------------------------------------------------------
 
 constexpr int kMaxExperts = 512;
-constexpr int kMaxTopK    = 8;
+constexpr int kMaxTopK    = kMaxExpertsPerToken;
 
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
@@ -2153,7 +2154,7 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
            std::int32_t* ids, float* weights, cudaStream_t stream, const float* image_bias,
            const std::uint8_t* image, const ExpertRouteBias& held) {
     if (experts > kMaxExperts || top_k > kMaxTopK || top_k > experts) {
-        throw std::invalid_argument("deepseek_v41 route: at most 8 of 512 experts");
+        throw std::invalid_argument("deepseek_v41 route: at most 16 of 512 experts");
     }
     if (image != nullptr && image_bias == nullptr) {
         throw std::invalid_argument("deepseek_v41 route: image tokens need the image bias");

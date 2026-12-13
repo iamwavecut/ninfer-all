@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/qwen4_exp/hybrid_experts.h"
 
 #include "core/arena.h"
@@ -26,9 +27,8 @@
 
 namespace ninfer::models::qwen4_exp {
 namespace {
-// Shared buffers hold the widest geometry: Qwen3.8-Flash-Next's 2560 values and 10 routes a token;
-// each layer runs its own (Qwen4-35B-A3B: 2048 and 8).
-constexpr std::size_t kMaxHidden = 2560, kMaxTop = 10, kCpuTokens = 16;
+// Size shared buffers for the largest route count across layers and the widest hidden state.
+constexpr std::size_t kMaxHidden = 2560, kCpuTokens = 16;
 constexpr std::uint64_t kMargin = 1536ULL << 20;
 constexpr std::size_t aligned(std::size_t bytes) { return (bytes + 255) & ~std::size_t(255); }
 
@@ -186,7 +186,8 @@ struct HybridExperts::Impl {
     // large pinned allocations and lets CPU packing overlap the previous block's DMA.
     std::array<std::unique_ptr<PinnedHostBuffer>, 2> staging;
     std::size_t staging_bytes = 0;
-    std::vector<float> products = std::vector<float>(kCpuTokens * kMaxTop * kMaxHidden);
+    std::size_t max_top = 0;
+    std::vector<float> products;
     std::vector<std::int32_t> cpu_jobs, dma_jobs, used;
     std::atomic<std::size_t> next_job{0};
     ExpertCacheStats counters;
@@ -222,7 +223,7 @@ struct HybridExperts::Impl {
         std::vector<std::size_t> layer_counts(d.size(), 0);
         std::size_t max_experts = 0, max_slot_bytes = 0;
         for (auto& input : inputs) {
-            if (input.rank >= ranks.size() || input.top == 0 || input.top > kMaxTop ||
+            if (input.rank >= ranks.size() || input.top == 0 || input.top > kMaxExpertsPerToken ||
                 input.experts.size() < input.top || input.experts.size() > 512 ||
                 input.experts.front().gate.weight.k > std::int64_t(kMaxHidden)) {
                 throw std::invalid_argument("hybrid experts: invalid layer, routes or expert count");
@@ -246,19 +247,21 @@ struct HybridExperts::Impl {
             Layer layer;
             layer.hidden = static_cast<std::size_t>(input.experts.front().gate.weight.k);
             layer.top = input.top;
+            max_top = std::max(max_top, std::size_t(input.top));
             layer.slot_bytes = bytes;
             layer.slot_of.assign(input.experts.size(), -1);
             layer.score.assign(input.experts.size(), 0);
             layer.inputs = std::move(input);
             layers.push_back(std::move(layer));
         }
+        products.resize(kCpuTokens * max_top * kMaxHidden);
         for (std::size_t r = 0; r < ranks.size(); ++r) {
             RankBinding bind(device, r);
             auto& rank = ranks[r];
             if (rank.experts == 0) { continue; }
             rank.slots = DeviceBuffer(rank.experts * rank.slot_bytes);
             rank.tables = DeviceBuffer(3 * rank.experts * sizeof(Weight));
-            rank.parts = DeviceBuffer(kMaxTop * tokens);
+            rank.parts = DeviceBuffer(max_top * tokens);
             rank.cpu_sum = DeviceBuffer(kCpuTokens * kMaxHidden * sizeof(float));
             rank.sequence = DeviceBuffer(sizeof(std::uint32_t));
             rank.sequence.fill();
@@ -267,10 +270,10 @@ struct HybridExperts::Impl {
                 "Qwen3.8-Flash-Next host experts");
             for (auto& event : rank.staged) { event = std::make_unique<CudaCompletionEvent>(device.rank(r)); }
         }
-        routes = std::make_unique<PinnedHostBuffer>(kMaxTop * tokens * sizeof(std::int32_t));
+        routes = std::make_unique<PinnedHostBuffer>(max_top * tokens * sizeof(std::int32_t));
         activations = std::make_unique<PinnedHostBuffer>(kCpuTokens * kMaxHidden * sizeof(std::uint16_t));
-        route_weights = std::make_unique<PinnedHostBuffer>(kCpuTokens * kMaxTop * sizeof(float));
-        selection = std::make_unique<ExchangeOperand>(kMaxTop * tokens, mapped_exchange);
+        route_weights = std::make_unique<PinnedHostBuffer>(kCpuTokens * max_top * sizeof(float));
+        selection = std::make_unique<ExchangeOperand>(max_top * tokens, mapped_exchange);
         entries = std::make_unique<ExchangeOperand>(3 * max_experts * sizeof(Weight), mapped_exchange);
         sum = std::make_unique<ExchangeOperand>(kCpuTokens * kMaxHidden * sizeof(float), mapped_exchange);
         staging_bytes = std::max<std::size_t>(32U << 20, max_slot_bytes);
@@ -614,7 +617,7 @@ struct HybridExperts::Impl {
             // If preparation has already been published, parts/tables belong to the GPU until
             // retirement. Otherwise mask every routed lane before letting the graph proceed.
             if (!prepared) {
-                std::memset(selection->data(), 0, kMaxTop * tokens);
+                std::memset(selection->data(), 0, max_top * tokens);
                 std::memset(entries->data(), 0, entries->size());
             }
             if (cpu_allowed) { std::memset(sum->data(), 0, tokens * kMaxHidden * sizeof(float)); }

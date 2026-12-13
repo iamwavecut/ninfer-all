@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/hy4_flash/model.h"
 
 #include "artifact/binder.h"
@@ -164,6 +165,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not HYV4FlashForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     std::optional<EngramTableSource> engram_src;
     std::vector<std::int32_t> tok_map;
     if (config.engram.enabled() && options.load_engram) {

@@ -78,7 +78,7 @@ this Dense geometry, while training results, representations and frontend semant
 
 Config parsing accepts structural variation. Actual execution remains bounded by implemented
 Ops: the current fused input projections have explicit Dense/MoE shapes, GDN uses the implemented
-128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing.
+128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing by default.
 The current multimodal RoPE entry requires the implemented interleaved axis mapping. These checks
 belong to the relevant consumers; parsing a config is not a promise to execute every size.
 
@@ -225,6 +225,15 @@ y = y_routed + sigmoid(W_shared_score h) * shared
 The shared expert always executes and is outside top-k. Logical expert id e identifies router row e
 and the corresponding expert matrices. Physical bank ordering and fused dispatch preserve that
 relationship. Router loss coefficients and training-only outputs add no inference term.
+
+The [experimental `--experts-per-token` option](../cli.md#experimental-moe-routing) sets K
+from 1 to 16 for the text layers and the MoE MTP block. At K=8 the router uses its fixed sorting
+network. For other values a warp merges 32 sorted lists, and single-token calls use the Small-T
+expert products. Grouped prefill sizes its assignments for K and keeps enough space for the
+FP32 reduction even when K is small. The selected weights sum to one unless
+`--expert-token-alpha` keeps the denominator of the trained eight routes. The shared gate stays
+independent. The same choice applies to resident experts, tensor-parallel shares and streamed
+experts, including the CPU share of misses.
 
 
 #### Routed expert residency

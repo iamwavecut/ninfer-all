@@ -53,8 +53,7 @@ namespace ninfer::models::qwen4_exp {
 struct MissLayer {
     std::size_t rank   = 0;
     std::size_t experts = 0;
-    // The experts each token selects, its routes' rows: 10 (Qwen3.8-Flash-Next) or 8
-    // (Qwen4-35B-A3B). The hidden width is the down projection's rows.
+    // Routed experts per token. The hidden width is the down projection's rows.
     std::uint32_t top  = 0;
     struct Projection {
         QType format              = QType::GGUF_Q2_0;
@@ -119,7 +118,7 @@ struct MissOptions {
     // halves, each the larger of a device half and a narrow call's every missing expert.
     std::uint64_t staging_bytes = 128ULL << 20;
     // 1..9: a call leaves out each missing expert that all its tokens rank past this many places
-    // of their top ten (lossy); 0 serves every miss.
+    // of their selected experts (lossy); 0 serves every miss.
     std::uint32_t tail_skip_rank = 0;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
