@@ -109,6 +109,19 @@ shared. MTP and draft components reference Text's embedding/head rather than int
 copies by default. Shared weights keep independent Uses and activation permissions. The stored
 NVFP4 weight divisor belongs to its parent; an activation divisor belongs to a mathematical input.
 
+### Ada FP8 prefill
+
+On an [sm_89 build with FP8 enabled](build-system.md#ada-fp8-89), `--ada-fp8` keeps the
+artifact's A8 activation permissions on Ada ranks. It applies to registered
+`FP8_E4M3FN_ROW_BF16` projections in the Qwen3.5 family. The projection uses A16 below its
+measured token widths. Unregistered tensor-parallel shapes use A16 on Ada. A Blackwell
+rank keeps its own schedules. This option changes activation rounding and can change output.
+See [quality and throughput](../performance/rtx-4090-fp8-a8-2026-11.md).
+
+Two separate options combine normalization and activation quantization on eligible projections.
+`--fp8-fuse-rmsnorm` covers the attention input and MLP gate/up projections.
+`--fp8-fuse-gated-norm` covers the GDN output projection. Both default to off.
+
 ## Text block mathematics
 
 In the formulas below, activations are written with feature dimensions first and token columns

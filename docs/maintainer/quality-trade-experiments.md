@@ -97,8 +97,13 @@ by measured token width, and the TMA A8 route
 stays `120a`-only. The numerics are the 120a path with its `ue8m0` scaling: per-token activation
 scale (amax/448) times the stored row scale, applied in the epilogue in FP32.
 
-Measured by the contributor on a modified 48 GB RTX 4090 with `Qwen3.8-27B-FP8` (all 513 stored A8 permissions exercised),
-`ninfer-perplexity --quick` on `ninfer-ppl-1m-v1` with `int8` KV:
+On a 48 GB RTX 4090 the [Linux comparison](../performance/rtx-4090-fp8-a8-2026-11.md#linux-scoring-comparison)
+with the same binary and the flag off and on scores 1,180 and 2,251 tokens/s on
+`ninfer-ppl-1m-v1` in quick mode. Perplexity rises from 4.273506 to 4.280909 (+0.173%).
+The largest increase is +0.287% on English long-form text. The flag defaults to off.
+
+The separate Windows reference measurements use a modified 48 GB RTX 4090 with
+`Qwen3.8-27B-FP8`, all 513 stored A8 permissions enabled and `int8` KV.
 
 | | A16 route | A8 route | change |
 |---|---:|---:|---:|
