@@ -1881,6 +1881,10 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
 }
 
+runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept {
+    return impl_ ? impl_->media_cache.get() : nullptr;
+}
+
 MediaCacheSummary Frontend::media_cache_summary() const {
     if (impl_ == nullptr || !impl_->media_cache) { return {}; }
     const fi::MediaCacheStats stats = impl_->media_cache->stats();

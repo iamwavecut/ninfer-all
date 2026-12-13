@@ -130,6 +130,7 @@ struct ServeOptions {
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                  = false;
+    bool vision_embedding_cache                 = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;

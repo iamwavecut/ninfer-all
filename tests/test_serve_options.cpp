@@ -2027,6 +2027,15 @@ int main() {
                           "--vision-residency overlay did not select overlay residency");
         const auto adaptive =
             parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-adaptive-video"});
+        const auto embeddings = parse(
+            {"ninfer-serve", "model.ninfer", "--vision", "--vision-embedding-cache"});
+        failures += check(embeddings.vision_embedding_cache && !overlay.vision_embedding_cache,
+                          "Vision embedding caching must be explicit");
+        bool cache_without_vision = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--vision-embedding-cache"});
+        } catch (const std::exception&) { cache_without_vision = true; }
+        failures += check(cache_without_vision, "Vision embedding cache needs Vision");
         failures += check(adaptive.vision_adaptive_video && !overlay.vision_adaptive_video,
                           "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
