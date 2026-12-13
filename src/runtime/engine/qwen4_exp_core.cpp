@@ -14,6 +14,7 @@
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_wave_plan.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
 #include "models/qwen4_exp/ngram_profile.h"
@@ -788,6 +789,10 @@ struct Qwen4ExpCore::Request {
     std::uint32_t media_ready = 0;
     // Geometry validation is cheap once; position arrays are needed only for a live round.
     std::optional<models::qwen3_5::VisionControlPlan> vision_control_plan;
+    // Request-owned lookahead, never retained across requests.
+    std::uint32_t vision_wave_begin = 0;
+    std::size_t vision_wave_count = 0, vision_wave_stride = 0;
+    std::shared_ptr<models::qwen3_5::PreparedMediaPayload> vision_wave;
     ResolvedRequestOptions options;
     OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
     GenerationObservationOptions observation;
@@ -1293,6 +1298,7 @@ struct Qwen4ExpCore::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+        request->vision_wave.reset();
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -1306,6 +1312,7 @@ struct Qwen4ExpCore::Impl {
     }
 
     void complete(const std::shared_ptr<Request>& request, GenerationResult result) {
+        request->vision_wave.reset();
         {
             std::lock_guard lock(request->mutex);
             if (!request->response_done) {
@@ -2386,24 +2393,96 @@ struct Qwen4ExpCore::Impl {
             const auto selection = models::qwen3_5::select_vision_round(
                 *r.vision_control_plan, executor.position(r.slot),
                 executor.options().vision_max_merged_tokens, prompt_n);
+            const auto vision_start = Clock::now();
+            const auto wave_workers = vision_cache ? 0 : executor.media_wave_workers();
+            // The handoff remains the original selection, even if a wider wave
+            // can encode several full items ahead. Do not mix clips or images.
+            if (r.vision_wave && selection.begin >= r.vision_wave_begin + r.vision_wave_count) {
+                r.vision_wave.reset();
+            }
+            if (wave_workers > 1 && r.cancelled.load(std::memory_order_acquire)) {
+                r.vision_wave.reset();
+                finish_now(request, FinishReason::Cancelled);
+                return std::nullopt;
+            }
+            if (!r.vision_wave && selection.end == selection.begin + 1 && wave_workers > 1) {
+                const auto end = models::qwen3_5::select_vision_wave_end(
+                    data, *r.vision_control_plan, selection, wave_workers,
+                    instance.model->config().hidden_size);
+                if (end > selection.end) {
+                    const auto controls = models::qwen3_5::build_vision_control(
+                        data, *r.vision_control_plan, selection.begin, end);
+                    std::vector<models::qwen4_exp::MediaItem> wave;
+                    for (std::size_t i = 0; i < controls.items.size(); ++i) {
+                        wave.push_back(
+                            {.patches = data.media_payloads.at(selection.begin + i)->span(),
+                             .control = &controls.items[i]});
+                    }
+                    const auto stride = controls.items.front().merged_count *
+                                        std::size_t(instance.model->config().hidden_size);
+                    // The wave selector checked this multiplication against
+                    // the hard per-wave ceiling. Reserve the actual bytes
+                    // before launching any GPU work. Retry a smaller wave
+                    // only if it can still use at least two workers.
+                    auto payload =
+                        instance.frontend.try_allocate_vision_output(stride * wave.size());
+                    while (!payload && wave.size() > 2) {
+                        wave.pop_back();
+                        payload =
+                            instance.frontend.try_allocate_vision_output(stride * wave.size());
+                    }
+                    const auto wave_start = Clock::now();
+                    const auto bytes =
+                        payload ? executor.encode_media_wave(wave, payload->mutable_span()) : 0;
+                    if (bytes) {
+                        r.vision_wave        = std::move(payload);
+                        r.vision_wave_count  = wave.size();
+                        r.vision_wave_stride = stride;
+                        r.vision_wave_begin  = selection.begin;
+                        r.streamed_items += static_cast<std::uint32_t>(wave.size());
+                        r.streamed_bytes += bytes;
+                        r.streamed_seconds += seconds(wave_start, Clock::now());
+                    }
+                }
+            }
+            if ((wave_workers > 1 || r.vision_wave) &&
+                r.cancelled.load(std::memory_order_acquire)) {
+                r.vision_wave.reset();
+                finish_now(request, FinishReason::Cancelled);
+                return std::nullopt;
+            }
             const auto control = models::qwen3_5::build_vision_control(
                 data, *r.vision_control_plan, selection.begin, selection.end);
             std::vector<models::qwen4_exp::MediaItem> items;
             items.reserve(control.items.size());
             for (std::size_t i = 0; i < control.items.size(); ++i) {
-                items.push_back({.patches = data.media_payloads.at(selection.begin + i)->span(),
-                                 .control = &control.items[i]});
+                const auto index = selection.begin + i;
+                std::span<const std::uint16_t> encoded;
+                if (r.vision_wave && index >= r.vision_wave_begin &&
+                    index - r.vision_wave_begin < r.vision_wave_count) {
+                    encoded = r.vision_wave->span().subspan(
+                        (index - r.vision_wave_begin) * r.vision_wave_stride, r.vision_wave_stride);
+                }
+                items.push_back({.patches = data.media_payloads.at(index)->span(),
+                                 .control = &control.items[i],
+                                 .encoded = encoded});
             }
-            const auto vision_start = Clock::now();
+            const auto handoff_start = Clock::now();
             const auto round =
                 executor.set_media(r.slot, items, data.positions, data.rope_delta, vision_cache);
-            const double elapsed = seconds(vision_start, Clock::now());
-            if (round.encoded || round.cached) { r.vision_seconds += elapsed; }
+            const auto handoff_end = Clock::now();
+            const double elapsed   = seconds(handoff_start, handoff_end);
+            if (round.encoded || round.cached || round.wave) {
+                r.vision_seconds += wave_workers > 1 ? seconds(vision_start, handoff_end) : elapsed;
+            }
             if (round.streamed_bytes > 0) {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);
                 r.streamed_bytes += round.streamed_bytes;
                 // With reuse enabled, a round may also hash, capture or restore embeddings.
                 r.streamed_seconds += vision_cache ? round.streamed_seconds : elapsed;
+            }
+            if (r.vision_wave && selection.end >= r.vision_wave_begin + r.vision_wave_count) {
+                r.vision_wave.reset();
             }
             r.media_ready = std::min(round.ready, selection.ready);
         }

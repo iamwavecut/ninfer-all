@@ -31,6 +31,9 @@
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/qwen3_5/execution/vision.h"
+#include "models/qwen3_5/program/vision_parallel_plan.h"
+#include "models/qwen3_5/program/vision_parallel_history.h"
+#include "models/qwen3_5/program/vision_wave_plan.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -72,6 +75,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1598,6 +1604,7 @@ struct Executor::Impl {
     qwen3_5::execution::VisionWorkspacePlan vision_plan;
     std::size_t vision_window = 0;
     DeviceBuffer vision_backing, vision_embeddings;
+    qwen3_5::VisionScheduleCache vision_schedule_history;
 
     [[nodiscard]] bool has_vision() const noexcept { return vision_parameters.has_value(); }
 
@@ -3389,6 +3396,468 @@ struct Executor::Impl {
         return weights->uploaded_bytes();
     }
 
+    [[nodiscard]] bool vision_parallel_available() const noexcept {
+        if (!tensor() || ranks.size() < 2 || options.sequences != 1 || !vision_parameters ||
+            !model.vision_overlay() || pools_lent ||
+            model.options().experts != ExpertResidency::Device ||
+            rank_vision_embeddings.size() != ranks.size() - 1) {
+            return false;
+        }
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            if (ranks[r].media_workspace ||
+                device.rank(r).compute_capability() != device.rank(0).compute_capability() ||
+                std::strcmp(device.rank(r).props.name, device.rank(0).props.name) != 0) {
+                return false;
+            }
+            for (std::size_t i = 0; i < r; ++i) {
+                if (device.same_physical_device(r, i)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    // Experimental DP-N: split independent temporal attention segments, not spatial
+    // attention or model layers. Each job borrows only its own rank's existing arena.
+    // Single host submitter changes active aliases only while launching a rank's work.
+    struct VisionDpJob {
+        DeviceContext& device;
+        std::size_t rank;
+        std::optional<DeviceArena::Scope> scope;
+        std::optional<qwen3_5::execution::VisionWeightStream> weights;
+
+        ~VisionDpJob() {
+            if (!scope) { return; }
+            RankBinding bind(device, rank);
+            (void)ninfer::wait_for_stream(device.rank(rank).stream);
+            (void)ninfer::wait_for_stream(device.rank(rank).transfer_stream);
+            weights.reset();
+            scope.reset();
+        }
+    };
+
+    std::uint64_t encode_streamed_parallel(const MediaItem& item, void* into) {
+        const auto* general = std::getenv("NINFER_VISION_DP");
+        const auto* legacy  = std::getenv("NINFER_VISION_DP2");
+        const auto mode     = std::string_view(general ? general : (legacy ? legacy : ""));
+        const bool verify   = mode == "verify";
+        if (verify &&
+            (ranks.size() < 2 || !device.peer_access(0, 1) || !device.peer_access(1, 0))) {
+            return encode_streamed(item, into);
+        }
+        const std::size_t max_workers = general ? ranks.size() : 2;
+        const auto& c                 = *item.control;
+        if ((!verify && mode != "1" && mode != "auto") || !vision_parallel_available() ||
+            c.modality != qwen3_5::PromptModality::Video || c.segment_count < 2 ||
+            c.grid.temporal != c.segment_count ||
+            rank_vision_embeddings.size() != ranks.size() - 1) {
+            return encode_streamed(item, into);
+        }
+        const std::size_t groups = c.segment_count;
+        const auto& vision       = *model.vision_config();
+        const auto& layout       = *model.vision_overlay();
+        const std::size_t n = c.patch_count / groups, m = c.merged_count / groups;
+        if (c.patch_count % groups || c.merged_count % groups ||
+            n != std::size_t(c.segment_length) || !m ||
+            c.position_ids.size() != 2 * c.patch_count ||
+            c.position_table_indices.size() != 4 * c.patch_count ||
+            c.position_table_weights.size() != 4 * c.patch_count ||
+            c.scatter_indices.size() != c.merged_count ||
+            item.patches.size() != c.patch_count * vision.patch_width()) {
+            return encode_streamed(item, into);
+        }
+        // Only offer free rank arenas; do not borrow KV/expert cache extents.
+        // Require reference architecture and direct gather until qualified otherwise.
+        std::vector<qwen3_5::VisionWorkerCapacity> capacities;
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            auto& arena = *ranks[r].workspace;
+            if (arena.used() != 0 ||
+                device.rank(r).compute_capability() != device.rank(0).compute_capability() ||
+                (r != 0 && !device.peer_access(r, 0))) {
+                continue;
+            }
+            if (std::any_of(capacities.begin(), capacities.end(), [&](const auto& w) {
+                    return device.same_physical_device(r, w.rank);
+                })) {
+                continue;
+            }
+            RankBinding bind(device, r);
+            std::size_t capacity = 0;
+            for (std::size_t k = 1; k <= groups; ++k) {
+                const auto p = qwen3_5::execution::plan_vision_window_workspace(
+                    vision, *vision_parameters, static_cast<std::uint32_t>(m * k));
+                if (qwen3_5::execution::vision_window_bytes(layout, p) >
+                    std::min(arena.capacity(), vision_window)) {
+                    break;
+                }
+                capacity = k;
+            }
+            if (capacity) { capacities.push_back({r, capacity}); }
+        }
+        using Clock                             = std::chrono::steady_clock;
+        qwen3_5::VisionScheduleHistory* history = nullptr;
+        std::size_t arm                         = 0;
+        auto slices = qwen3_5::plan_vision_parallel(capacities, groups, max_workers);
+        if (slices.empty()) { return encode_streamed(item, into); }
+        if (mode == "auto") {
+            std::vector<std::vector<qwen3_5::VisionWorkerSlice>> choices(1);
+            // Empty choice denotes the existing serial route. A different
+            // feasible partition receives a separate arm; never profile an
+            // infeasible or duplicate candidate.
+            for (std::size_t k = 2; k <= std::min(max_workers, groups); ++k) {
+                auto choice = qwen3_5::plan_vision_parallel(capacities, groups, k);
+                if (choice.empty()) { continue; }
+                if (choices.back().size() == choice.size()) { continue; }
+                choices.push_back(std::move(choice));
+            }
+            qwen3_5::VisionScheduleCache::Key key{static_cast<std::size_t>(c.grid.height),
+                                                  static_cast<std::size_t>(c.grid.width), groups, m,
+                                                  choices.size()};
+            for (const auto& choice : choices) {
+                key.push_back(choice.size());
+                for (const auto& slice : choice) {
+                    key.push_back(slice.rank);
+                    key.push_back(slice.count);
+                }
+            }
+            history = &vision_schedule_history.get(key, choices.size());
+            arm     = history->choose();
+            slices  = std::move(choices[arm]);
+        }
+        const auto start = Clock::now();
+        if (slices.empty()) {
+            const auto uploaded = encode_streamed(item, into);
+            const double ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            history->observe(arm, ms);
+            std::fprintf(
+                stderr,
+                "VISION_AUTO group_tokens=%zu groups=%zu workers=1 arm=%zu sample=%llu ms=%.3f\n",
+                m, groups, arm, static_cast<unsigned long long>(history->completed()), ms);
+            return uploaded;
+        }
+        std::vector<qwen3_5::VisionItemControl> part(slices.size());
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            const auto& slice = slices[i];
+            const auto first = slice.first * n, count = slice.count * n;
+            auto& dst          = part[i];
+            dst.modality       = c.modality;
+            dst.grid           = c.grid;
+            dst.grid.temporal  = static_cast<std::int32_t>(slice.count);
+            dst.patch_begin    = c.patch_begin + first;
+            dst.patch_count    = count;
+            dst.merged_count   = m * slice.count;
+            dst.segment_length = c.segment_length;
+            dst.segment_count  = dst.grid.temporal;
+            dst.position_ids.insert(dst.position_ids.end(), c.position_ids.begin() + first,
+                                    c.position_ids.begin() + first + count);
+            dst.position_ids.insert(dst.position_ids.end(),
+                                    c.position_ids.begin() + c.patch_count + first,
+                                    c.position_ids.begin() + c.patch_count + first + count);
+            dst.position_table_indices.assign(c.position_table_indices.begin() + 4 * first,
+                                              c.position_table_indices.begin() +
+                                                  4 * (first + count));
+            dst.position_table_weights.assign(c.position_table_weights.begin() + 4 * first,
+                                              c.position_table_weights.begin() +
+                                                  4 * (first + count));
+            dst.scatter_indices.assign(c.scatter_indices.begin() + m * slice.first,
+                                       c.scatter_indices.begin() + m * (slice.first + slice.count));
+        }
+        // Drain previously submitted work before borrowing any arena.
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+            CUDA_CHECK(ninfer::wait_for_stream(device.rank(r).transfer_stream));
+        }
+        std::uint64_t uploaded  = 0;
+        std::size_t max_bytes   = 0;
+        const auto token_bytes  = std::size_t(config.hidden_size) * 2;
+        const auto result_bytes = c.merged_count * token_bytes;
+        {
+            std::vector<std::unique_ptr<VisionDpJob>> jobs;
+            jobs.reserve(slices.size());
+            for (std::size_t i = 0; i < slices.size(); ++i) {
+                const auto& slice = slices[i];
+                const auto r      = slice.rank;
+                ScopedDeviceRank bind(device, r);
+                auto& arena     = *ranks[r].workspace;
+                const auto plan = qwen3_5::execution::plan_vision_window_workspace(
+                    vision, *vision_parameters, static_cast<std::uint32_t>(part[i].merged_count));
+                const auto bytes = qwen3_5::execution::vision_window_bytes(layout, plan);
+                max_bytes        = std::max(max_bytes, bytes);
+                jobs.push_back(std::unique_ptr<VisionDpJob>(new VisionDpJob{device, r}));
+                auto& job = *jobs.back();
+                job.scope.emplace(arena.scope());
+                const auto window = arena.alloc_bytes(bytes);
+                auto* base        = static_cast<std::byte*>(window.data);
+                job.weights.emplace(device, layout, model.pinned_weights(), base);
+                const auto operands = job.weights->window_parameters(*vision_parameters);
+                job.weights->reset(ranks[r].stream);
+                const qwen3_5::execution::VisionContext context(device, vision, operands,
+                                                                ranks[r].stream);
+                const DeviceSpan backing{base + bytes - plan.capacity_bytes, plan.capacity_bytes};
+                Tensor output = qwen3_5::execution::VisionContext::bind_output(
+                    backing, plan, part[i].merged_count);
+                const auto patches =
+                    item.patches.subspan(slice.first * n * vision.patch_width(),
+                                         part[i].patch_count * vision.patch_width());
+                context.encode({patches, &part[i]}, output, backing, plan, &*job.weights);
+                auto* dst = static_cast<std::byte*>(into) + slice.first * m * token_bytes;
+                if (r == 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst, output.data, output.bytes(),
+                                               cudaMemcpyDeviceToDevice, ranks[r].stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyPeerAsync(dst, device.rank(0).device, output.data,
+                                                   device.rank(r).device, output.bytes(),
+                                                   ranks[r].stream));
+                }
+                uploaded += job.weights->uploaded_bytes();
+            }
+            for (const auto& slice : slices) {
+                RankBinding bind(device, slice.rank);
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[slice.rank].stream));
+                CUDA_CHECK(ninfer::wait_for_stream(device.rank(slice.rank).transfer_stream));
+            }
+        }
+        const double dp_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (verify) {
+            RankBinding bind(device, 0);
+            // The peer handoff buffer is idle until the normal end-of-round
+            // scatter. Keep the candidate there and compare in bounded chunks.
+            CUDA_CHECK(cudaMemcpyPeerAsync(rank_vision_embeddings[0].p, device.rank(1).device, into,
+                                           device.rank(0).device, result_bytes, ranks[0].stream));
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+            const auto baseline = Clock::now();
+            uploaded += encode_streamed(item, into);
+            const double single_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - baseline).count();
+            std::array<std::uint16_t, 8192> dp{}, reference{};
+            std::size_t changed = 0, nonfinite = 0;
+            double ss = 0, norm = 0, max_abs = 0;
+            for (std::size_t offset = 0; offset < result_bytes / 2;) {
+                const auto n = std::min(dp.size(), result_bytes / 2 - offset);
+                {
+                    RankBinding peer(device, 1);
+                    CUDA_CHECK(cudaMemcpy(
+                        dp.data(),
+                        static_cast<const std::byte*>(rank_vision_embeddings[0].p) + offset * 2,
+                        n * 2, cudaMemcpyDeviceToHost));
+                }
+                CUDA_CHECK(cudaMemcpy(reference.data(),
+                                      static_cast<const std::byte*>(into) + offset * 2, n * 2,
+                                      cudaMemcpyDeviceToHost));
+                for (std::size_t i = 0; i < n; ++i) {
+                    changed += dp[i] != reference[i];
+                    const float a = std::bit_cast<float>(std::uint32_t(dp[i]) << 16);
+                    const float b = std::bit_cast<float>(std::uint32_t(reference[i]) << 16);
+                    if (!std::isfinite(a) || !std::isfinite(b)) {
+                        ++nonfinite;
+                        continue;
+                    }
+                    const double delta = double(a) - b;
+                    ss += delta * delta;
+                    norm += double(b) * b;
+                    max_abs = std::max(max_abs, std::abs(delta));
+                }
+                offset += n;
+            }
+            std::fprintf(stderr,
+                         "VISION_DP_VERIFY tokens=%zu bytes_per_rank=%zu dp_ms=%.3f single_ms=%.3f "
+                         "changed=%zu elements=%zu relative_l2=%.9g max_abs=%.9g nonfinite=%zu\n",
+                         c.merged_count, max_bytes, dp_ms, single_ms, changed, result_bytes / 2,
+                         std::sqrt(ss / std::max(norm, 1e-30)), max_abs, nonfinite);
+            // Verification always returns the reference result to the LLM.
+        } else {
+            std::fprintf(stderr, "VISION_DP tokens=%zu bytes_per_rank=%zu ms=%.3f\n",
+                         c.merged_count, max_bytes, dp_ms);
+        }
+        if (history) {
+            history->observe(arm, dp_ms);
+            std::fprintf(
+                stderr,
+                "VISION_AUTO group_tokens=%zu groups=%zu workers=%zu arm=%zu sample=%llu ms=%.3f\n",
+                m, groups, slices.size(), arm,
+                static_cast<unsigned long long>(history->completed()), dp_ms);
+        }
+        std::fprintf(stderr, "VISION_DP_PLAN groups=%zu workers=%zu", groups, slices.size());
+        for (const auto& slice : slices) {
+            std::fprintf(stderr, " rank%zu=%zu", slice.rank, slice.count);
+        }
+        std::fprintf(stderr, "\n");
+        return uploaded;
+    }
+
+    // Compute complete native items independently. Host outputs are returned
+    // only after every worker has drained; the caller owns the bounded queue.
+    // Restrict the initial experiment to matching architectures and overlay.
+    std::size_t media_wave_workers() const noexcept {
+        const auto* mode = std::getenv("NINFER_VIDEO_WAVE");
+        if (!mode || (std::string_view(mode) != "1" && std::string_view(mode) != "verify") ||
+            !vision_parallel_available()) {
+            return 0;
+        }
+        return ranks.size();
+    }
+
+    std::uint64_t encode_media_wave(std::span<const MediaItem> items,
+                                    std::span<std::uint16_t> outputs) {
+        const std::size_t workers = media_wave_workers();
+        if (cancelled && cancelled->load(std::memory_order_acquire)) { return 0; }
+        if (items.size() < 2 || items.size() > workers || !items.front().control) { return 0; }
+        const auto& vision          = *model.vision_config();
+        const auto& layout          = *model.vision_overlay();
+        const auto count            = items.front().control->merged_count;
+        const auto h                = std::size_t(config.hidden_size);
+        constexpr auto kMaxHostWave = qwen3_5::kVisionWaveHostBytes;
+        if (!count || count > options.vision_max_merged_tokens || !h ||
+            count > kMaxHostWave / 2 / h / items.size() ||
+            outputs.size() != count * h * items.size()) {
+            return 0;
+        }
+        std::vector<std::size_t> chosen;
+        std::vector<qwen3_5::execution::VisionWorkspacePlan> plans;
+        std::vector<std::size_t> sizes;
+        for (const auto& item : items) {
+            if (!item.control || item.control->modality != qwen3_5::PromptModality::Video ||
+                item.control->merged_count != count || !item.encoded.empty()) {
+                return 0;
+            }
+            const auto& c = *item.control;
+            if (c.segment_count < 1 || c.grid.temporal != c.segment_count ||
+                c.patch_count % c.segment_count ||
+                c.patch_count / c.segment_count != std::size_t(c.segment_length) ||
+                c.position_ids.size() != 2 * c.patch_count ||
+                c.position_table_indices.size() != 4 * c.patch_count ||
+                c.position_table_weights.size() != 4 * c.patch_count ||
+                c.scatter_indices.size() != c.merged_count ||
+                item.patches.size() != c.patch_count * vision.patch_width()) {
+                return 0;
+            }
+            bool found = false;
+            for (std::size_t r = 0; r < ranks.size(); ++r) {
+                if (ranks[r].workspace->used() != 0 ||
+                    device.rank(r).compute_capability() != device.rank(0).compute_capability() ||
+                    std::any_of(chosen.begin(), chosen.end(),
+                                [&](auto old) { return device.same_physical_device(r, old); })) {
+                    continue;
+                }
+                ScopedDeviceRank bind(device, r);
+                auto plan = qwen3_5::execution::plan_vision_window_workspace(
+                    vision, *vision_parameters, static_cast<std::uint32_t>(count));
+                const auto bytes = qwen3_5::execution::vision_window_bytes(layout, plan);
+                if (bytes > std::min(ranks[r].workspace->capacity(), vision_window)) { continue; }
+                chosen.push_back(r);
+                plans.push_back(plan);
+                sizes.push_back(bytes);
+                found = true;
+                break;
+            }
+            if (!found) { return 0; }
+        }
+        // The caller already reserved these exact bytes from the shared media
+        // live account. It publishes the results only on successful return.
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+            CUDA_CHECK(ninfer::wait_for_stream(device.rank(r).transfer_stream));
+        }
+        const auto start       = std::chrono::steady_clock::now();
+        std::uint64_t uploaded = 0;
+        {
+            std::vector<std::unique_ptr<VisionDpJob>> jobs;
+            std::vector<Tensor> results;
+            jobs.reserve(items.size());
+            results.reserve(items.size());
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto r = chosen[i];
+                ScopedDeviceRank bind(device, r);
+                auto& arena = *ranks[r].workspace;
+                jobs.push_back(std::unique_ptr<VisionDpJob>(new VisionDpJob{device, r}));
+                auto& job = *jobs.back();
+                job.scope.emplace(arena.scope());
+                const auto window = arena.alloc_bytes(sizes[i]);
+                auto* base        = static_cast<std::byte*>(window.data);
+                job.weights.emplace(device, layout, model.pinned_weights(), base);
+                const auto operands = job.weights->window_parameters(*vision_parameters);
+                job.weights->reset(ranks[r].stream);
+                const auto& plan = plans[i];
+                const qwen3_5::execution::VisionContext context(device, vision, operands,
+                                                                ranks[r].stream);
+                const DeviceSpan backing{base + sizes[i] - plan.capacity_bytes,
+                                         plan.capacity_bytes};
+                results.push_back(
+                    qwen3_5::execution::VisionContext::bind_output(backing, plan, count));
+                context.encode({items[i].patches, items[i].control}, results.back(), backing, plan,
+                               &*job.weights);
+                uploaded += job.weights->uploaded_bytes();
+            }
+            // All GPU launches precede copies into pageable host storage. A
+            // blocking D2H copy must not serialize the submission of later jobs.
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto r = chosen[i];
+                RankBinding bind(device, r);
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[r].stream));
+                CUDA_CHECK(ninfer::wait_for_stream(device.rank(r).transfer_stream));
+                CUDA_CHECK(cudaMemcpy(outputs.data() + i * count * h, results[i].data,
+                                      results[i].bytes(), cudaMemcpyDeviceToHost));
+            }
+        }
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
+        std::fprintf(stderr, "VISION_WAVE workers=%zu tokens_per_item=%zu host_bytes=%zu ms=%.3f\n",
+                     items.size(), count, items.size() * count * h * 2, ms);
+        // Qualification only. Use the normal rank-0 encoder and the existing
+        // handoff scratch, comparing in fixed-size host chunks. Never publish
+        // a mismatching candidate; return the complete serial reference.
+        const auto* mode = std::getenv("NINFER_VIDEO_WAVE");
+        if (mode && std::string_view(mode) == "verify") {
+            RankBinding bind(device, 0);
+            std::array<std::uint16_t, 8192> reference{};
+            std::size_t changed = 0, nonfinite = 0;
+            double serial_ms = 0, ss = 0, norm = 0, max_abs = 0;
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto baseline = std::chrono::steady_clock::now();
+                uploaded += encode_streamed(items[i], vision_embeddings.p);
+                serial_ms += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - baseline)
+                                 .count();
+                auto candidate = outputs.subspan(i * count * h, count * h);
+                for (std::size_t offset = 0; offset < candidate.size();) {
+                    const auto n = std::min(reference.size(), candidate.size() - offset);
+                    CUDA_CHECK(
+                        cudaMemcpy(reference.data(),
+                                   static_cast<const std::byte*>(vision_embeddings.p) + offset * 2,
+                                   n * 2, cudaMemcpyDeviceToHost));
+                    for (std::size_t j = 0; j < n; ++j) {
+                        auto& value    = candidate[offset + j];
+                        const auto ref = reference[j];
+                        changed += value != ref;
+                        const float a = std::bit_cast<float>(std::uint32_t(value) << 16);
+                        const float b = std::bit_cast<float>(std::uint32_t(ref) << 16);
+                        value         = ref;
+                        if (!std::isfinite(a) || !std::isfinite(b)) {
+                            ++nonfinite;
+                            continue;
+                        }
+                        const double delta = double(a) - b;
+                        ss += delta * delta;
+                        norm += double(b) * b;
+                        max_abs = std::max(max_abs, std::abs(delta));
+                    }
+                    offset += n;
+                }
+            }
+            std::fprintf(
+                stderr,
+                "VISION_WAVE_VERIFY workers=%zu tokens_per_item=%zu wave_ms=%.3f serial_ms=%.3f "
+                "changed=%zu elements=%zu relative_l2=%.9g max_abs=%.9g nonfinite=%zu\n",
+                items.size(), count, ms, serial_ms, changed, outputs.size(),
+                std::sqrt(ss / std::max(norm, 1e-30)), max_abs, nonfinite);
+        }
+        return uploaded;
+    }
+
     MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
                          runtime::VisionEmbeddingCache* cache) {
@@ -3425,7 +3894,7 @@ struct Executor::Impl {
             const auto& scatter = control.scatter_indices;
             if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
             if (column + control.merged_count > options.vision_max_merged_tokens) {
-                if (round.encoded == 0 && round.cached == 0) {
+                if (round.encoded == 0 && round.cached == 0 && round.wave == 0) {
                     throw std::invalid_argument("a media item exceeds the Vision merged-token "
                                                 "limit (--vision-max-merged)");
                 }
@@ -3435,12 +3904,22 @@ struct Executor::Impl {
                 break;
             }
             void* const into = static_cast<std::byte*>(vision_embeddings.p) + column * h * 2;
+            if (!item.encoded.empty() && cache) {
+                throw std::invalid_argument("Vision wave cannot use the serial embedding cache");
+            }
             const auto key = cache ? qwen3_5::vision_embedding_key(
                 encoder, item.patches, control, h) : runtime::VisionEmbeddingKey{};
             const auto hit = cache && key.elements() ? cache->lookup(key)
                 : runtime::VisionEmbeddingLease{};
             const bool usable_hit = hit && hit.elements == key.elements();
-            if (usable_hit) {
+            if (!item.encoded.empty()) {
+                if (item.encoded.size() != control.merged_count * h) {
+                    throw std::invalid_argument("invalid request-owned Vision wave result");
+                }
+                CUDA_CHECK(cudaMemcpyAsync(into, item.encoded.data(), item.encoded.size_bytes(),
+                                           cudaMemcpyHostToDevice, ranks[0].stream));
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+            } else if (usable_hit) {
                 CUDA_CHECK(cudaMemcpyAsync(into, hit.span().data(), hit.span().size_bytes(),
                                            cudaMemcpyHostToDevice, ranks[0].stream));
                 // Keep the charged lease alive until the transfer has completed.
@@ -3454,7 +3933,9 @@ struct Executor::Impl {
                                            cudaMemcpyDeviceToDevice, ranks[0].stream));
             } else {
                 const auto start = std::chrono::steady_clock::now();
-                round.streamed_bytes += encode_streamed(item, into);
+                // Never capture a partitioned result under the serial cache identity.
+                round.streamed_bytes +=
+                    cache ? encode_streamed(item, into) : encode_streamed_parallel(item, into);
                 round.streamed_seconds +=
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             }
@@ -3473,7 +3954,9 @@ struct Executor::Impl {
                 columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
             }
             column += control.merged_count;
-            if (usable_hit) {
+            if (!item.encoded.empty()) {
+                ++round.wave;
+            } else if (usable_hit) {
                 ++round.cached;
             } else {
                 ++round.encoded;
@@ -11956,6 +12439,15 @@ MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem
                                std::int32_t rope_delta, runtime::VisionEmbeddingCache* cache) {
     impl_->settle_mtp();
     return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta, cache);
+}
+
+std::size_t Executor::media_wave_workers() const noexcept { return impl_->media_wave_workers(); }
+
+std::uint64_t Executor::encode_media_wave(std::span<const MediaItem> items,
+                                          std::span<std::uint16_t> outputs) {
+    // Match set_media: deferred draft state must settle before borrowing scratch.
+    impl_->settle_mtp();
+    return impl_->encode_media_wave(items, outputs);
 }
 
 bool Executor::vision() const noexcept { return impl_->has_vision(); }

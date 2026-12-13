@@ -1829,6 +1829,35 @@ mode is 8 Gi-pixels; encoded-media and HTTP limits stay unchanged. Images and ot
 families retain their existing preprocessing. This option changes spatial detail and token
 counts; it does not promise identical model output to checkpoint geometry.
 
+#### Experimental parallel video Vision
+
+For overlay Vision on a matching set of tensor-parallel CUDA devices, with one
+physical sequence and device-resident experts, the following process environment
+settings opt into two related execution routes. Both reuse existing rank
+workspaces and preserve the ordinary decoder handoff limit:
+
+- `NINFER_VIDEO_WAVE=1`: encode complete independent native video items from the
+  same clip across ranks, then hand them off in their original order. Lookahead
+  output is request-local, charged to the existing media live-byte account,
+  with a 64 MiB ceiling per wave.
+- `NINFER_VISION_DP=1`: partition independent temporal attention groups within
+  one video item across eligible ranks. `auto` measures feasible partitions and
+  the serial route on ordinary requests; it does not run extra encodes to
+  calibrate.
+- `NINFER_VIDEO_DETAIL=full-window`: with `--vision-adaptive-video`, permit a
+  temporal group to use the full configured merged-token window rather than
+  half. This detail choice is independent of rank count.
+
+Both execution switches also accept `verify` to compare with the canonical
+serial encoder and forward only the serial reference. The default is off.
+Unsupported geometry, insufficient workspace or an unavailable wave budget
+falls back to the existing route. Images retain their existing path. When
+`--vision-embedding-cache` is active, use the canonical encoder/cache route
+instead: parallel results must not populate a serial cache key. No SSD cache,
+persistent Vision allocation, or KV setting is introduced by this experiment.
+The GPU prototype was qualified on two matching Turing devices; other
+architectures, more ranks and concurrent physical sequences are not qualified.
+
 #### Vision embedding cache
 
 With `--vision --vision-embedding-cache`, Qwen4 and Flash-Next can reuse projected BF16 image
