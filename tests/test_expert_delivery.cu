@@ -490,6 +490,10 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
 
 int failure_control(DeviceContext& device, const std::filesystem::path& path, bool omit_wait) {
     Fixture fixture(true, path);
+    // Keep the original extents but shorten the file before opening read handles: Windows
+    // share-read handles forbid resize_file. The first service read still fails asynchronously
+    // and must release the GPU wait without publishing an incomplete expert.
+    if (!omit_wait) { std::filesystem::resize_file(fixture.paths.front(), 0); }
     ExpertDeliveryOptions options;
     options.copy_kernel = copy_kernel;
     options.pair_capacity = kPairs;
@@ -507,7 +511,6 @@ int failure_control(DeviceContext& device, const std::filesystem::path& path, bo
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
     std::fill(routes.begin(), routes.end(), 0);
     ids.copy_from_host(routes.data(), ids.bytes);
-    if (!omit_wait) { std::filesystem::resize_file(fixture.paths.front(), 0); }
     const auto call = delivery.begin(0, static_cast<const std::int32_t*>(ids.p), kPairs, device.stream);
     if (omit_wait) {
         inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(0), call.missing_ids, kPairs, 0,
