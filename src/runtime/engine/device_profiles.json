@@ -1798,7 +1798,7 @@
         "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
         "moe_dense_rows/mxfp8": [[16384, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5080-sm120", "multiprocessors": 84, "origin": "built in: RTX 5080 at 360 W, 2026-11-23; MoE vector columns at 360 W, 2026-11-24; ternary small-T 33-64 columns at 360 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 360 W, 2026-12-07",
+    {"hardware_class": "nvidia-geforce-rtx-5080-sm120", "multiprocessors": 84, "origin": "built in: RTX 5080 at 360 W, 2026-11-23; MoE vector columns at 360 W, 2026-11-24; ternary small-T 33-64 columns at 360 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 360 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 360 W, 2026-12-13",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -1968,7 +1968,19 @@
         "hyper_connection/q8_0/2560": [[3, "narrow"], [8, ""]],
         "hyper_connection/q8_0/5120": [[2, "narrow"], [4, ""], [5, "narrow"], [8, ""]],
         "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
-        "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]]
+        "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]],
+        "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[3, ""], [6, "aligned_r4"], [7, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[3, ""], [4, "static_k"], [7, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x6144": [[3, ""], [4, "static_k"], [5, "aligned_r4"], [6, "static_k"], [7, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[5, ""], [6, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "aligned_r2"], [5, "aligned_r4"], [8, "static_k"]],
+        "moe_route/bf16/2048": [[3, ""], [4, "two_columns"], [8, ""]],
+        "moe_route/bf16/2560": [[4, "two_columns"], [7, ""], [8, "two_columns"]],
+        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5090-d-v2-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 D v2 at 575 W, 2026-10-16",
      "routes": {
