@@ -34,12 +34,16 @@ struct PreparedMediaPayload {
     // Exact row-major BF16 input consumed by the Vision patch projection.
     std::unique_ptr<std::uint16_t[]> patches;
     std::size_t patch_elements = 0;
+    // A read-only native execution slice owns its cache allocation through this reference.
+    std::shared_ptr<const PreparedMediaPayload> backing;
+    std::size_t backing_offset = 0;
 
     [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
         return {patches.get(), patch_elements};
     }
 
     [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
+        if (backing) { return backing->span().subspan(backing_offset, patch_elements); }
         return {patches.get(), patch_elements};
     }
 };

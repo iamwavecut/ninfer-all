@@ -1825,6 +1825,7 @@ int main() {
                                         "--value-aware-demote",
                                         "--vision",
                                         "--vision-cpu",
+                                        "--vision-adaptive-video",
                                         "--vision-max-merged",
                                         "--vision-offload",
                                         "--vision-residency",
@@ -2012,6 +2013,10 @@ int main() {
                    "--vision-max-merged", "12288"});
         failures += check(overlay.vision_residency == ninfer::VisionResidency::Overlay,
                           "--vision-residency overlay did not select overlay residency");
+        const auto adaptive =
+            parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-adaptive-video"});
+        failures += check(adaptive.vision_adaptive_video && !overlay.vision_adaptive_video,
+                          "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
                           "--vision-max-merged did not set the merged-token budget");
         const ServeOptions resident = parse({"ninfer-serve", "model.ninfer", "--vision"});
