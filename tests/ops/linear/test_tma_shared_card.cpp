@@ -16,6 +16,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_tier.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -147,6 +148,15 @@ int run_pair(const Share& share, const Share& partner) {
 int main() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
+#if defined(NINFER_SM8X_COMPAT) && !(defined(NINFER_SM120_FP8) && defined(NINFER_SM120_NVFP4))
+    std::cout << "SKIP: this build has no FP8/NVFP4 TMA routes\n";
+    return 77;
+#endif
+    // A build of several architectures refuses the TMA routes on a card without the 120a code.
+    if (ninfer::ops::kBuildTiers > 1 && !ninfer::ops::current_device_blackwell()) {
+        std::cout << "SKIP: the FP8/NVFP4 TMA routes run on sm_120a GPUs only\n";
         return 77;
     }
     try {
