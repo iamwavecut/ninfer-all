@@ -4,6 +4,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/fast_decode_exchange.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
 #include "core/pinned_memory.h"
@@ -375,6 +376,10 @@ struct Executor::Impl {
     std::vector<ExpertPeer> expert_peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     DeviceBuffer expert_pack; // a call's packed input, on rank 0
+    std::unique_ptr<FastDecodeExchange> fast_exchange;
+    bool fast_ep_enabled         = false;
+    bool fast_decode_active      = false;
+    std::uint32_t fast_peer_mask = 0;
     // The head divided over the ranks for calls of up to kMaxVectorColumns logit columns; every
     // rank holds a range of its rows in proportion to its copy bandwidth.
     std::unique_ptr<models::DividedHead> divided_head;
@@ -544,6 +549,9 @@ struct Executor::Impl {
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
+        if (const char* env = std::getenv("NINFER_FAST_EP")) {
+            fast_ep_enabled = (std::strcmp(env, "1") == 0);
+        }
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
@@ -1693,6 +1701,17 @@ struct Executor::Impl {
         const std::size_t part = std::size_t(t) * hidden * 8;
         expert_pack            = DeviceBuffer(input);
         expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
+        bool staged = fast_ep_enabled && device.size() >= 2 &&
+                      device.size() <= FastDecodeExchange::kMaxRanks;
+        for (std::size_t r = 1; staged && r < device.size(); ++r) {
+            staged = device.rank(0).device != device.rank(r).device &&
+                     !device.peer_access(0, r) && !device.peer_access(r, 0);
+        }
+        if (staged) {
+            fast_exchange = std::make_unique<FastDecodeExchange>(
+                device, round_up(expert_input(gguf::kMaxVectorColumns).bytes, kAlign),
+                std::size_t(gguf::kMaxVectorColumns) * std::size_t(hidden));
+        }
         expert_peers.resize(device.size());
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
@@ -2001,7 +2020,7 @@ struct Executor::Impl {
 
     ~Impl() {
         settle_ahead(); // the reader's threads write no more into the pinned sets
-        if (delivery || growing) { ninfer::wait_for_stream(stream); }
+        if (delivery || growing || fast_exchange) { ninfer::wait_for_stream(stream); }
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             if (expert_peers[r].stream == nullptr) { continue; }
             RankBinding bind(device, r);
@@ -3218,37 +3237,59 @@ struct Executor::Impl {
         const std::size_t pairs  = std::size_t(t) * p.top_k;
         const std::size_t part   = std::size_t(t) * hidden * 8;
         const ExpertInput layout = expert_input(t);
-        auto* pack               = static_cast<std::byte*>(expert_pack.p);
-        CUDA_CHECK(cudaMemcpyAsync(pack, t <= gguf::kMaxVectorColumns ? xq : xb, layout.activation,
-                                   cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(pack + layout.scale, scale, std::size_t(t) * 4,
-                                   cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(pack + layout.ids, ids, pairs * 4, cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(pack + layout.weights, weights, pairs * 4,
-                                   cudaMemcpyDeviceToDevice, stream));
-        const std::size_t slot = expert_exchange->send(pack, layout.bytes, stream);
+        const bool mapped = fast_decode_active && vector_call(p, t) && t <= gguf::kMaxVectorColumns;
+        const std::array<FastDecodeExchange::DownPiece, 4> pieces{{
+            {t <= gguf::kMaxVectorColumns ? xq : xb, 0, layout.activation},
+            {scale, layout.scale, std::size_t(t) * 4},
+            {ids, layout.ids, pairs * 4},
+            {weights, layout.weights, pairs * 4},
+        }};
+        std::size_t slot = 0;
+        if (mapped) {
+            fast_exchange->send_down(pieces, fast_peer_mask, stream);
+        } else {
+            auto* pack = static_cast<std::byte*>(expert_pack.p);
+            for (const auto& piece : pieces) {
+                CUDA_CHECK(cudaMemcpyAsync(pack + piece.dst_offset, piece.src, piece.bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            slot = expert_exchange->send(pack, layout.bytes, stream);
+        }
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
             ExpertPeer& peer = expert_peers[r];
-            auto* input      = static_cast<std::byte*>(
-                expert_exchange->receive(r, layout.bytes, slot, peer.stream));
+            auto* input = static_cast<std::byte*>(mapped
+                ? fast_exchange->recv_down(r, layout.bytes, peer.stream)
+                : expert_exchange->receive(r, layout.bytes, slot, peer.stream));
+            auto* fixed_part = static_cast<unsigned long long*>(expert_exchange->part(r));
             expert_part(p, *peer.delivery, expert_ranges[r], input,
                         reinterpret_cast<const __nv_bfloat16*>(input),
                         reinterpret_cast<const float*>(input + layout.scale),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
                         reinterpret_cast<const float*>(input + layout.weights), t,
-                        static_cast<unsigned long long*>(expert_exchange->part(r)), *peer.workspace,
-                        peer.stream);
-            expert_exchange->reply(r, part, slot, peer.stream);
+                        fixed_part, *peer.workspace, peer.stream);
+            if (mapped) {
+                fast_exchange->reply_fixed(r, fixed_part, std::size_t(t) * hidden, peer.stream);
+            } else {
+                expert_exchange->reply(r, part, slot, peer.stream);
+            }
         }
         auto* fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
         expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t, fixed,
                     *workspace, stream);
         shared(t <= gguf::kMaxVectorColumns ? xq : nullptr);
         std::vector<const unsigned long long*> parts;
-        for (void* received : expert_exchange->collect(part, slot, stream)) {
-            parts.push_back(static_cast<const unsigned long long*>(received));
+        if (mapped) {
+            FastDecodeExchange::Destinations dst;
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                dst.parts[r] = static_cast<unsigned long long*>(expert_exchange->received(r));
+                parts.push_back(dst.parts[r]);
+            }
+            fast_exchange->collect_fixed(dst, std::size_t(t) * hidden, fast_peer_mask, stream);
+        } else {
+            for (void* received : expert_exchange->collect(part, slot, stream)) {
+                parts.push_back(static_cast<const unsigned long long*>(received));
+            }
         }
         gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
                               stream);
@@ -3709,6 +3750,41 @@ struct Executor::Impl {
         // A DSpine drafter's taps: a prompt call's rows it keeps, a decode or verification pass's
         // every row.
         const int spine_row = !spine ? t : s.chunk ? s.spine_row : 0;
+        std::array<cudaStream_t, FastDecodeExchange::kMaxRanks> fast_streams{};
+        std::uint32_t active_mask = 0;
+        if (fast_exchange && !s.chunk && !s.kv_only && s.decoder_row == 0 &&
+            t <= gguf::kMaxVectorColumns && !expert_ranges.empty()) {
+            fast_streams[0] = stream;
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                fast_streams[r] = expert_peers[r].stream;
+                active_mask |= (1U << r);
+            }
+        }
+
+        struct FastPassGuard {
+            Impl& impl;
+            std::span<const cudaStream_t> streams;
+            std::uint32_t mask = 0;
+            bool active        = false;
+
+            ~FastPassGuard() {
+                if (active) {
+                    impl.fast_exchange->cancel();
+                    impl.fast_decode_active = false;
+                    impl.fast_peer_mask     = 0;
+                }
+            }
+        } fast_guard{
+            *this,
+            std::span<const cudaStream_t>(fast_streams.data(), fast_exchange ? device.size() : 0),
+            active_mask, active_mask != 0};
+
+        if (fast_exchange) { fast_exchange->check(); }
+        if (fast_guard.active) {
+            fast_decode_active = true;
+            fast_peer_mask     = active_mask;
+            fast_exchange->begin_pass(stream, fast_guard.streams, active_mask);
+        }
         const LoopPlanes planes =
             loop_planes(loops() ? alloc<float>(std::size_t(t) * loop_row_floats()) : nullptr,
                         std::size_t(t));
@@ -3755,6 +3831,12 @@ struct Executor::Impl {
                                       s.chunk ? chunk_lanes(s.sequence, part.t)
                                               : row_lanes(s.row + r, part.t)};
             loop_exit(visit, hr, part.t, rows, std::span(&segment, 1));
+        }
+        if (fast_guard.active) {
+            fast_exchange->end_pass(stream, fast_guard.streams, fast_guard.mask);
+            fast_decode_active = false;
+            fast_peer_mask     = 0;
+            fast_guard.active  = false;
         }
         image_mask = images;
         if (!s.kv_only) {
@@ -4321,6 +4403,7 @@ struct Executor::Impl {
             entry.definition.capture(stream, [&] { body(); });
             entry.executable.instantiate(entry.definition);
         }
+        if (fast_exchange) { fast_exchange->check(); }
         entry.executable.launch(stream);
     }
 
@@ -4826,6 +4909,7 @@ void Executor::warm_up() {
 }
 
 void Executor::check_experts() const {
+    if (impl_->fast_exchange) { impl_->fast_exchange->check(); }
     if (impl_->delivery) { impl_->delivery->check(); }
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
         impl_->expert_peers[r].delivery->check();

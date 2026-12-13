@@ -115,6 +115,12 @@ device, which also holds the model, serves fewer experts, so that every device's
 same time over its bus; [expert
 parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)).
 
+For a transport A/B, `NINFER_FAST_EP=1` selects mapped host memory for eligible vector
+decode and verification calls (up to eight rows) when all rank-zero links use host staging
+in both directions. It broadcasts the packed input and gathers the same 64-bit fixed-point
+parts for the existing reduction. The default, prompt chunks and mixed peer topologies
+keep `StageLink`. See the [transport benchmark](../bench/README.md#deepseek-v41-exchange).
+
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
 `gguf_moe_matrix/<format>`, [device profiles](device-profiles.md#what-is-calibrated)) at every
 column tile, 16 to 128 columns, for the Q8_0 and Q5_K dense projections and for IQ1_M expert banks

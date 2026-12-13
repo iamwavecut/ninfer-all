@@ -35,6 +35,7 @@ target_link_libraries(ninfer_core_device PRIVATE ${CMAKE_DL_LIBS})
 add_library(ninfer_core STATIC
   arena.cu
   expert_parallel.cpp
+  fast_decode_exchange.cu
   graph_branch.cpp
   stage_link.cu
   tensor_split.cpp
