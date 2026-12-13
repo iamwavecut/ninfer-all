@@ -142,8 +142,6 @@ struct ExecutorOptions {
 struct MediaItem {
     std::span<const std::uint16_t> patches;
     const qwen3_5::VisionItemControl* control = nullptr;
-    // Optional request-owned BF16 result of a completed Vision wave.
-    std::span<const std::uint16_t> encoded;
 };
 
 // One media round covers both encoded and cached items. Only an encoder miss
@@ -151,7 +149,6 @@ struct MediaItem {
 struct MediaRound {
     std::size_t encoded = 0;
     std::size_t cached = 0;
-    std::size_t wave             = 0;
     std::uint32_t ready = 0;
     std::uint64_t streamed_bytes = 0;
     double streamed_seconds = 0.0;
@@ -401,10 +398,6 @@ public:
     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                          std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
                          runtime::VisionEmbeddingCache* cache = nullptr);
-    // Bounded lookahead into existing rank arenas; zero means serial fallback.
-    [[nodiscard]] std::size_t media_wave_workers() const noexcept;
-    std::uint64_t encode_media_wave(std::span<const MediaItem> items,
-                                    std::span<std::uint16_t> outputs);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an

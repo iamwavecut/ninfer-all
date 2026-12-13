@@ -1829,34 +1829,28 @@ mode is 8 Gi-pixels; encoded-media and HTTP limits stay unchanged. Images and ot
 families retain their existing preprocessing. This option changes spatial detail and token
 counts; it does not promise identical model output to checkpoint geometry.
 
-#### Experimental parallel video Vision
+#### Experimental temporal Vision DP-N
 
-For overlay Vision on a matching set of tensor-parallel CUDA devices, with one
-physical sequence and device-resident experts, the following process environment
-settings opt into two related execution routes. Both reuse existing rank
-workspaces and preserve the ordinary decoder handoff limit:
+With overlay Vision on matching tensor-parallel CUDA devices, one physical
+sequence and device-resident experts, `NINFER_VISION_DP=1` partitions the
+independent temporal attention groups of one video item across eligible ranks.
+`auto` measures feasible partitions and the serial route on ordinary requests;
+it does not repeat encodes for calibration. `verify` compares the parallel
+embeddings with the canonical serial encoder and forwards only the serial
+reference. The default is off.
 
-- `NINFER_VIDEO_WAVE=1`: encode complete independent native video items from the
-  same clip across ranks, then hand them off in their original order. Lookahead
-  output is request-local, charged to the existing media live-byte account,
-  with a 64 MiB ceiling per wave.
-- `NINFER_VISION_DP=1`: partition independent temporal attention groups within
-  one video item across eligible ranks. `auto` measures feasible partitions and
-  the serial route on ordinary requests; it does not run extra encodes to
-  calibrate.
-- `NINFER_VIDEO_DETAIL=full-window`: with `--vision-adaptive-video`, permit a
-  temporal group to use the full configured merged-token window rather than
-  half. This detail choice is independent of rank count.
+The planner respects each idle rank's existing workspace capacity and requires
+distinct physical devices and direct peer gather. It preserves the native
+temporal order, original geometry, merged-token handoff limit and text/KV
+configuration. If the partition is infeasible, the ordinary encoder runs.
+Images retain their original path. With the upstream embedding cache enabled,
+the canonical serial encoder/cache path takes precedence. No extra permanent
+VRAM, independent-item lookahead or persistent cache is introduced.
 
-Both execution switches also accept `verify` to compare with the canonical
-serial encoder and forward only the serial reference. The default is off.
-Unsupported geometry, insufficient workspace or an unavailable wave budget
-falls back to the existing route. Images retain their existing path. When
-`--vision-embedding-cache` is active, use the canonical encoder/cache route
-instead: parallel results must not populate a serial cache key. No SSD cache,
-persistent Vision allocation, or KV setting is introduced by this experiment.
-The GPU prototype was qualified on two matching Turing devices; other
-architectures, more ranks and concurrent physical sequences are not qualified.
+The historical prototype was GPU-tested on two matching Turing devices;
+one-to-eight-rank planner coverage is CPU-only. More than two physical GPUs,
+heterogeneous GPUs, concurrent sequences and cancellation recovery on this
+standalone route still require GPU qualification.
 
 #### Vision embedding cache
 

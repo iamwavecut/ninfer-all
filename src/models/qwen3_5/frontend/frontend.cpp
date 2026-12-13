@@ -32,7 +32,6 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <fstream>
 #include <memory>
@@ -1140,10 +1139,7 @@ public:
             video_batch_tokens = options.vision_max_merged_tokens == 0
                                      ? static_cast<std::uint32_t>(kMaximumVisionItemTokens)
                                      : options.vision_max_merged_tokens;
-            const char* detail           = std::getenv("NINFER_VIDEO_DETAIL");
-            processor.video_group_tokens = detail && std::string_view(detail) == "full-window"
-                                               ? video_batch_tokens
-                                               : std::max<std::uint32_t>(1, video_batch_tokens / 2);
+            processor.video_group_tokens = std::max<std::uint32_t>(1, video_batch_tokens / 2);
             // Bound source work separately from retained frames (each is resized immediately).
             processor.max_decoded_video_pixels = 8ULL << 30;
         }
@@ -1887,12 +1883,6 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 
 runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept {
     return impl_ ? impl_->media_cache.get() : nullptr;
-}
-
-std::shared_ptr<PreparedMediaPayload>
-Frontend::try_allocate_vision_output(std::size_t elements) const {
-    if (!impl_ || !impl_->media_cache) { return {}; }
-    return impl_->media_cache->try_allocate_payload(elements);
 }
 
 MediaCacheSummary Frontend::media_cache_summary() const {
