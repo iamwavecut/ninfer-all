@@ -88,6 +88,7 @@ struct TextWeights {
 
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_host_bytes;
     std::vector<double> expert_split;

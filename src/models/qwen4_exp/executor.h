@@ -74,6 +74,7 @@ struct ExecutorOptions {
     static constexpr std::uint64_t kAutoExpertCache = ~std::uint64_t{0};
     std::uint64_t expert_cache_bytes                = kAutoExpertCache;
     HybridExpertOptions hybrid_experts;
+    std::int32_t normalization_top = 0; // token-alpha denominator, zero uses the selected count
     // Decode steps (one token), verifications of up to eight tokens (and a context lookup's widest
     // round past fifteen drafts) and draft chains of a single sequence of device- and host-resident
     // experts replay CUDA Graphs, a graph per segment of consecutive layers on one device, which

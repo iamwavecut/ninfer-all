@@ -130,6 +130,7 @@ std::string usage_text() {
            "       [--expert-placement contiguous|hot]\n"
            "       [--tensor-parallel-transport auto|host|peer-read|peer-write]\n"
            "       [--tensor-parallel-prompt-partials fp32|bf16|int8]\n"
+           "       [--experts-per-token N [--expert-token-alpha]] (experimental, 1..16)\n"
            "       [--expert-residency device|host|disk] [--expert-cache-mib N|auto]\n"
            "       [--expert-dma-share F] [--expert-cpu-threads N] [--expert-cache-adaptive]\n"
            "       [--expert-misses staged|mapped] [--expert-tail-skip N]\n"

@@ -205,6 +205,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                     "(convert with --components text,vision)");
     }
     models::gemma4::LoadOptions load{.artifact  = options.artifact_path,
+                                     .experts_per_token = hybrid.experts_per_token,
                                      .assistant = mtp,
                                      .vision    = vision,
                                      .experts   = options.expert_residency,

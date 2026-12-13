@@ -473,6 +473,9 @@ struct ModelSuspendOptions {
 // (Flash-Next, Gemma 4, Flint) and Qwen3.5/3.6 MoE experts the GPU's results bit for bit, for
 // Flash-Next native banks different numerical results (and concurrency one).
 struct HybridExpertOptions {
+    // Experimental routing override for all placements, including device-only models.
+    std::optional<std::uint32_t> experts_per_token;
+    bool token_alpha = false; // Qwen MoE: normalize by the trained choices' mass
     // Host or disk experts: the share 0..1 of a decode or verification call's missing experts the
     // GPU copies; the CPU computes the rest. Unset (default): where the CPU's products are the
     // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
@@ -483,7 +486,7 @@ struct HybridExpertOptions {
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;
     // GGUF host experts with staged misses: 1..9 leaves out of a decode or verification call each
-    // uncached expert that all its tokens rank past this many places of their top ten, without
+    // uncached expert that all its tokens rank past this many places in their selection, without
     // giving its router weight to the others (lossy); 0 (default) serves every miss.
     std::uint32_t tail_skip_rank = 0;
     // Host and disk experts: 0..1 added to the routing score of each expert the device holds (its

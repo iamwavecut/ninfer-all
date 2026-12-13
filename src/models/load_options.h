@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -31,6 +32,8 @@ struct LoadOptions {
     // Host as Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     ExpertResidency expert_residency = ExpertResidency::Device;
+    std::optional<std::uint32_t> experts_per_token;
+    bool expert_token_alpha = false;
     // Execution selection carried with the instance: admit the integer small-T gate_up route at
     // verify widths (see execution::DenseParameters::verify_gate_up_policy).
     bool mlp_a8_decode = false;
@@ -180,6 +183,8 @@ struct LoadOptions {
             .mtp_experts_q4 = options.mtp_experts_q4,
             .embedding_residency = options.embedding_residency,
             .expert_residency = options.expert_residency,
+            .experts_per_token = options.hybrid_experts.experts_per_token,
+            .expert_token_alpha = options.hybrid_experts.token_alpha,
             .mlp_a8_decode  = options.mlp_a8_decode,
             .prefill_a8     = options.prefill_a8,
             .nvfp4_w4a8_int = options.nvfp4_w4a8_int,

@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/qwen4_exp/expert_misses.h"
 
 #include "core/cpu_spin_pool.h"
@@ -44,9 +45,7 @@
 namespace ninfer::models::qwen4_exp {
 namespace {
 
-// Buffers hold the widest geometry, Qwen3.8-Flash-Next's ten routes a token and 2560 values;
-// each layer runs its own (MissLayer::top, the projections' shapes).
-constexpr int kMaxTop         = 10;
+// Buffers hold the largest MissLayer::top across layers and the widest hidden state.
 constexpr int kMaxHidden      = 2560;
 constexpr int kMaxExperts     = 512;
 constexpr int kSplitThreads   = kMaxExperts / 2; // two expert flags a thread
@@ -83,8 +82,8 @@ __device__ __forceinline__ bool in_ranges(std::uintptr_t at, const std::uintptr_
 
 // Splits a call's pairs: a pair whose expert's gate entry lies in the layer's cached storage stays
 // in `cached` (else -1); every other expert is listed once in `missing`. With `keep_ranks` above
-// zero, an uncached expert that every token of the call ranks at or past that position of its top
-// ten is left out instead: its pairs add nothing and the others keep their router weights. The
+// zero, an uncached expert that every token of the call ranks at or past that position
+// is left out instead: its pairs add nothing and the others keep their router weights. The
 // pairs (and, for the CPU, the input: `m_vectors` 16-byte words) reach the host and need[1] counts
 // the missing experts; with `post` and missing experts the request is posted too (need[0], else 0).
 __global__ void __launch_bounds__(kSplitThreads)
@@ -395,10 +394,10 @@ struct ExpertMisses::Impl {
         if (options.token_capacity == 0 || options.token_capacity > (1U << 16) || layers.empty() ||
             !std::isfinite(options.cpu_share) || options.cpu_share < 0 ||
             options.cpu_share > 1 || (options.cpu_balance && options.cpu_share != 0) ||
-            options.tail_skip_rank >= std::uint32_t(kMaxTop)) {
+            options.tail_skip_rank >= std::uint32_t(kMaxExpertsPerToken)) {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
-        pair_capacity = options.token_capacity * kMaxTop;
+        std::uint32_t max_top = 0;
         copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true, options.read_ahead));
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         kernel_tokens = !copy_kernel ? 0
@@ -424,7 +423,7 @@ struct ExpertMisses::Impl {
                     most_runs     = std::max(most_runs, location.runs.size());
                 }
             }
-            if (layer.rank >= ranks.size() || layer.top == 0 || layer.top > std::uint32_t(kMaxTop) ||
+            if (layer.rank >= ranks.size() || layer.top == 0 || layer.top > std::uint32_t(kMaxExpertsPerToken) ||
                 options.tail_skip_rank >= layer.top || layer.experts < layer.top ||
                 layer.experts > kMaxExperts || !layer.gate_table ||
                 layer.projections[2].rows > kMaxHidden) {
@@ -435,6 +434,7 @@ struct ExpertMisses::Impl {
             largest                = std::max(largest, bytes + kTail);
             largest_file           = std::max(largest_file, bytes);
             widest                 = std::max<std::uint64_t>(widest, layer.experts);
+            max_top = std::max(max_top, layer.top);
             disk    = disk || !layer.projections[0].located.empty();
             ranks[layer.rank].used = true;
             if (layer.admit && (cache == nullptr || !layer.projections[0].located.empty())) {
@@ -466,7 +466,7 @@ struct ExpertMisses::Impl {
         // and a wide round's, which fills at most a device staging half.
         if (disk) {
             const std::uint64_t narrow_experts =
-                std::min<std::uint64_t>(std::uint64_t(narrow_tokens) * kMaxTop, widest);
+                std::min<std::uint64_t>(std::uint64_t(narrow_tokens) * max_top, widest);
             file_half_bytes = std::max(half_bytes, narrow_experts * largest_file);
             file_half_bytes = (file_half_bytes + kAlign - 1) / kAlign * kAlign;
         }
@@ -476,8 +476,9 @@ struct ExpertMisses::Impl {
         max_rounds = options.token_capacity > kNarrowMissTokens
                          ? std::uint32_t((kMaxExperts + per_round - 1) / per_round)
                          : 0;
-        const std::size_t narrow_pairs = std::size_t(narrow_tokens) * kMaxTop;
-        const std::size_t cpu_pairs    = std::size_t(cpu_tokens) * kMaxTop;
+        pair_capacity = options.token_capacity * max_top;
+        const std::size_t narrow_pairs = std::size_t(narrow_tokens) * max_top;
+        const std::size_t cpu_pairs    = std::size_t(cpu_tokens) * max_top;
         // The CPU's input and products of the widest call it shares: hidden columns, or a latent
         // layer's pair inputs and its products `latent_width` long.
         std::size_t input_bytes = std::size_t(cpu_tokens) * kMaxHidden * 2;

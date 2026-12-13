@@ -659,6 +659,7 @@ struct MoePlan {
     // ExecutorOptions::nvfp4_tc for experts that are all in the layer's device banks: a host or
     // disk placement keeps the integer products its CPU share reproduces.
     bool nvfp4_tc       = false;
+    std::int32_t top = 0;
     std::int32_t hidden = 2560;  // TextConfig::hidden_size: 2560 or 2048
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
@@ -680,6 +681,7 @@ struct MoePlan {
              {&out.gate, &out.up, &out.down, &out.shared_gate, &out.shared_up, &out.shared_down}) {
             table->a4 = nvfp4_a4;
         }
+        out.top = top;
         out.tensor_core = nvfp4_tc;
         return out;
     }
@@ -1421,7 +1423,7 @@ struct Executor::Impl {
     // the cache lacks as a verification does, instead of taking the slot pool back from the cache
     // and copying every routed expert the cache lacks into it.
     std::uint32_t prompt_miss_tokens = 0;
-    // Each expert layer's routes of the current pass, [layer][10 * prefill_chunk] in one block per
+    // Each expert layer's routes of the current pass, [layer][K * prefill_chunk] in one block per
     // rank (a stage's layers are consecutive), so one copy brings a rank's text layers home.
     std::vector<DeviceBuffer> route_blocks; // by rank
     std::vector<void*> route_records;       // by expert layer
@@ -2625,6 +2627,7 @@ struct Executor::Impl {
         plan.moe.router = direct(model, lw.moe.router, {h, static_cast<std::int32_t>(experts)});
         plan.moe.shared_gate = direct(model, lw.moe.shared_score, {h});
         plan.moe.iq1m_matrix = options.iq1m_matrix;
+        plan.moe.top         = static_cast<std::int32_t>(config.num_experts_per_tok);
         plan.moe.hidden      = static_cast<std::int32_t>(config.hidden_size);
         plan.moe.nvfp4_a4    = options.nvfp4_a4;
         if (lw.moe.expert_scales) {
@@ -2816,17 +2819,18 @@ struct Executor::Impl {
             static_cast<std::int32_t>(config.hc_lowrank), t);
         const auto hidden    = static_cast<std::int32_t>(config.hidden_size);
         const auto experts   = static_cast<std::int32_t>(config.num_experts);
+        const auto top       = static_cast<std::int32_t>(config.num_experts_per_tok);
         if (!config.dense()) {
             bytes = std::max({bytes,
                               ops::moe_experts_gguf_workspace_bytes(hidden, experts, t,
-                                                                    config.expert_output_scales),
+                                                                    config.expert_output_scales, top),
                               ops::moe_route_workspace_bytes(t, experts)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
                 bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
-                                                                  config.expert_output_scales) +
+                                                                  config.expert_output_scales, top) +
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -2845,7 +2849,7 @@ struct Executor::Impl {
                 bytes = std::max(
                     {bytes, ops::moe_route_workspace_bytes(t, drafted),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
-                     ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t) +
+                     ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t, false, top) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
                               256)});
             }
@@ -2877,7 +2881,7 @@ struct Executor::Impl {
             const LayerPlan& plan = *layer;
             if (plan.dense) { bytes = std::max(bytes, dense_workspace(*plan.dense, t)); }
             if (plan.moe.native) {
-                bytes = std::max(bytes, ops::moe_experts_native_workspace_bytes(t));
+                bytes = std::max(bytes, ops::moe_experts_native_workspace_bytes(t, top));
             }
             if (plan.moe.latent) {
                 // The staged misses take a whole chunk; a single call, a span group's included,
@@ -2886,13 +2890,13 @@ struct Executor::Impl {
                     std::min(static_cast<std::int32_t>(chunks) * t, ops::kGgufLatentSliceTokens);
                 const auto& latent       = *plan.moe.latent;
                 bytes = std::max({bytes,
-                                  ops::moe_latent_gguf_workspace_bytes(t, latent.width, latent.groups),
+                                  ops::moe_latent_gguf_workspace_bytes(t, latent.width, latent.groups, top),
                                   ops::moe_latent_gguf_workspace_bytes(call, latent.width,
-                                                                       latent.groups)});
+                                                                       latent.groups, top)});
                 if (tensor()) {
                     // A rank's groups' fixed-point part, held beside the part's own workspace.
                     bytes = std::max(bytes, ops::moe_latent_gguf_workspace_bytes(t, latent.width,
-                                                                                 latent.groups) +
+                                                                                 latent.groups, top) +
                                                 round_up(std::uint64_t(config.hidden_size) * t * 8));
                 }
             }
@@ -6514,7 +6518,7 @@ struct Executor::Impl {
         const auto update = route_update(plan, mixed, *rank.workspace, rank.stream);
         ops::moe_route(mixed, plan.moe.router, plan.moe.shared_gate, *rank.workspace, ids, weights,
                        shared, rank.stream, route_done(rank), held, update ? &*update : nullptr,
-                       early);
+                       early, options.normalization_top);
     }
 
     // Routes the `t` tokens in the rank's mixed plane: their experts into the call's route record,
@@ -6742,7 +6746,7 @@ struct Executor::Impl {
                 // As over device banks: the cached experts' slots while the missing experts
                 // cross the bus, then each round of them, and the CPU's products of the few-pair
                 // experts it took (stage_wide).
-                const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s);
+                const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
@@ -6768,7 +6772,7 @@ struct Executor::Impl {
                                                     call.products, call.pairs, call.count, y, s);
                 return;
             }
-            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s);
+            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
             misses->await(layer, s);
@@ -8227,7 +8231,8 @@ struct Executor::Impl {
         return gguf_experts() ? ops::moe_experts_gguf_workspace_bytes(
                                     static_cast<std::int32_t>(config.hidden_size),
                                     static_cast<std::int32_t>(config.num_experts),
-                                    static_cast<std::int32_t>(tokens), config.expert_output_scales)
+                                    static_cast<std::int32_t>(tokens), config.expert_output_scales,
+                                    static_cast<std::int32_t>(config.num_experts_per_tok))
                               : 0;
     }
 

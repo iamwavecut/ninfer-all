@@ -162,6 +162,9 @@ in Q5_K, IQ4_XS, Q6_K or Q8_0, block by block as the GGUF chose them.
 
 ## Running
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 # A chat server for four concurrent requests over 64K-token contexts.
 ninfer-serve models/flint-UD-Q4_K_XL-ninfer-v3.ninfer --model-id flint \

@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include "core/device_launch.h"
@@ -26,6 +27,7 @@ struct RouteGroups {
     int* pairs = nullptr;
     int2* tiles = nullptr;
     int capacity = 0;
+    int top = 0;
 };
 
 __global__ void count_routes(const int* ids, int count, int* counts) {
@@ -230,13 +232,13 @@ void validate(const NativeExpertTable& bank) {
 
 // Qwen3.8-Flash-Next: hidden 2560, experts 640 wide, ten a token.
 namespace flash_next {
-constexpr int kHidden = 2560, kWidth = 640, kTop = 10, kSlots = kTop + 1;
+constexpr int kHidden = 2560, kWidth = 640;
 #include "ops/moe_experts/moe_experts_native_geometry.cuh"
 } // namespace flash_next
 
 // Qwen4-35B-A3B: hidden 2048, experts 512 wide, eight a token.
 namespace moe_a3b {
-constexpr int kHidden = 2048, kWidth = 512, kTop = 8, kSlots = kTop + 1;
+constexpr int kHidden = 2048, kWidth = 512;
 #include "ops/moe_experts/moe_experts_native_geometry.cuh"
 } // namespace moe_a3b
 
@@ -268,8 +270,8 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
 }
 
 // Flash-Next's geometry bounds the other's in every allocation.
-std::size_t moe_experts_native_workspace_bytes(int tokens) {
-    return flash_next::workspace_bytes(tokens);
+std::size_t moe_experts_native_workspace_bytes(int tokens, int top) {
+    return flash_next::workspace_bytes(tokens, top);
 }
 
 void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weights,

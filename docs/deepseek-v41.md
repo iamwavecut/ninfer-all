@@ -233,6 +233,9 @@ Its text and vision objects are the same bytes as with the STQ drafter; the file
 
 ## Running
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 Three artifacts are published: the model, with the STQ drafter and the vision tower, as
 [WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3),
 ISTA-DASLab's Coder build with the same drafter and tower as

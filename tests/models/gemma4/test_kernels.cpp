@@ -459,8 +459,8 @@ void row_kernels(int hidden, int tokens, bool moe, std::mt19937& rng) {
     std::cout << "ran  " << name << '\n';
 }
 
-void route(int tokens, std::mt19937& rng) {
-    constexpr int kHidden = 2816, kExperts = 128, kTopK = 8;
+void route(int tokens, std::mt19937& rng, int kTopK = 8) {
+    constexpr int kHidden = 2816, kExperts = 128;
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden),
         scale(kExperts);
@@ -1013,6 +1013,7 @@ int main() {
             row_kernels(5376, tokens, false, rng);
         }
         for (const int tokens : {1, 3, 4, 8}) { route(tokens, rng); }
+        route(8, rng, 16);
         for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
         for (const int tokens : {9, 100}) { route_prompt(tokens, rng); }
         route_nan(false, rng);

@@ -131,10 +131,20 @@ EngineOptions with_family_steering(EngineOptions options) {
     return options;
 }
 
-// A drive mirror and the direct path change how disk experts are read; a host budget, how many
-// host experts are pinned.
-EngineOptions with_expert_disk_reads(EngineOptions options) {
+// Check cross-option constraints before the model plans its expert buffers.
+EngineOptions with_expert_options(EngineOptions options) {
     const auto& hybrid = options.hybrid_experts;
+    if (hybrid.tail_skip_rank && hybrid.experts_per_token &&
+        hybrid.tail_skip_rank >= *hybrid.experts_per_token) {
+        throw std::invalid_argument("--expert-tail-skip must be less than --experts-per-token");
+    }
+    if (hybrid.token_alpha &&
+        (!hybrid.experts_per_token || hybrid.route_bias != 0 ||
+         (own_family_artifact(options.artifact_path) &&
+          !runtime::is_qwen4_exp_artifact(options.artifact_path)))) {
+        throw std::invalid_argument("--expert-token-alpha requires --experts-per-token on Qwen "
+                                    "MoE without --expert-route-bias");
+    }
     if ((!hybrid.mirror.empty() || hybrid.direct == ExpertDirect::On) &&
         options.expert_residency != ExpertResidency::Disk) {
         throw std::invalid_argument(
@@ -613,6 +623,10 @@ std::string slot_model_binding(const EngineOptions& options, const LoadSummary& 
     std::string binding = load.architecture + '\n' + load.model_name + '\n';
     for (const std::string& format : load.weight_formats) { binding += format + ','; }
     binding += '\n' + load.prefill_signature + '\n';
+    if (const auto top = options.hybrid_experts.experts_per_token) {
+        binding += "experts-per-token=" + std::to_string(*top) + '\n';
+        if (options.hybrid_experts.token_alpha) { binding += "token-alpha\n"; }
+    }
     std::error_code size_error;
     const std::uintmax_t size = std::filesystem::file_size(options.artifact_path, size_error);
     binding += size_error ? std::string("?") : std::to_string(size);
@@ -679,7 +693,7 @@ public:
         : options(runtime::normalize_engine_options(with_family_speculation(
               with_family_context_cache(with_family_attention(with_family_steering(
                   with_family_embedding(with_family_kv_host_tier(
-                      with_expert_disk_reads(std::move(engine_options)))))))))),
+                      with_expert_options(std::move(engine_options)))))))))),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
         if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
@@ -1591,7 +1605,12 @@ const EngineOptions& Engine::options() const {
 
 LoadSummary Engine::load_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->load;
+    LoadSummary summary = impl_->load;
+    if (const auto top = impl_->options.hybrid_experts.experts_per_token) {
+        summary.prefill_signature += "-k" + std::to_string(*top);
+        if (impl_->options.hybrid_experts.token_alpha) { summary.prefill_signature += "-token-alpha"; }
+    }
+    return summary;
 }
 
 ModelMetadata Engine::model_metadata() const {

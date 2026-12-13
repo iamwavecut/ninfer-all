@@ -1,4 +1,5 @@
 #include "models/qwen3_5/config.h"
+#include "models/expert_routing.h"
 
 #include "artifact/schema.h"
 #include "models/qwen3_5/draft_config.h"
@@ -536,6 +537,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (auto* moe = std::get_if<MoeConfig>(&out.text.ffn)) {
+            if (options.expert_token_alpha && moe->num_experts_per_tok != 8) {
+                throw ArtifactError("--expert-token-alpha requires eight trained routes on Qwen3.5 MoE");
+            }
+            override_experts_per_token(moe->num_experts_per_tok, moe->num_experts,
+                                       options.experts_per_token);
+        } else if (options.experts_per_token) {
+            throw ArtifactError("--experts-per-token requires a model with routed experts");
+        }
         if (directory.components.contains("loop")) {
             apply_loop(out.text, companion(directory, "loop").config, options.loop_depth);
         } else if (!options.loop_depth.defaulted()) {

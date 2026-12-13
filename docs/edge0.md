@@ -87,6 +87,9 @@ conversion. The Vision tower keeps the mmproj's BF16 tensors (0.9 GB), as for
 
 ## Run
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 M=models/Edge0-120B-q3k-ninfer-v3.ninfer
 T=models/Edge0-ngram-table-FP8-ninfer-v3.ninfer

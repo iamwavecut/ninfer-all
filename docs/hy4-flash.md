@@ -70,6 +70,9 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
 
 ## Serving and Placements
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 # One 24 GB GPU, routed experts in host memory and the separate Engram table on disk.
 ./build/apps/ninfer-serve models/hy4-flash-q2km-text.ninfer \

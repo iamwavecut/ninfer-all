@@ -223,6 +223,7 @@ struct DFlash2Weights {
 struct LoadOptions {
     // The artifact's entry file; its part files sit next to it.
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     // Pipeline stages, one per device rank; `stage_layers` lists each one's layer count (empty:
     // balanced by the bytes each stage holds).
     std::size_t ranks = 1;

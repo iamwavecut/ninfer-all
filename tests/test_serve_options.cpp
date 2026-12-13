@@ -430,6 +430,13 @@ int main() {
                           !parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"})
                                .speculative.automatic,
                       "server did not leave the backend to the Engine only without --spec");
+    {
+        const auto forced = parse({"ninfer-serve", "model.ninfer", "--experts-per-token", "1",
+                                   "--expert-token-alpha", "--no-expert-token-alpha"});
+        failures += check(forced.hybrid_experts.experts_per_token == 1 &&
+                              !forced.hybrid_experts.token_alpha,
+                          "server lost the route count or ignored the normalization switch");
+    }
     for (const auto* share : {"0", "0.5", "1"}) {
         failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
                                  "--expert-dma-share", share}).hybrid_experts.dma_share == std::stof(share),

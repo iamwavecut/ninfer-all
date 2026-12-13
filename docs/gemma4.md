@@ -214,6 +214,9 @@ This conversion (14.75 GiB) is published as
 
 ## Running
 
+To change the number of routed experts per token on the 26B MoE model, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 ```bash
 # A chat server for four concurrent requests over 40K-token contexts.
 ninfer-serve models/gemma-4-26B-A4B-it-qat-q4_0.ninfer --model-id gemma4 \

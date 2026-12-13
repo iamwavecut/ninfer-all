@@ -195,6 +195,9 @@ ninfer_add_op_test(ninfer_dspine_test
 ninfer_add_op_test(ninfer_sparse_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe.cpp"
   LIBRARIES ninfer_ops)
+add_test(NAME ninfer_sparse_moe_variable_test
+  COMMAND ninfer_tests ninfer_sparse_moe_test --variable)
+set_tests_properties(ninfer_sparse_moe_variable_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME ninfer_sparse_moe_streaming_test
   COMMAND ninfer_tests ninfer_sparse_moe_test --streaming)
 set_tests_properties(ninfer_sparse_moe_streaming_test PROPERTIES SKIP_RETURN_CODE 77)

@@ -343,6 +343,21 @@ int run_tests() {
                               "CLI accepted an invalid --loop-kv");
         }
     }
+    {
+        const auto plain = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
+        const auto forced = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                   "--experts-per-token", "16", "--expert-token-alpha"});
+        failures += check(!plain.hybrid_experts.experts_per_token && !plain.hybrid_experts.token_alpha &&
+                              forced.hybrid_experts.experts_per_token == 16 &&
+                              forced.hybrid_experts.token_alpha,
+                          "CLI lost the experimental route count or normalization");
+        for (const auto* value : {"0", "-1", "17", "8.5", "8x", "4294967296"}) {
+            failures += check(rejects([&] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--experts-per-token", value});
+            }), "CLI accepted an invalid route count");
+        }
+    }
     for (const auto* share : {"0", "0.25", "1"}) {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,

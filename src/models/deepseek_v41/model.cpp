@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/deepseek_v41/model.h"
 
 #include "artifact/binder.h"
@@ -196,6 +197,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not DeepseekV41ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (!options.dspine.empty()) {
         if (options.dspark) {
             throw std::invalid_argument("DeepSeek-V4.1 drafts with one drafter: its DSpark drafter "

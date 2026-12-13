@@ -318,6 +318,8 @@ std::string usage_text(std::string_view program) {
            "(default: 1, native RoPE)\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: the Engine's automatic chunk)\n"
+        << "  --experts-per-token N       experimental: force 1..16 routed experts per token\n"
+        << "  --expert-token-alpha        normalize by trained top-k (Qwen MoE)\n"
         << "  --expert-residency <device|host|disk>  routed MoE experts on the GPU (default), in "
            "pinned host memory, or in the artifact files\n"
         << "  --embedding-residency <device|host>  token embedding on the GPU (default) or in "
@@ -451,7 +453,9 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                 options.expert_cache_bytes = std::uint64_t(parse_u32(mib, "expert-cache-mib", true))
                                              << 20;
             }
-        } else if ((arg == "--expert-dma-share" || arg == "--expert-cpu-threads") &&
+        } else if ((arg == "--experts-per-token" || arg == "--expert-token-alpha" ||
+                    arg == "--no-expert-token-alpha" ||
+                    arg == "--expert-dma-share" || arg == "--expert-cpu-threads") &&
                    product::parse_hybrid_expert_option(arg, options.hybrid_experts,
                                                        [&] { return value(arguments[i].c_str()); })) {
         } else if (product::switch_option(arg, "fast-prefill-kernel", [&](bool on) { options.fast_prefill_kernel = on; })) {

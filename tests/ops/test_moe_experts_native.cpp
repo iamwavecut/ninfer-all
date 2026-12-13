@@ -194,7 +194,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 for (int slot = 0; slot < TOP; ++slot) {
                     const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
                     ids[t * TOP + slot] = e;
-                    weights[t * TOP + slot] = float(slot + 1) / 55;
+                    weights[t * TOP + slot] = float(slot + 1) / float(TOP * (TOP + 1) / 2);
                     for (int c = 0; c < H; ++c) {
                         expected[std::size_t(t) * H + c] += weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
                     }
@@ -208,7 +208,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
             Tensor tx(dx.p, DType::BF16, {H, tokens}), ti(di.p, DType::I32, {TOP, tokens}),
                 tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
                 ty(dy.p, DType::FP32, {H, tokens});
-            WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens));
+            WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens, TOP));
             const auto execute = [&] { ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr); };
             if (tokens == 1) {
                 const auto refused = [&](const ops::NativeMoeWeights& invalid) {
@@ -352,6 +352,8 @@ int main() try {
     run(QType::Q6_G64_FP16, QType::Q6_G64_FP16, true);
     run(QType::BF16, QType::BF16, false);
     run(QType::BF16, QType::BF16, false, true);
+    use_geometry(2048, 512, 16, 256);
+    run(QType::Q4_G64_FP16, QType::Q5_G64_FP16, true);
     std::cout << "NATIVE_EXPERTS_PASS\n";
     return 0;
 } catch (const std::exception& error) {

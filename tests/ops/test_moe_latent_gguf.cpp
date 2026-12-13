@@ -42,7 +42,7 @@ namespace {
 
 using namespace ninfer;
 
-constexpr int kHidden = 2560, kMiddle = 640, kExperts = 512, kTopK = 10, kGroups = 8;
+constexpr int kHidden = 2560, kMiddle = 640, kExperts = 512, kGroups = 8;
 constexpr std::size_t kTail = 256; // zero bytes after each matrix, as device banks keep them
 
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
@@ -268,7 +268,7 @@ void parallel_for(int count, Fn fn) {
     for (auto& thread : pool) { thread.join(); }
 }
 
-int run_case(const Case& c, std::uint32_t seed) {
+int run_case(const Case& c, std::uint32_t seed, int kTopK = 10) {
     std::mt19937 rng(seed);
     const int L = c.width;
     const Bank gate(c.gate_up, kMiddle, L, 3, kExperts, rng);
@@ -343,7 +343,7 @@ int run_case(const Case& c, std::uint32_t seed) {
         Tensor t_m(d_m.p, DType::BF16, {kHidden, tokens}), t_ids(d_ids.p, DType::I32, {kTopK, tokens}),
             t_w(d_w.p, DType::FP32, {kTopK, tokens}), t_s(d_s.p, DType::FP32, {tokens}),
             t_y(d_y.p, DType::FP32, {kHidden, tokens});
-        WorkspaceArena workspace(ops::moe_latent_gguf_workspace_bytes(tokens, L, kGroups));
+        WorkspaceArena workspace(ops::moe_latent_gguf_workspace_bytes(tokens, L, kGroups, kTopK));
         const auto read_y = [&] {
             check(cudaDeviceSynchronize(), "latent MoE");
             std::vector<float> out(std::size_t(kHidden) * tokens);
@@ -550,11 +550,11 @@ int run_case(const Case& c, std::uint32_t seed) {
         };
         {
             WorkspaceArena slice(ops::moe_latent_gguf_workspace_bytes(ops::kGgufLatentSliceTokens, L,
-                                                                      kGroups));
+                                                                      kGroups, kTopK));
             ops::moe_latent_gguf(t_m, t_ids, t_w, t_s, banks, slice, t_y, nullptr);
         }
         const auto sliced = read_y();
-        WorkspaceArena whole(ops::moe_latent_gguf_workspace_bytes(tokens, L, kGroups));
+        WorkspaceArena whole(ops::moe_latent_gguf_workspace_bytes(tokens, L, kGroups, kTopK));
         const auto stage = ops::moe_latent_gguf_begin(t_m, t_ids, t_s, banks, whole, nullptr);
         ops::moe_latent_gguf_add(stage, t_ids, t_w, banks, whole, nullptr);
         ops::moe_latent_gguf_finish(stage, banks, whole, t_y, nullptr);
@@ -585,6 +585,7 @@ int main() {
         int failures = 0;
         std::uint32_t seed = 17;
         for (const auto& c : cases) { failures += run_case(c, seed++); }
+        failures += run_case(cases[3], seed++, 16);
         for (const auto& c : {cases[0], cases[3]}) {
             const std::string key = "gguf_latent_reduce/" + std::to_string(c.width) + "/" +
                                     std::to_string(kGroups) + "/" +
