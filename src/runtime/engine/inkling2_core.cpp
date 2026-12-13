@@ -1,4 +1,5 @@
 #include "runtime/engine/inkling2_core.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -1721,12 +1722,10 @@ struct Inkling2Core::Impl {
     // The shortest remaining prompt first, so a short or cached request is not held behind a
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
-        const auto left = [](const Request& r) {
-            const std::size_t n = r.prompt_tokens.size();
-            return n - std::min<std::size_t>(r.prefilled, n);
+        const auto priority = [](const Request& r) {
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
         };
-        if (left(a) != left(b)) { return left(a) < left(b); }
-        return a.id < b.id;
+        return priority(a) < priority(b);
     }
 
     // One prompt chunk or one decode round; false when there was nothing to run (every active
@@ -1782,11 +1781,8 @@ struct Inkling2Core::Impl {
     // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
     // prompt is not held behind a long chunk's worth of decode rounds.
     [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
-        const std::uint64_t chunk = std::max<std::uint32_t>(
-            instance.executor->options().prefill_chunk, 1);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_per_prefill) * prefill_step_tokens(r) + chunk - 1) /
-                   chunk));
+        return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
+                             prefill_step_tokens(r));
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,

@@ -1,4 +1,5 @@
 #include "runtime/engine/qwen4_exp_core.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -1919,22 +1920,11 @@ struct Qwen4ExpCore::Impl {
     // a short or cached request is not held behind a long prompt whose chunks take seconds with
     // the experts off the GPU. Ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
-        const auto media_begun = [](const Request& r) {
-            return !r.media.empty() && r.prefilled > r.reused;
+        const auto priority = [](const Request& r) {
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id, r.prefill_skips,
+                                           !r.media.empty() && r.prefilled > r.reused);
         };
-        if (media_begun(a) != media_begun(b)) { return media_begun(a); }
-        const bool a_starved = a.prefill_skips >= kPrefillMaxSkip;
-        const bool b_starved = b.prefill_skips >= kPrefillMaxSkip;
-        if (a_starved != b_starved) { return a_starved; }
-        if (a_starved && a.prefill_skips != b.prefill_skips) {
-            return a.prefill_skips > b.prefill_skips;
-        }
-        const auto left = [](const Request& r) {
-            const std::size_t n = r.prompt_tokens.size();
-            return n - std::min<std::size_t>(r.prefilled, n);
-        };
-        if (!a_starved && left(a) != left(b)) { return left(a) < left(b); }
-        return a.id < b.id;
+        return priority(a) < priority(b);
     }
 
     // One prompt step or one decode round; false when there was nothing to run (every active
@@ -1998,10 +1988,8 @@ struct Qwen4ExpCore::Impl {
     }
 
     [[nodiscard]] std::uint32_t decode_rounds_before(std::uint32_t tokens) const {
-        const std::uint64_t chunk = std::max<std::uint32_t>(
-            instance.executor->options().prefill_chunk, 1);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_per_prefill) * tokens + chunk - 1) / chunk));
+        return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
+                             tokens);
     }
 
     // A prompt step: the tokens it computes, and the shared frontier inside it whose state it

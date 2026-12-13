@@ -1,4 +1,5 @@
 #include "runtime/engine/admission_policy.h"
+#include "runtime/engine/prefill_policy.h"
 #include "runtime/engine/scheduler.h"
 
 #include <algorithm>
@@ -79,6 +80,23 @@ int main() {
     };
 
     int failures = 0;
+    using ninfer::runtime::PrefillPriority;
+    using ninfer::runtime::kPrefillMaxSkip;
+    using ninfer::runtime::prefill_delay;
+    const auto long_wait = PrefillPriority::prompt(4096, 0, 3, kPrefillMaxSkip);
+    const auto short_job = PrefillPriority::prompt(8193, 8192, 4);
+    failures += check(PrefillPriority::prompt(4096, 100, 5, 0, true) < long_wait &&
+                          long_wait < short_job &&
+                          short_job < PrefillPriority::prompt(4096, 0, 1, kPrefillMaxSkip - 1),
+                      "media, aged and shortest-remaining prefill order changed");
+    failures += check(long_wait < PrefillPriority::prompt(2, 1, 4, kPrefillMaxSkip) &&
+                          PrefillPriority::prompt(2, 1, 5, kPrefillMaxSkip + 1) < long_wait &&
+                          PrefillPriority::prompt(10, 9, 3) < short_job,
+                      "prefill age or admission tie break changed");
+    failures += check(prefill_delay(16, 1024, 0) == 1 && prefill_delay(16, 1024, 65) == 2 &&
+                          prefill_delay(16, 1024, 2048) == 32 &&
+                          prefill_delay(65536, 65536, 65536) == 65536,
+                      "prefill pacing lost minimum, rounding, span length or wide multiplication");
     const std::array<ActiveAdmissionSnapshot, 2> incumbents{
         ActiveAdmissionSnapshot{.request_id = 1},
         ActiveAdmissionSnapshot{.request_id = 2},

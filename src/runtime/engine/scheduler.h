@@ -3,6 +3,7 @@
 #include "ninfer/base.h"
 #include "runtime/contract/execution.h"
 #include "runtime/engine/admission_policy.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include <array>
 #include <bit>
@@ -268,9 +269,7 @@ public:
 
     // Decode units due before a prefill unit of `unit_tokens`.
     [[nodiscard]] std::uint32_t decode_rounds_before(std::uint32_t unit_tokens) const noexcept {
-        const std::uint64_t unit = std::min(unit_tokens, chunk_tokens_);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_) * unit + chunk_tokens_ - 1) / chunk_tokens_));
+        return prefill_delay(decode_rounds_, chunk_tokens_, std::min(unit_tokens, chunk_tokens_));
     }
 
     // `next_unit_tokens` is the size of the prefill unit that would run next.
@@ -314,8 +313,7 @@ public:
     [[nodiscard]] std::optional<std::uint32_t>
     select_runnable_prefill_lane(std::uint32_t max_concurrency, Remaining&& remaining) const {
         std::optional<std::uint32_t> best;
-        std::uint32_t best_remaining = 0;
-        bool best_starved            = false;
+        PrefillPriority first{};
         std::uint64_t mask           = prefill_lanes_;
         while (mask != 0) {
             const auto lane = static_cast<std::uint32_t>(std::countr_zero(mask));
@@ -323,15 +321,10 @@ public:
             if (lane >= max_concurrency) { continue; }
             const std::optional<std::uint32_t> left = remaining(lane);
             if (!left) { continue; }
-            const bool starved = prefill_skips_[lane] >= kPrefillMaxSkip;
-            const bool better =
-                !best || (starved && !best_starved) ||
-                (starved == best_starved &&
-                 (starved ? prefill_skips_[lane] > prefill_skips_[*best] : *left < best_remaining));
-            if (better) {
-                best           = lane;
-                best_remaining = *left;
-                best_starved   = starved;
+            const PrefillPriority candidate{*left, lane, prefill_skips_[lane]};
+            if (!best || candidate < first) {
+                best  = lane;
+                first = candidate;
             }
         }
         return best;
