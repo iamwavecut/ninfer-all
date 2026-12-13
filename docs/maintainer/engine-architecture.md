@@ -743,8 +743,10 @@ fixed-shape 和 device-specialized 实现）都归 `src/ops`。
 ## Structured output transaction
 
 `StructuredOutputOptions` crosses the public Engine boundary as schema data. Frontend compiles it
-with a tokenizer-specific XGrammar compiler (bounded 256 MiB cache) and creates a request-owned
-`GrammarState`. Engine passes the same state through the base plan, admission plan, and request
+with a tokenizer-specific XGrammar compiler and creates a request-owned `GrammarState`.
+When Qwen stores call delimiters as special tokens, the frontend reserves half of the 256 MiB
+grammar cache for each vocabulary. Only the tool vocabulary includes those delimiters.
+Engine passes the same state through the base plan, admission plan, and request
 control. Sequence/checkpoint/cache state never owns it. OutputSession previews on a fork and
 moves the fork into the committed state only after Program commit succeeds. Cancellation before
 output preview advances no grammar state.
