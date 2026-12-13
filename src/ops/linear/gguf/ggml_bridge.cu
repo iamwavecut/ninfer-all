@@ -314,6 +314,83 @@ __launch_bounds__(kSortThreads) __global__
     for (int p = bounds[experts] + threadIdx.x; p < pairs; p += blockDim.x) { sorted[p] = 0; }
 }
 
+constexpr int kFastSortThreads = 128;
+
+__launch_bounds__(kFastSortThreads) __global__
+    void moe_local_sort_vector_kernel(const std::int32_t* __restrict__ ids, int pairs, int begin,
+                                      int experts, std::int32_t* __restrict__ local,
+                                      std::int32_t* __restrict__ bounds,
+                                      std::int32_t* __restrict__ sorted,
+                                      std::int32_t* __restrict__ active,
+                                      std::int32_t* __restrict__ active_count) {
+    __shared__ int count[512];
+    __shared__ int cursor[512];
+    __shared__ int warp_own[4];
+    __shared__ int warp_act[4];
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int e = tid; e < experts; e += kFastSortThreads) { count[e] = 0; }
+    __syncthreads();
+    int expert = -1;
+    if (tid < pairs) {
+        const int id = ids[tid];
+        if (id >= begin && id < begin + experts) {
+            expert = id - begin;
+            atomicAdd(count + expert, 1);
+        }
+        local[tid] = expert;
+    }
+    __syncthreads();
+    const int per   = (experts + kFastSortThreads - 1) / kFastSortThreads;
+    const int first = tid * per;
+    const int last  = min(first + per, experts);
+    int owned = 0, used = 0;
+    for (int e = first; e < last; ++e) {
+        owned += count[e];
+        used += count[e] != 0 ? 1 : 0;
+    }
+    int o_scan = owned, u_scan = used;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int po = __shfl_up_sync(0xFFFFFFFFu, o_scan, d);
+        const int pu = __shfl_up_sync(0xFFFFFFFFu, u_scan, d);
+        if (lane >= d) {
+            o_scan += po;
+            u_scan += pu;
+        }
+    }
+    if (lane == 31) {
+        warp_own[warp] = o_scan;
+        warp_act[warp] = u_scan;
+    }
+    __syncthreads();
+    int o_base = o_scan - owned;
+    int u_base = u_scan - used;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w < warp) {
+            o_base += warp_own[w];
+            u_base += warp_act[w];
+        }
+    }
+    int run = o_base, listed = u_base;
+    for (int e = first; e < last; ++e) {
+        bounds[e] = run;
+        cursor[e] = run;
+        run += count[e];
+        if (count[e] != 0) { active[listed++] = e; }
+    }
+    if (tid == kFastSortThreads - 1) {
+        bounds[experts] = run;
+        *active_count   = listed;
+    }
+    __syncthreads();
+    if (expert >= 0) { sorted[atomicAdd(cursor + expert, 1)] = tid; }
+    __syncthreads();
+    for (int p = bounds[experts] + tid; p < pairs; p += kFastSortThreads) { sorted[p] = 0; }
+}
+
 VectorLaunch vector_launch(GgmlType type) {
     switch (type) {
     case GgmlType::Q8_0: return vec_launch<GGML_TYPE_Q8_0>;
@@ -947,6 +1024,24 @@ void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, s
     keep_experts_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(ids, pairs, begin, end, begin,
                                                                  out);
     detail::check(cudaGetLastError(), "moe_local_experts launch");
+}
+
+MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, int end,
+                                 std::int32_t* local, void* workspace, cudaStream_t stream) {
+    const int experts = end - begin;
+    if (pairs <= 0 || pairs > 64 || begin < 0 || experts <= 0 || experts > 512 || ids == nullptr ||
+        local == nullptr || workspace == nullptr) {
+        throw std::invalid_argument("gguf moe_local_sort_vector: invalid arguments");
+    }
+    auto* base                 = static_cast<std::int32_t*>(workspace);
+    std::int32_t* bounds       = base;
+    std::int32_t* sorted       = bounds + experts + 1;
+    std::int32_t* active       = sorted + pairs;
+    std::int32_t* active_count = active + experts;
+    detail::moe_local_sort_vector_kernel<<<1, detail::kFastSortThreads, 0, stream>>>(
+        ids, pairs, begin, experts, local, bounds, sorted, active, active_count);
+    detail::check(cudaGetLastError(), "moe_local_sort_vector launch");
+    return MoeRouting{bounds, sorted, active, active_count, nullptr, nullptr, 0};
 }
 
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,

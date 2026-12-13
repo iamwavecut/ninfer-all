@@ -3113,9 +3113,16 @@ struct Executor::Impl {
         const int n     = int(range.second - range.first);
         const auto take = [&](std::size_t bytes) { return space.alloc_bytes(bytes).data; };
         auto* mine      = static_cast<std::int32_t*>(take(std::size_t(pairs) * 4));
-        gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
-        const gguf::MoeRouting routing =
-            gguf::moe_sort_routes(mine, pairs, n, take(gguf::moe_routing_bytes(n, pairs)), on);
+        void* routing_space = take(gguf::moe_routing_bytes(n, pairs));
+        const bool vector   = vector_call(p, t);
+        gguf::MoeRouting routing;
+        if (vector && pairs <= 64 && n <= 512) {
+            routing = gguf::moe_local_sort_vector(ids, pairs, int(range.first), int(range.second),
+                                                  mine, routing_space, on);
+        } else {
+            gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
+            routing = gguf::moe_sort_routes(mine, pairs, n, routing_space, on);
+        }
         const ExpertDelivery::Call call =
             from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
@@ -3126,8 +3133,7 @@ struct Executor::Impl {
                                   options.nvfp4_a4};
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
-        auto* middle         = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
-        if (vector_call(p, t)) {
+        if (vector) {
             // A wide call's input arrives as BF16 rows: its vector activation is quantized here,
             // as rank 0 quantizes it.
             if (t > gguf::kMaxVectorColumns) {
@@ -3150,9 +3156,8 @@ struct Executor::Impl {
                 part.active           = set + 1;
                 gguf::moe_vector_product(p.gate_up_type, gate_up, part, max_active, k, k, xq, t,
                                          rows, chunk, on);
-                kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle,
-                                        w, on);
-                gguf::quantize_vector_activation(middle, w, pairs, nullptr, act2, on);
+                kernels::clamped_swiglu_vector(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k,
+                                               act2, on);
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, on);
             };
@@ -3186,6 +3191,7 @@ struct Executor::Impl {
             gguf::moe_matrix_product(p.down_type, down, routing, max_active, pairs, true, act, rows,
                                      on);
         } else {
+            auto* middle = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
             kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
                                     on);
             void* act = take(gguf::vector_activation_bytes(w, pairs));
