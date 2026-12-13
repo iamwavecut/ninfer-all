@@ -50,6 +50,7 @@
 #include <bit>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -2399,7 +2400,11 @@ struct Qwen4ExpCore::Impl {
                                  .control = &control.items[i]});
             }
             const auto vision_start = Clock::now();
-            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta);
+            // Explicit opt-in; the existing encoder path remains the default.
+            const auto* cache_mode = std::getenv("NINFER_VISION_EMBEDDING_CACHE");
+            auto* cache = cache_mode && std::string_view(cache_mode) == "1"
+                ? instance.frontend.vision_embedding_cache() : nullptr;
+            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta, cache);
             if (round.encoded > 0) { r.vision_seconds += seconds(vision_start, Clock::now()); }
             if (round.streamed_bytes > 0) {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);

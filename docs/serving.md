@@ -3743,3 +3743,17 @@ use [structured output](#structured-output).
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.
+
+### Experimental RAM Vision embedding cache (Qwen4)
+
+Set `NINFER_VISION_EMBEDDING_CACHE=1` in the server process environment to
+enable optional reuse of exact projected BF16 Vision outputs on the canonical
+Qwen4 encoder path. The default is off. Identical prepared patches and encoder
+position controls can reuse outputs even when the prompt/KV prefix differs.
+Keys are scoped to one executor instance; no persistence or cross-model reuse.
+Prepared patches, embeddings and optional capture buffers share the existing
+media retained/live-byte limits and LRU. A miss or refused allocation uses the
+normal encoder. This does not change temporal sampling, token placement,
+attention, KV caching or GPU memory reservation. No disk tier or parallel Vision
+scheduler is included. This is experimental and not qualified on all models,
+devices or concurrent request configurations.
