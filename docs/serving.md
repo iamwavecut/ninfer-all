@@ -1847,10 +1847,19 @@ Images retain their original path. With the upstream embedding cache enabled,
 the canonical serial encoder/cache path takes precedence. No extra permanent
 VRAM, independent-item lookahead or persistent cache is introduced.
 
-The historical prototype was GPU-tested on two matching Turing devices;
-one-to-eight-rank planner coverage is CPU-only. More than two physical GPUs,
-heterogeneous GPUs, concurrent sequences and cancellation recovery on this
-standalone route still require GPU qualification.
+Use `verify` to qualify a device and video geometry. Splitting temporal groups
+changes the width of the BF16 matrix products. Their rounding can change the
+embeddings even on one device. The `1` and `auto` modes do not check for this
+difference. Leave them off for lossless inference.
+
+On two A100-SXM4 40 GB GPUs with direct peer access and CUDA 12.9, a 640×352
+test clip produced 10 temporal groups of 91 tokens. With Qwen4-35B-A3B IQ4_XS,
+a 2,048-token prompt chunk and a 1,024-token Vision limit, the 5+5 split changed
+1,680,488 of 1,863,680 BF16 elements (relative L2 0.07555). Five paired encodes
+took 48.47–53.93 ms in parallel and 40.95–41.34 ms serially. Repeating the split
+on one device gave the same discrepancy. Cancellation and request-local numerical
+failure recovery passed. A 512-token chunk left too little workspace on rank 1
+and selected the serial route. Planner coverage above two GPUs is CPU-only.
 
 #### Vision embedding cache
 

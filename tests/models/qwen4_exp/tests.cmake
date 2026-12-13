@@ -36,7 +36,10 @@ set_tests_properties(ninfer_qwen4_exp_generate_real PROPERTIES SKIP_RETURN_CODE 
 ninfer_add_test(ninfer_qwen4_exp_engine_real
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
   LIBRARIES ninfer_engine ninfer_artifact ${NINFER_CUDART_TARGET})
-set_tests_properties(ninfer_qwen4_exp_engine_real PROPERTIES SKIP_RETURN_CODE 77)
+# The verify mode forwards serial embeddings. Recovery alone can pass despite a bad gather.
+set_tests_properties(ninfer_qwen4_exp_engine_real PROPERTIES
+  SKIP_RETURN_CODE 77
+  FAIL_REGULAR_EXPRESSION "VISION_DP_VERIFY [^\n]*(changed|nonfinite)=[1-9]")
 
 ninfer_add_test(ninfer_qwen4_exp_long_context_real
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_long_context_real.cpp"

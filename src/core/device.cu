@@ -585,12 +585,7 @@ ScopedDeviceRank::ScopedDeviceRank(DeviceContext& context, std::size_t rank)
 }
 
 ScopedDeviceRank::~ScopedDeviceRank() noexcept {
-    if (context_.active_rank() == previous_rank_) { return; }
-    // A previous launch can surface its error in cudaSetDevice. Preserve the original
-    // exception during unwinding and restore the aliases even if the device has failed.
-    context_.active_rank_ = previous_rank_;
-    context_.refresh_active_aliases();
-    context_.bind_to_current_thread_noexcept();
+    if (context_.active_rank() != previous_rank_) { context_.activate_rank(previous_rank_); }
 }
 
 CudaEventTimer::CudaEventTimer(const DeviceContext& ctx)

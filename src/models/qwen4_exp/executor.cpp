@@ -3431,13 +3431,12 @@ struct Executor::Impl {
 
         ~VisionDpJob() noexcept {
             if (!scope) { return; }
-            // A launch or a checked drain failed. No throwing rank binding here:
-            // a pending CUDA error must not terminate the process on unwind.
-            (void)cudaSetDevice(rank.device);
-            (void)ninfer::wait_for_stream(rank.stream);
-            (void)ninfer::wait_for_stream(rank.transfer_stream);
+            // On a host exception, drain both streams before returning the window.
+            // CUDA failures retain the engine's process-fatal policy.
+            RankBinding bind(device, rank.index);
+            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            CUDA_CHECK(ninfer::wait_for_stream(rank.transfer_stream));
             release();
-            device.bind_to_current_thread_noexcept();
         }
     };
 

@@ -1361,6 +1361,8 @@ void video_recovery_test(const char* artifact, const char* path) {
     o.enable_vision = true;
     o.vision_residency = ninfer::VisionResidency::Overlay;
     o.vision_max_merged_tokens = 1024;
+    // Leave enough text workspace on the second rank for its share of the tower.
+    o.prefill_chunk = 2048;
     ninfer::Engine engine(o);
     auto r = request(16);
     r.execution.logprobs = true;

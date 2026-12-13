@@ -301,7 +301,10 @@ streamed Vision tower and prefix reuse off. It cancels during prefill and inject
 fault after prefill. The next request after each must reproduce the original token IDs and
 log probabilities. To check the parallel route, set `NINFER_VISION_DP=verify` and use two
 matching GPUs with direct peer access. Check for `VISION_DP_VERIFY` and `VISION_DP_PLAN`
-in the log. Without these records the test covers only serial fallback. A 10-second
+in the log. Without these records the test covers only serial fallback. CTest fails
+if a comparison reports changed or nonfinite elements. When you run the binary
+directly, check both counts yourself. Verify mode forwards serial embeddings,
+so the recovery check alone cannot establish equality. A 10-second
 640×352 video at 8 FPS gives the planner several temporal groups.
 
 `NINFER_FLASH_NEXT_VISION_ONLY=1` compares the streamed Vision tower (`--vision-residency overlay`)
