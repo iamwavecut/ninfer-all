@@ -3420,31 +3420,36 @@ struct Executor::Impl {
     // Single host submitter changes active aliases only while launching a rank's work.
     struct VisionDpJob {
         DeviceContext& device;
-        std::size_t rank;
+        const RankContext& rank;
         std::optional<DeviceArena::Scope> scope;
         std::optional<qwen3_5::execution::VisionWeightStream> weights;
 
-        ~VisionDpJob() {
-            if (!scope) { return; }
-            RankBinding bind(device, rank);
-            (void)ninfer::wait_for_stream(device.rank(rank).stream);
-            (void)ninfer::wait_for_stream(device.rank(rank).transfer_stream);
+        void release() noexcept {
             weights.reset();
             scope.reset();
+        }
+
+        ~VisionDpJob() noexcept {
+            if (!scope) { return; }
+            // A launch or a checked drain failed. No throwing rank binding here:
+            // a pending CUDA error must not terminate the process on unwind.
+            (void)cudaSetDevice(rank.device);
+            (void)ninfer::wait_for_stream(rank.stream);
+            (void)ninfer::wait_for_stream(rank.transfer_stream);
+            release();
+            device.bind_to_current_thread_noexcept();
         }
     };
 
     std::uint64_t encode_streamed_parallel(const MediaItem& item, void* into) {
-        const auto* general = std::getenv("NINFER_VISION_DP");
-        const auto* legacy  = std::getenv("NINFER_VISION_DP2");
-        const auto mode     = std::string_view(general ? general : (legacy ? legacy : ""));
+        const auto* setting = std::getenv("NINFER_VISION_DP");
+        const auto mode     = std::string_view(setting ? setting : "");
         const bool verify   = mode == "verify";
-        const std::size_t max_workers = general ? ranks.size() : 2;
+        const std::size_t max_workers = ranks.size();
         const auto& c                 = *item.control;
         if ((!verify && mode != "1" && mode != "auto") || !vision_parallel_available() ||
             c.modality != qwen3_5::PromptModality::Video || c.segment_count < 2 ||
-            c.grid.temporal != c.segment_count ||
-            rank_vision_embeddings.size() != ranks.size() - 1) {
+            c.grid.temporal != c.segment_count) {
             return encode_streamed(item, into);
         }
         if (verify &&
@@ -3583,7 +3588,7 @@ struct Executor::Impl {
                     vision, *vision_parameters, static_cast<std::uint32_t>(part[i].merged_count));
                 const auto bytes = qwen3_5::execution::vision_window_bytes(layout, plan);
                 max_bytes        = std::max(max_bytes, bytes);
-                jobs.push_back(std::unique_ptr<VisionDpJob>(new VisionDpJob{device, r}));
+                jobs.push_back(std::unique_ptr<VisionDpJob>(new VisionDpJob{device, device.rank(r), {}, {}}));
                 auto& job = *jobs.back();
                 job.scope.emplace(arena.scope());
                 const auto window = arena.alloc_bytes(bytes);
@@ -3611,10 +3616,11 @@ struct Executor::Impl {
                 }
                 uploaded += job.weights->uploaded_bytes();
             }
-            for (const auto& slice : slices) {
-                RankBinding bind(device, slice.rank);
-                CUDA_CHECK(ninfer::wait_for_stream(ranks[slice.rank].stream));
-                CUDA_CHECK(ninfer::wait_for_stream(device.rank(slice.rank).transfer_stream));
+            for (auto& job : jobs) {
+                RankBinding bind(device, job->rank.index);
+                CUDA_CHECK(ninfer::wait_for_stream(job->rank.stream));
+                CUDA_CHECK(ninfer::wait_for_stream(job->rank.transfer_stream));
+                job->release();
             }
         }
         const double dp_ms =

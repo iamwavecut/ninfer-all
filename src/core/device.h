@@ -141,6 +141,7 @@ struct DeviceContext {
     int sm() const noexcept;
 
 private:
+    friend class ScopedDeviceRank;
     void refresh_active_aliases() noexcept;
     void release() noexcept;
     // Enables and probes peer access from one device to another; false leaves them staged.

@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdint>
 #include <map>
 #include <stdexcept>
 #include <vector>
