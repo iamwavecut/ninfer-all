@@ -84,3 +84,40 @@ kernel, which is faster there. Perplexity scores the prefill phase and never rea
 verify-phase route, so its evidence is the oracle bound and output comparison at eight lanes. The
 kernel's measurements and rejected variants are in the header of
 `src/ops/linear/q4/q4_small_t_mma_i8.cuh`.
+
+## Ada FP8 activations (sm_89)
+
+An `89` build can compile the plain-E4M3 tensor-core A8 prefill route for
+`FP8_E4M3FN_ROW_BF16` weights (the `NINFER_SM89_FP8` option, off by default; `ON` compiles the
+units, a standard build keeps the A16-only behavior). At run time `--ada-fp8` admits them per
+rank: a non-Blackwell rank keeps a stored A8 permission only where the build carries the unit and
+the card is sm_89 (cc 89), and a load with the flag set refuses a build without the unit or a
+rank that is neither Blackwell nor sm_89. Each of the five registered shapes gates
+by measured token width, and the TMA A8 route
+stays `120a`-only. The numerics are the 120a path with its `ue8m0` scaling: per-token activation
+scale (amax/448) times the stored row scale, applied in the epilogue in FP32.
+
+On a 48 GB RTX 4090 the [Linux comparison](../performance/rtx-4090-fp8-a8-2026-11.md#linux-scoring-comparison)
+with the same binary and the flag off and on scores 1,180 and 2,251 tokens/s on
+`ninfer-ppl-1m-v1` in quick mode. Perplexity rises from 4.273506 to 4.280909 (+0.173%).
+The largest increase is +0.287% on English long-form text. The flag defaults to off.
+
+The separate Windows reference measurements use a modified 48 GB RTX 4090 with
+`Qwen3.8-27B-FP8`, all 513 stored A8 permissions enabled and `int8` KV.
+
+| | A16 route | A8 route | change |
+|---|---:|---:|---:|
+| quick (261,167 tokens) | 4.27347 | 4.28013 | +0.156% |
+| full (1,044,557 tokens) | 4.56226 | 4.56786 | +0.123% |
+
+worst of the four full-corpus domains +0.246% (`chinese_reference`). The gain on that workload:
+1.28k → 2.99k scoring tokens/s (2.33×); at the Op level 1.3–3.4× on the K=5,120 GEMMs from
+T=32 up, and 1.86× at T=5–8 on 34816×5120, where the A16 route is pathologically slow and the
+width gate keeps A8 on (the DFlash2 verify width). The measurements, the per-width schedule
+selections and the width gates are on the
+[RTX 4090 FP8 A8 page](../performance/rtx-4090-fp8-a8-2026-11.md).
+
+Qualification: the e4m3 fragment and codec tests against an independent FP32 accumulator (bound
+2^-10 of magnitude), the five production shapes through their real dispatch against the same
+oracle, and the perplexity A/B above. The A16 build for the comparison is a full reconfigure with
+the option off, verified by the macro's absence from its compile commands.

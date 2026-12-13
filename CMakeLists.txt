@@ -53,6 +53,11 @@ if("80" IN_LIST _ninfer_architectures OR "86" IN_LIST _ninfer_architectures OR
    "89" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_AMPERE ON)
 endif()
+# 89 (early Ada) is the tier's only architecture with FP8 tensor cores: it runs the plain E4M3
+# m16n8k32 MMA the FP8 A8 unit emits in an sm_89 image.
+if("89" IN_LIST _ninfer_architectures)
+  set(NINFER_ARCH_ADA ON)
+endif()
 if("120a" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_BLACKWELL ON)
 endif()
@@ -166,6 +171,19 @@ endif()
 # images compile their Blackwell-only instructions as traps that no launch reaches.
 if(NINFER_ARCH_BLACKWELL)
   add_compile_definitions(NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
+endif()
+# A build with 89 can carry the FP8 A8 unit (NINFER_SM89_FP8=ON): its sm_89 image runs the plain
+# E4M3 m16n8k32 MMA, and a 120a image in the same build runs the block-scaled form. NVFP4 stays
+# 120a-only. Every other image in such a build compiles the unit's instructions as traps no launch
+# reaches (ops/common/mma.cuh), and the launchers refuse the call on a card without FP8 tensor cores
+# (ops/common/blackwell_routes.h). Off by default: a standard 89 build is A16-only, and running the
+# sm_89 A8 route takes this option plus the runtime flag --ada-fp8 (a load with the flag refuses a
+# build without the unit).
+if(NINFER_ARCH_ADA)
+  option(NINFER_SM89_FP8 "On a build carrying 89, compile the plain-E4M3 FP8 A8 path" OFF)
+  if(NINFER_SM89_FP8)
+    add_compile_definitions(NINFER_SM89_FP8=1)
+  endif()
 endif()
 # The driver compiles embedded PTX at load time for a card that no listed architecture covers (a
 # Hopper or data-center Blackwell card, say). The objects carry it for one architecture: the newest

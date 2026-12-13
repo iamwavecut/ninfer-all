@@ -87,4 +87,38 @@ DeviceTier current_device_tier() {
     }
 }
 
+namespace {
+
+int cc_of(int device) {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return 10 * major + minor;
+}
+
+} // namespace
+
+bool current_device_fp8_mma() {
+    if (current_device_blackwell()) { return true; }
+#if defined(NINFER_SM89_FP8)
+    return current_device_compute_capability() == kSm89ComputeCapability;
+#else
+    return false;
+#endif
+}
+
+int device_compute_capability(int device) { return cc_of(device); }
+
+int current_device_compute_capability() {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        cudaGetLastError();
+        device = 0;
+    }
+    return cc_of(device);
+}
+
 } // namespace ninfer::ops

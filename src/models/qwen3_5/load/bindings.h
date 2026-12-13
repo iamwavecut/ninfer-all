@@ -56,6 +56,27 @@ public:
         : binder(binder), expert_residency(options.expert_residency),
           resident_mtp_experts(options.mtp_experts_q4) {}
 
+    // The activation policy a stored weight actually runs with, at two levels: what the artifact
+    // asked for (`stored_a8`/`stored_a4`, counted at bind time in add_uses) and what survives the
+    // build's unit permissions plus the rank-level --ada-fp8 decision of apply_rank_policies
+    // (`fp8_a8_*`/`nvfp4_a4_*`, recomputed from the final use policies by finalize_tally). The
+    // load prints one line per model so the serve log shows the policy that is live.
+    struct PolicyTally {
+        std::size_t stored_a8        = 0;
+        std::size_t stored_a4        = 0;
+        std::size_t fp8_a8_kept      = 0;
+        std::size_t fp8_a8_demoted   = 0;
+        std::size_t nvfp4_a4_kept    = 0;
+        std::size_t nvfp4_a4_demoted = 0;
+        [[nodiscard]] bool any() const noexcept {
+            return fp8_a8_kept || fp8_a8_demoted || nvfp4_a4_kept || nvfp4_a4_demoted;
+        }
+    };
+    [[nodiscard]] const PolicyTally& policy_tally() const noexcept { return tally_; }
+    // Recount the final policy from the use policies as they stand: call once after
+    // apply_rank_policies, whose --ada-fp8 decision lands after the bind-time counting.
+    void finalize_tally();
+
     [[nodiscard]] WeightId parameter(std::string name, artifact::Shape shape,
                                      std::vector<std::string> inputs   = {},
                                      std::optional<QType> exact_format = {},
@@ -146,6 +167,7 @@ private:
     std::map<std::string, WeightId, std::less<>> signs_;
     std::map<std::string, WeightId, std::less<>> columns_;
     std::map<std::string, WeightId, std::less<>> gather_pieces_;
+    PolicyTally tally_;
 };
 
 [[nodiscard]] AttentionWeights bind_attention(Bindings& bindings, const TextConfig& config,
@@ -208,9 +230,12 @@ void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& 
 // the load-time transcodes on the selected parameters.
 void apply_storage_trades(Bindings& bindings, const Config& config, const ModelWeights& weights,
                           const LoadOptions& options);
-// The FP8 A8 and NVFP4 A4 permissions a stored weight keeps only on a rank whose device runs the
-// 120a code (`rank_tiers`, one per rank): elsewhere its uses take the A16 routes (prepare.cpp).
-void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> rank_tiers);
+// The FP8 A8 and NVFP4 A4 permissions a stored weight keeps per rank (`rank_tiers` and `rank_ccs`,
+// one per rank, the card's compute capability as 10 * major + minor): A4 nowhere but a Blackwell
+// rank; A8 on a Blackwell rank whatever the card, and on an sm_89 rank only with --ada-fp8
+// (prepare.cpp).
+void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> rank_tiers,
+                         std::span<const int> rank_ccs, bool ada_fp8);
 // sm_70: the panel layout for the projection weights its routes read, on the ranks whose devices
 // run Volta's code (`rank_tiers`, one per rank; storage_trades.cpp).
 void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
