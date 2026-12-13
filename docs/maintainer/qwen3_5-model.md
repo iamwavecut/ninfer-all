@@ -576,6 +576,25 @@ reuses the work of earlier requests:
   has two) costs time quadratic in the message count. The Jinja engine builds a loop's per-item
   scope only for a filter test, and its loop object only when the body names `loop`.
 
+#### Tokenization
+
+The frontend skips to the next possible added token when all markers start with the same byte.
+It checks the second byte before comparing candidates and keeps their match order and literal
+span exclusions. A one-byte marker can precede any byte.
+
+Byte-level BPE looks up a whole word by its normalized bytes when the model sets
+`ignore_merges`. For other words up to 16 bytes, it keeps the symbols in byte order and
+updates the two adjacent pairs after each merge. The lowest rank wins, with ties going to the
+leftmost pair. Longer words and Gemma 4's SentencePiece runs use the same ranked heap.
+SentencePiece looks up the initial code points in pages of 256 entries. A space uses U+2581.
+A missing symbol falls back to the original bytes. Cached byte-level word boundaries store token
+counts relative to their run, so a different preceding message can reuse them directly.
+
+On an Apple M2 Max with Apple Clang 21 (`-O3`), encoding 958,404 bytes of C++ source took
+11.58 ms with the Qwen4-35B-A3B tokenizer and 20.22 ms with Qwen3.5-4B. An exact repeat took
+0.15 and 0.23 ms respectively. These medians cover four calls per case on the CPU and exclude
+template rendering, model execution and tokenizer construction.
+
 ## State and numerical boundaries
 
 Each StateImage contains the Text GDN state and continuation hidden. Per GDN layer, recurrent

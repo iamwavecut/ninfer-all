@@ -552,10 +552,28 @@ int test_bpe_merge_order() {
     const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
                                    .tokenizer_config_json  = tokenizer_config_json,
                                    .generation_config_json = R"({"eos_token_id":0})"});
-    return check(tokenizer.encode("aaa") == std::vector<int>{2} &&
-                     tokenizer.encode("aaaa") == std::vector<int>({1, 1}) &&
-                     tokenizer.encode("abc") == std::vector<int>{6},
-                 "priority BPE changed rank or leftmost merge semantics");
+    // Every "aa" precedes "aa" + "a" in rank. With an odd number of bytes
+    // only the last pair can grow to a triple. Check both sides of the short-word limit.
+    int failures = 0;
+    for (const int count : {15, 16, 17, 18}) {
+        const std::string word(static_cast<std::size_t>(count), 'a');
+        std::vector<int> expected(static_cast<std::size_t>(count / 2), 1);
+        if (count % 2 != 0) { expected.back() = 2; }
+        const std::array<std::size_t, 3> cuts{1, 2, word.size()};
+        const auto full = tokenizer.encode_with_boundaries(word, cuts);
+        failures += check(full.input_ids == expected && !full.boundaries[0].exact_frontier &&
+                              full.boundaries[1].exact_frontier == 1 &&
+                              full.boundaries[1].stable_frontier == 0 &&
+                              full.boundaries[2].stable_frontier == expected.size(),
+                          "repeated pairs changed merge order or byte frontiers");
+        expected.resize(3);
+        failures += check(tokenizer.encode(word, {.max_tokens = 3}) == expected,
+                          "the token limit split a word before its merges finished");
+    }
+    return failures + check(tokenizer.encode("aaa") == std::vector<int>{2} &&
+                                tokenizer.encode("aaaa") == std::vector<int>({1, 1}) &&
+                                tokenizer.encode("abc") == std::vector<int>{6},
+                            "priority BPE changed rank or leftmost merge semantics");
 }
 
 int test_boundary_aware_tokenization() {
@@ -665,6 +683,57 @@ RunTokenizer run_tokenizer(bool sentencepiece) {
     return {.tokenizer_json = root.dump(),
             .tokenizer_config_json =
                 nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump()};
+}
+
+int test_sentencepiece_symbols() {
+    RunTokenizer fixture   = run_tokenizer(true);
+    auto root              = nlohmann::json::parse(fixture.tokenizer_json);
+    auto& vocab            = root["model"]["vocab"];
+    vocab["\U00020000"]    = 1001;
+    const int space        = vocab.at("\u2581").get<int>();
+    fixture.tokenizer_json = root.dump();
+    const fi::Tokenizer tokenizer(fixture.resources());
+    // The next code point in the same page and one in an empty page fall back to bytes.
+    const std::string text = "\U00020000 \U00020001\U00030000";
+    const std::vector<int> expected{1001, space, 0xf0, 0xa0, 0x80, 0x81, 0xf0, 0xb0, 0x80, 0x80};
+    const std::array<std::size_t, 4> cuts{1, 4, 5, 6};
+    const auto full = tokenizer.encode_with_boundaries(text, cuts);
+    return check(full.input_ids == expected && !full.boundaries[0].exact_frontier &&
+                     full.boundaries[1].exact_frontier == 1 &&
+                     full.boundaries[2].exact_frontier == 2 &&
+                     full.boundaries[3].exact_frontier == 3 && tokenizer.decode(expected) == text,
+                 "SentencePiece changed a supplementary letter, space or byte fallback");
+}
+
+int test_added_token_scan() {
+    int failures = 0;
+    for (const bool sentencepiece : {false, true}) {
+        RunTokenizer fixture = run_tokenizer(sentencepiece);
+        auto root            = nlohmann::json::parse(fixture.tokenizer_json);
+        root["added_tokens"].push_back(added(1001, "<stop>", true));
+        fixture.tokenizer_json = root.dump();
+        const fi::Tokenizer common(fixture.resources());
+        // A partial overlap suppresses the first marker without hiding the next one.
+        constexpr std::array<ninfer::text::ByteSpan, 1> literal{{{3, 4}}};
+        const auto text =
+            common.encode_with_boundaries("x<stop><|im_start|><stop><", {}, {}, literal);
+        auto expected = common.encode("x<stop>", {.parse_added_tokens = false});
+        expected.insert(expected.end(), {1000, 1001});
+        const auto tail = common.encode("<", {.parse_added_tokens = false});
+        expected.insert(expected.end(), tail.begin(), tail.end());
+        failures += check(text.input_ids == expected, "literal overlap changed later added tokens");
+
+        root["added_tokens"].push_back(added(1002, "\t", true));
+        fixture.tokenizer_json = root.dump();
+        const fi::Tokenizer mixed(fixture.resources());
+        const auto letters = mixed.encode("x");
+        std::vector<int> wanted{1002};
+        wanted.insert(wanted.end(), letters.begin(), letters.end());
+        wanted.insert(wanted.end(), {1001, 1002});
+        failures += check(mixed.encode("\tx<stop>\t") == wanted,
+                          "a one-byte marker depends on the byte after it");
+    }
+    return failures;
 }
 
 // Random text of at least `bytes` bytes: letters, whitespace runs, newlines, apostrophe suffixes,
@@ -5376,6 +5445,8 @@ int main() {
     failures += test_tokenizer_config_merge();
     failures += test_bpe_merge_order();
     failures += test_boundary_aware_tokenization();
+    failures += test_sentencepiece_symbols();
+    failures += test_added_token_scan();
     failures += test_tokenizer_run_reuse();
     failures += test_tokenizer_run_memo();
     failures += test_rendered_special_tokens();
