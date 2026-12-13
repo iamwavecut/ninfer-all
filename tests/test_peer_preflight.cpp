@@ -26,6 +26,7 @@ void check(bool condition, const std::string& label) {
 
 constexpr std::uint64_t kGiB = 1ULL << 30U;
 
+#if !defined(_WIN32)
 // A device directory with an optional IOMMU group type and a resource file whose BAR1 spans
 // `bar1` bytes (none when zero).
 void make_device(const fs::path& root, const std::string& address, const char* iommu_type,
@@ -47,6 +48,7 @@ void make_device(const fs::path& root, const std::string& address, const char* i
     }
     resource << "0x0000000000000000 0x0000000000000000 0x0000000000000000\n";
 }
+#endif
 
 ninfer::PeerDeviceFacts facts(const fs::path& root, const char* name, const char* bus_id,
                               std::uint64_t memory) {
@@ -54,6 +56,20 @@ ninfer::PeerDeviceFacts facts(const fs::path& root, const char* name, const char
 }
 
 void cases(const fs::path& root) {
+#if defined(_WIN32)
+    // Windows has no Linux sysfs and NTFS forbids ':' in PCI address directory names
+    // (0000:01:00.0). Verify missing-sysfs handling and all refusal rules directly.
+    const ninfer::PeerDeviceFacts rebar{"NVIDIA GeForce RTX 3090", "0000:01:00.0", 24 * kGiB,
+                                        std::string("identity"), 32 * kGiB};
+    const ninfer::PeerDeviceFacts small{"NVIDIA GeForce RTX 3090", "00000000:02:00.0", 24 * kGiB,
+                                        std::string("identity"), 256ULL << 20U};
+    const ninfer::PeerDeviceFacts dma{"Tesla V100-PCIE-32GB", "0000:3B:00.0", 32 * kGiB,
+                                      std::string("DMA-FQ"), 32 * kGiB};
+    const ninfer::PeerDeviceFacts tesla{"Tesla T4", "0000:5e:00.0", 16 * kGiB, std::nullopt,
+                                        256ULL << 20U};
+    const auto absent = facts(root, "NVIDIA GeForce RTX 4090", "0000:99:00.0", 24 * kGiB);
+    check(!absent.iommu_type && !absent.bar1_bytes, "a missing device reports no facts");
+#else
     make_device(root, "0000:01:00.0", "identity", 32 * kGiB);
     make_device(root, "0000:02:00.0", "identity", 256ULL << 20U);
     make_device(root, "0000:3b:00.0", "DMA-FQ", 32 * kGiB);
@@ -71,6 +87,7 @@ void cases(const fs::path& root) {
     check(dma.iommu_type == "DMA-FQ", "an upper-case address finds the lower-case directory");
     check(!tesla.iommu_type.has_value(), "no group directory: no IOMMU");
     check(!absent.iommu_type && !absent.bar1_bytes, "a missing device reports no facts");
+#endif
 
     check(ninfer::peer_preflight_refusal(rebar, rebar, false).empty(),
           "full BAR1, identity: probed");
