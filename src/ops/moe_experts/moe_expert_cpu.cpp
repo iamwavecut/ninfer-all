@@ -44,6 +44,16 @@ void validate(const CpuExpertProjection& projection, int rows, int columns) {
         }
         return;
     }
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        // The CPU fallback decodes E4M3 in software against the BF16-widened activations; there is
+        // no FP8 hardware to lean on, so private int8 activation quantization is not offered here.
+        if (w.layout != QuantLayout::RowScale || !w.scales || w.scale_dtype != DType::BF16 ||
+            w.qhigh || projection.integer_a8) {
+            throw std::invalid_argument(
+                "CPU expert: FP8 E4M3 requires row-scaled BF16 planes and A16 activations");
+        }
+        return;
+    }
     if (w.qtype != QType::Q2_G64_FP16 && w.qtype != QType::Q4_G64_FP16 &&
         w.qtype != QType::Q5_G64_FP16 && w.qtype != QType::Q6_G64_FP16 &&
         w.qtype != QType::Q8_G32_FP16) {

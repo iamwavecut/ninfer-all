@@ -23,6 +23,7 @@
 #include "ninfer/ops/weight_input.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
+#include "ninfer/types_fwd.h"
 
 #include <array>
 #include <cstdint>
@@ -265,6 +266,8 @@ struct LoadOptions {
     std::vector<double> tensor_split;
     // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
     LoopDepthOptions loop_depth;
+    // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
+    bool ada_fp8 = false;
 };
 
 class Model {
@@ -364,7 +367,8 @@ public:
 
 private:
     friend std::unique_ptr<Model> load_model(const artifact::Reader&, const LoadOptions&,
-                                             DeviceContext&, const StartupObserver*);
+                                             DeviceContext&, const StartupObserver*,
+                                             const DiagnosticObserver*);
     Model(TextConfig config, LoadOptions options, TextWeights weights, StagePlan stages,
           std::vector<BoundWeight> bound, FrontendResources resources, InstanceInfo info,
           artifact::MaterializedArtifact backing);
@@ -399,7 +403,8 @@ private:
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
-                                                const StartupObserver* observer = nullptr);
+                                                const StartupObserver* observer = nullptr,
+                                                const DiagnosticObserver* diagnostics = nullptr);
 
 // The routed experts [out[r], out[r + 1]) of `experts` each rank holds under `split`.
 [[nodiscard]] std::vector<std::uint64_t> expert_ends(std::uint32_t experts,

@@ -329,10 +329,15 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         throw std::invalid_argument("quantized native Weight requires unchanged parent K");
     }
     const auto planes = weight_row_planes(region);
-    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4) &&
-        !is_complete_weight(view)) {
+    // RowScale (per-row BF16 scales, one per output row) slices correctly: weight_row_planes already
+    // computed the codes and scale pointers for an arbitrary row range, and each row's scale sits at
+    // scale_offset + row_begin * scale_row_bytes, so a row-range slice (a fused MoE expert bank, for
+    // example) addresses its own rows and scales exactly. Only BlockScaleK16M128x4 needs the complete
+    // parent: its 128-row-tile divisors and swizzled scales do not decompose over an arbitrary row
+    // range, so a slice of one would silently mix tiles.
+    if (g.layout == QuantLayout::BlockScaleK16M128x4 && !is_complete_weight(view)) {
         throw std::invalid_argument(
-            "this native Weight input requires a complete FP8/NVFP4 parent");
+            "this native Weight input requires a complete NVFP4 parent");
     }
     out.padded_shape[1]      = dimension(g.padded_columns);
     out.qdata                = planes.codes;
