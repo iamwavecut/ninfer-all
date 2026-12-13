@@ -95,13 +95,13 @@ set "PROFILE_GIVEN=%PROFILE%"
 set "CATALOG=%~dp0model-catalog.txt"
 rem Options after the key and profile go to the server as they are.
 set "EXTRA_ARGS="
-shift
-shift
-if "%~1"=="--" shift
+shift /1
+shift /1
+if "%~1"=="--" shift /1
 :collect_extra
 if "%~1"=="" goto :collect_done
 set EXTRA_ARGS=%EXTRA_ARGS% %1
-shift
+shift /1
 goto :collect_extra
 :collect_done
 rem Step-down eligibility, decided once on the first pass: only the defaults of the tuned profile
@@ -205,10 +205,10 @@ for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 for %%I in ("%~dp0.") do set "SCRIPT_DIRNAME=%%~nxI"
 set "MODEL_DIR=%~dp0models"
 if /i "%SCRIPT_DIRNAME%"=="scripts" if exist "%ROOT%\CMakeLists.txt" set "MODEL_DIR=%ROOT%\models"
-set "MODEL=%MODEL_DIR%\%ARTIFACT%"
 rem An explicit NINFER_MODEL_DIR is taken verbatim and never probed, as in run.sh, so a model
 rem downloaded there with download-model.bat is found here.
-if not "%NINFER_MODEL_DIR%"=="" set "MODEL=%NINFER_MODEL_DIR%\%ARTIFACT%"
+if not "%NINFER_MODEL_DIR%"=="" set "MODEL_DIR=%NINFER_MODEL_DIR%"
+set "MODEL=%MODEL_DIR%\%ARTIFACT%"
 set "HOST=127.0.0.1"
 set "PORT=8080"
 set "KV_DTYPE=rk4v4"
@@ -300,7 +300,9 @@ set "PROFILE_ARGS=--max-concurrency %CONCURRENCY% --max-context %CONTEXT% --kv-c
 set "LABEL=C%CONCURRENCY%  ^|  context %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_LABEL%"
 set "PREFILL_NOTE=Prefill: cuBLAS route, chunk %PREFILL_CHUNK%"
 if /i "%SPEC%"=="dflash2" set "HINT=Need the full 262K context or a second lane? Set NINFER_SPEC=mtp: slower decode."
-goto :profile_catalog
+goto :profile_tuned_common
+
+:profile_catalog
 rem The launch configuration sets the serving shape; the model, table and adapter paths given here
 rem win over the ones it names, which are relative to the directory the server starts in. Same two
 rem layouts as models\: the checkout's configs\ first, then the one beside the launcher.
@@ -323,8 +325,6 @@ if "%ADAPTER%"=="" goto :launch
 set PROFILE_ARGS=%PROFILE_ARGS% --loop-adapter "%MODEL_DIR%\%ADAPTER%"
 set "LABEL=%LABEL%  ^|  adapter %ADAPTER%"
 goto :launch
-
-:profile_tuned_common
 
 :profile_35b_tuned
 rem rk4v4 KV fits the full native context with two lanes beside a desktop (three measured to start,
