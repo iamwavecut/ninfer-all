@@ -1245,6 +1245,9 @@ void vision_residency_test(const char* artifact) {
         images_prompt({gradient_ppm(640, 480, 17), gradient_ppm(384, 256, 91),
                        gradient_ppm(576, 448, 45)},
                       "Compare the three images."),
+        // One new image, then the first prompt's image at a different scatter position.
+        images_prompt({gradient_ppm(256, 256, 31), gradient_ppm(512, 384, 0)},
+                      "How do the two images differ?"),
     };
     std::array<std::vector<ninfer::GenerationResult>, 2> results;
     for (const auto residency :
@@ -1260,6 +1263,8 @@ void vision_residency_test(const char* artifact) {
             placed.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(32768);
             placed.kv_resident_positions = 16384;
         }
+        // The resident tower is the uncached reference. Prefix reuse is off.
+        placed.vision_embedding_cache = streamed;
         ninfer::Engine engine(placed);
         for (const auto& input : prompts) {
             const auto start  = std::chrono::steady_clock::now();
@@ -1279,6 +1284,17 @@ void vision_residency_test(const char* artifact) {
                   "a media request completes");
             check((result.timings.overlay_windows > 0) == streamed,
                   "a request reports the items the streamed tower encoded");
+            if (streamed && results[1].size() == 2) {
+                check(result.timings.overlay_windows == 1,
+                      "only the uncached image stages the tower in a mixed prompt");
+                auto again = engine.generate(engine.prepare(input), r);
+                check(again.timings.overlay_windows == 0 &&
+                          again.timings.overlay_staged_bytes == 0 &&
+                          again.timings.overlay_window_seconds == 0.0,
+                      "a warm prompt stages no Vision weights");
+                check(same_logprobs(result, again),
+                      "cached embeddings preserve the mixed prompt's tokens and logprobs");
+            }
             results[streamed ? 1 : 0].push_back(std::move(result));
         }
     }

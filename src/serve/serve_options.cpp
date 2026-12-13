@@ -631,6 +631,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default off)\n"
            "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
@@ -1598,6 +1599,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             continue;
         }
+        if (product::switch_option(arg, "vision-embedding-cache",
+                                   [&](bool on) { options.vision_embedding_cache = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "vision-adaptive-video",
                                    [&](bool on) { options.vision_adaptive_video = on; })) {
             continue;
@@ -2254,6 +2259,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
+    if (options.vision_embedding_cache && !options.enable_vision) {
+        throw product::OptionConflict({"vision-embedding-cache", "vision"},
+                                      "--vision-embedding-cache requires --vision");
+    }
     if (options.vision_adaptive_video && !options.enable_vision) {
         throw product::OptionConflict({"vision-adaptive-video", "vision"},
                                       "--vision-adaptive-video requires --vision");

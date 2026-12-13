@@ -542,10 +542,10 @@ struct StructuredCompiler::Impl {
     xgrammar::GrammarCompiler compiler;
     std::mutex mutex;
 
-    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids)
+    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids, std::int64_t cache_bytes)
         : vocabulary(std::make_shared<const std::vector<std::string>>(std::move(vocab))),
           tokenizer(*vocabulary, xgrammar::VocabType::RAW, static_cast<int>(vocabulary->size()), stop_ids),
-          compiler(tokenizer, 4, true, 256 * 1024 * 1024) {
+          compiler(tokenizer, 4, true, cache_bytes) {
         auto flags = std::make_shared<std::vector<std::uint8_t>>(vocabulary->size());
         for (int token : stop_ids) {
             if (token < 0 || static_cast<std::size_t>(token) >= flags->size())
@@ -556,8 +556,9 @@ struct StructuredCompiler::Impl {
     }
 };
 
-StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops)
-    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops))) {}
+StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops,
+                                       std::int64_t cache_bytes)
+    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops), cache_bytes)) {}
 
 StructuredCompiler::~StructuredCompiler() = default;
 

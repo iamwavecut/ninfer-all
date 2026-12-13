@@ -79,7 +79,9 @@ private:
 
 class StructuredCompiler {
 public:
-    StructuredCompiler(std::vector<std::string> decoded_vocab, std::vector<int> stop_tokens);
+    static constexpr std::int64_t kCacheBytes = 256 * 1024 * 1024;
+    StructuredCompiler(std::vector<std::string> decoded_vocab, std::vector<int> stop_tokens,
+                       std::int64_t cache_bytes = kCacheBytes);
     ~StructuredCompiler();
     std::shared_ptr<GrammarState> compile(const StructuredOutputOptions& options,
                                           const StructuredOutputEnvelope& envelope = {});

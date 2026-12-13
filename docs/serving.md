@@ -560,7 +560,9 @@ shows (`<parameter=NAME>`, a newline, the value, a newline, `</parameter>`): a s
 text and any other value JSON, required parameters appear, undeclared ones cannot, and the schema
 rules above apply. The schema must describe an object and cannot use `uniqueItems`. This holds
 with or without a response format; without one, text around the calls stays free and only the
-calls are constrained, starting inside the opened call when `tool_choice` forced it. DeepSeek-V4.1's
+calls are constrained, starting inside the opened call when `tool_choice` forced it. With automatic
+choice, the grammar accepts Qwen's opening and closing call markers even when the tokenizer
+stores them as special tokens. DeepSeek-V4.1's
 strict calls follow the same rules in its DSML form (`<｜DSML｜ parameter name="NAME"
 string="true">` for a string value, `string="false">` and the JSON for any other). Inkling 2's
 strict calls hold the JSON its call blocks carry, `{"name":NAME,"args":{...}}` with the arguments
@@ -1827,6 +1829,18 @@ mode is 8 Gi-pixels; encoded-media and HTTP limits stay unchanged. Images and ot
 families retain their existing preprocessing. This option changes spatial detail and token
 counts; it does not promise identical model output to checkpoint geometry.
 
+#### Vision embedding cache
+
+With `--vision --vision-embedding-cache`, Qwen4 and Flash-Next can reuse projected BF16 image
+and video embeddings in RAM. The prompt prefix and the placement of the media can change.
+The encoder instance, prepared patches, geometry and encoder position controls must match.
+This option works with resident and overlay Vision. It is off by default.
+
+A miss runs the usual encoder. The server copies the output into the [prepared media cache](#prepared-media-cache)
+only if it fits both byte limits. The copy counts against the live limit until the last reference
+is released. Setting `--media-cache-mib 0` disables reuse. Entries expire when evicted or when
+the engine exits.
+
 #### Prepared media cache
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
@@ -2942,6 +2956,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--vision-residency resident\|overlay\|cpu` | `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)) | `resident` |
 | `--vision-cpu` | `--vision` with `--vision-residency cpu` | off |
 | `--vision-max-merged N` | merged-token budget of one media item, `[64, 16384]`; larger images and video frame pairs are downscaled at preprocessing instead of being rejected, and the overlay window is sized for it. Gemma 4 (at least 70): the most soft tokens an image or video frame takes, rounded down to its budgets 70, 140, 280, 560, 1120; an image takes 280 (70 at `detail: low`, this bound at `detail: high`), a video frame 70 | 16384 |
+| `--vision-embedding-cache` | Reuse projected BF16 image and video embeddings in the Qwen4 and Flash-Next media cache. Requires `--vision`. | off |
 | `--vision-adaptive-video` | opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Vision window, context and live media bytes | off |
 | `--no-cuda-graph` | disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve | graphs on, except host or disk experts under WDDM |
 | `--cuda-graph` | CUDA Graph decode also where it is off by default: Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 with host or disk experts on Windows and under WSL2, where such graphs hung ([Windows](build-windows.md#build)) | see `--no-cuda-graph` |

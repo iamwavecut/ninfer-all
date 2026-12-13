@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/digest.h"
 
 #include "core/host_worker_pool.h"
 
@@ -26,7 +27,8 @@ struct KeyHash {
         for (std::uint8_t byte : key.digest) {
             value ^= static_cast<std::size_t>(byte) + 0x9e3779b9U + (value << 6U) + (value >> 2U);
         }
-        return value ^ static_cast<std::size_t>(key.modality);
+        return (value ^ static_cast<std::size_t>(key.modality)) +
+               static_cast<std::size_t>(key.stage) * 0x9e3779b9U;
     }
 };
 
@@ -179,6 +181,8 @@ struct MediaPreprocessCache::Impl {
         std::uint64_t singleflight_waits = 0;
         std::uint64_t evictions          = 0;
         std::uint64_t oversize_bypasses  = 0;
+        std::uint64_t embedding_hits     = 0;
+        std::uint64_t embedding_misses   = 0;
     };
 
     Impl(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
@@ -223,6 +227,26 @@ struct MediaPreprocessCache::Impl {
             state->account->changed.wait_for(lock, std::chrono::milliseconds(10));
         }
 
+        return make_reserved_payload(elements, bytes);
+    }
+
+    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    try_allocate_payload(std::size_t elements) {
+        if (!elements ||
+            elements > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
+            return {};
+        }
+        const auto bytes = elements * sizeof(std::uint16_t);
+        // No waiting here: the caller may itself own all the live patch bytes.
+        // Leave the retained cache and the admission gate intact.
+        if (!state->account->try_reserve(bytes)) { return {}; }
+        try {
+            return make_reserved_payload(elements, bytes);
+        } catch (const std::bad_alloc&) { return {}; }
+    }
+
+    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    make_reserved_payload(std::size_t elements, std::size_t bytes) {
         qwen3_5::PreparedMediaPayload* payload = nullptr;
         try {
             payload                 = new qwen3_5::PreparedMediaPayload();
@@ -257,6 +281,11 @@ MediaPreprocessCache::~MediaPreprocessCache() = default;
 std::shared_ptr<qwen3_5::PreparedMediaPayload>
 MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationControl& control) {
     return impl_->allocate_payload(elements, control);
+}
+
+std::shared_ptr<qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::try_allocate_payload(std::size_t elements) {
+    return impl_->try_allocate_payload(elements);
 }
 
 MediaPreparationPermit MediaPreprocessCache::acquire_request(const PreparationControl& control,
@@ -295,6 +324,9 @@ PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& key,
                                                  const PreparationControl& control,
                                                  Builder builder) {
     check_preparation_control(control);
+    if (key.stage != MediaCacheStage::Patches) {
+        throw std::invalid_argument("media preparation requires a patch cache key");
+    }
     PendingMedia pending;
     {
         std::lock_guard lock(impl_->state->mutex);
@@ -422,6 +454,113 @@ PreparedMedia MediaPreprocessCache::await(const PendingMedia& pending,
     return pending.flight->result;
 }
 
+std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::find_vision_embedding(const MediaCacheKey& key, std::size_t elements) {
+    if (key.stage != MediaCacheStage::VisionEmbedding || !elements) { return {}; }
+    auto& state = *impl_->state;
+    std::lock_guard lock(state.mutex);
+    const auto found = state.ready.find(key);
+    if (found == state.ready.end() || !found->second.media.payload ||
+        found->second.media.payload->patch_elements != elements) {
+        ++state.embedding_misses;
+        return {};
+    }
+    state.lru.splice(state.lru.begin(), state.lru, found->second.lru);
+    ++state.embedding_hits;
+    return found->second.media.payload;
+}
+
+bool MediaPreprocessCache::capture_vision_embedding(const MediaCacheKey& key, std::size_t elements,
+                                                    const Writer& write) {
+    auto& state = *impl_->state;
+    if (key.stage != MediaCacheStage::VisionEmbedding || !elements ||
+        elements > state.capacity_bytes / sizeof(std::uint16_t)) {
+        return false;
+    }
+    auto payload = impl_->try_allocate_payload(elements);
+    if (!payload) { return false; }
+    // Do not wait for the device with the cache locked. Publish only after a
+    // successful copy. Another request may have finished the same key meanwhile.
+    write(payload->mutable_span());
+    const auto output = payload->span();
+    const auto bytes  = output.size_bytes();
+    std::lock_guard lock(state.mutex);
+    if (auto found = state.ready.find(key); found != state.ready.end()) {
+        const auto& prior = found->second.media.payload;
+        if (!prior || prior->patch_elements != elements ||
+            !std::equal(output.begin(), output.end(), prior->span().begin())) {
+            return false;
+        }
+        state.lru.splice(state.lru.begin(), state.lru, found->second.lru);
+        return true;
+    }
+    try {
+        // The same LRU and the same retained budget cover patches and outputs.
+        while (state.retained_bytes > state.capacity_bytes - bytes) {
+            if (!state.evict_one_locked()) { return false; }
+        }
+        state.lru.push_front(key);
+        try {
+            state.ready.emplace(
+                key, Impl::Ready{PreparedMedia{.item = {}, .payload = std::move(payload)}, bytes,
+                                 state.lru.begin()});
+        } catch (...) {
+            state.lru.pop_front();
+            throw;
+        }
+        state.retained_bytes += bytes;
+        return true;
+    } catch (const std::bad_alloc&) { return false; }
+}
+
+namespace {
+
+// Stable, domain-separated serialization: no native struct layout, pointers,
+// machine endianness or process state. Shape is part of the identity.
+MediaCacheKey embedding_media_key(const runtime::VisionEmbeddingKey& key) {
+    constexpr std::string_view domain = "ninfer.vision.embedding.bf16.v1";
+    std::array<std::uint8_t, domain.size() + 32 + 32 + 1 + 8 + 8> bytes{};
+    auto out = std::copy(domain.begin(), domain.end(), bytes.begin());
+    out      = std::copy(key.encoder.begin(), key.encoder.end(), out);
+    out      = std::copy(key.input.begin(), key.input.end(), out);
+    *out++   = static_cast<std::uint8_t>(key.modality);
+    for (auto number : {key.rows, key.width}) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            *out++ = static_cast<std::uint8_t>(number >> shift);
+        }
+    }
+    return MediaCacheKey{
+        .digest   = sha256(bytes),
+        .modality = key.modality == runtime::VisionEmbeddingModality::Image ? Modality::Image
+                                                                            : Modality::Video,
+        .stage    = MediaCacheStage::VisionEmbedding,
+    };
+}
+
+} // namespace
+
+runtime::VisionEmbeddingLease
+MediaPreprocessCache::lookup(const runtime::VisionEmbeddingKey& key) noexcept {
+    const auto elements = key.elements();
+    if (!elements) { return {}; }
+    try {
+        auto payload = find_vision_embedding(embedding_media_key(key), elements);
+        if (!payload) { return {}; }
+        const auto* data = payload->span().data();
+        return {std::shared_ptr<const std::uint16_t>(std::move(payload), data), elements};
+    } catch (...) { return {}; }
+}
+
+bool MediaPreprocessCache::capture(const runtime::VisionEmbeddingKey& key, const Writer& write) {
+    const auto elements = key.elements();
+    if (!elements) { return false; }
+    MediaCacheKey media;
+    try {
+        media = embedding_media_key(key);
+    } catch (const std::bad_alloc&) { return false; }
+    return capture_vision_embedding(media, elements, write);
+}
+
 MediaCacheStats MediaPreprocessCache::stats() const {
     MediaCacheStats out;
     {
@@ -436,6 +575,8 @@ MediaCacheStats MediaPreprocessCache::stats() const {
         out.singleflight_waits  = impl_->state->singleflight_waits;
         out.evictions           = impl_->state->evictions;
         out.oversize_bypasses   = impl_->state->oversize_bypasses;
+        out.embedding_hits      = impl_->state->embedding_hits;
+        out.embedding_misses    = impl_->state->embedding_misses;
     }
     out.live_bytes                         = impl_->state->account->current();
     const HostWorkerPool::Snapshot workers = impl_->workers->snapshot();

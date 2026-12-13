@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
 #include <cstddef>
@@ -150,6 +151,8 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    // Borrowed from the model frontend; the executor does not own it.
+    [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},

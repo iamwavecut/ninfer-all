@@ -32,6 +32,7 @@
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <cstdint>
 #include <functional>
@@ -143,13 +144,14 @@ struct MediaItem {
     const qwen3_5::VisionItemControl* control = nullptr;
 };
 
-// One round of a prompt's media (Executor::set_media): the items it encoded, the prompt position
-// up to which their embeddings let the prompt prefill, and with a streamed tower the bytes of its
-// blocks the items uploaded.
+// One media round covers both encoded and cached items. Only an encoder miss
+// can stream tower weights. The ready position bounds the next prompt step.
 struct MediaRound {
     std::size_t encoded = 0;
+    std::size_t cached = 0;
     std::uint32_t ready = 0;
     std::uint64_t streamed_bytes = 0;
+    double streamed_seconds = 0.0;
 };
 
 // One sequence's prompt tokens in a packed prompt span (Executor::forward_pieces).
@@ -394,7 +396,8 @@ public:
     // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
     // tower has run.
     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
+                         runtime::VisionEmbeddingCache* cache = nullptr);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
