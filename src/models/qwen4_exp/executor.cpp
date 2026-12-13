@@ -31,6 +31,7 @@
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/qwen3_5/execution/vision.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/cast.h"
@@ -70,6 +71,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1587,6 +1589,12 @@ struct Executor::Impl {
     // prompts (workspace_lend_from).
     std::optional<qwen3_5::execution::VisionParameters> vision_parameters;
     std::unique_ptr<qwen3_5::execution::VisionContext> vision_context;
+    // RAM-only: scope keys to this immutable executor instance, including
+    // its actual weights and device path. Never reuse across executor lifetimes.
+    const std::uint64_t vision_cache_instance = [] {
+        static std::atomic<std::uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }();
     qwen3_5::execution::VisionWorkspacePlan vision_plan;
     std::size_t vision_window = 0;
     DeviceBuffer vision_backing, vision_embeddings;
@@ -3382,7 +3390,8 @@ struct Executor::Impl {
     }
 
     MediaRound set_media(std::uint32_t s, std::span<const MediaItem> items,
-                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta) {
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
+                         runtime::VisionEmbeddingCache* cache) {
         if (!has_vision()) {
             throw std::invalid_argument("the model was loaded without its Vision tower");
         }
@@ -3400,6 +3409,16 @@ struct Executor::Impl {
         const std::size_t h = config.hidden_size;
         std::size_t column  = 0;
         MediaRound round{.ready = static_cast<std::uint32_t>(tokens)};
+        runtime::VisionDigest encoder{};
+        if (cache) {
+            try {
+                const std::string identity =
+                    std::string(vision_context ? "qwen4-resident-serial-bf16-v1:"
+                                               : "qwen4-overlay-serial-bf16-v1:") +
+                    std::to_string(vision_cache_instance);
+                encoder = qwen3_5::frontend::sha256(identity);
+            } catch (...) { cache = nullptr; }
+        }
         for (const MediaItem& item : items) {
             const auto& control = *item.control;
             // An item wholly inside the prefix the sequence holds is in its state already.
@@ -3416,7 +3435,17 @@ struct Executor::Impl {
                 break;
             }
             void* const into = static_cast<std::byte*>(vision_embeddings.p) + column * h * 2;
-            if (vision_context) {
+            const auto key = cache ? qwen3_5::vision_embedding_key(
+                encoder, item.patches, control, h) : runtime::VisionEmbeddingKey{};
+            const auto hit = cache && key.elements() ? cache->lookup(key)
+                : runtime::VisionEmbeddingLease{};
+            const bool usable_hit = hit && hit.elements == key.elements();
+            if (usable_hit) {
+                CUDA_CHECK(cudaMemcpyAsync(into, hit.span().data(), hit.span().size_bytes(),
+                                           cudaMemcpyHostToDevice, ranks[0].stream));
+                // Keep the charged lease alive until the transfer has completed.
+                CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+            } else if (vision_context) {
                 Tensor output = qwen3_5::execution::VisionContext::bind_output(
                     backing, vision_plan, control.merged_count);
                 vision_context->encode(qwen3_5::execution::VisionItemView{item.patches, &control},
@@ -3425,6 +3454,15 @@ struct Executor::Impl {
                                            cudaMemcpyDeviceToDevice, ranks[0].stream));
             } else {
                 round.streamed_bytes += encode_streamed(item, into);
+            }
+            if (!usable_hit && cache && key.elements()) {
+                auto scratch = cache->try_allocate(key.elements());
+                if (scratch && scratch.elements == key.elements()) {
+                    CUDA_CHECK(cudaMemcpyAsync(scratch.span().data(), into, scratch.span().size_bytes(),
+                                               cudaMemcpyDeviceToHost, ranks[0].stream));
+                    CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
+                    (void)cache->remember(key, scratch.span());
+                }
             }
             for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
                 const std::int32_t at = control.scatter_indices[j];
@@ -11910,9 +11948,9 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 
 MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
                                std::vector<std::int32_t> rope_positions,
-                               std::int32_t rope_delta) {
+                               std::int32_t rope_delta, runtime::VisionEmbeddingCache* cache) {
     impl_->settle_mtp();
-    return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta);
+    return impl_->set_media(sequence, items, std::move(rope_positions), rope_delta, cache);
 }
 
 bool Executor::vision() const noexcept { return impl_->has_vision(); }

@@ -32,6 +32,7 @@
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <cstdint>
 #include <functional>
@@ -394,7 +395,8 @@ public:
     // media replace them, so the prompt must be prefilled to `ready` before that. Returns once the
     // tower has run.
     MediaRound set_media(std::uint32_t sequence, std::span<const MediaItem> items,
-                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta);
+                         std::vector<std::int32_t> rope_positions, std::int32_t rope_delta,
+                         runtime::VisionEmbeddingCache* cache = nullptr);
     [[nodiscard]] bool vision() const noexcept;
 
     // Speculative decoding with the MTP block or the DFlash2 drafter; every call needs an
