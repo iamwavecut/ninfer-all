@@ -429,6 +429,8 @@ std::string usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+           "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
+           "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
            "\n"
@@ -714,17 +716,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else {
                 throw std::invalid_argument("--vision-offload must be on or off");
             }
+        } else if (product::switch_option(arg, "vision-adaptive-video",
+                                          [&](bool on) { options.vision_adaptive_video = on; })) {
         } else if (arg == "--vision-max-merged") {
             options.vision_max_merged_tokens = parse_u32(value(arg), "vision-max-merged");
             vision_max_merged_explicit       = true;
             if (options.vision_max_merged_tokens < 64 || options.vision_max_merged_tokens > 16384) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
             }
-        } else if (product::switch_option(arg, "cuda-graph",
-                                          [&](bool on) {
-                                              options.cuda_graph_mode =
-                                                  on ? CudaGraphMode::On : CudaGraphMode::Off;
-                                          })) {
+        } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                       options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+                   })) {
         } else if (arg == "--gpu-clock-floor") {
             options.gpu_clock_floor_mhz = parse_u32(value(arg), "gpu-clock-floor");
             if (options.gpu_clock_floor_mhz == 0 || options.gpu_clock_floor_mhz > 5000) {
@@ -850,6 +852,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
+    if (options.vision_adaptive_video && !options.enable_vision) {
+        throw product::OptionConflict({"vision-adaptive-video", "vision"},
+                                      "--vision-adaptive-video requires --vision");
+    }
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");

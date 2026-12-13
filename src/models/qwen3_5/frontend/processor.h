@@ -192,6 +192,8 @@ struct ProcessorOptions {
     std::uint64_t max_raw_patches          = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t max_vision_tokens        = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t max_patch_bytes          = kDefaultMediaLiveBytes;
+    // Nonzero: Qwen4 video caps each two-frame group's spatial tokens, not the clip.
+    std::uint32_t video_group_tokens       = 0;
     double video_fps                       = 2.0;
     int video_min_frames                   = 4;
     int video_max_frames                   = 768;
