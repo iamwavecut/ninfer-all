@@ -647,7 +647,7 @@ struct EngineOptions {
     bool gumbel_sampling = false;
     // Admit waiting requests to free lanes while other requests prefill, instead of holding
     // admission until the staged prefill finishes.
-    bool concurrent_prefill = false;
+    bool concurrent_prefill = true;
     // A broken internal invariant (std::logic_error) in the worker fails the active and
     // materializing requests and keeps serving the queue, as an out-of-memory failure does, instead
     // of failing the Engine. Eight consecutive recoveries without a completed unit still fail it.

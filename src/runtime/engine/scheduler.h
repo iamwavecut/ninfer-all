@@ -466,7 +466,7 @@ public:
 
 private:
     std::uint64_t prefill_lanes_ = 0; // bit i set when lane i owns staged prefill
-    bool concurrent_prefill_     = false;
+    bool concurrent_prefill_     = true;
     std::uint32_t decode_rounds_ = 1;
     std::uint32_t chunk_tokens_  = 1;
     // Prefill units each lane owning staged prefill has been passed over since its last one.
