@@ -26,6 +26,85 @@
 #include <utility>
 
 namespace ninfer::models::qwen3_5::frontend {
+
+// Only a model with ignore_merges needs to look up ordinary words. Index the raw
+// bytes once at load time. Keep the keys in one buffer, including embedded zeros,
+// so a lookup needs neither the byte-level alphabet nor an allocated string.
+class WholeWords {
+public:
+    explicit WholeWords(std::size_t count) {
+        std::size_t size = 1;
+        while (size < 2 * count) { size *= 2; }
+        slots_.resize(size, -1);
+        ids_.reserve(count);
+        offsets_.reserve(count + 1);
+    }
+
+    void insert(int id, std::string_view word) {
+        if (word.size() < 2) { return; }
+        auto i = bucket(word);
+        while (slots_[i] >= 0) { i = (i + 1) & (slots_.size() - 1); }
+        slots_[i] = static_cast<int>(ids_.size());
+        ids_.push_back(id);
+        bytes_.append(word);
+        offsets_.push_back(bytes_.size());
+    }
+
+    [[nodiscard]] int find(std::string_view word) const noexcept {
+        for (auto i = bucket(word); slots_[i] >= 0; i = (i + 1) & (slots_.size() - 1)) {
+            const auto key   = static_cast<std::size_t>(slots_[i]);
+            const auto start = offsets_[key];
+            if (std::string_view(bytes_.data() + start, offsets_[key + 1] - start) == word) {
+                return ids_[key];
+            }
+        }
+        return -1;
+    }
+
+private:
+    std::size_t bucket(std::string_view word) const noexcept {
+        return std::hash<std::string_view>{}(word) & (slots_.size() - 1);
+    }
+
+    std::vector<int> slots_;
+    std::vector<int> ids_;
+    std::vector<std::size_t> offsets_{0};
+    std::string bytes_;
+};
+
+// Only single code points start a SentencePiece merge. Store one page per
+// occupied group of 256 code points. Page zero supplies the byte-fallback
+// sentinel for every group the vocabulary omits.
+class SentencePieceSymbols {
+public:
+    explicit SentencePieceSymbols(const std::vector<std::string>& tokens) {
+        pages_.emplace_back().fill(-1);
+        for (std::size_t id = 0; id < tokens.size(); ++id) {
+            const auto& token = tokens[id];
+            if (token.empty() || token.size() > 4) { continue; }
+            const auto cp =
+                text::unicode_internal::utf8_codepoint_at(token, 0, "SentencePiece symbol");
+            if (cp.length != token.size()) { continue; }
+            const auto value = static_cast<std::size_t>(cp.value);
+            auto& page       = index_.at(value >> 8);
+            if (page == 0) {
+                page = static_cast<std::uint16_t>(pages_.size());
+                pages_.emplace_back().fill(-1);
+            }
+            pages_[page][value & 255] = static_cast<int>(id);
+        }
+    }
+
+    [[nodiscard]] int find(std::int32_t codepoint) const noexcept {
+        const auto value = static_cast<std::size_t>(codepoint == ' ' ? 0x2581 : codepoint);
+        return pages_[index_[value >> 8]][value & 255];
+    }
+
+private:
+    std::array<std::uint16_t, 0x1100> index_{};
+    std::vector<std::array<int, 256>> pages_;
+};
+
 namespace {
 
 using Json    = nlohmann::json;
@@ -491,35 +570,6 @@ BpeMergeTable load_bpe_merge_rules(const Json& model, std::string_view label,
     return rules;
 }
 
-std::unordered_map<std::uint32_t, char> build_byte_level_decoder() {
-    std::unordered_map<std::uint32_t, char> decoder;
-    std::uint32_t next = 256;
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
-        decoder.emplace(codepoint, static_cast<char>(static_cast<unsigned char>(byte)));
-    }
-    return decoder;
-}
-
-std::string decode_byte_level_token(std::string_view token, int id) {
-    static const std::unordered_map<std::uint32_t, char> byte_decoder = build_byte_level_decoder();
-    std::string bytes;
-    const std::vector<uni::CodepointSpan> codepoints =
-        uni::utf8_codepoints(token, "Tokenizer::decode token id " + std::to_string(id));
-    bytes.reserve(codepoints.size());
-    for (const uni::CodepointSpan& codepoint : codepoints) {
-        const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
-        if (byte == byte_decoder.end()) {
-            throw std::invalid_argument("Tokenizer::decode token id " + std::to_string(id) +
-                                        " contains a character outside the byte-level alphabet");
-        }
-        bytes.push_back(byte->second);
-    }
-    return bytes;
-}
-
 std::array<std::string, 256> build_byte_level_encoder() {
     std::array<std::string, 256> encoder;
     std::uint32_t next = 256;
@@ -533,9 +583,42 @@ std::array<std::string, 256> build_byte_level_encoder() {
     return encoder;
 }
 
+// Invert the byte alphabet once. Each byte is represented by one code point,
+// including the visible stand-ins for whitespace and control bytes.
+std::string decode_byte_level_token(std::string_view token, int id, bool added = false) {
+    static const auto decoder = [] {
+        std::array<int, 512> bytes;
+        bytes.fill(-1);
+        const auto symbols = build_byte_level_encoder();
+        for (std::size_t byte = 0; byte < symbols.size(); ++byte) {
+            const auto cp = uni::utf8_codepoint_at(symbols[byte], 0, "byte alphabet");
+            bytes.at(static_cast<std::size_t>(cp.value)) = static_cast<int>(byte);
+        }
+        return bytes;
+    }();
+    std::string bytes;
+    bytes.reserve(token.size());
+    for (std::size_t i = 0; i < token.size();) {
+        const auto cp    = uni::utf8_codepoint_at(token, i, "Tokenizer::decode token");
+        const auto index = static_cast<std::size_t>(cp.value);
+        if (index >= decoder.size() || decoder[index] < 0) {
+            // Some added tokens repeat a vocabulary entry that no byte string can spell.
+            if (added) { return {}; }
+            throw std::invalid_argument("Tokenizer::decode token id " + std::to_string(id) +
+                                        " contains a character outside the byte-level alphabet");
+        }
+        bytes.push_back(static_cast<char>(static_cast<unsigned char>(decoder[index])));
+        i += cp.length;
+    }
+    return bytes;
+}
+
 bool is_newline(std::int32_t codepoint) noexcept { return codepoint == '\r' || codepoint == '\n'; }
 
 bool is_letter_or_mark(std::int32_t codepoint) noexcept {
+    if (codepoint < 128) {
+        return (codepoint >= 'a' && codepoint <= 'z') || (codepoint >= 'A' && codepoint <= 'Z');
+    }
     return uni::is_letter(codepoint) || uni::is_mark(codepoint);
 }
 
@@ -569,12 +652,16 @@ std::size_t contraction_end(std::string_view text, std::size_t at, std::size_t e
     return std::string_view::npos;
 }
 
-uni::CodepointSpan qwen_codepoint_at(std::string_view text, std::size_t offset) {
+uni::CodepointSpan input_codepoint_at(std::string_view text, std::size_t offset) {
+    if (offset < text.size()) {
+        const auto byte = static_cast<unsigned char>(text[offset]);
+        if (byte < 128) { return {.value = byte, .offset = offset, .length = 1}; }
+    }
     return uni::utf8_codepoint_at(text, offset, "Tokenizer::encode input");
 }
 
 std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
-    const uni::CodepointSpan first = qwen_codepoint_at(text, begin);
+    const uni::CodepointSpan first = input_codepoint_at(text, begin);
     const std::size_t after_first  = begin + first.length;
     const std::int32_t cp          = first.value;
 
@@ -584,12 +671,12 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
     }
 
     const bool has_next     = after_first < text.size();
-    const std::int32_t next = has_next ? qwen_codepoint_at(text, after_first).value : 0;
+    const std::int32_t next = has_next ? input_codepoint_at(text, after_first).value : 0;
     if (is_letter_or_mark(cp) ||
         (is_non_newline_non_letter_non_number(cp) && has_next && is_letter_or_mark(next))) {
         std::size_t end = is_letter_or_mark(cp) ? begin : after_first;
         while (end < text.size()) {
-            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
             if (!is_letter_or_mark(value.value)) { break; }
             end += value.length;
         }
@@ -602,12 +689,12 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
         is_non_space_non_letter_mark_number(cp)) {
         std::size_t end = cp == ' ' ? after_first : begin;
         while (end < text.size()) {
-            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
             if (!is_non_space_non_letter_mark_number(value.value)) { break; }
             end += value.length;
         }
         while (end < text.size()) {
-            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
             if (!is_newline(value.value)) { break; }
             end += value.length;
         }
@@ -620,7 +707,7 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
         std::size_t last_newline_end = std::string_view::npos;
         std::size_t count            = 0;
         while (end < text.size()) {
-            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
             if (!uni::is_whitespace(value.value)) { break; }
             last_begin = end;
             end += value.length;
@@ -654,11 +741,11 @@ bool is_flint_cjk(std::int32_t cp) noexcept {
 // The piece of Flint's first two splits that holds `begin`, which starts a word: up to three
 // numbers, a run of CJK ideographs and kana, or a run of anything else.
 std::size_t flint_piece_end(std::string_view text, std::size_t begin) {
-    const std::int32_t first = qwen_codepoint_at(text, begin).value;
+    const std::int32_t first = input_codepoint_at(text, begin).value;
     std::size_t end          = begin;
     if (uni::is_number(first)) {
         for (int count = 0; count < 3 && end < text.size(); ++count) {
-            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            const uni::CodepointSpan value = input_codepoint_at(text, end);
             if (!uni::is_number(value.value)) { break; }
             end += value.length;
         }
@@ -666,7 +753,7 @@ std::size_t flint_piece_end(std::string_view text, std::size_t begin) {
     }
     const bool cjk = is_flint_cjk(first);
     while (end < text.size()) {
-        const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+        const uni::CodepointSpan value = input_codepoint_at(text, end);
         if (uni::is_number(value.value) || is_flint_cjk(value.value) != cjk) { break; }
         end += value.length;
     }
@@ -679,7 +766,7 @@ std::size_t flint_piece_end(std::string_view text, std::size_t begin) {
 // npos where neither matches.
 std::size_t o200k_word_match(std::string_view text, std::size_t at, std::size_t end) {
     constexpr std::size_t none = std::string_view::npos;
-    const auto cp = [&](std::size_t offset) { return qwen_codepoint_at(text, offset); };
+    const auto cp = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
     // An English contraction after a word.
     const auto contraction = [&](std::size_t word_end) {
         const std::size_t after = contraction_end(text, word_end, end);
@@ -737,10 +824,10 @@ std::size_t o200k_word_match(std::string_view text, std::size_t at, std::size_t 
 // text; npos where `at` is not whitespace.
 std::size_t whitespace_match(std::string_view text, std::size_t at, std::size_t end) {
     constexpr std::size_t none = std::string_view::npos;
-    if (!uni::is_whitespace(qwen_codepoint_at(text, at).value)) { return none; }
+    if (!uni::is_whitespace(input_codepoint_at(text, at).value)) { return none; }
     std::size_t run_end = at, last_begin = at, last_newline_end = none, count = 0;
     while (run_end < end) {
-        const uni::CodepointSpan value = qwen_codepoint_at(text, run_end);
+        const uni::CodepointSpan value = input_codepoint_at(text, run_end);
         if (!uni::is_whitespace(value.value)) { break; }
         last_begin = run_end;
         run_end += value.length;
@@ -757,7 +844,7 @@ std::size_t whitespace_match(std::string_view text, std::size_t at, std::size_t 
 std::size_t flint_match(std::string_view text, std::size_t at, std::size_t end) {
     constexpr std::size_t none = std::string_view::npos;
     if (const std::size_t word = o200k_word_match(text, at, end); word != none) { return word; }
-    const auto cp = [&](std::size_t offset) { return qwen_codepoint_at(text, offset); };
+    const auto cp = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
     //  ?[\p{P}\p{S}]+[\r\n]*
     const auto punctuation = [](std::int32_t value) {
         return uni::is_punctuation(value) || uni::is_symbol(value);
@@ -776,15 +863,15 @@ std::size_t flint_match(std::string_view text, std::size_t at, std::size_t end) 
 // next.
 std::size_t flint_word_end(std::string_view text, std::size_t begin, std::size_t& piece_end) {
     if (begin >= piece_end) { piece_end = flint_piece_end(text, begin); }
-    if (uni::is_number(qwen_codepoint_at(text, begin).value)) { return piece_end; }
+    if (uni::is_number(input_codepoint_at(text, begin).value)) { return piece_end; }
     if (const std::size_t matched = flint_match(text, begin, piece_end);
         matched != std::string_view::npos) {
         return matched;
     }
     // Code points no alternative matches at stay together until one does.
-    std::size_t end = begin + qwen_codepoint_at(text, begin).length;
+    std::size_t end = begin + input_codepoint_at(text, begin).length;
     while (end < piece_end && flint_match(text, end, piece_end) == std::string_view::npos) {
-        end += qwen_codepoint_at(text, end).length;
+        end += input_codepoint_at(text, end).length;
     }
     return end;
 }
@@ -792,7 +879,7 @@ std::size_t flint_word_end(std::string_view text, std::size_t begin, std::size_t
 // The end of DeepSeek's word pattern's match at `at` within a piece ending at `end`, its
 // alternatives taken in order; npos where none matches.
 std::size_t deepseek_match(std::string_view text, std::size_t at, std::size_t end) {
-    const auto cp           = [&](std::size_t offset) { return qwen_codepoint_at(text, offset); };
+    const auto cp           = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
     const auto ascii_letter = [](std::int32_t value) {
         return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
     };
@@ -845,7 +932,7 @@ std::size_t o200k_word_end(std::string_view text, std::size_t begin) {
     constexpr std::size_t none = std::string_view::npos;
     const std::size_t end      = text.size();
     if (const std::size_t word = o200k_word_match(text, begin, end); word != none) { return word; }
-    const auto cp = [&](std::size_t offset) { return qwen_codepoint_at(text, offset); };
+    const auto cp = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
     const uni::CodepointSpan first = cp(begin);
     // \p{N}{1,3}
     if (uni::is_number(first.value)) {
@@ -881,14 +968,14 @@ std::size_t split_word_end(ByteLevelSplit split, std::string_view text, std::siz
     if (split == ByteLevelSplit::O200k) { return o200k_word_end(text, begin); }
     if (split == ByteLevelSplit::Flint) { return flint_word_end(text, begin, piece_end); }
     if (begin >= piece_end) { piece_end = flint_piece_end(text, begin); }
-    if (uni::is_number(qwen_codepoint_at(text, begin).value)) { return piece_end; }
+    if (uni::is_number(input_codepoint_at(text, begin).value)) { return piece_end; }
     if (const std::size_t matched = deepseek_match(text, begin, piece_end);
         matched != std::string_view::npos) {
         return matched;
     }
-    std::size_t end = begin + qwen_codepoint_at(text, begin).length;
+    std::size_t end = begin + input_codepoint_at(text, begin).length;
     while (end < piece_end && deepseek_match(text, end, piece_end) == std::string_view::npos) {
-        end += qwen_codepoint_at(text, end).length;
+        end += input_codepoint_at(text, end).length;
     }
     return end;
 }
@@ -938,17 +1025,146 @@ std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, i
     return ids;
 }
 
+constexpr std::size_t kShortWordBytes = 16;
+
+// For short words, keep the live symbols and their right-hand merge ranks
+// in byte order. Only the two edges around a merge can change. Equal
+// ranks pick the first edge, as in the heap for long words.
+bool append_short_word(std::vector<int>& ids, std::string_view word,
+                       const BpeMergeTable& merge_rules, const std::array<int, 256>& byte_token_ids,
+                       std::size_t max_tokens, std::vector<std::size_t>* token_ends,
+                       std::size_t offset) {
+    int symbols[kShortWordBytes];
+    const BpeMergeEntry* pairs[kShortWordBytes];
+    int next[kShortWordBytes];
+    const int count = static_cast<int>(word.size());
+    for (int i = 0; i < count; ++i) {
+        symbols[i] = byte_token_ids[static_cast<unsigned char>(word[static_cast<std::size_t>(i)])];
+        if (symbols[i] < 0) {
+            throw std::invalid_argument(
+                "Tokenizer::encode produced byte symbol outside vocabulary");
+        }
+        next[i] = i + 1;
+    }
+    const auto update = [&](int i) {
+        pairs[i] = next[i] < count ? merge_rules.find(merge_pair_key(symbols[i], symbols[next[i]]))
+                                   : nullptr;
+    };
+    for (int i = 0; i < count; ++i) { update(i); }
+    for (;;) {
+        int best = -1, before = -1, previous = -1;
+        for (int i = 0; next[i] < count; i = next[i]) {
+            if (pairs[i] && (best < 0 || pairs[i]->rank < pairs[best]->rank)) {
+                best   = i;
+                before = previous;
+            }
+            previous = i;
+        }
+        if (best < 0) { break; }
+        symbols[best] = pairs[best]->result;
+        next[best]    = next[next[best]];
+        update(best);
+        if (before >= 0) { update(before); }
+    }
+    for (int i = 0; i < count; i = next[i]) {
+        ids.push_back(symbols[i]);
+        if (token_ends != nullptr) {
+            token_ends->push_back(offset + static_cast<std::size_t>(next[i]));
+        }
+        if (ids.size() == max_tokens) { return false; }
+    }
+    return true;
+}
+
+// The same ranked merges apply to a long byte-level word and to a SentencePiece run.
+bool append_merged_nodes(std::vector<int>& ids, std::vector<BpeNode>& nodes,
+                         const BpeMergeTable& merge_rules, std::size_t max_tokens,
+                         std::vector<std::size_t>* token_ends, std::size_t offset) {
+    std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
+    const auto push_candidate = [&](int left) {
+        if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
+        const int right = nodes[static_cast<std::size_t>(left)].next;
+        if (right < 0) { return; }
+        const BpeMergeEntry* rule =
+            merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
+                                            nodes[static_cast<std::size_t>(right)].symbol));
+        if (rule == nullptr) { return; }
+        queue.push(BpeCandidate{
+            .rank             = rule->rank,
+            .left             = left,
+            .right            = right,
+            .result           = rule->result,
+            .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
+            .right_generation = nodes[static_cast<std::size_t>(right)].generation,
+        });
+    };
+    for (std::size_t index = 0; index + 1 < nodes.size(); ++index) {
+        push_candidate(static_cast<int>(index));
+    }
+    while (!queue.empty()) {
+        const BpeCandidate candidate = queue.top();
+        queue.pop();
+        BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
+        BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
+        if (!left.live || !right.live || left.next != candidate.right ||
+            left.generation != candidate.left_generation ||
+            right.generation != candidate.right_generation) {
+            continue;
+        }
+        left.symbol = candidate.result;
+        left.end    = right.end;
+        ++left.generation;
+        left.next  = right.next;
+        right.live = false;
+        ++right.generation;
+        if (left.next >= 0) {
+            nodes[static_cast<std::size_t>(left.next)].previous = candidate.left;
+        }
+        push_candidate(left.previous);
+        push_candidate(candidate.left);
+    }
+    for (int node = nodes.empty() ? -1 : 0; node >= 0;
+         node     = nodes[static_cast<std::size_t>(node)].next) {
+        ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
+        if (token_ends != nullptr) {
+            token_ends->push_back(offset + nodes[static_cast<std::size_t>(node)].end);
+        }
+        if (ids.size() == max_tokens) { return false; }
+    }
+    return true;
+}
+
+bool append_long_word(std::vector<int>& ids, std::string_view word,
+                      const BpeMergeTable& merge_rules, const std::array<int, 256>& byte_token_ids,
+                      std::size_t max_tokens, std::vector<std::size_t>* token_ends,
+                      std::size_t offset) {
+    std::vector<BpeNode> nodes(word.size());
+    for (std::size_t index = 0; index < word.size(); ++index) {
+        const unsigned char byte = static_cast<unsigned char>(word[index]);
+        const int symbol         = byte_token_ids[byte];
+        if (symbol < 0) {
+            throw std::invalid_argument(
+                "Tokenizer::encode produced byte symbol outside vocabulary");
+        }
+        nodes[index] = BpeNode{.symbol   = symbol,
+                               .previous = index == 0 ? -1 : static_cast<int>(index - 1),
+                               .next = index + 1 == word.size() ? -1 : static_cast<int>(index + 1),
+                               .end  = index + 1};
+    }
+
+    return append_merged_nodes(ids, nodes, merge_rules, max_tokens, token_ends, offset);
+}
+
 // `offset` is where `normalized` starts in the run whose token_ends and word_ends it extends. With
 // `whole_words` (model.ignore_merges), a word whose byte symbols the vocabulary holds whole is
-// that one token.
+// that one token. Keep word frontiers relative to the run so a prefix can be copied as is.
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
                                ByteLevelSplit split, const BpeMergeTable& merge_rules,
                                const std::array<int, 256>& byte_token_ids,
-                               const std::unordered_map<std::string, int>* whole_words,
-                               std::size_t max_tokens,
-                               std::vector<std::size_t>* token_ends = nullptr,
-                               std::vector<BpeWordEnd>* word_ends   = nullptr,
-                               std::size_t offset                   = 0) {
+                               const WholeWords* whole_words, std::size_t max_tokens,
+                               std::vector<std::size_t>* token_ends,
+                               std::vector<BpeWordEnd>* word_ends, std::size_t offset,
+                               std::size_t token_base) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
 
@@ -958,92 +1174,26 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                                     ? qwen_word_end(normalized, begin)
                                     : split_word_end(split, normalized, begin, piece_end);
         const std::string_view word(normalized.data() + begin, end - begin);
-        if (whole_words != nullptr && word.size() > 1) {
-            static const std::array<std::string, 256> byte_encoder = build_byte_level_encoder();
-            std::string symbols;
-            symbols.reserve(word.size() * 2);
-            for (const char byte : word) { symbols += byte_encoder[static_cast<unsigned char>(byte)]; }
-            if (const auto whole = whole_words->find(symbols); whole != whole_words->end()) {
-                ids.push_back(whole->second);
-                if (token_ends != nullptr) { token_ends->push_back(offset + end); }
-                if (ids.size() == max_tokens) { return false; }
-                if (word_ends != nullptr) {
-                    word_ends->push_back(
-                        BpeWordEnd{.normalized_offset = offset + end, .token_frontier = ids.size()});
-                }
-                begin = end;
-                continue;
-            }
-        }
-        std::vector<BpeNode> nodes(word.size());
-        for (std::size_t index = 0; index < word.size(); ++index) {
-            const unsigned char byte = static_cast<unsigned char>(word[index]);
-            const int symbol         = byte_token_ids[byte];
-            if (symbol < 0) {
-                throw std::invalid_argument(
-                    "Tokenizer::encode produced byte symbol outside vocabulary");
-            }
-            nodes[index] =
-                BpeNode{.symbol   = symbol,
-                        .previous = index == 0 ? -1 : static_cast<int>(index - 1),
-                        .next     = index + 1 == word.size() ? -1 : static_cast<int>(index + 1),
-                        .end      = index + 1};
-        }
-
-        std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
-        const auto push_candidate = [&](int left) {
-            if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
-            const int right = nodes[static_cast<std::size_t>(left)].next;
-            if (right < 0) { return; }
-            const BpeMergeEntry* rule =
-                merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
-                                                nodes[static_cast<std::size_t>(right)].symbol));
-            if (rule == nullptr) { return; }
-            queue.push(BpeCandidate{
-                .rank             = rule->rank,
-                .left             = left,
-                .right            = right,
-                .result           = rule->result,
-                .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
-                .right_generation = nodes[static_cast<std::size_t>(right)].generation,
-            });
-        };
-        for (std::size_t index = 0; index + 1 < nodes.size(); ++index) {
-            push_candidate(static_cast<int>(index));
-        }
-        while (!queue.empty()) {
-            const BpeCandidate candidate = queue.top();
-            queue.pop();
-            BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
-            BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
-            if (!left.live || !right.live || left.next != candidate.right ||
-                left.generation != candidate.left_generation ||
-                right.generation != candidate.right_generation) {
-                continue;
-            }
-            left.symbol = candidate.result;
-            left.end    = right.end;
-            ++left.generation;
-            left.next  = right.next;
-            right.live = false;
-            ++right.generation;
-            if (left.next >= 0) {
-                nodes[static_cast<std::size_t>(left.next)].previous = candidate.left;
-            }
-            push_candidate(left.previous);
-            push_candidate(candidate.left);
-        }
-        for (int node = nodes.empty() ? -1 : 0; node >= 0;
-             node     = nodes[static_cast<std::size_t>(node)].next) {
-            ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
-            if (token_ends != nullptr) {
-                token_ends->push_back(offset + begin + nodes[static_cast<std::size_t>(node)].end);
-            }
+        const int single = word.size() == 1
+                               ? byte_token_ids[static_cast<unsigned char>(word.front())]
+                           : whole_words != nullptr ? whole_words->find(word)
+                                                    : -1;
+        if (single >= 0) {
+            ids.push_back(single);
+            if (token_ends != nullptr) { token_ends->push_back(offset + end); }
             if (ids.size() == max_tokens) { return false; }
+        } else if (word.size() <= kShortWordBytes) {
+            if (!append_short_word(ids, word, merge_rules, byte_token_ids, max_tokens, token_ends,
+                                   offset + begin)) {
+                return false;
+            }
+        } else if (!append_long_word(ids, word, merge_rules, byte_token_ids, max_tokens, token_ends,
+                                     offset + begin)) {
+            return false;
         }
         if (word_ends != nullptr) {
-            word_ends->push_back(
-                BpeWordEnd{.normalized_offset = offset + end, .token_frontier = ids.size()});
+            word_ends->push_back(BpeWordEnd{.normalized_offset = offset + end,
+                                            .token_frontier    = ids.size() - token_base});
         }
         begin = end;
     }
@@ -1107,26 +1257,19 @@ std::string decode_sentencepiece_token(std::string_view token) {
 // BPE over the code points of one ordinary run, with spaces replaced by U+2581. `ends` receives
 // each token's end in the run's original bytes.
 bool append_sentencepiece_ids(std::vector<int>& ids, std::string_view text,
-                              const BpeMergeTable& merge_rules,
-                              const std::unordered_map<std::string, int>& token_to_id,
+                              const BpeMergeTable& merge_rules, const SentencePieceSymbols& symbols,
                               const std::array<int, 256>& byte_ids, std::size_t max_tokens,
                               std::vector<std::size_t>* ends) {
     if (text.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
     std::vector<BpeNode> nodes;
     nodes.reserve(text.size());
-    std::string piece;
     for (std::size_t begin = 0; begin < text.size();) {
-        const uni::CodepointSpan cp = uni::utf8_codepoint_at(text, begin, "Tokenizer::encode input");
+        const uni::CodepointSpan cp = input_codepoint_at(text, begin);
         const std::size_t end       = begin + cp.length;
-        if (cp.value == ' ') {
-            piece.assign(kSentencePieceSpace);
-        } else {
-            piece.assign(text.substr(begin, cp.length));
-        }
-        const auto found = token_to_id.find(piece);
-        if (found != token_to_id.end()) {
-            nodes.push_back(BpeNode{.symbol = found->second, .end = end});
+        const int id                = symbols.find(cp.value);
+        if (id >= 0) {
+            nodes.push_back(BpeNode{.symbol = id, .end = end});
         } else {
             for (std::size_t b = begin; b < end; ++b) {
                 const int symbol = byte_ids[static_cast<unsigned char>(text[b])];
@@ -1142,50 +1285,7 @@ bool append_sentencepiece_ids(std::vector<int>& ids, std::string_view text,
         nodes[i].previous = i == 0 ? -1 : static_cast<int>(i - 1);
         nodes[i].next     = i + 1 == nodes.size() ? -1 : static_cast<int>(i + 1);
     }
-    std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
-    const auto push_candidate = [&](int left) {
-        if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
-        const int right = nodes[static_cast<std::size_t>(left)].next;
-        if (right < 0) { return; }
-        const BpeMergeEntry* rule =
-            merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
-                                            nodes[static_cast<std::size_t>(right)].symbol));
-        if (rule == nullptr) { return; }
-        queue.push(BpeCandidate{.rank             = rule->rank,
-                                .left             = left,
-                                .right            = right,
-                                .result           = rule->result,
-                                .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
-                                .right_generation = nodes[static_cast<std::size_t>(right)].generation});
-    };
-    for (std::size_t i = 0; i + 1 < nodes.size(); ++i) { push_candidate(static_cast<int>(i)); }
-    while (!queue.empty()) {
-        const BpeCandidate candidate = queue.top();
-        queue.pop();
-        BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
-        BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
-        if (!left.live || !right.live || left.next != candidate.right ||
-            left.generation != candidate.left_generation ||
-            right.generation != candidate.right_generation) {
-            continue;
-        }
-        left.symbol = candidate.result;
-        left.end    = right.end;
-        ++left.generation;
-        left.next  = right.next;
-        right.live = false;
-        ++right.generation;
-        if (left.next >= 0) { nodes[static_cast<std::size_t>(left.next)].previous = candidate.left; }
-        push_candidate(left.previous);
-        push_candidate(candidate.left);
-    }
-    for (int node = nodes.empty() ? -1 : 0; node >= 0;
-         node     = nodes[static_cast<std::size_t>(node)].next) {
-        ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
-        if (ends != nullptr) { ends->push_back(nodes[static_cast<std::size_t>(node)].end); }
-        if (ids.size() == max_tokens) { return false; }
-    }
-    return true;
+    return append_merged_nodes(ids, nodes, merge_rules, max_tokens, ends, 0);
 }
 
 // The SentencePiece form of append_ordinary_text: a requested boundary is exact where a token
@@ -1194,12 +1294,13 @@ bool append_sentencepiece_text(BoundaryEncodedText& encoded, std::string_view te
                                std::size_t text_offset,
                                std::span<const IndexedByteBoundary> boundaries,
                                const BpeMergeTable& merge_rules,
-                               const std::unordered_map<std::string, int>& token_to_id,
+                               const SentencePieceSymbols& symbols,
                                const std::array<int, 256>& byte_ids, std::size_t max_tokens) {
     const std::size_t token_base = encoded.input_ids.size();
     std::vector<std::size_t> ends;
-    const bool complete = append_sentencepiece_ids(encoded.input_ids, text, merge_rules,
-                                                   token_to_id, byte_ids, max_tokens, &ends);
+    const bool complete =
+        append_sentencepiece_ids(encoded.input_ids, text, merge_rules, symbols, byte_ids,
+                                 max_tokens, boundaries.empty() ? nullptr : &ends);
     for (const IndexedByteBoundary boundary : boundaries) {
         const std::size_t local = boundary.offset - text_offset;
         if (local == 0) {
@@ -1328,7 +1429,7 @@ public:
             --at;
             const std::size_t offset = at->normalized_offset;
             if (offset == 0) { break; }
-            if (reusable_word_end(split, qwen_codepoint_at(normalized, offset).value)) {
+            if (reusable_word_end(split, input_codepoint_at(normalized, offset).value)) {
                 return RunReuse{.run    = std::move(best),
                                 .words  = static_cast<std::size_t>(at - ends.begin()) + 1,
                                 .offset = offset};
@@ -1408,8 +1509,7 @@ bool append_remembered(BoundaryEncodedText& encoded, const OrdinaryRun& run,
 bool append_sentencepiece_run(BoundaryEncodedText& encoded, std::string_view text,
                               std::size_t text_offset,
                               std::span<const IndexedByteBoundary> boundaries,
-                              const BpeMergeTable& merge_rules,
-                              const std::unordered_map<std::string, int>& token_to_id,
+                              const BpeMergeTable& merge_rules, const SentencePieceSymbols& symbols,
                               const std::array<int, 256>& byte_ids, std::size_t max_tokens,
                               OrdinaryRunCache* cache) {
     const bool remembered = cache != nullptr && text.size() >= kRememberedRunBytes;
@@ -1426,7 +1526,7 @@ bool append_sentencepiece_run(BoundaryEncodedText& encoded, std::string_view tex
     }
     const std::size_t token_base = encoded.input_ids.size();
     const bool complete = append_sentencepiece_text(encoded, text, text_offset, boundaries,
-                                                    merge_rules, token_to_id, byte_ids, max_tokens);
+                                                    merge_rules, symbols, byte_ids, max_tokens);
     if (remembered && complete) {
         auto run  = std::make_shared<OrdinaryRun>();
         run->text = std::string(text);
@@ -1440,8 +1540,7 @@ bool append_sentencepiece_run(BoundaryEncodedText& encoded, std::string_view tex
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           bool nfc, ByteLevelSplit split, const BpeMergeTable& merge_rules,
-                          const std::array<int, 256>& byte_token_ids,
-                          const std::unordered_map<std::string, int>* whole_words,
+                          const std::array<int, 256>& byte_token_ids, const WholeWords* whole_words,
                           std::size_t max_tokens, OrdinaryRunCache* cache) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
@@ -1485,11 +1584,11 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                                          run.ids.begin() + std::ptrdiff_t(tokens));
                 token_ends.assign(run.token_ends.begin(),
                                   run.token_ends.begin() + std::ptrdiff_t(tokens));
-                for (std::size_t word = 0; word < reuse->words; ++word) {
-                    word_ends.push_back(BpeWordEnd{
-                        .normalized_offset = run.word_ends[word].normalized_offset,
-                        .token_frontier    = token_base + run.word_ends[word].token_frontier});
-                }
+                // Leave room for a short continuation without doubling a large prefix.
+                const std::size_t suffix = normalized.size() - reuse->offset;
+                word_ends.reserve(reuse->words + std::min(reuse->words, suffix));
+                word_ends.assign(run.word_ends.begin(),
+                                 run.word_ends.begin() + std::ptrdiff_t(reuse->words));
                 restart = reuse->offset;
             }
         }
@@ -1497,7 +1596,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     if (!append_normalized_bpe_ids(encoded.input_ids, std::string_view(normalized).substr(restart),
                                    split, merge_rules, byte_token_ids, whole_words, max_tokens,
                                    ends ? &token_ends : nullptr, ends ? &word_ends : nullptr,
-                                   restart)) {
+                                   restart, token_base)) {
         return false;
     }
     const std::size_t token_end = encoded.input_ids.size();
@@ -1509,12 +1608,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         if (kept) {
             run->normalized = normalized;
             run->token_ends = token_ends;
-            run->word_ends.reserve(word_ends.size());
-            for (const BpeWordEnd& end : word_ends) {
-                run->word_ends.push_back(
-                    BpeWordEnd{.normalized_offset = end.normalized_offset,
-                               .token_frontier    = end.token_frontier - token_base});
-            }
+            run->word_ends  = word_ends;
         }
         cache->keep(std::move(run));
     }
@@ -1571,7 +1665,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         }
         while (word_cursor < word_ends.size() &&
                word_ends[word_cursor].normalized_offset <= normalized_boundary) {
-            stable_frontier = word_ends[word_cursor].token_frontier;
+            stable_frontier = token_base + word_ends[word_cursor].token_frontier;
             ++word_cursor;
         }
         const bool exact =
@@ -1586,6 +1680,21 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
 }
 
 } // namespace
+
+void Tokenizer::index_added_token(std::size_t index) {
+    const std::string& content = added_tokens_[index].content;
+    if (content.empty()) { return; }
+    auto& candidates = added_token_candidates_[static_cast<unsigned char>(content.front())];
+    if (candidates.empty()) { added_initials_.push_back(content.front()); }
+    candidates.push_back(index);
+    // A one-byte token can precede any byte. Otherwise reject impossible second
+    // bytes before comparing the candidates, which can number in the thousands.
+    if (content.size() == 1) {
+        added_second_bytes_.fill(true);
+    } else {
+        added_second_bytes_[static_cast<unsigned char>(content[1])] = true;
+    }
+}
 
 Tokenizer::Tokenizer(TokenizerResources resources) {
     if (resources.tokenizer_json.empty() || resources.tokenizer_config_json.empty() ||
@@ -1605,26 +1714,20 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     const ByteLevelPipeline pipeline = validate_pipeline(root, model);
     nfc_                             = pipeline.nfc;
     split_                           = pipeline.split;
-    whole_words_                     = pipeline.whole_words;
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
-    vocab_token_to_id_           = std::move(vocab_metadata.token_to_id);
     valid_token_ids_.resize(decoded_token_bytes_.size());
     for (const int id : vocab_metadata.occupied_ids) {
         valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
     }
-    added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
-                                      vocab_metadata.occupied_ids, vocab_token_to_id_, nfc_);
+    added_tokens_ =
+        load_added_tokens(root, tokenizer_label, decoded_token_bytes_, vocab_metadata.occupied_ids,
+                          vocab_metadata.token_to_id, nfc_);
     merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_,
-                               nfc_);
-    for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
-        const std::string& content = added_tokens_[index].content;
-        if (!content.empty()) {
-            added_token_candidates_[static_cast<unsigned char>(content.front())].push_back(index);
-        }
-    }
+                               vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
+                               added_tokens_, nfc_);
+    for (std::size_t index = 0; index < added_tokens_.size(); ++index) { index_added_token(index); }
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());
     }
@@ -1636,14 +1739,23 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         added_token_ids.at(index)    = true;
         special_token_ids_.at(index) = token.special;
     }
+    auto words = pipeline.whole_words
+                     ? std::make_shared<WholeWords>(vocab_metadata.token_to_id.size())
+                     : nullptr;
     for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
-        if (valid_token_ids_[index] && !added_token_ids[index]) {
-            decoded_token_bytes_[index] =
-                decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
+        if (!valid_token_ids_[index]) { continue; }
+        const int id = static_cast<int>(index);
+        auto& token  = decoded_token_bytes_[index];
+        if (!added_token_ids[index]) {
+            token = decode_byte_level_token(token, id);
+            if (words) { words->insert(id, token); }
+        } else if (words && vocab_metadata.occupied_ids.contains(id)) {
+            words->insert(id, decode_byte_level_token(token, id, true));
         }
     }
-    bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
-    byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
+    whole_words_     = std::move(words);
+    bpe_merge_rules_ = load_bpe_merge_rules(model, tokenizer_label, vocab_metadata.token_to_id);
+    byte_token_ids_  = load_byte_token_ids(vocab_metadata.token_to_id);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
     run_cache_              = std::make_shared<OrdinaryRunCache>();
 }
@@ -1651,7 +1763,6 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
 void Tokenizer::load_sentencepiece(const nlohmann::json& root, const nlohmann::json& config,
                                    const nlohmann::json& model, TokenizerResources resources) {
     constexpr std::string_view label = "tokenizer.json";
-    sentencepiece_                   = true;
     if (model.value("byte_fallback", false) != true) {
         throw std::invalid_argument("SentencePiece tokenizer.json must use byte fallback");
     }
@@ -1660,7 +1771,7 @@ void Tokenizer::load_sentencepiece(const nlohmann::json& root, const nlohmann::j
     for (std::size_t id = 0; id < vocab.id_to_token.size(); ++id) {
         decoded_token_bytes_[id] = decode_sentencepiece_token(vocab.id_to_token[id]);
     }
-    vocab_token_to_id_ = std::move(vocab.token_to_id);
+    sentencepiece_ = std::make_shared<SentencePieceSymbols>(vocab.id_to_token);
     valid_token_ids_.assign(decoded_token_bytes_.size(), false);
     for (const int id : vocab.occupied_ids) { valid_token_ids_[static_cast<std::size_t>(id)] = true; }
     // Added tokens may repeat a vocabulary entry (<bos>, <eos>, ...); their content is matched in
@@ -1696,18 +1807,13 @@ void Tokenizer::load_sentencepiece(const nlohmann::json& root, const nlohmann::j
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         return added_tokens_[a].content.size() > added_tokens_[b].content.size();
     });
-    for (const std::size_t index : order) {
-        const std::string& content = added_tokens_[index].content;
-        if (!content.empty()) {
-            added_token_candidates_[static_cast<unsigned char>(content.front())].push_back(index);
-        }
-    }
+    for (const std::size_t index : order) { index_added_token(index); }
     special_token_ids_.assign(decoded_token_bytes_.size(), false);
     for (const AddedToken& token : added_tokens_) {
         special_token_ids_[static_cast<std::size_t>(token.id)] = token.special;
     }
-    bpe_merge_rules_        = load_bpe_merge_rules(model, label, vocab_token_to_id_, true);
-    byte_token_ids_         = load_byte_fallback_ids(vocab_token_to_id_);
+    bpe_merge_rules_        = load_bpe_merge_rules(model, label, vocab.token_to_id, true);
+    byte_token_ids_         = load_byte_fallback_ids(vocab.token_to_id);
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
     run_cache_              = std::make_shared<OrdinaryRunCache>();
 }
@@ -1755,17 +1861,16 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         const bool complete =
             sentencepiece_
                 ? append_sentencepiece_run(encoded, text.substr(begin, end - begin), begin,
-                                           requests, bpe_merge_rules_, vocab_token_to_id_,
+                                           requests, bpe_merge_rules_, *sentencepiece_,
                                            byte_token_ids_, options.max_tokens, run_cache_.get())
                 : append_ordinary_text(encoded, text.substr(begin, end - begin), begin, requests,
                                        nfc_, split_, bpe_merge_rules_, byte_token_ids_,
-                                       whole_words_ ? &vocab_token_to_id_ : nullptr,
-                                       options.max_tokens, run_cache_.get());
+                                       whole_words_.get(), options.max_tokens, run_cache_.get());
         boundary_cursor = request_end;
         return complete;
     };
 
-    if (!options.parse_added_tokens) {
+    if (!options.parse_added_tokens || added_initials_.empty()) {
         (void)append_ordinary(0, text.size());
         return encoded;
     }
@@ -1773,8 +1878,19 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
     std::size_t ordinary_begin = 0;
     std::size_t pos            = 0;
     while (pos < text.size()) {
-        const AddedToken* match_token = nullptr;
+        // Most vocabularies start every added token with the same byte.
+        if (added_initials_.size() == 1 && text[pos] != added_initials_.front()) {
+            pos = text.find(added_initials_.front(), pos + 1);
+            if (pos == std::string_view::npos) { break; }
+        }
         const auto& candidates = added_token_candidates_[static_cast<unsigned char>(text[pos])];
+        if (candidates.empty() ||
+            (pos + 1 < text.size() &&
+             !added_second_bytes_[static_cast<unsigned char>(text[pos + 1])])) {
+            ++pos;
+            continue;
+        }
+        const AddedToken* match_token = nullptr;
         for (const std::size_t index : candidates) {
             const AddedToken& token = added_tokens_[index];
             if (token.content.size() <= text.size() - pos &&

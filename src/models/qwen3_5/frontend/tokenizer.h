@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -131,6 +130,8 @@ struct BoundaryEncodedText {
 };
 
 class OrdinaryRunCache;
+class WholeWords;
+class SentencePieceSymbols;
 
 // The pre-tokenizer of a byte-level tokenizer: Qwen's one split, Flint's or DeepSeek's three
 // (digits in groups of up to three, CJK runs, then o200k's words or DeepSeek's), or o200k_base's
@@ -165,25 +166,28 @@ public:
     // SentencePiece-style BPE (Gemma 4): spaces become U+2581, the whole text between added tokens
     // is one BPE word over code points, and a code point outside the vocabulary falls back to its
     // <0xXX> byte tokens. False for the byte-level Qwen tokenizer.
-    [[nodiscard]] bool sentencepiece() const noexcept { return sentencepiece_; }
+    [[nodiscard]] bool sentencepiece() const noexcept { return sentencepiece_ != nullptr; }
 
 private:
     void load_sentencepiece(const nlohmann::json& root, const nlohmann::json& config,
                             const nlohmann::json& model, TokenizerResources resources);
 
-    bool sentencepiece_ = false;
+    void index_added_token(std::size_t index);
+
+    std::shared_ptr<const SentencePieceSymbols> sentencepiece_;
     // Byte-level: whether ordinary text is NFC-normalized first, and how it splits into words.
     bool nfc_              = true;
     ByteLevelSplit split_ = ByteLevelSplit::Qwen;
     // model.ignore_merges: a word the vocabulary holds whole is that token, before any merge.
-    bool whole_words_ = false;
+    std::shared_ptr<const WholeWords> whole_words_;
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;
-    std::unordered_map<std::string, int> vocab_token_to_id_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
     std::vector<AddedToken> added_tokens_;
+    std::string added_initials_;
+    std::array<bool, 256> added_second_bytes_{};
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
     // Recently encoded runs of text between added tokens: a run equal to one of them takes its

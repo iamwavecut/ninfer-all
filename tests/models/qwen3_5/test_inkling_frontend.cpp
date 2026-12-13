@@ -310,6 +310,39 @@ void test_whole_words() {
                !encoded.boundaries[0].exact_frontier &&
                encoded.boundaries[1].exact_frontier == std::optional<std::size_t>(1),
            "a whole word's token ends where the word ends");
+
+    // The byte alphabet spells a space and a multibyte letter differently from their
+    // input bytes. A repeated added token retains its literal spelling on output.
+    const std::string space  = byte_level_symbol(' ');
+    const std::string accent = byte_level_symbol(0xc3) + byte_level_symbol(0xa9);
+    auto raw                 = byte_tokenizer_files(
+        false,
+        Json{{space + "word", 1001}, {accent, 1002}, {space + "alias", 1003}, {"<｜end｜>", 1004}});
+    auto root      = Json::parse(raw.tokenizer_json);
+    const auto add = [&](int id, const std::string& content) {
+        root["added_tokens"].push_back({{"id", id},
+                                        {"content", content},
+                                        {"special", true},
+                                        {"single_word", false},
+                                        {"lstrip", false},
+                                        {"rstrip", false},
+                                        {"normalized", false}});
+    };
+    add(1003, space + "alias");
+    add(1004, "<｜end｜>");
+    add(1005, "extra");
+    raw.tokenizer_json = root.dump();
+    const auto bytes   = load(raw);
+    expect(bytes.encode(" word") == std::vector<int>{1001} &&
+               bytes.encode("\xc3\xa9") == std::vector<int>{1002},
+           "the whole-word lookup lost a space prefix or a multibyte letter");
+    expect(bytes.encode(" alias") == std::vector<int>{1003} &&
+               bytes.decode_token_bytes(1003) == space + "alias" &&
+               bytes.encode("<｜end｜>") == std::vector<int>{1004},
+           "a repeated vocabulary token lost its literal spelling or its ordinary match");
+    expect(bytes.encode("extra", {.parse_added_tokens = false}) ==
+               std::vector<int>{'e', 'x', 't', 'r', 'a'},
+           "an added-only token entered the ordinary vocabulary");
 }
 
 std::vector<fi::ChatMessage> messages_of(const OrderedJson& item) {
