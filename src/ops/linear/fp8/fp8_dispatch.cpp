@@ -48,7 +48,7 @@ std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, 
         },
         [&](LinearRouteTable table, std::int32_t first, std::int32_t last) -> std::size_t {
             const auto& shape = resolve_shape(n, k, policy, table);
-            if (!allows_a8(policy)) { return 0; }
+            if (!allows_a8(policy) || shape.a8 == nullptr) { return 0; }
             // A shape's A8 widths need not be contiguous: the sm_89 14336/16384 schedules run A8
             // only at T=17 before T=32, a hole inside the A16 run. The span therefore reserves the
             // widest A8 width it reaches (the capacity grows with the width), so the interval

@@ -1,4 +1,3 @@
-#include "ops/common/device_tier.h"
 #include "ops/linear/fp8/fp8_shapes_unified.h"
 #include "ops/linear/fp8/fp8_launch_unified.cuh"
 
@@ -36,9 +35,6 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
 
 void launch_a8(const Tensor& x, const Weight& weight, Tensor& out, Fp8A8Workspace scratch,
                cudaStream_t stream) {
-    if (current_device_blackwell()) {
-        return launch_fp8_a8<Geometry, Fp8A8DefaultSchedule>(x, weight, out, scratch, stream);
-    }
     const int tokens = x.ne[1];
     if (tokens <= 64)
         return launch_fp8_a8_tma<Geometry, Tma32x64>(x, weight, out, scratch, stream);

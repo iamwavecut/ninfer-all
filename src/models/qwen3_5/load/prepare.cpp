@@ -605,9 +605,11 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
             break;
         case artifact::ActivationPolicy::AllowA8:
             result.policy = ops::LinearPolicy::AllowA8;
+            ++tally_.stored_a8;
             break;
         case artifact::ActivationPolicy::AllowA4:
             result.policy = ops::LinearPolicy::AllowA4;
+            ++tally_.stored_a4;
             break;
         }
 #if defined(NINFER_SM8X_COMPAT)
@@ -619,8 +621,6 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
         // permission. The stored-permission count feeds finalize_tally's final tally.
         if (result.policy == ops::LinearPolicy::AllowA8 ||
             result.policy == ops::LinearPolicy::AllowA4) {
-            if (result.policy == ops::LinearPolicy::AllowA8) { ++tally_.stored_a8; }
-            else { ++tally_.stored_a4; }
             if (!keeps_permission(binder, pending.reference, result.policy)) {
                 result.policy = ops::LinearPolicy::A16Only;
             }
