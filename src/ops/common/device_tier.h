@@ -95,6 +95,15 @@ inline constexpr bool kBuildPostVolta = kBuildTuring || kBuildAmpere || kBuildBl
 [[nodiscard]] DeviceTier device_tier(int device);
 // The tier of the calling thread's current device.
 [[nodiscard]] DeviceTier current_device_tier();
+// The compute capability of `device` as 10 * major + minor (89 for an RTX 4090), 0 when the
+// device cannot be queried: the tier lumps sm_80/86/89 together, and the per-rank load policies
+// distinguish the sm_89 card that gained the FP8 tensor cores.
+[[nodiscard]] int device_compute_capability(int device);
+// The compute capability of the calling thread's current device; 0 when it cannot be queried.
+[[nodiscard]] int current_device_compute_capability();
+// sm_89 as 10 * major + minor: the RTX 40 series (Ada) family, the Ampere tier's only cards with
+// the plain E4M3 FP8 tensor cores the sm_89 A8 routes run on.
+inline constexpr int kSm89ComputeCapability = 89;
 
 [[nodiscard]] inline bool current_device_pascal() {
     if constexpr (!kBuildPascal) { return false; }
@@ -122,6 +131,11 @@ inline constexpr bool kBuildPostVolta = kBuildTuring || kBuildAmpere || kBuildBl
     if constexpr (!kBuildBlackwell) { return false; }
     return current_device_tier() == DeviceTier::Blackwell;
 }
+
+// Whether the current device's tensor cores run FP8 E4M3 MMA at all: sm_89 (Ada, the plain
+// m16n8k32 e4m3 instruction) or newer (Blackwell's block-scaled forms). The tier answer cannot
+// tell sm_86 from sm_89, so this reads the device's compute capability (cached per device).
+[[nodiscard]] bool current_device_fp8_mma();
 
 // Kernel shapes come in two sets. Turing's are sized for its 64 KiB of shared memory per block;
 // every other tier runs the standard set, sized for 99 KiB (sm_86, sm_89 and sm_120 allow that;

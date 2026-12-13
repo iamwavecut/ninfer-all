@@ -935,10 +935,11 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
         auto plan = models::qwen3_5::plan_load(reader, models::load_options(options),
                                                options.artifact_path,
-                                               models::qwen3_5::rank_tiers(device));
+                                               models::qwen3_5::rank_tiers(device),
+                                               models::qwen3_5::rank_compute_capabilities(device));
         binding.complete();
         auto model = models::qwen3_5::materialize_model(
-            std::move(plan), device, &options.startup_observer,
+            std::move(plan), device, &options.startup_observer, &options.diagnostic_observer,
             artifact::MaterializeOptions{
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
@@ -1023,7 +1024,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                               free_by_rank.front(), extra_free);
         auto refit = models::qwen3_5::refit_tensor_split(
             reader, models::load_options(options), split_sizing, spare, split_speed,
-            options.artifact_path, models::qwen3_5::rank_tiers(device));
+            options.artifact_path, models::qwen3_5::rank_tiers(device),
+            models::qwen3_5::rank_compute_capabilities(device));
         if (!refit) {
             if (std::ranges::any_of(spare, [](std::int64_t bytes) { return bytes < 0; })) {
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

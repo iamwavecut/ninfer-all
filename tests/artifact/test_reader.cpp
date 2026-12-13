@@ -121,8 +121,15 @@ void geometry_and_views() {
     WeightView fp8_rows{{128, 64}, {{&fp8_parent, 0, 128 * 64}}};
     require(weight_row_planes(fp8_rows.parts.front()).scales == fp8.data() + 16384,
             "FP8 view recomputed the parent scale base");
-    rejects<std::invalid_argument>([&] { (void)native_weight(fp8_rows); },
-                                   "complete-parent ABI accepted an FP8 submatrix");
+    // c1f0b2d15 relaxed this contract: a RowScale FP8 parent's per-row BF16 scales and E4M3
+    // codes slice by plain row arithmetic, so a fused MoE expert bank addresses each expert's
+    // planes exactly; only a block-scaled parent still refuses a slice, whose 128-row-tile
+    // divisors do not decompose over a row range. Slice addressing is covered in depth by
+    // tests/artifact/test_materialization.cpp (row_scale_slice_binding).
+    const auto fp8_w = native_weight(fp8_rows);
+    require(fp8_w.qtype == QType::FP8_E4M3FN_ROW_BF16 && fp8_w.layout == QuantLayout::RowScale &&
+                fp8_w.qdata == fp8.data() && fp8_w.scales == fp8.data() + 16384,
+            "row-sliced FP8 weight lost its format or plane addressing");
 
     std::array<std::byte, 486> interleaved{};
     WeightParent row_parent{weight_geometry(QType::FP8_E4M3FN_ROW_FP16,

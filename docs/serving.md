@@ -2914,6 +2914,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--no-prefill-cublas-projections` | with `--prefill-cublas`, keep the attention and GDN input projections off that route | projections on |
 | `--no-prefill-a8` | prefill every projection on the A16 routes instead of the integer-activation ones | integer routes |
 | `--mlp-a8-decode` | integer-activation MLP gate_up at decode and verify widths | off |
+| `--ada-fp8` | on an sm_89 (RTX 40 series) rank of an `89` build that compiled the unit (`NINFER_SM89_FP8=ON`), run the FP8 A8 routes where their shape is registered, at the token widths measured on the RTX 4090 ([measurements](performance/rtx-4090-fp8-a8-2026-11.md)); a load with it set refuses a build without the unit or a pipeline rank that is neither Blackwell nor sm_89 | off |
 | `--lm-head-q4`, `--lm-head-q6` | store the output head as Q4 or Q6 while loading (Q4 costs +0.69% perplexity, Q6 +0.01%) | off |
 | `--embedding-q4`, `--embedding-q6` | store the token embedding as Q4 or Q6 while loading | off |
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: store the MTP layer's routed experts in the text layers' formats | off |

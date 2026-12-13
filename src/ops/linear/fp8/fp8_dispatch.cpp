@@ -9,10 +9,15 @@
 namespace ninfer::ops::detail {
 namespace {
 const std::array kShapes{&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120,
-                         &kFp8N5120K6144,  &kFp8N5120K17408, &kFp8N248320K5120};
+                         &kFp8N5120K6144,  &kFp8N5120K17408, &kFp8N248320K5120,
+                         &kFp8N2048K4096,  &kFp8N2048K2048,  &kFp8N4096K2048,
+                         &kFp8N512K2048,   &kFp8N248320K2048};
 const std::array kUnifiedShapes{&unified::kFp8N14336K5120, &unified::kFp8N16384K5120,
                                 &unified::kFp8N34816K5120, &unified::kFp8N5120K6144,
-                                &unified::kFp8N5120K17408, &unified::kFp8N248320K5120};
+                                &unified::kFp8N5120K17408, &unified::kFp8N248320K5120,
+                                &unified::kFp8N2048K4096,  &unified::kFp8N2048K2048,
+                                &unified::kFp8N4096K2048,  &unified::kFp8N512K2048,
+                                &unified::kFp8N248320K2048};
 
 const Fp8LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy,
                                     LinearRouteTable table) {
@@ -42,13 +47,23 @@ std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, 
     return capacity_by_table(
         min_tokens, max_tokens,
         [&](std::int32_t width) {
-            return linear_route_table(LinearRouteFamily::Fp8, width, fp8_wide_route_table(policy));
+            return linear_route_table(LinearRouteFamily::Fp8, width, fp8_wide_route_table(policy),
+                                      allows_a8(policy));
         },
         [&](LinearRouteTable table, std::int32_t first, std::int32_t last) -> std::size_t {
             const auto& shape = resolve_shape(n, k, policy, table);
-            if (!allows_a8(policy) || !shape.uses_a8(first, last)) { return 0; }
+            if (!allows_a8(policy)) { return 0; }
+            // A shape's A8 widths need not be contiguous: the sm_89 14336/16384 schedules run A8
+            // only at T=17 before T=32, a hole inside the A16 run. The span therefore reserves the
+            // widest A8 width it reaches (the capacity grows with the width), so the interval
+            // envelope still covers every point query inside it.
+            std::int32_t widest = 0;
+            for (std::int32_t width = last; width >= first; --width) {
+                if (shape.uses_a8(width, width)) { widest = width; break; }
+            }
+            if (widest == 0) { return 0; }
             return fp8_a8_workspace_capacity_bytes(
-                last, k, shape.partial_capacity_bytes ? shape.partial_capacity_bytes(last) : 0);
+                widest, k, shape.partial_capacity_bytes ? shape.partial_capacity_bytes(widest) : 0);
         });
 }
 
@@ -60,7 +75,8 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
     if (out.dtype == DType::FP32 && registered) {
         const auto& shape = resolve_shape(
             weight.n, weight.k, policy,
-            linear_route_table(LinearRouteFamily::Fp8, x.ne[1], fp8_wide_route_table(policy)));
+            linear_route_table(LinearRouteFamily::Fp8, x.ne[1], fp8_wide_route_table(policy),
+                               allows_a8(policy)));
         if (shape.a16_fp32 != nullptr) return shape.a16_fp32(x, weight, out, stream);
     }
     if (out.dtype == DType::FP32 || !registered) {
@@ -75,7 +91,7 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
     const auto& shape =
         resolve_shape(weight.n, weight.k, policy,
                       linear_route_table(LinearRouteFamily::Fp8, x.ne[1],
-                                         fp8_wide_route_table(policy)));
+                                         fp8_wide_route_table(policy), allows_a8(policy)));
     if (!allows_a8(policy) || !shape.uses_a8(x.ne[1], x.ne[1]))
         return shape.a16(x, weight, out, stream);
     if (workspace == nullptr)

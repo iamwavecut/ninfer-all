@@ -10,8 +10,9 @@
 #include <vector>
 
 // The A8 workspace contracts describe the parts that run FP8 A8 (its TMA split-K partials are
-// sized there); an sm_8x build never admits A8 and does not carry those schedules.
-#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8)
+// sized there); a build without the 120a block-scaled and the sm_89 plain-E4M3 code never admits
+// A8 and does not carry those schedules.
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_FP8) && !defined(NINFER_SM89_FP8)
 constexpr bool kA8Executable = false;
 #else
 constexpr bool kA8Executable = true;
@@ -276,6 +277,56 @@ int run_fp8_a8_shares() {
     return failures;
 }
 
+// Qwen4-35B-A3B's five registered projection shapes (hidden 2048): the plain E4M3 MMA A8 route
+// from 17 tokens, the runtime route's A16 below it and under every A16 policy. The head's
+// invocations stop at 512: its [248320,2048] fixture is the largest the suite carries besides the
+// 27B head's, and every extra token widens the oracle and the guarded output with it.
+int run_fp8_a8_qwen4() {
+    std::vector<Invocation> invocations;
+    for (int t : {1, 2, 4, 15, 16, 17, 18, 32, 33, 64, 65, 128, 129, 192, 193, 256, 512, 513,
+                  1024, 1025})
+        invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowA8});
+    for (int t : {1, 16, 17, 65, 193, 1025})
+        invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowA8, true});
+
+    struct Shape {
+        std::int32_t n;
+        std::int32_t k;
+        std::uint32_t seed;
+    };
+    int failures = 0;
+    for (const Shape s : {Shape{2048, 4096, 891U}, Shape{2048, 2048, 893U},
+                          Shape{4096, 2048, 895U}, Shape{512, 2048, 897U}}) {
+        failures += run_shape("FP8_A8 qwen4", ActivationCompute::A8, make_fp8_weight,
+                              {s.n, s.k, s.seed, Comparison::SampledRows, true, invocations});
+        failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, s.n, s.k);
+    }
+    constexpr std::array head_invocations{
+        Invocation{1, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{17, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{65, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        Invocation{193, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        Invocation{512, CallForm::Policy, ops::LinearPolicy::AllowA8},
+    };
+    failures += run_shape("FP8_A8 qwen4 head", ActivationCompute::A8, make_fp8_weight,
+                          {248320, 2048, 899U, Comparison::SampledRows, true, head_invocations});
+    failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, 248320, 2048);
+
+    // A16Only at widths whose route table is the unified one on a card that can select it (the
+    // 4090's measured bands and the unbounded wide tail): the entry must resolve there too, and
+    // run the same A16 launches the unregistered shapes ran before.
+    constexpr std::array a16_only{
+        Invocation{4, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{48, CallForm::Policy, ops::LinearPolicy::A16Only},
+        Invocation{1025, CallForm::Policy, ops::LinearPolicy::A16Only},
+    };
+    for (const Shape s : {Shape{2048, 4096, 901U}, Shape{512, 2048, 903U}}) {
+        failures += run_shape("FP8_A16 qwen4", ActivationCompute::A16, make_fp8_weight,
+                              {s.n, s.k, s.seed, Comparison::SampledRows, true, a16_only});
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -284,7 +335,7 @@ int main() {
         return 77;
     }
     try {
-        const int failures = run_fp8_a8() + run_fp8_a8_shares();
+        const int failures = run_fp8_a8() + run_fp8_a8_shares() + run_fp8_a8_qwen4();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 A8 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
