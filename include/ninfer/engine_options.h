@@ -607,6 +607,8 @@ struct EngineOptions {
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
+    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    std::uint32_t kv_page_budget_mib = 0;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest

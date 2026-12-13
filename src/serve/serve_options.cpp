@@ -376,6 +376,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                resuming the model (also per suspend request)\n"
            "\n"
            "KV CACHE\n"
+           "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
+           "                                (quantized KV, default 0: separate caches)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -892,6 +894,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--max-context") {
             options.max_context = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-context"), "max-context"));
+            continue;
+        }
+        if (arg == "--kv-page-budget") {
+            options.kv_page_budget_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
             continue;
         }
         if (arg == "--kv-capacity") {

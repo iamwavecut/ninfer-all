@@ -320,6 +320,11 @@ int main() {
                           parse({"ninfer-serve", "model.ninfer", "--kv-resident", "all"})
                                   .kv_resident_positions == 0U,
                       "server did not preserve --kv-resident");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--kv-page-budget", "150"}).kv_page_budget_mib ==
+                150 &&
+            parse({"ninfer-serve", "model.ninfer"}).kv_page_budget_mib == 0,
+        "Inkling KV pages must be opt-in");
     for (const auto* value : {"0", "nan", "auto1"}) {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident", value}); }

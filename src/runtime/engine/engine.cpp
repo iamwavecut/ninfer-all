@@ -682,6 +682,9 @@ public:
                       with_expert_disk_reads(std::move(engine_options)))))))))),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
+        if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--kv-page-budget requires Inkling 2");
+        }
         if (options.vision_adaptive_video &&
             (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
             throw std::invalid_argument(
