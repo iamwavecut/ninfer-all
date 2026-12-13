@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -23,12 +24,13 @@ struct VisionEmbeddingKey {
     VisionDigest encoder{};
     VisionDigest input{};
     VisionEmbeddingModality modality = VisionEmbeddingModality::Image;
-    std::uint64_t rows = 0;
-    std::uint64_t width = 0;
+    std::uint64_t rows               = 0;
+    std::uint64_t width              = 0;
 
     [[nodiscard]] std::size_t elements() const noexcept {
         if ((modality != VisionEmbeddingModality::Image &&
-             modality != VisionEmbeddingModality::Video) || !rows || !width ||
+             modality != VisionEmbeddingModality::Video) ||
+            !rows || !width ||
             std::all_of(encoder.begin(), encoder.end(), [](auto b) { return b == 0; }) ||
             std::all_of(input.begin(), input.end(), [](auto b) { return b == 0; })) {
             return 0;
@@ -46,34 +48,22 @@ struct VisionEmbeddingLease {
     std::size_t elements = 0;
 
     [[nodiscard]] explicit operator bool() const noexcept { return data && elements; }
+
     [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
         return data ? std::span<const std::uint16_t>(data.get(), elements)
                     : std::span<const std::uint16_t>{};
     }
 };
 
-struct VisionEmbeddingScratch {
-    std::shared_ptr<std::uint16_t> data;
-    std::size_t elements = 0;
-    [[nodiscard]] explicit operator bool() const noexcept { return data && elements; }
-    [[nodiscard]] std::span<std::uint16_t> span() const noexcept {
-        return data ? std::span<std::uint16_t>(data.get(), elements)
-                    : std::span<std::uint16_t>{};
-    }
-};
-
-// Optional execution-time cache; the backend may decline any operation.
-// Every miss must be handled by the model's normal encoder.
+// Capture writes the final charged allocation synchronously. A refusal skips
+// the copy. A transfer failure propagates and leaves no entry behind.
 class VisionEmbeddingCache {
 public:
+    using Writer = std::function<void(std::span<std::uint16_t>)>;
+
     virtual ~VisionEmbeddingCache() = default;
-    // Scratch must be charged to the same live host-byte account as the cache.
-    [[nodiscard]] virtual VisionEmbeddingScratch try_allocate(
-        std::size_t elements) noexcept = 0;
-    [[nodiscard]] virtual VisionEmbeddingLease lookup(
-        const VisionEmbeddingKey& key) noexcept = 0;
-    [[nodiscard]] virtual bool remember(
-        const VisionEmbeddingKey& key, std::span<const std::uint16_t> output) noexcept = 0;
+    [[nodiscard]] virtual VisionEmbeddingLease lookup(const VisionEmbeddingKey& key) noexcept = 0;
+    [[nodiscard]] virtual bool capture(const VisionEmbeddingKey& key, const Writer& write)    = 0;
 };
 
 } // namespace ninfer::runtime

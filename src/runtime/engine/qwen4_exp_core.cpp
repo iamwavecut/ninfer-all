@@ -51,7 +51,6 @@
 #include <bit>
 #include <condition_variable>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -778,7 +777,8 @@ struct Qwen4ExpCore::Request {
     models::qwen3_5::OutputSession output;
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
-    double vision_seconds  = 0.0; // the Vision tower's run over the prompt's media
+    double vision_seconds  = 0.0; // media preparation on the executor, including cache transfers
+    double streamed_seconds = 0.0;
     // A streamed tower (--vision-residency overlay): the items it encoded and the bytes of its
     // blocks they uploaded.
     std::uint32_t streamed_items  = 0;
@@ -943,6 +943,7 @@ struct Qwen4ExpCore::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    runtime::VisionEmbeddingCache* const vision_cache;
     const bool reuse_prefixes;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
@@ -1055,6 +1056,8 @@ struct Qwen4ExpCore::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          vision_cache(options.vision_embedding_cache && options.media_cache_bytes != 0
+                           ? i.frontend.vision_embedding_cache() : nullptr),
           reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
@@ -2294,7 +2297,7 @@ struct Qwen4ExpCore::Impl {
         // overlay window does; they borrow no text weights.
         result.timings.overlay_windows           = r.streamed_items;
         result.timings.overlay_exclusive_windows = r.streamed_items;
-        result.timings.overlay_window_seconds    = r.streamed_items > 0 ? r.vision_seconds : 0.0;
+        result.timings.overlay_window_seconds    = r.streamed_seconds;
         result.timings.overlay_staged_bytes      = r.streamed_bytes;
         result.timings.prefill_seconds = seconds(r.prefill_start, r.prefill_end) - r.vision_seconds;
         result.timings.decode_seconds          = seconds(r.prefill_end, r.last_token);
@@ -2392,15 +2395,15 @@ struct Qwen4ExpCore::Impl {
                                  .control = &control.items[i]});
             }
             const auto vision_start = Clock::now();
-            // Explicit opt-in; the existing encoder path remains the default.
-            const auto* cache_mode = std::getenv("NINFER_VISION_EMBEDDING_CACHE");
-            auto* cache = cache_mode && std::string_view(cache_mode) == "1"
-                ? instance.frontend.vision_embedding_cache() : nullptr;
-            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta, cache);
-            if (round.encoded > 0) { r.vision_seconds += seconds(vision_start, Clock::now()); }
+            const auto round =
+                executor.set_media(r.slot, items, data.positions, data.rope_delta, vision_cache);
+            const double elapsed = seconds(vision_start, Clock::now());
+            if (round.encoded || round.cached) { r.vision_seconds += elapsed; }
             if (round.streamed_bytes > 0) {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);
                 r.streamed_bytes += round.streamed_bytes;
+                // With reuse enabled, a round may also hash, capture or restore embeddings.
+                r.streamed_seconds += vision_cache ? round.streamed_seconds : elapsed;
             }
             r.media_ready = std::min(round.ready, selection.ready);
         }

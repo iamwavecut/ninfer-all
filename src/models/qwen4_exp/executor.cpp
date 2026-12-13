@@ -3425,7 +3425,7 @@ struct Executor::Impl {
             const auto& scatter = control.scatter_indices;
             if (scatter.empty() || std::uint32_t(scatter.back()) < sequence.position) { continue; }
             if (column + control.merged_count > options.vision_max_merged_tokens) {
-                if (round.encoded == 0) {
+                if (round.encoded == 0 && round.cached == 0) {
                     throw std::invalid_argument("a media item exceeds the Vision merged-token "
                                                 "limit (--vision-max-merged)");
                 }
@@ -3453,16 +3453,17 @@ struct Executor::Impl {
                 CUDA_CHECK(cudaMemcpyAsync(into, output.data, output.bytes(),
                                            cudaMemcpyDeviceToDevice, ranks[0].stream));
             } else {
+                const auto start = std::chrono::steady_clock::now();
                 round.streamed_bytes += encode_streamed(item, into);
+                round.streamed_seconds +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             }
             if (!usable_hit && cache && key.elements()) {
-                auto scratch = cache->try_allocate(key.elements());
-                if (scratch && scratch.elements == key.elements()) {
-                    CUDA_CHECK(cudaMemcpyAsync(scratch.span().data(), into, scratch.span().size_bytes(),
+                (void)cache->capture(key, [&](std::span<std::uint16_t> output) {
+                    CUDA_CHECK(cudaMemcpyAsync(output.data(), into, output.size_bytes(),
                                                cudaMemcpyDeviceToHost, ranks[0].stream));
                     CUDA_CHECK(ninfer::wait_for_stream(ranks[0].stream));
-                    (void)cache->remember(key, scratch.span());
-                }
+                });
             }
             for (std::size_t j = 0; j < control.scatter_indices.size(); ++j) {
                 const std::int32_t at = control.scatter_indices[j];
@@ -3472,7 +3473,11 @@ struct Executor::Impl {
                 columns[std::size_t(at)] = static_cast<std::int32_t>(column + j);
             }
             column += control.merged_count;
-            ++round.encoded;
+            if (usable_hit) {
+                ++round.cached;
+            } else {
+                ++round.encoded;
+            }
         }
         // A draft's first cell rotates at the last prompt token's position on one axis, which a
         // media token does not have: a prompt that ends in media does not draft with MTP.

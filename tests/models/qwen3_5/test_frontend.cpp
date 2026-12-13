@@ -4507,177 +4507,225 @@ int test_media_payload_outlives_frontend_cache() {
 
 int test_optional_vision_output_live_account() {
     fi::MediaPreprocessCache cache(0, 8192, 1);
-    auto patches=cache.allocate_payload(3072,{});
-    int failures=check(cache.stats().live_bytes==6144,"existing patch bytes");
-    auto output=cache.try_allocate_payload(1024);
-    failures+=check(bool(output) && cache.stats().live_bytes==8192,
-                    "Vision output charged to shared account");
-    const auto evictions=cache.stats().evictions;
-    failures+=check(!cache.try_allocate_payload(1) &&
-                    cache.stats().live_bytes==8192 &&
-                    cache.stats().evictions==evictions,
-                    "Vision output at full budget refuses without eviction");
-    if(output) {
-        output->mutable_span()[0]=0x3f80;
-        auto alias=output;
+    auto patches = cache.allocate_payload(3072, {});
+    int failures = check(cache.stats().live_bytes == 6144, "existing patch bytes");
+    auto output  = cache.try_allocate_payload(1024);
+    failures += check(bool(output) && cache.stats().live_bytes == 8192,
+                      "Vision output charged to shared account");
+    const auto evictions = cache.stats().evictions;
+    failures += check(!cache.try_allocate_payload(1) && cache.stats().live_bytes == 8192 &&
+                          cache.stats().evictions == evictions,
+                      "Vision output at full budget refuses without eviction");
+    if (output) {
+        output->mutable_span()[0] = 0x3f80;
+        auto alias                = output;
         output.reset();
-        failures+=check(cache.stats().live_bytes==8192 &&
-                        alias->span()[0]==0x3f80,
-                        "Vision output retained until last owner");
+        failures += check(cache.stats().live_bytes == 8192 && alias->span()[0] == 0x3f80,
+                          "Vision output retained until last owner");
         alias.reset();
     }
-    failures+=check(cache.stats().live_bytes==6144,"Vision output release");
-    failures+=check(!cache.try_allocate_payload(0) &&
-                    !cache.try_allocate_payload(std::numeric_limits<std::size_t>::max()),
-                    "Vision output rejects empty or overflow");
+    failures += check(cache.stats().live_bytes == 6144, "Vision output release");
+    failures += check(!cache.try_allocate_payload(0) &&
+                          !cache.try_allocate_payload(std::numeric_limits<std::size_t>::max()),
+                      "Vision output rejects empty or overflow");
     patches.reset();
-    failures+=check(cache.stats().live_bytes==0,"all media bytes released");
+    failures += check(cache.stats().live_bytes == 0, "all media bytes released");
     // The memory account outlives its cache owner.
     std::shared_ptr<ninfer::models::qwen3_5::PreparedMediaPayload> survivor;
     {
-        fi::MediaPreprocessCache temporary(0,8192,1);
-        survivor=temporary.try_allocate_payload(4096);
+        fi::MediaPreprocessCache temporary(0, 8192, 1);
+        survivor = temporary.try_allocate_payload(4096);
     }
-    failures+=check(bool(survivor),"Vision output lifetime independent of cache");
+    failures += check(bool(survivor), "Vision output lifetime independent of cache");
     survivor.reset();
     std::cout << "VISION_OUTPUT_ACCOUNT_TEST failures=" << failures << std::endl;
     return failures;
 }
 
-
 int test_vision_embedding_input_identity() {
-    namespace q = ninfer::models::qwen3_5;
+    namespace q  = ninfer::models::qwen3_5;
     namespace rt = ninfer::runtime;
-    rt::VisionDigest encoder{}; encoder[0] = 1;
+    rt::VisionDigest encoder{};
+    encoder[0] = 1;
     q::VisionItemControl c;
-    c.grid = {1,2,2}; c.patch_count=4; c.merged_count=1;
-    c.segment_length=4; c.segment_count=1;
-    c.position_ids.resize(8); c.position_table_indices.resize(16);
-    c.position_table_weights.resize(16); c.scatter_indices={8};
-    std::array<std::uint16_t,8> patches{0x3f80,0x8000,0x7fc1,0xffff};
-    auto key=q::vision_embedding_key(encoder,patches,c,4);
-    int failures=check(key.elements()==4,"qualified input key");
-    auto changed=c; changed.patch_begin=123; changed.scatter_indices={99};
-    failures+=check(q::vision_embedding_key(encoder,patches,changed,4).input==key.input,
-                    "prompt placement excluded");
-    changed=c; changed.position_ids[2]=1;
-    failures+=check(q::vision_embedding_key(encoder,patches,changed,4).input!=key.input,
-                    "rotary positions included");
-    changed=c; changed.position_table_indices[2]=1;
-    failures+=check(q::vision_embedding_key(encoder,patches,changed,4).input!=key.input,
-                    "position table indices included");
-    changed=c; changed.position_table_weights[2]=-0.0F;
-    failures+=check(q::vision_embedding_key(encoder,patches,changed,4).input!=key.input,
-                    "position table exact bits included");
-    changed=c; changed.segment_length=2; changed.segment_count=2;
-    failures+=check(q::vision_embedding_key(encoder,patches,changed,4).input!=key.input,
-                    "attention segmentation included");
-    changed=c; changed.grid.height=1;
-    failures+=check(q::vision_embedding_key(encoder,patches,changed,4).input!=key.input,
-                    "geometry included");
-    patches[0]^=1;
-    failures+=check(q::vision_embedding_key(encoder,patches,c,4).input!=key.input,
-                    "patch exact bits included");
-    changed=c; changed.position_ids.pop_back();
-    failures+=check(!q::vision_embedding_key(encoder,patches,changed,4).elements(),
-                    "malformed control bypass");
-    fi::MediaPreprocessCache storage(16,16,1);
-    rt::VisionEmbeddingCache& cache=storage;
-    auto scratch=cache.try_allocate(4);
-    failures+=check(scratch && storage.stats().live_bytes==8,"capture charged");
-    failures+=check(!cache.try_allocate(9),"oversized capture bypass");
-    scratch={};
-    failures+=check(storage.stats().live_bytes==0,"capture released");
+    c.grid           = {1, 2, 2};
+    c.patch_count    = 4;
+    c.merged_count   = 1;
+    c.segment_length = 4;
+    c.segment_count  = 1;
+    c.position_ids.resize(8);
+    c.position_table_indices.resize(16);
+    c.position_table_weights.resize(16);
+    c.scatter_indices = {8};
+    std::array<std::uint16_t, 8> patches{0x3f80, 0x8000, 0x7fc1, 0xffff};
+    auto key                = q::vision_embedding_key(encoder, patches, c, 4);
+    int failures            = check(key.elements() == 4, "qualified input key");
+    auto changed            = c;
+    changed.patch_begin     = 123;
+    changed.scatter_indices = {99};
+    failures += check(q::vision_embedding_key(encoder, patches, changed, 4).input == key.input,
+                      "prompt placement excluded");
+    changed                 = c;
+    changed.position_ids[2] = 1;
+    failures += check(q::vision_embedding_key(encoder, patches, changed, 4).input != key.input,
+                      "rotary positions included");
+    changed                           = c;
+    changed.position_table_indices[2] = 1;
+    failures += check(q::vision_embedding_key(encoder, patches, changed, 4).input != key.input,
+                      "position table indices included");
+    changed                           = c;
+    changed.position_table_weights[2] = -0.0F;
+    failures += check(q::vision_embedding_key(encoder, patches, changed, 4).input != key.input,
+                      "position table exact bits included");
+    changed                = c;
+    changed.segment_length = 2;
+    changed.segment_count  = 2;
+    failures += check(q::vision_embedding_key(encoder, patches, changed, 4).input != key.input,
+                      "attention segmentation included");
+    changed             = c;
+    changed.grid.height = 1;
+    failures += check(q::vision_embedding_key(encoder, patches, changed, 4).input != key.input,
+                      "geometry included");
+    patches[0] ^= 1;
+    failures += check(q::vision_embedding_key(encoder, patches, c, 4).input != key.input,
+                      "patch exact bits included");
+    changed = c;
+    changed.position_ids.pop_back();
+    failures += check(!q::vision_embedding_key(encoder, patches, changed, 4).elements(),
+                      "malformed control bypass");
+    fi::MediaPreprocessCache storage(8, 8, 1);
+    rt::VisionEmbeddingCache& cache = storage;
+    rt::VisionEmbeddingKey small{.rows = 1, .width = 4};
+    small.encoder[0] = 1;
+    small.input[0]   = 1;
+    bool caught      = false;
+    try {
+        (void)cache.capture(small, [](auto) { throw std::runtime_error("transfer failed"); });
+    } catch (const std::runtime_error&) { caught = true; }
+    failures += check(caught && !cache.lookup(small) && storage.stats().live_bytes == 0,
+                      "failed transfer releases the allocation without publication");
+    const std::uint16_t* written = nullptr;
+    failures += check(cache.capture(small,
+                                    [&](auto dst) {
+                                        written = dst.data();
+                                        dst[0]  = 0x3f80;
+                                        failures += check(
+                                            !cache.lookup(small) && storage.stats().live_bytes == 8,
+                                            "capture charged but invisible during transfer");
+                                    }),
+                      "one output fits exactly in the live budget");
+    auto hit = cache.lookup(small);
+    failures += check(hit && hit.span().data() == written && hit.span()[0] == 0x3f80,
+                      "the cache publishes the charged output without a second copy");
+    small.input[0] = 2;
+    bool copied    = false;
+    failures += check(!cache.capture(small, [&](auto) { copied = true; }) && !copied,
+                      "a refused allocation skips the transfer");
     std::cout << "VISION_EMBEDDING_INPUT_IDENTITY_TEST failures=" << failures << std::endl;
     return failures;
 }
-
 
 int test_universal_vision_embedding_contract() {
     namespace rt = ninfer::runtime;
     fi::MediaPreprocessCache storage(16, 32, 1);
     rt::VisionEmbeddingCache& cache = storage;
-    rt::VisionEmbeddingKey key{.rows=2, .width=2};
-    const std::array<std::uint16_t,4> values{0x3f80, 0x8000, 0x7fc1, 0xffff};
-    int failures=check(!cache.lookup(key) && !cache.remember(key,values),
-                       "unqualified identity bypass");
-    key.encoder[0]=1; key.input[0]=2;
-    failures+=check(!cache.lookup(key) && cache.remember(key,values),
-                    "model-neutral miss and store");
-    auto hit=cache.lookup(key);
-    failures+=check(hit && std::equal(values.begin(),values.end(),hit.span().begin()),
-                    "exact BF16 bit patterns");
-    auto other=key; other.encoder[0]=3;
-    failures+=check(!cache.lookup(other),"different encoder misses");
-    other=key; other.input[0]=3;
-    failures+=check(!cache.lookup(other),"different input misses");
-    other=key; other.modality=rt::VisionEmbeddingModality::Video;
-    failures+=check(!cache.lookup(other),"different modality misses");
-    other=key; other.rows=1; other.width=4;
-    failures+=check(!cache.lookup(other),"same size different shape misses");
-    other=key; other.rows=~std::uint64_t{0};
-    failures+=check(!cache.lookup(other) && !cache.remember(other,values),
-                    "overflow bypass");
-    failures+=check(!cache.remember(key,std::span(values).first(3)),
-                    "wrong output size rejected");
-    other=key; other.input[0]=4;
-    failures+=check(cache.remember(other,values),"second entry");
-    other.input[0]=5;
-    failures+=check(cache.remember(other,values) && !cache.lookup(key) &&
-                    hit && hit.span()[2]==0x7fc1 &&
-                    storage.stats().live_bytes==24,
-                    "eviction preserves accounted lease");
-    hit={};
-    failures+=check(storage.stats().live_bytes==16,"lease releases live bytes");
+    rt::VisionEmbeddingKey key{.rows = 2, .width = 2};
+    const std::array<std::uint16_t, 4> values{0x3f80, 0x8000, 0x7fc1, 0xffff};
+    auto copy = [&](std::span<std::uint16_t> dst) {
+        std::copy(values.begin(), values.end(), dst.begin());
+    };
+    int failures =
+        check(!cache.lookup(key) && !cache.capture(key, copy), "unqualified identity bypass");
+    key.encoder[0] = 1;
+    key.input[0]   = 2;
+    failures +=
+        check(!cache.lookup(key) && cache.capture(key, copy), "model-neutral miss and store");
+    auto hit = cache.lookup(key);
+    failures += check(hit && std::equal(values.begin(), values.end(), hit.span().begin()),
+                      "exact BF16 bit patterns");
+    auto other       = key;
+    other.encoder[0] = 3;
+    failures += check(!cache.lookup(other), "different encoder misses");
+    other          = key;
+    other.input[0] = 3;
+    failures += check(!cache.lookup(other), "different input misses");
+    other          = key;
+    other.modality = rt::VisionEmbeddingModality::Video;
+    failures += check(!cache.lookup(other), "different modality misses");
+    other       = key;
+    other.rows  = 1;
+    other.width = 4;
+    failures += check(!cache.lookup(other), "same size different shape misses");
+    other      = key;
+    other.rows = ~std::uint64_t{0};
+    failures += check(!cache.lookup(other) && !cache.capture(other, copy), "overflow bypass");
+    other          = key;
+    other.input[0] = 4;
+    failures += check(cache.capture(other, copy), "second entry");
+    other.input[0] = 5;
+    failures += check(cache.capture(other, copy) && !cache.lookup(key) && hit &&
+                          hit.span()[2] == 0x7fc1 && storage.stats().live_bytes == 24,
+                      "eviction preserves accounted lease");
+    hit = {};
+    failures += check(storage.stats().live_bytes == 16, "lease releases live bytes");
     std::cout << "UNIVERSAL_VISION_EMBEDDING_CONTRACT_TEST failures=" << failures << std::endl;
     return failures;
 }
 
-
 int test_vision_embedding_store() {
     using fi::MediaCacheStage;
-    fi::MediaPreprocessCache cache(16,32,1);
-    fi::MediaCacheKey a{.modality=fi::Modality::Image,
-                        .stage=MediaCacheStage::VisionEmbedding};
-    auto b=a; b.digest[0]=1;
-    auto c=a; c.modality=fi::Modality::Video;
-    auto patch=a; patch.stage=MediaCacheStage::Patches;
-    std::array<std::uint16_t,4> x{0x3f80,0xbf80,0,0x4000};
-    auto y=x; y[0]=0;
-    int failures=check(!cache.find_vision_embedding(a,4),"embedding initial miss");
-    failures+=check(!cache.remember_vision_embedding(patch,x),"patch stage refused");
-    failures+=check(cache.remember_vision_embedding(a,x),"embedding publication");
-    failures+=check(cache.remember_vision_embedding(a,x),"idempotent publication");
-    failures+=check(!cache.remember_vision_embedding(a,y),"incompatible identity refused");
-    failures+=check(!cache.find_vision_embedding(a,5),"shape mismatch misses");
-    auto pinned=cache.find_vision_embedding(a,4);
-    failures+=check(pinned && std::equal(x.begin(),x.end(),pinned->span().begin()),
-                    "embedding BF16 is exact");
-    failures+=check(cache.remember_vision_embedding(b,y),"second embedding");
-    failures+=check(cache.remember_vision_embedding(c,x),"video embedding");
-    failures+=check(!cache.find_vision_embedding(a,4) && pinned && pinned->span()[0]==x[0],
-                    "evicted output remains pinned");
-    failures+=check(cache.stats().retained_bytes==16 && cache.stats().live_bytes==24,
-                    "evicted reference charged to same live account");
+    fi::MediaPreprocessCache cache(16, 32, 1);
+    fi::MediaCacheKey a{.modality = fi::Modality::Image, .stage = MediaCacheStage::VisionEmbedding};
+    auto b      = a;
+    b.digest[0] = 1;
+    auto c      = a;
+    c.modality  = fi::Modality::Video;
+    auto patch  = a;
+    patch.stage = MediaCacheStage::Patches;
+    std::array<std::uint16_t, 4> x{0x3f80, 0xbf80, 0, 0x4000};
+    auto y     = x;
+    y[0]       = 0;
+    auto store = [](auto& target, const auto& key, const auto& values) {
+        return target.capture_vision_embedding(key, values.size(), [&](auto dst) {
+            std::copy(values.begin(), values.end(), dst.begin());
+        });
+    };
+    int failures = check(!cache.find_vision_embedding(a, 4), "embedding initial miss");
+    failures += check(!store(cache, patch, x), "patch stage refused");
+    failures += check(store(cache, a, x), "embedding publication");
+    failures += check(store(cache, a, x), "idempotent publication");
+    failures += check(!store(cache, a, y), "incompatible identity refused");
+    failures += check(!cache.find_vision_embedding(a, 5), "shape mismatch misses");
+    auto pinned = cache.find_vision_embedding(a, 4);
+    failures += check(pinned && std::equal(x.begin(), x.end(), pinned->span().begin()),
+                      "embedding BF16 is exact");
+    failures += check(store(cache, b, y), "second embedding");
+    failures += check(store(cache, c, x), "video embedding");
+    failures += check(!cache.find_vision_embedding(a, 4) && pinned && pinned->span()[0] == x[0],
+                      "evicted output remains pinned");
+    failures += check(cache.stats().retained_bytes == 16 && cache.stats().live_bytes == 24,
+                      "evicted reference charged to same live account");
     pinned.reset();
-    failures+=check(cache.stats().live_bytes==16,"evicted reference released");
+    failures += check(cache.stats().live_bytes == 16, "evicted reference released");
     fi::MediaCacheRequestStats request;
-    auto built=cache.get_or_prepare(patch,{},[&]{
-        auto p=cache.allocate_payload(4,{});
-        std::copy(y.begin(),y.end(),p->mutable_span().begin());
-        return fi::PreparedMedia{.item={},.payload=p};
-    },request);
-    failures+=check(built.payload && built.payload->span()[0]==0 &&
-                    !cache.find_vision_embedding(b,4) &&
-                    cache.find_vision_embedding(c,4) &&
-                    cache.stats().retained_bytes==16,"shared LRU and stage separation");
-    auto full=cache.try_allocate_payload(8);
-    failures+=check(full && cache.stats().live_bytes==32 &&
-                    !cache.remember_vision_embedding(a,x),"full live account bypass");
+    auto built = cache.get_or_prepare(
+        patch, {},
+        [&] {
+            auto p = cache.allocate_payload(4, {});
+            std::copy(y.begin(), y.end(), p->mutable_span().begin());
+            return fi::PreparedMedia{.item = {}, .payload = p};
+        },
+        request);
+    failures += check(built.payload && built.payload->span()[0] == 0 &&
+                          !cache.find_vision_embedding(b, 4) && cache.find_vision_embedding(c, 4) &&
+                          cache.stats().retained_bytes == 16,
+                      "shared LRU and stage separation");
+    auto full = cache.try_allocate_payload(8);
+    failures += check(full && cache.stats().live_bytes == 32 && !store(cache, a, x),
+                      "full live account bypass");
     full.reset();
-    fi::MediaPreprocessCache disabled(0,32,1);
-    failures+=check(!disabled.remember_vision_embedding(a,x) &&
-                    disabled.stats().live_bytes==0,"disabled cache");
+    fi::MediaPreprocessCache disabled(0, 32, 1);
+    failures += check(!store(disabled, a, x) && disabled.stats().live_bytes == 0, "disabled cache");
     std::cout << "VISION_EMBEDDING_STORE_TEST failures=" << failures << std::endl;
     return failures;
 }

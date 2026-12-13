@@ -135,19 +135,12 @@ public:
     [[nodiscard]] std::shared_ptr<const qwen3_5::PreparedMediaPayload>
     find_vision_embedding(const MediaCacheKey& key, std::size_t elements);
 
-    // Copy an already completed output into the existing bounded memory
-    // account and LRU. A miss or allocation failure never blocks inference.
-    [[nodiscard]] bool remember_vision_embedding(
-        const MediaCacheKey& key, std::span<const std::uint16_t> output);
-
-    // Model-neutral adapter to the same existing byte account and LRU.
-    [[nodiscard]] runtime::VisionEmbeddingScratch try_allocate(
-        std::size_t elements) noexcept override;
-    [[nodiscard]] runtime::VisionEmbeddingLease lookup(
-        const runtime::VisionEmbeddingKey& key) noexcept override;
-    [[nodiscard]] bool remember(
-        const runtime::VisionEmbeddingKey& key,
-        std::span<const std::uint16_t> output) noexcept override;
+    [[nodiscard]] bool capture_vision_embedding(const MediaCacheKey& key, std::size_t elements,
+                                                const Writer& write);
+    [[nodiscard]] runtime::VisionEmbeddingLease
+    lookup(const runtime::VisionEmbeddingKey& key) noexcept override;
+    [[nodiscard]] bool capture(const runtime::VisionEmbeddingKey& key,
+                               const Writer& write) override;
 
     [[nodiscard]] MediaCacheStats stats() const;
 
