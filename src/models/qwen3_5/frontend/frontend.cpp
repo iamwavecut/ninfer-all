@@ -1369,6 +1369,8 @@ public:
 
     mutable std::mutex grammar_mutex;
     mutable std::unique_ptr<text::StructuredCompiler> grammar_compiler;
+    mutable std::unique_ptr<text::StructuredCompiler> qwen_call_compiler;
+    mutable bool separate_call_vocabulary = false;
     // The tokens as text for banned words (bad_words), made with the first request that bans any.
     mutable std::unique_ptr<text::BadWordsVocabulary> bad_words_vocabulary;
     // The tokens' masks for banned scripts (banned_scripts), made with the first request that
@@ -2144,7 +2146,16 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                               : fi::structured_tool_call_format(*tools);
         }
         std::lock_guard lock(impl_->grammar_mutex);
-        if (!impl_->grammar_compiler) {
+        // Qwen4 stores its XML delimiters as special tokens. The tool grammar needs their
+        // bytes to enter and leave a call. Keep them out of plain response grammars regardless
+        // of which kind of request populated the compiler cache first.
+        const bool qwen = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
+        const bool qwen_calls = tools && qwen;
+        const auto compiler_for_request = [&]() -> std::unique_ptr<text::StructuredCompiler>& {
+            return qwen_calls && impl_->separate_call_vocabulary ? impl_->qwen_call_compiler
+                                                                 : impl_->grammar_compiler;
+        };
+        if (!compiler_for_request()) {
             std::vector<std::string> vocab(impl_->tokenizer->vocab_size());
             const auto markup = [&](std::size_t id) {
                 const auto token = static_cast<std::int32_t>(id);
@@ -2155,25 +2166,31 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                           token == impl_->inkling->end);
             };
             for (std::size_t id = 0; id < vocab.size(); ++id) {
-                if (impl_->tokenizer->is_valid_token(id) &&
-                    (!impl_->tokenizer->is_special_token(id) || markup(id) ||
-                     impl_->tokenizer->decode_token_bytes(id, false) == "</think>")) {
-                    vocab[id] = impl_->tokenizer->decode_token_bytes(id, false);
+                if (!impl_->tokenizer->is_valid_token(id)) { continue; }
+                const auto bytes = impl_->tokenizer->decode_token_bytes(id, false);
+                if (impl_->tokenizer->is_special_token(id) && !markup(id) && bytes != "</think>") {
+                    if (!qwen || !fi::is_qwen_call_delimiter(bytes)) { continue; }
+                    impl_->separate_call_vocabulary = true;
+                    if (!qwen_calls) { continue; }
                 }
+                vocab[id] = bytes;
             }
-            impl_->grammar_compiler = std::make_unique<text::StructuredCompiler>(
-                std::move(vocab), impl_->tokenizer->default_stop_token_ids());
+            const auto cache_bytes = text::StructuredCompiler::kCacheBytes /
+                                     (impl_->separate_call_vocabulary ? 2 : 1);
+            compiler_for_request() = std::make_unique<text::StructuredCompiler>(
+                std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes);
         }
-        // Inkling's call blocks come anywhere in the turn, so its calls' format holds the whole
-        // turn, with no reasoning close.
-        grammar = structured.kind != StructuredOutputKind::None
-                      ? impl_->grammar_compiler->compile(structured, envelope)
-                  : impl_->inkling ? impl_->grammar_compiler->compile_format(
-                                         fi::inkling_tool_call_text_format(*tools))
-                                   : impl_->grammar_compiler->compile_format(
-                                         impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
-                                                         : fi::tool_call_text_format(*tools),
-                                         envelope);
+        auto& compiler = *compiler_for_request();
+        if (structured.kind != StructuredOutputKind::None) {
+            grammar = compiler.compile(structured, envelope);
+        } else if (impl_->inkling) {
+            // Inkling's call blocks can appear anywhere in the turn, with no reasoning close.
+            grammar = compiler.compile_format(fi::inkling_tool_call_text_format(*tools));
+        } else {
+            const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
+                                                : fi::tool_call_text_format(*tools);
+            grammar = compiler.compile_format(format, envelope);
+        }
     }
     // The tokens as text: a special token has none, and separates the text around it.
     const auto token_text = [&] {

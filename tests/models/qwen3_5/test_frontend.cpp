@@ -5562,6 +5562,50 @@ int main() {
         input.options.enable_thinking = false;
         input.options.tool_jsons.push_back(
             R"({"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"body":{"type":"string"}},"required":["body"]}}})");
+        // With automatic choice, the model must be able to sample both special delimiters.
+        // Check the mask the sampler sees, then the parser after grammar acceptance.
+        {
+            const auto words = (fixture_tokenizer().vocab_size() + 31) / 32;
+            std::vector<std::uint32_t> mask(words);
+            const auto allows = [&](int id) { return (mask[id / 32] >> (id % 32)) & 1u; };
+            const auto without_tools = [&] {
+                auto plain = input;
+                plain.options.tool_jsons.clear();
+                ninfer::StructuredOutputOptions choice;
+                choice.kind    = ninfer::StructuredOutputKind::Choice;
+                choice.choices = {"<tool_call>", "hello"};
+                auto session = special_fe.make_output_session(special_fe.prepare(std::move(plain)),
+                                                               {}, {}, {}, choice);
+                session.grammar_state()->fill_masks(mask, {});
+                return !allows(open_id);
+            };
+            failures += check(without_tools(), "a plain grammar admitted special tool markup");
+            auto strict = input;
+            strict.options.tool_jsons.front() =
+                R"({"type":"function","function":{"name":"Write","strict":true,"parameters":{"type":"object","properties":{"body":{"type":"string"}},"required":["body"],"additionalProperties":false}}})";
+            const auto prepared = special_fe.prepare(std::move(strict));
+            auto constrained = special_fe.make_output_session(prepared, {});
+            const auto grammar = constrained.grammar_state();
+            grammar->fill_masks(mask, {});
+            failures += check(allows(open_id), "strict tools masked the Qwen4 call opener");
+            std::vector<ninfer::TokenId> call{open_id};
+            const auto body = fixture_tokens(
+                "\n<function=Write>\n<parameter=body>\nhello\n</parameter>\n</function>\n");
+            call.insert(call.end(), body.begin(), body.end());
+            (void)constrained.preview_model(call, 256, ninfer::FinishReason::OutputLimit);
+            (void)constrained.commit_preview();
+            constrained.grammar_state()->fill_masks(mask, {});
+            failures += check(allows(close_id), "strict tools masked the Qwen4 call closer");
+            const std::array<ninfer::TokenId, 2> end{
+                close_id, special_fe.default_stop_policy().token_ids.front()};
+            (void)constrained.preview_model(end, 128, ninfer::FinishReason::OutputLimit);
+            (void)constrained.commit_preview();
+            const auto calls = constrained.take_tool_calls();
+            failures += check(calls.size() == 1 && calls.front().name == "Write" &&
+                                  nlohmann::json::parse(calls.front().arguments_json).at("body") == "hello",
+                              "a strict call with special delimiters lost its argument");
+            failures += check(without_tools(), "tool markup leaked to the next plain grammar");
+        }
         auto prompt = special_fe.prepare(std::move(input));
 
         // Caller stop string "STOP" appears inside the tool call body AND after </tool_call>.

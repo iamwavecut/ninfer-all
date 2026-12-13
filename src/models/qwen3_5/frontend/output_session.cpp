@@ -250,7 +250,7 @@ struct ToolCallGuard {
 };
 
 bool is_preserved_tool_markup(bool qwen_tools, bool flint_tools, std::string_view token_bytes) {
-    if (qwen_tools) { return token_bytes == "<tool_call>" || token_bytes == "</tool_call>"; }
+    if (qwen_tools) { return fi::is_qwen_call_delimiter(token_bytes); }
     if (flint_tools) {
         return token_bytes == fi::kFlintCallOpen || token_bytes == fi::kFlintCallClose ||
                token_bytes == fi::kFlintKeyOpen || token_bytes == fi::kFlintKeyClose ||
@@ -764,8 +764,8 @@ public:
                                        .respect_markdown_code = false};
         } else if (!output.raw && tool_call_output_ != nullptr) {
             qwen_tools_active = true;
-            tool_guard        = ToolCallGuard{.open_tag              = "<tool_call>",
-                                              .close_tag             = "</tool_call>",
+            tool_guard        = ToolCallGuard{.open_tag              = fi::kToolOpen,
+                                              .close_tag             = fi::kToolClose,
                                               .respect_markdown_code = true};
         }
         if (tool_guard.active() && !tool_call_output_->forced_tool_name.empty()) {

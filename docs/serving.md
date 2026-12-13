@@ -560,7 +560,9 @@ shows (`<parameter=NAME>`, a newline, the value, a newline, `</parameter>`): a s
 text and any other value JSON, required parameters appear, undeclared ones cannot, and the schema
 rules above apply. The schema must describe an object and cannot use `uniqueItems`. This holds
 with or without a response format; without one, text around the calls stays free and only the
-calls are constrained, starting inside the opened call when `tool_choice` forced it. DeepSeek-V4.1's
+calls are constrained, starting inside the opened call when `tool_choice` forced it. With automatic
+choice, the grammar accepts Qwen's opening and closing call markers even when the tokenizer
+stores them as special tokens. DeepSeek-V4.1's
 strict calls follow the same rules in its DSML form (`<｜DSML｜ parameter name="NAME"
 string="true">` for a string value, `string="false">` and the JSON for any other). Inkling 2's
 strict calls hold the JSON its call blocks carry, `{"name":NAME,"args":{...}}` with the arguments
