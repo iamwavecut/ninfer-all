@@ -240,13 +240,17 @@ double rel_error(const std::vector<float>& got, const std::vector<double>& want)
     return worst / std::sqrt(ss / double(want.size()));
 }
 
-// BF16 rows: every value within BF16 rounding of the oracle (2^-8 relative, plus a margin for the
-// FP32 arithmetic before the rounding).
+// BF16 rows: every value within BF16 rounding of the oracle (2^-8 relative), plus a 1e-5 margin
+// scaled by the tensor's RMS for the FP32 arithmetic and residual cancellation before the rounding.
 int bf16_wrong(const std::vector<__nv_bfloat16>& got, const std::vector<double>& want) {
-    int wrong = 0;
+    double ss = 0;
+    for (const double w : want) { ss += w * w; }
+    const double rms        = want.empty() ? 0.0 : std::sqrt(ss / double(want.size()));
+    const double fp32_floor = rms * 1e-5 + 1e-30;
+    int wrong               = 0;
     for (std::size_t i = 0; i < want.size(); ++i) {
         const double g = __bfloat162float(got[i]);
-        if (std::abs(g - want[i]) > std::abs(want[i]) * (1.0 / 256 + 1e-5) + 1e-30) { ++wrong; }
+        if (std::abs(g - want[i]) > std::abs(want[i]) * (1.0 / 256) + fp32_floor) { ++wrong; }
     }
     return wrong;
 }
