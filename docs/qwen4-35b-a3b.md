@@ -2024,7 +2024,7 @@ also consume memory, and a smaller device pool need not improve throughput.
 For example, on a suitable A3B artifact:
 
 ```sh
-ninfer-serve --model MODEL.ninfer --devices 0,1 --tensor-parallel \
+ninfer-serve MODEL.ninfer --devices 0,1 --tensor-parallel \
   --expert-residency device --max-context 65536 --max-concurrency 1 \
   --kv-dtype int8 --kv-resident 16384 --spec mtp --draft-tokens 2
 ```
