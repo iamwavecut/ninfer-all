@@ -1300,7 +1300,7 @@ experts copy it once per 16 chunks. Every run wrote the tokens of the run withou
 experts wrote those of host experts.
 
 Where the memory left after startup holds it, device experts now take
-[a span for streamed KV](qwen3-8-flash-next.md#execution) of up to eight chunks,
+[a span for streamed KV](qwen3-8-flash-next.md#execution) of up to eight chunks here,
 which copies the history once (304 MiB here). Another RTX 3090 (350 W; Ryzen 9 5900, PCIe 4.0 x16,
 driver 610.57.04) at 1,048,576 positions, INT8 KV, no drafts, 64 greedy tokens, prompt tok/s:
 

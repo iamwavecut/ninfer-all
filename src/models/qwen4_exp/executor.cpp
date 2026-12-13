@@ -1556,6 +1556,7 @@ struct Executor::Impl {
     // workspace of a group's expert call, beside the rank's.
     static constexpr std::size_t kDeviceSpanReserve = 1ULL << 30;
     std::unique_ptr<DeviceArena> group_arena;
+    bool group_uses_stage = false;
     std::uint32_t span_group = 1;
     std::size_t start_free_bytes                = 0;
     // Rank 0's workspace from here on: what only a span group's wide expert call or a streamed
@@ -8249,7 +8250,7 @@ struct Executor::Impl {
         }
     }
 
-    // Device experts with streamed KV and no span yet: the widest span of kSpanChunks, half and a
+    // Device experts with streamed KV and no span yet: the widest span, half and a
     // quarter as many chunks whose planes leave `keep_free_bytes` free, with the widest expert
     // groups beside them that leave it too: the span's tokens, half and a quarter as many, down to
     // two chunks, else none. The span saves copies of each layer's history (stage), one per span
@@ -8258,13 +8259,24 @@ struct Executor::Impl {
     // 3090, A3B's chunks of 1,024 tokens at 1,048,576 positions took 91 ms each in their own
     // expert calls, 41 in host experts' groups of a span.
     void add_history_span(std::uint64_t keep_free_bytes) {
+        if (!device_groups() || !stream_slots || span_tokens != 0) { return; }
+        // Size the pool, graphs and snapshots first. A lone text stream with small
+        // chunks can now amortize a history copy over up to 4096 tokens. A block
+        // drafter already sized its feature columns for the original span.
+        if (options.sequences == 1 && !drafter && gguf_experts()) {
+            span_chunks = std::max(span_chunks, 4096U / options.prefill_chunk);
+        }
         const std::uint32_t planned = planned_span_tokens();
-        if (planned == 0 || !device_groups() || stream_slots == 0 || span_tokens != 0) { return; }
+        if (planned == 0) { return; }
         RankBinding bind(device, 0);
         CUDA_CHECK(ninfer::wait_for_device());
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint32_t c = options.prefill_chunk;
+        // Only a single rank executes a span. The K stage is a disposable copy
+        // of the host plane, separate from the resident KV pool and the text arena.
+        auto* const stage_k = ranks[0].stage_planes[0];
+        const auto capacity = stage_k ? kv_plane_bytes(0, kPagedKVPageSize, pages) : 0;
         for (std::uint32_t chunks = span_chunks; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min(chunks * c, planned);
             if (tokens <= c) { return; }
@@ -8273,9 +8285,15 @@ struct Executor::Impl {
             std::uint64_t call  = 0;
             for (std::uint32_t g = tokens; g >= 2 * c; g /= 2) {
                 const std::uint64_t workspace = gguf_experts() ? group_workspace(g) : 0;
-                if (span_plane_bytes(tokens, g) + workspace + keep_free_bytes <= free) {
+                const bool reuse = workspace > 0 && workspace <= capacity;
+                const auto extra = reuse ? 0 : workspace;
+                if (span_plane_bytes(tokens, g) + extra + keep_free_bytes <= free) {
                     group = g;
-                    call  = workspace;
+                    call  = extra;
+                    if (reuse) {
+                        group_arena = std::make_unique<DeviceArena>(DeviceSpan{stage_k, workspace});
+                        group_uses_stage = true;
+                    }
                     break;
                 }
             }
@@ -8458,6 +8476,12 @@ struct Executor::Impl {
                 return;
             }
             {
+                // All attention chunks have joined this stream before their expert
+                // phase. Invalidate before the first write, including on failure.
+                if (group_uses_stage) {
+                    rank.kv_staged     = nullptr;
+                    rank.kv_staged_end = 0;
+                }
                 auto scope = group_arena->scope();
                 ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), *group_arena, y,
                                       st);
