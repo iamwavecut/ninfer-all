@@ -560,6 +560,33 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
     return out;
 }
 
+// A layer's table for disk-resident row-scaled FP8 experts: the expert stream materializes the
+// native kernel's Weight operands here (each resident expert's codes and their row scales sit in its
+// slot), so the device table holds Weight structs rather than void* base pointers. Every entry is a
+// default Weight until the stream makes the expert resident.
+ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations) {
+    ExpertTable out;
+    for (const auto& location : locations) {
+        if (location.format != QType::FP8_E4M3FN_ROW_BF16 || location.scale_bytes == 0) {
+            throw std::invalid_argument(
+                "a disk-resident FP8 bank must be row-scaled and carry its scale plane");
+        }
+        if (out.row_bytes == 0) {
+            out.format    = location.format;
+            out.row_bytes = location.row_bytes;
+            out.rows      = location.rows;
+        } else if (location.format != out.format || location.row_bytes != out.row_bytes ||
+                   location.rows != out.rows) {
+            throw std::invalid_argument("every expert of a bank must share its block type");
+        }
+    }
+    out.pointers.assign(locations.size(), nullptr);
+    const std::vector<Weight> nulls(locations.size());
+    out.table = std::make_shared<DeviceBuffer>(locations.size() * sizeof(Weight));
+    out.table->copy_from_host(nulls.data(), nulls.size() * sizeof(Weight));
+    return out;
+}
+
 // A latent MoE's encoder or decoder: the groups [begin, end) of `groups` as one bank of their equal
 // runs of rows (all of them, or a tensor-parallel rank's), as a table of `groups` entries pointing
 // at the runs' first rows, the other groups' null (never read).
@@ -604,7 +631,12 @@ NativeExpertTable make_native_table(const Model& model, std::span<const WeightId
     for (const WeightId id : ids) {
         const auto input = model.input(id);
         const auto format = native_weight(input.weight).qtype;
-        const bool a8 = format != QType::BF16 && input.policy != ops::LinearPolicy::A16Only;
+        // integer_a8 marks the int8 tensor-core route. The FP8 E4M3 route is selected by the format
+        // (moe_experts_native reads FP8_E4M3FN_ROW_BF16 and quantizes the activation to E4M3 itself,
+        // ignoring integer_a8), so an FP8 bank is not an "integer A8" bank; keeping the flag false
+        // also makes the executor's binding match the op test's verified integer_a8=false path.
+        const bool a8 = format != QType::BF16 && format != QType::FP8_E4M3FN_ROW_BF16 &&
+                        input.policy != ops::LinearPolicy::A16Only;
         Weight operand = ops::prepare_native_expert(input, rows, columns, a8);
         if (operands.empty()) {
             out.format = operand.qtype;
@@ -2664,6 +2696,27 @@ struct Executor::Impl {
             plan.moe.native = std::move(native);
             return plan;
         }
+        // Disk residency for a row-scaled FP8 bank: the experts stay in the artifact's files and the
+        // expert stream reads them into a device cache, materializing the native kernel's Weight
+        // operands in the located tables (allocate_cache builds the stream). The shared expert stays
+        // device-resident and is bound through the usual native path.
+        if (lw.moe.gate.empty() && !lw.moe.located_gate.empty() &&
+            lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
+            const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
+            plan.moe.gate = make_located_fp8_table(lw.moe.located_gate);
+            plan.moe.up   = make_located_fp8_table(lw.moe.located_up);
+            plan.moe.down = make_located_fp8_table(lw.moe.located_down);
+            NativeMoePlan native;
+            native.gate.format = QType::FP8_E4M3FN_ROW_BF16;
+            native.up.format   = QType::FP8_E4M3FN_ROW_BF16;
+            native.down.format = QType::FP8_E4M3FN_ROW_BF16;
+            native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1), shared_width, h);
+            native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1), shared_width, h);
+            native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h, shared_width);
+            native.experts     = static_cast<std::int32_t>(lw.moe.located_gate.size());
+            plan.moe.native    = std::move(native);
+            return plan;
+        }
         if (lw.moe.latent) {
             plan.moe.latent =
                 make_latent_plan(*lw.moe.latent, experts, 0, config.latent_moe->groups);
@@ -4213,15 +4266,16 @@ struct Executor::Impl {
             if (options.expert_cache_bytes == 0) {
                 throw std::invalid_argument("disk-resident experts need a device expert cache");
             }
-            // One call routes at most a chunk's tokens: a span's chunks prepare one by one. The MTP
-            // block's calls are draft steps, a token for each of up to kVectorTokens sequences; its
-            // slots hold one such step's experts, and one sequence's working set.
+            // One call routes at most a chunk's tokens: a span's chunks prepare one by one.
             const std::size_t widest_call =
                 std::size_t(config.num_experts_per_tok) * options.prefill_chunk;
-            const std::size_t widest_draft =
-                std::size_t(config.num_experts_per_tok) * kVectorTokens;
             std::vector<ExpertStreamLayer> stream_layers;
-            for (std::size_t i = 0; i < expert.size(); ++i) {
+            // Only the text layers stream. Under disk residency the MTP block's experts stay in the
+            // device's banks (bind_mtp forces Device: a single draft layer, kept off the disk path
+            // so every cold miss need not cross the bus), so the MTP block has no located experts to
+            // stream and runs through the native device path; including it here would build a stream
+            // layer of zero experts.
+            for (std::size_t i = 0; i < text_experts(); ++i) {
                 const auto& [plan, moe] = expert[i];
                 stream_layers.push_back(ExpertStreamLayer{
                     .rank        = plan->rank,
@@ -4229,8 +4283,8 @@ struct Executor::Impl {
                     .experts     = {moe->located_gate, moe->located_up, moe->located_down},
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
-                    .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts()});
+                    .widest_call = widest_call,
+                    .own_pool    = false});
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, grows,
@@ -6716,6 +6770,25 @@ struct Executor::Impl {
         // Qwen4-35B-A3B UD-IQ4_XS on an RTX 5090, 1.2% a token. The tensor-core form's kernels
         // read ahead of their wait, and there it measured 1.2% slower.
         route(plan, rank, t, index, open != nullptr && !open->tensor_core && !served_by_misses(t));
+        // Disk-resident row-scaled FP8: the expert stream makes the routed experts resident (their
+        // codes and row scales) and materializes the native kernel's Weight operands in the located
+        // tables; the shared expert stays device-resident through the native path.
+        // The stream serves the text layers' experts only; the MTP block (expert layer
+        // text_experts()) stays device-resident (bind_mtp forces Device) and runs the native path.
+        if (stream && layer < text_experts() &&
+            m.gate.format == QType::FP8_E4M3FN_ROW_BF16) {
+            prepare_stream_experts(layer, ids, t, index, s);
+            Tensor y(rank.y, DType::FP32, {h, t});
+            auto scope = ws.scope();
+            const ops::NativeMoeWeights banks{
+                {m.gate.format, static_cast<const Weight*>(m.gate.table_p()), false},
+                {m.up.format, static_cast<const Weight*>(m.up.table_p()), false},
+                {m.down.format, static_cast<const Weight*>(m.down.table_p()), false},
+                m.native->shared_gate.view(), m.native->shared_up.view(),
+                m.native->shared_down.view(), m.native->experts};
+            ops::moe_experts_native(mixed, ids, weights, with_shared, banks, nullptr, ws, y, s);
+            return;
+        }
         if (m.native) {
             Tensor y(rank.y, DType::FP32, {h, t});
             if (hybrid) {
@@ -6787,15 +6860,9 @@ struct Executor::Impl {
             run_through_slots(plan, rank, t, index, ids, weights, with_shared)) {
             return;
         }
-        if (stream) {
-            // The routes reach the host before the layer's experts can be made resident.
-            auto* host = static_cast<std::int32_t*>(route_host->data()) +
-                         index * std::size_t(top) * options.prefill_chunk;
-            CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
-                                       cudaMemcpyDeviceToHost, s));
-            CUDA_CHECK(ninfer::wait_for_stream(s));
-            stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                            span_last);
+        // The stream serves the text layers' experts only; the MTP block stays device-resident.
+        if (stream && layer < text_experts()) {
+            prepare_stream_experts(layer, ids, t, index, s);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = ws.scope();
@@ -6843,6 +6910,20 @@ struct Executor::Impl {
             return;
         }
         ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
+    }
+
+    // Disk experts: the routes reach the host before the layer's experts can be made resident, and
+    // the expert stream reads the missing ones into the layer's slots on the call's stream.
+    void prepare_stream_experts(std::size_t layer, const Tensor& ids, std::int32_t t,
+                                std::size_t index, cudaStream_t call_stream) {
+        const auto top = static_cast<std::int32_t>(config.num_experts_per_tok);
+        auto* host = static_cast<std::int32_t*>(route_host->data()) +
+                     index * std::size_t(top) * options.prefill_chunk;
+        CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
+                                   cudaMemcpyDeviceToHost, call_stream));
+        CUDA_CHECK(ninfer::wait_for_stream(call_stream));
+        stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
+                        span_last);
     }
 
     // The staged tokens' embeddings into `mixed` [hidden, t]: a media prompt's image and video

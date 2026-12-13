@@ -110,6 +110,15 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
                down_b(bits[2], H, I, panel, 89);
     std::vector<std::unique_ptr<PinnedHostBuffer>> pinned;
     const bool direct = share == 0.5F;
+    // The shared scheduler now runs for every native host-expert call, as ExpertCache's does for GGUF
+    // experts, so the device cache's contents follow the conversation. A repeat of one call is then
+    // byte-identical exactly when the GPU/CPU arithmetic partition is fixed: every miss copied to the
+    // GPU (the engine's default share, where hits and misses run the same kernel on the same bytes),
+    // or no cache slots to adapt (an empty cache cannot admit or evict). A share below one splits
+    // misses between CPU and GPU, and the native CPU's products differ from the GPU's, so there the
+    // partition moves with the cache and the per-repeat FP64 oracle -- not byte equality -- is the
+    // contract; that CPU share is opt-in and lossy by nature.
+    const bool partition_fixed = share == 1.0F || (cached == 0 && grown == 0);
     const auto memory = [&](const Projection& source) {
         Weight weight = source.weight;
         if (!direct) { return weight; }
@@ -239,7 +248,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
             require(std::isfinite(relative) && relative < (a8 ? 0.04 : 0.001), "hybrid FP64 relative error");
             require(gross < (a8 ? 0.16 : 0.004), "hybrid FP64 pointwise error");
             if (repeat == 0) { first = actual; }
-            else if (!adaptive) {
+            else if (partition_fixed) {
                 require(std::memcmp(first.data(), actual.data(), dy.bytes) == 0, "fixed hybrid partition did not repeat");
             }
             std::cout << "hybrid bits=" << bits[0] << '/' << bits[1] << '/' << bits[2]
@@ -296,12 +305,17 @@ int main() {
             run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
             run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
             run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
+            // Production default: every miss copied to the GPU beside a live cache the shared
+            // scheduler adapts. The arithmetic partition stays fixed, so repeats stay byte-identical
+            // even while the cache's contents move between calls.
+            run(device, {4, 4, 4}, true, true, 4, 1, false, mapped);
         }
         H = 2048, I = 512, TOP = 8;
         const bool mapped = serialized_copy_queue();
         run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
         run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
         run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
+        run(device, {4, 4, 4}, true, true, 4, 1, false, mapped);
         std::cout << "HYBRID_EXPERT_ORACLE_PASS\n";
         return 0;
     } catch (const std::exception& error) {

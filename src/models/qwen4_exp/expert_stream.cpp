@@ -6,6 +6,8 @@
 #include "core/expert_mirror.h"
 #include "core/file_read_error.h"
 #include "core/pinned_memory.h"
+#include "core/qtype.h"
+#include "core/weight.h"
 #include "models/qwen4_exp/read_pool.h"
 
 #include <algorithm>
@@ -45,6 +47,33 @@ constexpr std::size_t kReadThreads = 8;
 constexpr std::uint64_t kTail = 256;
 
 std::uint64_t aligned(std::uint64_t value) { return (value + kAlign - 1) / kAlign * kAlign; }
+
+// A row-scaled FP8 expert's Weight operand for the native kernel: the stored geometry -- the same
+// extents core/weight_view.cpp's row-scaled Weight carries (one BF16 scale per output row, scale_nb
+// 2 bytes) -- with the code and scale planes pointing into the expert stream's slot: the codes at
+// `target`, the BF16 scales immediately after them. The native kernel reads only qdata and scales.
+Weight fp8_expert_weight(const ExpertLocation& location, std::byte* target) {
+    const auto n = location.rows;
+    const auto k = static_cast<std::int32_t>(location.row_bytes);
+    Weight out;
+    out.qtype       = location.format;
+    out.n           = n;
+    out.k           = k;
+    out.layout      = QuantLayout::RowScale;
+    out.scale_dtype = DType::BF16;
+    out.group       = k;
+    out.group_size  = static_cast<std::uint32_t>(k);
+    out.shape[0]    = out.padded_shape[0] = n;
+    out.shape[1]    = out.padded_shape[1] = k;
+    out.ndim        = 2;
+    out.scale_ne[0] = n;
+    out.scale_ne[1] = out.scale_ne[2] = out.scale_ne[3] = 1;
+    out.scale_nb[0] = 2;
+    out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(n) * 2;
+    out.qdata       = target;
+    out.scales      = target + location.bytes;
+    return out;
+}
 
 // A read-only file read at explicit offsets, through the page cache.
 class File {
@@ -154,7 +183,13 @@ struct ExpertStream::Impl {
         ExpertStreamLayer spec;
         std::size_t pool = 0;
         std::vector<std::int32_t> slot_of;
-        std::array<std::vector<const void*>, 3> mirror;
+        // A row-scaled FP8 bank materializes the native kernel's Weight operands in the layer
+        // table; every other format keeps void* base pointers. `mirror` holds the table's host
+        // copy at `entry_size` per expert, `table_staging` the pinned buffer the rewrite copies
+        // through.
+        bool fp8 = false;
+        std::size_t entry_size = sizeof(void*);
+        std::array<std::vector<std::byte>, 3> mirror;
         std::unique_ptr<PinnedHostBuffer> table_staging;
     };
 
@@ -202,9 +237,27 @@ struct ExpertStream::Impl {
         for (auto& spec : specs) {
             Layer layer;
             const std::size_t experts = spec.experts[0].size();
+            // A row-scaled FP8 bank's scale plane rides with the codes, and its layer table holds
+            // the native kernel's Weight operands instead of void* base pointers.
+            layer.fp8        = !spec.experts[0].empty() &&
+                            spec.experts[0][0].format == QType::FP8_E4M3FN_ROW_BF16;
+            layer.entry_size = layer.fp8 ? sizeof(Weight) : sizeof(void*);
+            if (layer.fp8) {
+                for (const auto& locations : spec.experts) {
+                    for (const auto& location : locations) {
+                        if (location.scale_bytes == 0) {
+                            throw std::invalid_argument("expert stream: a row-scaled FP8 expert "
+                                                        "must carry its scale plane");
+                        }
+                    }
+                }
+            }
             layer.slot_of.assign(experts, -1);
-            for (auto& mirror : layer.mirror) { mirror.assign(experts, nullptr); }
-            layer.table_staging = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
+            for (auto& mirror : layer.mirror) {
+                mirror.assign(experts * layer.entry_size, std::byte{0});
+            }
+            layer.table_staging =
+                std::make_unique<PinnedHostBuffer>(3 * experts * layer.entry_size);
             layer.spec          = std::move(spec);
             layers.push_back(std::move(layer));
         }
@@ -297,7 +350,9 @@ struct ExpertStream::Impl {
         for (const std::size_t i : members) {
             for (int k = 0; k < 3; ++k) {
                 for (const auto& location : layers[i].spec.experts[k]) {
-                    sizes[k] = std::max(sizes[k], location.bytes);
+                    // A row-scaled FP8 expert's slot region carries its codes and its BF16 scale
+                    // plane; every other format's scale_bytes is 0, so this is its bytes alone.
+                    sizes[k] = std::max(sizes[k], location.bytes + location.scale_bytes);
                 }
             }
         }
@@ -539,11 +594,16 @@ struct ExpertStream::Impl {
                 const ExpertLocation& location = layer.spec.experts[k][expert];
                 std::byte* target              = base + pool.offset[k];
                 if (location.pinned != nullptr) {
+                    if (location.scale_bytes != 0) {
+                        throw std::invalid_argument(
+                            "expert stream: a pinned expert cannot carry a separate scale plane");
+                    }
                     // A host expert in the pinned block crosses the bus from there.
                     batch_copies.push_back(
                         {target, location.pinned, static_cast<std::size_t>(location.bytes)});
                 } else if (!windows.empty()) {
-                    // Each run's cover in the rank's window, and its copy out of it.
+                    // Each run's cover in the rank's window, and its copy out of it. A row-scaled
+                    // FP8 expert's scale plane follows its codes in the slot, read the same way.
                     const DirectExpertWindow& window = *windows.at(layer.spec.rank);
                     std::uint64_t at                 = 0;
                     for (const auto& run : location.runs) {
@@ -559,9 +619,25 @@ struct ExpertStream::Impl {
                                                 static_cast<std::size_t>(run.bytes)});
                         at += run.bytes;
                     }
+                    std::uint64_t scale_at = location.bytes;
+                    for (const auto& run : location.scale_runs) {
+                        if (run.bytes == 0) { continue; }
+                        const std::uint64_t window_at = stage_direct(
+                            direct_cover(run.offset, run.bytes), layer.spec.rank, stream);
+                        const bool mirrored =
+                            !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
+                        direct_batch.push_back({run.file + (mirrored ? files.size() : 0),
+                                                run.offset, run.bytes, window_at});
+                        batch_copies.push_back({target + scale_at,
+                                                window.data() + window_at + direct_lead(run.offset),
+                                                static_cast<std::size_t>(run.bytes)});
+                        scale_at += run.bytes;
+                    }
                 } else {
-                    std::byte* buffer = stage(location.bytes, layer.spec.rank, stream);
-                    std::uint64_t at  = 0;
+                    const std::size_t region =
+                        static_cast<std::size_t>(location.bytes + location.scale_bytes);
+                    std::byte* buffer = stage(region, layer.spec.rank, stream);
+                    std::uint64_t at   = 0;
                     for (const auto& run : location.runs) {
                         if (run.bytes == 0) { continue; }
                         const auto& copies =
@@ -572,10 +648,27 @@ struct ExpertStream::Impl {
                                                static_cast<std::size_t>(run.bytes)});
                         at += run.bytes;
                     }
-                    batch_copies.push_back(
-                        {target, buffer, static_cast<std::size_t>(location.bytes)});
+                    // The BF16 scale plane follows the codes in the staging buffer, so the one copy
+                    // out of it carries both into the slot.
+                    std::uint64_t scale_at = location.bytes;
+                    for (const auto& run : location.scale_runs) {
+                        if (run.bytes == 0) { continue; }
+                        const auto& copies =
+                            mirror_files.empty() || expert_mirror_copy(run.offset) == 0
+                                ? files
+                                : mirror_files;
+                        batch_reads.push_back({copies.at(run.file).get(), run.offset,
+                                               buffer + scale_at,
+                                               static_cast<std::size_t>(run.bytes)});
+                        scale_at += run.bytes;
+                    }
+                    batch_copies.push_back({target, buffer, region});
                 }
-                if (k == 2) {
+                if (k == 2 && !layer.fp8) {
+                    // The GGUF matrix kernel reads past a down row's end into the slot's tail, so a
+                    // smaller down's tail is zeroed again. A row-scaled FP8 expert's kernel reads no
+                    // further than its scales -- and the bytes past its codes are the scale plane,
+                    // which must stay -- so its tail is never read and needs no zeroing.
                     if (slot.down_written > location.bytes) {
                         batch_copies.push_back({target + location.bytes, nullptr,
                                                 static_cast<std::size_t>(std::min(
@@ -583,8 +676,16 @@ struct ExpertStream::Impl {
                     }
                     slot.down_written = std::max(slot.down_written, location.bytes);
                 }
-                layer.mirror[k][expert] = target;
-                stats.read_bytes += location.bytes;
+                if (layer.fp8) {
+                    const Weight operand = fp8_expert_weight(location, target);
+                    std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(Weight),
+                                &operand, sizeof(Weight));
+                } else {
+                    const void* entry = target;
+                    std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(void*),
+                                &entry, sizeof(void*));
+                }
+                stats.read_bytes += location.bytes + location.scale_bytes;
             }
             slot.layer            = static_cast<std::int32_t>(index);
             slot.expert           = expert;
@@ -595,7 +696,9 @@ struct ExpertStream::Impl {
         flush(stream);
         auto* tables = static_cast<std::byte*>(layer.table_staging->data());
         for (int k = 0; k < 3; ++k) {
-            const std::size_t bytes = layer.mirror[k].size() * sizeof(void*);
+            // The whole mirror per projection: void* base pointers, or the FP8 kernel's Weight
+            // operands, at the layer's entry size.
+            const std::size_t bytes = layer.mirror[k].size();
             std::memcpy(tables + k * bytes, layer.mirror[k].data(), bytes);
             CUDA_CHECK(cudaMemcpyAsync(layer.spec.tables[k], tables + k * bytes, bytes,
                                        cudaMemcpyHostToDevice, stream));

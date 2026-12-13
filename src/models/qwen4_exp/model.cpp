@@ -8,6 +8,8 @@
 #include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
+#include "ops/common/device_tier.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -436,6 +438,44 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
     }
     const auto& part     = found->second.parts.front();
     const auto& geometry = reader.geometry(part.object);
+    if (geometry.format == QType::FP8_E4M3FN_ROW_BF16) {
+        // Row-scaled FP8: a fused parent stores every expert's projection as one row range, with the
+        // codes plane (one byte per element) and the BF16 scale plane (one scale per output row)
+        // apart -- the scales sit after the parent's 256-aligned code plane. `runs`/`bytes` carry the
+        // codes; `scale_runs`/`scale_bytes` the scales.
+        if (geometry.shape.size() != 2 || geometry.shape[1] != k ||
+            part.end - part.begin != rows * k || part.begin % k != 0) {
+            throw artifact::ArtifactError(
+                name + ": a row-scaled FP8 expert's rows do not tile its stored region");
+        }
+        const std::uint64_t object_offset = reader.directory().tensor(part.object).offset;
+        const std::uint64_t code_plane    = geometry.shape[0] * geometry.shape[1];
+        const std::uint64_t scale_offset  = (code_plane + 255) / 256 * 256;
+        const auto codes = reader.segments(object_offset + part.begin, part.end - part.begin);
+        if (codes.empty() || codes.size() > 2) {
+            throw artifact::ArtifactError(
+                name + ": a disk-resident expert's codes span more than two files");
+        }
+        const auto scales =
+            reader.segments(object_offset + scale_offset + part.begin / k * 2, rows * 2);
+        if (scales.empty() || scales.size() > 2) {
+            throw artifact::ArtifactError(
+                name + ": a disk-resident expert's scales span more than two files");
+        }
+        ExpertLocation out{.runs      = {},
+                           .bytes     = part.end - part.begin,
+                           .format    = geometry.format,
+                           .row_bytes = static_cast<std::int64_t>(k),
+                           .rows      = static_cast<std::int32_t>(rows)};
+        for (std::size_t i = 0; i < codes.size(); ++i) {
+            out.runs[i] = {codes[i].file_index, codes[i].file_offset, codes[i].bytes};
+        }
+        out.scale_bytes = rows * 2;
+        for (std::size_t i = 0; i < scales.size(); ++i) {
+            out.scale_runs[i] = {scales[i].file_index, scales[i].file_offset, scales[i].bytes};
+        }
+        return out;
+    }
     if (!is_gguf(geometry.format) || geometry.shape.size() != 2 || geometry.shape[1] != k ||
         part.end - part.begin != rows * k || part.begin % k != 0) {
         throw artifact::ArtifactError(name + ": disk-resident experts must be GGUF block rows");
@@ -1019,10 +1059,11 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     // The MTP block keeps the base model's experts.
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
-    // Host and disk placements serve every expert layer as GGUF banks or, when the text experts
-    // are native, every one as native host banks. Native MTP experts beside GGUF text experts
-    // (Unsloth's UD-Q8_K_XL: BF16 beside Q8_0, 1.5 GiB) stay on the device, where the block runs
-    // them (Executor's mtp_expert_layer).
+    // MTP experts stay in the device's banks in two cases: (1) disk residency — the text layers'
+    // experts stream from the artifact's files, but the MTP block is a single draft layer, so
+    // keeping its experts in device banks avoids the disk path where every cold miss crosses the
+    // bus; (2) native MTP experts beside GGUF text experts (Unsloth's UD-Q8_K_XL: BF16 beside
+    // Q8_0, 1.5 GiB) — the block runs them (Executor's mtp_expert_layer).
     const auto& reader  = b.binder.reader();
     const auto in_blocks = [&](const std::string& name) {
         const auto found = reader.directory().bindings.find(name);
@@ -1032,11 +1073,14 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
             return is_gguf(reader.geometry(part.object).format);
         });
     };
-    if (residency != ExpertResidency::Device && in_blocks("text/layers/0/moe/experts/0/gate") &&
-        !in_blocks(p + "moe/experts/0/gate")) {
-        residency = ExpertResidency::Device;
+    auto moe_residency = residency;
+    if (residency == ExpertResidency::Disk ||
+        (residency != ExpertResidency::Device &&
+         in_blocks("text/layers/0/moe/experts/0/gate") &&
+         !in_blocks(p + "moe/experts/0/gate"))) {
+        moe_residency = ExpertResidency::Device;
     }
-    out.layer.moe       = bind_moe(b, experts, p, residency, split);
+    out.layer.moe       = bind_moe(b, experts, p, moe_residency, split);
     out.final_mixer     = bind_hc(b, c, "mtp/final_mixer/", false);
     return out;
 }
@@ -1436,7 +1480,8 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
-                                  DeviceContext& device, const StartupObserver* observer) {
+                                  DeviceContext& device, const StartupObserver* observer,
+                                  const DiagnosticObserver* diagnostics) {
     if (!is_qwen4_exp(reader)) {
         throw artifact::ArtifactError(
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
@@ -1721,6 +1766,72 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
                                     : options.artifact);
+    }
+    // The FP8 A8 / NVFP4 A4 permissions a stored weight asked for, and what this load did with
+    // them: one line per load so the serve log shows the activation policy that is live. An
+    // sm_89 load without --ada-fp8, or a build without the sm_89 A8 unit, demotes every stored A8
+    // permission to A16 (the routes that dequantize the stored codes before the matmul).
+    std::size_t fp8_a8_kept = 0, fp8_a8_demoted = 0, nvfp4_a4_kept = 0, nvfp4_a4_demoted = 0;
+#if defined(NINFER_SM8X_COMPAT)
+#    if defined(NINFER_SM89_FP8)
+    constexpr bool kFp8A8Sm89Built = true;
+#    else
+    constexpr bool kFp8A8Sm89Built = false;
+#    endif
+    // --ada-fp8 promises the sm_89 A8 routes, so a build without their unit or a pipeline with a
+    // rank that cannot run them refuses to load rather than run A16 under a flag it cannot honor.
+    if (options.ada_fp8) {
+        if (!kFp8A8Sm89Built) {
+            throw std::invalid_argument(
+                "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
+        }
+        for (std::size_t rank = 0; rank < options.ranks; ++rank) {
+            const int cc = ops::device_compute_capability(device.rank(rank).device);
+            if (ops::device_tier(device.rank(rank).device) != ops::DeviceTier::Blackwell &&
+                cc != ops::kSm89ComputeCapability) {
+                throw std::invalid_argument(
+                    "--ada-fp8: pipeline rank " + std::to_string(rank) +
+                    " is not an sm_89 (RTX 40 series) card");
+            }
+        }
+    }
+    for (qwen3_5::loading::PendingWeight& weight : b.weights) {
+        if (weight.rank >= options.ranks) {
+            throw std::logic_error("rank policies: no device for pipeline rank " +
+                                   std::to_string(weight.rank));
+        }
+        const int cc        = ops::device_compute_capability(device.rank(weight.rank).device);
+        const bool blackwell =
+            ops::device_tier(device.rank(weight.rank).device) == ops::DeviceTier::Blackwell;
+        // A Blackwell rank keeps every permission the build and the artifact gave it. Elsewhere the
+        // FP8 A8 permission runs only with --ada-fp8 on an sm_89 rank, and the NVFP4 A4 permission
+        // nowhere, as a 120a route.
+        const bool sm89_a8 =
+            options.ada_fp8 && cc == ops::kSm89ComputeCapability;
+        for (qwen3_5::WeightUse& use : weight.uses) {
+            if (use.policy == ops::LinearPolicy::AllowA4) {
+                ++nvfp4_a4_demoted;
+                use.policy = ops::LinearPolicy::A16Only;
+            } else if (use.policy == ops::LinearPolicy::AllowA8) {
+                if (blackwell || sm89_a8) {
+                    ++fp8_a8_kept;
+                } else {
+                    ++fp8_a8_demoted;
+                    use.policy = ops::LinearPolicy::A16Only;
+                }
+            }
+        }
+    }
+#endif
+    if (diagnostics && (fp8_a8_kept || fp8_a8_demoted || nvfp4_a4_kept || nvfp4_a4_demoted)) {
+        // One line per load: the activation policy the stored weights actually run with on this
+        // build. "demoted 0" on an 89 build with --ada-fp8 is the FP8 A8 route live; a build
+        // without the unit, or a load without the flag, demotes every stored A8 permission.
+        ninfer::runtime::publish_diagnostic(
+            *diagnostics, ninfer::DiagnosticLevel::Info,
+            "activation policy: FP8-E4M3 A8 kept %zu use(s), demoted to A16 %zu; "
+            "NVFP4 A4 kept %zu, demoted %zu",
+            fp8_a8_kept, fp8_a8_demoted, nvfp4_a4_kept, nvfp4_a4_demoted);
     }
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
