@@ -472,9 +472,10 @@ bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,
         return -1;
     }();
     if (forced >= 0) { return forced == 1; }
-    return storage == KvCacheStorage::Int8Group64 && heads == 2 &&
-           device_route_schedule("kv_stream/selected/int8/h2",
-                                 static_cast<std::int32_t>(history)) == "on";
+    if (storage != KvCacheStorage::Int8Group64 || heads != 2) { return false; }
+    const auto route = device_route_schedule("kv_stream/selected/int8/h2",
+                                             static_cast<std::int32_t>(history));
+    return route == "on" || (route == "on128" && queries <= 128);
 }
 
 std::size_t kv_stream_visited_bytes(std::int32_t pages) {

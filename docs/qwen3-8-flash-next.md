@@ -827,9 +827,9 @@ no decode speed, so they stay off there.
 A short append can load just the 64-position pages that contain a selected four-position
 block or an incomplete block. The host copy already includes the append. The next full
 stage reloads the history. The [device profile](device-profiles.md#selective-kv-staging)
-selects this path for 64 to 257 queries in a partial chunk with two INT8 KV heads on an
-RTX 4090, from 196,608 through 262,144 preceding positions. A whole chunk can reuse the
-full stage across a span. Copying selected pages for every chunk took 28.11 s for the
+selects this path for a partial chunk with two INT8 KV heads and 196,608 through 262,144
+preceding positions. It takes 64 to 257 queries on an RTX 4090 and 64 to 128 on an RTX 3090.
+A whole chunk can reuse the full stage across a span. Copying selected pages for every chunk took 28.11 s for the
 cold prompt below against 22.59 s with the full stage.
 
 One RTX 4090 at 450 W, Linux, CUDA 13.4.3, Qwen4-35B-A3B UD-IQ4_XS, device experts,
@@ -849,6 +849,27 @@ The built-in profile ran first. All 80 generated token IDs matched.
 
 The cold prompt and the 1,025-token append use the same path in both runs. Request time
 includes the local HTTP client sending the entire prefix and reading the answer.
+
+On an RTX 3090 at 350 W (PCIe 4, Linux, CUDA 12.9), the same workload with a Q8_0 table
+in RAM started from 254,000 tokens. The table gives means in the order full, profile,
+profile, full. All 16 output IDs matched at each step. Only the 64 through 128 query
+steps select pages. On another RTX 3090 at 370 W with PCIe 3 and a BF16 table, selecting
+pages for 241 and 257 queries after 258,000 tokens increased mean prefill time by 9.2%
+and 5.0%. The profile keeps the full copy for those lengths.
+
+| Prompt tokens processed | Full stage, prefill ms | Profile, prefill ms | Full stage, request ms | Profile, request ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 254,000 | 57,901.40 | 57,939.33 | 58,077.03 | 58,117.72 |
+| 64 | 237.54 | 166.73 | 412.54 | 354.38 |
+| 65 | 244.23 | 175.54 | 413.94 | 352.55 |
+| 76 | 243.55 | 183.22 | 416.95 | 358.64 |
+| 120 | 253.67 | 198.80 | 417.28 | 363.48 |
+| 128 | 256.30 | 200.29 | 409.83 | 352.89 |
+| 129 | 263.33 | 263.12 | 426.51 | 413.01 |
+| 241 | 286.66 | 288.71 | 443.19 | 443.64 |
+| 257 | 297.95 | 298.37 | 453.87 | 451.54 |
+| 33 | 224.71 | 224.62 | 388.53 | 378.44 |
+| 1,025 | 510.04 | 509.50 | 669.16 | 678.63 |
 
 ### Sequences, KV and the context cache
 

@@ -231,8 +231,9 @@ See [request times and decode tradeoffs](qwen4-35b-a3b.md#disk-expert-reuse).
 
 The manual policy key `kv_stream/selected/int8/h2` uses the number of preceding positions
 as its axis. A band of `on` lets a streamed Qwen4 or Flash-Next layer with two INT8 KV heads
-stage the 64-position pages its sparse attention reads. The built-in RTX 4090 profile sets
-it from 196,608 through 262,144 positions. It needs no hardware modification.
+stage the 64-position pages its sparse attention reads. The RTX 4090 uses `on` and the RTX 3090 uses
+`on128` from 196,608 through 262,144 positions. The latter limits the copy to at most
+128 queries. Neither profile needs a hardware modification.
 
 This applies to a partial prompt chunk of 64 to 257 queries with a 512-block budget, outside
 the residency pool and without a reusable contiguous stage. A full chunk keeps the contiguous
