@@ -393,7 +393,10 @@ DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-dra
 go through the artifact's proposal head when it stores one, beside the rare tokens of the text itself
 ([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
 `--spec none` decodes without drafts. [Speed on an RTX
-3090](#speed-on-an-rtx-3090) compares them.
+3090](#speed-on-an-rtx-3090) compares them. Where the MTP block and its rounds' buffers leave the
+requests' state, KV and workspace too little device memory, the engine warns and loads again
+without drafts: two requests of 524,288 positions with INT8 KV, the IQ4_NL table in RAM and Vision
+in overlay on an RTX 3090 started that way (the block takes 0.7 GiB of UD-IQ4_XS).
 
 In `ninfer-serve`, use [`--peer-prefill-span-chunks N`](serving.md#execution-behavior)
 to limit how long a short prompt waits behind a long prefill. The default is off.

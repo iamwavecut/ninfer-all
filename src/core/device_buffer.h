@@ -4,8 +4,17 @@
 // non-owning views over such buffers. Arena workspace is core/arena.h.
 
 #include <cstddef>
+#include <stdexcept>
 
 namespace ninfer {
+
+// cudaMalloc refused a DeviceBuffer or DeviceArena for want of device memory (the message names
+// the failed call). The refusal leaves no error behind for later checks of the thread's last CUDA
+// error, so a caller that chose what to allocate may free its attempt and allocate less.
+class DeviceMemoryExhausted : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class DeviceBuffer {
 public:
