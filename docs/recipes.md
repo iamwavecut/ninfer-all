@@ -357,6 +357,19 @@ hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-v3 \
 ninfer-serve --config configs/deepseek-v4.1-flash-coder-host.ini
 ```
 
+DeepSeek-V4.1-Flash-1214, Atomic Chat's GSQ-RCO IQ2_XXS build of the 1214 release, reads a table
+of its own; its routed experts take 123.0 GiB:
+
+```bash
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-v3 \
+  DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-v3 \
+  DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
+ninfer-serve --config configs/deepseek-v4.1-flash-1214-host.ini
+# Less RAM:
+ninfer-serve --config configs/deepseek-v4.1-flash-1214-disk.ini
+```
+
 ## Inkling 2 Mini
 
 Unsloth's UD-IQ4_XS GGUF with the release's vision tower, its DSpark drafter and incoai's DFlash2
