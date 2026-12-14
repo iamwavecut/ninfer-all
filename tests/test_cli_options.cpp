@@ -103,6 +103,19 @@ int launch_configuration_tests() {
                           two_files.speculative.draft_tokens == 4,
                       "a later file must override an earlier one and keep its other options");
 
+    const auto dmtp_file = write("dmtp.ini", "spec = dmtp\ndraft-model = d.ninfer\n");
+    const auto dmtp = parse({"ninfer", "m.ninfer", "--prompt", "x", "--config", dmtp_file});
+    failures += check(dmtp.speculative.backend == ninfer::SpeculativeBackend::DMtp &&
+                          dmtp.speculative.draft_model == "d.ninfer" &&
+                          dmtp.speculative.draft_tokens == 7 &&
+                          dmtp.speculative.ngram_draft_tokens == 0,
+                      "DMTP configuration must include the first MTP token and six masks");
+    const auto plain = parse({"ninfer", "m.ninfer", "--prompt", "x", "--config", dmtp_file,
+                              "--spec", "none"});
+    failures += check(plain.speculative.backend == ninfer::SpeculativeBackend::None &&
+                          plain.speculative.draft_model.empty(),
+                      "turning off DMTP must drop the companion");
+
     // A DSpine file's drafter: another backend on the command line takes it away.
     const std::string spine = write("spine.ini", "spec = dspine\ndraft-model = drafter.ninfer\n"
                                                  "draft-tokens = 7\n");

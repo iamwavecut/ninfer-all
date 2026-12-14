@@ -196,6 +196,19 @@ void check_pin_behind() {
               "a full budget reuses the pages of the images it drops");
     }
     {
+        Store store;
+        configure(store, 10, {}, false);
+        store.grow_reserve(8 * kPage);
+        check(store.host_pinned() == 4 * kPage, "the reserve does not grow without a pin thread");
+        store.pin_behind(bind);
+        store.grow_reserve(7 * kPage);
+        store.settle_pins();
+        check(store.host_pinned() == 7 * kPage, "a busier engine can request more free pages");
+        store.grow_reserve(12 * kPage);
+        store.settle_pins();
+        check(store.host_pinned() == 10 * kPage, "reserve growth stays within the host budget");
+    }
+    {
         // Gone while its thread pins: the store stops and joins it.
         Store store;
         configure(store, 10, {}, false);

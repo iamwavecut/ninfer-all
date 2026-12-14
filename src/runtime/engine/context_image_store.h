@@ -397,6 +397,15 @@ public:
         refill_behind();
     }
 
+    // Raise the free-page target without making the engine wait for the extra pages.
+    void grow_reserve(std::uint64_t bytes) {
+        if (!behind_ || pinning_stopped_) { return; }
+        const auto target = std::min(bytes / kPageBytes * kPageBytes, host_budget_);
+        if (target <= host_reserve_) { return; }
+        host_reserve_ = target;
+        refill_behind();
+    }
+
     // Waits for the pages asked of pin_behind()'s thread and takes them.
     void settle_pins() {
         if (!behind_) { return; }

@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -586,19 +587,42 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             slots.push_back(std::make_unique<Slot>(slot_bytes));
         }
         pin_phase.complete();
+        // A slot goes from disk to the transfer stream and back to disk. Only the owner
+        // waits for CUDA events. A reader writes the aligned buffer while the previous
+        // slot uploads. Drain all reads before releasing the slots, even on an error.
+        std::vector<std::future<std::size_t>> reads(slot_count);
         std::size_t next_slot  = 0;
         std::size_t next_range = 0;
         LineBatch lines;
         for (const auto& span : spans) {
+            const auto request_at = [&](std::uint64_t at) {
+                return static_cast<std::size_t>(std::min<std::uint64_t>(
+                    slot_bytes, align_up(span.end - at, kPayloadAlignment, "direct block bytes")));
+            };
+            const bool parallel = span.end - span.begin > slot_bytes;
+            auto ahead = span.begin;
+            std::size_t issue = next_slot;
             for (auto source = span.begin; source < span.end; source += slot_bytes) {
-                auto& slot = *slots[next_slot++ % slot_count];
-                slot.wait();
-                lines.begin(slot, slot_bytes);
+                while (parallel && ahead < span.end && issue - next_slot < slot_count) {
+                    const auto index = issue++ % slot_count;
+                    auto& slot       = *slots[index];
+                    slot.wait();
+                    reads[index] = std::async(
+                        [&reader, file = span.file, at = ahead, destination = slot.data(),
+                         bytes = request_at(ahead)] {
+                            return reader.read_direct(file, at, {destination, bytes});
+                        });
+                    ahead += slot_bytes;
+                }
+                const auto index     = next_slot++ % slot_count;
+                auto& slot           = *slots[index];
                 const auto remaining = span.end - source;
-                const auto request   = static_cast<std::size_t>(std::min<std::uint64_t>(
-                    slot_bytes, align_up(remaining, kPayloadAlignment, "direct block bytes")));
-                const auto received  = reader.read_direct(
-                    span.file, source, {slot.data(), request});
+                const auto request   = request_at(source);
+                if (!parallel) { slot.wait(); }
+                lines.begin(slot, slot_bytes);
+                const auto received = parallel
+                                          ? reads[index].get()
+                                          : reader.read_direct(span.file, source, {slot.data(), request});
                 if (received < std::min<std::uint64_t>(request, remaining)) {
                     throw ArtifactError("direct read ended before the required payload");
                 }

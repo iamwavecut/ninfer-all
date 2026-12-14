@@ -222,7 +222,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
                                     "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }
-    const bool mtp     = speculative.backend == SpeculativeBackend::Mtp;
+    const bool dmtp = speculative.backend == SpeculativeBackend::DMtp;
+    if (dmtp && (speculative.draft_model.empty() || speculative.draft_tokens < 2 ||
+                 speculative.draft_tokens > 7 || speculative.draft_min_p.value_or(0) != 0 ||
+                 speculative.proposal_head == ProposalHead::Optimized ||
+                 speculative.mtp_policy != MtpDraftPolicy::Fixed ||
+                 speculative.ngram_draft_tokens != 0 || speculative.lookup_ngram != 0)) {
+        throw std::invalid_argument("--spec dmtp requires --draft-model, 2 to 7 fixed drafts "
+                                    "and the full head without copy drafting");
+    }
+    if (dmtp && options.max_context > models::qwen4_exp::DmtpModel::max_positions) {
+        throw std::invalid_argument("DMTP supports --max-context up to 262144");
+    }
+    const bool mtp     = dmtp || speculative.backend == SpeculativeBackend::Mtp;
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
     const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
     const bool drafts  = mtp || dflash2 || dspine;
@@ -237,8 +249,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     // MTP verifies at most kMaximumSpeculativeRows sequences at once and steps the rest plainly;
     // a block drafter keeps a slot of its own for every sequence.
-    if ((dflash2 || dspine) && options.max_concurrency > kMaximumSpeculativeRows) {
-        throw std::invalid_argument(family + "'s DFlash2 and DSpine drafters run at most " +
+    if ((dflash2 || dspine || dmtp) && options.max_concurrency > kMaximumSpeculativeRows) {
+        throw std::invalid_argument(family + "'s DMTP, DFlash2 and DSpine drafters run at most " +
                                     std::to_string(kMaximumSpeculativeRows) +
                                     " requests at once; --spec mtp drafts past that");
     }
@@ -277,10 +289,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 : "--lm-head-draft: the artifact stores no proposal head (convert it with "
                   "--proposal)");
     }
-    const bool proposal =
-        stored_proposal && (speculative.proposal_head == ProposalHead::Optimized ||
-                            (speculative.proposal_head == ProposalHead::Auto &&
-                             (mtp || (dflash2 && !options.tensor_parallel))));
+    const bool proposal = !dmtp && stored_proposal &&
+                          (speculative.proposal_head == ProposalHead::Optimized ||
+                           (speculative.proposal_head == ProposalHead::Auto &&
+                            (mtp || (dflash2 && !options.tensor_parallel))));
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
@@ -383,6 +395,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.proposal     = proposal;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
+    if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
     // MLP rows) divided over the devices, and the head's rows; the MTP block, the DFlash2 drafter
@@ -461,7 +474,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
     // host experts served with them on Windows (#357).
     executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
-    executor.sampled_drafts = options.gumbel_sampling;
+    executor.sampled_drafts = !dmtp && options.gumbel_sampling;
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
     executor.hybrid_experts = options.hybrid_experts;
@@ -691,7 +704,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: %s speculative decoding, %u drafts a round%s", family.c_str(),
-                           dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
+                           dmtp ? "DMTP" : dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
                            speculative.draft_tokens,
                            proposal ? ", through the proposal head" : "");
         if (lookup_drafts != 0) {
@@ -955,7 +968,8 @@ struct Qwen4ExpCore::Impl {
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
-    const bool device_mtp;
+    const std::uint32_t plain_width;
+    const bool limit_verification_columns;
     // The verification columns a round of two to four DFlash2 requests with device experts keeps
     // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
     // host or disk experts) for no limit.
@@ -1065,14 +1079,15 @@ struct Qwen4ExpCore::Impl {
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
-          device_mtp(options.speculative.backend == SpeculativeBackend::Mtp &&
-                     options.expert_residency == ExpertResidency::Device),
+          plain_width(i.executor->plain_step_width()),
+          limit_verification_columns(options.speculative.backend == SpeculativeBackend::DMtp ||
+                                     (options.speculative.backend == SpeculativeBackend::Mtp &&
+                                      options.expert_residency == ExpertResidency::Device)),
           round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
                                 options.expert_residency == ExpertResidency::Device
                             ? 8
                             : 0),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1409,7 +1424,22 @@ struct Qwen4ExpCore::Impl {
             try {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
-                if (admit()) { publish_stats(); }
+                if (admit()) {
+                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
+                        // Each reusable sequence can displace a turn boundary and an endpoint.
+                        // Grow on demand, within the same quarter of the host budget as at startup.
+                        const auto count = std::ranges::count_if(slots, [](const Slot& slot) {
+                            return slot.request && slot.request->reusable;
+                        });
+                        if (count > 1) {
+                            const auto image =
+                                Store::page_rounded(instance.executor->image_bytes(max_context));
+                            store.grow_reserve(std::min<std::uint64_t>(
+                                store.host_budget() / 4, 2 * count * image));
+                        }
+                    }
+                    publish_stats();
+                }
                 worked = step();
                 check_progress();
             } catch (const ops::CpuExpertCancelled&) {
@@ -1595,6 +1625,7 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
         for (const Slot& held : slots) {
+            if (held.request && !held.request->reusable) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
@@ -1668,6 +1699,7 @@ struct Qwen4ExpCore::Impl {
                "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
+               (instance.model->dmtp() ? "-dmtp-" + instance.model->dmtp()->artifact_hex : "") +
                (instance.model->dspine() != nullptr
                     ? "-dspine" + instance.model->dspine()->artifact_hex() + "-ring" +
                           std::to_string(models::dspine::ring_capacity(
@@ -1899,7 +1931,8 @@ struct Qwen4ExpCore::Impl {
         place_departure(r, reused);
         skip_drafter(r);
         if (drafts_for(r)) {
-            r.speculative.backend      = SpeculativeBackend::Mtp;
+            r.speculative.backend =
+                instance.model->dmtp() ? SpeculativeBackend::DMtp : SpeculativeBackend::Mtp;
             r.speculative.enabled      = true;
             r.speculative.draft_window = verify_drafts;
             r.speculative.accepted_per_position.assign(verify_drafts, 0);
@@ -3197,7 +3230,9 @@ struct Qwen4ExpCore::Impl {
         if (b > kMaximumSpeculativeRows) { return 0; }
         // The same cap applies to copies mixed with MTP. With no room beyond the
         // anchors, decode_step takes an ordinary step and keeps the MTP state current.
-        if (device_mtp) { return models::qwen4_exp::device_mtp_drafts(b, widest); }
+        if (limit_verification_columns) {
+            return models::qwen4_exp::device_mtp_drafts(b, widest);
+        }
         if (b == 0) { return widest; }
         if (round_tokens != 0) {
             const auto width = round_tokens / static_cast<std::uint32_t>(b);
@@ -3293,7 +3328,14 @@ struct Qwen4ExpCore::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
+        // Keep one scheduler round. Each group consumes its logits before the next
+        // pass overwrites them, including deferred samples of constrained rows.
+        std::span<const std::shared_ptr<Request>> remaining(batch);
+        while (!remaining.empty()) {
+            const auto group = remaining.first(std::min<std::size_t>(plain_width, remaining.size()));
+            plain_step(group);
+            remaining = remaining.subspan(group.size());
+        }
         if (!speculative.empty()) { speculative_round(speculative); }
         const double step_seconds = seconds(start, Clock::now());
         {
@@ -3365,7 +3407,7 @@ struct Qwen4ExpCore::Impl {
     // One batched decode step of the requests that feed one token, whose experts read their weights
     // once. A grammar row whose mask is still being computed keeps its logits for later; the step
     // itself does not wait for the mask.
-    void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
+    void plain_step(std::span<const std::shared_ptr<Request>> batch) {
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> tokens;
@@ -4325,9 +4367,12 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     const auto arena   = [](std::uint64_t bytes) {
         return ArenaMemorySummary{bytes, bytes, bytes};
     };
-    // A DSpine drafter's weights load beside the model's on its first device.
+    // Standalone drafters load beside the target on its first device.
     const auto* drafter                 = impl_->instance.model->dspine();
-    const std::uint64_t drafter_weights = drafter != nullptr ? drafter->device_bytes() : 0U;
+    const auto* dmtp                    = impl_->instance.model->dmtp();
+    const std::uint64_t drafter_weights = dmtp      ? dmtp->backing.stats().device_capacity_bytes
+                                          : drafter ? drafter->device_bytes()
+                                                    : 0U;
     std::vector<DeviceMemorySummary> devices;
     for (std::size_t r = 0; r < impl_->device.size(); ++r) {
         const auto& rank = memory.ranks.at(r);

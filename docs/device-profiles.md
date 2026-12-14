@@ -44,8 +44,11 @@ Up to three layers answer, per route key:
    The hyper-connection reads (`hyper_connection/*`) of eight Blackwell entries were measured on
    December 7, 2026, at each card's default power limit, by a `120a` build of the change that added
    them: the RTX 5060, 5060 Ti, 5070, 5070 Ti, 5080 and 5090 and the RTX PRO 4000 and 5000. These
-   entries also took the other keys they lacked from that run and kept the bands they had. A
-   measured entry keeps the built-in bands of the keys calibration does not measure (below), and the
+   entries also took the other keys they lacked from that run and kept the bands they had.
+   The RTX PRO 5000 entry adds nine GGUF projections, two BF16 routers and the Q6 head
+   with 2,048 inputs, measured on December 14, 2026 at 300 W with CUDA 13.4. It keeps
+   the 169 earlier keys and their bands. A measured entry keeps the built-in bands of the keys
+   calibration does not measure (below), and the
    RTX 3090 entry also keeps its `gguf_vector/*` bands, which whole-model decode chose. Variants
    that report different names have their own entries, such as the PRO 6000's Workstation (600 W),
    Max-Q (300 W) and Server editions. The Turing entries come from the `75` code, the only code that
@@ -135,13 +138,13 @@ survives a second interleaved measurement, and its output matches the compiled r
 | `q4_linear_add/5120x<k>` | the small-T Q4 residual projections (`small_t_c8`, `small_t_c16`, `small_t_c32`) for the attention or GDN output (k = 6144) and the MLP down (k = 17408) of a Q4-output artifact | widths 1 to 32 |
 | `gguf_shared_middle/q8_0/2048` | `prepared` quantizes a 512-wide shared expert's BF16 SwiGLU output for its Q8_0 down rows | two to eight columns on RTX 3090 and 4090, measured with [Qwen4-35B-A3B DFlash2](qwen4-35b-a3b.md#dflash2-drafting) |
 | `gguf_vector/q4_k`, `gguf_vector/q6_k` | scalar or cooperative vector loads in the public GGUF Linear Op and SwiGLU, measured on both 17,408x5,120 and 5,120x17,408 plain projections and the 34,816x5,120 gate/up projection | widths 1 to 8; calibration requires both plain and fused sweeps to win. The RTX 3090 profile takes cooperative Q6_K at widths 1 to 8, and Q4_K at width 1, where the fused form alone does not win but whole-model decode does |
-| `gguf_projection/<format>/<rows>x<k>` | `static_k` specializes the row width. For Q8_0, `aligned_r2` and `aligned_r4` read packed weight bytes in groups of two or four output rows per warp. All three use the vector projection's integer products, scales and reduction order. | Three to eight columns. The RTX 3090, 4090 and 5090, A40, GTX 1080 Ti and Tesla P40 entries cover the Q5_K 12,288 × 2,048 projection and eight Q8_0 target and DFlash2 projections. |
+| `gguf_projection/<format>/<rows>x<k>` | `static_k` specializes the row width. For Q8_0, `aligned_r2` and `aligned_r4` read packed weight bytes in groups of two or four output rows per warp. All three use the vector projection's integer products, scales and reduction order. | Three to eight columns. The RTX 3090, 4090, 5090, RTX PRO 5000 Blackwell, A40, GTX 1080 Ti and Tesla P40 entries cover the Q5_K 12,288 × 2,048 projection and eight Q8_0 target and DFlash2 projections. |
 | `gguf_matrix/<format>` for `q4_0`, `q5_0`, `q8_0`, `iq4_nl`, `q4_k`, `q5_k`, `q2_0`, `iq4_xs`, `nvfp4`, `ptq1_0` | `async`: the format's integer matrix kernel staging both tiles through `cp.async` at each column tile (16, 32, 64 and 128 columns) (three barriers an iteration instead of four) against the compiled loop, over the 17,408x5,120 and 5,120x17,408 projections in BF16. The formats whose 256-value step is a whole number of 16-byte words copy 16 bytes at a time, Q2_0, IQ4_XS and PTQ1_0 8 bytes; rows whose bytes or start are multiples of 4 bytes only (the 704- and 2,112-wide rows of the 32-value formats) copy 4 bytes. Listed on sm_80, 86, 89 and 120a builds; taken only where the row count is a whole number of 128-row tiles, the row bytes and the weight pointer are multiples of 4 bytes and the shared memory fits (Q4_K takes 92.5 KiB at 128 columns; Q8_0 fits an RTX 3090's 99 KiB only at 64 columns and narrower). The values are those of the compiled loop | widths 9 to 4,096 (9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 512, 768, 1,024, 1,280, 1,536, 2,048, 3,072, 4,096); calibration keeps `async` on a 3% win that holds at 1.5% on a recheck. Past the last band the compiled route runs. Of the 53 built-in sm_80 and newer classes, the 51 whose entries measured these keys all take `async` at some width for Q4_0, Q5_0, Q4_K, Q5_K, IQ4_NL and Q2_0, 20 for Q8_0 and 20 for IQ4_XS; the RTX 5090 D v2 and RTX PRO 4500 Blackwell Server Edition entries predate them. NVFP4 is measured on 49 classes, which all take it at some width and 21 at every width. PTQ1_0 (dense products only, run by the matrix kernel past the vector kernels' 20 columns) is measured on thirteen classes, four on November 24, 2026 and eight on December 7 at their default power limits and the RTX 4080 Laptop GPU on December 9: the RTX 5060, 5060 Ti, 5070, 5070 Ti, 5080 and 5090 and the RTX PRO 4000, 5000 and 6000 Blackwell (Workstation Edition) take `async` from 33 columns, the RTX 3090 from 33 to 1,536 columns, the RTX 4080 Laptop GPU from 33 to 2,048, the RTX 4090 at 33 to 64, 66 to 128 and 513 to 4,096 columns and the A40 at 33 to 64, 66 to 128 and 130 to 4,096; the other classes run the compiled loop |
 | `gguf_moe_matrix/<format>` for the same formats and `iq1_m` | the same staging in the routed MoE matrix kernel, over 64 experts of 640x2,560 rows at 8 to 1,024 pairs per expert (8, 16, 17, 32, 33, 48, 64, 65, 128, 256, 512, 1,024; the pairs divided by the expert count set the tile, the narrowest of 16, 32, 64 and 128 columns that holds them); IQ1_M, which has no dense matrix kernel, copies 8 bytes at a time. Taken only for banks whose expert pointers are 16-byte aligned (`MoeTable::aligned16`, which Gemma 4, Flint, Qwen3.8-Flash-Next and Edge0 set for their device banks and for the banks, slots and slot pools that bring host or disk experts to the device, and DeepSeek-V4.1 for the banks and slots that bring its host or disk experts); the row stride sets the copy as in the dense kernel | pairs per expert, 8 to 1,024. The 51 sm_80 and newer classes whose entries measured these keys take `async` at some pair count for every listed format, at every pair count for Q4_0, Q5_0, Q4_K, Q5_K, IQ4_NL, Q2_0 and IQ4_XS (48 for IQ1_M, 5 for Q8_0); NVFP4 is measured on 49 of them, which all take it and 43 at every pair count |
 | `gguf_moe_vector/q4_k`, `gguf_moe_vector/q6_k`, `gguf_moe_up/q4_k`, `gguf_moe_up/q6_k` | scalar or cooperative GGUF MoE vector loads, measured with three experts and reordered slots; generic products test separate plain and fused SwiGLU forms on 640x2,560 rows at chunks 1, 2, 4, 8, and decode-up uses 640x2,560 rows at chunks 1, 2, 4 | per-type, per-chunk calibration; the RTX 3090 profile takes cooperative Q6_K products at chunks 1 to 4 and Q6_K decode-up at chunk 4 |
 | `gguf_moe_columns/<format>/spread`, `gguf_moe_columns/<format>/whole` for `q8_0`, `q4_0`, `q5_0`, `q2_0`, `q2_k`, `q3_k`, `q4_k`, `q5_k`, `q6_k`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq1_s`, `iq1_m`, `iq4_nl`, `iq4_xs`, `mxfp4`, `nvfp4` | `one`: a MoE vector product of a decode or verification call of 2, 4 or 8 tokens runs its tokens one column a pass instead of all of them at once, which computes the same bits. `spread` keys serve rows whose K leaves 32-value slices past whole warps (Inkling 2's 2,304 and 1,280; Q2_K and IQ2_XS have no such form), `whole` keys the others. Both a [gate; up] product with its down product (Inkling 2, Edge0) and a fused SwiGLU or GeGLU pair with its down product (Gemma 4, Flint, DeepSeek-V4.1, Qwen3.8-Flash-Next) must run faster | 48 experts, every token routing 8 and a call of 8 tokens routing 32 of them once and 16 twice, at 2,304x1,280 (`spread`) and 2,048x1,024 (`whole`), chunks 2, 4 and 8. 62 entries carry these keys: 59 measured at each card's default power limit by the release image of master 6e1937e on November 24, 2026 (the RTX 5090 by #453's build earlier that day, the RTX PRO 5000 Blackwell on December 7), the GTX 1080 Ti and Tesla P40 on December 8 and the RTX 4080 Laptop GPU on December 9. Of the 38 keys an entry takes `one` at some chunk for 38 on the sm_80 cards (33 to 36 at every chunk), 37 on the Tesla V100s (32 to 34), 35 to 37 on Blackwell (15 to 28), 30 to 36 on sm_86 (13 to 30), 26 to 36 on Turing (13 to 21), 13 to 32 on Ada (0 to 13: the L4 13, the L40 and L40S 15, the RTX 4090 and RTX 4080 Laptop GPU 23) and 4 on Pascal (2); a second RTX 5090 chose the same bands for 33 keys, the other five differing at 2 or 4 tokens. All 60 entries from sm_70 on take `one` at some chunk for 12 keys, every IQ1_S and IQ1_M form among them, and the two Pascal entries for none of those; 8 do for Q8_0's `spread` key (the Pascal entries among them) and 20 for its `whole` key. The RTX 3090's NVFP4, IQ4_XS, Q4_K, Q5_K and IQ4_NL `spread` keys run the requested chunk against its calibration: Inkling 2's UD-IQ4_XS decoded with DSpark after a 32,070-token prompt at 114.7 tok/s with the calibrated bands and 119.8 without any columns key on each of two RTX 3090s at 350 W (four alternating runs each, every run slower with the bands), and at 119.0 with only the NVFP4 key at the requested chunk. The other 7 classes run the requested chunk: the RTX 5090 D v2, RTX 5880 Ada, RTX 3050, RTX A4500, RTX 2060, Tesla T4 and Tesla V100-PCIE-32GB |
 | `moe_dense_rows/bf16`, `moe_dense_rows/mxfp8` | the routed experts over BF16 or MXFP8 rows (Inkling 2's UD-Q8_K_XL banks) on CUDA cores (`simt`) or tensor cores (`mma`: BF16 m16n8k16 products, each 32 columns' sum taken alone, MXFP8 codes entering as their values times 2^-8). Listed on sm_80, 86, 89 and 120a builds; where no band reaches a call's width, calls of 1,024 pairs or more take `mma` | an Inkling 2 layer's [gate; up] (2,304x2,304) and down (2,304x1,152) products over 128 experts, eight per token, at 64 to 16,384 pairs a call (64, 128, 256, 512, 1,024, 2,048, 4,096, 16,384). Measured on eight Blackwell classes and the RTX 3090, RTX 4090 and A40 on December 7, 2026 and on the RTX 4080 Laptop GPU on December 9: BF16 rows take `simt` at 1,024 pairs on the RTX 5060, 5060 Ti, 5070 Ti and 5080, at 1,024 and 2,048 on the RTX 4090 and RTX 4080 Laptop GPU, and `mma` at 512 on the RTX 5090; MXFP8 rows `simt` at 1,024 pairs on the RTX 5060 Ti, 5080 and RTX 4080 Laptop GPU and at 1,024 and 2,048 on the RTX 4090 |
-| `hyper_connection/q8_0/<hidden>`, `hyper_connection/bf16/<hidden>` for 2,048, 2,560 and 5,120 | `narrow`: a Qwen4 or Qwen3.8-Flash-Next hyper-connection read of up to eight tokens with one matrix format runs the three launches older cards run instead of the pair of thread-block cluster launches. Listed on sm_80, 86, 89 and 120a builds; only sm_90 and newer cards have the pair, so calibration measures these keys on them alone. The two sum in another order, so the last bits differ | the fused write and read at widths 1 to 8, replayed from a CUDA Graph with the Engine's early kernel starts: with the weights in the L2 cache, as the weight read-ahead leaves them, and from DRAM; `narrow` must win both. Of the eight measured classes none takes it for BF16 matrices. For Q8_0 at hidden 2,048 (Qwen4-35B-A3B) the RTX 5070 takes it up to 4 tokens, the RTX 5060 up to 3, the RTX 5060 Ti at 1, 3 and 4, the RTX 5080 and RTX PRO 5000 at 1, and the RTX 5070 Ti, RTX PRO 4000 and RTX 5090 never; at 2,560 all eight take it at some width (the RTX 5090 at 1 only), at 5,120 all but the RTX 5090. Qwen4-35B-A3B GSQ-RCO IQ3_S with host experts on an RTX 5070 (PCIe 3.0, a Xeon W-2133), one prompt with the same text: 128.2 tok/s without drafts with the pair and 131.0 with the calibrated bands (means of two servers), MTP 243.9 and 247.9, DFlash2 260.5 and 261.3 |
+| `hyper_connection/q8_0/<hidden>`, `hyper_connection/bf16/<hidden>` for 2,048, 2,560 and 5,120 | `narrow`: a Qwen4 or Qwen3.8-Flash-Next hyper-connection read of up to eight tokens with one matrix format runs the three launches older cards run instead of the pair of thread-block cluster launches. Listed on sm_80, 86, 89 and 120a builds; only sm_90 and newer cards have the pair, so calibration measures these keys on them alone. The two schedules sum in different orders. For Qwen4 and Flash-Next, target decode and verification calls of up to eight columns use the schedule at width one, including each group in exact wide lookup verification. Prompt and draft calls use the measured width | the fused write and read at widths 1 to 8, replayed from a CUDA Graph with the Engine's early kernel starts: with the weights in the L2 cache, as the weight read-ahead leaves them, and from DRAM; `narrow` must win both. Of the eight measured classes none takes it for BF16 matrices. For Q8_0 at hidden 2,048 (Qwen4-35B-A3B) the RTX 5070 takes it up to 4 tokens, the RTX 5060 up to 3, the RTX 5060 Ti at 1, 3 and 4, the RTX 5080 and RTX PRO 5000 at 1, and the RTX 5070 Ti, RTX PRO 4000 and RTX 5090 never; at 2,560 all eight take it at some width (the RTX 5090 at 1 only), at 5,120 all but the RTX 5090. Qwen4-35B-A3B GSQ-RCO IQ3_S with host experts on an RTX 5070 (PCIe 3.0, a Xeon W-2133), one prompt with the same text: 128.2 tok/s without drafts with the pair and 131.0 with the calibrated bands (means of two servers), MTP 243.9 and 247.9, DFlash2 260.5 and 261.3 |
 | `moe_route/bf16/2048`, `moe_route/bf16/2560` | `two_columns` divides the BF16 router logits across two-token tiles. The last block selects the experts after all tiles finish. | Three to eight tokens with 256 or 512 experts. Calibration checks expert IDs, weights and shared gates bit for bit. |
 | `q6_head/248320x2048` | native Q6 vocabulary head, per-row GEMV at widths 1–2 and small-T MMA at widths 1–8 | widths 1 to 8 |
 | `q6_head/248320x5120` | the Q6 vocabulary head's per-row GEMV (`gemv`, widths 1 and 2) or small-T MMA (`small_t`, widths up to 32) | widths 1 to 32 |
@@ -208,12 +211,126 @@ The GGUF tile keys also apply to other model families where their projections re
 fixed-point reduction keys apply to Flash-Next, Qwen4 and Edge0 GGUF expert banks where those Ops
 materialize the down products; decode and CPU expert products keep their own routes.
 
+## Disk expert reuse on Qwen4-35B-A3B
+
+`qwen4_disk_cache/q8_0/int8/h2048` selects a slot replacement policy by prompt chunk size.
+The RTX 3090 profile selects `frequency` only at 2,048 tokens. It applies to one sequence
+on one device with 256 routed experts per layer, Q8_0 gate, up and down projections, INT8 KV,
+at most 32,768 positions, the automatic expert cache and `--expert-direct off`. Drafting,
+a loop adapter, an expert mirror or routing bias disables it. Other profiles and configurations
+keep the ordinary release queue and CLOCK.
+
+When a span's last chunk touches nearly every expert in a layer, few slots enter the release
+queue. CLOCK can then evict the next layer's inputs while the current layer still holds all
+its slots. After empty and released slots, `frequency` tries the last layer's least used
+experts before CLOCK. It counts assignments in the last chunk and excludes the most frequent
+quarter of the layer's equal share of the pool from these candidates. A hit makes a candidate
+ineligible. A call with fewer than two route entries per expert clears the candidates.
+The policy changes which weights stay on the GPU. It does not discard any routed product.
+
+See [request times and decode tradeoffs](qwen4-35b-a3b.md#disk-expert-reuse).
+
+## Qwen4 serving on the RTX PRO 5000
+
+The 48 GB RTX PRO 5000 Blackwell profile adds 12 measured keys at 300 W. With
+Qwen4-35B-A3B Q8_0 and an IQ4_NL n-gram table, the server produced 456.1 → 458.4
+output tokens/s at eight slots and 437.1 → 441.1 at sixteen. Both builds used the
+one-token hyper-connection schedule for plain decode. The comparison added only the
+12 keys. It tests the set as a whole. This model does not use a Q6 head.
+
+Two runs in opposite order on Linux with CUDA 13.4, INT8 KV, greedy decoding without
+drafts or prompt reuse, included prompt time. Waves combined 80-token prompts,
+partially filled slots, mixed lengths and 480-token prompts. All 376 responses matched
+by token ID. Both runs gained overall at each width (+0.35% and +0.67% at eight,
++1.15% and +0.71% at sixteen). Eight of 22 waves slowed down at eight slots and four
+of 18 at sixteen, by up to 3.64%. At sixteen slots the longest gap between chunks
+grew from 202.5 to 210.2 ms. At one slot, seven prompts per run gave 102.8 tokens/s
+in both cases after rounding (−0.03%).
+
+## Plain decode graphs on Qwen4-35B-A3B
+
+The `qwen4_plain_graphs/int8/h2048` key uses the configured sequence count.
+With `on`, the engine captures a graph for each fixed group of up to eight slots at startup.
+This requires GGUF experts on one device, INT8 KV, CUDA graphs, no loop adapter and no
+active MTP or block drafter. A partial batch or a different order of slots runs eagerly.
+Capture stops when the device has less than 320 MiB free, or a group has too little context
+left during warm-up. No graph is captured in response to a request.
+
+The RTX 4090 profile enables this at 2, 4, 8 and 16 slots. With the UD-IQ4_XS
+conversion, BF16 table, 1024-token chunks, 2048 context and no speculation, on Linux
+with CUDA 12.9 at 450 W, two runs per schedule, total output tokens divided by the time
+from sending the wave to its last token:
+
+| Slots | Prompt + output per client | Eager tok/s | Fixed groups tok/s | CUDA graph memory, MiB |
+|---:|---|---:|---:|---:|
+| 2 | 80 + 144 | 283.6 | 349.5 | 8 to 18 |
+| 4 | 80 + 144 | 406.1 | 472.9 | 8 to 20 |
+| 8 | 80 + 144 | 551.0 | 628.8 | 8 to 20 |
+| 16 | 60 + 80 | 469.6 | 512.8 | 8 to 34 |
+
+Both schedules use groups of up to eight. Greedy tokens matched. With 16 slots and
+mixed inputs of 64 to 1,720 tokens the rate went from 240.9 to 243.8 tok/s. With
+eight slots and two or four clients, partial waves lost 0.6 to 0.7% in aggregate.
+On one repeated eight-client workload throughput rose 13.6% but the largest interval
+between output chunks went from 64 to 132 ms. The two- and four-slot comparisons
+ran in reverse order on the second pass. At eight and sixteen slots the initial
+profile file was ignored. The table uses the corrected runs of the affected arms.
+
+## Grouped attention on Qwen4-35B-A3B
+
+The `qwen4_sparse_rows/int8/h2048` key uses the configured sequence count.
+With `on` and the plain graph profile above, a group of two to eight single-token
+rows with resident INT8 KV takes two attention launches per layer. One computes
+partial softmaxes. The other merges them. Each row has its own position, KV planes
+and list of blocks. Appends and block selection still run per request.
+
+On an RTX 4090 at 450 W with CUDA 12.9.1 on Linux, both builds used the same
+UD-IQ4_XS weights, BF16 table on disk, 2048 positions per slot, prompt chunks of
+1024 tokens, warmed graphs and no speculation or prefix reuse. Each server ran
+full waves of 80+80 and 480+64 tokens, mixed prompts of 64 to 1720 tokens with 64
+output tokens, and partial waves of 96+96 where applicable. The order was ABBA.
+The rate divides total output tokens by total wave time. All output token IDs
+matched. The last two columns give client time to first nonempty fragment in ms.
+
+| Slots | Requests per build | Separate tok/s | Grouped tok/s | Paired rate changes | Median | p99 |
+|---|---|---|---|---|---|---|
+| 4 | 52 | 348.1 | 363.8 | +3.92%, +5.14% | 124.4 to 115.4 | 848.2 to 823.5 |
+| 8 | 156 | 472.0 | 490.5 | +4.67%, +3.17% | 158.4 to 161.6 | 1841.4 to 1806.9 |
+| 16 | 220 | 402.5 | 423.2 | +5.26%, +5.02% | 465.4 to 440.3 | 3472.4 to 3240.5 |
+
+The RTX 4090 profile enables grouped attention at 4, 8 and 16 slots. At two slots the
+rate fell from 298.5 to 295.1 tok/s over 24 requests per build (+1.91% and −4.03%
+in the two pairs). The profile keeps separate launches there.
+
+At the three enabled settings, full 80+80 waves gained in both pairs. At eight
+slots a four-request wave lost 0.81%
+in one pass and gained 5.73% in the other. The mixed wave lost 1.28% in one and gained
+1.73% in the other. Its p99 rose from 1851 to 1882 ms. At four slots with two active
+requests, p99 rose from 90 to 102 ms. At 16 slots the longest pause between response
+fragments rose from 115 to 164 ms on a mixed wave. Peak device usage sampled after the
+waves was within 2 MiB in every pair of workload summaries.
+
+## Qwen4 prompt injection
+
+On the RTX 4090 the built-in profile fuses stack normalization and Q8_0 injection for
+384 to 512 columns at hidden size 2048. It reuses the low-rank scratch space. Other widths
+keep the compiled route.
+
+On a 450 W RTX 4090 (CUDA 12.9), Qwen4-35B-A3B UD-IQ4_XS, INT8 KV, 512-token chunks,
+one request at a time, no drafts or prefix reuse, three code excerpts per length and two
+runs per route in reverse order, the mean prompt time fell from 55.22 to 54.71 ms at
+384 tokens, 65.02 to 64.23 ms at 512, and 817.63 to 801.33 ms at 8,192. The 1,024 and
+4,096 token prompts also improved. All 30 pairs in this range were faster by 0.4 to 2.4%.
+At 64 to 256 tokens individual runs took up to 2.4% longer. The four greedy output tokens
+matched for every pair. This selects a prompt kernel only.
+
 ## Selective KV staging
 
 The manual policy key `kv_stream/selected/int8/h2` uses the number of preceding positions
 as its axis. A band of `on` lets a streamed Qwen4 or Flash-Next layer with two INT8 KV heads
-stage the 64-position pages its sparse attention reads. The built-in RTX 4090 profile sets
-it from 196,608 through 262,144 positions. It needs no hardware modification.
+stage the 64-position pages its sparse attention reads. The RTX 4090 uses `on` and the RTX 3090 uses
+`on128` from 196,608 through 262,144 positions. The latter limits the copy to at most
+128 queries. Neither profile needs a hardware modification.
 
 This applies to a partial prompt chunk of 64 to 257 queries with a 512-block budget, outside
 the residency pool and without a reusable contiguous stage. A full chunk keeps the contiguous

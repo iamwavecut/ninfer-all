@@ -292,8 +292,10 @@ std::uint32_t BenchTest::required_context(const SpeculativeOptions& speculative)
     const std::uint64_t prompt =
         static_cast<std::uint64_t>(kind == TestKind::Decode ? kDecodeSeedTokens : n_prompt);
     const std::uint64_t decode = static_cast<std::uint64_t>(has_decode() ? n_gen : 0);
-    const std::uint64_t mtp_margin =
-        speculative.backend == SpeculativeBackend::Mtp ? 2ULL * speculative.draft_tokens : 0;
+    const std::uint64_t mtp_margin = speculative.backend == SpeculativeBackend::Mtp ||
+                                             speculative.backend == SpeculativeBackend::DMtp
+                                         ? 2ULL * speculative.draft_tokens
+                                         : 0;
     return checked_context(prompt + decode + mtp_margin, "benchmark context requirement");
 }
 
@@ -333,12 +335,12 @@ std::string usage_text(std::string_view program) {
         << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8>  "
            "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
         << "  --fast-prefill-kernel       fast INT8/FP8-KV prompt kernel, wave-aligned chunks\n"
-        << "  --spec <mtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
-           "  --draft-model PATH          dspine: the DSpine drafter artifact\n"
-        << "  --draft-tokens <n>         MTP, DFlash and DFlash2 1..15\n"
+        << "  --spec <mtp|dmtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
+           "  --draft-model PATH          DMTP or DSpine drafter artifact\n"
+        << "  --draft-tokens <n>         DMTP 2..7 (default 7), MTP, DFlash and DFlash2 1..15\n"
         << "  --adaptive-mtp              verify an adaptive 3..K drafts per MTP round\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 15 with "
-           "--spec, 0 without)\n"
+           "MTP, DFlash or DFlash2, 0 otherwise)\n"
         << "  --ngram-min-match <n>      copy admission 4..64 (default: 12)\n"
         << "  --lm-head-draft             use the optimized proposal head (the default when the "
            "artifact stores one); requires a speculative backend\n"
@@ -383,6 +385,7 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                              std::vector<product::OptionSpan>* spans) {
     BenchOptions options;
     bool saw_artifact         = false;
+    bool draft_width_explicit = false;
     bool ngram_width_explicit = false;
     product::OptionSpanRecorder recorder(spans);
     for (std::size_t i = 0; i < arguments.size(); ++i) {
@@ -464,6 +467,7 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = value("--draft-model");
         } else if (arg == "--draft-tokens") {
+            draft_width_explicit = true;
             options.speculative.draft_tokens = parse_u32(value("--draft-tokens"), "draft-tokens");
         } else if (product::switch_option(arg, "prefill-a8", [&](bool on) { options.prefill_a8 = on; })) {
         } else if (arg == "--lookup-ngram") {
@@ -520,7 +524,8 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
     if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    product::apply_default_draft_widths(options.speculative, draft_width_explicit,
+                                        ngram_width_explicit);
     product::validate_speculative_cli_options(options.speculative);
     return options;
 }
@@ -647,9 +652,9 @@ std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& specula
 
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative) {
     const std::uint64_t outputs = decode_graph_prime_output_tokens(speculative);
-    return checked_context(outputs + (speculative.backend == SpeculativeBackend::Mtp
-                                          ? 2ULL * speculative.draft_tokens
-                                          : 0),
+    const bool mtp              = speculative.backend == SpeculativeBackend::Mtp ||
+                                  speculative.backend == SpeculativeBackend::DMtp;
+    return checked_context(outputs + (mtp ? 2ULL * speculative.draft_tokens : 0),
                            "decode graph prime context requirement");
 }
 

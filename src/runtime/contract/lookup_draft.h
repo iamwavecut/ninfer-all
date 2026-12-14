@@ -110,32 +110,64 @@ public:
 
     template<class Matches>
     std::size_t latest(std::span<const TokenId> ledger, std::size_t n, Matches matches) {
-        const auto count = ledger.size() - n;
-        if (count < previous_.size() || n != ngram_) {
+        const auto count         = ledger.size() - n;
+        const std::size_t stride = n >= 8 ? 4 : 1;
+        if (count < indexed_ || n != ngram_) {
             reset();
             ngram_ = n;
         }
-        // Avoid allocating on short histories and copies that keep their source.
-        // Build only after two full scans, and fall back to scanning on memory pressure.
-        if (count >= kMinimum && count <= UINT32_MAX && misses_ == 2 && prepare(count)) {
+        // Every n-gram starting at 4i through 4i+3 contains [4i+3,4i+n).
+        // One chain entry for this shared slice covers all four starts. Even
+        // in the last partial group the slice ends before the temporary tail
+        // token. Short n-grams keep one entry per start.
+        const auto groups = (count + stride - 1) / stride;
+        if (count >= kMinimum && count <= UINT32_MAX && misses_ == 2 && prepare(groups)) {
             const auto bucket = [&](std::size_t i) {
                 const auto key = std::uint32_t(ledger[i]) * 0x9e3779b1U +
-                                 std::uint32_t(ledger[i + n - 1]) * 0x85ebca77U;
+                                 std::uint32_t(ledger[i + n - stride]) * 0x85ebca77U;
                 return (key ^ (key >> 16)) & (kBuckets - 1);
             };
-            // One-based links, newest first. Compare every token even on a hash hit.
-            for (auto i = previous_.size(); i < count; ++i) {
-                auto& head = heads_[bucket(i)];
+            for (auto i = previous_.size(); i < groups; ++i) {
+                auto& head = heads_[bucket(stride * i + stride - 1)];
                 previous_.push_back(head);
                 head = static_cast<std::uint32_t>(i + 1);
             }
-            for (auto link = heads_[bucket(count)]; link; link = previous_[link - 1]) {
-                if (matches(link - 1, n)) { return link - 1; }
+            indexed_ = count;
+            // Each offset has its own newest-first chain. An older match in
+            // the first chain must not hide a newer one at another offset.
+            std::size_t best = count;
+            for (std::size_t d = 0; d < stride; ++d) {
+                const auto head = heads_[bucket(count + d)];
+                for (auto link = head; link; link = previous_[link - 1]) {
+                    const auto start = stride * std::size_t(link) - 1 - d;
+                    if (start >= count) { continue; }
+                    if (best != count && start <= best) { break; }
+                    if (matches(start, n)) {
+                        best = start;
+                        break;
+                    }
+                }
             }
-            return count;
+            return best;
         }
-        for (auto i = count; i-- > 0;) {
-            if (matches(i, n)) { return i; }
+        // Batch the last-token comparisons in the initial scans. Verify
+        // candidates in reverse order, including overlapping copies.
+        std::size_t end = count;
+        while (end >= 8) {
+            unsigned mask = 0;
+            for (unsigned j = 0; j < 8; ++j) {
+                mask |= unsigned(ledger[end + n - 2 - j] == ledger.back()) << j;
+            }
+            if (mask != 0) {
+                for (unsigned j = 0; j < 8; ++j) {
+                    if ((mask & (1U << j)) && matches(end - 1 - j, n)) { return end - 1 - j; }
+                }
+            }
+            end -= 8;
+        }
+        while (end > 0) {
+            --end;
+            if (matches(end, n)) { return end; }
         }
         if (count >= kMinimum && misses_ < 2) { ++misses_; }
         return count;
@@ -145,14 +177,14 @@ private:
     static constexpr std::size_t kMinimum = 16384;
     static constexpr std::size_t kBuckets = 16384;
     std::vector<std::uint32_t> heads_, previous_;
-    std::size_t ngram_ = 0;
+    std::size_t ngram_ = 0, indexed_ = 0;
     unsigned misses_   = 0;
 
     bool prepare(std::size_t count) {
         try {
             if (heads_.empty()) { heads_.resize(kBuckets); }
             if (count > previous_.capacity()) {
-                previous_.reserve(std::max(count + 4096, previous_.capacity() * 2));
+                previous_.reserve(std::max(count + 1024, previous_.capacity() * 2));
             }
             return true;
         } catch (const std::bad_alloc&) {

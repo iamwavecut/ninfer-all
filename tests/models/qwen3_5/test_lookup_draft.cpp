@@ -210,9 +210,42 @@ void replacement_and_rewind_drop_old_links() {
     require(lookup() == 8 && out[0] == 9, "a rewind left an indexed suffix");
 }
 
+void latest_match_across_offsets() {
+    // All four offsets and a partial last group. A newer near match has the
+    // same internal tokens but different ends. The last token is provisional.
+    const std::vector<TokenId> key{3, 5, 7, 9, 11, 13, 15, 17};
+    for (int offset = 0; offset < 4; ++offset) {
+        for (int remainder = 0; remainder < 4; ++remainder) {
+            std::vector<TokenId> ledger(20000 + remainder, 0);
+            for (const int at : {103, 512 + offset, 823}) {
+                std::copy(key.begin(), key.end(), ledger.begin() + at);
+                ledger[at + key.size()] = at;
+            }
+            ledger[823] = 4;
+            ledger.insert(ledger.end(), key.begin(), key.end());
+            LookupIndex index;
+            LookupCursor cursor;
+            TokenId out[8]{};
+            for (int miss = 0; miss < 3; ++miss) {
+                ledger.back() = 50 + miss;
+                require(lookup_draft(ledger, 8, 8, out, cursor, &index) == 0,
+                        "a partial match must not propose tokens");
+            }
+            ledger.back() = key.back();
+            require(lookup_draft(ledger, 8, 8, out, cursor, &index) == 8 && out[0] == 512 + offset,
+                    "the newest full match wins across chain offsets");
+            // A run of equal tokens ends with a match one position back.
+            ledger.insert(ledger.end(), 9, 77);
+            cursor = {};
+            require(lookup_draft(ledger, 8, 8, out, cursor, &index) == 1 && out[0] == 77,
+                    "the last overlapping match remains eligible");
+        }
+    }
+}
+
 void indexed_proposals_match_the_scan() {
     LookupIndex index;
-    for (const std::uint32_t n : {1U, 4U, 8U, 16U}) {
+    for (const std::uint32_t n : {1U, 4U, 7U, 8U, 9U, 16U}) {
         index.reset();
         LookupCursor scan, fast;
         std::vector<TokenId> ledger;
@@ -232,6 +265,7 @@ void indexed_proposals_match_the_scan() {
 
 int main() {
     try {
+        latest_match_across_offsets();
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();
         continues_the_earlier_occurrence();

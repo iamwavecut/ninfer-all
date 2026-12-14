@@ -106,7 +106,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |
 | ✅ | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | Workstation | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash (experts in host memory, on disk; DSpark drafts), Inkling 2 Mini |
 | ⬜ | RTX PRO 6000 Blackwell Max-Q | 96 GB | Workstation | ✓ | |
-| ⬜ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | |
+| ✅ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | Qwen4-35B-A3B Q8_0 on the 48 GB card |
 | ✅ | RTX PRO 4500 Blackwell | 32 GB | Workstation | ✓ | Inkling 2 Mini |
 | ✅ | RTX PRO 4000 Blackwell | 24 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and a 27B with FP8 layers, on one card and with tensor parallelism over two |
 | ⬜ | RTX PRO 4000 Blackwell SFF | 24 GB | Workstation | | |

@@ -140,6 +140,8 @@ struct LoadOptions {
             return "dflash2";
         case SpeculativeBackend::DSpark:
             return "dspark";
+        case SpeculativeBackend::DMtp:
+            return "dmtp";
         case SpeculativeBackend::DSpine:
             return "dspine";
         }

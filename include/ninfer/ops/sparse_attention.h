@@ -53,6 +53,27 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
                               const AttentionGate& gate = {});
 
+// A group of two to eight single-token sequences. Positions and page planes are per
+// sequence. The resident INT8 layers share the logical page table and have two KV heads.
+struct SparseDecodeRows {
+    struct Pages {
+        const void* k;
+        const void* v;
+        const void* k_scale;
+        const void* v_scale;
+    };
+    Pages rows[8];
+};
+
+// Computes sparse_softmax_attention on n independent queries in the same BF16 [256,16,n]
+// layout. Position i is positions[i], with its own selected column, count and INT8 group-64
+// pages. Each row has two KV heads, 64 positions per page and the same I32 page mapping.
+// The workspace and FP64 reference are those of sparse_softmax_attention for n queries.
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, const SparseDecodeRows& pages,
+                        const Tensor& table, float scale, WorkspaceArena& workspace,
+                        Tensor& out, cudaStream_t stream);
+
 /**
  * What a call of up to eight consecutive positions of one sequence does before its attention:
  * rmsnorm_rope(rope_positions, q_norm, k_norm, q, k) -> `q_out` and the key, then

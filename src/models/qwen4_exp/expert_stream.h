@@ -1,16 +1,14 @@
 #pragma once
 
-// Disk-resident experts: they stay in the artifact's files and a device pool of slots holds the
-// ones passes route to. Before a layer's experts run, prepare() makes every expert the layer's
-// tokens routed to resident: the slots of the least recently used experts (never one the same call
-// needs) take the missing ones, read from the files through the OS page cache into a page-locked
-// staging ring (several reads in flight at once) and copied on the layer's stream, and the layer's
-// expert tables are pointed at them. Empty slots are taken first, then released ones, then by
-// CLOCK. Each device's layers share one pool whose slots fit their
-// widest expert, except a layer marked own_pool whose experts are wider: it has slots of its own
-// when the device's budget holds them beside the widest call of the others.
-// The host memory this mode needs is the staging ring; the page cache keeps what the system can
-// spare.
+// Disk-resident experts stay in the artifact files. Before a layer runs, prepare() fills
+// device slots for all its routed experts and updates the layer's pointer tables on its stream.
+// Parallel reads use the OS page cache and a page-locked staging ring for buffered I/O.
+//
+// A call protects the slots it needs. It takes empty slots first, then released slots.
+// At wide span boundaries, recycle_cold also offers the preceding layer's less frequent
+// experts before CLOCK chooses a victim. Each device shares a pool sized for its widest
+// expert. A wider own_pool layer can have separate slots if the budget also covers the
+// widest call of the other layers.
 
 #include "core/device.h"
 #include "core/expert_disk.h"
@@ -37,6 +35,8 @@ struct ExpertStreamLayer {
     // The MTP block, whose experts may be stored wider than the text layers': with slots of their
     // own, the text layers' slots are not sized for them.
     bool own_pool = false;
+    // At a wide span boundary, prefer less frequent experts over the next CLOCK victim.
+    bool recycle_cold = false;
 };
 
 struct ExpertStreamStats {
@@ -65,8 +65,9 @@ public:
     // layer's stream. Returns once the copies are queued; the staging ring is reused only after
     // the copies that read it finish. With `release_others` (a prompt span's last chunk), the
     // layer's residents `ids` lacks become the first slots later calls take once every slot holds
-    // an expert, oldest release first, unless a call routes to them before: the earlier layers keep
-    // their last chunk's experts while the later layers of the span read theirs.
+    // an expert, oldest release first, unless a call routes to them before. With recycle_cold,
+    // a wide last chunk also offers its least frequent experts after these released slots.
+    // Reusing a slot cancels that offer.
     void prepare(std::size_t layer, std::span<const std::int32_t> ids, bool release_others);
     [[nodiscard]] ExpertStreamStats stats() const noexcept;
     // The device memory of `layer`'s slots, its pool's own block and grow's (empty until then):
