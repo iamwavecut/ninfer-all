@@ -1898,6 +1898,23 @@ struct Executor::Impl {
             throw std::invalid_argument("expert DMA shares, CPU threads and miss paths require "
                                         "host or disk experts");
         }
+        // FP8 experts run on the GPU only: the CPU fallback decodes E4M3 in software against
+        // BF16-widened activations while the GPU's E4M3 route quantizes activations to E4M3, and
+        // the products differ. Refuse an explicit CPU share on a host-resident FP8 expert model;
+        // the auto mode (every miss DMA'd to the GPU) is already GPU-only. Under the a16/int8
+        // fallback the operands are BF16/Q8 -- supported CPU formats -- and the share stays.
+        const bool fp8_host_experts = native_host && std::any_of(layers.begin(), layers.end(),
+            [](const auto& layer) {
+                return layer.moe.native.has_value() &&
+                       layer.moe.native->gate.format == QType::FP8_E4M3FN_ROW_BF16;
+            });
+        if (fp8_host_experts && options.hybrid_experts.dma_share &&
+            *options.hybrid_experts.dma_share < 1.0F) {
+            throw std::invalid_argument(
+                "--expert-dma-share: FP8 experts run on the GPU only -- the CPU fallback's "
+                "BF16-widened products differ from the GPU's E4M3 route; leave the share unset "
+                "to DMA every miss to the GPU");
+        }
         if (options.hybrid_experts.mapped_misses &&
             (residency != ExpertResidency::Host || native_host ||
              options.hybrid_experts.dma_share.value_or(1.0F) != 1.0F)) {
