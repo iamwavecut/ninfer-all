@@ -1262,6 +1262,80 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
     return true;
 }
 
+// The peers fork inside a chunk. A marker at the fork, a cached shorter prompt and a
+// concurrent reader must all leave the same products as a serial pass without reuse.
+void stable_prefill_test(const char* artifact) {
+    auto o = options(artifact);
+    o.tensor_parallel = o.devices.size() > 1;
+    o.context_cache.enabled = true;
+    o.context_cache.stable_prefill = true;
+    o.context_cache.host_cache_budget_bytes = 1ULL << 30;
+    o.max_concurrency = o.max_pending_requests = 4;
+    o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(4 * o.max_context);
+    ninfer::Engine engine(o);
+    auto cold = request(8);
+    cold.execution.logprobs = true;
+    auto cached = cold;
+    cached.execution.allow_prefix_reuse = true;
+    const char* tasks[] = {"Fix parser errors.", "Review imports.", "Test file lookup.",
+                           "Document the cache."};
+    for (int lines : {0, 80, 48, 96, 132}) {
+        std::string prefix = "AGENTS.md\nReview the following packages before editing.\n";
+        for (int i = 0; i < lines; ++i) {
+            prefix += "In package " + std::to_string(i) +
+                      " use read_file, search and run_tests. Preserve the existing public API.\n";
+        }
+        const auto prepare = [&](const char* task, bool mark) {
+            auto input = prompt();
+            input.messages.front().parts = {
+                {.kind = ninfer::MessagePartKind::Text, .text = prefix},
+                {.kind = ninfer::MessagePartKind::Text, .text = task}};
+            if (mark) {
+                input.context_cache.markers = {
+                    {.after_message_count = 1,
+                     .location = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+                     .after_message_part_count = 1}};
+            }
+            return engine.prepare(input);
+        };
+        std::vector<ninfer::GenerationResult> reference;
+        for (auto task : tasks) {
+            auto& result = reference.emplace_back(engine.generate(prepare(task, false), cold));
+            check(!result.content_logprobs.empty() && result.generated_token_ids.size() == 8,
+                  "the serial reference has tokens and logprobs");
+        }
+        for (bool mark : {false, true}) {
+            std::vector<ninfer::GenerationSubmission> group;
+            for (auto task : tasks) {
+                group.push_back({.prompt = prepare(task, mark), .options = cached});
+            }
+            auto handles = engine.submit_group(std::move(group));
+            std::size_t hits = 0;
+            for (std::size_t i = 0; i < handles.size(); ++i) {
+                const auto result = handles[i].wait();
+                check(same_logprobs(result, reference.at(i)),
+                      "a stable prefill matches uncached serial tokens and logprobs");
+                check(result.reused_prompt_tokens % o.prefill_chunk == 0,
+                      "only complete chunks serve a stable prefill");
+                if (result.reused_prompt_tokens) { ++hits; }
+            }
+            check(handles.size() == 4 && (lines == 0 ? hits == 0 : hits >= 3),
+                  "stable prefill shares full chunks and computes short prompts from scratch");
+        }
+    }
+
+    // A continuation includes tokens from the previous decode. Its live endpoint is
+    // longer than the last complete prefill chunk, but only that chunk is reusable.
+    auto raw = tokens(700, 27);
+    const auto first = engine.generate(engine.prepare_tokens(raw), cached);
+    raw.insert(raw.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+    raw.push_back(101);
+    const auto continued = engine.generate(engine.prepare_tokens(raw), cached);
+    const auto fresh = engine.generate(engine.prepare_tokens(raw), cold);
+    check(continued.reused_prompt_tokens == o.prefill_chunk && same_logprobs(continued, fresh),
+          "a continuation recomputes the tail and the previous decode as prompt tokens");
+}
+
 // The loop adapter (NINFER_FLASH_NEXT_LOOP_ADAPTER, NINFER_FLASH_NEXT_LOOP_ONLY=1): one pass is the
 // base model bit for bit; the passes run the same with and without CUDA Graphs; with LoopCD a
 // prompt with thinking off runs without it -- alone, beside a prompt that runs with it in one
@@ -1609,6 +1683,11 @@ int run_test() {
         vision_residency_test(artifact);
         return failures ? 1 : 0;
     }
+    if (const char* stable = std::getenv("NINFER_FLASH_NEXT_STABLE_ONLY");
+        stable && std::string_view(stable) == "1") {
+        stable_prefill_test(artifact);
+        return failures ? 1 : 0;
+    }
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");
         shared_only && std::string_view(shared_only) == "1") {
         warm_prefix_test(artifact);
@@ -1767,6 +1846,7 @@ int run_test() {
         std::cout << "MTP K=" << k << " rounds=" << rounds << " failures=" << failures << '\n';
     }
     cache_test(artifact);
+    stable_prefill_test(artifact);
     warm_prefix_test(artifact);
     shared_prefix_test(artifact);
     tensor_parallel_test(artifact);

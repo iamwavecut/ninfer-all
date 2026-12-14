@@ -433,6 +433,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --stable-prefill              Flash-Next family: reuse only complete text prompt\n"
+           "                                chunks and run them independently (default off)\n"
            "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
            "                                later host images take the pages an earlier one\n"
            "                                saved and copy only the rest (default on;\n"
@@ -1194,6 +1196,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--host-cache-percent must be in [1,100]");
             }
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
+            continue;
+        }
+        if (product::switch_option(arg, "stable-prefill", [&](bool on) {
+                options.context_cache.stable_prefill = on;
+            })) {
             continue;
         }
         if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {

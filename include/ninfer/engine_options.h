@@ -300,6 +300,8 @@ struct ContextCacheOptions {
     // shares its KV blocks already): a later image of one conversation takes the host pages of the
     // prefix an earlier one saved and copies only the rest. Unset: on for those families.
     std::optional<bool> host_cache_sharing;
+    // Qwen4 family: reuse only whole, independently computed text prompt chunks.
+    bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;

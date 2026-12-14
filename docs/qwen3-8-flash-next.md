@@ -972,6 +972,10 @@ The incomplete index block and the MTP index stay private. The admission event r
 initial match. Progress and the final result include any additional tokens reused before the
 first step.
 
+With [`--stable-prefill`](serving.md#stable-prefill), shared text prefixes end at complete
+prompt chunks. A peer can then reuse a prefix without changing the arithmetic width of
+another request. Each reader computes the remaining partial chunk.
+
 An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
 BF16 KV; a conversation's images keep the pages of its earlier tokens once
