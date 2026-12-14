@@ -33,6 +33,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -226,6 +227,49 @@ int run(int devices, bool direct, bool mirror) {
     } catch (const std::runtime_error&) { refused = true; }
     require(refused, "a call that needs more experts than its own slots is refused");
     {
+        // A wide prompt can contain repeats, masked routes and experts from other ranks.
+        ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
+        std::vector<std::int32_t> ids(kExperts, -1);
+        ids.front() = kExperts - 1;
+        ids[1] = kExperts;
+        ids[3] = 0;
+        ids[4] = kExperts - 1;
+        ids.back() = 7;
+        fresh.prepare(0, ids, false);
+        device.synchronize();
+        verify(tables, 0, {0, 7, kExperts - 1}, "wide masked routes");
+        require(fresh.stats().routes == 3 && fresh.stats().hits == 0,
+                "load each local expert once");
+        ids.insert(ids.end(), 2 * kExperts, 7);
+        fresh.prepare(0, ids, true);
+        require(fresh.stats().routes == 6 && fresh.stats().hits == 3,
+                "repeated prompt routes reuse the three slots");
+    }
+    {
+        // A wide last chunk touched the entire pool. Its five frequent experts should
+        // survive the next layer's misses. A later hit on 9 protects that slot too.
+        auto specs = stream_layers();
+        specs[0].recycle_cold = true;
+        ExpertStream fresh(device, paths, std::move(specs), budget, false, reads);
+        checked = &fresh;
+        std::vector<std::int32_t> ids{5, 6, 7, 8, 9};
+        for (int i = 0; i < 20; ++i) {
+            ids.insert(ids.end(), {0, 1, 2, 3, 4});
+        }
+        check(0, ids, "wide last chunk", true);
+        check(0, ids, "wide last chunk already resident", true);
+        check(0, std::vector<std::int32_t>(80, 9), "new hit on a cold expert");
+        std::vector<std::int32_t> next;
+        for (int i = 0; i < 20; ++i) {
+            next.insert(next.end(), {10, 11, 12, 13});
+        }
+        check(1, next, "four misses after a wide prompt");
+        const auto hits = fresh.stats().hits;
+        check(0, {0, 1, 2, 3, 4, 9}, "surviving experts");
+        require(fresh.stats().hits - hits == 6, "a wide last chunk preserves hot and reused slots");
+        checked = &stream;
+    }
+    {
         // Empty slots go before released ones: in a fresh pool, layer 0's last chunk releases 0, 1
         // and 2, and its miss and layer 1's five take empty slots, so all five stay resident.
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
@@ -236,6 +280,17 @@ int run(int devices, bool direct, bool mirror) {
         fresh.prepare(0, std::vector<std::int32_t>{0, 1, 2, 3, 4}, false);
         require(fresh.stats().hits - hits == 5,
                 "released experts keep their slots while empty ones remain");
+
+        // The pool is full. Release 0 and 1, hit 0, then release 0 again. Expert 1
+        // now has the oldest release. A stale entry for 0 would evict it first.
+        fresh.prepare(0, std::vector<std::int32_t>{2, 3, 4}, true);
+        fresh.prepare(0, std::vector<std::int32_t>{0}, false);
+        fresh.prepare(0, std::vector<std::int32_t>{2, 3, 4}, true);
+        fresh.prepare(1, std::vector<std::int32_t>{5}, false);
+        const auto after_miss = fresh.stats().hits;
+        fresh.prepare(0, std::vector<std::int32_t>{0}, false);
+        require(fresh.stats().hits == after_miss + 1,
+                "a hit cancels the old release even if the slot is released again");
         device.synchronize();
     }
     {

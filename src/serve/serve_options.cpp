@@ -546,7 +546,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                beside the checkpoint catalog's options\n"
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dflash|dflash2|dspark|dspine\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine\n"
            "                                speculative decoding backend (default: dflash2\n"
            "                                with 4 drafts for Flash-Next host experts on one\n"
            "                                device whose artifact has that drafter, mtp with\n"
@@ -562,8 +562,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                incoai's DFlash2 drafter; dflash and dspark on\n"
            "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
            "                                drafter;\n"
-           "                                dspine: the DSpine drafter --draft-model names)\n"
-           "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
+           "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
+           "                                (7 total by default); dspine: DSpine)\n"
+           "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
@@ -854,6 +855,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool host_cache_reserve_explicit  = false;
     bool long_anchor_spacing_explicit = false;
     bool ngram_width_explicit         = false;
+    bool draft_width_explicit = false;
     bool spec_explicit                = false;
     bool kv_dtype_explicit            = false;
     bool vision_max_merged_explicit   = false;
@@ -1487,6 +1489,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--draft-tokens") {
+            draft_width_explicit = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
             continue;
@@ -2272,7 +2275,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             {"unconstrained-response-format", "structured-output"},
             "--unconstrained-response-format conflicts with --structured-output");
     }
-    product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
+    product::apply_default_draft_widths(options.speculative, draft_width_explicit,
+                                        ngram_width_explicit);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);

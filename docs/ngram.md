@@ -6,10 +6,10 @@ a model quantization mode, or a change to thinking settings.
 
 ## Defaults
 
-Copy drafting is on whenever a drafter is: with `--spec mtp|dflash|dflash2` the CLI, the server
+With `--spec mtp|dflash|dflash2` the CLI, the server
 and `ninfer_bench` default to `--ngram-draft-tokens 15 --ngram-min-match 12`. Fifteen is the
 widest copy a multi-request batch verifies, so the default holds at every `--max-concurrency`.
-`--ngram-draft-tokens 0` turns it off; without `--spec` it stays off.
+`--ngram-draft-tokens 0` turns it off. DMTP requires copy drafting to stay off.
 
 ```sh
 build/apps/ninfer-serve /path/to/model.ninfer \

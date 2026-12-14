@@ -1102,7 +1102,10 @@ struct FlintCore::Impl {
     // Where the prompt departs furthest into what any sequence or stored image read (departure).
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
-        for (const Slot& held : slots) { most = std::max(most, departure(held.fed, r)); }
+        for (const Slot& held : slots) {
+            if (held.request && !held.request->reusable) { continue; }
+            most = std::max(most, departure(held.fed, r));
+        }
         for (const auto& image : store.images()) {
             most = std::max(most, departure(image.tokens, r));
         }

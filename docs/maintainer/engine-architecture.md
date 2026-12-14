@@ -66,6 +66,10 @@ host 内存中的 image、磁盘层、prefix cache 文件和长消息内的 chec
 `take_image_floor`：image 以整块（1024 个位置）的只追加缓存开头，同一序列状态的后续 image 共用这些
 host 页，共用依据状态的来源（`ContextImageStore::Lineage`），从不依据相同的 token；会话 slot 的保存、恢复与
 清除在 `runtime/engine/session_slots.h`，由 worker 在两步之间执行。
+同一分支上的多个 image 共用一次引用。淘汰时优先保留近期分支多、恢复命中多的前缀，按缓存负载衰减。
+Flash-Next 与 Qwen4 的活跃序列还可以共用同一 image 对应的完整 KV 页（每页 64 个位置）。
+`models/qwen4_exp/kv_pages.h` 维护各序列的逻辑到物理页映射。image 只存进程内弱引用，
+不会延长物理页寿命。回退到共用页内部时先复制该页。MTP 下一次要写的位置和各序列递归状态独立。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定

@@ -1060,11 +1060,9 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     // The MTP block keeps the base model's experts.
     experts.latent_moe.reset();
     experts.expert_output_scales = false;
-    // MTP experts stay in the device's banks in two cases: (1) disk residency — the text layers'
-    // experts stream from the artifact's files, but the MTP block is a single draft layer, so
-    // keeping its experts in device banks avoids the disk path where every cold miss crosses the
-    // bus; (2) native MTP experts beside GGUF text experts (Unsloth's UD-Q8_K_XL: BF16 beside
-    // Q8_0, 1.5 GiB) — the block runs them (Executor's mtp_expert_layer).
+    // Keep the draft layer resident for streamed FP8 text experts. GGUF draft
+    // experts beside GGUF text use their own pool, as before. Native draft experts
+    // beside GGUF text (UD-Q8_K_XL) always stay on the device.
     const auto& reader  = b.binder.reader();
     const auto in_blocks = [&](const std::string& name) {
         const auto found = reader.directory().bindings.find(name);
@@ -1074,14 +1072,19 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
             return is_gguf(reader.geometry(part.object).format);
         });
     };
-    auto moe_residency = residency;
-    if (residency == ExpertResidency::Disk ||
-        (residency != ExpertResidency::Device &&
-         in_blocks("text/layers/0/moe/experts/0/gate") &&
-         !in_blocks(p + "moe/experts/0/gate"))) {
-        moe_residency = ExpertResidency::Device;
+    const std::string text_gate = "text/layers/0/moe/experts/0/gate";
+    if (residency == ExpertResidency::Disk) {
+        const auto gate = reader.directory().bindings.find(text_gate);
+        if (gate != reader.directory().bindings.end() && !gate->second.parts.empty() &&
+            reader.geometry(gate->second.parts.front().object).format == QType::FP8_E4M3FN_ROW_BF16) {
+            residency = ExpertResidency::Device;
+        }
     }
-    out.layer.moe       = bind_moe(b, experts, p, moe_residency, split);
+    if (residency != ExpertResidency::Device && in_blocks(text_gate) &&
+        !in_blocks(p + "moe/experts/0/gate")) {
+        residency = ExpertResidency::Device;
+    }
+    out.layer.moe       = bind_moe(b, experts, p, residency, split);
     out.final_mixer     = bind_hc(b, c, "mtp/final_mixer/", false);
     return out;
 }
@@ -1546,6 +1549,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dflash2_config = parse_dflash2_config(reader.directory().component("dflash2").config,
                                               config);
     }
+    if (!options.dmtp.empty() &&
+        (!options.mtp || options.dflash2 || !options.dspine.empty() || options.proposal ||
+         options.ranks != 1 || options.host_embedding || options.vision ||
+         config.hidden_size != 2048 || config.num_hidden_layers != 40 ||
+         config.vocab_size != 248320 || config.hc_count != 4 || config.num_experts != 256 ||
+         config.moe_intermediate_size != 512 || config.loop)) {
+        throw std::invalid_argument("DMTP requires Qwen4-35B-A3B with MTP, device embeddings, "
+                                    "the full head and one GPU, without Vision or a loop adapter");
+    }
     if (!options.dspine.empty()) {
         if (options.ranks > 1 && !tensor_parallel) {
             throw std::invalid_argument("the DSpine drafter runs on one device or under tensor "
@@ -1854,6 +1866,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);
     model->dflash2_weights_ = std::move(dflash2_weights);
+    if (!options.dmtp.empty()) {
+        model->dmtp_ = std::make_unique<DmtpModel>(options.dmtp, device, observer);
+    }
     if (!options.dspine.empty()) {
         model->dspine_ = dspine::load_model(options.dspine, device, observer);
     }

@@ -47,6 +47,7 @@ struct Plane {
 };
 
 struct Planes {
+    const int* table = nullptr;
     Plane plane[4];
     int count = 0;
     int heads = 0;
@@ -229,7 +230,8 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
     for (int k = blockIdx.x; k < copies; k += gridDim.x) {
         const long long b    = m.copy_block[k];
         const long long slot = m.copy_slot[k];
-        const long long page = b / kBlocksPerPage;
+        const auto logical = b / kBlocksPerPage;
+        const long long page = planes.table ? planes.table[logical] : logical;
         const int within     = static_cast<int>(b % kBlocksPerPage) * kKvStreamPageTokens;
         for (int i = threadIdx.x; i < per_block; i += blockDim.x) {
             int rest = i, a = 0;
@@ -276,6 +278,7 @@ __global__ void evict_kernel(KvStreamMap m, int first_block, int end_block) {
 // Selective staging: the pages one call reads, and their copy from the host copy into a fully
 // resident view of the same page geometry (identity block table).
 struct StagePlanes {
+    const int* table = nullptr;
     const unsigned char* host[4] = {};
     unsigned char* staged[4]    = {};
     int row_bytes[4]            = {};
@@ -316,7 +319,8 @@ __global__ void __launch_bounds__(kCopyThreads)
         const std::size_t page_bytes =
             static_cast<std::size_t>(kHostPage) * planes.heads * planes.row_bytes[a];
         const std::size_t base = static_cast<std::size_t>(page) * page_bytes;
-        const auto* source     = planes.host[a] + base;
+        const auto physical = planes.table ? planes.table[page] : page;
+        const auto* source = planes.host[a] + std::size_t(physical) * page_bytes;
         auto* target           = planes.staged[a] + base;
         for (std::size_t i = static_cast<std::size_t>(threadIdx.x) * 16; i < page_bytes;
              i += static_cast<std::size_t>(blockDim.x) * 16) {
@@ -344,6 +348,10 @@ Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
     require(pages > 0 && static_cast<std::int64_t>(pages) * kBlocksPerPage >= map.blocks,
             "the host copy must hold every block of the map");
     Planes out;
+    out.table = static_cast<const int*>(host.block_table.data);
+    require(!out.table || (host.block_table.dtype == DType::I32 &&
+                           std::int64_t(host.block_table.ne[0]) * kBlocksPerPage >= map.blocks),
+            "the host page table must cover the stream map");
     out.heads       = host.num_kv_heads;
     const auto plane = [&](const Tensor& h, const Tensor& p, std::int32_t leading, DType dtype) {
         require(h.data != nullptr && p.data != nullptr && h.dtype == dtype && p.dtype == dtype &&
@@ -472,9 +480,10 @@ bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,
         return -1;
     }();
     if (forced >= 0) { return forced == 1; }
-    return storage == KvCacheStorage::Int8Group64 && heads == 2 &&
-           device_route_schedule("kv_stream/selected/int8/h2",
-                                 static_cast<std::int32_t>(history)) == "on";
+    if (storage != KvCacheStorage::Int8Group64 || heads != 2) { return false; }
+    const auto route = device_route_schedule("kv_stream/selected/int8/h2",
+                                             static_cast<std::int32_t>(history));
+    return route == "on" || (route == "on128" && queries <= 128);
 }
 
 std::size_t kv_stream_visited_bytes(std::int32_t pages) {
@@ -502,20 +511,24 @@ void kv_stream_stage_selected(const Tensor& first_position, const Tensor& select
     const auto pages_of = [](const PagedKVLayerView& view) {
         return view.k_pages.ne[3];
     };
-    const std::int32_t pages = pages_of(host);
-    require(pages > 0 && pages_of(staging) == pages,
+    const std::int32_t pages = pages_of(staging);
+    require(pages > 0 && pages_of(host) >= pages,
             "the staging copy must hold the host copy's pages");
     require(host.k_pages.ne[1] == kHostPage && staging.k_pages.ne[1] == kHostPage,
             "selective staging copies 64-position pages");
     const PagedKVStorageLayout layout = paged_kv_storage_layout(host.storage, host.head_dim);
     StagePlanes planes;
+    planes.table = static_cast<const int*>(host.block_table.data);
+    require(!planes.table || (host.block_table.dtype == DType::I32 &&
+                              host.block_table.ne[0] >= pages),
+            "the host page table must cover the staging copy");
     planes.heads = host.num_kv_heads;
     const auto plane = [&](const Tensor& h, const Tensor& s, std::int32_t leading, DType dtype) {
         require(h.data != nullptr && s.data != nullptr && h.dtype == dtype && s.dtype == dtype &&
                     h.is_contiguous() && s.is_contiguous() && h.ne[0] == leading &&
                     s.ne[0] == leading && h.ne[1] == kHostPage && s.ne[1] == kHostPage &&
                     h.ne[2] == planes.heads && s.ne[2] == planes.heads &&
-                    h.ne[3] == pages && s.ne[3] == pages,
+                    h.ne[3] == pages_of(host) && s.ne[3] == pages,
                 "a staging plane does not match the host copy");
         const int row = static_cast<int>(leading * static_cast<std::int32_t>(dtype_size(dtype)));
         require(reinterpret_cast<std::uintptr_t>(h.data) % 16 == 0 &&

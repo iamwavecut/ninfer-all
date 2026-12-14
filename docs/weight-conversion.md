@@ -420,6 +420,18 @@ reads without `--source mtp`, and llama.cpp's concatenated matrices (`attn_qkv_g
 matrices that a release stores in Q4_K or Q5_K become Q8_0 rows, as Flash-Next's BF16 ones do.
 Commands, the published conversions and their checks: [Qwen4-35B-A3B](qwen4-35b-a3b.md).
 
+### Qwen4 DMTP companion
+
+`dmtp_bf16` converts the [Qwen4-35B-A3B drafter](qwen4-35b-a3b.md#dmtp-drafting) into a
+standalone `dmtp` component. It keeps all 121 tensors in BF16. The target supplies its own
+embedding, MTP block and output head at startup. Do not pass a target or other component
+with this recipe.
+
+```sh
+python3.11 -m tools.convert --model checkpoints/Qwen4-35B-A3B-dmtp \
+  --recipe dmtp_bf16 --device cpu --out models/Qwen4-35B-A3B-DMTP-BF16-ninfer-v3.ninfer
+```
+
 ### Edge0 release folders
 
 `edge0_pack` ([`edge0.py`](../tools/convert/edge0.py)) imports an Edge0 release folder

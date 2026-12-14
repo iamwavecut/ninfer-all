@@ -28,6 +28,7 @@
 #include "ninfer/observability/resources.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/hybrid_experts.h"
+#include "models/qwen4_exp/kv_pages.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
@@ -236,6 +237,8 @@ struct SequenceImage {
     bool drafter_follows = false;
     // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
     bool loop_cd_off = false;
+    // Process-local hints only. Records on disk always stand on their own.
+    mutable KvPrefix prefix{};
 };
 
 class Executor {
@@ -359,6 +362,8 @@ public:
     [[nodiscard]] bool runs_branches() const noexcept;
     // The most logit rows one pass leaves.
     [[nodiscard]] std::uint32_t max_logit_rows() const noexcept;
+    // The most sequences in a plain generation step that keep the target's decode arithmetic.
+    [[nodiscard]] std::uint32_t plain_step_width() const noexcept;
     // Runs one token of each of `sequences` (distinct) at its next position in one pass, and
     // leaves their logits in logits(), one column per sequence in that order. The experts read
     // their weights once for the whole batch; each sequence's mixers run on its own state.
@@ -381,8 +386,10 @@ public:
     // The lowest position the sequence moved back to since the last call or load_image(): the
     // state before it is the one they left. 0 at first.
     std::uint32_t take_image_floor(std::uint32_t sequence);
-    // Makes the sequence hold the image's state; returns once the copies are done.
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
+    // Target positions for which several sequences use the same physical KV.
+    [[nodiscard]] std::uint64_t shared_kv_tokens() const;
+    // Restore the image. Return the bytes copied, excluding pages already resident.
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'
