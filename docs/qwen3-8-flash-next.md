@@ -522,10 +522,14 @@ On Qwen4-35B-A3B a cold page cache cost 6-7% of the decode speed.
 
 `disk` keeps recently read rows in a four-way CLOCK cache. `--ngram-ram-mib` bounds its
 allocation including row tags and CLOCK state, independent of the table's size. The cache is off
-by default; for example, `--ngram-ram-mib 4096` enables a 4 GiB budget. Its empty index and row storage use demand-paged
-memory; the Linux cache avoids huge pages so one short row does not fault 2 MiB. The budget is
-allocated capacity, not current RSS; buffered and
-mapped reads can also occupy the OS page cache. Failed batches admit no rows.
+by default. For example, `--ngram-ram-mib 4096` enables a 4 GiB budget. For tables with up to
+4,294,967,295 rows, each tag holds both the row key and a storage index. New entries fill adjacent
+storage, and replacements reuse the evicted entry's space. Larger tables use the full tag for the
+row key and keep each entry at its slot. Both layouts use the same budget and replacement policy.
+
+The index and rows use demand-paged memory. Linux avoids huge pages here so a single short row
+does not fault 2 MiB. RSS depends on the pages touched. Buffered and mapped reads can also use the
+OS page cache. Failed batches admit no rows.
 
 Once a prompt step (a chunk, or a span) has read its own rows, it hints the rows of the
 Engine's next step, which are then read while the GPU runs this one. MTP hints its anchor
