@@ -1,6 +1,7 @@
 #include "artifact/reader.h"
 #include "guarded_main.h"
 #include "ninfer/engine.h"
+#include "runtime/engine/worker_fault.h"
 
 #include <cuda_runtime.h>
 
@@ -9,7 +10,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -1503,10 +1506,74 @@ void vision_residency_test(const char* artifact) {
     std::cout << "VISION_RESIDENCY failures=" << failures << '\n';
 }
 
+// Use a real clip with several temporal groups. Run with NINFER_VISION_DP=verify to
+// compare the gathered embeddings with the serial tower before text consumes them.
+void video_recovery_test(const char* artifact, const char* path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) { throw std::runtime_error("cannot open the test video"); }
+    ninfer::MessagePart clip;
+    clip.kind = ninfer::MessagePartKind::Media;
+    clip.media.kind = ninfer::MediaKind::Video;
+    clip.media.media_type = "video/mp4";
+    clip.media.source_name = "clip.mp4";
+    clip.media.bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    auto input = prompt();
+    auto& parts = input.messages.front().parts;
+    parts.front().text = "Describe what happens in the video in chronological order.";
+    parts.insert(parts.begin(), std::move(clip));
+
+    auto o = options(artifact);
+    o.tensor_parallel = true;
+    o.max_concurrency = 1;
+    o.max_context = 16384;
+    o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(o.max_context);
+    o.enable_vision = true;
+    o.vision_residency = ninfer::VisionResidency::Overlay;
+    o.vision_max_merged_tokens = 1024;
+    // Leave enough text workspace on the second rank for its share of the tower.
+    o.prefill_chunk = 2048;
+    ninfer::Engine engine(o);
+    auto r = request(16);
+    r.execution.logprobs = true;
+    const auto run = [&] { return engine.generate(engine.prepare(input), r); };
+    const auto reference = run();
+    check(reference.timings.overlay_windows > 0 && !reference.content_logprobs.empty(),
+          "the video uses the streamed tower and produces text with log probabilities");
+
+    PromptSteps progress;
+    auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,
+                                {.prompt_progress = true});
+    const auto cancelled = handle.wait(&progress, ninfer::CancellationView([&] {
+        return !progress.processed.empty() && progress.processed.back() > 0;
+    }));
+    check(cancelled.finish_reason == ninfer::FinishReason::Cancelled,
+          "cancel after the first video prompt step");
+    check(same_logprobs(reference, run()), "the next video survives a cancelled prompt");
+
+    // Exercise the request-local failure path after the tower has used the rank arenas.
+    ninfer::runtime::arm_prefill_numerical_faults(1);
+    bool failed = false;
+    try {
+        (void)run();
+    } catch (const ninfer::RequestError& error) {
+        if (error.kind() != ninfer::RequestErrorKind::NumericalFailure) { throw; }
+        failed = true;
+    }
+    ninfer::runtime::arm_prefill_numerical_faults(0);
+    check(failed, "the video request reports the injected prefill failure");
+    check(same_logprobs(reference, run()), "the next video survives a failed prefill");
+    std::cout << "VIDEO_RECOVERY windows=" << reference.timings.overlay_windows
+              << " failures=" << failures << '\n';
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
     if (!artifact || !*artifact) { return 77; }
+    if (const char* video = std::getenv("NINFER_FLASH_NEXT_VIDEO"); video && *video) {
+        video_recovery_test(artifact, video);
+        return failures ? 1 : 0;
+    }
     if (const char* plain = std::getenv("NINFER_FLASH_NEXT_PLAIN_BATCH");
         plain && std::string_view(plain) == "1") {
         auto o = options(artifact);

@@ -1829,6 +1829,38 @@ mode is 8 Gi-pixels; encoded-media and HTTP limits stay unchanged. Images and ot
 families retain their existing preprocessing. This option changes spatial detail and token
 counts; it does not promise identical model output to checkpoint geometry.
 
+#### Experimental temporal Vision DP-N
+
+With overlay Vision on matching tensor-parallel CUDA devices, one physical
+sequence and device-resident experts, `NINFER_VISION_DP=1` partitions the
+independent temporal attention groups of one video item across eligible ranks.
+`auto` measures feasible partitions and the serial route on ordinary requests;
+it does not repeat encodes for calibration. `verify` compares the parallel
+embeddings with the canonical serial encoder and forwards only the serial
+reference. The default is off.
+
+The planner respects each idle rank's existing workspace capacity and requires
+distinct physical devices and direct peer gather. It preserves the native
+temporal order, original geometry, merged-token handoff limit and text/KV
+configuration. If the partition is infeasible, the ordinary encoder runs.
+Images retain their original path. With the upstream embedding cache enabled,
+the canonical serial encoder/cache path takes precedence. No extra permanent
+VRAM, independent-item lookahead or persistent cache is introduced.
+
+Use `verify` to qualify a device and video geometry. Splitting temporal groups
+changes the width of the BF16 matrix products. Their rounding can change the
+embeddings even on one device. The `1` and `auto` modes do not check for this
+difference. Leave them off for lossless inference.
+
+On two A100-SXM4 40 GB GPUs with direct peer access and CUDA 12.9, a 640×352
+test clip produced 10 temporal groups of 91 tokens. With Qwen4-35B-A3B IQ4_XS,
+a 2,048-token prompt chunk and a 1,024-token Vision limit, the 5+5 split changed
+1,680,488 of 1,863,680 BF16 elements (relative L2 0.07555). Five paired encodes
+took 48.47–53.93 ms in parallel and 40.95–41.34 ms serially. Repeating the split
+on one device gave the same discrepancy. Cancellation and request-local numerical
+failure recovery passed. A 512-token chunk left too little workspace on rank 1
+and selected the serial route. Planner coverage above two GPUs is CPU-only.
+
 #### Vision embedding cache
 
 With `--vision --vision-embedding-cache`, Qwen4 and Flash-Next can reuse projected BF16 image

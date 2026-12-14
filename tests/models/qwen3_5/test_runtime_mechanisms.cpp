@@ -3,6 +3,8 @@
 #include "models/qwen3_5/program/speculative/mtp_alignment.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_parallel_plan.h"
+#include "models/qwen3_5/program/vision_parallel_history.h"
 
 #include "models/qwen3_5/program/prefix_identity.h"
 #include "models/qwen3_5/program/planning/output_budget.h"
@@ -499,6 +501,104 @@ void test_vision_control() {
     }
 }
 
+void test_vision_parallel_plan() {
+    using W = q36::VisionWorkerCapacity;
+    // Simulate 1..8 eligible GPUs, small and irregular temporal group counts,
+    // asymmetric capacities, a rank with no memory, and explicit worker caps.
+    std::size_t cases = 0;
+    for (std::size_t ranks = 1; ranks <= 8; ++ranks) {
+        for (std::size_t seed = 0; seed < 32; ++seed) {
+            std::vector<W> workers;
+            for (std::size_t r = 0; r < ranks; ++r) {
+                workers.push_back({r, (seed + 3 * r + r * r) % 11});
+            }
+            for (std::size_t groups = 1; groups <= 24; ++groups) {
+                for (std::size_t cap = 1; cap <= 8; ++cap) {
+                    const auto plan = q36::plan_vision_parallel(workers, groups, cap);
+                    auto sorted     = workers;
+                    std::sort(sorted.begin(), sorted.end(),
+                              [](auto a, auto b) { return a.groups > b.groups; });
+                    std::size_t available = 0, eligible = 0;
+                    for (std::size_t i = 0; i < std::min({cap, groups, sorted.size()}); ++i) {
+                        if (sorted[i].groups) {
+                            available += sorted[i].groups;
+                            ++eligible;
+                        }
+                    }
+                    const bool possible = groups >= 2 && eligible >= 2 && available >= groups;
+                    expect(plan.empty() != possible, "Vision DP feasible partition");
+                    std::size_t cursor = 0, last = 0;
+                    for (std::size_t i = 0; i < plan.size(); ++i) {
+                        const auto& slice = plan[i];
+                        expect(slice.rank < ranks && slice.count > 0 && slice.first == cursor &&
+                                   slice.count <= workers[slice.rank].groups &&
+                                   (i == 0 || slice.rank > last),
+                               "Vision DP contiguous bounded partition");
+                        cursor += slice.count;
+                        last = slice.rank;
+                    }
+                    if (!plan.empty()) {
+                        expect(cursor == groups && plan.size() <= cap && plan.size() == eligible,
+                               "Vision DP covers every group once");
+                    }
+                    ++cases;
+                }
+            }
+        }
+    }
+    const std::vector<W> asymmetric{{0, 1}, {1, 0}, {2, 5}, {3, 2}};
+    const auto plan = q36::plan_vision_parallel(asymmetric, 8, 4);
+    expect(plan.size() == 3 && plan[0].count == 1 && plan[1].rank == 2 && plan[1].count == 5 &&
+               plan[2].count == 2,
+           "Vision DP asymmetric memory");
+    const std::vector<W> duplicate{{0, 5}, {0, 5}};
+    expect(q36::plan_vision_parallel(duplicate, 2, 2).empty(),
+           "Vision DP duplicate rank rejection");
+    std::cout << "VISION_DP_PLAN_TEST cases=" << cases << std::endl;
+}
+
+void test_vision_schedule_history() {
+    using H = q36::VisionScheduleHistory;
+    for (const auto times :
+         {std::vector<double>{100, 80}, {100, 104}, {100, 97}, {100, 80, 60}, {100, 60, 62}}) {
+        H h(times.size());
+        for (std::size_t round = 0; round < 2; ++round) {
+            for (std::size_t arm = 0; arm < times.size(); ++arm) {
+                expect(h.choose() == arm, "Vision auto interleaved learning");
+                h.observe(arm, times[arm]);
+            }
+        }
+        std::size_t expected = 0;
+        for (std::size_t i = 1; i < times.size(); ++i)
+            if (times[i] < times[expected] * 0.95) expected = i;
+        expect(h.choose() == expected, "Vision auto chooses profitable arm");
+        while (h.completed() < 32) {
+            auto arm = h.choose();
+            h.observe(arm, times[arm]);
+        }
+        expect(h.choose() != expected || times.size() == 2,
+               "Vision auto periodically revisits stale measurements");
+    }
+    H small(2);
+    expect(small.choose() == 0, "Vision auto cold tail is serial");
+    q36::VisionScheduleCache cache;
+    auto& a = cache.get({17, 30, 2, 1, 1}, 2);
+    a.observe(a.choose(), 100);
+    expect(cache.get({17, 30, 2, 1, 1}, 2).choose() == 1, "Vision auto same geometry history");
+    expect(cache.get({16, 32, 2, 1, 1}, 2).choose() == 0,
+           "Vision auto distinct geometry isolation");
+    for (std::size_t i = 0; i < 64; ++i) cache.get({i}, 2);
+    expect(cache.size() == 64, "Vision auto bounded cache");
+    expect(cache.get({17, 30, 2, 1, 1}, 2).choose() == 0, "Vision auto evicts old profiles");
+    bool rejected = false;
+    try {
+        small.observe(0, 0);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    expect(rejected, "Vision auto rejects invalid timing");
+    std::cout << "VISION_AUTO_TEST passed" << std::endl;
+}
+
+
 q36::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {
     q36::PreparedPromptData prompt;
     prompt.token_ids   = {10, 248056, 248056, 11};
@@ -774,6 +874,8 @@ int main() {
     test_round_layout();
     test_mtp_alignment();
     test_vision_control();
+    test_vision_parallel_plan();
+    test_vision_schedule_history();
     test_prefix_identity();
     test_rebuild_work_prompt_frontier_boundary();
     if (failures != 0) {

@@ -300,6 +300,17 @@ round, the prompt steps stop where each next round starts, and the answer equals
 three images encoded at once. `NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts and
 `NINFER_FLASH_NEXT_VISION_RESIDENCY=overlay` streams the tower. On two 24 GB GPUs the Vision tower
 does not fit beside every expert at the test's options; place the experts on the host there.
+`NINFER_FLASH_NEXT_VIDEO=/path/to/clip.mp4` runs a tensor-parallel video request with the
+streamed Vision tower and prefix reuse off. It cancels during prefill and injects a numerical
+fault after prefill. The next request after each must reproduce the original token IDs and
+log probabilities. To check the parallel route, set `NINFER_VISION_DP=verify` and use two
+matching GPUs with direct peer access. Check for `VISION_DP_VERIFY` and `VISION_DP_PLAN`
+in the log. Without these records the test covers only serial fallback. CTest fails
+if a comparison reports changed or nonfinite elements. When you run the binary
+directly, check both counts yourself. Verify mode forwards serial embeddings,
+so the recovery check alone cannot establish equality. A 10-second
+640×352 video at 8 FPS gives the planner several temporal groups.
+
 `NINFER_FLASH_NEXT_VISION_ONLY=1` compares the streamed Vision tower (`--vision-residency overlay`)
 with the resident one: the same greedy tokens and log probabilities for one image and for three
 whose merged tokens exceed `NINFER_FLASH_NEXT_VISION_MAX_MERGED` (default 640) together, so the
