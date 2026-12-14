@@ -328,6 +328,51 @@ and the drafter's expert ranking (`--draft-experts`) were counted on 1017; 1214 
 so they rank 1214's experts less well until they are counted for it. Jason Titus's loop adapter was
 trained on 1017's weights and is not meant for 1214.
 
+### Uncensored
+
+OpenUncensored's [DeepSeek-V4.1-Flash-1214-Uncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored)
+(revision `5933d3341d7258a4cd584a64cfb9fcd2816eca54`) is the release with 62 matrices edited to
+remove refusals: the attention output projection `attn.wo_b` of blocks 0 to 31 and the shared
+expert's down projection `ffn.shared_experts.w2` of blocks 10 to 39, each stored as the release
+stores it, FP8 E4M3 with an E8M0 scale for each 32 x 32 block. Its card reports 87 full answers to
+100 harmful requests with thinking off (88 with thinking on) where the release answers 0 (1), and
+MMLU 83.0% against the release's 83.7%. Its metadata names the MIT License; its text names an
+"Amazon Ergo Open-Weights License" in a `LICENSE.md` that the repository does not contain.
+
+The published Uncensored artifact is the IQ2_XXS build above with these matrices replaced.
+`--source edit` reads them from a safetensors file in the release's names, and the converter stores
+each as ggml Q8_0 rows of its decoded values (`quantize_row_q8_0_ref`) in place of Atomic Chat's
+Q5_K rows of the unedited matrix; every other tensor, the drafter, the tower and the table are the
+base artifact's. `fetch_tensors` reads the 62 matrices and their scales (1.7 GB) from the
+repository by HTTP ranges, without the other 296 GB of its shards:
+
+```bash
+python -m tools.convert.fetch_tensors OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored \
+  --revision 5933d3341d7258a4cd584a64cfb9fcd2816eca54 \
+  --match 'layers.[0-9].attn.wo_b.*' --match 'layers.[12][0-9].attn.wo_b.*' \
+  --match 'layers.3[01].attn.wo_b.*' --match 'layers.[123][0-9].ffn.shared_experts.w2.*' \
+  --out models/ds1214/uncensored-edit.safetensors
+python -m tools.convert --model models/ds1214/hf --recipe deepseek_v41_gguf \
+  --components text,dspark,vision \
+  --source gguf=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
+  --source engram=models/ds1214/atomic/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf \
+  --source edit=models/ds1214/uncensored-edit.safetensors \
+  --source dspark=models/ds1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf \
+  --source vision=models/ds1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf \
+  --name DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS \
+  --out models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --device cpu
+```
+
+The conversion took 10 minutes and 3.4 GB of memory on CPU threads. The 62 Q8_0 matrices differ
+from the edit's decoded values by 0.54-0.63% of each matrix's norm, and make the file 636 MB larger
+than the base artifact: 148,100,252,928 bytes. On one RTX 4090 with the 1214 table, greedy and
+thinking off, one coding prompt gave the same answer with the GPU copying every miss, the automatic
+CPU share, disk experts and DSpark drafts; decode ran at 23.2, 33.6 and 46.6 tok/s against the base
+artifact's 23.7, 34.3 and 41.1 on the same host (the two answers differ, and DSpark accepted 86% and
+75% of its drafts). The perplexity of the first 16 KB of wikitext is 1.8496, the base artifact's
+1.848. Of six requests the release tends to refuse, sent through `ninfer-serve`, the base artifact
+refused 4 and the Uncensored artifact none.
+
 ## Running
 
 To change the number of routed experts per token, see
@@ -341,8 +386,10 @@ and the table both read as
 [WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3).
 The [1214 release](#deepseek-v41-flash-1214), Atomic Chat's GSQ-RCO IQ2_XXS build with the
 release's drafter and vision tower, is published as
-[WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-v3)
-and its table as
+[WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-v3),
+its [Uncensored](#uncensored) build as
+[WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-v3),
+and the table both read as
 [WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-v3);
 each model reads only its own release's table. The commands below run it with its two paths.
 

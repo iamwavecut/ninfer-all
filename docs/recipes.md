@@ -370,6 +370,19 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-host.ini
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-disk.ini
 ```
 
+The [Uncensored build](deepseek-v41.md#uncensored), OpenUncensored's edit of the release over the
+same GGUF, reads the same table:
+
+```bash
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-v3 \
+  DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-v3 \
+  DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
+ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-host.ini
+# Less RAM:
+ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
+```
+
 ## Inkling 2 Mini
 
 Unsloth's UD-IQ4_XS GGUF with the release's vision tower, its DSpark drafter and incoai's DFlash2
