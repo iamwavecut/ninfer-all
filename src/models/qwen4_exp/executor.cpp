@@ -845,6 +845,10 @@ struct LayerState {
     std::uint32_t slot = 0;
     Tensor ssm, conv;          // Gated DeltaNet: the sequence's slot of the pool
     std::array<KvPlane, 4> kv; // sparse attention: K, V and a quantized KV's K and V scales
+    // With shared KV, the target index uses the very same page table.
+    // Incomplete blocks and the MTP index stay private.
+    bool paged_index = false;
+    void* index_base() const { return paged_index ? backing->pooled.p : pooled.p; }
     DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
@@ -3597,10 +3601,18 @@ struct Executor::Impl {
 
     // A sparse-attention layer's per-sequence state before its KV (allocate_attention_kv): the
     // indexer's pooled keys and tail.
-    void allocate_attention_state(LayerState& state, std::size_t rank) {
-        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
-        state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
-                                    (config.indexer_compress_ratio - 1) * 4);
+    void allocate_attention_state(LayerState& state, std::size_t rank, bool target = false,
+                                  std::uint32_t slot = 0) {
+        state.paged_index = target && options.image_blocks && options.sequences > 1;
+        if (!state.paged_index || slot == 0) {
+            const std::uint64_t rows = state.paged_index
+                ? std::uint64_t(options.sequences) * pages *
+                      (kPagedKVPageSize / config.indexer_compress_ratio)
+                : pooled_slots;
+            state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * rows * 4);
+        }
+        state.tail = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
+                                  (config.indexer_compress_ratio - 1) * 4);
         memory.ranks[rank].state_bytes += state.pooled.bytes + state.tail.bytes;
     }
 
@@ -3823,6 +3835,11 @@ struct Executor::Impl {
                        static_cast<std::int32_t>(count), table, static_cast<std::int32_t>(pages), heads);
     }
 
+    const std::int32_t* index_pages(const LayerState& state, const RankState& rank) const {
+        if (!state.paged_index) { return nullptr; }
+        return static_cast<const std::int32_t*>(rank.sequence_tables.p) + std::size_t(state.slot) * pages;
+    }
+
     // MTP's next cell writes at position - 1. Its page stays private even at an
     // aligned frontier because the next token can differ across readers.
     std::uint32_t immutable_kv(std::uint32_t position) const {
@@ -3851,6 +3868,12 @@ struct Executor::Impl {
             const auto part = [&](std::size_t r, const LayerState& state) {
                 if (!state.backing) { return; }
                 RankBinding bind(device, r);
+                if (state.paged_index) {
+                    auto* base = static_cast<std::byte*>(state.index_base());
+                    const auto size = state.backing->pooled.bytes / options.sequences / pages;
+                    CUDA_CHECK(cudaMemcpyAsync(base + to * size, base + from * size, size,
+                                               cudaMemcpyDeviceToDevice, ranks[r].stream));
+                }
                 for (const auto& plane : state.kv) {
                     if (!plane.p) { continue; }
                     auto* base = static_cast<std::byte*>(plane.p);
@@ -3950,7 +3973,7 @@ struct Executor::Impl {
                 state.ssm       = ranks[plan.rank].gdn->recurrent_slot(gdn_local[i], slot);
                 state.conv      = ranks[plan.rank].gdn->conv_slot(gdn_local[i], slot);
             }
-            if (plan.qsa) { allocate_attention_state(state, plan.rank); }
+            if (plan.qsa) { allocate_attention_state(state, plan.rank, true, s); }
             if (plan.ple) {
                 state.history = DeviceBuffer(width * (config.ple_conv_kernel_size - 1) *
                                              config.ngram.ngram_size * 4);
@@ -4939,7 +4962,9 @@ struct Executor::Impl {
                 for (const auto& [data, bytes] : recurrent_regions(state)) {
                     if (data != nullptr) { CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream)); }
                 }
-                if (state.pooled.p != nullptr) {
+                // Shared rows are written in full before scoring. Clearing the owner
+                // allocation here would also erase other sequences' live rows.
+                if (!state.paged_index && state.pooled.p != nullptr) {
                     CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.bytes, stream));
                 }
             });
@@ -6237,7 +6262,7 @@ struct Executor::Impl {
                                         cache, qo, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -6263,10 +6288,11 @@ struct Executor::Impl {
                                      block(in.first + std::uint32_t(n) - 1) + 1, s);
             }
             if (in.keep_tail) {
-                ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled, s);
+                ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled,
+                                      s, index_pages(state, rank));
             } else {
                 ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
-                                        s);
+                                        s, index_pages(state, rank));
             }
             return;
         }
@@ -6295,10 +6321,10 @@ struct Executor::Impl {
         const cudaStream_t indexing = rank.side_index ? rank.side.stream : s;
         if (in.keep_tail) {
             ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled,
-                                  indexing);
+                                  indexing, index_pages(state, rank));
         } else {
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
-                                    indexing);
+                                    indexing, index_pages(state, rank));
         }
         qsa_attend(a, state, rank, part, t, index, first, read,
                    (pooled_read || selective) ? &cache : nullptr, false, selective, rows);
@@ -6347,13 +6373,13 @@ struct Executor::Impl {
             ops::kv_cache_append(ko, v3, Tensor(positions, DType::I32, {n}), cache, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         const Tensor tail(in.tail, DType::FP32,
                           {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                         config.norm_unit_offset};
         ops::qsa_indexer_pool(index, Tensor(positions, DType::I32, {1}), iw, config.rms_norm_eps,
-                              options.rope_yarn, tail, pooled, s);
+                              options.rope_yarn, tail, pooled, s, index_pages(state, rank));
         const bool gated = qsa_side(a, 1, nullptr, true) != 0;
         hc_columns(n, [&](std::int32_t c, std::int32_t m) {
             const Part sub{.sequence = part.sequence,
@@ -6383,7 +6409,7 @@ struct Executor::Impl {
         const auto d         = static_cast<std::int32_t>(config.head_dim);
         const auto nq        = query_heads(a);
         Tensor qo(columns(p.qo, d * nq, part.column, 2), DType::BF16, {d, nq, n});
-        const Tensor pooled(state.pooled.p, DType::FP32,
+        const Tensor pooled(state.index_base(), DType::FP32,
                             {static_cast<std::int32_t>(config.indexer_head_dim),
                              static_cast<std::int32_t>(pooled_slots)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -6396,7 +6422,8 @@ struct Executor::Impl {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, options.rope_yarn,
                                     pooled, ws, selected, counts,
-                                    rank.side_index ? rank.side.stream : s, select_key_bytes);
+                                    rank.side_index ? rank.side.stream : s, select_key_bytes,
+                                    index_pages(state, rank));
         }
         // With the indexer on the side stream, the gate's plane is ready on the rank's own.
         const bool gate_here = std::exchange(rank.side_index, false);
@@ -11747,7 +11774,8 @@ struct Executor::Impl {
             for (const auto& [data, size] : recurrent_regions(state)) {
                 if (data != nullptr) { bytes.at(r) += size; }
             }
-            bytes.at(r) += state.pooled.bytes + state.map_memory.bytes;
+            bytes.at(r) += state.pooled.bytes / (state.paged_index ? options.sequences : 1U) +
+                           state.map_memory.bytes;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 bytes.at(r) += (stream_slots ? 0 : state.kv[i].bytes) + state.pool[i].bytes;
             }
@@ -11828,8 +11856,24 @@ struct Executor::Impl {
         }
         const std::uint32_t ratio = config.indexer_compress_ratio;
         const std::size_t key     = std::size_t(config.indexer_head_dim) * 4;
-        out.push_back({static_cast<std::byte*>(state.pooled.p) + key * (begin / ratio),
-                       key * (end / ratio - begin / ratio), rank});
+        auto* base = static_cast<std::byte*>(state.index_base());
+        const std::size_t first = begin / ratio;
+        const std::size_t past = end / ratio;
+        if (!state.paged_index) {
+            out.push_back({base + key * first, key * (past - first), rank});
+            return;
+        }
+        // Host offsets stay logical even for a run already resident on the device.
+        const std::size_t rows = kPagedKVPageSize / ratio;
+        const auto start = std::clamp(skip * rows, first, past);
+        if (start > first) { out.push_back({nullptr, key * (start - first), rank}); }
+        if (start < past) {
+            page_runs(state, start / rows, (past + rows - 1) / rows,
+                      [&](auto logical, auto physical, auto count) {
+                          const auto length = std::min(past - logical * rows, count * rows);
+                          out.push_back({base + key * physical * rows, length * key, rank});
+                      });
+        }
     }
 
     void dmtp_regions(const SequenceState& sequence, std::uint32_t begin, std::uint32_t end,
