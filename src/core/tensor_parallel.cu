@@ -316,6 +316,13 @@ __device__ __forceinline__ unsigned long long words_clock() {
     return now;
 }
 
+// The startup measurement's stand-in for the computation that produces a partial: one thread that
+// keeps its stream busy for `nanoseconds`.
+__global__ void busy_kernel(unsigned long long nanoseconds) {
+    const unsigned long long begun = words_clock();
+    while (words_clock() - begun < nanoseconds) {}
+}
+
 // The value of a word once it carries `epoch`.
 __device__ __forceinline__ std::uint32_t await_word(const unsigned long long* word,
                                                     std::uint32_t epoch,
@@ -1737,8 +1744,9 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
         if (stop != nullptr) { (void)cudaEventDestroy(stop); }
     };
     const std::size_t replica_bytes = slot_bytes_ / sizeof(float) * sizeof(__nv_bfloat16);
-    // Microseconds of one exchange of `bytes` on `route` with `partials`: the fastest of kTrials
-    // replays of `exchanges` exchanges.
+    // Microseconds of one exchange of `bytes` on `route` with `partials`: the median of kTrials
+    // replays of `exchanges` exchanges. The fastest replay favored a route whose time varies, words
+    // of 16 KiB on two host-staged RTX 5060 Ti (14.2 us at startup, 17.7-18.9 after).
     const auto time_route = [&](TensorParallelRoute route, std::size_t bytes, int exchanges,
                                 TensorParallelPartials partials) {
         const auto values  = static_cast<std::int64_t>(bytes / sizeof(float));
@@ -1754,6 +1762,11 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
             }
             for (int e = 0; e < exchanges; ++e) {
                 const auto slot = static_cast<std::size_t>(e) % kSlots;
+                for (std::size_t r = 0; r < n; ++r) {
+                    DeviceBinding rank_bind(ranks_[r].device);
+                    busy_kernel<<<1, 1, 0, streams[r]>>>(kMeasureComputeNs);
+                    check(cudaGetLastError(), "measurement computation");
+                }
                 for (std::size_t r = 0; r < n; ++r) {
                     publish_on(route, r, slot, bytes, replicas[r], streams[r],
                                TensorParallelSum::AddBf16, {}, partials);
@@ -1780,25 +1793,26 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
         const cudaError_t instantiated = cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
         (void)cudaGraphDestroy(graph);
         check(instantiated, "measurement instantiate");
-        float best = std::numeric_limits<float>::infinity();
+        std::array<float, kTrials> trials{};
         try {
             check(ninfer::launch_graph(executable, streams[0]), "measurement launch");
             check(ninfer::wait_for_stream(streams[0]), "measurement synchronize");
-            for (int trial = 0; trial < kTrials; ++trial) {
+            for (float& milliseconds : trials) {
                 check(cudaEventRecord(start, streams[0]), "measurement record");
                 check(ninfer::launch_graph(executable, streams[0]), "measurement launch");
                 check(cudaEventRecord(stop, streams[0]), "measurement record");
                 check(ninfer::wait_for_event(stop), "measurement synchronize");
-                float milliseconds = 0.0F;
                 check(cudaEventElapsedTime(&milliseconds, start, stop), "measurement elapsed");
-                best = std::min(best, milliseconds);
             }
         } catch (...) {
             (void)cudaGraphExecDestroy(executable);
             throw;
         }
         (void)cudaGraphExecDestroy(executable);
-        return 1000.0 * static_cast<double>(best) / exchanges;
+        // The median replay, less the computation, which takes the same time before every route.
+        std::nth_element(trials.begin(), trials.begin() + kTrials / 2, trials.end());
+        return std::max(0.0, 1000.0 * static_cast<double>(trials[kTrials / 2]) / exchanges -
+                                 static_cast<double>(kMeasureComputeNs) / 1000.0);
     };
 
     std::vector<double> microseconds;
