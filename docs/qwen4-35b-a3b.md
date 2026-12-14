@@ -408,10 +408,12 @@ refused for this family; video is not checked on this model). Tensor parallelism
 Row-scaled E4M3 experts also support host and disk placement. With `--ada-fp8` on
 a supported GPU, the cache holds the stored codes and BF16 row scales. Leave
 `--expert-dma-share` unset or set it to 1. The GPU computes all FP8 products.
-Without the A8 route, `--ada-fp8-fallback a16` (the default) expands the rows to
-BF16. The optional `int8` fallback requantizes the rows and can change the output.
-The disk cache stores the converted rows in this case, and the MTP experts stay
-on the GPU. GGUF models keep their existing disk placement.
+Blackwell runs the native route without the flag. On cards without the A8 route,
+`--ada-fp8-fallback a16` (the default) expands the rows to BF16. The optional
+`int8` fallback requantizes the rows and can change the output. Both fallbacks
+convert on cache misses. Each slot holds the stored and converted rows. Host
+placement pins the stored rows up to the host limit and reads the rest from disk.
+The MTP experts stay on the GPU with streamed FP8 text experts.
 
 The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight

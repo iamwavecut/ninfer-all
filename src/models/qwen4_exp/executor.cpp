@@ -607,22 +607,6 @@ ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bo
     return out;
 }
 
-// Whether the FP8 E4M3 A8 route is live: --ada-fp8 on ranks that can run it (sm_89 or Blackwell).
-// model.cpp refuses --ada-fp8 on a build without the sm_89 unit at load, so reaching planning with the
-// flag set means the unit is present; a rank that is neither sm_89 nor Blackwell demotes to A16 and
-// the fallback re-quantizes the FP8 experts (--ada-fp8-fallback: the default a16 is BF16, int8 is Q8).
-bool fp8_a8_route_active(const DeviceContext& device, std::size_t ranks, bool ada_fp8) {
-    if (!ada_fp8) { return false; }
-    for (std::size_t r = 0; r < ranks; ++r) {
-        const auto& rank = device.rank(r);
-        if (ops::device_tier(rank.device) != ops::DeviceTier::Blackwell &&
-            rank.compute_capability() != ops::kSm89ComputeCapability) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // A latent MoE's encoder or decoder: the groups [begin, end) of `groups` as one bank of their equal
 // runs of rows (all of them, or a tensor-parallel rank's), as a table of `groups` entries pointing
 // at the runs' first rows, the other groups' null (never read).
@@ -1933,8 +1917,7 @@ struct Executor::Impl {
                                         "host or disk experts");
         }
         // A CPU product with BF16 activations differs from the E4M3 GPU product.
-        // Disk streams also keep converted operands on the GPU. Host fallbacks
-        // use the ordinary BF16 or Q8 CPU path.
+        // Streamed conversions also keep their operands on the GPU.
         if (residency != ExpertResidency::Device &&
             options.hybrid_experts.dma_share.value_or(1.0F) < 1.0F &&
             std::any_of(layers.begin(), layers.end(), [](const LayerPlan& layer) {
@@ -2860,7 +2843,9 @@ struct Executor::Impl {
             // The fallback: with the FP8 A8 route not live, the stream dequantizes each expert (BF16
             // under the default --ada-fp8-fallback a16, Q8 group-32 under int8) and the located tables
             // hold those operands; the native kernel runs the matching route.
-            const bool dequant = !fp8_a8_route_active(device, device.size(), model.options().ada_fp8);
+            const auto& d = device.rank(rank);
+            const bool dequant = ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
+                !(model.options().ada_fp8 && d.compute_capability() == ops::kSm89ComputeCapability);
             const auto mode = model.options().ada_fp8_fallback;
             plan.moe.gate = make_located_fp8_table(lw.moe.located_gate, dequant, mode);
             plan.moe.up   = make_located_fp8_table(lw.moe.located_up, dequant, mode);

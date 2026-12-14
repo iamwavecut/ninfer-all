@@ -751,13 +751,15 @@ struct ExpertStream::Impl {
                 const ExpertLocation& location = layer.spec.experts[k][expert];
                 std::byte* target              = base + pool.offset[k];
                 if (location.pinned != nullptr) {
-                    if (location.scale_bytes != 0) {
-                        throw std::invalid_argument(
-                            "expert stream: a pinned expert cannot carry a separate scale plane");
-                    }
-                    // A host expert in the pinned block crosses the bus from there.
                     batch_copies.push_back(
                         {target, location.pinned, static_cast<std::size_t>(location.bytes)});
+                    if (location.scale_bytes != 0) {
+                        if (!location.pinned_scales) {
+                            throw std::invalid_argument("expert stream: missing pinned FP8 scales");
+                        }
+                        batch_copies.push_back({target + location.bytes, location.pinned_scales,
+                                                static_cast<std::size_t>(location.scale_bytes)});
+                    }
                 } else if (!windows.empty()) {
                     // Each run's cover in the rank's window, and its copy out of it. A row-scaled
                     // FP8 expert's scale plane follows its codes in the slot, read the same way.

@@ -17,6 +17,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/file_read_error.h"
+#include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_stream.h"
@@ -468,6 +469,9 @@ int run_fp8() {
                   static_cast<std::streamsize>(file_bytes.size()));
     }
     const std::vector<std::filesystem::path> paths = {path};
+    PinnedHostBuffer pinned(file_bytes.size());
+    std::memcpy(pinned.data(), file_bytes.data(), file_bytes.size());
+    const auto* host = static_cast<const std::byte*>(pinned.data());
     std::vector<std::vector<ExpertLocation>> locations(6);
     for (int l = 0; l < 2; ++l) {
         for (int k = 0; k < 3; ++k) {
@@ -482,6 +486,14 @@ int run_fp8() {
                 loc.format      = QType::FP8_E4M3FN_ROW_BF16;
                 loc.row_bytes   = row_bytes[l][k];
                 loc.rows        = std::int32_t(rows[l][k]);
+                // Mix a pinned expert with file reads in the same call. It has no
+                // file runs, so a missing scale copy cannot pass through a reread.
+                if (e == 3) {
+                    loc.pinned = host + code_off[l * 3 + k][e];
+                    loc.pinned_scales = host + scale_off[l * 3 + k][e];
+                    loc.runs = {};
+                    loc.scale_runs = {};
+                }
                 locations[l * 3 + k].push_back(loc);
             }
         }

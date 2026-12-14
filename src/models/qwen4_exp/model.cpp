@@ -689,8 +689,16 @@ void bind_latent_experts(Bindings& b, const TextConfig& c, const std::string& p,
 
 // `split` divides the routed experts over the ranks (expert parallelism; device residency only),
 // a latent MoE's by whole groups (latent_group_ends).
+bool fp8_text_experts(const artifact::Reader& reader) {
+    const auto& bindings = reader.directory().bindings;
+    const auto gate = bindings.find("text/layers/0/moe/experts/0/gate");
+    return gate != bindings.end() && !gate->second.parts.empty() &&
+           reader.geometry(gate->second.parts.front().object).format == QType::FP8_E4M3FN_ROW_BF16;
+}
+
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
-                    ExpertResidency residency, std::span<const double> split = {}) {
+                    ExpertResidency residency, std::span<const double> split = {},
+                    bool stream_fp8 = false) {
     const std::uint64_t h = c.hidden_size, w = c.moe_intermediate_size;
     const std::string m = p + "moe/", input = p + "ffn_input";
     MoeWeights out;
@@ -747,7 +755,7 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& p,
             const bool blocks = std::all_of(parts.begin(), parts.end(), [&](const auto& part) {
                 return is_gguf(reader.geometry(part.object).format);
             });
-            if (blocks) { return artifact::Residency::PinnedOrFiles; }
+            if (blocks || stream_fp8) { return artifact::Residency::PinnedOrFiles; }
             // Native banks are registered independently, so each layer's objects stay within
             // one registration. Windows keeps pageable banks and uses bounded copy staging.
 #if defined(__linux__)
@@ -1072,15 +1080,10 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
             return is_gguf(reader.geometry(part.object).format);
         });
     };
-    const std::string text_gate = "text/layers/0/moe/experts/0/gate";
-    if (residency == ExpertResidency::Disk) {
-        const auto gate = reader.directory().bindings.find(text_gate);
-        if (gate != reader.directory().bindings.end() && !gate->second.parts.empty() &&
-            reader.geometry(gate->second.parts.front().object).format == QType::FP8_E4M3FN_ROW_BF16) {
-            residency = ExpertResidency::Device;
-        }
+    if (residency == ExpertResidency::Disk && fp8_text_experts(reader)) {
+        residency = ExpertResidency::Device;
     }
-    if (residency != ExpertResidency::Device && in_blocks(text_gate) &&
+    if (residency != ExpertResidency::Device && in_blocks("text/layers/0/moe/experts/0/gate") &&
         !in_blocks(p + "moe/experts/0/gate")) {
         residency = ExpertResidency::Device;
     }
@@ -1447,6 +1450,8 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
     for (const MoeWeights* moe : blocks) {
         if (!settles(*moe)) { continue; }
         ++located;
+        // Located FP8 banks need the stream even when every row is pinned.
+        if (moe->located_gate.front().scale_bytes != 0) { held = false; }
         for (const auto* ids : {&moe->gate, &moe->up, &moe->down}) {
             for (const WeightId id : *ids) { held = held && !bound.at(id.index).view.parts.empty(); }
         }
@@ -1464,7 +1469,11 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
                     const auto& view = bound.at((*ids)[e].index).view;
                     if (!view.parts.empty()) {
                         auto& location = (*places)[e];
-                        location.pinned = static_cast<const std::byte*>(native_weight(view).qdata);
+                        const auto weight = native_weight(view);
+                        location.pinned = static_cast<const std::byte*>(weight.qdata);
+                        if (location.scale_bytes) {
+                            location.pinned_scales = static_cast<const std::byte*>(weight.scales);
+                        }
                         location.pinned_device = static_cast<const std::byte*>(
                             backing.pinned_device_alias(location.pinned, std::size_t(location.bytes)));
                         if (!location.pinned_device) {
@@ -1500,6 +1509,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (config.dense() && options.experts != ExpertResidency::Device) {
         throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
                                     "host and disk apply to MoE models");
+    }
+    // Keep host FP8 codes packed. If any stage needs a fallback, use the stream
+    // to convert cache misses instead of allocating every decoded expert on the GPU.
+    bool stream_fp8 = false;
+    if (options.experts == ExpertResidency::Host && fp8_text_experts(reader)) {
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            const auto& d = device.rank(rank);
+            if (ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
+                !(options.ada_fp8 && d.compute_capability() == ops::kSm89ComputeCapability)) {
+                stream_fp8 = true;
+                break;
+            }
+        }
     }
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {
@@ -1632,7 +1654,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                               ? bind_dense_share(b, config, p, shares[0], 0)
                               : bind_dense(b, config, p, config.intermediate_size);
         } else {
-            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split);
+            layer.moe = bind_moe(b, config, p, options.experts, options.tensor_split, stream_fp8);
             if (tensor_parallel) { bind_shared_run(b, config, p, shares[0], 0, layer.moe); }
         }
         if (ple_layer(i)) { layer.ple = bind_ple(b, config, p); }
@@ -1685,7 +1707,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     std::optional<MtpWeights> mtp_weights;
     if (mtp_config) {
-        mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
+        mtp_weights = bind_mtp(b, config, *mtp_config,
+                               stream_fp8 ? ExpertResidency::Device : options.experts, {});
         if (options.proposal) {
             mtp_weights->proposal =
                 bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
