@@ -1129,7 +1129,7 @@ Migel Tissera's [Tess-4.5-26B-A3B](https://huggingface.co/migtissera/Tess-4.5-26
 agentic-coding fine-tune of Inkling 2 Mini. Its
 [NVFP4 GGUF](https://huggingface.co/migtissera/Tess-4.5-26B-A3B-GGUF) converts like the other
 quantizations ([converting](#converting)). The
-[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-NVFP4-NInfer-v3) (17.7 GiB)
+[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-NVFP4-NInfer.all) (17.7 GiB)
 keeps that GGUF byte for byte, with incoai's DFlash2 drafter of the base model, ggml-org's Q8_0
 vision tower, as in the Inkling 2 Mini artifacts (Tess's BF16 tower equals the base's, and the
 Q8_0 matrices are its Q8_0 form), and the DSpark drafter re-quantized to IQ4_NL from the
@@ -1165,7 +1165,7 @@ repository's BF16 file (373 MB, 749 in BF16). On a rented RTX 3090 (350 W, PCIe 
 decensored version of Duckets'
 [Tess-4.5-26B-A3B-Prime](https://huggingface.co/Duckets/Tess-4.5-26B-A3B-Prime), which is Tess 4.5
 with nokeep's Prime LoRA merged. It follows harmful instructions and has no safety layer. The
-[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic-NVFP4-NInfer-v3)
+[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic-NVFP4-NInfer.all)
 (17.7 GiB) differs from the Tess 4.5 artifact only in the attention matrices and the expert banks;
 the vision tower, both drafters and every other weight are byte-identical. Layers 0-19 keep the
 checkpoint's NVFP4 experts, and layers 20-23 hold its MXFP8 experts as Q8_0. On an RTX 3090 Ti

@@ -250,7 +250,7 @@ model of another hidden width, vocabulary or layer count. A Qwen3.5-core model c
 with a [condensed vocabulary](weight-conversion.md#a-condensed-vocabulary) refuses DFlash, DFlash2
 and DSpine, whose drafters predict the official token ids, and drafts with MTP or context lookup. Tencent's drafter for Qwen3.8-27B is
 published converted as
-[Qwen3.8-27B-DSpine-b16-NInfer-v3](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3),
+[Qwen3.8-27B-DSpine-b16-NInfer.all](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer.all),
 and `python -m tools.convert --model CHECKPOINT --recipe dspine_q8 --out drafter.ninfer` converts
 another DSpine checkpoint (`dspine_bf16` keeps every weight in BF16). Every family takes a DSpine
 drafter: Qwen3.5-core models and Qwen3.8-Flash-Next with up to 15 drafts a round (its block of 16
@@ -695,9 +695,9 @@ and the first three where they take a loop adapter (`--loop-adapter`):
 
 ```bash
 # The repository's one .ninfer file.
-./build/apps/ninfer-serve WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3 --kv-dtype rk8v4
+./build/apps/ninfer-serve WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer.all --kv-dtype rk8v4
 # A named file, for a repository that holds several.
-./build/apps/ninfer WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3:Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer \
+./build/apps/ninfer WaveCut/Qwen3.8-27B-DSpine-b16-NInfer.all:Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer \
   --prompt "Hello"
 ```
 
@@ -707,7 +707,8 @@ is two names of letters, digits, `-`, `_` and `.`; a missing path that ends in `
 file.
 
 The program asks the Hub for the repository's `main` revision and runs the file from the Hub's cache,
-in the layout `hf download` writes: `HF_HUB_CACHE`, else `HF_HOME/hub`, else
+in the layout `hf download` writes (a renamed repository's old name reaches the new one through the
+Hub's redirect and keeps a cache folder of its own): `HF_HUB_CACHE`, else `HF_HOME/hub`, else
 `~/.cache/huggingface/hub`, so either tool uses what the other fetched. A file the cache lacks at that
 revision is downloaded first over 16 connections in 64 MiB pieces; an interrupted download resumes
 from the pieces it finished (the `.pieces` file beside the blob), and the finished file is checked

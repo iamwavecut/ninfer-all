@@ -694,7 +694,7 @@ summarization fell off there.
 
 ### DSpine on Qwen3.8-27B
 
-Tencent's DSpine drafter ([converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3),
+Tencent's DSpine drafter ([converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer.all),
 Q8) beside the official artifact on one RTX 5090 at its 575 W default: the CLI with a 16,384-token
 window and `bf16` KV, thinking off, one greedy request per configuration; decode tok/s, with the
 tokens a round in parentheses. The Python answer continues a 1,024-token Python prompt, the English
@@ -879,7 +879,7 @@ prefills the 261K prompt 2% faster and runs eight requests at once 6 to 7% faste
 
 ## Qwen3.8-27B GSQ-RCO IQ3_S
 
-The [3.5-bit GGUF release](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3),
+The [3.5-bit GGUF release](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer.all),
 10.9 GiB of weights.
 
 ### Server
@@ -927,7 +927,7 @@ WikiText-2 test, disjoint 2,048-token windows, BF16 KV: 7.071 ([GGUF](gguf.md#me
 
 ## Qwen3.8-27B MXFP8
 
-The [MXFP8 tune](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v3), 17 GiB: too
+The [MXFP8 tune](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer.all), 17 GiB: too
 large for 16 GB. On the TITAN RTX (engine, `rk8v4`) it prompts at 810 tok/s (512 tokens) and 832
 (2,048) and decodes at 30.9.
 
@@ -959,7 +959,7 @@ two cards, the RTX PRO 6000 and AIME 2025 are in [the guide's measurements](loop
 - **Two TITAN RTX as pipeline stages**: 146.6 tok/s, 146.2 with MTP 3 (2.70 tokens a round), CLI,
   a 144-token prompt and 128 tokens. The artifact does not fit one TITAN RTX beside the runtime.
 - **NVFP4 on an RTX 5090**: the
-  [NVFP4 artifact](https://huggingface.co/WaveCut/Qwen3.6-35B-A3B-NVFP4-NInfer-v3) starts in 17 s
+  [NVFP4 artifact](https://huggingface.co/WaveCut/Qwen3.6-35B-A3B-NVFP4-NInfer.all) starts in 17 s
   and leaves 7.4 GiB of the card free.
 
 ### Host experts on one RTX 4090
@@ -1221,7 +1221,7 @@ Every release on one A40, with each expert placement that fits it, with and with
 
 ## Gemma 4 26B-A4B
 
-Google's [QAT Q4_0 release](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3)
+Google's [QAT Q4_0 release](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer.all)
 with its MTP assistant, F16 KV (`bf16`) unless a row names another. The 26B and the dense 31B on
 eight cards from one release build, with and without the `cp.async` MMQ tiles, are in
 [GGUF models across cards](performance/gguf-cards-2026-11.md).
@@ -1472,7 +1472,7 @@ card, so a chunk copies nothing and the current build runs those prompts chunk b
 ## Flint
 
 Recursive's Flint from Unsloth's
-[UD-Q4_K_XL GGUF](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer-v3), F16 KV, one sequence.
+[UD-Q4_K_XL GGUF](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer.all), F16 KV, one sequence.
 
 ### Engine rates
 
@@ -1508,7 +1508,7 @@ short-chat requests of 256 tokens arrive together, EOS ignored; tok/s while all 
 ## DeepSeek-V4.1-Flash
 
 ISTA-DASLab's GSQ-RCO IQ1_M GGUF with its Engram table
-([artifact](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3)), BF16
+([artifact](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer.all)), BF16
 caches, one request, greedy, thinking off, the same prompt tokens in both engines. One rented host:
 an RTX 4090 (450 W, PCIe 4.0 x16), two 32-core AMD EPYC engineering samples and 409 GiB of RAM.
 NInfer: `ninfer-serve` with host experts, by default with CPU threads computing a share of each
@@ -1565,7 +1565,7 @@ That build ran prompts chunk by chunk. [Prompt spans](deepseek-v41.md#prompt-spa
 same type (EPYC 7K62), with the same decode rates.
 
 ISTA-DASLab's expert-pruned Coder build
-([artifact](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-v3)),
+([artifact](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer.all)),
 November 4, the sm_89 build of `379c0d999` on an RTX 4090 host with a 64-core EPYC 7B13 (a container
 of 61 CPUs): a 25-token code request answered with 256 tokens and a 7,775-token summary request
 ([the Coder build](deepseek-v41.md#coder-build)):
@@ -1613,7 +1613,7 @@ the tests and memory are in [the guide's measurements](looped-qwen.md#deepseek-v
 ## Inkling 2 Mini
 
 Thinking Machines' looped Inkling 2 Mini from Unsloth's [UD-IQ4_XS
-GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-v3), F16 KV, one sequence, at
+GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer.all), F16 KV, one sequence, at
 their default power limits, November 21, 2026: seventeen cards with the experts on the GPU and eight
 of 8 to 16 GB with them in pinned host memory.
 

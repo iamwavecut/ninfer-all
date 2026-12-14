@@ -46,7 +46,7 @@ both are done.
 
 ## The published adapter
 
-[WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3)
+[WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer.all](https://huggingface.co/WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer.all)
 holds the v3.1 adapter as an overlay, `Looped-Qwen3.8-27B-v3.1.2-adapter-ninfer-v3.ninfer` (251,566,080
 bytes, 0.23 GiB): every tensor FP32 as published, `passes: 3`, LoopCD omega 0.15 against the previous
 pass. `--loop-adapter` attaches it to any of these artifacts:
@@ -54,10 +54,10 @@ pass. `--loop-adapter` attaches it to any of these artifacts:
 | Base artifact | Weights | Its drafters, kept with the loop |
 |---|---|---|
 | [Official Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) | the official groupwise-int recipe (Q4/Q5) | Qwen3.8-27B's MTP head, z-lab's DFlash2, proposal head |
-| [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | ISTA-DASLab's GGUF blocks | ISTA-DASLab's Q6_K MTP head, z-lab's DFlash2, proposal head |
-| [Ternary Bonsai 2.5 27B PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3) | PrismML's PTQ1_0 blocks | PrismML's MTP head, proposal head |
-| [Ternary Bonsai 2.5 27B PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-v3) | PrismML's PQ2_0 as `t2_g128_fp16` | PrismML's MTP head, proposal head |
-| [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) | PrismML's PQ2_0 as `t2_g128_fp16` | ProCreations' MTP head and DFlash2, proposal head |
+| [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer.all) | ISTA-DASLab's GGUF blocks | ISTA-DASLab's Q6_K MTP head, z-lab's DFlash2, proposal head |
+| [Ternary Bonsai 2.5 27B PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer.all) | PrismML's PTQ1_0 blocks | PrismML's MTP head, proposal head |
+| [Ternary Bonsai 2.5 27B PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer.all) | PrismML's PQ2_0 as `t2_g128_fp16` | PrismML's MTP head, proposal head |
+| [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer.all) | PrismML's PQ2_0 as `t2_g128_fp16` | ProCreations' MTP head and DFlash2, proposal head |
 
 The overlay carries no MTP head: each base keeps its own, which accepts more drafts at `T = 3` than the
 release's calibrated head (`model-mtp.safetensors`, which reads the last layer's residual before the
@@ -131,7 +131,7 @@ LoopCD unless options say otherwise:
 | `--loop-cd-mode hidden` | LoopCD's form; an adapter refuses `logits` and `adaptive` ([LoopCD-Logits](#loopcd-logits)) | `hidden` |
 
 ```bash
-ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer-v3 \
+ninfer neroued/Qwen3.8-27B-NInfer --loop-adapter WaveCut/Looped-Qwen3.8-27B-Adapter-NInfer.all \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
@@ -515,7 +515,7 @@ one rounding. The release's `dflash_bridges` tensors are a training loss and are
 
 ### The published Flash-Next overlay
 
-[WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3)
+[WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer.all](https://huggingface.co/WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer.all)
 holds `ckpt_final` as an overlay, `Looped-Qwen3.8-Flash-Next-adapter-ninfer-v3.ninfer`
 (277,118,976 bytes, 0.26 GiB): every tensor FP32 as published, `passes: 2`, LoopCD off.
 `--loop-adapter` attaches it to the published Q2_0, IQ3_S, UD-IQ2_XS and UD-IQ3_XXS artifacts
@@ -552,10 +552,10 @@ smaller IQ4_NL table is for machines short of disk space
 ([which table to use](qwen3-8-flash-next.md#which-table-to-use)):
 
 ```bash
-hf download WaveCut/Edge0-ngram-table-FP8-NInfer-v3 Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
-ninfer WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-v3 \
+hf download WaveCut/Edge0-ngram-table-FP8-NInfer.all Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
+ninfer WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer.all \
   --ngram-table models/Edge0-ngram-table-FP8-ninfer-v3.ninfer \
-  --loop-adapter WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer-v3 --expert-residency host \
+  --loop-adapter WaveCut/Looped-Qwen3.8-Flash-Next-Adapter-NInfer.all --expert-residency host \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
@@ -715,7 +715,7 @@ converts with it and runs it as the Flash-Next adapter's updates run
 
 ### The published A3B overlay
 
-[WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3)
+[WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer.all](https://huggingface.co/WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer.all)
 holds `ckpt_best` as an overlay, `Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer` (51,261,440 bytes,
 0.05 GiB): the entry's and the mixers' 46 tensors, FP32 as published, `passes: 3`, LoopCD off.
 `--loop-adapter` attaches it to the published UD-IQ1_S, UD-IQ4_XS, UD-Q4_K_M and Q8_0 artifacts
@@ -745,11 +745,11 @@ LoopCD, and `--loop-cd-ref` is `first` unless set. The smaller Q8_0 and IQ4_NL t
 short of disk space ([which table to use](qwen3-8-flash-next.md#which-table-to-use)):
 
 ```bash
-hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3 \
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer.all \
   Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
-ninfer WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-v3 \
+ninfer WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer.all \
   --ngram-table models/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer \
-  --loop-adapter WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer-v3 --expert-residency host \
+  --loop-adapter WaveCut/Looped-Qwen4-35B-A3B-Adapter-NInfer.all --expert-residency host \
   --prompt "Find the sum of all integer bases b > 9 for which 17_b is a divisor of 97_b."
 ```
 
@@ -953,7 +953,7 @@ streams.
 
 ### The published DeepSeek-V4.1 overlays
 
-[WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3)
+[WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer.all](https://huggingface.co/WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer.all)
 holds two checkpoints as overlays, every tensor FP32 as published (141,725,696 bytes, 0.13 GiB
 each):
 
@@ -1000,9 +1000,9 @@ on (`--loop-cd-omega auto`), as the release runs its 1.75-bit recipe; a request 
 runs without LoopCD, as Sushi's does:
 
 ```bash
-M=WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3
-A=WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer-v3
-hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3 \
+M=WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer.all
+A=WaveCut/Looped-DeepSeek-V4.1-Flash-Adapter-NInfer.all
+hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer.all \
   DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 ninfer $M --ngram-table models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --expert-residency host \
   --loop-adapter $A:Looped-DeepSeek-V4.1-Flash-r5a-000250-adapter-ninfer-v3.ninfer \
