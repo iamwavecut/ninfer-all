@@ -390,7 +390,8 @@ keeps its state when its request ends and a checkpoint of its sliding-window rin
 prompt's last user turn closes; what a sequence holds before another request takes it, and its
 state at the end of the prompt's shared prefixes (the leading system messages and tool
 declarations, a declared cache boundary), go to images in pinned host memory within
-`--host-cache-mib`. Every visit's state belongs to the image: its rings, its full-attention rows and
+`--host-cache-mib`. Before its first chunk, a prompt can resume from a longer prefix another
+request has just stored. Every visit's state belongs to the image: its rings, its full-attention rows and
 its convolution histories. A prompt resumes only where a state was kept, not at an arbitrary common
 prefix, except on its sequence: a next prompt that departs from what the sequence read after its
 last prompt (a reply the template renders otherwise) resumes where it departs, the sequence taken

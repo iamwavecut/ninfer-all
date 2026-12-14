@@ -110,3 +110,6 @@ set_tests_properties(ninfer_qwen4_exp_expert_stream_test PROPERTIES SKIP_RETURN_
 ninfer_add_test(ninfer_qwen4_exp_streamed_kv_policy_test
   STANDALONE SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_streamed_kv_policy.cpp"
   LIBRARIES ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_qwen4_exp_kv_pages_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_pages.cpp")

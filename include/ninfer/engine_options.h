@@ -70,6 +70,7 @@ struct SpeculativeOptions {
     // memory); 0 keeps every expert on the device. Unset: 64 with the STQ drafter and host or disk
     // experts, otherwise every expert.
     std::optional<std::uint32_t> draft_experts;
+    // --spec dmtp: the Qwen4-35B-A3B drafter (recipe dmtp_bf16).
     // --spec dspine: the DSpine drafter artifact (tools/convert, recipe dspine_q8 or dspine_bf16),
     // trained for the model's hidden width, vocabulary and layers. Empty otherwise.
     std::string draft_model;
@@ -647,7 +648,7 @@ struct EngineOptions {
     bool gumbel_sampling = false;
     // Admit waiting requests to free lanes while other requests prefill, instead of holding
     // admission until the staged prefill finishes.
-    bool concurrent_prefill = false;
+    bool concurrent_prefill = true;
     // A broken internal invariant (std::logic_error) in the worker fails the active and
     // materializing requests and keeps serving the queue, as an out-of-memory failure does, instead
     // of failing the Engine. Eight consecutive recoveries without a completed unit still fail it.

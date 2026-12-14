@@ -66,6 +66,10 @@ host 内存中的 image、磁盘层、prefix cache 文件和长消息内的 chec
 `take_image_floor`：image 以整块（1024 个位置）的只追加缓存开头，同一序列状态的后续 image 共用这些
 host 页，共用依据状态的来源（`ContextImageStore::Lineage`），从不依据相同的 token；会话 slot 的保存、恢复与
 清除在 `runtime/engine/session_slots.h`，由 worker 在两步之间执行。
+同一分支上的多个 image 共用一次引用。淘汰时优先保留近期分支多、恢复命中多的前缀，按缓存负载衰减。
+Flash-Next 与 Qwen4 的活跃序列还可以共用同一 image 对应的完整 KV 页（每页 64 个位置）。
+`models/qwen4_exp/kv_pages.h` 维护各序列的逻辑到物理页映射。image 只存进程内弱引用，
+不会延长物理页寿命。回退到共用页内部时先复制该页。MTP 下一次要写的位置和各序列递归状态独立。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定
@@ -406,9 +410,9 @@ Scheduler 保证：
   `prefill_chunk` 时并入同一次 pass（`Program::prefill_batch`），随后各 lane 按 lane 顺序各自
   完成 prefill step。分支读取（`Engine::submit_branches`）的 step 总以这种 pass 运行，但 pass
   只含它自己的 segment（前缀的最后一段与分支块），不并入其它 lane，因此它的答案不取决于同时
-  运行的其它请求。lane 在其 staged prefill 完成、settle 或 cancel 时从集合中清除。默认情况下
-  staged prefill 期间不进行 admission，除非每个 staged prefill 都只剩可共享的最后一段：此时新
-  request 被接纳并可加入同一次 pass。启用 `concurrent_prefill`（`--concurrent-prefill`）后，由于
+  运行的其它请求。lane 在其 staged prefill 完成、settle 或 cancel 时从集合中清除。默认启用
+  `concurrent_prefill`（`--concurrent-prefill`）。用 `--no-concurrent-prefill` 关闭后，staged
+  prefill 期间不进行 admission，除非每个 staged prefill 都只剩可共享的最后一段。启用时，由于
   prefill 不持有 resource transaction，admission 可以在其它 request prefill 期间进行（仍受 open
   global topology transition 与 decode 连续性的门控），多个 request 可以同时处于 staged-prefill
   状态。admission 门打开时，一个 boundary 接纳所有能立即进入空闲 lane 的等待 request，使同时

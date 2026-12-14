@@ -45,6 +45,24 @@ drafts with the tokens committed per verify round in brackets.
 | Tesla V100-SXM2-32GB | 32 GB | `70` | 300 W | [32 GB follow-up](performance/tesla-v100-2026-10.md#follow-up-on-the-32-gb-and-16-gb-cards-15-16-october) |
 | Tesla V100-FHHL-16GB | 16 GB | `70` | 150 W | [Bonsai 2.5](performance/bonsai-2-5-2026-11.md) |
 
+## Weight loading
+
+For a contiguous run of device weights larger than 64 MiB, the loader can read ahead
+into up to four existing pinned buffers. It still uploads in file order. The benefit
+depends on how many reads the storage can serve at once.
+
+On one Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
+35.8 GiB for Qwen4-35B-A3B Q8_0 with an external IQ4_NL table. With sequential
+reads, the weight phase took 8.1–9.3 s. With read-ahead it took 5.8–6.1 s.
+Time from launch to server readiness averaged 15.64 → 12.88 s over four pairs
+in opposite orders (ABBA then BAAB, 10.2–20.3% less time per pair). The first two
+pairs used a prototype. The other two used the current loader (15.45 → 13.07 s).
+
+All 72 paired greedy responses matched with two MTP drafts, INT8 KV and one
+client. Device memory after each run was 38,742 MiB. Output rates including
+prompt time moved in both directions (313.04–313.95 → 313.10–313.76 tokens/s).
+The measurement covers one storage system and does not establish a generation speedup.
+
 ## Largest context
 
 The largest `--max-context` (= `--kv-capacity`, one request) the server starts with, bisected in

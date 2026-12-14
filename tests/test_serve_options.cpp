@@ -236,7 +236,12 @@ int main() {
                           "server did not preserve --spec dspark --draft-min-p");
     }
     {
-        // A DSpine drafter: the artifact --draft-model names beside --spec dspine, nowhere else.
+        const auto dmtp = parse({"ninfer-serve", "model.ninfer", "--draft-model", "d.ninfer",
+                                 "--spec", "dmtp"}).speculative;
+        failures += check(dmtp.backend == ninfer::SpeculativeBackend::DMtp &&
+                              dmtp.draft_tokens == 7 && dmtp.draft_model == "d.ninfer" &&
+                              dmtp.ngram_draft_tokens == 0,
+                          "DMTP must propose one MTP token and six masked tokens by default");
         const auto spine = parse({"ninfer-serve", "model.ninfer", "--spec", "dspine",
                                   "--draft-model", "drafter.ninfer", "--draft-tokens", "7",
                                   "--draft-min-p", "0.3"}).speculative;
@@ -245,6 +250,9 @@ int main() {
                               spine.draft_min_p == 0.3F && spine.ngram_draft_tokens == 0,
                           "server did not preserve --spec dspine");
         for (const auto& args : std::vector<std::vector<std::string>>{
+                 {"--spec", "dmtp"},
+                 {"--spec", "dmtp", "--draft-model", "d.ninfer", "--draft-tokens", "1"},
+                 {"--spec", "dmtp", "--draft-model", "d.ninfer", "--draft-tokens", "8"},
                  {"--spec", "dspine", "--draft-tokens", "7"},
                  {"--spec", "dspine", "--draft-model", "d.ninfer"},
                  {"--spec", "dspine", "--draft-model", "d.ninfer", "--draft-tokens", "16"},
@@ -2093,10 +2101,16 @@ int main() {
         } catch (const std::invalid_argument&) { cpu_without_vision_rejected = true; }
         failures += check(cpu_without_vision_rejected,
                           "--vision-residency cpu without --vision was accepted");
-        failures += check(parse({"ninfer-serve", "model.ninfer", "--concurrent-prefill"})
+        failures += check(ninfer::EngineOptions{}.concurrent_prefill &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer"}))
                                   .concurrent_prefill &&
-                              !parse({"ninfer-serve", "model.ninfer"}).concurrent_prefill,
-                          "--concurrent-prefill was not an off-by-default switch");
+                              !make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                         "--no-concurrent-prefill"}))
+                                   .concurrent_prefill &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                        "--concurrent-prefill"}))
+                                  .concurrent_prefill,
+                          "concurrent prefill must default to on and respect both switches");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--recover-invariant-failures"})
                                   .recover_invariant_failures &&
                               !parse({"ninfer-serve", "model.ninfer"}).recover_invariant_failures,

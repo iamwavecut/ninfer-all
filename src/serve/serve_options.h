@@ -241,7 +241,7 @@ struct ServeOptions {
     // --banned-script (repeatable): the scripts whose letters the reply to a request that names
     // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
     std::vector<std::string> banned_scripts;
-    bool concurrent_prefill = false; // admit to free lanes while other requests prefill
+    bool concurrent_prefill = true; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema

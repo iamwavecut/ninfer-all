@@ -91,8 +91,8 @@ void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor&
 // Writes each query's selected blocks in increasing order into `selected` I32 [512, tokens] and
 // their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. Each
 // query's block scores take four bytes a block of the workspace; a call whose scores would take
-// more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256)
-// within it, with the same selections.
+// more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256,
+// except the remainder). The spans keep the whole call's scoring route and exact selections.
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,

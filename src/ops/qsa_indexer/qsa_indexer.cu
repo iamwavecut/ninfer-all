@@ -1051,52 +1051,20 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         }
         return layout.peak_bytes(1);
     };
-    // A split call or a last span of fewer queries may need more than `span`.
+    // A separate call of fewer queries may select split and need more than `span`.
     return std::max(layout_bytes(span), layout_bytes(std::min(span, kTileMinTokens - 1)));
 }
 
-void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
-                        const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+namespace {
+
+void launch_select_span(const Tensor& projection, const int* first,
+                        const QsaIndexerWeights& weights, float eps, const QsaRope& rope,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes) {
-    require_projection(projection);
-    const int* first = require_position(first_position);
-    require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
-    require(eps > 0.0f, "eps must be positive");
-    require_pooled(pooled);
-    const QsaRope rope = make_rope(yarn);
+                        Tensor& counts, cudaStream_t stream, ScoreRoute route, bool split) {
     const std::int32_t tokens = projection.ne[1];
-    require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
-                selected.ne[0] == kTopBlocks && selected.ne[1] == tokens,
-            "selected must be contiguous I32 [512, tokens]");
-    require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
-                counts.ne[0] == tokens,
-            "counts must be contiguous I32 [tokens]");
     const std::int32_t capacity = pooled.ne[1];
-    // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
-    require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
-    auto scope                  = workspace.scope();
-    const std::int32_t span     = select_span(tokens, capacity, key_bytes);
-    if (span < tokens) {
-        Tensor position = workspace.alloc(DType::I32, {1});
-        for (std::int32_t begin = 0; begin < tokens; begin += span) {
-            const std::int32_t count = std::min(span, tokens - begin);
-            qsa_span_position_kernel<<<1, 1, 0, stream>>>(first, begin,
-                                                          static_cast<int*>(position.data));
-            CUDA_CHECK(cudaGetLastError());
-            const Tensor span_projection(static_cast<__nv_bfloat16*>(projection.data) +
-                                             std::size_t(begin) * kProjection,
-                                         DType::BF16, {kProjection, count});
-            Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
-                                 DType::I32, {kTopBlocks, count});
-            Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
-            qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
-                               span_selected, span_counts, stream, key_bytes);
-        }
-        return;
-    }
-    Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
-    const bool split            = split_selection(tokens, capacity);
+    auto scope = workspace.scope();
+    Tensor keys = workspace.alloc(DType::I32, {capacity, tokens});
     Tensor candidates, candidate_keys, done;
     if (split) {
         candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
@@ -1105,7 +1073,6 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
         done = workspace.alloc(DType::I32, {tokens});
     }
     if (capacity > kTopBlocks) {
-        const ScoreRoute route = score_route(tokens, capacity);
         if (route == ScoreRoute::Scalar) {
             // Enough CTAs for the plan at any position: the full capacity's, or twice the SMs,
             // which a plan short of its largest queries times passes stays under.
@@ -1162,6 +1129,58 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                          static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
+                        const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                        const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes) {
+    require_projection(projection);
+    const int* first = require_position(first_position);
+    require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
+    require(eps > 0.0f, "eps must be positive");
+    require_pooled(pooled);
+    const QsaRope rope = make_rope(yarn);
+    const std::int32_t tokens = projection.ne[1];
+    require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
+                selected.ne[0] == kTopBlocks && selected.ne[1] == tokens,
+            "selected must be contiguous I32 [512, tokens]");
+    require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
+                counts.ne[0] == tokens,
+            "counts must be contiguous I32 [tokens]");
+    const std::int32_t capacity = pooled.ne[1];
+    // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
+    require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
+    // Use the original width for dispatch: the remainder must not change how scores round.
+    const ScoreRoute route = capacity > kTopBlocks ? score_route(tokens, capacity)
+                                                   : ScoreRoute::Scalar;
+    const bool split = split_selection(tokens, capacity);
+    const std::int32_t span = select_span(tokens, capacity, key_bytes);
+    if (span == tokens) {
+        launch_select_span(projection, first, weights, eps, rope, pooled, workspace, selected,
+                           counts, stream, route, split);
+        return;
+    }
+    auto scope = workspace.scope();
+    auto* position = static_cast<int*>(workspace.alloc(DType::I32, {1}).data);
+    for (std::int32_t begin = 0; begin < tokens;) {
+        const std::int32_t count = std::min(span, tokens - begin);
+        if (begin != 0) {
+            qsa_span_position_kernel<<<1, 1, 0, stream>>>(first, begin, position);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        const Tensor span_projection(static_cast<__nv_bfloat16*>(projection.data) +
+                                         std::size_t(begin) * kProjection,
+                                     DType::BF16, {kProjection, count});
+        Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
+                             DType::I32, {kTopBlocks, count});
+        Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
+        launch_select_span(span_projection, begin == 0 ? first : position, weights, eps, rope,
+                           pooled, workspace, span_selected, span_counts, stream, route, split);
+        begin += count;
+    }
 }
 
 } // namespace ninfer::ops

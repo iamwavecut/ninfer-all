@@ -1690,6 +1690,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         }
         break;
     }
+    case SpeculativeBackend::DMtp:
+        throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("--spec dspark drafts for DeepSeek-V4.1 only");
     }

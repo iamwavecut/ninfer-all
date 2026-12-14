@@ -49,6 +49,7 @@ from .hy4_flash import build_model as build_hy4_flash
 from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
 from .dspine import is_dspine
+from .dmtp import build_model as build_dmtp, is_dmtp
 from .ternary import RECIPES as TERNARY_RECIPES
 
 
@@ -300,17 +301,21 @@ def main(argv=None):
             raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a DeepSeek-V4.1 "
                              "loop adapter overlay's defaults; a Qwen adapter's come from its "
                              "metadata")
-        if is_dspine(base.config):
+        if is_dmtp(base.config) or is_dspine(base.config):
+            dmtp = is_dmtp(base.config)
+            component = "dmtp" if dmtp else "dspine"
             if (paths or overrides or args.layers or args.proposal
-                    or (args.components or "dspine") != "dspine"):
-                raise ValueError("a DSpine drafter converts alone into its own artifact: "
-                                 "--model DRAFTER --recipe dspine_q8 (or dspine_bf16); the "
-                                 "engine takes it with --draft-model")
-            model = build_dspine(base)
+                    or (args.components or component) != component):
+                raise ValueError(f"The {component} drafter converts alone with --model DRAFTER "
+                                 f"--recipe {component}_bf16. Load it with --draft-model")
+            if dmtp and (args.recipe != "dmtp_bf16" or args.override):
+                raise ValueError("DMTP requires --recipe dmtp_bf16 without overrides")
+            model = build_dmtp(base) if dmtp else build_dspine(base)
             recipe = Recipe(model)
-            _function(args.recipe)(model, recipe, {"base": base})
-            if args.override:
-                _function(args.override)(model, recipe, {"base": base})
+            if not dmtp:
+                _function(args.recipe)(model, recipe, {"base": base})
+                if args.override:
+                    _function(args.override)(model, recipe, {"base": base})
             report = convert(
                 model, recipe, args.out, name=args.name,
                 provenance={"converter": "ninfer-v3", "recipe": args.recipe,

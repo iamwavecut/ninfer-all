@@ -433,6 +433,10 @@ public:
         const std::uint64_t per_set = ways * (std::uint64_t(row_bytes) + sizeof(std::uint64_t)) + 1;
         sets_ = std::min(budget / per_set, (rows - 1) / ways + 1);
         if (sets_ == 0) { return; }
+        // On tables with 32-bit row keys, use the other half of the tag to assign payloads
+        // consecutively. Reuse an evicted row's payload. Sparse writes then touch only the
+        // index at random and fault one page for many payloads.
+        if (rows <= UINT32_MAX) { key_mask_ = UINT32_MAX; }
         // Sparse row admission should not fault a 2 MiB page for one short row.
         memory_ = std::make_unique<Memory>(sets_ * per_set, false);
         tags_ = reinterpret_cast<std::uint64_t*>(memory_->data());
@@ -449,7 +453,7 @@ public:
         if (sets_ == 0) { return false; }
         const std::uint64_t first = set(row) * 4;
         for (std::uint64_t i = 0; i < 4; ++i) {
-            if (tags_[first + i] == row + 1) { return true; }
+            if ((tags_[first + i] & key_mask_) == row + 1) { return true; }
         }
         return false;
     }
@@ -459,9 +463,10 @@ public:
         const std::uint64_t group = set(row);
         for (unsigned i = 0; i < 4; ++i) {
             const std::uint64_t slot = group * 4 + i;
-            if (tags_[slot] != row + 1) { continue; }
+            if ((tags_[slot] & key_mask_) != row + 1) { continue; }
             clocks_[group] |= static_cast<std::uint8_t>(1U << i);
-            std::memcpy(out, payload_ + slot * row_bytes_, row_bytes_);
+            const auto index = key_mask_ == UINT32_MAX ? tags_[slot] >> 32 : slot;
+            std::memcpy(out, payload_ + index * row_bytes_, row_bytes_);
             return true;
         }
         return false;
@@ -472,7 +477,7 @@ public:
         const std::uint64_t group = set(row);
         auto& clock = clocks_[group];
         for (unsigned i = 0; i < 4; ++i) {
-            if (tags_[group * 4 + i] == row + 1) {
+            if ((tags_[group * 4 + i] & key_mask_) == row + 1) {
                 clock |= static_cast<std::uint8_t>(1U << i);
                 return;
             }
@@ -483,9 +488,16 @@ public:
             hand = (hand + 1) & 3U;
         }
         const std::uint64_t slot = group * 4 + hand;
-        size_ += tags_[slot] == kEmpty;
-        std::memcpy(payload_ + slot * row_bytes_, data, row_bytes_);
-        tags_[slot] = row + 1;
+        const bool empty = tags_[slot] == kEmpty;
+        std::uint64_t index = slot;
+        std::uint64_t tag = row + 1;
+        if (key_mask_ == UINT32_MAX) {
+            index = empty ? size_ : tags_[slot] >> 32;
+            tag |= index << 32;
+        }
+        size_ += empty;
+        std::memcpy(payload_ + index * row_bytes_, data, row_bytes_);
+        tags_[slot] = tag;
         clock = static_cast<std::uint8_t>((clock & 15U) | (1U << hand) | (((hand + 1) & 3U) << 4U));
     }
 
@@ -498,6 +510,7 @@ private:
         return (row ^ (row >> 31U)) % sets_;
     }
     static constexpr std::uint64_t kEmpty = 0;
+    std::uint64_t key_mask_ = UINT64_MAX;
     std::uint64_t sets_ = 0, size_ = 0;
     std::uint32_t row_bytes_;
     std::unique_ptr<Memory> memory_;
