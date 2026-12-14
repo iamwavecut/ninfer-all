@@ -245,7 +245,10 @@ revision `ba936ab8c9ed1702ff31a9425c25d002c1fb5de1`): ISTA-DASLab's 1017 RCO all
 (60 tensors), IQ2_XXS (42) and IQ2_XS (18), attention Q8_0 and Q5_K. Atomic Chat measured with
 llama.cpp a mean KL divergence of 0.214 from the release and 85.2% top-1 agreement on text, 0.140 and
 90.3% on code. Its later revisions keep this build's six text shards byte for byte in the
-`IQ2_XXS-Engram-Q3_K` folder, beside a Q3_K table. The third shard of revision `ba936ab8` holds the
+`IQ2_XXS-Engram-Q3_K` folder, beside a Q3_K table. Atomic Chat's Uncensored GSQ-RCO repository
+([revision `22535644`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/22535644a6d95bb92375ec23bee81d73c23f25ee))
+holds the same files byte for byte, its IQ1_M and Q2_K-Fast folders too: the release's weights,
+without an uncensoring edit. The third shard of revision `ba936ab8` holds the
 IQ4_NL table, whose rows are byte for byte the 1214 table artifact's. The other components come
 from the release:
 
