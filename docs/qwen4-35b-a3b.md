@@ -397,7 +397,7 @@ go through the artifact's proposal head when it stores one, beside the rare toke
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
-(`--expert-residency disk`), the CPU share of a decode call's misses (`--expert-dma-share`), MTP
+(`--expert-residency disk`), a CPU share of misses for host experts (`--expert-dma-share`), MTP
 drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
 Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
@@ -1257,6 +1257,87 @@ tokens a round with host experts (two with device experts), gained 31%, 11% and 
 tokens after the same prompt and kept different numbers of tokens a round. On every card each run
 with drafts wrote the tokens of the same run without them, and host experts wrote the tokens of
 device experts at 65,130.
+
+### Long prompts with disk experts
+
+If a prompt needs two passes over the expert weights, try `--prefill-chunk 2048`.
+Check the span size in the engine's startup line. With a single request, the larger
+chunk can put the entire prompt in one span. The engine can then process all its
+chunks at each layer before it reads the next layer's experts.
+
+For example, the Q8_0 artifact has 31.875 GiB of routed experts in its text layers.
+This Linux host had 31.26 GiB of RAM and a 21.22 GiB container limit. A single
+RTX 3090 (350 W limit, 420 W stock), a Ryzen 5 3600 and a Lexar NM710 NVMe drive
+ran the CUDA 12.9 build of 2026-12-13.5 with the IQ4_NL table on disk.
+These measurements used CLOCK without the frequency policy below.
+The settings were `--expert-residency disk --expert-direct off --expert-dma-share 1`,
+`--max-context 32768 --kv-dtype int8 --spec none --no-prefix-reuse`.
+Each cache size ran the same 18,432-token prompt and eight greedy output tokens
+with chunks of 1,024, 2,048, 2,048 and 1,024 tokens, each in a fresh server.
+All eight answers had the same token IDs.
+
+| Expert cache, MiB | Chunk | Span | Request time, s | Mean reads, GiB | Decode, tok/s | GPU used, MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096 | 1024 | 16384 | 35.03 / 34.97 | 52.65 | 4.04 | 9336 |
+| 4096 | 2048 | 32768 | 20.56 / 20.81 | 27.54 | 3.92 | 10110 |
+| auto | 1024 | 16384 | 33.97 / 33.62 | 51.21 | 5.80 | 23762 |
+| auto | 2048 | 32768 | 19.86 / 19.76 | 27.05 | 5.91 | 23760 |
+
+Reads are the change in the server process's `read_bytes` during the request,
+including the table. The test requested eviction of both files from the OS page
+cache before each launch. GPU use was sampled after each request. The larger chunk
+used 774 MiB more with the fixed cache and slowed decode in both runs. With
+`auto`, the engine reduced the expert cache from 18,518 to 17,743 MiB.
+The gain came from prompt processing. A prompt that already fits in one span
+cannot save a pass this way. This test covers one input and one KV format.
+
+### Disk expert reuse
+
+With an automatic expert cache and `--expert-direct off`, the RTX 3090 profile can
+[reuse slots from the preceding layer](device-profiles.md#disk-expert-reuse-on-qwen4-35b-a3b)
+before the CLOCK sweep for 2,048-token chunks. Other chunk sizes keep CLOCK.
+For wide prompts the engine builds the list of experts in a single
+array of marks. With 256 experts, a 1,024-token chunk uses 1 KiB for the list instead of
+32 KiB. The engine keeps the stored weights and visits the experts in the same order.
+
+On Linux with CUDA 12.9.1, an RTX 3090 at 300 W (350 W stock), a Ryzen 9 5950X,
+23 GiB of RAM available to the container and a Samsung 990 PRO NVMe drive, each
+server ran three greedy requests in order. The counts below are input and output tokens.
+The Q8_0 artifact and separate table were on disk. The settings were
+`--expert-residency disk --expert-direct off --expert-cache-mib auto --expert-dma-share auto`,
+`--max-context 32768 --max-concurrency 1 --kv-dtype int8 --spec none --no-prefix-reuse`.
+The disk path in this test computed all expert products on the GPU, including those
+missing from the device cache. These runs did not measure a CPU share.
+The host requested eviction of both files from the OS page cache before each server start.
+The expert cache held its contents between requests within a process.
+The 1,024-token rows show an experimental setting outside the built-in profile.
+
+| Chunk | 18,432 + 16, s | 512 + 48, s | 28,672 + 16, s | Total, s | Reads, GiB | Decode, tok/s | Peak GPU sample, MiB |
+|---|---|---|---|---|---|---|---|
+| 1024 | 22.45 → 14.76 | 7.61 → 4.06 | 21.82 → 15.68 | 51.89 → 34.50 | 103.82 → 48.05 | 21.87 → 28.18 | 23758 → 23758 |
+| 2048 | 14.14 → 12.53 | 7.04 → 4.36 | 14.77 → 13.07 | 35.95 → 29.95 | 59.22 → 44.69 | 18.15 → 24.46 | 23760 → 23760 |
+
+Times are means over two runs in reverse order, excluding startup. The first column of
+each pair used sorting and CLOCK, the second used compaction and the frequency policy.
+Read volume is the mean change in the server's `read_bytes` over the three requests.
+Decode rates exclude the first token. All token IDs matched. With 1,024-token chunks the total
+time fell by 33.59% and 33.45% in the two pairs. With 2,048-token chunks it fell by 16.63%
+and 16.71%. On the 512-token input, decode slowed from 31.39 to 23.53 tok/s and from
+28.50 to 21.50 tok/s respectively. The longest gap between streamed fragments on this
+request grew from 79 to 102 ms at 1,024. The earlier first token saved more time than
+the slower decode cost for these 48-token answers.
+
+With 1,024-token chunks and `--expert-dma-share 1`, a second comparison used
+18,432 + 8, 512 + 256 and 38 + 256 tokens in order. Total time fell from 39.38
+to 27.74 s. The second request took 13.17 and 9.30 s despite slower decode
+(39.02 to 35.41 tok/s). The last took longer in both pairs, by 0.67% and 1.16%.
+Its decode rate fell from 73.34 to 71.53 tok/s. All answers matched by token ID.
+These results cover this workload on one Linux host.
+
+On a second RTX 3090 at 350 W with 1,024-token chunks, repeated greedy runs of
+the second workload produced different tokens with both CLOCK and frequency-based
+reuse. The cause is unresolved. The 2,048-token runs on this host matched across
+repeats. This comparison does not establish equivalence between chunk sizes.
 
 ### Long contexts with device experts
 

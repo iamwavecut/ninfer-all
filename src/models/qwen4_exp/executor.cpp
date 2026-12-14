@@ -66,6 +66,7 @@
 #include "ninfer/ops/sparse_attention.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/weight_input.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -4265,6 +4266,21 @@ struct Executor::Impl {
                 std::size_t(config.num_experts_per_tok) * options.prefill_chunk;
             const std::size_t widest_draft =
                 std::size_t(config.num_experts_per_tok) * kVectorTokens;
+            // A wide last chunk can touch nearly every expert. With a partial cache,
+            // CLOCK can then evict the next layer's inputs to keep this layer's cold tail.
+            const bool recycle_cold =
+                grows && device.size() == 1 && options.sequences == 1 && !verify_width &&
+                !config.loop && config.hidden_size == 2048 && config.num_experts == 256 &&
+                options.kv_cache == KvCacheStorage::Int8Group64 && options.max_context <= 32768 &&
+                options.hybrid_experts.route_bias == 0 && options.hybrid_experts.mirror.empty() &&
+                options.hybrid_experts.direct == ExpertDirect::Off &&
+                ops::device_route_schedule("qwen4_disk_cache/q8_0/int8/h2048",
+                                           options.prefill_chunk) == "frequency" &&
+                std::all_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+                    const auto& m = plan.moe;
+                    return !m.native && !m.latent && m.gate.format == QType::GGUF_Q8_0 &&
+                           m.up.format == QType::GGUF_Q8_0 && m.down.format == QType::GGUF_Q8_0;
+                });
             std::vector<ExpertStreamLayer> stream_layers;
             for (std::size_t i = 0; i < expert.size(); ++i) {
                 const auto& [plan, moe] = expert[i];
@@ -4275,7 +4291,8 @@ struct Executor::Impl {
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts()});
+                    .own_pool    = i >= text_experts(),
+                    .recycle_cold = recycle_cold && i < text_experts()});
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, grows,
