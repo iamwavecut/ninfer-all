@@ -1788,11 +1788,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // permission to A16 (the routes that dequantize the stored codes before the matmul).
     std::size_t fp8_a8_kept = 0, fp8_a8_demoted = 0, nvfp4_a4_kept = 0, nvfp4_a4_demoted = 0;
 #if defined(NINFER_SM8X_COMPAT)
-#    if defined(NINFER_SM89_FP8)
+#if defined(NINFER_SM89_FP8)
     constexpr bool kFp8A8Sm89Built = true;
-#    else
+#else
     constexpr bool kFp8A8Sm89Built = false;
-#    endif
+#endif
     // --ada-fp8 promises the sm_89 A8 routes. A build without their unit cannot honor it at all and
     // refuses to load; a rank that cannot run them (a card that is neither sm_89 nor Blackwell)
     // instead falls back to the A16 route below, so the flag degrades gracefully on older cards

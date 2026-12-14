@@ -656,7 +656,7 @@ struct NativeExpertTable {
     std::shared_ptr<DeviceBuffer> table; // shared by the layer's visits, as ExpertTable's
     std::vector<Weight> operands;
     // The fallback's dequantized expert planes, BF16 or Q8 (one per FP8 projection operand), kept alive
-    // for the plan's lifetime; empty unless a row-scaled FP8 bank fell back to BF16.
+    // for the plan's lifetime; empty unless a row-scaled FP8 bank fell back.
     std::vector<std::shared_ptr<DeviceBuffer>> decoded;
     [[nodiscard]] ops::NativeExpertTable view() const {
         return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8};

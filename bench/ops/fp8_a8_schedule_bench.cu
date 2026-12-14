@@ -197,6 +197,23 @@ void sweep_5120x6144(const ShapeSpec& spec, const SweepOptions& base) {
 void sweep_5120x17408(const ShapeSpec& spec, const SweepOptions& base) {
     sweep_shape_t<detail::Fp8N5120K17408, true>(spec, base);
 }
+// Qwen4-35B-A3B's five projection shapes (shapes/qwen4_a3b.cu registers them on the linear route
+// tables); plain linear, not the fused linear_add the 27B down/out run.
+void sweep_2048x4096(const ShapeSpec& spec, const SweepOptions& base) {
+    sweep_shape_t<detail::Fp8N2048K4096, false>(spec, base);
+}
+void sweep_2048x2048(const ShapeSpec& spec, const SweepOptions& base) {
+    sweep_shape_t<detail::Fp8N2048K2048, false>(spec, base);
+}
+void sweep_4096x2048(const ShapeSpec& spec, const SweepOptions& base) {
+    sweep_shape_t<detail::Fp8N4096K2048, false>(spec, base);
+}
+void sweep_512x2048(const ShapeSpec& spec, const SweepOptions& base) {
+    sweep_shape_t<detail::Fp8N512K2048, false>(spec, base);
+}
+void sweep_248320x2048(const ShapeSpec& spec, const SweepOptions& base) {
+    sweep_shape_t<detail::Fp8N248320K2048, false>(spec, base);
+}
 
 const ShapeSpec kShapes[] = {
     {"14336x5120", false, &detail::kFp8N14336K5120, sweep_14336x5120},
@@ -204,6 +221,11 @@ const ShapeSpec kShapes[] = {
     {"34816x5120", false, &detail::kFp8N34816K5120, sweep_34816x5120},
     {"5120x6144", true, &detail::kFp8N5120K6144, sweep_5120x6144},
     {"5120x17408", true, &detail::kFp8N5120K17408, sweep_5120x17408},
+    {"2048x4096", false, &detail::kFp8N2048K4096, sweep_2048x4096},
+    {"2048x2048", false, &detail::kFp8N2048K2048, sweep_2048x2048},
+    {"4096x2048", false, &detail::kFp8N4096K2048, sweep_4096x2048},
+    {"512x2048", false, &detail::kFp8N512K2048, sweep_512x2048},
+    {"248320x2048", false, &detail::kFp8N248320K2048, sweep_248320x2048},
 };
 
 } // namespace
