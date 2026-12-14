@@ -458,7 +458,9 @@ other MoE families](#expert-parallelism-of-the-other-moe-families)).
   2x RTX 5060 Ti without peer access a whole host reduce of 8 KiB measured 8.5 us against words'
   9.5, where after 20 us of computation it took 14.5-14.6 against 9.4-10.1. The choice between them at
   Qwen4-35B-A3B's 8 KiB decode partial then changed from start to start, and plain decode ran at
-  152 or 162 tok/s with it (#829). Between two measured sizes a
+  152 or 162 tok/s with it (#829). A route's time at a size is the median of five replays: the
+  fastest replay favored a route whose time varies, words of 16 KiB on the same cards (14.2 us at
+  startup, 17.7-18.9 later, against whole's 15.3-15.7). Between two measured sizes a
   route's time is read off the line through its two times, at sixteenths of the step, since one
   octave apart a crossover could be off by half the size; an exchange takes the fastest route at the
   smallest of all these sizes that holds it. `--tensor-parallel-transport host|peer-read|peer-write`
