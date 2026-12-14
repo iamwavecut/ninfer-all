@@ -4,6 +4,7 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "ops/common/blackwell_routes.h"
 #include "ops/common/mma.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 

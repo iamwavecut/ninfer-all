@@ -626,6 +626,19 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
             validate(*bank);
         }
     }
+    // An FP8 E4M3 bank quantizes its activation to E4M3 (amax/448, one FP32 scale per 32-value
+    // group); an integer A8 bank quantizes to int8 (amax/127). Either may drive the activation.
+    const bool input_e4m3 =
+        banks.gate.format == QType::FP8_E4M3FN_ROW_BF16 ||
+        banks.up.format == QType::FP8_E4M3FN_ROW_BF16 ||
+        (shared != nullptr && (banks.shared_gate.format == QType::FP8_E4M3FN_ROW_BF16 ||
+                               banks.shared_up.format == QType::FP8_E4M3FN_ROW_BF16));
+    const bool middle_e4m3 =
+        banks.down.format == QType::FP8_E4M3FN_ROW_BF16 ||
+        (shared != nullptr && banks.shared_down.format == QType::FP8_E4M3FN_ROW_BF16);
+    if (tokens >= kMmaTokens && (input_e4m3 || middle_e4m3)) {
+        detail::require_fp8_a8_card();
+    }
     auto scope = workspace.scope();
     Tensor selected = ids;
     if (parts) {
@@ -669,13 +682,6 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
             static_cast<const int*>(selected.data), tokens * top, groups);
         CUDA_CHECK(cudaGetLastError());
     }
-    // An FP8 E4M3 bank quantizes its activation to E4M3 (amax/448, one FP32 scale per 32-value
-    // group); an integer A8 bank quantizes to int8 (amax/127). Either may drive the activation.
-    const bool input_e4m3 =
-        banks.gate.format == QType::FP8_E4M3FN_ROW_BF16 ||
-        banks.up.format == QType::FP8_E4M3FN_ROW_BF16 ||
-        (shared != nullptr && (banks.shared_gate.format == QType::FP8_E4M3FN_ROW_BF16 ||
-                               banks.shared_up.format == QType::FP8_E4M3FN_ROW_BF16));
     const bool input_a8 = input_e4m3 || banks.gate.integer_a8 || banks.up.integer_a8 ||
         (shared != nullptr && (banks.shared_gate.integer_a8 || banks.shared_up.integer_a8));
     if (input_a8) {
@@ -697,9 +703,6 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
                        products_p, input_q, input_scales, middle_q, middle_scales, groups, stream,
                        true);
     }
-    const bool middle_e4m3 =
-        banks.down.format == QType::FP8_E4M3FN_ROW_BF16 ||
-        (shared != nullptr && banks.shared_down.format == QType::FP8_E4M3FN_ROW_BF16);
     if (middle_e4m3 || banks.down.integer_a8 ||
         (shared != nullptr && banks.shared_down.integer_a8)) {
         const int groups = tokens * (top + 1) * (kWidth / 32);
