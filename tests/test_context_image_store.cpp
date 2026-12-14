@@ -1,5 +1,5 @@
 // The own families' context cache (runtime/engine/context_image_store.h): the host budget and its
-// least recently used order, the disk tier's spill, read-back and startup scan, session slot
+// retention order, the disk tier's spill, read-back and startup scan, session slot
 // records, the prefix cache file and its build identity, and where a prompt's message checkpoint
 // lies. Images here are byte patterns of a fake executor; the families' probes check real state.
 
@@ -65,7 +65,7 @@ std::byte pattern(std::uint32_t seed, std::uint64_t at) {
 // The lineage of a sequence that has saved and loaded nothing before.
 Store::Lineage& own() {
     static Store::Lineage lineage;
-    lineage.pages.clear();
+    lineage = {};
     return lineage;
 }
 
@@ -148,6 +148,72 @@ void check_host_budget() {
     check(store.host_used() == 8 * kPage, "the images fill the budget");
     check(!store.index(b, {}).has_value(), "the least recently used image is dropped");
     check(loads(store, a, 100, 1) && loads(store, c, 300, 3), "the kept images read back");
+}
+
+// A forced read has to admit an image even when every resident has hits.
+void check_retention(const std::filesystem::path& root) {
+    const auto a = prompt(100), b = prompt(200, 3), c = prompt(300, 7);
+    const auto put = [](Store& store, const auto& tokens) {
+        const auto n = static_cast<std::uint32_t>(tokens.size());
+        Store::Lineage writer;
+        return store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, n, writer, save(n, n));
+    };
+    const auto read = [](Store& store, const auto& tokens, Store::Lineage& lineage) {
+        check(store.load(tokens, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+              "a requested image restores");
+    };
+    for (bool branch : {false, true}) {
+        Store store;
+        configure(store, 8, root / (branch ? "branches" : "hits"), true);
+        put(store, c);
+        put(store, a);
+        put(store, b);
+        Store::Lineage first, second, other;
+        read(store, a, first);
+        read(store, a, branch ? second : first);
+        read(store, b, other);
+        if (branch) {
+            read(store, b, other);
+            read(store, b, other);
+        }
+        read(store, c, other);
+        const auto kept = store.index(a, {}), spilled = store.index(b, {});
+        check(kept && spilled && !store.images()[*kept].pages.empty() &&
+                  store.images()[*spilled].pages.empty(),
+              branch ? "two active branches beat more hits on one branch"
+                     : "more restores beat a newer single restore");
+    }
+    {
+        Store store;
+        configure(store, 4, {}, false);
+        put(store, a);
+        Store::Lineage first, second;
+        read(store, a, first);
+        read(store, a, second);
+        check(!put(store, b) && store.index(a, {}), "a new tail cannot displace a hot fork");
+        for (int i = 0; i < 32 && !store.index(b, {}); ++i) { put(store, b); }
+        check(!store.index(a, {}) && loads(store, b, 200, 200),
+              "even live votes and repeated hits expire under new demand");
+    }
+    {
+        Store store;
+        configure(store, 8, {}, false);
+        put(store, a);
+        const auto index = store.index(a, {});
+        if (!index) { throw std::runtime_error("missing prefix"); }
+        const auto held = store.images()[*index].anchor;
+        Store::Lineage path;
+        read(store, a, path);
+        (void)store.put(prompt(120), {}, PrefixReusePath::PrivateLongAnchor, 120, path, save(120, 1));
+        (void)store.put(prompt(140), {}, PrefixReusePath::PrivateEndpoint, 140, path, save(140, 2));
+        path = {};
+        check(held && std::ranges::count_if(held->branches, [](const auto& w) {
+                  return !w.expired();
+              }) == 1, "successive checkpoints on one branch hold one vote");
+        store.drop_if([](const Store::Image& image) { return image.header.position > 100; });
+        check(std::ranges::all_of(held->branches, [](const auto& w) { return w.expired(); }),
+              "removing the last tail releases its vote");
+    }
 }
 
 void check_pin_ahead() {
@@ -567,7 +633,7 @@ void check_sharing(const std::filesystem::path& root) {
 
         // A sequence that loads an image shares its pages from then on.
         Chat loaded = fork;
-        loaded.lineage.pages.clear();
+        loaded.lineage = {};
         check(loaded.load(store, c, 410, fork) &&
                   loaded.save(store, prompt(450, 9), 450) == kPage / 2,
               "a loaded image's pages serve the sequence's next image");
@@ -713,6 +779,7 @@ int main() {
         check_message_checkpoint();
         check_steps();
         check_host_budget();
+        check_retention(root);
         check_pin_ahead();
         check_pin_behind();
         check_pinnable_room();
