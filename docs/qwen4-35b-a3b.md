@@ -1821,6 +1821,50 @@ convolution, gates and recurrence; one split of L1 and shared memory for every k
 Not measured: Blackwell cards other than the RTX 5090, Turing and Volta cards, tensor parallelism
 and pipeline stages, dense Qwen4, Edge0, and disk experts with this build.
 
+## DMTP drafting
+
+Use the [BF16 DMTP overlay](https://huggingface.co/WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3)
+with a target that includes its MTP block. Keep the target and its n-gram table as they are.
+To convert the [original checkpoint](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)
+yourself, use the [DMTP recipe](weight-conversion.md#qwen4-dmtp-companion).
+
+```sh
+hf download WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3 \
+  Qwen4-35B-A3B-DMTP-BF16-ninfer-v3.ninfer --local-dir models
+
+ninfer-serve models/qwen4.ninfer --ngram-table models/table.ninfer \
+  --spec dmtp --draft-model models/Qwen4-35B-A3B-DMTP-BF16-ninfer-v3.ninfer \
+  --max-context 8192 --max-concurrency 1
+```
+
+The same options work with the CLI. The target's MTP block proposes the first token. DMTP
+uses its hidden vector, the anchor and the first proposal to predict up to six more tokens.
+The target verifies the chain with the request's sampling rules. Only committed tokens enter
+the drafter's history. A rejected proposal never becomes context. `--draft-tokens` counts
+the first proposal and the continuation together. It accepts 2 through 7 and defaults to 7.
+For concurrent requests the verifier keeps anchors and proposals within eight columns.
+Two active requests get up to three drafts each, three or four get the MTP token alone,
+and five or more decode normally until fewer remain. A short chain with a continuation
+still runs the eight-column block. It scores fewer columns and reduces target verification
+work. For a single draft use `--spec mtp --draft-tokens 1`.
+
+This companion requires the four-stream 40-layer target with the full 248,320-token
+vocabulary, device embeddings, the full output head and one GPU. Use text input, up to eight
+requests and at most 262,144 context positions. Omit Vision, loop adapters, copy drafting,
+adaptive widths and draft confidence thresholds. The engine never selects DMTP automatically.
+
+The companion adds 717,714,432 bytes of BF16 weights. Each sequence keeps four sliding
+layers with 2,048 previous positions each and one full-history layer. Each position per
+layer takes 2,048 bytes. At 32,768 positions the companion KV uses 80 MiB per sequence
+before snapshots and workspace. Prefix images include the companion's identity. Different
+companions cannot reuse one another's images.
+
+Start with one request. Compare against `--spec mtp --draft-tokens 2` on your own prompts.
+A long run of accepted proposals can pay for the extra block. When the target regularly
+rejects its early proposals, MTP alone can be faster. The server reports accepted and
+proposed tokens per request. Include prompt time in the comparison, especially for short
+answers. The batch gate can choose an ordinary step when it measures higher throughput.
+
 ## DFlash2 drafting
 
 RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an

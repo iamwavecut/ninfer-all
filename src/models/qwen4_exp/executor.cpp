@@ -22,6 +22,7 @@
 #include "core/weight_view.h"
 #include "ninfer/ops/target_logprobs.h"
 #include "models/qwen4_exp/dflash2.h"
+#include "models/qwen4_exp/dmtp.h"
 #include "models/qwen4_exp/draft_mentions.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen4_exp/ngram_hash.h"
@@ -1078,22 +1079,26 @@ struct SpanCut {
 class MaskedDrafter {
 public:
     MaskedDrafter() = default;
+    explicit MaskedDrafter(std::unique_ptr<DmtpDrafter> dmtp) : dmtp_(std::move(dmtp)) {}
+    const DmtpDrafter* dmtp() const noexcept { return dmtp_.get(); }
     explicit MaskedDrafter(std::unique_ptr<DFlash2Drafter> dflash2)
         : dflash2_(std::move(dflash2)) {}
     MaskedDrafter(std::unique_ptr<dspine::Drafter> dspine,
                   std::vector<CyclicKVCacheLayerView> ring)
         : dspine_(std::move(dspine)), ring_(std::move(ring)) {}
 
-    explicit operator bool() const noexcept { return dflash2_ != nullptr || dspine_ != nullptr; }
+    explicit operator bool() const noexcept { return dflash2_ || dspine_ || dmtp_; }
     // The executor calls it as it would a pointer to either drafter.
     const MaskedDrafter* operator->() const noexcept { return this; }
 
     [[nodiscard]] std::uint32_t taps() const {
+        if (dmtp_) { return DmtpModel::taps.size(); }
         return dflash2_ ? dflash2_->taps() : dspine_->config().taps();
     }
 
     void materialize(const DFlash2ContextCall& call, WorkspaceArena& work,
                      cudaStream_t stream) const {
+        if (dmtp_) { return dmtp_->materialize(call, work, stream); }
         if (dflash2_) {
             dflash2_->materialize(call, work, stream);
             return;
@@ -1127,6 +1132,7 @@ public:
     }
 
 private:
+    std::unique_ptr<DmtpDrafter> dmtp_;
     std::unique_ptr<DFlash2Drafter> dflash2_;
     std::unique_ptr<dspine::Drafter> dspine_;
     std::vector<CyclicKVCacheLayerView> ring_;
@@ -1369,6 +1375,9 @@ struct Executor::Impl {
     // window positions, which a proposal attends to.
     DeviceBuffer ring_backing;
     std::unique_ptr<CyclicKVCache> ring;
+    // Layer five never overwrites a committed position. Keep it with the prefix blocks,
+    // outside the four sliding layers that a rollback must restore from the snapshot.
+    std::unique_ptr<CyclicKVCache> dmtp_full;
     // The proposal's and the context calls' device operands, greedy sampling configs, two pinned
     // staging halves that alternate between calls (each with the event of its last upload), and
     // the pinned drafts and confidences a proposal returns.
@@ -1764,6 +1773,13 @@ struct Executor::Impl {
             plan_dspine();
         } else if (verify_width > 0) {
             plan_mtp();
+            if (model.dmtp()) {
+                RankBinding bind(device, model.head_rank());
+                dflash2_head = make_projection(
+                    std::vector{model.input(model.weights().output_head, "text/final_hidden")});
+                assign_taps(DmtpModel::taps);
+                tap_reads = true;
+            }
         }
         const bool native_host = model.options().experts == ExpertResidency::Host &&
             std::any_of(layers.begin(), layers.end(), [](const auto& layer) { return layer.moe.native.has_value(); });
@@ -1829,7 +1845,9 @@ struct Executor::Impl {
         allocate_sequences();
         if (verify_width > 0) { allocate_speculation(); }
         allocate_span();
-        if (dflash2_operands || (verify_width > 0 && options.dspine)) { allocate_drafter(); }
+        if (dflash2_operands || (verify_width > 0 && (options.dspine || model.dmtp()))) {
+            allocate_drafter();
+        }
         allocate_attention_kv();
         allocate_staging();
         allocate_device_span();
@@ -3032,17 +3050,23 @@ struct Executor::Impl {
                                     static_cast<std::int32_t>(options.draft_tokens + 1),
                                     static_cast<std::int32_t>(planned_feature_columns()),
                                     options.max_context, selection));
-            if (tap_reads) {
-                // A tap's attention read of its feature columns and their mixed input
-                // (capture_tap).
-                const auto columns = static_cast<std::int32_t>(planned_feature_columns());
-                bytes              = std::max<std::size_t>(
-                    bytes, ops::hyper_connection_read_workspace_bytes(
-                               static_cast<std::int32_t>(config.hc_count),
-                               static_cast<std::int32_t>(config.hidden_size),
-                               static_cast<std::int32_t>(config.hc_lowrank), columns) +
-                               round_up(std::uint64_t(config.hidden_size) * columns * 2));
-            }
+        }
+        if (model.dmtp() && verify_width > 0 && rank == model.head_rank()) {
+            bytes = std::max(bytes, DmtpDrafter::workspace_bytes(
+                                        *model.dmtp(),
+                                        static_cast<std::int32_t>(planned_feature_columns()),
+                                        draft_logits_workspace(dflash2_head, DmtpModel::masks)));
+        }
+        if (tap_reads && rank == model.head_rank()) {
+            // A tap's attention read of its feature columns and their mixed input
+            // (capture_tap).
+            const auto columns = static_cast<std::int32_t>(planned_feature_columns());
+            bytes              = std::max<std::size_t>(
+                bytes, ops::hyper_connection_read_workspace_bytes(
+                           static_cast<std::int32_t>(config.hc_count),
+                           static_cast<std::int32_t>(config.hidden_size),
+                           static_cast<std::int32_t>(config.hc_lowrank), columns) +
+                           round_up(std::uint64_t(config.hidden_size) * columns * 2));
         }
         return bytes + (16U << 20);
     }
@@ -4001,8 +4025,14 @@ struct Executor::Impl {
         features               = DeviceBuffer(rows * feature_columns * 2);
         feature_rows           = DeviceBuffer(rows * verify_width * s * 2);
         LayoutBuilder builder;
-        const auto layout = plan_cyclic_kv_cache(builder, g.layers, drafter_window(), g.kv_heads,
+        const std::uint32_t capacity = model.dmtp() ? DmtpModel::window : drafter_window();
+        const auto layout = plan_cyclic_kv_cache(builder, g.layers, capacity, g.kv_heads,
                                                  g.head_dim, static_cast<std::int32_t>(s));
+        std::optional<CyclicKVCacheLayout> full;
+        if (model.dmtp()) {
+            full = plan_cyclic_kv_cache(builder, 1, options.max_context, g.kv_heads, g.head_dim,
+                                        static_cast<std::int32_t>(s));
+        }
         ring_backing = DeviceBuffer(builder.finish(256, "masked drafter context ring"));
         ring_backing.fill(0);
         ring = std::make_unique<CyclicKVCache>(DeviceSpan{ring_backing.p, ring_backing.bytes},
@@ -4056,7 +4086,17 @@ struct Executor::Impl {
                                             WorkspaceArena& ws, cudaStream_t stream) {
             draft_logits(dflash2_head, hidden, logits, ws, stream);
         };
-        if (options.dspine) {
+        if (model.dmtp()) {
+            dmtp_full = std::make_unique<CyclicKVCache>(
+                DeviceSpan{ring_backing.p, ring_backing.bytes}, *full);
+            views.push_back(dmtp_full->layer_view(0));
+            drafter = MaskedDrafter(std::make_unique<DmtpDrafter>(
+                DmtpDrafter{*model.dmtp(), std::move(views), embedding_table,
+                            DFlash2Head{.project       = head_projection,
+                                        .select_shards = {},
+                                        .rows          = static_cast<int>(config.vocab_size)},
+                            domain}));
+        } else if (options.dspine) {
             const dspine::Config& c = model.dspine()->config();
             dspine_table            = DeviceBuffer(dspine::head_write_bytes(c));
             dspine::Target target{
@@ -4114,12 +4154,13 @@ struct Executor::Impl {
         }
     }
 
-    // The masked drafter's ring and feature geometry: DFlash2's config, or the DSpine drafter's.
+    // DMTP appends the full-history layer to its four sliding layers separately.
     struct DrafterGeometry {
         std::uint32_t layers = 0, taps = 0;
         std::int32_t kv_heads = 0, head_dim = 0;
     };
     [[nodiscard]] DrafterGeometry drafter_geometry() const {
+        if (model.dmtp()) { return {4, 5, 2, 256}; }
         if (options.dspine) {
             const dspine::Config& c = model.dspine()->config();
             return {c.num_hidden_layers, c.taps(), static_cast<std::int32_t>(c.num_key_value_heads),
@@ -4131,9 +4172,9 @@ struct Executor::Impl {
                 static_cast<std::int32_t>(c.attention.head_dim)};
     }
 
-    // The ring's capacity and the drafter's attention window: DFlash2's trained window, or the
-    // narrowest DSpine window that sees the whole context (dspine::ring_capacity).
+    // History that a prompt must materialize. DMTP's fifth layer needs the whole prefix.
     [[nodiscard]] std::uint32_t drafter_window() const {
+        if (model.dmtp()) { return options.max_context; }
         return options.dspine ? dspine::ring_capacity(model.dspine()->config(), options.max_context)
                               : *model.dflash2_config()->sliding_window;
     }
@@ -9653,7 +9694,7 @@ struct Executor::Impl {
     // eager.
     void plan_batch_widths(std::span<const std::uint32_t> batch) {
         constexpr std::size_t kGraphReserve = std::size_t(128) << 20U;
-        if (!drafter || options.draft_tokens == 0 || tensor() || stream_width != 0 ||
+        if (!drafter || model.dmtp() || options.draft_tokens == 0 || tensor() || stream_width != 0 ||
             model.options().experts != ExpertResidency::Device) {
             return;
         }
@@ -10714,7 +10755,7 @@ struct Executor::Impl {
     // Whether the next drafts of a lone sequence may follow its verification (follow()): the MTP
     // block or the masked drafter in CUDA Graphs on one device that holds every expert.
     [[nodiscard]] bool follows() const {
-        return (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
+        return !model.dmtp() && (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
                options.cuda_graphs && device.size() == 1 && !cache && !stream && !hybrid && !misses;
     }
 
@@ -11088,7 +11129,7 @@ struct Executor::Impl {
             drafting.push_back(sequence);
         }
         publish_mentions();
-        if (drafter) {
+        if (drafter && !drafter.dmtp()) {
             if (b != 1 ||
                 !take_follow(*drafting.front(), anchors.front(), out, extents, k, nullptr, 0)) {
                 draft_dflash2(drafting, anchors, out, extents, k);
@@ -11157,6 +11198,16 @@ struct Executor::Impl {
             return draft_prefetch ? static_cast<std::int32_t*>(ngram_prefetch_tokens.p) + i * b
                                   : nullptr;
         };
+        if (drafter.dmtp()) {
+            const std::size_t pitch = io_region(options.sequences) / 4;
+            int* staging            = dflash2_stage();
+            std::fill_n(staging, 3 * pitch, 0);
+            for (std::size_t j = 0; j < b; ++j) {
+                staging[j]             = static_cast<int>(drafting[j]->position);
+                staging[2 * pitch + j] = static_cast<int>(drafting[j]->slot);
+            }
+            dflash2_upload(io.frontiers, 3 * pitch * 4);
+        }
         auto* confidence = static_cast<float*>(mtp_logprobs.p);
         // Step i: the MTP pass over the step's cells (the anchors at step 0, with the stacks the
         // sequences kept) and the head's pick for the next one.
@@ -11196,9 +11247,25 @@ struct Executor::Impl {
         std::size_t ran = k;
         if (confidence == nullptr || extents.empty()) {
             replay((sampled ? sampled_draft_graphs : draft_graphs).at(k), [&] {
-                for (std::size_t i = 0; i < k; ++i) {
-                    step(i);
-                    prefetch(i);
+                if (const auto* dmtp = drafter.dmtp()) {
+                    step(0);
+                    if (k > 1) {
+                        dmtp->extend(ids, Tensor(rank.mixed, DType::BF16, {2048, n}), io.frontiers,
+                                     io.lanes,
+                                     static_cast<const ops::SamplingConfig*>(dflash2_configs.p),
+                                     static_cast<int>(k - 1), *rank.workspace, rank.stream);
+                    }
+                    // Only T1 has a second choice. Use each continuation itself for the
+                    // optional second prefetch, so no uninitialized token reaches the table.
+                    for (std::size_t i = 0; i < k && draft_prefetch; ++i) {
+                        int* token = ids + (i + 1) * b;
+                        draft_prefetch->enqueue(i, token, i == 0 ? second(i) : token, rank.stream);
+                    }
+                } else {
+                    for (std::size_t i = 0; i < k; ++i) {
+                        step(i);
+                        prefetch(i);
+                    }
                 }
                 if (draft_prefetch) { draft_prefetch->join(rank.stream); }
             });
@@ -11652,7 +11719,21 @@ struct Executor::Impl {
                        key * (end / ratio - begin / ratio), rank});
     }
 
-    // One block of every sparse-attention layer's and the MTP block's.
+    void dmtp_regions(const SequenceState& sequence, std::uint32_t begin, std::uint32_t end,
+                      std::vector<ImageRegion>& out) const {
+        if (!dmtp_full || begin == end) { return; }
+        const auto lane       = dmtp_full->slot_view(static_cast<int>(sequence.slot));
+        const std::size_t row = 256 * 2;
+        for (void* plane : {lane.k_layer0.data, lane.v_layer0.data}) {
+            for (std::size_t h = 0; h < 2; ++h) {
+                const auto offset = (h * dmtp_full->padded_capacity() + begin) * row;
+                out.push_back({static_cast<std::byte*>(plane) + offset, (end - begin) * row,
+                               model.head_rank()});
+            }
+        }
+    }
+
+    // One block of the target and its drafter.
     void block_regions(const SequenceState& sequence, std::uint32_t block,
                        std::vector<ImageRegion>& out) const {
         const std::uint32_t begin = block * kImageBlockTokens, end = begin + kImageBlockTokens;
@@ -11663,6 +11744,7 @@ struct Executor::Impl {
                       });
         }
         if (mtp) { attention_regions(sequence.mtp, model.head_rank(), begin, end, out); }
+        dmtp_regions(sequence, begin, end, out);
     }
 
     // A sequence image's regions at `position`, in the image's byte order: its first `blocks`
@@ -11703,6 +11785,7 @@ struct Executor::Impl {
             out.push_back({at != nullptr ? at->mtp[1].p : sequence.mtp_pending.p,
                            sequence.mtp_pending.bytes, head});
         }
+        dmtp_regions(sequence, blocks * kImageBlockTokens, position, out);
         if (drafter) {
             // The ring lane's slots of the positions before `position` (all of them past the
             // window), each layer's K then V, head by head while they are partly written.

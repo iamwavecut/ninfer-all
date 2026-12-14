@@ -1464,6 +1464,41 @@ int run_test() {
         }
         return failures ? 1 : 0;
     }
+    if (const char* draft = std::getenv("NINFER_FLASH_NEXT_DMTP"); draft && *draft) {
+        // Both long inputs cross the sliding window. Compare against the same target
+        // without a drafter, including the switch to one row as the shorter request ends.
+        auto o = options(artifact);
+        o.devices = {0};
+        o.max_concurrency = 2;
+        o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(2 * o.max_context);
+        const auto run = [](ninfer::Engine& engine) {
+            std::vector<ninfer::GenerationHandle> pending;
+            for (int j = 0; j < 2; ++j) {
+                std::vector<ninfer::TokenId> input(2050);
+                for (int i = 0; i < 2050; ++i) { input[i] = 100 + (i + j * 37) % 211; }
+                pending.push_back(engine.submit(engine.prepare_tokens(input), request(j ? 96 : 72)));
+            }
+            return std::array{pending[0].wait(), pending[1].wait()};
+        };
+        const auto reference = [&] {
+            ninfer::Engine plain(o);
+            return run(plain);
+        }();
+        o.speculative.backend = ninfer::SpeculativeBackend::DMtp;
+        o.speculative.draft_model = draft;
+        o.speculative.draft_tokens = 7;
+        ninfer::Engine engine(o);
+        const auto actual = run(engine);
+        for (std::size_t j = 0; j < actual.size(); ++j) {
+            check(actual[j].generated_token_ids.size() == (j ? 96 : 72) &&
+                      actual[j].generated_token_ids == reference[j].generated_token_ids,
+                  "DMTP preserves the target's greedy tokens");
+            check(actual[j].speculative.backend == ninfer::SpeculativeBackend::DMtp &&
+                      actual[j].speculative.rounds > 0,
+                  "the request verified DMTP drafts");
+        }
+        return failures ? 1 : 0;
+    }
     if (const char* confidence = std::getenv("NINFER_FLASH_NEXT_CONFIDENCE_ONLY");
         confidence && std::string_view(confidence) == "1") {
         draft_confidence_test(artifact);

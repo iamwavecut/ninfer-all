@@ -35,7 +35,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
 - **2026-12-14:** ⚠️ **Breaking change** — [Concurrent prefill is now on by default for Qwen3.5-core models](docs/serving.md#execution-behavior). Use `--no-concurrent-prefill` to restore the previous admission policy. Faster [grouped attention](docs/device-profiles.md#grouped-attention-on-qwen4-35b-a3b), [Qwen4 serving](docs/device-profiles.md#qwen4-serving-on-the-rtx-pro-5000), [disk expert reuse](docs/qwen4-35b-a3b.md#disk-expert-reuse) and [weight loading](docs/performance.md#weight-loading).
-- **2026-12-13:** [Ada FP8 prefill](docs/maintainer/qwen3_5-model.md#ada-fp8-prefill). [Vision embedding cache](docs/serving.md#vision-embedding-cache). [Experimental MoE routing](docs/cli.md#experimental-moe-routing). [Shared Inkling 2 KV pool](docs/inkling2.md#shared-kv-page-pool). [Streamed KV on two GPUs](docs/qwen4-35b-a3b.md#streamed-kv-with-tensor-parallelism). [Adaptive video geometry](docs/serving.md#adaptive-video-geometry). Faster [tokenization](docs/maintainer/qwen3_5-model.md#tokenization), [prompt copies](docs/qwen4-35b-a3b.md#wide-verifications) and [streamed prefill](docs/qwen3-8-flash-next.md#streamed-sparse-attention-kv).
+- **2026-12-13:** [Qwen4 DMTP](docs/qwen4-35b-a3b.md#dmtp-drafting). [Ada FP8 prefill](docs/maintainer/qwen3_5-model.md#ada-fp8-prefill). [Vision embedding cache](docs/serving.md#vision-embedding-cache). [Experimental MoE routing](docs/cli.md#experimental-moe-routing). [Shared Inkling 2 KV pool](docs/inkling2.md#shared-kv-page-pool). [Streamed KV on two GPUs](docs/qwen4-35b-a3b.md#streamed-kv-with-tensor-parallelism). [Adaptive video geometry](docs/serving.md#adaptive-video-geometry). Faster [concurrent decode](docs/device-profiles.md#plain-decode-graphs-on-qwen4-35b-a3b), [Q8 prompt injection](docs/device-profiles.md#qwen4-prompt-injection), [cached conversations](docs/qwen3-8-flash-next.md#concurrent-prefix-reuse), [short appends](docs/qwen3-8-flash-next.md#selective-kv-staging), [tokenization](docs/maintainer/qwen3_5-model.md#tokenization), [prompt copies](docs/qwen4-35b-a3b.md#wide-verifications) and [streamed prefill](docs/qwen3-8-flash-next.md#streamed-sparse-attention-kv).
 - **2026-12-12:** Qwen4-35B-A3B [wide context-lookup rounds](docs/qwen4-35b-a3b.md#wide-verifications), faster [long-context decode](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts) and [cached appends](docs/qwen3-8-flash-next.md#selective-kv-staging); [banned scripts](docs/serving.md#banned-scripts).
 - **2026-12-10:** [Launchers for every published model](docs/maintainer/launcher-profiles.md); Qwen4-35B-A3B [UD-Q8_K_XL](docs/qwen4-35b-a3b.md#ud-q8_k_xl).
 - **2026-12-08:** [Pascal](docs/build-linux.md#pascal-sm_60-sm_61); faster [GGUF expert decode](docs/gguf.md#products) and [Qwen4 speculative decode](docs/qwen4-35b-a3b.md#dflash2-drafting), [distributed draft heads](docs/qwen4-35b-a3b.md#tensor-parallel-draft-heads), and Gemma 4 [automatic and confidence-limited drafting](docs/gemma4.md#speculative-decoding-with-the-assistant).
@@ -298,6 +298,7 @@ its drafters, and without `--loop-adapter` it runs as before
 | [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-v3) | 21.46 | NVFP4 experts, Q8 projections | ✓ | MTP | The same model with its hyper-connection matrices rounded to Q8_0 rows: faster, 0.15% more perplexity; the same repository |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-v3) | 23.11 | GGUF blocks, IQ4_XS to Q6_K experts | ✓ | MTP | Unsloth's UD-Q4_K_M GGUF byte for byte, its MTP block's Q5_K hyper-connection matrices in Q8_0; requires an n-gram table ([BF16; Q8_0 or IQ4_NL only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-v3) | 36.67 | GGUF Q8_0 blocks | ✓ | MTP | Unsloth's Q8_0 GGUF byte for byte; requires an n-gram table ([BF16; Q8_0 or IQ4_NL only when disk space is short](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3)) |
+| [DMTP drafter](docs/qwen4-35b-a3b.md#dmtp-drafting) | 0.67 | BF16 | — | — | [BF16 overlay](https://huggingface.co/WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3). Requires the four-stream target with MTP. |
 
 ### Looped Qwen4-35B-A3B
 
@@ -700,7 +701,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 </details>
 
 <details>
-<summary><b>Speculative decoding</b> — MTP, DFlash, DFlash2, DSpark, DSpine, n-gram copying and context lookup</summary>
+<summary><b>Speculative decoding</b> — MTP, DMTP, DFlash, DFlash2, DSpark, DSpine, n-gram copying and context lookup</summary>
 
 - MTP, DFlash and DFlash2 with 1 to 15 drafts; the artifact's proposal head drafts by default when it
   stores one. Under MTP and DFlash a sampled request keeps a draft only while it equals the model's
@@ -721,6 +722,9 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   a round adapting to their survival, and the output is plain decoding's. On an RTX 3090 it decodes
   greedy answers 1.14 to 1.41 times as fast and sampled ones 0.99 to 1.24 times; over two RTX
   3090s with `--tensor-parallel`, where it also drafts by default, 1.33 to 1.70 and 1.18 times.
+- [Qwen4-35B-A3B DMTP](docs/qwen4-35b-a3b.md#dmtp-drafting) uses a separate BF16 drafter
+  with the target's MTP block (`--spec dmtp --draft-model PATH`). It proposes two to seven
+  tokens per round for one request. The target verifies all proposals.
 - A DSpine drafter is an artifact of its own (`--spec dspine --draft-model PATH`): 1 to 15 drafts
   on Qwen3.5-core models and Qwen3.8-Flash-Next, 1 to 7 on Gemma 4, Flint, DeepSeek-V4.1 and
   Inkling 2.
