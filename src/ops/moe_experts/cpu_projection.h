@@ -47,30 +47,6 @@ inline std::uint16_t word(const void* pointer, std::size_t index) {
     return value;
 }
 
-// OCP FP8 E4M3 (sign, 4 exponent bits with bias 7, 3 mantissa bits, no infinity) to float, in
-// software. The sm_89 FP8 tensor cores need no host decode, but the CPU expert fallback runs on
-// machines without FP8 hardware (an AVX2-only CPU, for example), so the stored codes are decoded
-// here. Every finite E4M3 value is exact in float; 0x7F/0xFF are the format's only NaN.
-inline float e4m3_to_float(std::uint8_t code) {
-    const unsigned exponent = (code >> 3) & 0xFU;
-    const unsigned mantissa = code & 0x7U;
-    float magnitude;
-    if (exponent == 0) {
-        magnitude = std::ldexp(static_cast<float>(mantissa), -9); // 2^-6 * mantissa/8
-    } else if (exponent == 0xF && mantissa == 0x7) {
-        return std::nanf("");
-    } else {
-        magnitude = std::ldexp(8.0F + static_cast<float>(mantissa), static_cast<int>(exponent) - 10);
-    }
-    return (code & 0x80U) ? -magnitude : magnitude;
-}
-
-// A row-scaled E4M3 plane's BF16 scale for one output row, widened to float (BF16 is float's top
-// half, so this is exact).
-inline float bf16_scale(std::uint16_t bits) {
-    return std::bit_cast<float>(std::uint32_t(bits) << 16);
-}
-
 template<int Bits>
 float decode32(const Weight& weight, int row, int block, std::int8_t* decoded) {
     constexpr int group_size = Bits == 8 ? 32 : 64;
@@ -130,27 +106,6 @@ void project(const Weight& weight, const Activations& x, bool a8, float* output)
     case QType::Q5_G64_FP16: return quantized<Dot, 5>(weight, x, a8, output);
     case QType::Q6_G64_FP16: return quantized<Dot, 6>(weight, x, a8, output);
     case QType::Q8_G32_FP16: return quantized<Dot, 8>(weight, x, a8, output);
-    case QType::FP8_E4M3FN_ROW_BF16: {
-        // Row-scaled E4M3: one code byte per element and one BF16 scale per output row. The CPU
-        // fallback decodes the codes in software and multiplies against the float (BF16-widened)
-        // activations; the Op boundary rejects integer_a8 for this format, so activation
-        // quantization never enters this path.
-        const auto* codes = static_cast<const std::uint8_t*>(weight.qdata);
-        for (int row = 0; row < weight.n; ++row) {
-            if (x.cancelled && x.cancelled->load(std::memory_order_relaxed)) { throw CpuExpertCancelled(); }
-            for (int t = 0; t < x.tokens; ++t) { output[std::size_t(t) * weight.n + row] = 0; }
-            const float scale = bf16_scale(word(weight.scales, std::size_t(row)));
-            const std::uint8_t* row_codes = codes + std::size_t(row) * weight.k;
-            for (int column = 0; column < weight.k; ++column) {
-                const float value = e4m3_to_float(row_codes[column]) * scale;
-                for (int t = 0; t < x.tokens; ++t) {
-                    output[std::size_t(t) * weight.n + row] +=
-                        value * x.values[std::size_t(t) * weight.k + column];
-                }
-            }
-        }
-        return;
-    }
     default: break; // BF16, validated at the Op boundary.
     }
     for (int row = 0; row < weight.n; ++row) {

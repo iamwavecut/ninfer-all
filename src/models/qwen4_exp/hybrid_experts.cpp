@@ -5,7 +5,6 @@
 #include "core/cuda_host_handshake.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
-#include "core/expert_tier.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -25,17 +24,6 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
-
-#ifdef _WIN32
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#else
-#    include <cerrno>
-#    include <fcntl.h>
-#    include <unistd.h>
-#endif
 
 namespace ninfer::models::qwen4_exp {
 namespace {
@@ -91,8 +79,7 @@ ProjectionBytes planes(const Weight& weight) {
     case QType::Q5_G64_FP16: return {elements / 2, elements / 8, elements / 64 * 2};
     case QType::Q6_G64_FP16: return {elements / 2, elements / 4, elements / 64 * 2};
     case QType::Q8_G32_FP16: return {elements, 0, elements / 32 * 2};
-    // Row-scaled E4M3: one code byte per element and one BF16 scale per output row (group size
-    // equals K), no high plane. Host pinning and the device cache copy these two planes verbatim.
+    // Keep one BF16 scale per output row alongside the E4M3 codes.
     case QType::FP8_E4M3FN_ROW_BF16: return {elements, 0, std::size_t(weight.n) * 2};
     default: throw std::invalid_argument("hybrid experts: unsupported native format");
     }
@@ -165,7 +152,6 @@ std::array<Weight, 3> copy_registered(const ops::CpuExpertWeights& expert, std::
     }
     return output;
 }
-
 } // namespace
 
 struct HybridExperts::Impl {
@@ -197,13 +183,7 @@ struct HybridExperts::Impl {
         // The slots from the first, then grow's after them.
         DeviceBuffer cache, grown;
         std::vector<std::int32_t> slot_of, expert_of;
-        // The shared expert scheduler (core/expert_tier.h), driven exactly as ExpertCache drives it
-        // for GGUF host experts: decode and verification routes raise its decayed counts, and a round
-        // swaps the most routed experts the cache lacks into the slots of the least routed ones it
-        // holds. One tier per layer -- the layer's slots are its single pool -- ended by that layer's
-        // adapt() after each decode or verification pass. `queued` holds a round's swaps not started.
-        std::unique_ptr<ExpertTier> tier;
-        std::vector<ExpertTier::Swap> queued;
+        std::vector<double> score;
     };
 
     struct Rank {
@@ -314,11 +294,7 @@ struct HybridExperts::Impl {
             max_top = std::max(max_top, std::size_t(input.top));
             layer.slot_bytes = bytes;
             layer.slot_of.assign(input.experts.size(), -1);
-            // One tier per layer over its single slot pool, with the shared scheduler's defaults
-            // (a round every four passes, decay 0.95, gain_ratio 1.5, min_gain 2, min_count 2).
-            layer.tier = std::make_unique<ExpertTier>(
-                std::vector<std::uint32_t>{static_cast<std::uint32_t>(input.experts.size())},
-                std::vector<std::uint32_t>{0});
+            layer.score.assign(input.experts.size(), 0);
             layer.inputs = std::move(input);
             layers.push_back(std::move(layer));
         }
@@ -396,11 +372,6 @@ struct HybridExperts::Impl {
                 // Equal counts keep ascending expert IDs; the selected placement is frozen
                 // unless adaptive caching was requested and is part of the context image key.
                 fill_cache(layer, 0);
-                // The scheduler starts knowing what the cache holds: every pre-filled expert is Held,
-                // and the cache has no free slot (a swap must name a victim until grow adds some).
-                for (const auto expert : layer.expert_of) {
-                    layer.tier->set(0, expert, ExpertTier::State::Held);
-                }
             }
         }
         supervisor = std::thread([this] { supervise(); });
@@ -440,8 +411,7 @@ struct HybridExperts::Impl {
             auto* host = static_cast<std::byte*>(staging[ring]->data());
             auto* target = slot_base(layer, at);
             for (std::size_t j = 0; j < n; ++j) {
-                const auto expert = layer.expert_of[at + j];
-                pack(layer.inputs.experts[expert], host + j * layer.slot_bytes,
+                pack(layer.inputs.experts[layer.expert_of[at + j]], host + j * layer.slot_bytes,
                      target + j * layer.slot_bytes);
             }
             CUDA_CHECK(cudaMemcpyAsync(target, host, n * layer.slot_bytes, cudaMemcpyHostToDevice, stream));
@@ -484,9 +454,6 @@ struct HybridExperts::Impl {
             layer.expert_of.insert(layer.expert_of.end(), order.begin(),
                                    order.begin() + static_cast<std::ptrdiff_t>(slots));
             fill_cache(layer, have);
-            for (std::size_t slot = have; slot < layer.expert_of.size(); ++slot) {
-                layer.tier->set(0, layer.expert_of[slot], ExpertTier::State::Held);
-            }
             ranks[r].cache_bytes += layer.grown.bytes;
             added[r] += layer.grown.bytes;
             counters.slots += static_cast<std::uint32_t>(slots);
@@ -622,18 +589,9 @@ struct HybridExperts::Impl {
                 if (count != std::numeric_limits<std::uint64_t>::max()) { ++count; }
             }
         }
-        // The shared scheduler counts a decode or verification pass's routes, exactly as ExpertCache's
-        // observe feeds its tier with a learn flag; a wide prompt chunk's routes do not join it here,
-        // so the cache follows the reply's decode routes rather than the prompt's thousands. This is
-        // unconditional for native host experts, as ExpertCache's tier is for GGUF host experts: the
-        // cache follows the conversation by default, not behind an opt-in flag.
-        if (observe && cpu_allowed && layer.tier) {
-            layer.tier->route(0, std::span(host_ids, layer.top * tokens));
-        }
         std::size_t misses = 0;
         for (std::size_t e = 0; e < count; ++e) { misses += routed[e] && layer.slot_of[e] < 0; }
-        std::size_t dma_left =
-            cpu_allowed ? static_cast<std::size_t>(std::ceil(misses * *options.dma_share)) : misses;
+        std::size_t dma_left = cpu_allowed ? static_cast<std::size_t>(std::ceil(misses * *options.dma_share)) : misses;
         std::array<bool, 512> gpu{};
         for (std::size_t e = 0; e < count; ++e) {
             if (!routed[e]) { continue; }
@@ -674,46 +632,23 @@ struct HybridExperts::Impl {
         }
     }
 
-    // Ends a decode or verification pass for `layer`, driving the shared ExpertTier scheduler the
-    // same way ExpertCache::adapt does for GGUF host experts. The tier counts the pass's routes (in
-    // prepare) and, every `every` passes, proposes a round of swaps: the most routed experts the
-    // cache lacks into the slots of the least routed ones it holds. An even share of the round starts
-    // each pass, so a round never holds the bus for longer than a pass's share; a started swap's
-    // victim leaves at once and admit() copies the candidate into its slot (synchronously here, as
-    // the adaptive cache has always done -- the pass has already retired, so nothing reads the old
-    // placement). Caching is transparent: the same weight bytes reach the kernel either way, so the
-    // products are unchanged.
-    void adapt(Layer& layer, bool cpu_allowed, bool observe) {
-        if (!observe || !layer.tier || layer.expert_of.empty()) { return; }
-        if (!cpu_allowed) { return; } // only a decode or verification pass ends the tier's pass
-        auto round = layer.tier->end_pass();
-        if (!round.empty()) { layer.queued = std::move(round); }
-        const auto& opts = layer.tier->options();
-        const std::uint32_t every = std::max<std::uint32_t>(opts.every, 1);
-        const std::size_t share   = (std::size_t(opts.swaps) + every - 1) / every;
-        const std::size_t take    = std::min(share, layer.queued.size());
-        for (std::size_t i = 0; i < take; ++i) {
-            const auto& swap = layer.queued[i];
-            if (layer.slot_of[swap.in] >= 0) { // the misses already admitted the candidate
-                layer.tier->set(0, swap.in, ExpertTier::State::Held);
-                continue;
+    void adapt(Layer& layer, std::size_t tokens, bool observe) {
+        if (observe && options.adaptive_cache && !layer.expert_of.empty()) {
+            const auto* host_ids = static_cast<const std::int32_t*>(routes->data());
+            const auto decay = std::pow(0.999, double(tokens));
+            for (auto& score : layer.score) { score *= decay; }
+            for (std::size_t pair = 0; pair < layer.top * tokens; ++pair) { layer.score[host_ids[pair]] += 1; }
+            std::int32_t best = -1;
+            for (const auto e : used) {
+                if (layer.slot_of[e] < 0 && (best < 0 || layer.score[e] > layer.score[best])) { best = e; }
             }
-            std::size_t slot = 0;
-            if (swap.out >= 0) {
-                const auto victim = std::find(layer.expert_of.begin(), layer.expert_of.end(), swap.out);
-                if (victim == layer.expert_of.end()) { continue; } // the victim already left the cache
-                slot = static_cast<std::size_t>(victim - layer.expert_of.begin());
-                layer.tier->set(0, swap.out, ExpertTier::State::Out);
-            } else {
-                continue; // the native cache pre-fills every slot; a free-slot swap has none to take
+            const auto victim = std::min_element(layer.expert_of.begin(), layer.expert_of.end(), [&](auto a, auto b) {
+                return layer.score[a] < layer.score[b];
+            });
+            if (best >= 0 && layer.score[best] > 1.25 * layer.score[*victim] + 0.5) {
+                admit(layer, best, static_cast<std::size_t>(victim - layer.expert_of.begin()));
             }
-            // admit copies the candidate in, evicts the slot's occupant (the victim) and repoints
-            // slot_of/expert_of, so the next pass reads the candidate from its persistent slot.
-            admit(layer, swap.in, slot);
-            layer.tier->set(0, swap.in, ExpertTier::State::Held);
         }
-        layer.queued.erase(layer.queued.begin(),
-                           layer.queued.begin() + static_cast<std::ptrdiff_t>(take));
     }
 
     void remember_failure() noexcept {
@@ -795,7 +730,7 @@ struct HybridExperts::Impl {
             try {
                 auto& layer = layers[request.tag];
                 RankBinding bind(device, layer.inputs.rank);
-                adapt(layer, cpu_allowed, observe);
+                adapt(layer, tokens, observe);
             } catch (...) { remember_failure(); }
         }
         if (rank.copies && options.adaptive_cache) { rank.copies->publish(request.sequence); }

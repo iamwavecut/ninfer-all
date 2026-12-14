@@ -36,24 +36,6 @@ std::uint16_t bf16(float value) {
     word += 0x7fff + ((word >> 16) & 1);
     return static_cast<std::uint16_t>(word >> 16);
 }
-// Oracle-side decoders, independent of the production helpers. BF16 is float's top half, so it
-// widens to float first (exact) and then to double; E4M3 is decoded from its bit layout in double
-// so the production float decode is checked, not mirrored.
-double bf16_to_double(std::uint16_t bits) {
-    return static_cast<double>(std::bit_cast<float>(std::uint32_t(bits) << 16));
-}
-double e4m3_to_double(std::uint8_t code) {
-    const unsigned exponent = (code >> 3) & 0xF, mantissa = code & 0x7;
-    double magnitude;
-    if (exponent == 0) {
-        magnitude = std::ldexp(double(mantissa), -9);
-    } else if (exponent == 0xF && mantissa == 0x7) {
-        return std::nan("");
-    } else {
-        magnitude = std::ldexp(8.0 + double(mantissa), int(exponent) - 10);
-    }
-    return (code & 0x80) ? -magnitude : magnitude;
-}
 
 struct Bank {
     Weight weight;
@@ -77,29 +59,6 @@ struct Bank {
                 exact[i] = std::bit_cast<float>(std::uint32_t(word) << 16);
             }
             weight.qdata = data.data();
-            return;
-        }
-        if (format == QType::FP8_E4M3FN_ROW_BF16) {
-            weight.layout = QuantLayout::RowScale;
-            weight.scale_dtype = DType::BF16;
-            data.resize(exact.size());              // one E4M3 code byte per element
-            scales.resize(std::size_t(rows) * 2);   // one BF16 scale per output row
-            for (int row = 0; row < rows; ++row) {
-                const std::uint16_t scale_word = bf16(0.002F + float(random() % 8) * 0.001F);
-                scales[std::size_t(row) * 2] = scale_word & 255;
-                scales[std::size_t(row) * 2 + 1] = scale_word >> 8;
-                const double scale = bf16_to_double(scale_word);
-                for (int column = 0; column < columns; ++column) {
-                    auto code = static_cast<std::uint8_t>(random() & 0xFF);
-                    if ((code & 0x7F) == 0x7F) { code = 0x7E; } // E4M3's only NaN would poison the oracle
-                    data[std::size_t(row) * columns + column] = code;
-                    // Decode the stored payload independently; production helpers are not the oracle.
-                    exact[std::size_t(row) * columns + column] = e4m3_to_double(code) * scale;
-                }
-            }
-            weight.qdata = data.data();
-            weight.scales = scales.data();
-            weight.qhigh = nullptr;
             return;
         }
         const int bits = format == QType::Q2_G64_FP16 ? 2 : format == QType::Q4_G64_FP16 ? 4 :
@@ -186,10 +145,6 @@ void run_case(QType gate_type, QType up_type, QType down_type, bool panel) {
         if (!cpu_expert_backend_available(backend)) { continue; }
         for (const bool a8 : {false, true}) {
             if (a8 && gate_type == QType::BF16 && up_type == QType::BF16 && down_type == QType::BF16) { continue; }
-            // FP8 E4M3 on the CPU computes against the BF16-widened activations; the Op rejects
-            // integer_a8 for it, so the int8-activation arm does not apply.
-            if (a8 && (gate_type == QType::FP8_E4M3FN_ROW_BF16 || up_type == QType::FP8_E4M3FN_ROW_BF16 ||
-                       down_type == QType::FP8_E4M3FN_ROW_BF16)) { continue; }
             CpuExpertWeights weights{{gate.weight, a8 && gate_type != QType::BF16},
                                       {up.weight, a8 && up_type != QType::BF16},
                                       {down.weight, a8 && down_type != QType::BF16}};
@@ -248,23 +203,11 @@ void run_case(QType gate_type, QType up_type, QType down_type, bool panel) {
     } else if (gate_type == QType::Q5_G64_FP16) {
         weights.gate.weight.qhigh = nullptr;
         refused([&] { moe_expert_cpu(input[0], weights, workspace, output); });
-    } else if (gate_type == QType::FP8_E4M3FN_ROW_BF16) {
-        weights.gate.integer_a8 = true;
-        refused([&] { moe_expert_cpu(input[0], weights, workspace, output); });
     }
 }
 } // namespace
 
 int main() try {
-    // E4M3 decode spot-checks against the format's published values, independent of the decode
-    // formula the oracle and the production path share.
-    require(e4m3_to_double(0x00) == 0.0, "E4M3 decode: zero");
-    require(e4m3_to_double(0x38) == 1.0, "E4M3 decode: one");
-    require(e4m3_to_double(0x30) == 0.5, "E4M3 decode: one half");
-    require(e4m3_to_double(0x7E) == 448.0, "E4M3 decode: largest finite");
-    require(e4m3_to_double(0x01) == std::ldexp(1.0, -9), "E4M3 decode: smallest subnormal");
-    require(e4m3_to_double(0xB8) == -1.0, "E4M3 decode: negative one");
-    require(std::isnan(e4m3_to_double(0x7F)), "E4M3 decode: NaN");
     for (const bool panel : {false, true}) {
         run_case(QType::Q2_G64_FP16, QType::Q2_G64_FP16, QType::Q2_G64_FP16, panel);
     }
@@ -272,13 +215,11 @@ int main() try {
     run_case(QType::Q5_G64_FP16, QType::Q4_G64_FP16, QType::Q8_G32_FP16, false);
     run_case(QType::BF16, QType::Q2_G64_FP16, QType::Q8_G32_FP16, true);
     run_case(QType::BF16, QType::BF16, QType::BF16, false);
-    run_case(QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_BF16, false);
     H = 2048;
     I = 512;
     run_case(QType::Q4_G64_FP16, QType::Q4_G64_FP16, QType::Q5_G64_FP16, true);
     run_case(QType::Q2_G64_FP16, QType::Q6_G64_FP16, QType::Q8_G32_FP16, false);
     run_case(QType::BF16, QType::BF16, QType::BF16, false);
-    run_case(QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_BF16, false);
     {
         // A geometry neither model has: hidden 2048 with Flash-Next's width.
         Bank gate(QType::BF16, 640, 2048, false, 3), up(QType::BF16, 640, 2048, false, 5),

@@ -50,12 +50,10 @@ private:
  *
  * x contains T contiguous BF16 rows of H stored words; y receives T FP32 rows of H. Gate/up
  * are [W,H], down [H,W], with (H, W) Qwen3.8-Flash-Next's (2560, 640) or Qwen4-35B-A3B's
- * (2048, 512), read from the gate's shape. Host-readable Weight operands retain BF16, native
- * Q2/Q4/Q5/Q6/Q8, or row-scaled FP8 E4M3 planes, row-split or the native expert's 64-row panel
- * layout. Each projection's integer_a8 independently permits private group-32 int8 activations.
- * BF16 and FP8 E4M3 projections require A16: the CPU decodes E4M3 in software against the
- * BF16-widened activations and offers no integer-activation route. The middle stays private FP32,
- * with no semantic cast.
+ * (2048, 512), read from the gate's shape. Host-readable Weight operands retain BF16 or
+ * native Q2/Q4/Q5/Q6/Q8 planes, row-split or the native expert's 64-row panel layout.
+ * Each projection's integer_a8 independently permits private group-32 int8 activations.
+ * BF16 projections require A16. The middle stays private FP32, with no semantic cast.
  *
  * The oracle independently decodes the stored weights and evaluates the full formula in
  * FP64 from BF16 x; neither private activation quantization nor intermediate reductions

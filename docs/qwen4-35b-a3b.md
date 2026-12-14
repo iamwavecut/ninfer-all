@@ -403,9 +403,15 @@ Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every F
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
 tower (`--vision`, resident on the device or, with `--vision-residency overlay`, streamed from pinned
 host memory as [Flash-Next's](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache) is; `cpu` is
-refused for this family; video is not checked on this model). Disk residency and
-tensor parallelism need GGUF expert banks: the published artifacts, or the
-`qwen3_8_flash_next_q8` recipe.
+refused for this family; video is not checked on this model). Tensor parallelism needs GGUF expert banks.
+
+Row-scaled E4M3 experts also support host and disk placement. With `--ada-fp8` on
+a supported GPU, the cache holds the stored codes and BF16 row scales. Leave
+`--expert-dma-share` unset or set it to 1. The GPU computes all FP8 products.
+Without the A8 route, `--ada-fp8-fallback a16` (the default) expands the rows to
+BF16. The optional `int8` fallback requantizes the rows and can change the output.
+The disk cache stores the converted rows in this case, and the MTP experts stay
+on the GPU. GGUF models keep their existing disk placement.
 
 The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight
