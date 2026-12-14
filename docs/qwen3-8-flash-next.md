@@ -966,9 +966,11 @@ an image since admission. For example, three prompts can start with the same cac
 message and a new passage that ends at a shared cache marker. Once one prompt stores the passage,
 the others can resume after it even if they already loaded the system message. With
 [`--host-cache-sharing`](serving.md#shared-pages), concurrent text requests can also use the fork
-inside an unmarked message. The sequences share complete KV pages from that state until a
-rewind or a reset. The admission event reports the initial match. Progress and the final result
-include any additional tokens reused before the first step.
+inside an unmarked message. The sequences share complete KV pages and the target indexer's
+pooled FP32 keys for those pages. A rewind into a shared page copies both before writing.
+The incomplete index block and the MTP index stay private. The admission event reports the
+initial match. Progress and the final result include any additional tokens reused before the
+first step.
 
 An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
