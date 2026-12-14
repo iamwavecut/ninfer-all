@@ -22,6 +22,7 @@
 #include "core/pdl_arch.cuh"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
+#include "ops/common/grid_constant.cuh"
 #include "ops/common/math.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
@@ -252,10 +253,14 @@ __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half
 
 // Split: this CTA takes positions [64 z, 64 z + 64) of the list and leaves its partial softmax in
 // `partial`; otherwise the whole list, normalised into `out`.
-template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false>
+template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false,
+          bool Separate = false>
 __global__ void __launch_bounds__(Group * 32)
     sparse_attention_kernel(const __nv_bfloat16* q, const int* first, const int* selected,
-                            const int* counts, KvPlanes planes,
+                            const int* counts,
+                            const NINFER_GRID_CONSTANT std::conditional_t<Separate,
+                                                                          SparseDecodeRows,
+                                                                          KvPlanes> cache,
                             const std::int32_t* __restrict__ block_table, float scale,
                             __nv_bfloat16* __restrict__ out, float* __restrict__ partial,
                             int q_heads) {
@@ -272,6 +277,14 @@ __global__ void __launch_bounds__(Group * 32)
     __shared__ float query[Group][kHeadDim];
     __shared__ Element keys[kTile * kRowStride];
     __shared__ Element values[kTile * kRowStride];
+    KvPlanes planes;
+    if constexpr (Separate) {
+        const auto& row = cache.rows[blockIdx.x];
+        if (row.table) { block_table = row.table; }
+        planes = {row.k, row.v, row.k_scale, row.v_scale, 2};
+    } else {
+        planes = cache;
+    }
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -290,7 +303,7 @@ __global__ void __launch_bounds__(Group * 32)
     const int warp     = threadIdx.x >> 5;
     const int lane     = threadIdx.x & 31;
     const int q_head   = kv_head * Group + warp;
-    const int position   = *first + t;
+    const int position   = Separate ? first[t] : *first + t;
     const int count    = counts[t];
     const int tail_begin = (position + 1) / 4 * 4;
     const int total      = 4 * count + (position + 1 - tail_begin);
@@ -1152,6 +1165,42 @@ void launch(int group, const __nv_bfloat16* q, const int* first, const int* sele
 }
 
 } // namespace
+
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, const SparseDecodeRows& pages,
+                        const Tensor& table, float scale, WorkspaceArena& workspace,
+                        Tensor& out, cudaStream_t stream) {
+    const int n = q.ne[2];
+    const auto plane = [](const Tensor& x, DType type, int width, int height, int depth) {
+        return x.data != nullptr && x.dtype == type && x.is_contiguous() && x.ne[0] == width &&
+               x.ne[1] == height && x.ne[2] == depth && x.ne[3] == 1;
+    };
+    require(n >= 2 && n <= kSplitTokens && plane(q, DType::BF16, kHeadDim, 16, n) &&
+                plane(out, DType::BF16, kHeadDim, 16, n) && plane(positions, DType::I32, n, 1, 1) &&
+                plane(counts, DType::I32, n, 1, 1) && plane(selected, DType::I32, kTopBlocks, n, 1) &&
+                table.ne[0] > 0 && plane(table, DType::I32, table.ne[0], 1, 1) &&
+                std::isfinite(scale) && scale > 0.0F, "invalid decode group");
+    for (int j = 0; j < n; ++j) {
+        const auto& row = pages.rows[j];
+        require(row.k && row.v && row.k_scale && row.v_scale, "a decode row needs four KV planes");
+    }
+    auto scope = workspace.scope();
+    auto scratch = workspace.alloc(DType::FP32, {kPartialFloats, 16, kSplits, n});
+    auto* partial = static_cast<float*>(scratch.data);
+    auto* dst = static_cast<__nv_bfloat16*>(out.data);
+    pdl::launch_arch(dim3(n, 2, kSplits), 256, 0, stream,
+                     sparse_attention_kernel<8, true, KvCacheStorage::Int8Group64, 6, false, true>,
+                     static_cast<const __nv_bfloat16*>(q.data),
+                     static_cast<const int*>(positions.data),
+                     static_cast<const int*>(selected.data),
+                     static_cast<const int*>(counts.data), pages,
+                     static_cast<const int*>(table.data), scale, dst, partial, 16);
+    CUDA_CHECK(cudaGetLastError());
+    pdl::launch_arch(dim3(n, 16), kHeadDim, 0, stream, sparse_attention_merge_kernel<16>,
+                     static_cast<const float*>(partial),
+                     static_cast<const __nv_bfloat16*>(nullptr), dst);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens) {
     require(tokens > 0, "tokens must be positive");

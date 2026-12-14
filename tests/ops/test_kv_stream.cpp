@@ -1,6 +1,6 @@
 // A streamed sparse-attention layer (kv_stream.h) against the same layer kept resident: one
 // sequence's K and V go through kv_cache_append into a resident identity-layout cache and into the
-// streamed layer's host copy; before every narrow call's attention kv_stream_resolve makes the
+// streamed layer's reverse-mapped host copy; before every narrow call's attention kv_stream_resolve makes the
 // call's blocks resident in a small device pool, and sparse_softmax_attention over the pool must
 // give the resident attention's output bit for bit, since only the addresses differ. After every
 // call the map must be consistent (each slot names the block whose table entry names it) and every
@@ -83,7 +83,7 @@ struct Layer {
     std::vector<PlaneSpec> specs;
     std::vector<std::unique_ptr<GuardedDeviceBuffer>> resident, pool;
     std::vector<std::unique_ptr<PinnedHostBuffer>> host;
-    DeviceBuffer identity, map_memory;
+    DeviceBuffer identity, reverse, map_memory;
     ops::KvStreamMap map;
     PagedKVLayerView resident_view{}, host_view{}, pool_view{};
 
@@ -103,6 +103,8 @@ struct Layer {
         std::vector<std::int32_t> table(static_cast<std::size_t>(pages));
         std::iota(table.begin(), table.end(), 0);
         identity = to_device(table);
+        std::iota(table.rbegin(), table.rend(), 0);
+        reverse = to_device(table);
         map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
         map        = ops::kv_stream_map(map_memory.p, blocks, slots);
         ops::kv_stream_reset(map, nullptr);
@@ -131,7 +133,7 @@ struct Layer {
         resident_view = view([&](std::size_t i) { return resident[i]->data(); }, kPage, pages,
                              identity_table);
         host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, pages,
-                             identity_table);
+                             Tensor(reverse.p, DType::I32, {pages}));
         pool_view     = view([&](std::size_t i) { return pool[i]->data(); }, kBlock, slots,
                              Tensor(map.table, DType::I32, {blocks}));
     }
@@ -158,7 +160,7 @@ struct Layer {
                 const auto* h         = static_cast<const std::uint8_t*>(host[i]->data());
                 for (int head = 0; head < heads; ++head) {
                     const std::size_t source =
-                        ((std::size_t(b / 16) * heads + head) * kPage + (b % 16) * kBlock) * row;
+                        ((std::size_t(pages - 1 - b / 16) * heads + head) * kPage + (b % 16) * kBlock) * row;
                     const std::size_t target = (std::size_t(slot) * heads + head) * kBlock * row;
                     if (std::memcmp(h + source, slots_bytes[i].data() + target, kBlock * row) != 0) {
                         std::cerr << label << ": resident block " << b << " (slot " << slot
@@ -462,8 +464,9 @@ int run_selective_stage(KvCacheStorage storage, std::uint32_t seed, int tokens) 
             const auto* host = static_cast<const std::uint8_t*>(layer.host[i]->data());
             for (int page = 0; page < layer.pages; ++page) {
                 const std::size_t base = std::size_t(page) * page_bytes;
+                const auto source = std::size_t(layer.pages - 1 - page) * page_bytes;
                 const bool equal = expected.count(page) != 0
-                    ? std::memcmp(staged.data() + base, host + base, page_bytes) == 0
+                    ? std::memcmp(staged.data() + base, host + source, page_bytes) == 0
                     : std::all_of(staged.begin() + base, staged.begin() + base + page_bytes,
                                   [](std::uint8_t byte) { return byte == 0x5a; });
                 if (!equal) {

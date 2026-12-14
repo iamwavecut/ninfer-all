@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -127,7 +126,7 @@ struct Slot {
     std::int32_t expert = -1;
     std::uint64_t call  = 0; // the last prepare() that needed it
     bool referenced     = false;
-    bool released       = false; // in the pool's released queue
+    std::int32_t prev   = -1, next = -1; // circular release queue, -1 outside it
     // Bytes from the start of the down region that a down has written: past a smaller down, the
     // tail must be zeroed again.
     std::uint64_t down_written = 0;
@@ -143,8 +142,37 @@ struct Pool {
     std::vector<Slot> slots;
     std::size_t filled = 0; // slots that have held an expert, from the first
     std::size_t hand   = 0; // CLOCK
-    // Taken before the hand's slots: a queued slot routed to again since is skipped.
-    std::deque<std::uint32_t> released;
+    // One entry per released slot. A hit removes it even when the pool has free
+    // slots, so a later release goes to the back. Indices survive grow().
+    std::int32_t oldest = -1;
+    std::size_t members = 0;
+    // A layer that finished its span has used its coldest experts. Let the following
+    // layer take these slots before CLOCK evicts its own inputs. A hit changes Slot::call.
+    std::uint64_t retired_at = 0;
+    std::vector<std::uint32_t> retired;
+
+    void release(std::int32_t index) {
+        Slot& slot = slots[index];
+        if (slot.next >= 0) { return; }
+        slot.referenced = false;
+        if (oldest < 0) {
+            oldest = slot.prev = slot.next = index;
+            return;
+        }
+        slot.prev             = slots[oldest].prev;
+        slot.next             = oldest;
+        slots[slot.prev].next = index;
+        slots[oldest].prev    = index;
+    }
+
+    void unlink(std::int32_t index) {
+        Slot& slot = slots[index];
+        if (slot.next < 0) { return; }
+        slots[slot.prev].next = slot.next;
+        slots[slot.next].prev = slot.prev;
+        if (oldest == index) { oldest = slot.next == index ? -1 : slot.next; }
+        slot.prev = slot.next = -1;
+    }
 };
 
 } // namespace
@@ -175,6 +203,10 @@ struct ExpertStream::Impl {
     ExpertStreamStats stats;
     ReadPool reads{kReadThreads - 1, "expert stream"}; // the caller reads too
 
+    // One layer at a time. Reuse its routing scratch across calls.
+    std::vector<std::int32_t> needed, missing;
+    std::vector<std::uint32_t> counts;
+
     // The batch being staged in the current half: its reads, then the copies out of the half (a
     // copy without a source zeroes its target).
     struct Copy {
@@ -202,6 +234,9 @@ struct ExpertStream::Impl {
         for (auto& spec : specs) {
             Layer layer;
             const std::size_t experts = spec.experts[0].size();
+            counts.reserve(experts);
+            needed.reserve(experts);
+            missing.reserve(experts);
             layer.slot_of.assign(experts, -1);
             for (auto& mirror : layer.mirror) { mirror.assign(experts, nullptr); }
             layer.table_staging = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
@@ -311,6 +346,7 @@ struct ExpertStream::Impl {
         Pool pool;
         pool.rank       = rank;
         pool.slot_bytes = slot_bytes;
+        pool.members    = members.size();
         pool.offset     = offset;
         pool.slots.resize(static_cast<std::size_t>(count));
         if (!pool.slots.empty()) {
@@ -385,10 +421,11 @@ struct ExpertStream::Impl {
                 slot.expert     = -1;
                 slot.call       = 0;
                 slot.referenced = false;
-                slot.released   = false;
+                slot.prev = slot.next = -1;
             }
             pool.filled = 0;
-            pool.released.clear();
+            pool.oldest = -1;
+            pool.retired.clear();
         }
         for (Layer& layer : layers) { std::fill(layer.slot_of.begin(), layer.slot_of.end(), -1); }
         batch_reads.clear();
@@ -461,14 +498,15 @@ struct ExpertStream::Impl {
 
     std::size_t victim(Pool& pool) {
         if (pool.filled < pool.slots.size()) { return pool.filled++; }
-        // Released slots next: none holds an expert this call needs, whose hit cleared the mark.
-        while (!pool.released.empty()) {
-            const std::size_t index = pool.released.front();
-            pool.released.pop_front();
-            if (pool.slots[index].released) {
-                pool.slots[index].released = false;
-                return index;
-            }
+        if (pool.oldest >= 0) {
+            const auto index = pool.oldest;
+            pool.unlink(index);
+            return index;
+        }
+        while (!pool.retired.empty()) {
+            const auto index = pool.retired.back();
+            pool.retired.pop_back();
+            if (pool.slots[index].call == pool.retired_at) { return index; }
         }
         // CLOCK: a slot used since the hand last passed gets another round, a slot this call
         // needs is never taken. The caller has checked that the call fits the pool.
@@ -489,21 +527,45 @@ struct ExpertStream::Impl {
         Layer& layer = layers.at(index);
         Pool& pool   = pools.at(layer.pool);
         ++call;
-        std::vector<std::int32_t> needed;
-        needed.reserve(ids.size());
-        const auto experts = static_cast<std::int32_t>(layer.slot_of.size());
-        for (const std::int32_t id : ids) {
-            if (id >= 0 && id < experts) { needed.push_back(id); }
+        needed.clear();
+        const auto experts   = static_cast<std::int32_t>(layer.slot_of.size());
+        const bool wide      = ids.size() >= 2 * layer.slot_of.size();
+        const bool rank_cold = wide && release_others && layer.spec.recycle_cold && pool.members > 1;
+        if (ids.size() >= layer.slot_of.size()) {
+            // Prompts repeat experts. Emit their IDs in the same order as the short
+            // path and keep the frequencies for the last chunk's eviction order.
+            counts.assign(layer.slot_of.size(), 0);
+            auto* const marks = counts.data();
+            if (rank_cold) {
+                for (const auto id : ids) {
+                    if (id >= 0 && id < experts) { ++marks[id]; }
+                }
+            } else {
+                for (const auto id : ids) {
+                    if (id >= 0 && id < experts) { marks[id] = 1; }
+                }
+            }
+            needed.resize(layer.slot_of.size());
+            std::size_t count = 0;
+            for (std::int32_t id = 0; id < experts; ++id) {
+                needed[count] = id;
+                count += marks[id] != 0;
+            }
+            needed.resize(count);
+        } else {
+            for (const std::int32_t id : ids) {
+                if (id >= 0 && id < experts) { needed.push_back(id); }
+            }
+            std::sort(needed.begin(), needed.end());
+            needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
         }
-        std::sort(needed.begin(), needed.end());
-        needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
         if (needed.size() > pool.slots.size()) {
             throw std::runtime_error("expert stream: one layer routes to " +
                                      std::to_string(needed.size()) +
                                      " experts but its device slots hold " +
                                      std::to_string(pool.slots.size()));
         }
-        std::vector<std::int32_t> missing;
+        missing.clear();
         for (const std::int32_t expert : needed) {
             ++stats.routes;
             const std::int32_t slot = layer.slot_of[expert];
@@ -511,22 +573,38 @@ struct ExpertStream::Impl {
                 ++stats.hits;
                 pool.slots[slot].call       = call;
                 pool.slots[slot].referenced = true;
-                pool.slots[slot].released   = false;
+                pool.unlink(slot);
             } else {
                 missing.push_back(expert);
             }
         }
         if (release_others) {
             for (const std::int32_t s : layer.slot_of) {
-                if (s < 0) { continue; }
-                Slot& slot = pool.slots[s];
-                if (slot.call == call || slot.released) { continue; }
-                slot.released   = true;
-                slot.referenced = false;
-                pool.released.push_back(static_cast<std::uint32_t>(s));
+                if (s >= 0 && pool.slots[s].call != call) { pool.release(s); }
             }
         }
-        if (missing.empty()) { return; }
+        // Keep the normal policy on narrow steps. Eviction order affects CPU routing.
+        if (!wide) { pool.retired.clear(); }
+        const auto retire = [&] {
+            if (!release_others || !layer.spec.recycle_cold) { return; }
+            pool.retired.clear();
+            if (!rank_cold) { return; }
+            // Keep the most frequent quarter of an equal share of the pool out of
+            // this queue. They are still eligible for CLOCK (docs/device-profiles.md).
+            const auto keep = pool.slots.size() / (4 * pool.members);
+            if (needed.size() <= keep) { return; }
+            std::sort(needed.begin(), needed.end(), [&](auto a, auto b) {
+                return counts[a] != counts[b] ? counts[a] > counts[b] : a < b;
+            });
+            pool.retired_at = call;
+            for (std::size_t i = keep; i < needed.size(); ++i) {
+                pool.retired.push_back(static_cast<std::uint32_t>(layer.slot_of[needed[i]]));
+            }
+        };
+        if (missing.empty()) {
+            retire();
+            return;
+        }
         RankBinding bind(device, layer.spec.rank);
         const cudaStream_t stream = layer.spec.stream;
         const auto start          = std::chrono::steady_clock::now();
@@ -592,6 +670,7 @@ struct ExpertStream::Impl {
             slot.referenced       = true;
             layer.slot_of[expert] = static_cast<std::int32_t>(s);
         }
+        retire();
         flush(stream);
         auto* tables = static_cast<std::byte*>(layer.table_staging->data());
         for (int k = 0; k < 3; ++k) {

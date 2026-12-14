@@ -19,6 +19,7 @@
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
 #include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/dmtp_model.h"
 #include "models/qwen4_exp/expert_location.h"
 #include "ninfer/ops/weight_input.h"
 #include "ninfer/model_enums.h"
@@ -256,6 +257,8 @@ struct LoadOptions {
     // Loads the standalone DSpine drafter artifact at this path (--draft-model) onto the device of
     // the head; empty for none. One device or tensor parallelism, as DFlash2.
     std::filesystem::path dspine;
+    // DMTP extends the artifact's MTP block with an external masked drafter.
+    std::filesystem::path dmtp;
     // Tensor parallelism (`--tensor-parallel`): each rank's relative share of every layer, one
     // positive weight per rank; empty for none. Each rank holds a run of every Gated DeltaNet
     // layer's heads, of the sparse-attention layers' KV heads (as far as the two allow) and of the
@@ -335,6 +338,8 @@ public:
         return dflash2_weights_;
     }
 
+    [[nodiscard]] const DmtpModel* dmtp() const noexcept { return dmtp_.get(); }
+
     // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
 
@@ -394,6 +399,7 @@ private:
     std::optional<DFlash2Config> dflash2_config_;
     std::optional<DFlash2Weights> dflash2_weights_;
     std::unique_ptr<dspine::Model> dspine_;
+    std::unique_ptr<DmtpModel> dmtp_;
     std::vector<TensorShare> shares_; // by rank under tensor parallelism
 };
 

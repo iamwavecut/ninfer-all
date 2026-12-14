@@ -224,7 +224,8 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
         impl.lineages[slot],
         [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
             return executor.save_image(slot, nullptr, pages, page_bytes, first);
-        });
+        },
+        ImageAdmission::Required);
     SessionSlotRecord out;
     const auto& anchor = held.anchor;
     if (!anchor.empty() && anchor.size() < held.fed.size() &&

@@ -397,7 +397,7 @@ go through the artifact's proposal head when it stores one, beside the rare toke
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
-(`--expert-residency disk`), the CPU share of a decode call's misses (`--expert-dma-share`), MTP
+(`--expert-residency disk`), a CPU share of misses for host experts (`--expert-dma-share`), MTP
 drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
 Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
@@ -423,6 +423,38 @@ What differs at hidden 2048:
 - A KV head of the sparse attention serves eight query heads. Prompt calls of more than eight
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
+
+### Concurrent decoding
+
+With GGUF experts on one GPU, the engine processes plain decode steps in groups of up to
+eight requests. Each request still gets one step per scheduler round. The groups keep
+the vector arithmetic of a single decode step when more requests join the batch.
+This also applies to plain steps between speculative rounds. It does not change prompt
+chunking or the configured concurrency limit.
+
+On Blackwell a hyper-connection read of up to eight tokens can use a pair of cluster
+launches or three separate kernels. They sum in different orders. For target decoding and
+verification, each such group uses the [one-token schedule](device-profiles.md).
+This keeps the same summation order as requests join or leave and as the number of
+drafts changes. The engine still processes the group in parallel.
+For each group of four FP32 values in stream normalization, the kernel rounds the
+square of the second value first. It adds the other squares with fused multiply-adds
+in the order first, third, fourth. This fixes which product rounds before the first
+addition across CUDA compiler versions.
+
+On the [profiled RTX 4090](device-profiles.md#plain-decode-graphs-on-qwen4-35b-a3b),
+the engine can replay full groups from CUDA graphs prepared at startup. The profile uses
+the configured concurrency. For [grouped attention](device-profiles.md#grouped-attention-on-qwen4-35b-a3b),
+a single launch computes partial sums for the group. Each request reads its own resident INT8
+cache and the blocks its indexer selected. When only some slots are occupied, a batch must still match
+a captured group in size and order to use its graph.
+
+For independent requests that never reuse a prefix, `--no-prefix-reuse` can save
+device memory. When structured output is also off, each slot needs only one state
+snapshot. With prefix reuse on, the engine allocates a second snapshot at startup
+even if every request sets `cache_prompt` to `false`. A 16-slot UD-IQ4_XS server
+with INT8 KV, 2048 positions per slot and no drafter on an RTX 4090 used 987 MiB
+for snapshots with prefix reuse off and 1974 MiB with it on.
 
 ## Checks on the release
 
@@ -1258,6 +1290,87 @@ tokens after the same prompt and kept different numbers of tokens a round. On ev
 with drafts wrote the tokens of the same run without them, and host experts wrote the tokens of
 device experts at 65,130.
 
+### Long prompts with disk experts
+
+If a prompt needs two passes over the expert weights, try `--prefill-chunk 2048`.
+Check the span size in the engine's startup line. With a single request, the larger
+chunk can put the entire prompt in one span. The engine can then process all its
+chunks at each layer before it reads the next layer's experts.
+
+For example, the Q8_0 artifact has 31.875 GiB of routed experts in its text layers.
+This Linux host had 31.26 GiB of RAM and a 21.22 GiB container limit. A single
+RTX 3090 (350 W limit, 420 W stock), a Ryzen 5 3600 and a Lexar NM710 NVMe drive
+ran the CUDA 12.9 build of 2026-12-13.5 with the IQ4_NL table on disk.
+These measurements used CLOCK without the frequency policy below.
+The settings were `--expert-residency disk --expert-direct off --expert-dma-share 1`,
+`--max-context 32768 --kv-dtype int8 --spec none --no-prefix-reuse`.
+Each cache size ran the same 18,432-token prompt and eight greedy output tokens
+with chunks of 1,024, 2,048, 2,048 and 1,024 tokens, each in a fresh server.
+All eight answers had the same token IDs.
+
+| Expert cache, MiB | Chunk | Span | Request time, s | Mean reads, GiB | Decode, tok/s | GPU used, MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096 | 1024 | 16384 | 35.03 / 34.97 | 52.65 | 4.04 | 9336 |
+| 4096 | 2048 | 32768 | 20.56 / 20.81 | 27.54 | 3.92 | 10110 |
+| auto | 1024 | 16384 | 33.97 / 33.62 | 51.21 | 5.80 | 23762 |
+| auto | 2048 | 32768 | 19.86 / 19.76 | 27.05 | 5.91 | 23760 |
+
+Reads are the change in the server process's `read_bytes` during the request,
+including the table. The test requested eviction of both files from the OS page
+cache before each launch. GPU use was sampled after each request. The larger chunk
+used 774 MiB more with the fixed cache and slowed decode in both runs. With
+`auto`, the engine reduced the expert cache from 18,518 to 17,743 MiB.
+The gain came from prompt processing. A prompt that already fits in one span
+cannot save a pass this way. This test covers one input and one KV format.
+
+### Disk expert reuse
+
+With an automatic expert cache and `--expert-direct off`, the RTX 3090 profile can
+[reuse slots from the preceding layer](device-profiles.md#disk-expert-reuse-on-qwen4-35b-a3b)
+before the CLOCK sweep for 2,048-token chunks. Other chunk sizes keep CLOCK.
+For wide prompts the engine builds the list of experts in a single
+array of marks. With 256 experts, a 1,024-token chunk uses 1 KiB for the list instead of
+32 KiB. The engine keeps the stored weights and visits the experts in the same order.
+
+On Linux with CUDA 12.9.1, an RTX 3090 at 300 W (350 W stock), a Ryzen 9 5950X,
+23 GiB of RAM available to the container and a Samsung 990 PRO NVMe drive, each
+server ran three greedy requests in order. The counts below are input and output tokens.
+The Q8_0 artifact and separate table were on disk. The settings were
+`--expert-residency disk --expert-direct off --expert-cache-mib auto --expert-dma-share auto`,
+`--max-context 32768 --max-concurrency 1 --kv-dtype int8 --spec none --no-prefix-reuse`.
+The disk path in this test computed all expert products on the GPU, including those
+missing from the device cache. These runs did not measure a CPU share.
+The host requested eviction of both files from the OS page cache before each server start.
+The expert cache held its contents between requests within a process.
+The 1,024-token rows show an experimental setting outside the built-in profile.
+
+| Chunk | 18,432 + 16, s | 512 + 48, s | 28,672 + 16, s | Total, s | Reads, GiB | Decode, tok/s | Peak GPU sample, MiB |
+|---|---|---|---|---|---|---|---|
+| 1024 | 22.45 → 14.76 | 7.61 → 4.06 | 21.82 → 15.68 | 51.89 → 34.50 | 103.82 → 48.05 | 21.87 → 28.18 | 23758 → 23758 |
+| 2048 | 14.14 → 12.53 | 7.04 → 4.36 | 14.77 → 13.07 | 35.95 → 29.95 | 59.22 → 44.69 | 18.15 → 24.46 | 23760 → 23760 |
+
+Times are means over two runs in reverse order, excluding startup. The first column of
+each pair used sorting and CLOCK, the second used compaction and the frequency policy.
+Read volume is the mean change in the server's `read_bytes` over the three requests.
+Decode rates exclude the first token. All token IDs matched. With 1,024-token chunks the total
+time fell by 33.59% and 33.45% in the two pairs. With 2,048-token chunks it fell by 16.63%
+and 16.71%. On the 512-token input, decode slowed from 31.39 to 23.53 tok/s and from
+28.50 to 21.50 tok/s respectively. The longest gap between streamed fragments on this
+request grew from 79 to 102 ms at 1,024. The earlier first token saved more time than
+the slower decode cost for these 48-token answers.
+
+With 1,024-token chunks and `--expert-dma-share 1`, a second comparison used
+18,432 + 8, 512 + 256 and 38 + 256 tokens in order. Total time fell from 39.38
+to 27.74 s. The second request took 13.17 and 9.30 s despite slower decode
+(39.02 to 35.41 tok/s). The last took longer in both pairs, by 0.67% and 1.16%.
+Its decode rate fell from 73.34 to 71.53 tok/s. All answers matched by token ID.
+These results cover this workload on one Linux host.
+
+On a second RTX 3090 at 350 W with 1,024-token chunks, repeated greedy runs of
+the second workload produced different tokens with both CLOCK and frequency-based
+reuse. The cause is unresolved. The 2,048-token runs on this host matched across
+repeats. This comparison does not establish equivalence between chunk sizes.
+
 ### Long contexts with device experts
 
 With device experts on one GPU, the sparse-attention KV streams from pinned host memory, as with
@@ -1707,6 +1820,50 @@ convolution, gates and recurrence; one split of L1 and shared memory for every k
 
 Not measured: Blackwell cards other than the RTX 5090, Turing and Volta cards, tensor parallelism
 and pipeline stages, dense Qwen4, Edge0, and disk experts with this build.
+
+## DMTP drafting
+
+Use the [BF16 DMTP overlay](https://huggingface.co/WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3)
+with a target that includes its MTP block. Keep the target and its n-gram table as they are.
+To convert the [original checkpoint](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)
+yourself, use the [DMTP recipe](weight-conversion.md#qwen4-dmtp-companion).
+
+```sh
+hf download WaveCut/Qwen4-35B-A3B-DMTP-NInfer-v3 \
+  Qwen4-35B-A3B-DMTP-BF16-ninfer-v3.ninfer --local-dir models
+
+ninfer-serve models/qwen4.ninfer --ngram-table models/table.ninfer \
+  --spec dmtp --draft-model models/Qwen4-35B-A3B-DMTP-BF16-ninfer-v3.ninfer \
+  --max-context 8192 --max-concurrency 1
+```
+
+The same options work with the CLI. The target's MTP block proposes the first token. DMTP
+uses its hidden vector, the anchor and the first proposal to predict up to six more tokens.
+The target verifies the chain with the request's sampling rules. Only committed tokens enter
+the drafter's history. A rejected proposal never becomes context. `--draft-tokens` counts
+the first proposal and the continuation together. It accepts 2 through 7 and defaults to 7.
+For concurrent requests the verifier keeps anchors and proposals within eight columns.
+Two active requests get up to three drafts each, three or four get the MTP token alone,
+and five or more decode normally until fewer remain. A short chain with a continuation
+still runs the eight-column block. It scores fewer columns and reduces target verification
+work. For a single draft use `--spec mtp --draft-tokens 1`.
+
+This companion requires the four-stream 40-layer target with the full 248,320-token
+vocabulary, device embeddings, the full output head and one GPU. Use text input, up to eight
+requests and at most 262,144 context positions. Omit Vision, loop adapters, copy drafting,
+adaptive widths and draft confidence thresholds. The engine never selects DMTP automatically.
+
+The companion adds 717,714,432 bytes of BF16 weights. Each sequence keeps four sliding
+layers with 2,048 previous positions each and one full-history layer. Each position per
+layer takes 2,048 bytes. At 32,768 positions the companion KV uses 80 MiB per sequence
+before snapshots and workspace. Prefix images include the companion's identity. Different
+companions cannot reuse one another's images.
+
+Start with one request. Compare against `--spec mtp --draft-tokens 2` on your own prompts.
+A long run of accepted proposals can pay for the extra block. When the target regularly
+rejects its early proposals, MTP alone can be faster. The server reports accepted and
+proposed tokens per request. Include prompt time in the comparison, especially for short
+answers. The batch gate can choose an ordinary step when it measures higher throughput.
 
 ## DFlash2 drafting
 

@@ -599,7 +599,9 @@ Materializer 按实际使用的 parent 去重，安排 device/host backing，再
 各段合并为 4096-byte 对齐的区间，切成 16 MiB 的块，由 8 个线程各自用对齐的 staging 做 direct
 I/O 读取，再复制到目标位置，不经过 page cache。Pinned 块是普通匿名页（`HostPages`），由这些
 复制在多个线程上缺页分配，读完后整体注册一次；`cudaHostAlloc` 在单线程上清零并锁定同样大小的
-内存要慢数倍。Device 对象经 pinned staging 以 direct I/O 上传。
+内存要慢数倍。Device 对象经 pinned staging 以 direct I/O 上传。超过 64 MiB 的连续区间可并行
+预读到已有的 staging 环（最多 4 个槽，每槽 64 MiB）。上传线程等待槽上一次传输的事件后才能
+发起读取，按文件顺序取得结果并提交传输。错误退出时也先等待读取任务结束，再释放槽。
 
 Device 对象的 padding、tail 清零与 H2D 上传在同一 rank 的 transfer stream 上排序，完成或
 失败退出时先排空该 stream，再释放 staging。不能依赖 default stream 的 memset 去排序

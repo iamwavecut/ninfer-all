@@ -6,14 +6,15 @@
 // and feeds them to mma.m16n8k16 with BF16 inputs and FP32 accumulation. Each lane owns whole
 // 64-value blocks of two rows (block b belongs to lane b % 4 within its group). Each MMA operand
 // pair holds the two values of one stored code byte. The input and middle use the same order.
-// Changing the pairing changes how the tensor cores round the sum. On sm_80 through sm_89 the
-// decoder forms exact BF16 weights scaled by 2^-9, and the kernels multiply the sums by 2^9.
+// Changing the pairing changes how the tensor cores round the sum. Without native FP4-to-BF16 conversion,
+// the decoder scales BF16 weights by 2^-9 and the kernels multiply the sums by 2^9.
 #include "moe_experts_nvfp4_tc.h"
 
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
 #include <cuda_bf16.h>
@@ -178,7 +179,8 @@ __device__ __forceinline__ void load_inputs(std::uint32_t (&out)[16], const std:
 
 // The 32 weights of a half block as 16 BF16 pairs: code byte p's two values times the scale of
 // its sub-block (bytes 0 .. 7 the first scale, 8 .. 15 the second).
-#    if __CUDA_ARCH__ >= 1000
+// Use the same capability check for the conversion and its scale correction.
+#    if NINFER_NATIVE_FP8_FP4_PAIR_CVT
 __device__ __forceinline__ void decode_half(const std::uint32_t (&words)[4], std::uint32_t scales,
                                             std::uint32_t (&out)[16]) {
     std::uint32_t pair;
@@ -259,7 +261,7 @@ __device__ __forceinline__ void mma_frag(const FragW& f, const std::uint32_t (&x
 
 #endif // __CUDA_ARCH__ >= 800
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if NINFER_NATIVE_FP8_FP4_PAIR_CVT
 constexpr float kSumFold = 1.0f;
 #else
 constexpr float kSumFold = 512.0f;
