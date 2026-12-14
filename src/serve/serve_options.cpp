@@ -236,6 +236,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
+           "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
+           "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
            "                                cut a prefill step to about N ms, or to about one\n"
            "                                decode round, while others generate (0: the\n"
@@ -973,6 +975,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 require_value("--decode-rounds-per-prefill"), "decode-rounds-per-prefill"));
             if (options.decode_rounds_per_prefill > 4096) {
                 throw std::invalid_argument("--decode-rounds-per-prefill must be in [0,4096]");
+            }
+            continue;
+        }
+        if (arg == "--peer-prefill-span-chunks") {
+            options.peer_prefill_span_chunks = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--peer-prefill-span-chunks"), "peer-prefill-span-chunks"));
+            if (options.peer_prefill_span_chunks > 8) {
+                throw std::invalid_argument("--peer-prefill-span-chunks must be in [0,8]");
             }
             continue;
         }

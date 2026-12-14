@@ -699,6 +699,9 @@ struct EngineOptions {
     // decoding streams a token per chunk; 0 is prefill_chunk / 64. Qwen3.8-Flash-Next counts a
     // speculative round as the tokens its requests fed on average.
     std::uint32_t decode_rounds_per_prefill = 0;
+    // Qwen4Exp limits a prefill span to this many chunks when a concurrent
+    // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
+    std::uint32_t peer_prefill_span_chunks = 0;
     // While another request generates, a prefill step is cut so the prefill cost model, scaled by
     // the ratio of observed to predicted step times, predicts it to take at most this many
     // milliseconds: a multiple of 128 tokens, at least 512. Each token of the other streams then

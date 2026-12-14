@@ -395,6 +395,10 @@ go through the artifact's proposal head when it stores one, beside the rare toke
 `--spec none` decodes without drafts. [Speed on an RTX
 3090](#speed-on-an-rtx-3090) compares them.
 
+In `ninfer-serve`, use [`--peer-prefill-span-chunks N`](serving.md#execution-behavior)
+to limit how long a short prompt waits behind a long prefill. The default is off.
+A cap of one chunk gives the shortest scheduling interval.
+
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
 (`--expert-residency disk`), a CPU share of misses for host experts (`--expert-dma-share`), MTP
