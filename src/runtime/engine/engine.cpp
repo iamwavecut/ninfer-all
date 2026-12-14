@@ -5,6 +5,7 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
 #include "core/host_memory.h"
@@ -378,6 +379,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
     return options;
 }
 
+// The Engine's options: each family's resolution of the request's, then their normalization.
+EngineOptions prepared_engine_options(EngineOptions options) {
+    return runtime::normalize_engine_options(with_family_speculation(
+        with_family_context_cache(with_family_attention(with_family_steering(with_family_embedding(
+            with_family_kv_host_tier(with_expert_options(std::move(options)))))))));
+}
+
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel
 // exchange included, stage through pinned host memory instead of reading each other's memory.
 void report_peer_access(const EngineOptions& options, const DeviceContext& device) {
@@ -701,10 +709,7 @@ public:
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
 
     explicit Impl(EngineOptions engine_options)
-        : options(runtime::normalize_engine_options(with_family_speculation(
-              with_family_context_cache(with_family_attention(with_family_steering(
-                  with_family_embedding(with_family_kv_host_tier(
-                      with_expert_options(std::move(engine_options)))))))))),
+        : options(prepared_engine_options(engine_options)),
           device(initialize_device(options)),
           clock_floor(device.device_ids(), options.gpu_clock_floor_mhz) {
         if (options.speculative.backend == SpeculativeBackend::DMtp &&
@@ -721,6 +726,76 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        construct(std::move(engine_options));
+    }
+
+    // The family's instance and core. A drafter the Engine chose itself (no --spec,
+    // with_family_speculation) adds its weights and its rounds' buffers to the device; where the
+    // device then refuses the requests' state, KV or workspace, the Engine frees the attempt and
+    // loads again without drafts, as it would have before it chose them. Qwen4-35B-A3B at two
+    // requests of 524,288 positions with INT8 KV and Vision in overlay on an RTX 3090 (24 GB)
+    // started with 406 MiB free without its MTP block, whose 0.7 GiB then left too little.
+    void construct(EngineOptions requested) {
+        if (!options.speculative.automatic ||
+            options.speculative.backend == SpeculativeBackend::None) {
+            construct_family();
+            return;
+        }
+        // The attempt's failed phases end the startup only where the Engine does not load again:
+        // they wait here and reach the observer when the failure is not the device's memory.
+        const StartupObserver observer = options.startup_observer;
+        const auto failed = std::make_shared<std::vector<StartupEvent>>();
+        if (observer.callback) {
+            options.startup_observer.callback = [observer, failed](const StartupEvent& event) {
+                if (event.status == StartupStatus::Failed) {
+                    failed->push_back(event);
+                } else {
+                    observer.callback(event);
+                }
+            };
+        }
+        try {
+            construct_family();
+            options.startup_observer = observer;
+            return;
+        } catch (const DeviceMemoryExhausted& error) {
+            release_family();
+            runtime::publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Warning,
+                "speculation: the drafts chosen without --spec do not fit the device beside the "
+                "requests' state, KV and workspace (%s); loading again without drafts",
+                error.what());
+        } catch (...) {
+            options.startup_observer = observer;
+            for (const StartupEvent& event : *failed) {
+                try {
+                    observer.callback(event);
+                } catch (...) {}
+            }
+            throw;
+        }
+        requested.speculative.automatic = false;
+        // The floor applies only to drafts.
+        requested.speculative.draft_min_p.reset();
+        options = prepared_engine_options(std::move(requested));
+        construct_family();
+    }
+
+    // Frees a construction attempt's core and instance, and with them their device memory.
+    void release_family() {
+        core.emplace<std::monostate>();
+        active.reset();
+        flash.reset();
+        gemma.reset();
+        flint.reset();
+        deepseek.reset();
+        hy4.reset();
+        inkling.reset();
+        device.synchronize();
+    }
+
+    // The instance and core of the artifact's family under options.
+    void construct_family() {
         if (runtime::is_gemma4_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "Gemma 4", kMaximumConcurrency);
             auto constructed    = runtime::construct_gemma4(options, device);
