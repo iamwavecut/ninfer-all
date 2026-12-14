@@ -424,6 +424,38 @@ What differs at hidden 2048:
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
 
+### Concurrent decoding
+
+With GGUF experts on one GPU, the engine processes plain decode steps in groups of up to
+eight requests. Each request still gets one step per scheduler round. The groups keep
+the vector arithmetic of a single decode step when more requests join the batch.
+This also applies to plain steps between speculative rounds. It does not change prompt
+chunking or the configured concurrency limit.
+
+On Blackwell a hyper-connection read of up to eight tokens can use a pair of cluster
+launches or three separate kernels. They sum in different orders. For target decoding and
+verification, each such group uses the [one-token schedule](device-profiles.md).
+This keeps the same summation order as requests join or leave and as the number of
+drafts changes. The engine still processes the group in parallel.
+For each group of four FP32 values in stream normalization, the kernel rounds the
+square of the second value first. It adds the other squares with fused multiply-adds
+in the order first, third, fourth. This fixes which product rounds before the first
+addition across CUDA compiler versions.
+
+On the [profiled RTX 4090](device-profiles.md#plain-decode-graphs-on-qwen4-35b-a3b),
+the engine can replay full groups from CUDA graphs prepared at startup. The profile uses
+the configured concurrency. For [grouped attention](device-profiles.md#grouped-attention-on-qwen4-35b-a3b),
+a single launch computes partial sums for the group. Each request reads its own resident INT8
+cache and the blocks its indexer selected. When only some slots are occupied, a batch must still match
+a captured group in size and order to use its graph.
+
+For independent requests that never reuse a prefix, `--no-prefix-reuse` can save
+device memory. When structured output is also off, each slot needs only one state
+snapshot. With prefix reuse on, the engine allocates a second snapshot at startup
+even if every request sets `cache_prompt` to `false`. A 16-slot UD-IQ4_XS server
+with INT8 KV, 2048 positions per slot and no drafter on an RTX 4090 used 987 MiB
+for snapshots with prefix reuse off and 1974 MiB with it on.
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for

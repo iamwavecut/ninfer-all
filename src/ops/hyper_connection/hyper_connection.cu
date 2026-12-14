@@ -168,11 +168,17 @@ __device__ __forceinline__ void normalize_stream(
             reinterpret_cast<float4*>(stack + base)[at] = x[v];
         }
     }
-    float local = x[0].x * x[0].x + x[0].y * x[0].y + x[0].z * x[0].z + x[0].w * x[0].w;
+    // Fix the first rounded square. Otherwise the compiler can contract either of
+    // the first two products with the addition and change the FP32 injection.
+    const auto square_sum = [](float4 v) {
+        float sum = __fmul_rn(v.y, v.y);
+        sum = fmaf(v.x, v.x, sum);
+        sum = fmaf(v.z, v.z, sum);
+        return fmaf(v.w, v.w, sum);
+    };
+    float local = square_sum(x[0]);
 #pragma unroll
-    for (int v = 1; v < kVectors; ++v) {
-        local += x[v].x * x[v].x + x[v].y * x[v].y + x[v].z * x[v].z + x[v].w * x[v].w;
-    }
+    for (int v = 1; v < kVectors; ++v) { local += square_sum(x[v]); }
     float sum = warp_sum(local);
     if ((threadIdx.x & 31) == 0) { partial[threadIdx.x >> 5] = sum; }
     __syncthreads();
@@ -1537,7 +1543,8 @@ template <class G> std::string read_key(bool q8) {
 template <class G>
 void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
           const HyperConnectionWeights& weights, float eps, WorkspaceArena& workspace,
-          Tensor& mixed, Tensor* inject_weights, cudaStream_t stream) {
+          Tensor& mixed, Tensor* inject_weights, cudaStream_t stream,
+          HyperConnectionOrder order) {
     require(aligned16(stack.data), "the read's stack must be 16-byte aligned");
     const std::int32_t tokens = stack.ne[2];
     require(tokens > 0, "tokens must be positive");
@@ -1653,9 +1660,10 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    const int route_width = order == HyperConnectionOrder::Decode ? 1 : tokens;
     if (ninfer::pdl::arch_device() && q8(weights.down) == q8(weights.up) &&
         (!has_inject || q8(weights.inject) == q8(weights.down)) &&
-        device_route_schedule(read_key<G>(q8(weights.down)), tokens) != "narrow") {
+        device_route_schedule(read_key<G>(q8(weights.down)), route_width) != "narrow") {
         const ClusterRead read{
             .stack    = static_cast<float*>(stack.data),
             .y        = y != nullptr ? y->data : nullptr,
@@ -1809,20 +1817,20 @@ std::size_t hyper_connection_read_workspace_bytes(std::int32_t streams, std::int
 
 void hyper_connection_read(const Tensor& stack, const HyperConnectionWeights& weights, float eps,
                            WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, HyperConnectionOrder order) {
     with_stack(stack, [&](auto g) {
         read<decltype(g)>(stack, nullptr, nullptr, weights, eps, workspace, mixed, inject_weights,
-                          stream);
+                          stream, order);
     });
 }
 
 void hyper_connection_write_read(Tensor& stack, const Tensor& y, const Tensor& previous_inject,
                                  const HyperConnectionWeights& weights, float eps,
                                  WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, HyperConnectionOrder order) {
     with_stack(stack, [&](auto g) {
         read<decltype(g)>(stack, &y, &previous_inject, weights, eps, workspace, mixed,
-                          inject_weights, stream);
+                          inject_weights, stream, order);
     });
 }
 

@@ -1894,7 +1894,15 @@ The hyper-connection projections (97 down/up pairs and 96 inject matrices) are s
 went from 81.3-93.6 to 84.5-97.7 tok/s and decode with three MTP drafts from 84.5-114.4 to 83.0-120.4.
 Up to eight tokens the kernels decode the weights to exact FP32 values; wider calls round them to
 BF16 for the tensor-core products, which costs prompts and batches of nine or more tokens 5-57% more
-for these reads. Perplexity with host experts (4,096-token windows advancing by 2,048, int8 KV):
+for these reads. For target decoding and verification calls of up to eight tokens,
+the device profile selects the [hyper-connection schedule](device-profiles.md) at width
+one. This keeps the order of the sums when the batch or draft count changes.
+For each group of four FP32 values in stream normalization, the kernel rounds the
+square of the second value first. It adds the other squares with fused multiply-adds
+in the order first, third, fourth. This fixes which product rounds before the first
+addition across CUDA compiler versions.
+
+Perplexity with host experts (4,096-token windows advancing by 2,048, int8 KV):
 
 | Corpus | BF16 | Q8_0 | Change |
 |---|---:|---:|---:|

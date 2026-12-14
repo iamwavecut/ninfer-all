@@ -359,6 +359,8 @@ public:
     [[nodiscard]] bool runs_branches() const noexcept;
     // The most logit rows one pass leaves.
     [[nodiscard]] std::uint32_t max_logit_rows() const noexcept;
+    // The most sequences in a plain generation step that keep the target's decode arithmetic.
+    [[nodiscard]] std::uint32_t plain_step_width() const noexcept;
     // Runs one token of each of `sequences` (distinct) at its next position in one pass, and
     // leaves their logits in logits(), one column per sequence in that order. The experts read
     // their weights once for the whole batch; each sequence's mixers run on its own state.

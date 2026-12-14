@@ -1438,6 +1438,32 @@ int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
     if (!artifact || !*artifact) { return 77; }
+    if (const char* plain = std::getenv("NINFER_FLASH_NEXT_PLAIN_BATCH");
+        plain && std::string_view(plain) == "1") {
+        auto o = options(artifact);
+        o.devices = {0};
+        o.max_concurrency = o.max_pending_requests = 16;
+        o.max_context = 2048;
+        o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(16 * o.max_context);
+        ninfer::Engine engine(o);
+        std::vector<std::vector<ninfer::TokenId>> reference;
+        std::vector<ninfer::GenerationHandle> pending;
+        for (int j = 0; j < 16; ++j) {
+            reference.push_back(engine.generate(engine.prepare_tokens(tokens(60, j + 1), false),
+                                                request(80)).generated_token_ids);
+        }
+        for (int j = 0; j < 16; ++j) {
+            pending.push_back(engine.submit(engine.prepare_tokens(tokens(60, j + 1), false),
+                                            request(80)));
+        }
+        for (std::size_t j = 0; j < pending.size(); ++j) {
+            const auto result = pending[j].wait();
+            check(result.generated_token_ids.size() == 80 &&
+                      result.generated_token_ids == reference[j],
+                  "plain A3B batch matches solo row " + std::to_string(j));
+        }
+        return failures ? 1 : 0;
+    }
     if (const char* confidence = std::getenv("NINFER_FLASH_NEXT_CONFIDENCE_ONLY");
         confidence && std::string_view(confidence) == "1") {
         draft_confidence_test(artifact);

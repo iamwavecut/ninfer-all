@@ -286,6 +286,8 @@ NINFER_FLASH_NEXT_DEVICES=0,1 \
   ctest --test-dir build -R '^ninfer_qwen4_exp_engine_real$' --output-on-failure
 ```
 
+`NINFER_FLASH_NEXT_PLAIN_BATCH=1` compares 16 simultaneous greedy requests with their solo
+outputs on a Qwen4-35B-A3B GGUF conversion with GPU experts on device 0.
 `NINFER_FLASH_NEXT_CACHE_ONLY=1` runs the image spill/restore/isolation regression alone.
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is

@@ -924,6 +924,14 @@ struct Part {
     std::uint32_t offset = 0;
 };
 
+[[nodiscard]] bool bound_batch(const PassGraphs& shape, std::span<const Part> parts) {
+    return !shape.graphs.empty() &&
+           std::equal(shape.batch.begin(), shape.batch.end(), parts.begin(), parts.end(),
+                      [](const SequenceState* sequence, const Part& part) {
+                          return sequence == part.sequence;
+                      });
+}
+
 // Columns [column, column + count) of a pass, which one or more parts hold.
 struct ColumnRun {
     std::int32_t column = 0;
@@ -1185,6 +1193,10 @@ struct Executor::Impl {
     // early. The warm-up captures every shape the options allow, and the device memory they took
     // on the rank that gave the most.
     PassGraphs decode_graphs;
+    // A group holds one consecutive run of slots captured during warm-up. Never
+    // update a graph in response to arrivals, cancellations or shorter batches.
+    std::vector<PassGraphs> plain_groups;
+    bool grouped_attention = false;
     std::array<PassGraphs, kMaxLookupDrafts + 2> verify_graphs;
     // Verifications of several sequences at one width, by the sequences and the width.
     std::map<std::pair<std::size_t, std::int32_t>, PassGraphs> batch_verify_graphs;
@@ -1860,6 +1872,7 @@ struct Executor::Impl {
             }
         };
         reset_segments(decode_graphs);
+        for (auto& group : plain_groups) { reset_segments(group); }
         for (auto& shape : verify_graphs) { reset_segments(shape); }
         for (auto& [key, shape] : batch_verify_graphs) { reset_segments(shape); }
         const auto reset_chains = [&](auto& shapes) {
@@ -6018,7 +6031,8 @@ struct Executor::Impl {
     // With `kv_only` (a K/V-only last layer, kv_only_pass), only the part's KV and indexer appends
     // run, which leave the sequence's state as the whole step leaves it.
     void qsa_part(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
-                  std::int32_t t, const AttentionInputs& in, bool kv_only = false) {
+                  std::int32_t t, const AttentionInputs& in, bool kv_only = false,
+                  ops::SparseDecodeRows* rows = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -6142,7 +6156,7 @@ struct Executor::Impl {
                                     indexing);
         }
         qsa_attend(a, state, rank, part, t, index, first, read,
-                   (pooled_read || selective) ? &cache : nullptr, false, selective);
+                   (pooled_read || selective) ? &cache : nullptr, false, selective, rows);
         if (streamed && !pooled_read) {
             ops::kv_stream_evict(state.map, block(in.first),
                                  block(in.first + std::uint32_t(n) - 1) + 1, s);
@@ -6215,7 +6229,8 @@ struct Executor::Impl {
     void qsa_attend(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
                     std::int32_t t, const Tensor& index, const Tensor& first,
                     const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr,
-                    bool gated = false, bool selective = false) {
+                    bool gated = false, bool selective = false,
+                    ops::SparseDecodeRows* rows = nullptr) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
@@ -6228,9 +6243,10 @@ struct Executor::Impl {
                              static_cast<std::int32_t>(pooled_slots)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                         config.norm_unit_offset};
-        Tensor selected(rank.selected, DType::I32,
+        const int row = rows ? part.column : 0;
+        Tensor selected(rank.selected + 512 * row, DType::I32,
                         {static_cast<std::int32_t>(config.indexer_block_budget()), n});
-        Tensor counts(rank.counts, DType::I32, {n});
+        Tensor counts(rank.counts + row, DType::I32, {n});
         {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, options.rope_yarn,
@@ -6242,6 +6258,11 @@ struct Executor::Impl {
         if (gate_here) {
             CUDA_CHECK(cudaEventRecord(rank.side.join, rank.side.stream));
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
+        }
+        if (rows) {
+            rows->rows[row] = {read.k_pages.data, read.v_pages.data, read.k_scale_pages.data,
+                               read.v_scale_pages.data};
+            return;
         }
         if (host != nullptr) {
             if (selective) {
@@ -6339,6 +6360,13 @@ struct Executor::Impl {
             qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop,
                         !kv_only);
         }
+        ops::SparseDecodeRows rows{};
+        bool grouped = plan.qsa && !kv_only && branch_capture == nullptr && !verifying &&
+                       t >= 2 && t <= kVectorTokens && grouped_attention &&
+                       parts.size() == std::size_t(t);
+        for (int j = 0; grouped && j < t; ++j) {
+            grouped = parts[j].column == j && parts[j].count == 1;
+        }
         const bool together = recurrences_together(plan, i, rank, parts, state_of);
         const bool convolved =
             together && convolutions_together(plan, i, rank, parts, state_of);
@@ -6351,9 +6379,20 @@ struct Executor::Impl {
                 if (!convolved) { gdn_part(plan, i, state, rank, part, t, records, !together); }
             } else {
                 qsa_part(*plan.qsa, state, rank, part, t, target_inputs(i, state, rank, part),
-                         kv_only);
+                         kv_only, grouped ? &rows : nullptr);
             }
             if (k == 0) { capture_branch_layer(state, slot, rank, kMixerRegions); }
+        }
+        if (grouped) {
+            const QsaPlanes p = qsa_planes(*plan.qsa, rank, t, nullptr);
+            const Tensor q(p.qo, DType::BF16, {256, 16, t});
+            const Tensor positions(rank.positions, DType::I32, {t});
+            const Tensor selected(rank.selected, DType::I32, {512, t});
+            const Tensor counts(rank.counts, DType::I32, {t});
+            const Tensor table(rank.block_table.p, DType::I32, {static_cast<std::int32_t>(pages)});
+            Tensor result(p.attention, DType::BF16, {256, 16, t});
+            ops::sparse_decode_rows(q, positions, selected, counts, rows, table, 1.0F / 16.0F,
+                                    *rank.workspace, result, rank.stream);
         }
         if (together) { gdn_recurrences(plan, i, rank, parts, t); }
         if (kv_only) { return; }
@@ -6951,6 +6990,14 @@ struct Executor::Impl {
         });
     }
 
+    // A second sequence entering a decode round must not change how the first
+    // sequence sums its hyper-connections. Target verification follows decode.
+    [[nodiscard]] ops::HyperConnectionOrder hc_order() const {
+        return !prompt_weights()
+                   ? ops::HyperConnectionOrder::Decode
+                   : ops::HyperConnectionOrder::Profiled;
+    }
+
     // ops::hyper_connection_read of a stack [h, hc, t] into `mixed`, after the pending write of
     // `y` with `inject`'s old values when given (ops::hyper_connection_write_read, which needs
     // `inject`), over hc_columns.
@@ -6964,9 +7011,11 @@ struct Executor::Impl {
             Tensor* const into = inject_part ? &*inject_part : nullptr;
             if (y != nullptr) {
                 ops::hyper_connection_write_read(part, y->slice(1, c, n), inject_part.value(),
-                                                 weights, config.rms_norm_eps, ws, out, into, s);
+                                                 weights, config.rms_norm_eps, ws, out, into, s,
+                                                 hc_order());
             } else {
-                ops::hyper_connection_read(part, weights, config.rms_norm_eps, ws, out, into, s);
+                ops::hyper_connection_read(part, weights, config.rms_norm_eps, ws, out, into, s,
+                                           hc_order());
             }
         });
     }
@@ -7230,7 +7279,7 @@ struct Executor::Impl {
         auto scope                          = rank.workspace->scope();
         Tensor mixed = rank.workspace->alloc(DType::BF16, {h, capture.count});
         ops::hyper_connection_read(columns, weights, config.rms_norm_eps, *rank.workspace, mixed,
-                                   nullptr, rank.stream);
+                                   nullptr, rank.stream, hc_order());
         CUDA_CHECK(cudaMemcpy2DAsync(out, rows * 2, mixed.data, std::size_t(h) * 2,
                                      std::size_t(h) * 2, std::size_t(capture.count),
                                      cudaMemcpyDeviceToDevice, rank.stream));
@@ -7475,11 +7524,12 @@ struct Executor::Impl {
                     if (write_read) {
                         ops::hyper_connection_write_read(
                             stack, moe_out, inject, plan.attn_hc.weights(prompt_weights()),
-                            config.rms_norm_eps, *rank.workspace, mixed, &inject, rank.stream);
+                            config.rms_norm_eps, *rank.workspace, mixed, &inject, rank.stream,
+                            hc_order());
                     } else {
                         ops::hyper_connection_read(stack, plan.attn_hc.weights(prompt_weights()),
                                                    config.rms_norm_eps, *rank.workspace, mixed,
-                                                   &inject, rank.stream);
+                                                   &inject, rank.stream, hc_order());
                     }
                 });
             }
@@ -7519,7 +7569,7 @@ struct Executor::Impl {
                     ops::hyper_connection_write_read(
                         stack, Tensor(rank.y, DType::BF16, {h, t}), inject,
                         plan_of(r, i).mlp_hc.weights(prompt_weights()), config.rms_norm_eps,
-                        *rank.workspace, mixed, &inject, rank.stream);
+                        *rank.workspace, mixed, &inject, rank.stream, hc_order());
                 });
             }
             exchange_step(n, TensorParallelSum::StoreFp32,
@@ -7749,12 +7799,12 @@ struct Executor::Impl {
                                     ops::hyper_connection_write_read(
                                         stack, moe_out_of(rank, run), inject,
                                         plan.attn_hc.weights(prompt_weights()), config.rms_norm_eps,
-                                        *rank.workspace, mixed, &inject, rank.stream);
+                                        *rank.workspace, mixed, &inject, rank.stream, hc_order());
                                 } else {
                                     ops::hyper_connection_read(
                                         stack, plan.attn_hc.weights(prompt_weights()),
                                         config.rms_norm_eps, *rank.workspace, mixed, &inject,
-                                        rank.stream);
+                                        rank.stream, hc_order());
                                 }
                             }
                             run_mixer(
@@ -7802,11 +7852,11 @@ struct Executor::Impl {
                             ops::hyper_connection_write_read(stack, moe_out_of(rank, run), inject,
                                                              plan.attn_hc.weights(prompt_weights()),
                                                              config.rms_norm_eps, *rank.workspace,
-                                                             mixed, &inject, rank.stream);
+                                                             mixed, &inject, rank.stream, hc_order());
                         } else {
                             ops::hyper_connection_read(
                                 stack, plan.attn_hc.weights(prompt_weights()), config.rms_norm_eps,
-                                *rank.workspace, mixed, &inject, rank.stream);
+                                *rank.workspace, mixed, &inject, rank.stream, hc_order());
                         }
                     }
                     if (partial == nullptr) { return; }
@@ -7829,7 +7879,7 @@ struct Executor::Impl {
                                    stack, mixer_out_of(rank, run), inject,
                                    plan_of(r, i).mlp_hc.weights(prompt_weights()),
                                    config.rms_norm_eps, *rank.workspace, mixed, &inject,
-                                   rank.stream);
+                                   rank.stream, hc_order());
                            }
                            run_moe_share(plan_of(r, i), rank, i, partial, run);
                        });
@@ -7955,13 +8005,7 @@ struct Executor::Impl {
     bool bind_segments(PassGraphs& shape, std::span<const Segment> plan,
                        std::span<const Part> parts, std::int32_t t) {
         if (shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) { return false; }
-        const auto runs = [](const SequenceState* sequence, const Part& part) {
-            return sequence == part.sequence;
-        };
-        if (!shape.graphs.empty() && std::equal(shape.batch.begin(), shape.batch.end(),
-                                                parts.begin(), parts.end(), runs)) {
-            return true;
-        }
+        if (bound_batch(shape, parts)) { return true; }
         shape.segment_plan = plan;
         shape.graphs.resize(plan.size());
         for (std::size_t i = 0; i < plan.size(); ++i) {
@@ -8049,7 +8093,7 @@ struct Executor::Impl {
         }
         stage_inputs(parts, tokens);
         // Disk-resident experts need the host between a layer's routing and its experts, so their
-        // passes stay eager, and so does a plain step of several sequences. A verification of one
+        // passes stay eager unless a misses service stages the experts. A verification of one
         // sequence replays its graphs while its experts take the vector products. Native host
         // experts coordinate with their supervisor through captured handshakes.
         // Staged misses keep disk experts' decode and verification free of host synchronization.
@@ -8083,6 +8127,14 @@ struct Executor::Impl {
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
                             : batched != batch_verify_graphs.end() ? &batched->second
                                                                    : nullptr;
+        if (!plain_groups.empty() && !shape && !verifying && !prompt_pass && !branch_origin &&
+            !kv_only_pass && parts.size() == static_cast<std::size_t>(t)) {
+            const auto group = parts.front().sequence->slot / kVectorTokens;
+            if (group < plain_groups.size()) {
+                auto& candidate = plain_groups[group];
+                if (warming || bound_batch(candidate, parts)) { shape = &candidate; }
+            }
+        }
         const bool short_verify = verify_graph && !short_verify_segments.empty() &&
                                   served_by_misses(t) && misses->service_submits(t);
         const std::span<const Segment> plan = short_verify ? short_verify_segments : segments;
@@ -9519,10 +9571,9 @@ struct Executor::Impl {
                 graph_bytes               = std::max(graph_bytes, taken);
             }
         }
-        // Batches of several sequences run eagerly but for the rounds of plan_batch_widths():
-        // their first passes load the kernels of their widths now, a plain step of every batch
-        // size, then a verification of the widest round (at most kMaximumSpeculativeRows
-        // sequences) at the full width with the drafts before it.
+        // Load every batch width eagerly before capturing any fixed groups or drafted rounds.
+        // Run a plain step of every batch size, then draft and verify the widest round
+        // (at most kMaximumSpeculativeRows sequences).
         std::vector<std::uint32_t> batch{sequence};
         for (std::uint32_t s = 1; s < options.sequences; ++s) {
             reset(s);
@@ -9556,6 +9607,36 @@ struct Executor::Impl {
                 most                      = std::max(most, taken);
             }
             graph_bytes += most;
+        }
+        // Plain decode groups consume one token per slot. Capture only complete
+        // groups with fixed slots. The graph replay never binds a request's host state.
+        if (options.cuda_graphs && device.size() == 1 && device_experts && !mtp && !drafter &&
+            !stream && !hybrid && !misses && !cache && !config.loop && gguf_experts() &&
+            config.hidden_size == 2048 && options.kv_cache == KvCacheStorage::Int8Group64 &&
+            batch.size() > 1 && batch.size() <= 2 * kVectorTokens &&
+            ops::device_route_schedule("qwen4_plain_graphs/int8/h2048", options.sequences) == "on") {
+            if (stream_width == 0 && config.num_key_value_heads == 2 &&
+                config.num_attention_heads == 16 && config.indexer_block_budget() == 512) {
+                grouped_attention =
+                    ops::device_route_schedule("qwen4_sparse_rows/int8/h2048", options.sequences) ==
+                    "on";
+            }
+            for (std::size_t i = 0; i < batch.size(); i += kVectorTokens) {
+                const auto group = std::span(batch).subspan(
+                    i, std::min<std::size_t>(kVectorTokens, batch.size() - i));
+                if (group.size() < 2 ||
+                    !std::all_of(group.begin(), group.end(), [&](auto b) { return fits(b, 2); })) {
+                    break;
+                }
+                const auto before = free_bytes().front();
+                if (before < kResidentHeadroom) { break; }
+                plain_groups.emplace_back();
+                for (int pass = 0; pass < 2; ++pass) {
+                    decode(group, std::span(tokens).first(group.size()));
+                }
+                const auto after = free_bytes().front();
+                if (before > after) { graph_bytes += before - after; }
+            }
         }
         for (const std::uint32_t s : batch) { reset(s); }
         for (auto& rank : ranks) {
@@ -11915,6 +11996,16 @@ void Executor::forward_prompt_branches(std::uint32_t sequence, std::uint32_t pro
 bool Executor::runs_branches() const noexcept { return impl_->runs_branches(); }
 
 std::uint32_t Executor::max_logit_rows() const noexcept { return impl_->max_logit_rows; }
+
+std::uint32_t Executor::plain_step_width() const noexcept {
+    // A wider resident A3B pass switches from decode vectors to prompt matrices. That
+    // rounding change can alter even greedy tokens as unrelated requests join or leave.
+    if (impl_->config.hidden_size == 2048 && impl_->device.size() == 1 &&
+        impl_->model.options().experts == ExpertResidency::Device && impl_->gguf_experts()) {
+        return kVectorTokens;
+    }
+    return impl_->options.sequences;
+}
 
 void Executor::decode(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens) {

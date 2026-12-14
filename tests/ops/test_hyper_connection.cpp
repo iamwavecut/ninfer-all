@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -120,7 +121,7 @@ Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
 // bf16_inject: Q8_0 down and up beside a BF16 inject (a Basalt pack's prompt injection).
 int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool fused = false,
              bool fp32_y = false, bool q8 = false, bool fp32_norm = false,
-             bool bf16_inject = false) {
+             bool bf16_inject = false, bool decode = false) {
     const std::string label = "hyper_connection H=" + std::to_string(kHidden) +
                               " T=" + std::to_string(tokens) +
                               (with_inject ? "" : " mixer") + (graph ? " graph" : "") +
@@ -217,14 +218,17 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     WorkspaceArena workspace(
         ops::hyper_connection_read_workspace_bytes(kStreams, kHidden, kLowrank, tokens));
 
+    const auto order = decode ? ops::HyperConnectionOrder::Decode
+                              : ops::HyperConnectionOrder::Profiled;
     const auto run = [&](cudaStream_t stream) {
         if (fused) {
             // Reuse the previous inject plane as the next read's output, as the Engine does.
             ops::hyper_connection_write_read(t_stack, t_y, t_weights, weights, kEps, workspace,
-                                             t_mixed, with_inject ? &t_weights : nullptr, stream);
+                                             t_mixed, with_inject ? &t_weights : nullptr, stream,
+                                             order);
         } else {
             ops::hyper_connection_read(t_stack, weights, kEps, workspace, t_mixed,
-                                       with_inject ? &t_weights : nullptr, stream);
+                                       with_inject ? &t_weights : nullptr, stream, order);
         }
     };
     if (graph) {
@@ -262,6 +266,34 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     cuda_synchronize();
 
     int failures = 0;
+    if (decode) {
+        // A profile may prefer a different reduction for one and many columns. Check the
+        // fused write, BF16 mix and FP32 injection against independent calls on the same
+        // represented inputs. The FP64 oracle below checks the arithmetic separately.
+        const auto batch_stack = from_device<float>(d_stack.data(), stack.size());
+        const auto batch_mix = from_device<std::uint16_t>(d_mixed.data(), y.size());
+        const auto batch_inject = from_device<float>(d_weights.data(), previous.size());
+        d_stack.copy_from_host(input_stack.data(), d_stack.bytes());
+        d_weights.copy_from_host(previous.data(), d_weights.bytes());
+        for (int c = 0; c < tokens; ++c) {
+            Tensor one = t_stack.slice(2, c, 1);
+            Tensor out = t_mixed.slice(1, c, 1);
+            Tensor inj = t_weights.slice(1, c, 1);
+            if (fused) {
+                ops::hyper_connection_write_read(one, t_y.slice(1, c, 1), inj, weights, kEps,
+                                                 workspace, out, &inj, nullptr);
+            } else {
+                ops::hyper_connection_read(one, weights, kEps, workspace, out, &inj, nullptr);
+            }
+        }
+        cuda_synchronize();
+        if (from_device<float>(d_stack.data(), stack.size()) != batch_stack ||
+            from_device<std::uint16_t>(d_mixed.data(), y.size()) != batch_mix ||
+            from_device<float>(d_weights.data(), previous.size()) != batch_inject) {
+            std::cerr << label << " differs from independent decode columns\n";
+            ++failures;
+        }
+    }
     if (fused) {
         // The write's FP32 store is observable. Evaluate it independently in FP64, round once,
         // then evaluate the whole read in FP64 from those represented stack values.
@@ -498,6 +530,23 @@ int main() {
     failures += run_case(5, true, true, 6603u, true, false, true, true, true);
     failures += run_expand(1, false, 6700u);
     failures += run_expand(9, true, 6701u);
+    // Exercise both directions of a schedule change at the second token.
+    const auto saved = ops::installed_device_route_profile();
+    for (const int hidden : {2048, 2560, 5120}) {
+        use_geometry(hidden, hidden / 8);
+        for (const bool narrow : {false, true}) {
+            auto profile = std::make_shared<ops::DeviceRouteProfile>();
+            profile->routes["hyper_connection/q8_0/" + std::to_string(hidden)] = {
+                {1, narrow ? "narrow" : ""}, {8, narrow ? "" : "narrow"}};
+            ops::install_device_route_profile(profile);
+            failures += run_case(2, true, false, 9010u + hidden, false, false, true, false,
+                                 false, true);
+            failures += run_case(8, true, true, 9020u + hidden, true, true, true, false,
+                                 false, true);
+        }
+    }
+    ops::install_device_route_profile(saved);
+
     // The narrow launches an sm_90+ card's route profile may name in place of the cluster pair, per
     // matrix format and geometry (an older card runs them above): separate and fused, under graphs
     // and eagerly.

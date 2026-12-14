@@ -955,6 +955,7 @@ struct Qwen4ExpCore::Impl {
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
+    const std::uint32_t plain_width;
     const bool device_mtp;
     // The verification columns a round of two to four DFlash2 requests with device experts keeps
     // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
@@ -1065,6 +1066,7 @@ struct Qwen4ExpCore::Impl {
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
+          plain_width(i.executor->plain_step_width()),
           device_mtp(options.speculative.backend == SpeculativeBackend::Mtp &&
                      options.expert_residency == ExpertResidency::Device),
           round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
@@ -3309,7 +3311,14 @@ struct Qwen4ExpCore::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
+        // Keep one scheduler round. Each group consumes its logits before the next
+        // pass overwrites them, including deferred samples of constrained rows.
+        std::span<const std::shared_ptr<Request>> remaining(batch);
+        while (!remaining.empty()) {
+            const auto group = remaining.first(std::min<std::size_t>(plain_width, remaining.size()));
+            plain_step(group);
+            remaining = remaining.subspan(group.size());
+        }
         if (!speculative.empty()) { speculative_round(speculative); }
         const double step_seconds = seconds(start, Clock::now());
         {
@@ -3381,7 +3390,7 @@ struct Qwen4ExpCore::Impl {
     // One batched decode step of the requests that feed one token, whose experts read their weights
     // once. A grammar row whose mask is still being computed keeps its logits for later; the step
     // itself does not wait for the mask.
-    void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
+    void plain_step(std::span<const std::shared_ptr<Request>> batch) {
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> tokens;
