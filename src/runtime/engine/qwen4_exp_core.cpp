@@ -193,6 +193,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + " sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
+    if (options.peer_prefill_span_chunks > 8) {
+        throw std::invalid_argument(family + " peer-prefill span chunks must be in [0,8]");
+    }
     if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
         throw std::invalid_argument(family + " runs its Vision tower on the GPU "
                                     "(--vision-residency resident|overlay)");
@@ -613,11 +616,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         spans = line;
     }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "%s: %zu stage(s), prompt chunks of %u tokens%s, %s, n-gram table %s, "
-                       "state %.0f MiB, snapshots %.0f MiB, workspace %.0f MiB, expert cache "
-                       "%.0f MiB, CUDA Graphs %.0f MiB",
+                       "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
+                       "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %.0f MiB, "
+                       "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(),
                        instance->executor->options().prefill_chunk,
+                       options.peer_prefill_span_chunks,
                        spans.c_str(), mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,
@@ -1003,6 +1007,10 @@ struct Qwen4ExpCore::Impl {
     // chunk's worth of prompt while others decode.
     double decode_run = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
+    const std::uint32_t peer_prefill_span_chunks; // options.peer_prefill_span_chunks; 0: off
+    // The short request whose peer-prefill cap span_budget_tokens last logged, by id
+    // (mutable: step sizing is const, and runs on this worker alone).
+    mutable std::uint64_t peer_cap_last_logged = 0;
 
     // Head-device sampling planes, a row per slot; with structured output the grammars' token
     // bitmasks too. The host side is staged in pinned memory: configs, positions, sampled tokens.
@@ -1092,7 +1100,8 @@ struct Qwen4ExpCore::Impl {
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
-                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)),
+          peer_prefill_span_chunks(options.peer_prefill_span_chunks) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
@@ -2103,6 +2112,73 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t cut    = 0;
     };
 
+    // Prompt tokens still to compute (prefills_before's `left`).
+    [[nodiscard]] static std::uint32_t remaining_prompt_tokens(const Request& r) {
+        const std::size_t n = r.prompt_tokens.size();
+        return static_cast<std::uint32_t>(n - std::min<std::size_t>(r.prefilled, n));
+    }
+
+    // At least two admitted requests are prefilling and one of them has at most the cap
+    // itself (peer_prefill_span_chunks chunks) of prompt left: its first token would
+    // otherwise wait out a whole span packed behind the other's chunks, and at that
+    // remaining the capped span is the span it finishes in. The threshold is the cap,
+    // not a full span: a peer with more than the cap left would only crawl at the
+    // capped rate to a worse first token, and a lone long prompt never qualifies at
+    // any remaining (its tail has nobody waiting). A branched read past its prompt
+    // (remaining 0, not decoding) is no short peer either: its branch steps are not
+    // sized here. On request, the first such request's id (the one the cap is logged
+    // for). False at once when the flag is off, so every sizing then is exactly as
+    // without it.
+    [[nodiscard]] bool short_peer_prefilling(std::uint64_t* short_id = nullptr) const {
+        if (peer_prefill_span_chunks == 0) { return false; }
+        const std::uint32_t threshold =
+            peer_prefill_span_chunks * instance.executor->options().prefill_chunk;
+        std::uint32_t prefilling = 0;
+        std::uint64_t short_one  = 0;
+        for (const Slot& slot : slots) {
+            const auto& request = slot.request;
+            if (!request || request->decoding) { continue; }
+            if (request->branches &&
+                request->prefilled == request->prompt_tokens.size()) {
+                continue; // a branched read past its prompt, not a prefilling peer
+            }
+            ++prefilling;
+            if (short_one == 0 && remaining_prompt_tokens(*request) <= threshold) {
+                short_one = request->id;
+            }
+        }
+        if (prefilling < 2 || short_one == 0) { return false; }
+        if (short_id) { *short_id = short_one; }
+        return true;
+    }
+
+    // The token budget of one prompt step or packed span: a full span, two chunks at most
+    // while others decode, and peer_prefill_span_chunks chunks while a short peer
+    // prefills. The first sizing a short request's cap actually shrinks is logged once,
+    // by its id, so the cap's engagements are greppable beside the startup diagnostic.
+    [[nodiscard]] std::uint32_t span_budget_tokens(bool decoding) const {
+        const auto& executor = *instance.executor;
+        std::uint32_t step   = executor.prompt_step();
+        if (decoding) {
+            step = std::min(step, kPeerSpanChunks * executor.options().prefill_chunk);
+        }
+        std::uint64_t short_id = 0;
+        if (short_peer_prefilling(&short_id)) {
+            const std::uint32_t cap = peer_prefill_span_chunks * executor.options().prefill_chunk;
+            if (step > cap) {
+                if (short_id != peer_cap_last_logged) {
+                    peer_cap_last_logged = short_id;
+                    publish_diagnostic(diagnostics, DiagnosticLevel::Info,
+                                       "peer-prefill span cap engaged: request %llu, budget %u "
+                                       "tokens (was %u)",
+                                       static_cast<unsigned long long>(short_id), cap, step);
+                }
+                step = cap;
+            }
+        }
+        return step;
+    }
+
     // The request's next prefill step: a span where the executor has them, else a chunk. A span
     // is one step, which with the experts off the GPU lasts seconds, and the requests that are
     // decoding wait for all of it: while any decodes, a step is two chunks at most. With `cuts`
@@ -2110,6 +2186,8 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] PromptStep prompt_step(const Request& r, bool cuts) const {
         const auto& executor             = *instance.executor;
         const auto prompt_n              = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        // Branched reads keep the full span here (v1 scope cut): they are neither the
+        // short peer the cap protects nor sized by span_budget_tokens below.
         if (r.branches && r.prefilled == prompt_n) {
             const std::size_t left =
                 (*r.branches)[r.branch_results.size()].tokens.size() - r.branch_fed;
@@ -2142,7 +2220,7 @@ struct Qwen4ExpCore::Impl {
             std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
                 return other.request && other.request.get() != &r && other.request->decoding;
             });
-        if (peers_decoding) { step = std::min(step, kPeerSpanChunks * chunk_tokens); }
+        step = span_budget_tokens(peers_decoding);
         if (frontier != 0 && frontier < until) {
             // A span goes on past the frontier with the chunks the steps from there would run
             // (to `after`, or whole chunks), so that the experts cross the bus once for both
@@ -2646,9 +2724,24 @@ struct Qwen4ExpCore::Impl {
         const bool decoding       = std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
             return slot.request && slot.request->decoding;
         });
-        const std::uint32_t budget =
-            decoding ? std::min(executor.prompt_step(), kPeerSpanChunks * chunk)
-                     : executor.prompt_step();
+        std::uint32_t budget = span_budget_tokens(decoding);
+        if (peer_prefill_span_chunks != 0 && lead_n == remaining_prompt_tokens(*lead)) {
+            // The lead finishes its prompt in this step: however long it is, nothing
+            // behind it in this span is worth more than one chunk past its end, so a
+            // short lead's first token does not wait out the rest of a full span
+            // (a long lead's budget is unchanged: lead_n + chunk is a full span).
+            budget = std::min(budget, lead_n + chunk);
+        }
+        // The lead was sized by prompt_step through the same budget, so budget >=
+        // lead_n already; keep the floor so the whole-chunk fill below can never wrap
+        // budget - total, and log if it ever fires instead of masking a disagreement.
+        const std::uint32_t lead_floor = std::min(lead_n, executor.prompt_step());
+        if (budget < lead_floor) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                               "peer-prefill span budget guard fired: budget %u below lead %u",
+                               budget, lead_floor);
+            budget = lead_floor;
+        }
         struct Packed {
             std::shared_ptr<Request> request;
             std::uint32_t tokens = 0;
