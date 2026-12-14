@@ -321,9 +321,10 @@ and have no end-to-end measurement.
 ### Choosing a draft count
 
 With `--lookup-ngram`, two complete misses on a history with at least 16,384 earlier
-positions enable an index for that request. It uses 64 KiB plus four bytes per indexed
-position and vector capacity. A continuing copy and a nearby match after an edit still
-take precedence. Otherwise the most recent exact match wins. An allocation failure falls
+positions enable an index for that request. For n-grams of eight tokens or more, one
+four-byte link covers four consecutive start positions. Shorter n-grams use four bytes per
+start. Both layouts also use 64 KiB for the buckets and spare vector capacity.
+A continuing copy and a nearby match after an edit still take precedence. Otherwise the most recent exact match wins. An allocation failure falls
 back to the backward scan.
 
 The draft count is a trade on what the output looks like. Each round verifies K+1 columns and runs
