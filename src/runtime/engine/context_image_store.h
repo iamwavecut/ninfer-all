@@ -326,6 +326,19 @@ public:
     }
 
     [[nodiscard]] bool enabled() const noexcept { return host_budget_ != 0; }
+    // A request admitted before a new image arrived can now have a longer match.
+    // Looking up or evicting an image cannot improve that match.
+    [[nodiscard]] std::uint64_t publication() const noexcept { return publication_; }
+
+    // Only a prompt that has yet to compute its first token can wait for a peer.
+    // Skip boundaries already restored at admission.
+    [[nodiscard]] std::uint32_t next_frontier(std::span<const std::uint32_t> boundaries,
+                                              std::uint32_t prefilled, std::uint32_t reused) const {
+        if (!enabled() || prefilled != reused) { return 0; }
+        const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), prefilled);
+        return next == boundaries.end() ? 0 : *next;
+    }
+
     [[nodiscard]] std::uint64_t host_budget() const noexcept { return host_budget_; }
     [[nodiscard]] std::uint64_t host_used() const noexcept { return host_used_; }
     // The pinned pages: those the images hold and the free ones.
@@ -466,6 +479,7 @@ public:
         if (stable > first) { follow(lineage, image, stable); }
         image.last_used = ++clock_;
         images_.push_back(std::move(image));
+        ++publication_;
         return bytes - shared_bytes;
     }
 
@@ -573,6 +587,7 @@ public:
         }
         image.last_used = ++clock_;
         images_.push_back(std::move(image));
+        ++publication_;
         return images_.size() - 1;
     }
 
@@ -1190,7 +1205,8 @@ private:
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
     bool pinning_stopped_   = false;
-    std::uint64_t clock_    = 0;
+    std::uint64_t publication_ = 0;
+    std::uint64_t clock_       = 0;
     std::string profile_;
     std::filesystem::path disk_dir_;
     std::function<std::uint64_t(std::uint32_t)> image_bytes_, stable_bytes_;

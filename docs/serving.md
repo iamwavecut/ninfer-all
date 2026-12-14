@@ -1886,8 +1886,8 @@ a random one), `stop` (a string or up to 32 strings), [`bad_words`](#banned-word
 `stream`, `timings_per_token`,
 `response_format`, the vLLM and llama.cpp constraint fields of [Structured
 output](#structured-output) (`grammar` among them), and llama.cpp's `cache_prompt` (`false` keeps
-the request out of the context cache). The output limit is llama.cpp's `n_predict`, then
-`max_tokens`. Any negative `n_predict` is no limit; so is any negative `max_tokens` on
+the request out of the context cache, so it reuses no prefix and leaves no session in a slot).
+The output limit is llama.cpp's `n_predict`, then `max_tokens`. Any negative `n_predict` is no limit; so is any negative `max_tokens` on
 `/completion`, and `-1` on `/v1/completions`. Omitted, it is the [default output
 limit](#default-output-limit).
 llama.cpp sampler controls NInfer does not have are accepted at their neutral values and refused
@@ -3381,8 +3381,13 @@ that requests share, when copying it back costs less than computing it again; ea
 says what an image holds ([Gemma 4](gemma4.md#prefix-reuse), [Flint](flint.md#prefix-reuse),
 [DeepSeek-V4.1](deepseek-v41.md#prefix-reuse), [Inkling 2](inkling2.md#prefix-reuse),
 [Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)). A prompt on any
-sequence resumes from the longest image it starts with. An image larger than the budget is not
-kept, on disk either: Gemma 4 31B's of a 6,434-token prompt takes 3.1 GiB. Where a chat request's
+sequence resumes from the longest image it starts with. If another request stores a longer match
+before the first prefill step, the waiting request can advance to it even after it has loaded a
+shorter prefix. The final reuse count includes only the longest match. Each active sequence has
+its own KV. Once the prompt has computed any tokens, it keeps that state.
+
+The store skips images larger than its budget, even with a disk tier. An image of a 6,434-token
+prompt takes 3.1 GiB on Gemma 4 31B. Where a chat request's
 last message ends, a sequence keeps a snapshot on the device instead of an image, which a repeat of
 the prompt resumes from, and so does the next turn when the template renders what followed
 differently; it goes to an image when another request takes the sequence. A next turn that keeps
