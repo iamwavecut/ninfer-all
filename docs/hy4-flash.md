@@ -4,6 +4,9 @@ NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 125B total / 13B active
 layers) as an explicit model family (`src/models/hy4_flash`, `src/runtime/engine/hy4_flash_core`)
 converted directly from community GGUF releases with their ggml block formats kept as stored.
 
+Hy4-Flash uses the [context cache](serving.md#context-cache-of-the-other-families). Before
+its first prefill step a request can reuse a longer prefix that another request just stored.
+
 ## Architecture
 
 - **4-stream identity Hyper-Connections (iHC):** 4 parallel residual streams (`hidden_size = 3072`,

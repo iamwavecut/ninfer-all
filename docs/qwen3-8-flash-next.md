@@ -920,9 +920,15 @@ cache boundary, 128 tokens or more): a prompt step ends there, or with host or d
 GPU, where the tokens on each side fill more than a narrow chunk (64 tokens, 8 with
 `--expert-tail-skip`), a span runs on past it in the chunks two steps split there would run and keeps the state
 there as it passes, so the experts cross the bus once for both sides
-([measured](#media-conversations-on-one-rtx-4090)). Requests with the same prefix resume after it
-on any sequence, also when they arrive together, since a prompt that has not started prefilling
-looks for images again at its first step. An image is the paged KV and pooled keys
+([measured](#media-conversations-on-one-rtx-4090)). Requests can reuse a shared prefix on any sequence.
+Before the first prefill step, a request checks for a longer match if another request has stored
+an image since admission. For example, three prompts can start with the same cached system
+message and a new passage that ends at a shared cache marker. Once one prompt stores the passage,
+the others can resume after it even if they already loaded the system message. Each sequence
+still holds its own active KV. The admission event reports the initial match. Progress and the
+final result include any additional tokens reused before the first step.
+
+An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
 BF16 KV; a conversation's images keep the pages of its earlier tokens once
 ([Shared pages](serving.md#shared-pages)).

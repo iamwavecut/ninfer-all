@@ -253,8 +253,9 @@ keeps instead of prefilling those tokens again:
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
   boundary), and the state there goes to an image too when saving it and copying it back take less
-  time than computing its tokens again (about 50 tokens on). A disposable request (a decision read)
-  leaves no image of its end.
+  time than computing its tokens again (about 50 tokens on). A waiting prompt can pick up a
+  longer shared prefix before its first chunk. A disposable request (a decision read) leaves
+  no image of its end.
 - **Documents, files and slots.** A long last message also keeps a state inside it, where a later
   prompt with the same document and another question resumes; images go to a disk tier, a prefix
   cache file and session slot files ([Serving](serving.md#context-cache-of-the-other-families)).

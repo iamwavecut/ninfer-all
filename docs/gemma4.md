@@ -404,9 +404,8 @@ keeps instead of prefilling those tokens again:
   boundary), and the state there goes to an image too when saving it and copying it back (at
   12 GB/s each way) take less time than computing its tokens again at the measured prefill rate
   (0.2 ms a token until 4,096 tokens are measured): about 90 tokens on in `rk8v4`, 220 in F16 with
-  the assistant. Requests with the same system prompt resume after it on any sequence, also when
-  they arrive together, since a prompt that has not started prefilling looks for images again at
-  its first chunk. A disposable request (a decision read) leaves no image of its end.
+  the assistant. Before its first chunk a prompt can pick up a longer prefix another request
+  just stored, even if it already loaded a shared system message. A disposable request (a decision read) leaves no image of its end.
 - **Documents, files and slots.** A long last message also keeps a state inside it, where a later
   prompt with the same document and another question resumes; images go to a disk tier, a prefix
   cache file and session slot files ([Serving](serving.md#context-cache-of-the-other-families)).

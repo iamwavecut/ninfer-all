@@ -628,6 +628,8 @@ struct Inkling2Core::Request {
     // message (checkpoint_at, MessageCheckpoint), ascending and below anchor_at: a prompt chunk
     // ends at each, and the state there goes to the store for them.
     std::vector<std::uint32_t> shared_at;
+    // Last image publication considered before the first prompt step.
+    std::uint64_t seen_publication = 0;
     std::uint32_t checkpoint_at = 0;
     // Where the prompt departs from what a sequence or the store held when it was admitted (0:
     // nowhere past what it reuses), and the state kept at the prompt step's end before it, among
@@ -1509,7 +1511,10 @@ struct Inkling2Core::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
-        Slot& slot = slots[s];
+        forget(slots[s]);
+    }
+
+    static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
         slot.media.clear();
@@ -1524,7 +1529,7 @@ struct Inkling2Core::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes) { return 0; }
+        if (!reuse_prefixes || !prompt.reusable) { return 0; }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1688,6 +1693,7 @@ struct Inkling2Core::Impl {
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
+        r.seen_publication = store.publication();
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
@@ -2034,7 +2040,8 @@ struct Inkling2Core::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        Slot& held   = slots.at(r.slot);
+        Slot& held = slots.at(r.slot);
+        if (reuse_prefixes && !r.reusable) { forget(held); }
         auto& executor = *instance.executor;
         if (executor.paged_kv()) {
             executor.trim_pages(r.slot, static_cast<std::uint32_t>(
@@ -2066,10 +2073,8 @@ struct Inkling2Core::Impl {
         }
     }
 
-    // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
-    // prefix another request stored while it waited (the shared system prompt of requests that
-    // arrived together) and starts there. Returns the step's tokens, or nothing when the request
-    // ended (cancelled) or its step ran (a branched read's branch step).
+    // Before the first step, take a longer match a peer published since admission.
+    // Return no step if the request has ended or has run its branch step.
     std::optional<std::uint32_t> begin_prefill(const std::shared_ptr<Request>& request) {
         Request& r          = *request;
         Slot& slot          = slots[r.slot];
@@ -2078,25 +2083,26 @@ struct Inkling2Core::Impl {
             finish_now(request, FinishReason::Cancelled);
             return std::nullopt;
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == 0) {
+        if (reuse_prefixes && r.reusable && r.prefilled == r.reused &&
+            r.seen_publication != store.publication()) {
+            r.seen_publication = store.publication();
             const auto [image, from_store] = find_stored(r);
-            std::vector<TokenId> tokens;
-            std::vector<MediaMark> media;
-            PrefixReusePath path = PrefixReusePath::Root;
-            if (from_store > 0) {
-                tokens = store.images()[image].tokens;
-                media  = store.images()[image].media;
-                path   = store.images()[image].path;
-            }
-            if (from_store > 0 && restore_stored(r.slot, tokens, media)) {
-                slot.fed     = std::move(tokens);
-                slot.media   = std::move(media);
-                r.reuse_path = path;
-                r.reused = r.prefilled = from_store;
-                place_departure(r, from_store);
-                place_checkpoint(r, from_store);
-                std::lock_guard lock(stats_mutex);
-                stats.reused_prompt_tokens += from_store;
+            if (from_store > r.reused) {
+                const auto additional = from_store - r.reused;
+                auto tokens = store.images()[image].tokens;
+                auto media  = store.images()[image].media;
+                const auto path = store.images()[image].path;
+                if (restore_stored(r.slot, tokens, media)) {
+                    forget(slot);
+                    slot.fed     = std::move(tokens);
+                    slot.media   = std::move(media);
+                    r.reuse_path = path;
+                    r.reused = r.prefilled = from_store;
+                    place_departure(r, from_store);
+                    place_checkpoint(r, from_store);
+                    std::lock_guard lock(stats_mutex);
+                    stats.reused_prompt_tokens += additional;
+                }
             }
         }
         if (r.branches && r.prefilled == prompt_n) {
@@ -2192,13 +2198,13 @@ struct Inkling2Core::Impl {
         std::sort(candidates.begin(), candidates.end(),
                   [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
         const auto shares_store = [&](const Request& r) {
-            if (!reuse_prefixes || !r.reusable || r.prefilled != 0 || r.shared_at.empty()) {
-                return false;
-            }
-            const std::uint32_t frontier = r.shared_at.front();
+            if (!reuse_prefixes || !r.reusable) { return false; }
+            const auto frontier = store.next_frontier(r.shared_at, r.prefilled, r.reused);
+            if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.prefilled < frontier && q.prompt_tokens.size() >= frontier &&
+                return q.reusable && q.prefilled < frontier &&
+                       std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
             });
@@ -3696,7 +3702,7 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable   = identity.reusable;
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&

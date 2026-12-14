@@ -352,7 +352,8 @@ void media_cache_test(const char* artifact) {
         if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
         if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
     }
-    const auto r = request(24);
+    auto r = request(24);
+    r.execution.allow_prefix_reuse = true;
     const auto a = gradient_ppm(512, 384, 0), b = gradient_ppm(384, 256, 91);
     auto changed = a;
     changed[changed.size() - 2] ^= 0x33U;
@@ -429,6 +430,98 @@ public:
     std::vector<std::uint32_t> processed;
 };
 
+ninfer::EngineOptions shared_options(const char* artifact) {
+    auto o = options(artifact, 4);
+    o.context_cache.enabled = true;
+    o.context_cache.host_cache_budget_bytes = 1ULL << 30;
+    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
+        const std::string_view place(experts);
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
+    }
+    return o;
+}
+
+// The system prefix is warm, but the longer shared passage is new. All three requests
+// enter together, before the first can publish the passage for the other two.
+void warm_prefix_test(const char* artifact) {
+    auto r = request(8);
+    r.execution.allow_prefix_reuse = true;
+    std::string system, passage;
+    for (int i = 0; i < 32; ++i) {
+        system += "Record the weather at station " + std::to_string(i) + ".\n";
+        passage += "Station " + std::to_string(i) + " recorded a north wind at " +
+                   std::to_string(3 * i + 1) + " km/h, with light rain overnight.\n";
+    }
+    const auto prepare = [&](ninfer::Engine& engine, const std::string& report,
+                             const char* question) {
+        ninfer::PromptInput input;
+        input.messages = {
+            {.role = ninfer::ChatRole::System,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = system}}},
+            {.role = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = report},
+                       {.kind = ninfer::MessagePartKind::Text, .text = question}}}};
+        input.context_cache.markers = {
+            {.after_message_count = 1},
+            {.after_message_count = 2,
+             .location = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+             .after_message_part_count = 1}};
+        input.options.enable_thinking = false;
+        return engine.prepare(input);
+    };
+    const char* questions[] = {"Which wind?", "Which station had the highest speed?",
+                               "How many stations had rain overnight?"};
+    // Keep the same prefill cuts in the reference. Disabling reuse on a request also
+    // removes the cuts, changing the widths of floating-point products.
+    std::vector<std::vector<ninfer::TokenId>> reference;
+    {
+        auto o = shared_options(artifact);
+        o.context_cache.host_cache_budget_bytes = 0;
+        ninfer::Engine serial(o);
+        for (const char* q : questions) {
+            const auto cold = serial.generate(prepare(serial, passage, q), r);
+            check(cold.reused_prompt_tokens == 0, "the serial reference has no cached prefix");
+            reference.push_back(cold.generated_token_ids);
+            if (cold.slot >= 0) { (void)serial.erase_slot(cold.slot, cold.session_digest); }
+        }
+    }
+    ninfer::Engine engine(shared_options(artifact));
+    (void)engine.generate(prepare(engine, "No observations yet.\n", "What should I record?"), r);
+    std::vector<ninfer::GenerationSubmission> group;
+    for (const char* q : questions) {
+        group.push_back({.prompt = prepare(engine, passage, q), .options = r});
+    }
+    std::vector<std::uint32_t> reused;
+    std::vector<ninfer::GenerationResult> results;
+    const auto before = engine.runtime_stats().reused_prompt_tokens;
+    auto handles = engine.submit_group(std::move(group));
+    for (auto& handle : handles) {
+        const auto& result = results.emplace_back(handle.wait());
+        check(result.generated_token_ids.size() == 8, "each shared passage request finishes");
+        reused.push_back(result.reused_prompt_tokens);
+    }
+    check(reused.size() == 3, "the group returns all three results");
+    if (reused.size() != 3) { return; }
+    check(engine.runtime_stats().reused_prompt_tokens - before ==
+              std::uint64_t(reused[0]) + reused[1] + reused[2],
+          "the engine counts each reused token once");
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto fresh = engine.generate(prepare(engine, passage, questions[i]), request(8));
+        check(fresh.reused_prompt_tokens == 0, "a request can opt out of prefix reuse");
+        check(fresh.slot == -1 && fresh.session_digest.empty(),
+              "a request that opts out leaves no cached session");
+        check(results[i].generated_token_ids == reference[i],
+              "each answer matches serial generation from an empty cache");
+    }
+    std::sort(reused.begin(), reused.end());
+    std::cout << "WARM_PREFIX reused=";
+    for (const auto n : reused) { std::cout << n << ','; }
+    std::cout << '\n';
+    check(reused.front() > 0 && reused[1] > reused.front() && reused[1] == reused.back(),
+          "two requests advance from the system prefix to the newly stored passage");
+}
+
 // A system prompt's state in the context cache: two conversations share a system message of
 // about 1,100 tokens, and the second resumes from the state the first kept at its end and decodes
 // as it does on an Engine that never saw the first. With host or disk experts on one device the
@@ -438,18 +531,12 @@ public:
 // second's short question alone on a fresh Engine is a narrow step of its own after the frontier.
 // NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
 void shared_prefix_test(const char* artifact) {
-    auto o = options(artifact, 4);
+    auto o = shared_options(artifact);
     o.max_concurrency = 1;
-    o.context_cache.enabled = true;
-    o.context_cache.host_cache_budget_bytes = 1ULL << 30;
-    bool spans = false, host = false;
-    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
-        const std::string_view place(experts);
-        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
-        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
-        spans = (place == "host" || place == "disk") && o.devices.size() == 1;
-        host  = spans && place == "host";
-    }
+    const bool spans = o.devices.size() == 1 &&
+                       (o.expert_residency == ninfer::ExpertResidency::Host ||
+                        o.expert_residency == ninfer::ExpertResidency::Disk);
+    const bool host = spans && o.expert_residency == ninfer::ExpertResidency::Host;
     std::string system = "You keep the weather log of a mountain station.\n";
     for (int i = 0; i < 60; ++i) {
         system += "Day " + std::to_string(i + 1) + ": wind " + std::to_string((i * 7) % 31) +
@@ -1381,6 +1468,7 @@ int run_test() {
     }
     if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");
         shared_only && std::string_view(shared_only) == "1") {
+        warm_prefix_test(artifact);
         shared_prefix_test(artifact);
         return failures ? 1 : 0;
     }
@@ -1536,6 +1624,7 @@ int run_test() {
         std::cout << "MTP K=" << k << " rounds=" << rounds << " failures=" << failures << '\n';
     }
     cache_test(artifact);
+    warm_prefix_test(artifact);
     shared_prefix_test(artifact);
     tensor_parallel_test(artifact);
     std::cout << "ENGINE_QUALIFICATION target_differences=" << target_differences

@@ -128,13 +128,21 @@ void check_host_budget() {
     Store store;
     configure(store, 8, {}, false);
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
+    const std::uint32_t cuts[] = {100, 200};
+    check(store.next_frontier(cuts, 0, 0) == 100 && store.next_frontier(cuts, 100, 100) == 200 &&
+              store.next_frontier(cuts, 101, 100) == 0 && store.next_frontier(cuts, 200, 200) == 0,
+          "only a waiting prompt can advance to an unprocessed boundary");
     check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),
           "first image stored");
+    const auto admission = store.publication();
     check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2)).has_value(),
           "second image stored");
+    const auto published = store.publication();
+    check(published != admission, "a new prefix can improve the admission match");
     check(!store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 9)).has_value(),
           "an image of a held prefix is not stored twice");
     check(loads(store, a, 100, 1), "first image reads back");
+    check(store.publication() == published, "a duplicate or read needs no new prefix search");
     check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)).has_value(),
           "third image stored");
     check(store.host_used() == 8 * kPage, "the images fill the budget");

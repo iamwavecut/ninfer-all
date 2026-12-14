@@ -834,6 +834,8 @@ struct Qwen4ExpCore::Request {
     // cache on, the state at each goes to the store for them, where a prompt step ends or, with
     // layer-major spans, as a step passes (prompt_step).
     std::vector<std::uint32_t> shared_at;
+    // Last image publication considered before the first prompt step.
+    std::uint64_t seen_publication = 0;
     // The checkpoint of the prompt's last messages among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
     // Where the prompt departs from what a sequence or the store held when it was admitted (0:
@@ -1633,7 +1635,8 @@ struct Qwen4ExpCore::Impl {
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
         const auto s = static_cast<std::uint32_t>(&slot - slots.data());
-        if (!reuse_prefixes || instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
+        if (!reuse_prefixes || !prompt.reusable ||
+            instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
             return 0;
         }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
@@ -1892,6 +1895,7 @@ struct Qwen4ExpCore::Impl {
         slot.last_used   = ++use_clock;
         slot.disposable  = r.disposable;
         r.reused = r.prefilled = reused;
+        r.seen_publication = store.publication();
         place_departure(r, reused);
         skip_drafter(r);
         if (drafts_for(r)) {
@@ -2307,7 +2311,8 @@ struct Qwen4ExpCore::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        Slot& held   = slots.at(r.slot);
+        Slot& held = slots.at(r.slot);
+        if (reuse_prefixes && !r.reusable) { forget(held); }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2334,9 +2339,9 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
-    // Readies the request's next prompt step: a cancelled request finishes; a prompt admitted with
-    // nothing to resume may find a prefix another request stored while it waited (the shared state
-    // of reads that arrived together) and starts there; a branched read past its prompt runs its
+    // Before the first prompt step a peer may have stored a longer match, even if admission
+    // already found the system prefix. Once a step has run, keep that computation history.
+    // A cancelled request finishes. A branched read past its prompt runs its
     // branch step, and one whose last prompt step opens its branches runs both; a media prompt
     // runs its tower. The step (prompt_step with `cuts`), or nothing when the step has run or
     // ended the request.
@@ -2349,9 +2354,12 @@ struct Qwen4ExpCore::Impl {
             finish_now(request, FinishReason::Cancelled);
             return std::nullopt;
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == 0) {
+        if (reuse_prefixes && r.reusable && r.prefilled == r.reused &&
+            r.seen_publication != store.publication()) {
+            r.seen_publication = store.publication();
             const auto [image, from_store] = find_stored(r, drafts_for(r), r.branches != nullptr);
-            if (from_store > 0) {
+            if (from_store > r.reused) {
+                const auto additional = from_store - r.reused;
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
@@ -2364,7 +2372,7 @@ struct Qwen4ExpCore::Impl {
                     place_departure(r, from_store);
                     skip_drafter(r);
                     std::lock_guard lock(stats_mutex);
-                    stats.reused_prompt_tokens += from_store;
+                    stats.reused_prompt_tokens += additional;
                 }
             }
         }
@@ -2565,13 +2573,14 @@ struct Qwen4ExpCore::Impl {
         std::sort(candidates.begin(), candidates.end(),
                   [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
         const auto shares_store = [&](const Request& r) {
-            if (!reuse_prefixes || !r.reusable || r.prefilled != 0 || r.shared_at.empty()) {
-                return false;
-            }
-            const std::uint32_t frontier = r.shared_at.front();
+            if (!reuse_prefixes || !r.reusable) { return false; }
+            const auto frontier = store.next_frontier(r.shared_at, r.prefilled, r.reused);
+            if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.prefilled < frontier && q.prompt_tokens.size() >= frontier &&
+                return q.reusable && q.prefilled < frontier && q.loop_cd_off == r.loop_cd_off &&
+                       (!drafts_for(r) || drafts_for(q)) &&
+                       std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
             });
@@ -4134,7 +4143,7 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable    = identity.reusable;
+        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable;
         request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
