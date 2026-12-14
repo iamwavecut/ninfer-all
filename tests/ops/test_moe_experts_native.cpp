@@ -416,8 +416,8 @@ std::vector<double> expert(const E4m3Bank& gate, const E4m3Bank& up, const E4m3B
 // FP32 scale per 32-value group) and the weights stay row-scaled E4M3, so the oracle decodes the
 // stored E4M3 codes against their stored scales and evaluates the SwiGLU and the weighted merge in
 // FP64. Tokens below kMmaTokens (16) take the scalar path, which dequantizes the weights; the bound
-// is the same E4M3 activation bound as the integer A8 path. sm_89 only: the E4M3 MMA traps on
-// earlier images, and the host dispatch keeps the FP8 bank off those builds.
+// is the same E4M3 activation bound as the integer A8 path. The scalar route runs on every card. Wider
+// calls need an E4M3 MMA image and must fail before launch if it is absent.
 void run_e4m3() {
     E4m3Bank gate(I, H, DISTINCT, E, 21), up(I, H, DISTINCT, E, 35), down(H, I, DISTINCT, E, 49),
              sg(I, H, 1, 1, 63), su(I, H, 1, 1, 77), sd(H, I, 1, 1, 91);
@@ -461,6 +461,17 @@ void run_e4m3() {
             tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
             ty(dy.p, DType::FP32, {H, tokens});
         WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens, TOP));
+        if (tokens >= 16 && !ninfer::test::a8_execution_available()) {
+            bool refused = false;
+            try {
+                ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr);
+            } catch (const std::runtime_error& error) {
+                refused = ninfer::test::unsupported_arch_refusal(error);
+            }
+            require(refused, "wide E4M3 call requires a compatible MMA image");
+            check(cudaDeviceSynchronize());
+            continue;
+        }
         ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr);
         check(cudaDeviceSynchronize());
         std::vector<float> actual(expected.size());
