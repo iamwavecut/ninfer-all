@@ -173,6 +173,7 @@ struct ServeOptions {
     bool fp8_fuse_rmsnorm   = false;
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8             = false;
+    AdaFp8Fallback ada_fp8_fallback = AdaFp8Fallback::A16;
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;

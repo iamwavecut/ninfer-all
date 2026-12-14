@@ -78,6 +78,16 @@ enum class ExpertResidency : std::uint8_t {
     Disk,
 };
 
+// The fallback a Qwen4Exp FP8 model's experts run when their FP8 A8 route is not live (no --ada-fp8,
+// or a card that cannot run it). Int8 re-quantizes the row-scaled E4M3 experts to Q8 group-32: the
+// device slots stay about the size of the stored E4M3 (near-full expert-cache residency), at the cost
+// of a lossy second quantization. A16 dequantizes them to BF16: lossless, but the slots grow and the
+// expert cache holds fewer experts. Consulted only when the fallback triggers.
+enum class AdaFp8Fallback : std::uint8_t {
+    A16  = 0, // default: lossless BF16 dequantization
+    Int8 = 1, // opt-in: lossy Q8 group-32 re-quantization
+};
+
 // Whether decode replays CUDA Graphs.
 enum class CudaGraphMode : std::uint8_t {
     // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and

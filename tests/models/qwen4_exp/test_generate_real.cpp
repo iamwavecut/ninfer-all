@@ -21,6 +21,9 @@
 // and at a snapshot) must continue as the sequence they were taken from.
 //
 //   NINFER_QWEN4_EXP_ARTIFACT  the model's .ninfer (required; skips without it)
+//   NINFER_QWEN4_EXP_ADA_FP8   set: admit the FP8 A8 routes on an sm_89 rank (--ada-fp8's load
+//                              policy); unset, an FP8 artifact's stored A8 permissions demote to
+//                              their A16 routes, which is the other path the load gate guards
 //   NINFER_QWEN4_EXP_FACTS     0: weights that know no facts (a synthetic checkpoint); every
 //                              check but the expected facts runs
 //   NINFER_QWEN4_EXP_DRAFTS    MTP drafts a round (default 3; 0 skips the speculative check)
@@ -1065,6 +1068,11 @@ int run(const char* artifact_path) {
     const std::uint32_t dflash2_drafts =
         dflash2_env != nullptr ? static_cast<std::uint32_t>(std::stoul(dflash2_env)) : 7;
     load.dflash2 = dflash2_drafts > 0 && reader.directory().components.contains("dflash2");
+    const char* ada_env = std::getenv("NINFER_QWEN4_EXP_ADA_FP8");
+    load.ada_fp8 = ada_env != nullptr && ada_env[0] != '\0';
+    std::cout << (load.ada_fp8 ? "FP8 A8 routes admitted on sm_89 ranks (--ada-fp8)"
+                               : "FP8 A8 permissions demote to A16 (no --ada-fp8)")
+              << '\n';
     auto model = load_model(reader, load, device);
     device.synchronize();
     const auto loaded = Clock::now();

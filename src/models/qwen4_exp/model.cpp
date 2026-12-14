@@ -9,6 +9,8 @@
 #include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
+#include "ops/common/device_tier.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1437,7 +1439,8 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
-                                  DeviceContext& device, const StartupObserver* observer) {
+                                  DeviceContext& device, const StartupObserver* observer,
+                                  const DiagnosticObserver* diagnostics) {
     if (!is_qwen4_exp(reader)) {
         throw artifact::ArtifactError(
             "the artifact's text component is not Qwen4ExpForCausalLM or Qwen4ForCausalLM");
@@ -1724,6 +1727,63 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
                                     : options.artifact);
+    }
+    // The FP8 A8 / NVFP4 A4 permissions a stored weight asked for, and what this load did with
+    // them: one line per load so the serve log shows the activation policy that is live. An
+    // sm_89 load without --ada-fp8, or a build without the sm_89 A8 unit, demotes every stored A8
+    // permission to A16 (the routes that dequantize the stored codes before the matmul).
+    std::size_t fp8_a8_kept = 0, fp8_a8_demoted = 0, nvfp4_a4_kept = 0, nvfp4_a4_demoted = 0;
+#if defined(NINFER_SM8X_COMPAT)
+#if defined(NINFER_SM89_FP8)
+    constexpr bool kFp8A8Sm89Built = true;
+#else
+    constexpr bool kFp8A8Sm89Built = false;
+#endif
+    // --ada-fp8 promises the sm_89 A8 routes. A build without their unit cannot honor it at all and
+    // refuses to load; a rank that cannot run them (a card that is neither sm_89 nor Blackwell)
+    // instead falls back to the A16 route below, so the flag degrades gracefully on older cards
+    // rather than refusing to start. The per-weight demotion and its diagnostic report the fallback.
+    if (options.ada_fp8 && !kFp8A8Sm89Built) {
+        throw std::invalid_argument(
+            "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
+    }
+    for (qwen3_5::loading::PendingWeight& weight : b.weights) {
+        if (weight.rank >= options.ranks) {
+            throw std::logic_error("rank policies: no device for pipeline rank " +
+                                   std::to_string(weight.rank));
+        }
+        const int cc        = ops::device_compute_capability(device.rank(weight.rank).device);
+        const bool blackwell =
+            ops::device_tier(device.rank(weight.rank).device) == ops::DeviceTier::Blackwell;
+        // A Blackwell rank keeps every permission the build and the artifact gave it. Elsewhere the
+        // FP8 A8 permission runs only with --ada-fp8 on an sm_89 rank, and the NVFP4 A4 permission
+        // nowhere, as a 120a route.
+        const bool sm89_a8 =
+            options.ada_fp8 && cc == ops::kSm89ComputeCapability;
+        for (qwen3_5::WeightUse& use : weight.uses) {
+            if (use.policy == ops::LinearPolicy::AllowA4) {
+                ++nvfp4_a4_demoted;
+                use.policy = ops::LinearPolicy::A16Only;
+            } else if (use.policy == ops::LinearPolicy::AllowA8) {
+                if (blackwell || sm89_a8) {
+                    ++fp8_a8_kept;
+                } else {
+                    ++fp8_a8_demoted;
+                    use.policy = ops::LinearPolicy::A16Only;
+                }
+            }
+        }
+    }
+#endif
+    if (diagnostics && (fp8_a8_kept || fp8_a8_demoted || nvfp4_a4_kept || nvfp4_a4_demoted)) {
+        // One line per load: the activation policy the stored weights actually run with on this
+        // build. "demoted 0" on an 89 build with --ada-fp8 is the FP8 A8 route live; a build
+        // without the unit, or a load without the flag, demotes every stored A8 permission.
+        ninfer::runtime::publish_diagnostic(
+            *diagnostics, ninfer::DiagnosticLevel::Info,
+            "activation policy: FP8-E4M3 A8 kept %zu use(s), demoted to A16 %zu; "
+            "NVFP4 A4 kept %zu, demoted %zu",
+            fp8_a8_kept, fp8_a8_demoted, nvfp4_a4_kept, nvfp4_a4_demoted);
     }
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
