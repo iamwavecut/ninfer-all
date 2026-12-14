@@ -42,4 +42,5 @@ int main() {
         for (auto page : pool.row(s)) { check(++owners.at(page) == 1); }
     }
     std::puts("Qwen4 KV pages passed");
+    return 0;
 }
