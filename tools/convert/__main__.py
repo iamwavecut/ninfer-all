@@ -217,7 +217,9 @@ def main(argv=None):
         "overlay; "
         "for DeepSeek-V4.1 text,engram (the default), text or engram, and dspark (its drafter, from "
         "--source dspark=DRAFTER.gguf or an STQ pack directory) and vision (its tower, from "
-        "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text, or "
+        "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text, "
+        "with --source edit=EDIT.safetensors an edit of the release's FP8 attn.wo_b and "
+        "ffn.shared_experts.w2 matrices in place of the GGUF's, or "
         "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
@@ -370,7 +372,8 @@ def main(argv=None):
                     "text" in components and "gguf" not in paths) or (
                     ("dspark" in components) != ("dspark" in paths)) or (
                     ("vision" in components) != ("vision" in paths)) or (
-                    "bias_vl" in paths and "vision" not in paths):
+                    "bias_vl" in paths and "vision" not in paths) or (
+                    "edit" in paths and "text" not in components):
                 raise ValueError("DeepSeek-V4.1 converts its text component from --source "
                                  "gguf=SHARD1.gguf, its Engram table from --source "
                                  "engram=ENGRAM.gguf, with --components ...,dspark its "
@@ -378,7 +381,9 @@ def main(argv=None):
                                  "directory) and with "
                                  "--components ...,vision its vision tower from --source "
                                  "vision=MMPROJ.gguf, for an earlier-layout GGUF with "
-                                 "--source bias_vl=BIAS_VL.safetensors")
+                                 "--source bias_vl=BIAS_VL.safetensors, and an edit of the "
+                                 "text component's matrices from --source "
+                                 "edit=EDIT.safetensors")
             # A table alone reads the model's GGUF only for the Engram hash a profile is checked against.
             gguf = (stack.enter_context(GGUFShards(paths["gguf"]))
                     if "text" in components or "gguf" in paths else None)
@@ -393,9 +398,11 @@ def main(argv=None):
                       if "vision" in components else None)
             bias_vl = (stack.enter_context(SafetensorsSource(paths["bias_vl"]))
                        if "bias_vl" in paths else None)
+            edit = (stack.enter_context(SafetensorsSource(paths["edit"]))
+                    if "edit" in paths else None)
             model = build_deepseek_v41(base, gguf, components=components, dspark=dspark,
                                        vision=vision, bias_vl=bias_vl,
-                                       resource_overrides=overrides)
+                                       resource_overrides=overrides, edit=edit)
             recipe = Recipe(model)
             deepseek_sources = ({"base": base, "engram": engram}
                                 | ({"gguf": gguf} if gguf is not None else {})
@@ -406,7 +413,7 @@ def main(argv=None):
                 _function(args.override)(model, recipe, deepseek_sources)
             source_paths = {"base": {"path": str(args.model)},
                             "engram": {"path": str(paths["engram"])}}
-            for name in ("gguf", "dspark", "vision", "bias_vl"):
+            for name in ("gguf", "dspark", "vision", "bias_vl", "edit"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
