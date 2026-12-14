@@ -693,8 +693,8 @@ void shared_prefix_test(const char* artifact) {
     std::cout << " failures=" << failures << '\n';
 }
 
-// The peer-prefill span cap (NINFER_FLASH_NEXT_SPANCAP_ONLY=1; spans need
-// NINFER_FLASH_NEXT_EXPERTS=host|disk on one device, as in shared_prefix_test): a long
+// The peer-prefill span cap (NINFER_FLASH_NEXT_SPANCAP_ONLY=1). Request host
+// or disk experts on one device to exercise the full eight-chunk span. A long
 // prompt prefilling beside a short one advances by at most two chunks a step while the
 // short one is in flight with the cap at two chunks (its first token no longer waits out
 // a whole span packed behind the long prompt's chunks), by a full span with the cap off,
@@ -756,8 +756,8 @@ void spancap_test(const char* artifact) {
     bool spans = false;
     if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
         const std::string_view place(experts);
-        // Spans run on one device (the helper defaults to two): force the one device
-        // the helper picked when host or disk experts place the spans.
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
         if ((place == "host" || place == "disk") && !o.devices.empty()) {
             o.devices = {o.devices.front()};
         }
