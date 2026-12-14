@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -811,17 +812,20 @@ void spancap_test(const char* artifact) {
         auto long_handle = engine.submit(engine.prepare(long_input), r,
                                          ninfer::OutputConsumerMode::Streaming,
                                          {.phase_timings = true, .prompt_progress = true});
-        bool started = false;
-        for (int i = 0; i < 12000 && !started; ++i) {
-            started = long_steps.progress_count.load() != 0;
-            if (!started) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
-        }
-        check(started, "the long prompt began prefilling before the short one arrived");
+        // Drain the stream while waiting for progress. Only wait() calls the sink.
+        auto long_result = std::async(std::launch::async, [&] {
+            return long_handle.wait(&long_steps);
+        });
+        while (long_steps.progress_count.load() == 0 &&
+               long_result.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {}
+        check(long_steps.progress_count.load() != 0 &&
+                  long_result.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+              "the long prompt is still running after reporting progress");
         auto short_handle = engine.submit(engine.prepare(short_input), r,
                                           ninfer::OutputConsumerMode::Streaming,
                                           {.phase_timings = true, .prompt_progress = true});
         short_out = short_handle.wait(&short_steps);
-        long_out  = long_handle.wait(&long_steps);
+        long_out  = long_result.get();
     };
 
     const auto policy_ok = [](const ninfer::GenerationResult& result) {

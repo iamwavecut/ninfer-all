@@ -395,12 +395,9 @@ go through the artifact's proposal head when it stores one, beside the rare toke
 `--spec none` decodes without drafts. [Speed on an RTX
 3090](#speed-on-an-rtx-3090) compares them.
 
-When a short request arrives while a long prompt prefills, the long prompt's span can hold the
-short request's first token behind several of its chunks. `--peer-prefill-span-chunks N` caps one
-prefill step and a packed span's budget at N chunks while two requests prefill and one has at most
-N chunks left, so the short request runs after a capped span. The default `0` leaves every sizing
-unchanged; the valid range is `0..8`. The option changes scheduling, not model output, and only
-this core consults it ([serving options](serving.md#execution-behavior)).
+In `ninfer-serve`, use [`--peer-prefill-span-chunks N`](serving.md#execution-behavior)
+to limit how long a short prompt waits behind a long prefill. The default is off.
+A cap of one chunk gives the shortest scheduling interval.
 
 The [Flash-Next guide](qwen3-8-flash-next.md#run) applies: one GPU with every expert, the experts
 in pinned host memory with a device cache (`--expert-residency host`) or in the artifact's files
