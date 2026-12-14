@@ -117,7 +117,9 @@ GPU residency is frozen when the Engine starts:
   enables image/video input.
 - For repeated media across requests, the server offers a
   [Vision embedding cache](serving.md#vision-embedding-cache) for Qwen4 and Flash-Next.
-- the one-request CLI uses root-only context mode, so it does not reserve an extra Device
+- For Qwen4 and Flash-Next text requests, the server can keep
+  [prefill boundaries fixed](serving.md#stable-prefill) when requests share a prefix.
+- The one-request CLI uses root-only context mode, so it does not reserve an extra Device
   checkpoint StateImage or capture a continuation that no later request could consume.
 
 The complete `.ninfer` inventory is still validated. These choices are not lazy loading: an Engine

@@ -426,6 +426,10 @@ What differs at hidden 2048:
 
 ### Concurrent decoding
 
+For greedy comparisons across different groups of requests, use
+[`ninfer-serve --stable-prefill`](serving.md#stable-prefill). It keeps the text prompt
+chunk boundaries fixed when peers share a prefix. A partial chunk runs again for each reader.
+
 With GGUF experts on one GPU, the engine processes plain decode steps in groups of up to
 eight requests. Each request still gets one step per scheduler round. The groups keep
 the vector arithmetic of a single decode step when more requests join the batch.

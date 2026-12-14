@@ -2978,6 +2978,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--host-cache-reserve-mib N` | with `--host-cache-mib auto`: host memory left free for what grows after startup (request buffers, the response store, graph instantiation) | `3072` |
 | `--host-cache-max-mib N` | with `--host-cache-mib auto`: the largest budget it may choose, for a host whose memory other processes share | none |
 | `--host-cache-percent N` | with `--host-cache-mib auto`: the largest budget as a percentage (1..100) of the machine's memory (physical, or the lower cgroup limit) | none |
+| `--stable-prefill` | Qwen4 and Flash-Next text generation: compute each prompt chunk independently and reuse only complete chunks ([stable prefill](#stable-prefill)). This can increase time to first token. | off |
 | `--host-cache-sharing` | every family but Qwen3.5's core: later host images of a conversation share the pages of the prefix an earlier one saved ([Shared pages](#shared-pages)); a Qwen3.5-core model refuses it, since its cache shares KV blocks already; `--no-host-cache-sharing` keeps whole copies everywhere | on for those families |
 | `--max-private-continuations N` | private continuation descriptor capacity | `2 * max-concurrency` |
 | `--max-shared-prefixes N` | Engine-wide shared stable-prefix descriptor capacity | `max(max-concurrency, 7)` |
@@ -3456,6 +3457,28 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   8.46 GB.
 - **Session slots.** `POST /slots/{id}` saves and restores a sequence's session through the same
   images ([Slots](#slots)).
+
+#### Stable prefill
+
+On Qwen4 and Flash-Next, a concurrent request can introduce a cache checkpoint in the
+middle of a prompt chunk. A shorter matrix product can round differently. Even with
+temperature zero, the next token can then change.
+
+Use `--stable-prefill` to keep the same text prefill steps with and without prefix reuse.
+The engine starts at token zero and runs one chunk at a time, including a shorter final
+chunk when needed. It rounds cache markers and shared prefixes down to a whole number of
+chunks. A repeat must still compute the chunk that contains the last prompt token to obtain
+its logits. For a common prefix of 1,698 tokens and `--prefill-chunk 512`, readers can reuse
+1,536 tokens and compute the remaining 162 prefix tokens with their own question.
+
+This mode can increase time to first token. In particular, short prompts have no complete
+chunk to reuse. The engine does not pack prompts together or resume from a generated
+continuation. Media prompts and branched reads bypass prefix reuse in this mode. The cache
+stores these text checkpoints separately for each effective chunk size.
+
+For comparisons, keep the same weights, device split, chunk size, KV format and decoding
+settings. This option controls prompt boundaries. It does not fix a sampling seed or make
+different GPU kernels, model builds or speculative decoders numerically identical.
 
 #### Shared pages
 

@@ -961,6 +961,8 @@ struct Qwen4ExpCore::Impl {
     const bool structured_output;
     runtime::VisionEmbeddingCache* const vision_cache;
     const bool reuse_prefixes;
+    // Nonzero fixes the text prefill grid for this Engine, including requests that bypass reuse.
+    const std::uint32_t stable_chunk;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -1075,7 +1077,9 @@ struct Qwen4ExpCore::Impl {
           structured_output(options.structured_output),
           vision_cache(options.vision_embedding_cache && options.media_cache_bytes != 0
                            ? i.frontend.vision_embedding_cache() : nullptr),
-          reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
+          reuse_prefixes(options.context_cache.enabled),
+          stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk : 0),
+          drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
@@ -1639,12 +1643,13 @@ struct Qwen4ExpCore::Impl {
     // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
     // conversation, which likely keeps the prefix up to there and departs after it, where no
     // checkpoint would serve it: placed where the prompt resumes before that departure.
-    static void place_departure(Request& r, std::uint32_t from) {
+    void place_departure(Request& r, std::uint32_t from) const {
         if (r.departure_at != 0) {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        const auto grain = stable_chunk ? stable_chunk : MessageCheckpoint::kGrain;
+        std::uint32_t at = r.departs / grain * grain;
         for (const MediaMark& mark : r.media) {
             if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
         }
@@ -1661,7 +1666,7 @@ struct Qwen4ExpCore::Impl {
 
     // Two concurrent prompts can branch inside the same message (for example after
     // an agent's tools and repository instructions). Neither may have fed a token yet.
-    // Keep a checkpoint at the actual fork and let the existing publication path serve it.
+    // With a fixed grid the last complete chunk before the fork is safe for both readers.
     void share_prompt(Request& r) {
         if (!reuse_prefixes || !r.reusable || r.branches || !store.enabled() ||
             !r.media.empty() || !instance.executor->options().image_blocks) { return; }
@@ -1670,7 +1675,8 @@ struct Qwen4ExpCore::Impl {
             auto& peer = *slot.request;
             if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
                 peer.loop_cd_off != r.loop_cd_off || drafts_for(peer) != drafts_for(r)) { continue; }
-            const auto at = departure(peer.prompt_tokens, peer.media, r);
+            const auto fork = departure(peer.prompt_tokens, peer.media, r);
+            const auto at   = stable_chunk ? fork / stable_chunk * stable_chunk : fork;
             if (at < kMinStoredTokens || at >= r.anchor_at || at >= peer.anchor_at ||
                 at <= std::max(r.prefilled, peer.prefilled)) { continue; }
             const auto nearby = [at](const Request& q) {
@@ -1711,6 +1717,8 @@ struct Qwen4ExpCore::Impl {
             instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
             return 0;
         }
+        // A live endpoint can include decode tokens, even when its length is chunk-aligned.
+        if (stable_chunk) { return prefix_reuse(slot.anchor, slot.anchor_media, prompt); }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1736,6 +1744,7 @@ struct Qwen4ExpCore::Impl {
                    (run->cd_reference_first ? "f" : "p");
         }
         return std::string("qwen4_exp-image3-") +
+               (stable_chunk ? "fixed" + std::to_string(stable_chunk) + "-" : "") +
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
                "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
@@ -1760,6 +1769,9 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::pair<std::size_t, std::uint32_t>
     find_stored(const Request& prompt, bool drafting, bool whole) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
+            // An explicit session save also puts the live endpoint in the store. Only
+            // prefill checkpoints can serve a new request on the fixed grid.
+            if (stable_chunk && image.path == PrefixReusePath::PrivateEndpoint) { return 0; }
             if (drafting && !image.header.drafter_follows) { return 0; }
             if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt, whole);
@@ -1922,7 +1934,7 @@ struct Qwen4ExpCore::Impl {
             // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
             const bool same_cd = executor.loop_cd_off(s) == r.loop_cd_off;
             const std::uint32_t live =
-                (drafting && !executor.can_draft(s)) || !same_cd
+                stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
                     ? 0
                     : prefix_reuse(slot.fed, slot.media, r, whole);
             const std::uint32_t anchored =
@@ -1971,7 +1983,7 @@ struct Qwen4ExpCore::Impl {
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
-        slot.disposable  = r.disposable;
+        slot.disposable  = stable_chunk || r.disposable;
         r.reused = r.prefilled = reused;
         r.seen_publication = store.publication();
         place_departure(r, reused);
@@ -2073,7 +2085,7 @@ struct Qwen4ExpCore::Impl {
             const std::uint32_t lead_tokens = prompt_step(*prefilling, true).tokens;
             std::uint32_t tokens            = 0;
             try {
-                if (executor.packs_prompts() && plain_prompt(*prefilling)) {
+                if (!stable_chunk && executor.packs_prompts() && plain_prompt(*prefilling)) {
                     tokens = packed_prefill_step(prefilling);
                 } else {
                     prefill_step(prefilling);
@@ -2115,6 +2127,10 @@ struct Qwen4ExpCore::Impl {
                 (*r.branches)[r.branch_results.size()].tokens.size() - r.branch_fed;
             return {static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, executor.prompt_step()))};
+        }
+        // Keep the arithmetic width independent of peers, cache hits and marker placement.
+        if (stable_chunk && plain_prompt(r)) {
+            return {std::min(stable_chunk, prompt_n - r.prefilled)};
         }
         // A step ends where the context cache keeps the state: with host or disk experts every
         // step's wide pass copies the experts, so a prompt the cache does not keep runs whole.
@@ -2556,9 +2572,13 @@ struct Qwen4ExpCore::Impl {
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
+        // The last full chunk before the logits token also serves a repeat in the same slot.
+        const bool anchor = stable_chunk
+                                ? r.prefilled < prompt_n && prompt_n - r.prefilled <= stable_chunk
+                                : r.prefilled == r.anchor_at;
+        if (reuse_prefixes && r.reusable && anchor) {
             executor.snapshot(r.slot, slot.snapshot);
-            slot.anchor_path = anchor_path(r);
+            slot.anchor_path = stable_chunk ? PrefixReusePath::PrivateLongAnchor : anchor_path(r);
             slot.anchor       = slot.fed;
             slot.anchor_media = slot.media;
         }
@@ -2610,8 +2630,11 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media.clear();
             cut = {.tokens = step.cut - r.prefilled, .state = &slot.snapshot};
         }
-        const std::uint32_t state_at =
-            prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
+        // Each full chunk may become a checkpoint after this pass has started. Keep its
+        // drafter window complete even if no peer has requested that boundary yet.
+        const std::uint32_t state_at = stable_chunk && plain_prompt(r)
+            ? r.prefilled + n
+            : prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
         // Only the prompt's last step leaves logits (end_prefill samples them).
         {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
@@ -4306,6 +4329,19 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
             request->checkpoint_at = at;
             request->shared_at.insert(
                 std::upper_bound(request->shared_at.begin(), request->shared_at.end(), at), at);
+        }
+        if (const auto chunk = impl_->stable_chunk) {
+            // Only independent text chunks can populate this cache. A media boundary or a
+            // combined prompt/branch pass can split a chunk or compute it at another width.
+            request->reusable = request->reusable && request->media.empty() &&
+                                !options.execution.branches;
+            request->anchor_at = prompt_n;
+            auto& cuts = request->shared_at;
+            if (!request->reusable) { cuts.clear(); }
+            for (auto& cut : cuts) { cut = cut / chunk * chunk; }
+            std::erase_if(cuts, [](auto cut) { return cut < Impl::kMinStoredTokens; });
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            request->checkpoint_at = request->checkpoint_at / chunk * chunk;
         }
     }
     request->prompt_summary  = prompt_summary;

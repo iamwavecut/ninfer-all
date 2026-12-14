@@ -1103,6 +1103,12 @@ int main() {
                    "--no-host-cache-sharing"})
                     .context_cache.host_cache_sharing == false,
         "--host-cache-sharing did not reach serving options");
+    failures += check(
+        !host_cache_budget.context_cache.stable_prefill &&
+            parse({"ninfer-serve", "model.ninfer", "--stable-prefill"}).context_cache.stable_prefill &&
+            !parse({"ninfer-serve", "model.ninfer", "--stable-prefill", "--no-stable-prefill"})
+                 .context_cache.stable_prefill,
+        "--stable-prefill did not reach serving options");
     bool disabled_sharing_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--host-cache-sharing"});
