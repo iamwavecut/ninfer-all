@@ -377,7 +377,6 @@ struct Executor::Impl {
     std::unique_ptr<ExpertParallelExchange> expert_exchange;
     DeviceBuffer expert_pack; // a call's packed input, on rank 0
     std::unique_ptr<FastDecodeExchange> fast_exchange;
-    bool fast_ep_enabled         = false;
     bool fast_decode_active      = false;
     std::uint32_t fast_peer_mask = 0;
     // The head divided over the ranks for calls of up to kMaxVectorColumns logit columns; every
@@ -545,14 +544,11 @@ struct Executor::Impl {
             options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("deepseek_v41 executor: at most 7 drafts a round");
         }
-        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
+        verify_drafts       = std::max(options.draft_tokens, options.lookup_tokens);
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
-        if (const char* env = std::getenv("NINFER_FAST_EP")) {
-            fast_ep_enabled = (std::strcmp(env, "1") == 0);
-        }
-        growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
+        growing             = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
@@ -1691,6 +1687,24 @@ struct Executor::Impl {
         return bytes + std::max(vector, matrix) + (std::size_t(1) << 20);
     }
 
+    bool can_use_fast_exchange() const {
+        if (device.size() < 2 || device.size() > FastDecodeExchange::kMaxRanks) { return false; }
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            const int dev = device.rank(r).device;
+            for (std::size_t prev = 0; prev < r; ++prev) {
+                if (device.rank(prev).device == dev) { return false; }
+            }
+            if (r != 0 && (device.peer_access(0, r) || device.peer_access(r, 0))) { return false; }
+            int can_map = 0;
+            if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess) {
+                (void)cudaGetLastError(); // Don't report a failed probe on the next kernel launch.
+                return false;
+            }
+            if (!can_map) { return false; }
+        }
+        return true;
+    }
+
     // The exchange and every other rank's stream and workspace, before the deliveries take what
     // memory is left for their caches.
     void allocate_expert_peers() {
@@ -1701,13 +1715,7 @@ struct Executor::Impl {
         const std::size_t part = std::size_t(t) * hidden * 8;
         expert_pack            = DeviceBuffer(input);
         expert_exchange        = std::make_unique<ExpertParallelExchange>(device, input, part);
-        bool staged = fast_ep_enabled && device.size() >= 2 &&
-                      device.size() <= FastDecodeExchange::kMaxRanks;
-        for (std::size_t r = 1; staged && r < device.size(); ++r) {
-            staged = device.rank(0).device != device.rank(r).device &&
-                     !device.peer_access(0, r) && !device.peer_access(r, 0);
-        }
-        if (staged) {
+        if (can_use_fast_exchange()) {
             fast_exchange = std::make_unique<FastDecodeExchange>(
                 device, round_up(expert_input(gguf::kMaxVectorColumns).bytes, kAlign),
                 std::size_t(gguf::kMaxVectorColumns) * std::size_t(hidden));
