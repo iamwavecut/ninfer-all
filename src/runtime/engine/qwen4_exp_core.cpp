@@ -1409,7 +1409,22 @@ struct Qwen4ExpCore::Impl {
             try {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
-                if (admit()) { publish_stats(); }
+                if (admit()) {
+                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
+                        // Each reusable sequence can displace a turn boundary and an endpoint.
+                        // Grow on demand, within the same quarter of the host budget as at startup.
+                        const auto count = std::ranges::count_if(slots, [](const Slot& slot) {
+                            return slot.request && slot.request->reusable;
+                        });
+                        if (count > 1) {
+                            const auto image =
+                                Store::page_rounded(instance.executor->image_bytes(max_context));
+                            store.grow_reserve(std::min<std::uint64_t>(
+                                store.host_budget() / 4, 2 * count * image));
+                        }
+                    }
+                    publish_stats();
+                }
                 worked = step();
                 check_progress();
             } catch (const ops::CpuExpertCancelled&) {
@@ -1595,6 +1610,7 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
         for (const Slot& held : slots) {
+            if (held.request && !held.request->reusable) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {

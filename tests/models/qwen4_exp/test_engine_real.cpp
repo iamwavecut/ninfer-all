@@ -215,6 +215,19 @@ void cache_test(const char* artifact) {
     cached.context_cache.disk_kv_restore = true;
     {
         ninfer::Engine engine(cached);
+        // An uncached request must leave no live endpoint and no image when another
+        // request takes its slot. Continue the exact tokens that the executor saw.
+        for (bool evict : {false, true}) {
+            auto raw = tokens(700, evict ? 27 : 26);
+            const auto once = engine.generate(engine.prepare_tokens(raw, false), r);
+            check(once.reused_prompt_tokens == 0 && once.slot == -1 && once.session_digest.empty(),
+                  "an uncached request does not publish a session");
+            if (evict) { (void)engine.generate(engine.prepare_tokens(tokens(131, 28)), r); }
+            raw.insert(raw.end(), once.generated_token_ids.begin(), once.generated_token_ids.end());
+            raw.insert(raw.end(), suffix.begin(), suffix.end());
+            const auto next = engine.generate(engine.prepare_tokens(std::move(raw)), r);
+            check(next.reused_prompt_tokens == 0, "an uncached endpoint cannot serve a continuation");
+        }
         (void)engine.generate(engine.prepare_tokens(first), r);
         // Another prompt takes the sequence, which keeps the first prompt's state in the store: a
         // prompt that continues from the end of the sequence's last prompt resumes there in place

@@ -936,15 +936,17 @@ An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
 BF16 KV; a conversation's images keep the pages of its earlier tokens once
 ([Shared pages](serving.md#shared-pages)).
-The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
-pages of two images of a whole context (within a quarter of the budget) are pinned at startup.
-Once the Engine has had nothing to run for 50 ms, it pins more pages in 64 MiB chunks until the
-whole budget is pinned (on Windows and WSL2, while shared GPU memory keeps 1 GiB for later pins;
-the budget shrinks to the pages that pinned, [Windows](build-windows.md#build)); a request that
-arrives meanwhile waits for the chunk in progress (about 32 ms,
-[measured](#media-conversations-on-one-rtx-4090)). As images take pages from the startup reserve, a
-thread of the store pins pages back to it, 8 MiB at a time, while requests run; the store pins pages
-itself only when the free ones fall short. Pinning while a request waits is slow where the
+[Concurrent prefix reuse](#concurrent-prefix-reuse) shows the cost of growing the reserve.
+The store reuses pinned 8 MiB pages. On native Linux, it pins a reserve for two images of a
+whole context at startup. When several requests can reuse prefixes, the reserve grows in the
+background to two images per active reusable request. The target follows the largest such group
+seen so far and stays within a quarter of the host cache budget. A thread replenishes the reserve
+one page at a time while requests run. A request pins its own pages only if the free pages run out.
+After 50 ms without work, the engine pins more pages in 64 MiB chunks up to the full budget.
+A request that arrives during a chunk waits for it (about 32 ms,
+[measured](#media-conversations-on-one-rtx-4090)). Under WDDM, including WSL2, only images pin
+pages, leaving 1 GiB of shared GPU memory for later pins
+([Windows](build-windows.md#build)). Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
 pinning the two images of a 32K-token prompt held a short prompt after it for 2.3 s, and faulting
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the
@@ -1007,6 +1009,21 @@ against 21 ms resident, three images over two rounds 184 ms against 128 ms. On t
 IQ1_M with host experts kept 17,403 MiB of experts on the device against 15,785 MiB with the tower
 resident. The request log's `overlay=` field counts the items and the bytes they uploaded. `cpu` is
 refused.
+
+#### Concurrent prefix reuse
+
+On an RTX 4090 at 450 W (Linux, CUDA 12.9), eight clients used Qwen4-35B-A3B UD-IQ4_XS
+with a BF16 table on disk, INT8 KV, 2,048 positions, 1,024-token chunks and no drafting.
+After warm-up, each sent four 80-token prompts with 80 tokens of output, then a 640-token
+prompt, an append, an edit and a branch, with 64 tokens of output each. The order was
+fixed reserve, growing reserve, growing reserve, fixed reserve. All 128 responses per
+setting and the counts of reused tokens matched.
+
+The growing reserve raised aggregate output from 337 to 401 tokens/s. Time to first
+token fell from 469 to 208 ms at the median and from 2,190 to 1,530 ms at p99. The
+longest gap between chunks of output grew from 141 to 159 ms. The server used 286 to
+305 MiB more resident host memory after the branch. Appends ranged from 0.2% slower
+to 4.9% faster across the two pairs. Edits and branches improved in both.
 
 ### MTP speculative decoding
 
