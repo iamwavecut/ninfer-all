@@ -19,6 +19,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -478,6 +479,132 @@ void run_e4m3() {
         require(relative < 0.04 && gross < 0.16, "E4M3 native experts exceed their complete FP64 oracle bound");
     }
 }
+
+// The A16 fallback's weight transform (dequant_e4m3_row_to_bf16) against the same independent E4M3
+// decode the FP8 bank's oracle uses: out[r][c] = bf16(e4m3(code[r][c])) * scale[r]. The host codec
+// packs and decodes the codes; the device kernel widens them through its own pair codec, so the two
+// agree only if the transform is correct. Covers the real expert shapes (gate/up 512x2048, down
+// 2048x512) and a small one.
+void run_dequant() {
+    for (const auto shape : {std::pair<int, int>{8, 64}, {512, 2048}, {2048, 512}}) {
+        const int n = shape.first, k = shape.second;
+        std::mt19937 random(1234 + n * 31 + k);
+        const std::size_t code_bytes = std::size_t(n) * k;
+        const std::size_t scale_offset = (code_bytes + 255) / 256 * 256;
+        const std::size_t bytes = scale_offset + std::size_t(n) * 2;
+        std::vector<unsigned char> raw(bytes, 0);
+        std::vector<double> exact(std::size_t(n) * k);
+        for (int r = 0; r < n; ++r) {
+            const float scale = 0.05f + float(random() % 200) * 0.001f;
+            const unsigned short word = ninfer::test::f32_to_bf16(scale);
+            const std::size_t si = scale_offset + std::size_t(r) * 2;
+            raw[si] = word & 255; raw[si + 1] = word >> 8;
+            const std::uint32_t fp32 = std::uint32_t(word) << 16;
+            float stored_scale; std::memcpy(&stored_scale, &fp32, sizeof(stored_scale));
+            const float inverse = 1.0f / stored_scale;
+            for (int c = 0; c < k; ++c) {
+                const float value = (int(random() % 2001) - 1000) * 0.0005f;
+                const __nv_fp8_e4m3 code(value * inverse);
+                const std::uint8_t byte = code.__x;
+                raw[std::size_t(r) * k + c] = byte;
+                __nv_fp8_e4m3 decoded; decoded.__x = byte;
+                exact[std::size_t(r) * k + c] = double(float(decoded)) * double(stored_scale);
+            }
+        }
+        DeviceBuffer payload(bytes);
+        payload.copy_from_host(raw.data(), raw.size());
+        DeviceBuffer out(std::size_t(n) * k * 2);
+        ops::dequant_e4m3_row_to_bf16(payload.p, static_cast<const std::byte*>(payload.p) + scale_offset,
+                                      n, k, out.p, nullptr);
+        std::vector<unsigned short> result(std::size_t(n) * k);
+        out.copy_to_host(result.data(), result.size() * 2);
+        double worst = 0;
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const std::uint32_t fp32 = std::uint32_t(result[i]) << 16;
+            float got; std::memcpy(&got, &fp32, sizeof(got));
+            const double want = exact[i];
+            const double tolerance = 0.02 * std::max(1.0, std::abs(want));
+            require(std::isfinite(got) && std::abs(got - want) <= tolerance,
+                    "dequant_e4m3_row_to_bf16 diverges from its independent oracle");
+            worst = std::max(worst, std::abs(got - want) / std::max(1.0, std::abs(want)));
+        }
+        std::cout << "dequant n=" << n << " k=" << k << " max_relative=" << worst << '\n';
+    }
+}
+
+// The int8 fallback's weight transform (dequant_e4m3_row_to_q8) against an independent oracle: the
+// same row-scaled E4M3 input as run_dequant, re-quantized group-wise (32 values) symmetrically around
+// zero. The oracle decodes the E4M3 codes exactly, widens by the stored BF16 row scale, and per group
+// takes amax/127 as its FP16 scale with round-to-nearest-even codes clamped to [-127, 127]; the
+// kernel's output is decoded through the RowSplit contract (codes at record*32+lane with
+// record = row*(k/32)+group, FP16 scales at (row*(k/32)+group)*2) and must land within half a group
+// scale of the true value -- a wrong layout, scale or code misses by whole values.
+void run_dequant_q8() {
+    for (const auto shape : {std::pair<int, int>{8, 64}, {512, 2048}, {2048, 512}}) {
+        const int n = shape.first, k = shape.second;
+        const int groups = k / 32;
+        std::mt19937 random(5678 + n * 31 + k);
+        const std::size_t code_bytes = std::size_t(n) * k;
+        const std::size_t scale_offset = (code_bytes + 255) / 256 * 256;
+        const std::size_t bytes = scale_offset + std::size_t(n) * 2;
+        std::vector<unsigned char> raw(bytes, 0);
+        std::vector<double> exact(std::size_t(n) * k);   // the true values (code * row scale)
+        std::vector<double> group_scale(std::size_t(n) * groups);
+        for (int r = 0; r < n; ++r) {
+            const float scale = 0.05f + float(random() % 200) * 0.001f;
+            const unsigned short word = ninfer::test::f32_to_bf16(scale);
+            const std::size_t si = scale_offset + std::size_t(r) * 2;
+            raw[si] = word & 255; raw[si + 1] = word >> 8;
+            const std::uint32_t fp32 = std::uint32_t(word) << 16;
+            float stored_scale; std::memcpy(&stored_scale, &fp32, sizeof(stored_scale));
+            const float inverse = 1.0f / stored_scale;
+            for (int c = 0; c < k; ++c) {
+                const float value = (int(random() % 2001) - 1000) * 0.0005f;
+                const __nv_fp8_e4m3 code(value * inverse);
+                const std::uint8_t byte = code.__x;
+                raw[std::size_t(r) * k + c] = byte;
+                __nv_fp8_e4m3 decoded; decoded.__x = byte;
+                exact[std::size_t(r) * k + c] = double(float(decoded)) * double(stored_scale);
+            }
+            for (int g = 0; g < groups; ++g) {
+                float amax = 0.0f;
+                for (int lane = 0; lane < 32; ++lane) {
+                    amax = std::max(amax, std::fabs(float(exact[std::size_t(r) * k + g * 32 + lane])));
+                }
+                group_scale[std::size_t(r) * groups + g] = amax > 0.0f ? amax / 127.0f : 1.0f;
+            }
+        }
+        DeviceBuffer payload(bytes);
+        payload.copy_from_host(raw.data(), raw.size());
+        const std::size_t out_bytes = ops::q8_row_split_parent_bytes(n, k);
+        DeviceBuffer out(out_bytes);
+        ops::dequant_e4m3_row_to_q8(payload.p, static_cast<const std::byte*>(payload.p) + scale_offset,
+                                    n, k, out.p, nullptr);
+        std::vector<unsigned char> result(out_bytes, 0);
+        out.copy_to_host(result.data(), result.size());
+        double worst = 0;
+        for (int r = 0; r < n; ++r) {
+            for (int g = 0; g < groups; ++g) {
+                const std::size_t record = std::size_t(r) * groups + g;
+                const std::uint16_t scale_word =
+                    std::uint16_t(result[scale_offset + record * 2]) |
+                    (std::uint16_t(result[scale_offset + record * 2 + 1]) << 8);
+                const double sf = half_value(scale_word);
+                require(sf > 0 && std::isfinite(sf), "dequant_e4m3_row_to_q8 wrote a non-positive scale");
+                for (int lane = 0; lane < 32; ++lane) {
+                    const std::int8_t code = std::int8_t(result[record * 32 + lane]);
+                    const double got = double(code) * sf;
+                    const double want = exact[std::size_t(r) * k + g * 32 + lane];
+                    const double tolerance = group_scale[record] * 0.5 + 1e-9;
+                    require(std::isfinite(got) && std::abs(got - want) <= tolerance,
+                            "dequant_e4m3_row_to_q8 diverges from its independent oracle");
+                    worst = std::max(worst, std::abs(got - want) / std::max(1.0, std::abs(want)));
+                }
+            }
+        }
+        std::cout << "dequant_q8 n=" << n << " k=" << k << " max_relative=" << worst << '\n';
+    }
+}
 } // namespace
 
 int main() try {
@@ -506,6 +633,8 @@ int main() try {
     run(QType::BF16, QType::BF16, false);
     run(QType::BF16, QType::BF16, false, true);
     run_e4m3();
+    run_dequant();
+    run_dequant_q8();
     use_geometry(2048, 512, 16, 256);
     run(QType::Q4_G64_FP16, QType::Q5_G64_FP16, true);
     std::cout << "NATIVE_EXPERTS_PASS\n";

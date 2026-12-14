@@ -85,6 +85,7 @@ struct Options {
     bool fp8_fuse_rmsnorm = false;
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8        = false;
+    ninfer::AdaFp8Fallback ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
     bool prefill_cublas = false;
     bool prefill_cublas_projections = true;
 

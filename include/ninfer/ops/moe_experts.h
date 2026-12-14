@@ -444,6 +444,22 @@ struct NativeMoeWeights {
 
 [[nodiscard]] Weight prepare_native_expert(const WeightInput& input, std::int32_t rows,
                                            std::int32_t columns, bool integer_a8);
+// Dequantize a row-scaled E4M3 expert projection to BF16, the A16 fallback for a card without the
+// FP8 A8 route: out[r][c] = bf16(e4m3(code[r][c])) * scale[r]. `codes` is the stored E4M3 plane
+// (rows*cols bytes, row-major), `scales` the BF16 per-row scale (rows values), `out` the BF16 result
+// (rows*cols*2 bytes); all device pointers on the current device. cols must be even.
+void dequant_e4m3_row_to_bf16(const void* codes, const void* scales, std::int32_t rows,
+                              std::int32_t cols, void* out, cudaStream_t stream);
+// The int8 fallback's weight transform: re-quantize a row-scaled E4M3 projection to Q8 group-32, the
+// layout the native expert kernel's Q8 route reads (RowSplit, one FP16 scale per 32-value group).
+// `out` holds the codes (rows*cols bytes, record = row*(cols/32)+group, lane within the record)
+// followed by the 256-aligned FP16 scale plane (rows*(cols/32) values); q8_row_split_parent_bytes is
+// its total size and (rows*cols+255)/256*256 the scale plane's offset. Each group is quantized
+// symmetrically around zero (code*fp16_scale, codes clamped to [-127,127]). cols must be a multiple
+// of 32. All pointers are device, on the current device.
+void dequant_e4m3_row_to_q8(const void* codes, const void* scales, std::int32_t rows,
+                            std::int32_t cols, void* out, cudaStream_t stream);
+[[nodiscard]] std::size_t q8_row_split_parent_bytes(std::int32_t rows, std::int32_t cols);
 [[nodiscard]] std::size_t moe_experts_native_workspace_bytes(std::int32_t tokens, std::int32_t top = 10);
 
 /**

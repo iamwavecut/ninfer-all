@@ -5,6 +5,7 @@
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/common/mma.cuh"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -284,6 +285,99 @@ constexpr int kHidden = 2048, kWidth = 512;
 } // namespace moe_a3b
 
 } // namespace
+
+namespace {
+// The A16 fallback's weight transform: widen each E4M3 pair to a BF16 pair (the exact codec above,
+// whose software path runs on every target) and scale the row by its BF16 scale.
+__global__ void dequant_e4m3_row_kernel(std::int32_t rows, std::int32_t cols,
+                                        const std::uint16_t* codes, const __nv_bfloat16* scales,
+                                        __nv_bfloat162* out) {
+    const int pair = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int row  = int(blockIdx.y);
+    if (row >= rows || pair * 2 >= cols) { return; }
+    const float scale = __bfloat162float(scales[row]);
+    detail::Fp8A16PairBits w;
+    w.bits = detail::fp8_e4m3x2_to_bf16x2_bits(
+        static_cast<unsigned>(codes[std::int64_t(row) * (cols / 2) + pair]));
+    w.pair.x = __float2bfloat16(__bfloat162float(w.pair.x) * scale);
+    w.pair.y = __float2bfloat16(__bfloat162float(w.pair.y) * scale);
+    out[std::int64_t(row) * (cols / 2) + pair] = w.pair;
+}
+} // namespace
+
+void dequant_e4m3_row_to_bf16(const void* codes, const void* scales, std::int32_t rows,
+                              std::int32_t cols, void* out, cudaStream_t stream) {
+    require(rows > 0 && cols > 0 && cols % 2 == 0,
+            "dequant_e4m3_row_to_bf16: rows and cols must be positive and cols even");
+    const int pairs = cols / 2;
+    const dim3 grid((pairs + 255) / 256, static_cast<unsigned>(rows));
+    dequant_e4m3_row_kernel<<<grid, 256, 0, stream>>>(
+        rows, cols, static_cast<const std::uint16_t*>(codes),
+        static_cast<const __nv_bfloat16*>(scales), static_cast<__nv_bfloat162*>(out));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+std::size_t q8_scale_offset(std::int32_t rows, std::int32_t cols) {
+    const std::size_t base = std::size_t(rows) * std::size_t(cols);
+    return (base + 255) / 256 * 256;
+}
+// The int8 fallback's re-quantization: one thread per (row, group) widens the group's 32 E4M3 codes
+// (exactly, through the A16 codec's pair converter), scales them by the row's BF16 scale, and
+// re-quantizes symmetrically around zero with one FP16 scale for the group -- the RowSplit Q8 layout
+// the native kernel's Q8 route reads (record = row*groups+group, lane within the record).
+__global__ void dequant_e4m3_row_to_q8_kernel(std::int32_t rows, std::int32_t groups,
+                                              const std::uint8_t* codes, const __nv_bfloat16* row_scales,
+                                              std::uint8_t* out_codes, __half* out_scales) {
+    const int idx = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * groups) { return; }
+    const int row = idx / groups, group = idx % groups;
+    const float row_scale = __bfloat162float(row_scales[row]);
+    const std::uint8_t* src = codes + std::int64_t(row) * (groups * 32) + group * 32;
+    float values[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        detail::Fp8A16PairBits w;
+        // Widen the E4M3 code exactly (pair converter, low half) and apply the row scale.
+        w.bits = detail::fp8_e4m3x2_to_bf16x2_bits(static_cast<unsigned>(src[i]) |
+                                                   (static_cast<unsigned>(src[i]) << 8));
+        const float v = __bfloat162float(w.pair.x) * row_scale;
+        values[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const __half scale = __float2half(amax > 0.0f ? amax / 127.0f : 1.0f);
+    const float sf = __half2float(scale);
+    out_scales[std::int64_t(row) * groups + group] = scale;
+    std::uint8_t* dst = out_codes + (std::int64_t(row) * groups + group) * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int q = __float2int_rn(values[i] / sf);
+        q = q > 127 ? 127 : (q < -127 ? -127 : q);
+        dst[i] = static_cast<std::uint8_t>(static_cast<signed char>(q));
+    }
+}
+} // namespace
+
+void dequant_e4m3_row_to_q8(const void* codes, const void* scales, std::int32_t rows,
+                            std::int32_t cols, void* out, cudaStream_t stream) {
+    require(rows > 0 && cols > 0 && cols % 32 == 0,
+            "dequant_e4m3_row_to_q8: rows and cols must be positive and cols a multiple of 32");
+    const int groups = cols / 32;
+    const std::size_t scale_off = q8_scale_offset(rows, cols);
+    auto* out_codes = static_cast<std::uint8_t*>(out);
+    auto* out_scales = reinterpret_cast<__half*>(static_cast<std::uint8_t*>(out) + scale_off);
+    const int total = rows * groups;
+    dequant_e4m3_row_to_q8_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        rows, groups, static_cast<const std::uint8_t*>(codes),
+        static_cast<const __nv_bfloat16*>(scales), out_codes, out_scales);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t q8_row_split_parent_bytes(std::int32_t rows, std::int32_t cols) {
+    const int groups = cols / 32;
+    return q8_scale_offset(rows, cols) + std::size_t(rows) * std::size_t(groups) * 2;
+}
 
 Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bool integer_a8) {
     const auto role = [&](int width, int hidden) {

@@ -801,6 +801,9 @@ struct EngineOptions {
     // sm_89 A8 unit or a pipeline rank is neither Blackwell nor sm_89. Blackwell ranks keep their
     // A8 routes whatever the flag says.
     bool ada_fp8                            = false;
+    // Which fallback the Qwen4Exp FP8 experts run when their FP8 A8 route is not live; see
+    // AdaFp8Fallback. Ignored while the FP8 A8 route runs.
+    AdaFp8Fallback ada_fp8_fallback         = AdaFp8Fallback::A16;
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;

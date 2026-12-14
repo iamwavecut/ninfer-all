@@ -1781,22 +1781,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
 #    else
     constexpr bool kFp8A8Sm89Built = false;
 #    endif
-    // --ada-fp8 promises the sm_89 A8 routes, so a build without their unit or a pipeline with a
-    // rank that cannot run them refuses to load rather than run A16 under a flag it cannot honor.
-    if (options.ada_fp8) {
-        if (!kFp8A8Sm89Built) {
-            throw std::invalid_argument(
-                "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
-        }
-        for (std::size_t rank = 0; rank < options.ranks; ++rank) {
-            const int cc = ops::device_compute_capability(device.rank(rank).device);
-            if (ops::device_tier(device.rank(rank).device) != ops::DeviceTier::Blackwell &&
-                cc != ops::kSm89ComputeCapability) {
-                throw std::invalid_argument(
-                    "--ada-fp8: pipeline rank " + std::to_string(rank) +
-                    " is not an sm_89 (RTX 40 series) card");
-            }
-        }
+    // --ada-fp8 promises the sm_89 A8 routes. A build without their unit cannot honor it at all and
+    // refuses to load; a rank that cannot run them (a card that is neither sm_89 nor Blackwell)
+    // instead falls back to the A16 route below, so the flag degrades gracefully on older cards
+    // rather than refusing to start. The per-weight demotion and its diagnostic report the fallback.
+    if (options.ada_fp8 && !kFp8A8Sm89Built) {
+        throw std::invalid_argument(
+            "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
     }
     for (qwen3_5::loading::PendingWeight& weight : b.weights) {
         if (weight.rank >= options.ranks) {
