@@ -28,6 +28,7 @@
 #include "ninfer/observability/resources.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/hybrid_experts.h"
+#include "models/qwen4_exp/kv_pages.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
@@ -236,6 +237,8 @@ struct SequenceImage {
     bool drafter_follows = false;
     // As SequenceSnapshot::loop_cd_off; load_image() sets the sequence so.
     bool loop_cd_off = false;
+    // Process-local hints only. Records on disk always stand on their own.
+    mutable KvPrefix prefix{};
 };
 
 class Executor {
@@ -383,8 +386,10 @@ public:
     // The lowest position the sequence moved back to since the last call or load_image(): the
     // state before it is the one they left. 0 at first.
     std::uint32_t take_image_floor(std::uint32_t sequence);
-    // Makes the sequence hold the image's state; returns once the copies are done.
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
+    // Target positions for which several sequences use the same physical KV.
+    [[nodiscard]] std::uint64_t shared_kv_tokens() const;
+    // Restore the image. Return the bytes copied, excluding pages already resident.
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
     // Vision: encodes the media of the prompt the sequence prefills next from its position (a
     // prefix of the prompt it holds, or none), whose image and video tokens then take the items'

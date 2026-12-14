@@ -313,10 +313,14 @@ with 16,384 resident KV positions at a 32,768 context. The streamed tower shares
 copy's storage with device experts. `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
 for checks that compare two runs of one model.
 `NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix tests. After a system prompt is cached,
-three requests arrive together with the same new passage. Two must resume from the passage,
+four requests arrive together with the same new passage. Three must resume from the passage,
 and the Engine must count each reused token once per request. Each greedy answer must match
 a serial request with an empty cache and the same prefill boundaries. A request that disables
-reuse must read no prefix and leave no cached session. In the single-sequence test,
+reuse must read no prefix and leave no cached session. Four agent prompts also share a passage
+inside an unmarked message. Both groups check greedy tokens against independent serial answers and count the duplicate
+KV positions saved.
+Set `NINFER_FLASH_NEXT_SHARED_STREAM=1` for the four-sequence test with streamed KV
+(32,768 positions, 16,384 resident). In the single-sequence test,
 a second conversation with the first one's 1,100-token system message resumes from
 the state kept at its end and decodes as on a fresh Engine, and with host or disk experts on one
 device (`NINFER_FLASH_NEXT_EXPERTS`, `NINFER_FLASH_NEXT_DEVICES=0`) the first prompt's step passes

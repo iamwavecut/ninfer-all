@@ -3383,8 +3383,19 @@ says what an image holds ([Gemma 4](gemma4.md#prefix-reuse), [Flint](flint.md#pr
 [Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)). A prompt on any
 sequence resumes from the longest image it starts with. If another request stores a longer match
 before the first prefill step, the waiting request can advance to it even after it has loaded a
-shorter prefix. The final reuse count includes only the longest match. Each active sequence has
-its own KV. Once the prompt has computed any tokens, it keeps that state.
+shorter prefix. The final reuse count includes only the longest match. Once the prompt has
+computed any tokens, it keeps that state. Qwen4 and Flash-Next can also share the active
+sequence's [complete KV pages](#shared-pages).
+
+When space runs out, the store keeps prefixes with more recent branches first, then those with
+more successful restores, then the most recently used. Several checkpoints along one branch
+count once. A lookup or a duplicate save gives no hit. A new tail can be skipped if it would
+displace a reused prefix. A requested restore or explicit session save can still make room.
+
+The store ages this history as it handles new images and restores. One window is the number of
+images of that size the host budget holds, with a minimum of eight. Each idle window halves the
+hit count (at most 16), and a branch has weight only in its first window after use. Skipped
+admissions also advance the clock. Leaving the server idle does not age the cache.
 
 The store skips images larger than its budget, even with a disk tier. An image of a 6,434-token
 prompt takes 3.1 GiB on Gemma 4 31B. Where a chat request's
@@ -3433,20 +3444,29 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   ([#547](https://github.com/iamwavecut/ninfer-all/issues/547)): the third, 60,444 tokens, reused
   30,464 instead of 11,162 and took 31.9 s instead of 49.3 s; the second, which keeps the image,
   took 48.7 s against 49.0 s.
-- **Disk tier.** With `--disk-kv-path DIR` the least recently used images go to files, one each,
+- **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files, one each,
   in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`;
   without it they are dropped. A clean stop writes the images still only in host memory there too.
   With `--disk-kv-restore` a prompt also resumes from a file, also one a previous run left; without
   it the tier only writes. Inkling 2 with a 400 MiB host budget: the
   different question read its 320 MiB image back from disk, and its prompt took about 690 ms.
 - **Prefix cache file.** With `--prefix-cache-file PATH` the server writes every image to `PATH` at
-  a clean stop, the most recently used first, and reads them back at startup while the host budget
+  a clean stop, the highest priority first, and reads them back at startup while the host budget
   holds them; a file another build wrote is not read. Inkling 2 after the probe above: 29 images in
   8.46 GB.
 - **Session slots.** `POST /slots/{id}` saves and restores a sequence's session through the same
   images ([Slots](#slots)).
 
 #### Shared pages
+
+With `--host-cache-sharing` (the default), concurrent Qwen4 and Flash-Next text requests can
+share a prefix even inside an unmarked message. The first request saves the state at the fork.
+While those pages are live, other sequences that restore the image refer to the same complete
+64-token KV pages, including their scales. This works with resident and streamed KV. A rewind
+into a shared page copies that page before the sequence writes to it. A page that MTP can still
+update stays private, as do the indexer, recurrent state and streamed device replicas.
+`RuntimeStats::shared_kv_tokens` counts the duplicate positions avoided. Startup still reserves
+enough space for unrelated requests. `--no-host-cache-sharing` disables both kinds of sharing.
 
 An image starts with the append-only KV of its whole 1,024-token blocks, block after block, and a
 later image of the same conversation takes the 8 MiB pages that such blocks fill from the earlier

@@ -280,6 +280,7 @@ __global__ void __launch_bounds__(Group * 32)
     KvPlanes planes;
     if constexpr (Separate) {
         const auto& row = cache.rows[blockIdx.x];
+        if (row.table) { block_table = row.table; }
         planes = {row.k, row.v, row.k_scale, row.v_scale, 2};
     } else {
         planes = cache;

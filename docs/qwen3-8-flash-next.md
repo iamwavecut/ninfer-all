@@ -883,7 +883,7 @@ rotated basis the cache stores them in. What the quantized formats cost in quali
 measured on this model yet.
 
 `--max-concurrency N` (one to 64) runs that many requests at once, each on its own sequence with
-its own KV and recurrent state, so every sequence costs device memory (the KV of `--max-context`
+private recurrent state and a KV reservation (the KV of `--max-context`
 positions, 24 KiB a position in BF16 and less in a quantized `--kv-dtype`, plus 74 MiB of recurrent
 state and 74 MiB for the snapshot of it that the context cache and branched reads take, allocated
 at startup, and another 74 MiB for a hold, below). The startup line reports the snapshots and holds
@@ -964,9 +964,11 @@ there as it passes, so the experts cross the bus once for both sides
 Before the first prefill step, a request checks for a longer match if another request has stored
 an image since admission. For example, three prompts can start with the same cached system
 message and a new passage that ends at a shared cache marker. Once one prompt stores the passage,
-the others can resume after it even if they already loaded the system message. Each sequence
-still holds its own active KV. The admission event reports the initial match. Progress and the
-final result include any additional tokens reused before the first step.
+the others can resume after it even if they already loaded the system message. With
+[`--host-cache-sharing`](serving.md#shared-pages), concurrent text requests can also use the fork
+inside an unmarked message. The sequences share complete KV pages from that state until a
+rewind or a reset. The admission event reports the initial match. Progress and the final result
+include any additional tokens reused before the first step.
 
 An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in

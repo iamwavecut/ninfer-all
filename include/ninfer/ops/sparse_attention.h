@@ -54,20 +54,21 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                               const AttentionGate& gate = {});
 
 // A group of two to eight single-token sequences. Positions and page planes are per
-// sequence. The resident INT8 layers share the logical page table and have two KV heads.
+// sequence. The resident INT8 layers have two KV heads.
 struct SparseDecodeRows {
     struct Pages {
         const void* k;
         const void* v;
         const void* k_scale;
         const void* v_scale;
+        const std::int32_t* table = nullptr;
     };
     Pages rows[8];
 };
 
 // Computes sparse_softmax_attention on n independent queries in the same BF16 [256,16,n]
 // layout. Position i is positions[i], with its own selected column, count and INT8 group-64
-// pages. Each row has two KV heads, 64 positions per page and the same I32 page mapping.
+// pages. Each row has two KV heads, 64 positions per page and an I32 mapping (table when the row omits it).
 // The workspace and FP64 reference are those of sparse_softmax_attention for n queries.
 void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
                         const Tensor& counts, const SparseDecodeRows& pages,
