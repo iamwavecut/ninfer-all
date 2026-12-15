@@ -442,6 +442,9 @@ void report_peer_access(const EngineOptions& options, const DeviceContext& devic
 
 DeviceContext initialize_device(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
+    runtime::run_beside_gpus(options.diagnostic_observer,
+                             options.devices.empty() ? std::span<const int>(&options.device, 1)
+                                                     : std::span<const int>(options.devices));
     if (options.devices.empty()) {
         DeviceContext device(options.device);
         phase.complete();

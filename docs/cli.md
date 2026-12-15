@@ -745,6 +745,33 @@ with whether Windows' hardware-accelerated GPU scheduling is on). Empty or unrec
 the schedule, fail startup. This controls device scheduling (including stream synchronization);
 it does not override individual CUDA event creation flags.
 
+## Hosts with several CPU sockets
+
+On Linux the Engine runs on the CPUs of the GPU's socket: the thread that loads the model moves
+there before CUDA starts, its other threads inherit the mask, and the host memory they touch first
+(streamed KV, host experts, snapshots, staging) comes from that socket's NUMA nodes while they have
+free pages. The log names the node and the number of CPUs:
+
+```text
+CPUs: the Engine's threads run on the 64 CPUs of the GPU's socket (NUMA node 0)
+```
+
+The CPUs that `taskset`, `numactl` or a container's cpuset chose stay as chosen: the Engine moves
+only when the process may run on every CPU of the GPU's socket and on others beside them. It moves
+nothing where the kernel names no node for the GPU (a virtual machine, WSL2), where the devices of
+`--devices` sit on different sockets, or on Windows, whose scheduler places the threads.
+
+Qwen4-35B-A3B UD-IQ4_XS with INT8 KV, the n-gram table read from its file and the automatic drafts on
+two two-socket hosts, one request after another, 2026-12-15. "Other socket" pins the server there
+with `taskset`; "left to the kernel" lets it run on all CPUs but one, so the Engine moves nothing:
+
+| Host | Workload | GPU's socket | Left to the kernel | Other socket |
+|---|---|---:|---:|---:|
+| RTX 4090, EPYC 7452 | `--max-context 262144`, KV streamed, a 24,457-token prompt, tok/s | 10,333-10,375 | 7,134-9,979 | 7,379-7,524 |
+| | host experts, 11,600 MiB of device memory, decode after a 3,216-token prompt, tok/s | 260-268 | 249-267 | 213-238 |
+| RTX PRO 4500 Blackwell, EPYC 7B13 | the same decode | 296-303 | 217-239 | 256-272 |
+| | the same decode after a 24,457-token prompt | 171-176 | 123-135 | 162-166 |
+
 ## Device stall watch
 
 A device that stops finishing work raises no CUDA error, so the CLI, the HTTP server and the tools
