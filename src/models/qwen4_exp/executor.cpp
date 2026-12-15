@@ -637,13 +637,19 @@ ExpertTable make_group_table(const Model& model, WeightId id, std::uint32_t grou
 struct NativeExpertTable {
     QType format = QType::BF16;
     bool integer_a8 = false;
+    // The a16 fallback's row-scaled E4M3 bank: the kernel widens the stored codes exactly to BF16
+    // in the fragment load and folds the row's scale into the FP32 accumulator (grouped_a16's
+    // integer-format structure), on every target.
+    bool e4m3_a16 = false;
     std::shared_ptr<DeviceBuffer> table; // shared by the layer's visits, as ExpertTable's
     std::vector<Weight> operands;
-    // The fallback's dequantized expert planes, BF16 or Q8 (one per FP8 projection operand), kept alive
-    // for the plan's lifetime; empty unless a row-scaled FP8 bank fell back.
+    // The int8 fallback's re-quantized Q8 planes (one per FP8 projection operand), kept alive for
+    // the plan's lifetime; empty unless the int8 fallback ran. The a16 fallback binds the stored
+    // E4M3 planes as-is and owns nothing extra.
     std::vector<std::shared_ptr<DeviceBuffer>> decoded;
     [[nodiscard]] ops::NativeExpertTable view() const {
-        return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8};
+        return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8,
+                e4m3_a16};
     }
 };
 
@@ -653,35 +659,34 @@ NativeExpertTable make_native_table(const Model& model, std::span<const WeightId
     std::vector<Weight> operands;
     for (const WeightId id : ids) {
         const auto input  = model.input(id);
-        const auto source = native_weight(input.weight);
+        const auto source = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
         const auto format = source.qtype;
         // The fallback for a card without the FP8 A8 route (no --ada-fp8, or --ada-fp8 on a card
-        // that cannot run it): re-quantize the row-scaled E4M3 projection (BF16 under a16, Q8 under
-        // int8) and run the matching expert kernel. prepare_native_expert still refuses FP8 under
-        // A16Only, so this intercepts before it; the planes are owned by `out.decoded`.
+        // that cannot run it): a16 runs the stored row-scaled E4M3 planes on the A16 expert route
+        // (exact widening, FP32 row scale); int8 re-quantizes them to Q8 group-32.
+        // prepare_native_expert still refuses FP8 under A16Only, so this intercepts before it.
         if (format == QType::FP8_E4M3FN_ROW_BF16 &&
             input.policy == ops::LinearPolicy::A16Only) {
             if (source.layout != QuantLayout::RowScale || source.scales == nullptr) {
                 throw std::invalid_argument(model.weight(id).name +
                                             ": FP8 expert fallback needs a row-scaled E4M3 plane");
             }
-            // --ada-fp8-fallback: the default a16 dequantizes to BF16 (lossless); int8 re-quantizes to
-            // Q8 group-32 (slots stay near the stored E4M3 size, so the expert cache holds nearly as
-            // many experts). prepare_native_expert still refuses FP8 under A16Only, so this intercepts
-            // before it; the decoded planes are owned by `out.decoded`.
             Weight operand;
             QType target;
             if (model.options().ada_fp8_fallback == AdaFp8Fallback::A16) {
-                const auto plane = std::make_shared<DeviceBuffer>(
-                    static_cast<std::size_t>(source.n) * static_cast<std::size_t>(source.k) * 2);
-                ops::dequant_e4m3_row_to_bf16(source.qdata, source.scales, source.n, source.k,
-                                              plane->p, stream);
-                operand.qtype  = QType::BF16;
-                operand.layout = QuantLayout::Contiguous;
-                operand.qdata  = plane->p;
-                out.decoded.push_back(std::move(plane));
-                target = QType::BF16;
+                // --ada-fp8-fallback a16: the A16 expert route widens the stored E4M3 codes exactly
+                // to BF16 in the fragment load (the codec the scalar small-T and dense A16 routes
+                // use) and folds the row's BF16 scale into the FP32 accumulator -- grouped_a16's
+                // integer-format structure, on every target. The operand IS the stored plane: one
+                // byte a code, no BF16 copy, the expert cache holds as many FP8 experts as the A8
+                // route, and the weights are lossless (nothing is re-rounded to BF16).
+                operand = source;
+                out.e4m3_a16 = true;
+                target = QType::FP8_E4M3FN_ROW_BF16;
             } else {
+                // --ada-fp8-fallback int8: re-quantize to Q8 group-32 (slots stay near the stored
+                // E4M3 size, so the expert cache holds nearly as many experts); a lossy second
+                // quantization. The decoded plane is owned by `out.decoded`.
                 const auto plane =
                     std::make_shared<DeviceBuffer>(ops::q8_row_split_parent_bytes(source.n, source.k));
                 ops::dequant_e4m3_row_to_q8(source.qdata, source.scales, source.n, source.k,
@@ -697,13 +702,13 @@ NativeExpertTable make_native_table(const Model& model, std::span<const WeightId
                 operand.group_size  = 32;
                 operand.scale_dtype = DType::FP16;
                 out.decoded.push_back(std::move(plane));
+                operand.ndim          = 2;
+                operand.n             = operand.shape[0] = operand.padded_shape[0] = source.n;
+                operand.k             = operand.shape[1] = operand.padded_shape[1] = source.k;
+                operand.payload       = operand.qdata;
+                operand.payload_bytes = out.decoded.back()->bytes;
                 target = QType::Q8_G32_FP16;
             }
-            operand.ndim          = 2;
-            operand.n             = operand.shape[0] = operand.padded_shape[0] = source.n;
-            operand.k             = operand.shape[1] = operand.padded_shape[1] = source.k;
-            operand.payload       = operand.qdata;
-            operand.payload_bytes = out.decoded.back()->bytes;
             if (operands.empty()) {
                 out.format     = target;
                 out.integer_a8 = false;
@@ -2818,8 +2823,12 @@ struct Executor::Impl {
             }
             return plan;
         }
+        // The native MoE detection reads the first gate expert's format. An expert bank's binding
+        // may be a row-range slice of its fused parent, so this expert-bank query carries the flag
+        // the compute bindings carry; the dense complete-parent ABI does not apply to it.
         if (!lw.moe.gate.empty() &&
-            !is_gguf(native_weight(model.weight(lw.moe.gate.front()).view).qtype)) {
+            !is_gguf(native_weight(model.weight(lw.moe.gate.front()).view, 0.0F,
+                                   /*expert_bank=*/true).qtype)) {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             NativeMoePlan native;
