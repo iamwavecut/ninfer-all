@@ -213,25 +213,6 @@ The GGUF tile keys also apply to other model families where their projections re
 fixed-point reduction keys apply to Flash-Next, Qwen4 and Edge0 GGUF expert banks where those Ops
 materialize the down products; decode and CPU expert products keep their own routes.
 
-## Disk expert reuse on Qwen4-35B-A3B
-
-`qwen4_disk_cache/q8_0/int8/h2048` selects a slot replacement policy by prompt chunk size.
-The RTX 3090 profile selects `frequency` only at 2,048 tokens. It applies to one sequence
-on one device with 256 routed experts per layer, Q8_0 gate, up and down projections, INT8 KV,
-at most 32,768 positions, the automatic expert cache and `--expert-direct off`. Drafting,
-a loop adapter, an expert mirror or routing bias disables it. Other profiles and configurations
-keep the ordinary release queue and CLOCK.
-
-When a span's last chunk touches nearly every expert in a layer, few slots enter the release
-queue. CLOCK can then evict the next layer's inputs while the current layer still holds all
-its slots. After empty and released slots, `frequency` tries the last layer's least used
-experts before CLOCK. It counts assignments in the last chunk and excludes the most frequent
-quarter of the layer's equal share of the pool from these candidates. A hit makes a candidate
-ineligible. A call with fewer than two route entries per expert clears the candidates.
-The policy changes which weights stay on the GPU. It does not discard any routed product.
-
-See [request times and decode tradeoffs](qwen4-35b-a3b.md#disk-expert-reuse).
-
 ## Qwen4 serving on the RTX PRO 5000
 
 The 48 GB RTX PRO 5000 Blackwell profile adds 12 measured keys at 300 W. With

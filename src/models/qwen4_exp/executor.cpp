@@ -796,6 +796,12 @@ struct MoePlan {
     std::int32_t top = 0;
     std::int32_t hidden = 2560;  // TextConfig::hidden_size: 2560 or 2048
 
+    // Row-scaled FP8 experts in the artifact's files or in pinned memory: the expert stream fills
+    // the located tables with the native kernel's operands.
+    [[nodiscard]] bool streamed_fp8() const noexcept {
+        return native && (gate.format == QType::FP8_E4M3FN_ROW_BF16 || requantize_fp8);
+    }
+
     [[nodiscard]] ops::GgufMoeWeights banks() const {
         ops::GgufMoeWeights out{gate.view(),
                                 up.view(),
@@ -1209,6 +1215,9 @@ struct SpanCut {
     std::size_t chunk       = 0;
     SequenceSnapshot* state = nullptr;
 };
+
+// The rows whose logits one head call of score() leaves.
+constexpr std::uint32_t kScoreRows = 512;
 
 // The masked drafter of a DFlash2 or a DSpine round. The two take the same calls over a ring of
 // the target's features and leave the same drafts, candidates and probabilities
@@ -1684,7 +1693,8 @@ struct Executor::Impl {
     std::vector<SlotPool> slot_pools; // by rank; empty unless the experts are host resident
     // With the automatic expert cache the pool buffers and a span's stack (span_stack, which
     // only run_span writes) are cache slots between prompts (ExpertCache::lend): a wide pass takes
-    // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer.
+    // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer. An
+    // expert stream borrows the stack alone, from the last span to the next (ExpertStream::lend).
     bool pools_lent = false;
     std::vector<unsigned char> lent_ranks;
     std::unique_ptr<PinnedHostBuffer> slot_entries;
@@ -1790,9 +1800,8 @@ struct Executor::Impl {
     bool span_hold = false;
     // Executor::set_span_progress: told as a span queues each layer.
     std::function<void(std::uint32_t, std::uint32_t)> span_progress;
-    // A span's last expert call of a layer: the disk cache releases the layer's experts the span's
-    // earlier calls read and this one does not route to.
-    bool span_last = false;
+    // Where the running expert call stands among its layer's calls of a span (ExpertStream).
+    SpanCall span_call = SpanCall::None;
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
     // workspace, whose handoff region receives one item at a time, and the merged embeddings of
@@ -1829,7 +1838,7 @@ struct Executor::Impl {
         if (options.ngram) {
             table = std::make_unique<NgramTableReader>(options.ngram->layout, options.ngram_read);
         }
-        max_logit_rows = std::min<std::uint32_t>(options.prefill_chunk, 512);
+        max_logit_rows = std::min(options.prefill_chunk, kScoreRows);
         if (!std::isfinite(options.draft_min_p) || options.draft_min_p < 0 ||
             options.draft_min_p > 1 || (options.draft_min_p != 0 && options.draft_tokens == 0)) {
             throw std::invalid_argument(
@@ -1985,7 +1994,7 @@ struct Executor::Impl {
                     }
                     options.prefill_chunk = std::min(
                         options.prefill_chunk, std::max(share ? kSharedPoolChunk : 128U, minimum));
-                    max_logit_rows = std::min(options.prefill_chunk, 512U);
+                    max_logit_rows = std::min(options.prefill_chunk, kScoreRows);
                 }
             } else {
                 fit_residency = true;
@@ -5260,21 +5269,6 @@ struct Executor::Impl {
                 std::size_t(config.num_experts_per_tok) * options.prefill_chunk;
             const std::size_t widest_draft =
                 std::size_t(config.num_experts_per_tok) * kVectorTokens;
-            // A wide last chunk can touch nearly every expert. With a partial cache,
-            // CLOCK can then evict the next layer's inputs to keep this layer's cold tail.
-            const bool recycle_cold =
-                grows && device.size() == 1 && options.sequences == 1 && !verify_width &&
-                !config.loop && config.hidden_size == 2048 && config.num_experts == 256 &&
-                options.kv_cache == KvCacheStorage::Int8Group64 && options.max_context <= 32768 &&
-                options.hybrid_experts.route_bias == 0 && options.hybrid_experts.mirror.empty() &&
-                options.hybrid_experts.direct == ExpertDirect::Off &&
-                ops::device_route_schedule("qwen4_disk_cache/q8_0/int8/h2048",
-                                           options.prefill_chunk) == "frequency" &&
-                std::all_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
-                    const auto& m = plan.moe;
-                    return !m.native && !m.latent && m.gate.format == QType::GGUF_Q8_0 &&
-                           m.up.format == QType::GGUF_Q8_0 && m.down.format == QType::GGUF_Q8_0;
-                });
             std::vector<ExpertStreamLayer> stream_layers;
             for (std::size_t i = 0; i < expert.size(); ++i) {
                 const auto& [plan, moe] = expert[i];
@@ -5284,10 +5278,9 @@ struct Executor::Impl {
                     .experts     = {moe->located_gate, moe->located_up, moe->located_down},
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
-                    .widest_call  = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool     = i >= text_experts(),
-                    .requantize   = plan->moe.requantize_fp8,
-                    .recycle_cold = recycle_cold && i < text_experts()});
+                    .widest_call = i >= text_experts() ? widest_draft : widest_call,
+                    .own_pool    = i >= text_experts(),
+                    .requantize  = plan->moe.requantize_fp8});
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, grows,
@@ -7826,8 +7819,7 @@ struct Executor::Impl {
         // codes and row scales) and materializes the native kernel's Weight operands in the located
         // tables; the shared expert stays device-resident through the native path.
         // With FP8 text experts the MTP block runs from its device banks.
-        if (stream && layer < text_experts() &&
-            (m.gate.format == QType::FP8_E4M3FN_ROW_BF16 || m.requantize_fp8)) {
+        if (stream && layer < text_experts() && m.streamed_fp8()) {
             prepare_stream_experts(layer, ids, t, index, s);
             Tensor y(rank.y, DType::FP32, {h, t});
             auto scope = ws.scope();
@@ -7977,7 +7969,7 @@ struct Executor::Impl {
                                    cudaMemcpyDeviceToHost, call_stream));
         CUDA_CHECK(ninfer::wait_for_stream(call_stream));
         stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                        span_last);
+                        span_call);
     }
 
     // The staged tokens' embeddings into `mixed` [hidden, t]: a media prompt's image and video
@@ -9134,6 +9126,7 @@ struct Executor::Impl {
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
         place_pools(wide);
+        if (stream) { stream->give_back(0); }
         if (hybrid) { hybrid->begin(cancelled, !warming); }
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
@@ -9302,17 +9295,18 @@ struct Executor::Impl {
         }
     }
 
-    // The tokens a prompt span takes, 0 without spans. Spans need one device and GGUF or latent
-    // experts: a host layer's wide calls copy every uncached expert of the layer into the pool,
-    // and a disk layer's read the ones its slots lack, which the chunks before them in the span
-    // left there; per span instead of per chunk. Device experts run a span's consecutive chunks
-    // in one expert call (device_groups), so that several prompts read the layer's experts once;
-    // their span is the widest that the memory left beside the caches holds
+    // The tokens a prompt span takes, 0 without spans. Spans need one device and GGUF, latent or
+    // streamed FP8 experts: a host layer's wide calls copy every uncached expert of the layer into
+    // the pool, and a streamed layer's read the ones its slots lack, which the chunks before them in
+    // the span left there; per span instead of per chunk. Device experts run a span's consecutive
+    // chunks in one expert call (device_groups), so that several prompts read the layer's experts
+    // once; their span is the widest that the memory left beside the caches holds
     // (allocate_device_span), which may be none. Dense Qwen4 has no experts to read once, and its
     // MLP runs per chunk: no spans.
     [[nodiscard]] std::uint32_t planned_span_tokens() const {
-        const bool native = std::any_of(layers.begin(), layers.end(),
-                                        [](const LayerPlan& plan) { return plan.moe.native.has_value(); });
+        const bool native = std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+            return plan.moe.native && !plan.moe.streamed_fp8();
+        });
         // One device: its segments split only where the PLE layer's rows arrive. A span runs on
         // rank 0 alone, so tensor parallelism, whose layers keep every rank on rank 0's segments,
         // feeds a prompt a chunk at a time, as pipeline stages do.
@@ -9744,8 +9738,8 @@ struct Executor::Impl {
     // a cut, its chunks restart there and cut.state takes the state there (Executor::forward).
     void forward_span(std::uint32_t s, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const std::int32_t> next,
-                      PromptCut cut, std::uint32_t state_at = 0) {
-        const std::size_t c = options.prefill_chunk;
+                      PromptCut cut, std::uint32_t state_at = 0, const ScoreRows& score = {}) {
+        const std::size_t c = score.chunk(options.prefill_chunk, kScoreRows);
         if (span_tokens == 0 || tokens.size() > span_tokens) {
             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
         }
@@ -9779,7 +9773,32 @@ struct Executor::Impl {
         const std::size_t last = chunks.size() - 1;
         const char wanted      = logit_rows > 0 ? 1 : 0;
         run_span(chunks, std::span(&last, 1), std::span(&wanted, 1), logit_rows, &sequence, next,
-                 span_cut);
+                 span_cut, score);
+    }
+
+    // Executor::score.
+    void score(std::uint32_t s, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take) {
+        const ScoreRows rows{.take = &take, .first = first_row};
+        if (span_tokens == 0 || !options.hybrid_experts.record_profile.empty()) {
+            score_chunks(tokens, std::min(options.prefill_chunk, kScoreRows), rows,
+                         [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                             forward(s, part, logit_rows, {});
+                             return row_logits(part.size());
+                         });
+            return;
+        }
+        for (std::size_t at = 0; at < tokens.size(); at += span_tokens) {
+            forward_span(s, tokens.subspan(at, std::min<std::size_t>(span_tokens, tokens.size() - at)),
+                         0, {}, {}, 0, rows.from(at));
+        }
+    }
+
+    // The first `rows` logit rows of the head's device.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(ranks[model.head_rank()].logits, DType::BF16,
+                      {static_cast<std::int32_t>(config.vocab_size),
+                       static_cast<std::int32_t>(rows)});
     }
 
     // Several sequences' prompt tokens in one span (Executor::forward_pieces).
@@ -9840,10 +9859,11 @@ struct Executor::Impl {
     // of its chunks as each layer, the ring and the MTP block pass there. Where kv_only_allowed(),
     // the last layer's expert calls without a wanted chunk do not run, and their chunks run the
     // layer's appends alone.
+    // `score` reads the logits of the span's rows instead (Executor::score).
     void run_span(std::span<const SpanChunk> chunks, std::span<const std::size_t> lasts,
                   std::span<const char> wanted, std::uint32_t logit_rows,
                   const SequenceState* hinted, std::span<const std::int32_t> next,
-                  SpanCut cut = {}) {
+                  SpanCut cut = {}, const ScoreRows& score = {}) {
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
         if (cut.state != nullptr) {
             if (cut.chunk == 0 || cut.chunk >= chunks.size() ||
@@ -9868,6 +9888,7 @@ struct Executor::Impl {
             ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
         }
         place_pools(true);
+        if (stream) { stream->reclaim(0); }
         rank.projected         = nullptr;
         float* const own_stack = rank.stack;
         // The chunks' inputs, staged one after another as forward() stages them, kept in the
@@ -10017,6 +10038,9 @@ struct Executor::Impl {
             for (std::size_t p = 0; p < lasts.size(); ++p) {
                 if (wanted[p] != 0 && logit_rows > 0) { read[lasts[p]] = 1; }
             }
+            for (std::size_t k = 0; k < chunks.size(); ++k) {
+                if (score.before(chunks[k].at + std::size_t(chunks[k].count))) { read[k] = 1; }
+            }
             if (drafter && tap_of[layers.size() - 1] >= 0) {
                 for (std::size_t k = 0; k < chunks.size(); ++k) {
                     if (span_capture[k].count > 0) { read[k] = 1; }
@@ -10139,7 +10163,7 @@ struct Executor::Impl {
                     rank.stack = chunk_stack(k);
                     chunk_planes(k);
                     span_hold = c + 1 < wide;
-                    span_last = c + 1 == calls.size();
+                    span_call = c + 1 == calls.size() ? SpanCall::Last : SpanCall::Inner;
                     Tensor stack(rank.stack, DType::FP32, {h, hc, t});
                     Tensor inject(rank.inject, DType::FP32, {hc, t});
                     if (last == k + 1) {
@@ -10154,7 +10178,7 @@ struct Executor::Impl {
                             ops::hyper_connection_write(
                                 stack, Tensor(span_y.p, DType::FP32, {h, t}), inject, st);
                         }
-                        if (span_last) {
+                        if (span_call == SpanCall::Last) {
                             // record_routes() reads the last call's last chunk's routes from the
                             // layer's record, where run_moe() leaves them.
                             const auto top = std::size_t(config.num_experts_per_tok);
@@ -10189,28 +10213,37 @@ struct Executor::Impl {
                 }
             }
             span_hold   = false;
-            span_last   = false;
+            span_call   = SpanCall::None;
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
             // The head reads the last rows of each named chunk, chunk after chunk, so that each
             // gets the logits forward() leaves for it.
-            const auto rows  = static_cast<std::int32_t>(logit_rows);
-            const auto vocab = static_cast<std::int32_t>(config.vocab_size);
-            for (std::size_t p = 0; p < lasts.size(); ++p) {
-                if (rows == 0 || wanted[p] == 0) { continue; }
-                const SpanChunk& chunk = chunks[lasts[p]];
-                const Tensor last(chunk_stack(lasts[p]) + width * std::size_t(chunk.count - rows),
-                                  DType::FP32, {h, hc, rows});
-                Tensor head_mixed(rank.mixed, DType::BF16, {h, rows});
+            const auto rows      = static_cast<std::int32_t>(logit_rows);
+            const auto vocab     = static_cast<std::int32_t>(config.vocab_size);
+            const auto read_head = [&](float* stack, std::int32_t n, std::size_t column) {
+                const Tensor read(stack, DType::FP32, {h, hc, n});
+                Tensor head_mixed(rank.mixed, DType::BF16, {h, n});
                 {
                     auto scope = rank.workspace->scope();
-                    ops::hyper_connection_read(last, final_mixer.weights(), config.rms_norm_eps,
+                    ops::hyper_connection_read(read, final_mixer.weights(), config.rms_norm_eps,
                                                *rank.workspace, head_mixed, nullptr, st);
                 }
                 Tensor logits(static_cast<std::byte*>(rank.logits) +
-                                  p * std::size_t(rows) * std::size_t(vocab) * 2,
-                              DType::BF16, {vocab, rows});
+                                  column * std::size_t(vocab) * 2,
+                              DType::BF16, {vocab, n});
                 project(head, head_mixed, logits, *rank.workspace, st);
+            };
+            for (std::size_t p = 0; p < lasts.size(); ++p) {
+                if (rows == 0 || wanted[p] == 0) { continue; }
+                const SpanChunk& chunk = chunks[lasts[p]];
+                read_head(chunk_stack(lasts[p]) + width * std::size_t(chunk.count - rows), rows,
+                          p * std::size_t(rows));
+            }
+            for (std::size_t k = 0; k < chunks.size(); ++k) {
+                const auto rows_read = std::size_t(chunks[k].count);
+                if (!score.before(chunks[k].at + rows_read)) { continue; }
+                read_head(chunk_stack(k), chunks[k].count, 0);
+                score.hand(chunks[k].at, row_logits(rows_read));
             }
             for (const SpanChunk& chunk : chunks) {
                 chunk.sequence->position = chunk.first + std::uint32_t(chunk.count);
@@ -10249,7 +10282,7 @@ struct Executor::Impl {
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
             span_hold   = false;
-            span_last   = false;
+            span_call   = SpanCall::None;
             pooled_end  = ~std::size_t{0};
             throw;
         }
@@ -10883,6 +10916,16 @@ struct Executor::Impl {
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
+        }
+        if (stream && span_stack.p != nullptr) {
+            // Of a stack that follows the prompts (extend_span), the part that stays backed.
+            const std::uint64_t kept = span_kept != 0 ? span_kept : span_tokens;
+            const std::uint64_t lent =
+                stream->lend(0, span_stack.p, span_stack.bytes / span_tokens * kept);
+            memory.ranks[0].expert_cache_bytes += lent;
+            memory.ranks[0].workspace_bytes -= lent;
+            memory.expert_cache_bytes += lent;
+            memory.workspace_bytes -= lent;
         }
         std::vector<std::uint64_t> added;
         if (!growing.empty()) {
@@ -13366,6 +13409,12 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
                        PromptCut cut, std::uint32_t state_at) {
     impl_->settle_mtp();
     impl_->forward(sequence, tokens, logit_rows, next, cut, state_at);
+}
+
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    impl_->settle_mtp();
+    impl_->score(sequence, tokens, first_row, take);
 }
 
 void Executor::add_history_span(std::uint64_t keep_free_bytes) {

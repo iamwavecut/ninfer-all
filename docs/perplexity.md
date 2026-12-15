@@ -76,6 +76,12 @@ scale.
   --kv-dtype int8
 ```
 
+A window runs in calls of up to 512 tokens (256 for Gemma 4, Flint, Hy4-Flash, Inkling 2 and
+DeepSeek-V4.1), the rows one call of the output head takes. Where the model runs its prompts in
+[spans](qwen3-8-flash-next.md#execution), a window does too: each layer takes a span's calls
+one after another, so its experts in host memory or on disk cross the bus once a span, and the calls'
+widths, and with them the results, stay the same.
+
 Run `./build/apps/ninfer-perplexity --help` for the complete command surface. The evaluator loads
 the model once, reads and tokenizes every selected stream before scoring, and writes readable
 startup, corpus, scoring, and per-stream summaries to stderr. Interactive weight loading and

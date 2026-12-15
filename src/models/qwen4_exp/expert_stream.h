@@ -4,9 +4,11 @@
 // device slots for all its routed experts and updates the layer's pointer tables on its stream.
 // Parallel reads use the OS page cache and a page-locked staging ring for buffered I/O.
 //
-// A call protects the slots it needs. It takes empty slots first, then released slots.
-// At wide span boundaries, recycle_cold also offers the preceding layer's less frequent
-// experts before CLOCK chooses a victim. Each device shares a pool sized for its widest
+// A call protects the slots it needs. It takes empty slots first, then those of the experts with
+// the smallest share of their layers' routes, averaged over the layers' calls. A prompt span runs
+// the layers one after another and routes to nearly every expert of each, an order in which any
+// recency rule evicts the next layers' experts for the current layer's. So in a span the layers
+// that already ran give their experts first. Each device shares a pool sized for its widest
 // expert. A wider own_pool layer can have separate slots if the budget also covers the
 // widest call of the other layers.
 //
@@ -43,9 +45,11 @@ struct ExpertStreamLayer {
     // in, and hold that operand in the layer's tables. The a16 fallback runs the stored codes and
     // converts nothing.
     bool requantize = false;
-    // At a wide span boundary, prefer less frequent experts over the next CLOCK victim.
-    bool recycle_cold = false;
 };
+
+// Where a call of prepare() stands: outside the prompt spans, or one of its layer's calls in a
+// span, or the last of them.
+enum class SpanCall : std::uint8_t { None, Inner, Last };
 
 struct ExpertStreamStats {
     std::uint64_t routes     = 0; // distinct (call, expert) needs
@@ -72,16 +76,14 @@ public:
 
     // Makes every expert in `ids` resident for `layer` and its tables point at them, on the
     // layer's stream. Returns once the copies are queued; the staging ring is reused only after
-    // the copies that read it finish. With `release_others` (a prompt span's last chunk), the
-    // layer's residents `ids` lacks become the first slots later calls take once every slot holds
-    // an expert, oldest release first, unless a call routes to them before. With recycle_cold,
-    // a wide last chunk also offers its least frequent experts after these released slots.
-    // Reusing a slot cancels that offer.
-    void prepare(std::size_t layer, std::span<const std::int32_t> ids, bool release_others);
+    // the copies that read it finish. Once every slot holds an expert, a miss takes that of the
+    // expert with the smallest share of its layer's latest routes; in a span, first one of a layer
+    // the span has passed.
+    void prepare(std::size_t layer, std::span<const std::int32_t> ids, SpanCall span);
     [[nodiscard]] ExpertStreamStats stats() const noexcept;
-    // The device memory of `layer`'s slots, its pool's own block and grow's (empty until then):
-    // a table entry inside either is a resident expert.
-    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 2>;
+    // The device memory of `layer`'s slots: its pool's own block, grow's or the elastic one, and
+    // the lent one (empty until then).
+    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 3>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
     // Once startup's allocations are done: more empty slots for the pool of each rank that the
     // budget sizes (not a layer's own slots, which hold its widest call), from `bytes_by_rank`,
@@ -99,7 +101,15 @@ public:
     // Between passes, once the rank's streams are done with the slots: at least `bytes` of its
     // elastic slots leave with their experts, or all of them. Returns the bytes unbacked.
     std::uint64_t shrink(std::size_t rank, std::uint64_t bytes);
-    // The device memory the pools of `rank` hold.
+    // Once, for an elastic stream before its first expand: `bytes` at `base`, which the rank's
+    // layers use on their stream only while a prompt span runs, become slots of the pool that
+    // grow() or expand() adds to. Returns the bytes they take. The stream holds them until
+    // reclaim(), which forgets their experts; give_back() returns them empty, to be taken after the
+    // pool's other empty slots. Both are no-ops when they change nothing.
+    std::uint64_t lend(std::size_t rank, void* base, std::uint64_t bytes);
+    void reclaim(std::size_t rank);
+    void give_back(std::size_t rank);
+    // The device memory the pools of `rank` own, the lent slots not included.
     [[nodiscard]] std::uint64_t pool_bytes(std::size_t rank) const;
 
 private:

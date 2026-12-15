@@ -446,6 +446,38 @@ and can change the output; its slots hold the stored and converted rows. Host
 placement pins the stored rows up to the host limit and reads the rest from disk.
 The MTP experts stay on the GPU under both placements.
 
+Prompts and scored windows longer than a chunk run layer by layer in
+[spans](qwen3-8-flash-next.md#execution), so a layer's uncached experts cross the bus
+once a span. One run each, host placement, `--spec none`, BF16 KV:
+
+| card, expert cache | prompt, tokens | by chunks, tok/s | in spans, tok/s |
+|---|---:|---:|---:|
+| RTX 3090 (350 W), automatic | 3,219 | 616 | 1,829 |
+| | 14,850 | 991 | 2,343 |
+| | 24,209 | 788 | 2,489 |
+| RTX PRO 4500 Blackwell (200 W), 11,249 MiB | 3,219 | 717 | 2,058 |
+| | 14,850, three requests | 923-933 | 4,475-4,713 |
+| RTX PRO 4500 Blackwell, automatic | 3,219 | 3,340 | 4,765 |
+| | 14,850 | 4,754 | 4,707 |
+| | 24,209 | 6,246 | 6,324 |
+
+The RTX PRO 4500 ran an earlier replacement order. With the automatic cache nearly all experts fit
+in its 32 GB, and a span has little left to save. `ninfer-perplexity` scored 29,030 tokens (context 4,096, stride 2,048) with an
+11,249 MiB cache at 240 tok/s by chunks and 839 in spans on the RTX 3090, at 297 and 1,500 on the
+RTX PRO 4500, with equal perplexities; with the automatic cache the RTX 3090 scores 985 tok/s.
+
+Decoding keeps its speed, because the stream borrows the span's stack for cached experts between
+prompts and [keeps the experts with the largest share of their layers'
+routes](qwen3-8-flash-next.md#slots-of-the-expert-stream). On the RTX 3090 (automatic cache, equal
+tokens, one run each):
+
+| tokens after the prompt | by chunks, tok/s | in spans, tok/s |
+|---|---:|---:|
+| 256 after 3,219 | 76.6 | 76.7 |
+| 256 after 14,850 | 72.7 | 73.7 |
+| 256 after 24,209 | 73.4 | 75.6 |
+| 1,024 after 14,850 | 77.8 | 78.1 |
+
 ### Concurrent decoding
 
 For greedy comparisons across different groups of requests, use
@@ -1509,7 +1541,7 @@ For example, the Q8_0 artifact has 31.875 GiB of routed experts in its text laye
 This Linux host had 31.26 GiB of RAM and a 21.22 GiB container limit. A single
 RTX 3090 (350 W limit, 420 W stock), a Ryzen 5 3600 and a Lexar NM710 NVMe drive
 ran the CUDA 12.9 build of 2026-12-13.5 with the IQ4_NL table on disk.
-These measurements used CLOCK without the frequency policy below.
+These measurements used an earlier replacement order (CLOCK).
 The settings were `--expert-residency disk --expert-direct off --expert-dma-share 1`,
 `--max-context 32768 --kv-dtype int8 --spec none --no-prefix-reuse`.
 Each cache size ran the same 18,432-token prompt and eight greedy output tokens
@@ -1533,9 +1565,10 @@ cannot save a pass this way. This test covers one input and one KV format.
 
 ### Disk expert reuse
 
-With an automatic expert cache and `--expert-direct off`, the RTX 3090 profile can
-[reuse slots from the preceding layer](device-profiles.md#disk-expert-reuse-on-qwen4-35b-a3b)
-before the CLOCK sweep for 2,048-token chunks. Other chunk sizes keep CLOCK.
+The [expert stream](qwen3-8-flash-next.md#slots-of-the-expert-stream) evicts the experts with the
+smallest share of their layers' routes, first those of the layers a prompt span has passed.
+The measurements below are from 2026-12-14, with the order before that one: CLOCK, and a frequency
+policy that first took slots of the preceding layer's least frequent experts.
 For wide prompts the engine builds the list of experts in a single
 array of marks. With 256 experts, a 1,024-token chunk uses 1 KiB for the list instead of
 32 KiB. The engine keeps the stored weights and visits the experts in the same order.
@@ -1550,7 +1583,6 @@ The disk path in this test computed all expert products on the GPU, including th
 missing from the device cache. These runs did not measure a CPU share.
 The host requested eviction of both files from the OS page cache before each server start.
 The expert cache held its contents between requests within a process.
-The 1,024-token rows show an experimental setting outside the built-in profile.
 
 | Chunk | 18,432 + 16, s | 512 + 48, s | 28,672 + 16, s | Total, s | Reads, GiB | Decode, tok/s | Peak GPU sample, MiB |
 |---|---|---|---|---|---|---|---|
