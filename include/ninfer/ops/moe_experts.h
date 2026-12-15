@@ -428,12 +428,16 @@ void moe_latent_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weig
  * Weight operands, all in `format`: BF16 or Q2/Q4/Q5/Q6/Q8 row-split weights. The operands
  * retain their actual code/high/scale planes and layout; no selected-weight repack is needed.
  * `integer_a8` selects private group-32 activation quantization and signed-byte dot products;
- * BF16 banks take A16 only. Preparation validates the represented shapes and storage.
+ * BF16 banks take A16 only. A row-scaled E4M3 bank defaults to the E4M3-activation A8 route;
+ * `e4m3_a16` instead runs it on the A16 route -- the codes widen exactly to BF16 in the fragment
+ * load and the row scale folds into the FP32 accumulator, so the activations stay BF16 and the
+ * stored plane stays one byte a code. Preparation validates the represented shapes and storage.
  */
 struct NativeExpertTable {
     QType format = QType::BF16;
     const Weight* experts = nullptr;
     bool integer_a8 = false;
+    bool e4m3_a16 = false;
 };
 
 struct NativeMoeWeights {
@@ -444,6 +448,16 @@ struct NativeMoeWeights {
 
 [[nodiscard]] Weight prepare_native_expert(const WeightInput& input, std::int32_t rows,
                                            std::int32_t columns, bool integer_a8);
+// The int8 fallback's weight transform: re-quantize a row-scaled E4M3 projection to Q8 group-32, the
+// layout the native expert kernel's Q8 route reads (RowSplit, one FP16 scale per 32-value group).
+// `out` holds the codes (rows*cols bytes, record = row*(cols/32)+group, lane within the record)
+// followed by the 256-aligned FP16 scale plane (rows*(cols/32) values); q8_row_split_parent_bytes is
+// its total size and (rows*cols+255)/256*256 the scale plane's offset. Each group is quantized
+// symmetrically around zero (code*fp16_scale, codes clamped to [-127,127]). cols must be a multiple
+// of 32. All pointers are device, on the current device.
+void dequant_e4m3_row_to_q8(const void* codes, const void* scales, std::int32_t rows,
+                            std::int32_t cols, void* out, cudaStream_t stream);
+[[nodiscard]] std::size_t q8_row_split_parent_bytes(std::int32_t rows, std::int32_t cols);
 [[nodiscard]] std::size_t moe_experts_native_workspace_bytes(std::int32_t tokens, std::int32_t top = 10);
 
 /**

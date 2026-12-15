@@ -400,6 +400,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.proposal     = proposal;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
+    load.ada_fp8      = options.ada_fp8;
+    load.ada_fp8_fallback = options.ada_fp8_fallback;
     if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
@@ -414,7 +416,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         }
     }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer);
+    auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer,
+                                               &options.diagnostic_observer);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [&] {

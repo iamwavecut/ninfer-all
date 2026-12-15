@@ -44,6 +44,12 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
         none && std::string_view(none) == "1") {
         o.ngram_table.disabled = true;
     }
+    // An FP8 artifact on sm_89 needs the A8-admitting load policy (production's
+    // --ada-fp8): without it the stored A8 permissions demote to A16 and
+    // moe_experts_native refuses the FP8 E4M3 experts outright.
+    if (const char* ada = std::getenv("NINFER_FLASH_NEXT_ADA_FP8"); ada && *ada) {
+        o.ada_fp8 = true;
+    }
     const char* devices = std::getenv("NINFER_FLASH_NEXT_DEVICES");
     std::string list = devices ? devices : "0,1";
     for (std::size_t begin = 0; begin < list.size();) {
