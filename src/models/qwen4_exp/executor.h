@@ -457,8 +457,15 @@ public:
     [[nodiscard]] std::uint32_t plain_step_width() const noexcept;
     // Runs one token of each of `sequences` (distinct) at its next position in one pass, and
     // leaves their logits in logits(), one column per sequence in that order. The experts read
-    // their weights once for the whole batch; each sequence's mixers run on its own state.
-    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    // their weights once for the whole batch; each sequence's mixers run on its own state. With
+    // `widths`, the count of `tokens` each sequence takes, and a logits column per token.
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint32_t> widths = {});
+    // The most columns of a pass of one sequence or several in which every column keeps the bits a
+    // decode step of its own gives it.
+    [[nodiscard]] std::uint32_t exact_columns() const noexcept;
+    // The most sequences of one verification.
+    [[nodiscard]] std::uint32_t speculative_rows() const noexcept;
     // Copies the sequence's recurrent state into `out`, and back; both wait for the copies.
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
@@ -504,6 +511,8 @@ public:
     // The most drafts a verification checks: the wider of draft_tokens() and the options'
     // lookup_tokens; 0 without drafts.
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
+    // The most tokens of one verification, over all its sequences.
+    [[nodiscard]] std::uint32_t verify_columns() const noexcept;
     // Whether the sequence's drafter follows its tokens (the MTP block's state, which a prompt
     // that ends in media breaks until the sequence is reset, or the DFlash2 context ring); a
     // sequence drafts only from a position past its first.
@@ -542,13 +551,15 @@ public:
         double seconds      = 0;
     };
     [[nodiscard]] std::span<const BatchWidth> batch_widths(std::size_t batch) const noexcept;
-    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
-    // positions without committing them, and leaves the logits of every token in logits(), one
-    // column per token, sequence after sequence. The sequences' positions and states stay where
-    // they were until commit(). `widths` gives each sequence's token count; without it every
-    // sequence has the same width, tokens.size() / sequences.
+    // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts), at most
+    // verify_columns() in all, at its next positions without committing them, and leaves the
+    // logits of every token in logits(), one column per token, sequence after sequence. The
+    // sequences' positions and states stay where they were until commit(). `widths` gives each
+    // sequence's token count; without it every sequence has the same width, tokens.size() /
+    // sequences. With `exact`, a verification of several sequences of up to exact_columns()
+    // columns keeps a decode step's bits in each, as one sequence's does.
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {});
+                std::span<const std::uint32_t> widths = {}, bool exact = false);
     // Chains the next round's drafts to the last verify(), of `sequence` alone, on the device: from
     // the run of tokens its acceptance licenses (`licensed`, device I32 [its width], of which the
     // first `count`, device I32 [1]; both written by work already queued on head_stream()) the MTP

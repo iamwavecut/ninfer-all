@@ -324,7 +324,10 @@ void the_batch_gate_keeps_a_mode_per_request_count() {
     // Rounds far behind (245 tok/s against 392) quadruple the runs between their probes.
     require(batch_rate(gate, 4, 4000, 10.0, 10.0 / 245.0, 4.0 / 392.0) > 0.995 * 392.0,
             "probes of slower rounds cost more than 0.5%");
-    require(gate.speculates(0) && gate.speculates(9), "counts the gates do not hold lost their drafts");
+    require(gate.speculates(0) && gate.speculates(BatchSpeculationGate::kMaximumRows + 1U),
+            "counts the gates do not hold lost their drafts");
+    require(!gate.speculates(BatchSpeculationGate::kMaximumRows),
+            "a count past plain counts started in rounds");
     // A count no step has reached starts in plain steps past a count that runs them (six requests
     // after four), else in the mode of the nearest count that has run (three requests: four's).
     // Six requests then pay no first run of rounds, only the probes (rounds 290 tok/s, plain

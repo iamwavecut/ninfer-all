@@ -1373,14 +1373,15 @@ struct Executor::Impl {
     // route records, expert cache and expert stream is num_hidden_layers.
     std::optional<MtpPlan> mtp;
     // Maximum and current verification widths (drafts plus anchor; the current one the widest
-    // sequence's, the record stride), and the public vocabulary.
-    std::uint32_t verify_width = 0;
+    // sequence's), the most columns of one verification, and the public vocabulary.
+    std::uint32_t verify_width        = 0;
+    std::uint32_t verify_columns      = 0;
     std::uint32_t active_verify_width = 0;
     std::int32_t domain        = 0;
     bool verifying             = false;
-    // Whether a verification of more than kVectorTokens columns of one sequence can give every
-    // column a decode step's bits (wide_columns_exact), which context lookups of more than 15
-    // drafts need; and whether the pass under way is one (verify).
+    // Whether a pass of more than kVectorTokens columns can give every column a decode step's bits
+    // (wide_columns_exact), which context lookups of more than 15 drafts need; and whether the pass
+    // under way is one (verify, decode).
     bool wide_exact_ready      = false;
     bool exact_wide            = false;
     // The pool slot of each column of the pass under way (gdn_recurrences).
@@ -1556,9 +1557,13 @@ struct Executor::Impl {
     // the widest chunk takes there, within which a call over fewer blocks selects in wider spans.
     std::size_t select_span_bytes = 0;
     std::uint32_t max_logit_rows = 0;
-    // A verification takes at most kMaximumSpeculativeRows sequences; more decode in plain steps.
+
+    // A verification takes at most kMaximumSpeculativeRows sequences, or kMaximumMtpRows with
+    // device experts and the MTP block; more decode in plain steps.
     [[nodiscard]] std::uint32_t speculative_rows() const noexcept {
-        return std::min(options.sequences, kMaximumSpeculativeRows);
+        const bool mtp = !options.dflash2 && !options.dspine && model.dmtp() == nullptr &&
+                         model.options().experts == ExpertResidency::Device;
+        return std::min(options.sequences, mtp ? kMaximumMtpRows : kMaximumSpeculativeRows);
     }
     ExecutorMemory memory;
     std::vector<std::uint64_t> row_ids;
@@ -1857,13 +1862,20 @@ struct Executor::Impl {
                                             "under tensor parallelism, not over pipeline stages");
             }
             verify_width = std::max(options.draft_tokens, options.lookup_tokens) + 1;
-            if (verify_width * speculative_rows() > options.prefill_chunk) {
+            verify_columns = verify_width * std::min(speculative_rows(), kMaximumSpeculativeRows);
+            if (speculative_rows() > kMaximumSpeculativeRows) {
+                // More rows share the columns that keep a decode step's bits.
+                verify_columns = std::max(verify_columns,
+                                          std::min(verify_width * speculative_rows(),
+                                                   std::uint32_t(ops::gguf::kWideVectorColumns)));
+            }
+            if (verify_columns > options.prefill_chunk) {
                 throw std::invalid_argument(
                     "qwen4_exp: the prefill chunk must hold a verification of every speculative "
                     "row, (" + std::to_string(verify_width) + " tokens) x " +
                     std::to_string(speculative_rows()));
             }
-            max_logit_rows = std::max(max_logit_rows, verify_width * speculative_rows());
+            max_logit_rows = std::max(max_logit_rows, verify_columns);
             domain         = static_cast<std::int32_t>(model.resources().public_token_count);
         }
         pages          = (options.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize;
@@ -1948,7 +1960,7 @@ struct Executor::Impl {
             if (short_of_memory) {
                 auto_positions = small_pool;
                 if (options.fit_prefill_chunk && tight) {
-                    const auto minimum = verify_width * speculative_rows();
+                    const auto minimum = verify_columns;
                     // One pool a layer that the sequences share, instead of one each, leaves room
                     // for wider prompt steps and the experts' span. Their snapshots go to pinned
                     // host memory where they do not fit (keep_snapshots_in_host).
@@ -1971,12 +1983,20 @@ struct Executor::Impl {
         plan_span_chunks();
         plan_weights();
         // The automatic lookup width: verifications of 32 columns keep the
-        // decode bits here and copy text faster than those of 8 (docs/qwen4-35b-a3b.md).
-        if (options.widen_lookup && options.lookup_tokens != 0 && wide_columns_exact() &&
-            (kAutomaticLookupDrafts + 1) * speculative_rows() <= options.prefill_chunk) {
-            options.lookup_tokens = std::max(options.lookup_tokens, kAutomaticLookupDrafts);
-            verify_width          = std::max(options.draft_tokens, options.lookup_tokens) + 1;
-            max_logit_rows        = std::max(max_logit_rows, verify_width * speculative_rows());
+        // decode bits here and copy text faster than those of 8 (docs/qwen4-35b-a3b.md). Several
+        // sequences share the columns that keep them, or what their own widths asked for.
+        if (options.widen_lookup && options.lookup_tokens != 0 && wide_columns_exact()) {
+            const std::uint32_t width =
+                std::max({options.draft_tokens, options.lookup_tokens, kAutomaticLookupDrafts}) + 1;
+            const std::uint32_t columns =
+                std::max(verify_columns, std::min(width * speculative_rows(),
+                                                  std::uint32_t(ops::gguf::kWideVectorColumns)));
+            if (columns <= options.prefill_chunk) {
+                options.lookup_tokens = std::max(options.lookup_tokens, kAutomaticLookupDrafts);
+                verify_width          = width;
+                verify_columns        = columns;
+                max_logit_rows        = std::max(max_logit_rows, columns);
+            }
         }
         lone_tokens = widest_lone_chunk();
         if (verify_width > 0 && options.dflash2) {
@@ -2056,8 +2076,8 @@ struct Executor::Impl {
         wide_exact_ready = wide_columns_exact();
         if (options.lookup_tokens > 15 && !wide_exact_ready) {
             throw std::invalid_argument(
-                "qwen4_exp: a context lookup of more than 15 drafts needs one sequence on one "
-                "device, device-resident GGUF experts and no loop adapter");
+                "qwen4_exp: a context lookup of more than 15 drafts needs one device, "
+                "device-resident GGUF experts and no loop adapter");
         }
         // Its verifications resolve kVectorTokens queries a call (qsa_part_wide).
         if (wide_exact_ready && stream_slots != 0) { stream_kv(options.kv_resident); }
@@ -2219,14 +2239,14 @@ struct Executor::Impl {
     // A loop adapter that runs more than one pass, and LoopCD-Hidden on its last.
     [[nodiscard]] bool loops() const noexcept { return config.loop && config.loop->looping(); }
 
-    // Whether a verification of more than kVectorTokens columns of one sequence can give each
+    // Whether a pass of more than kVectorTokens columns, of one sequence or several, can give each
     // column the bits a decode step gives it (exact_wide): on one device, without a loop adapter's
     // visits, with every MoE layer's routed experts GGUF banks in device memory whose decode
     // kernels take kVectorTokens columns. Its calls of the
     // routes that change with the width are then those of verifications of up to kVectorTokens
     // columns, and a GGUF projection takes every column on the vector kernel.
     [[nodiscard]] bool wide_columns_exact() const {
-        if (tensor() || device.size() != 1 || options.sequences != 1 || config.loop ||
+        if (tensor() || device.size() != 1 || config.loop ||
             model.options().experts != ExpertResidency::Device) {
             return false;
         }
@@ -2812,8 +2832,8 @@ struct Executor::Impl {
         const std::uint32_t window = drafter_window();
         const std::uint32_t span   = planned_span_tokens();
         const std::uint32_t prompt = std::max(options.prefill_chunk, span);
-        return std::max({verify_width * speculative_rows(),
-                         std::min(prompt, window * options.sequences), std::min(span, 2 * window)});
+        return std::max({verify_columns, std::min(prompt, window * options.sequences),
+                         std::min(span, 2 * window)});
     }
 
     // A layer's operands on its rank; `experts` its routed experts (the MTP block may keep more
@@ -4784,7 +4804,7 @@ struct Executor::Impl {
     // projections, the PLE layer's normalised convolution input and scratch states; on the head
     // rank the MTP chain's tokens and positions.
     void allocate_speculation() {
-        const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
+        const std::uint64_t columns = verify_columns;
         const std::uint64_t index_rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
         const std::uint64_t stack_width = std::uint64_t(config.hc_count) * config.hidden_size;
@@ -4805,15 +4825,16 @@ struct Executor::Impl {
                 const auto& pool = rank.gdn->spec();
                 const GdnReplayRecordSpec spec{
                     .layers          = static_cast<std::int32_t>(pool.layers),
-                    .record_capacity = static_cast<std::int32_t>(speculative_rows()),
-                    .width           = static_cast<std::int32_t>(verify_width),
-                    .conv_channels   = pool.conv_channels,
-                    .qk_heads        = static_cast<std::int32_t>(
-                        std::uint64_t(pool.value_heads) * config.linear_num_key_heads /
-                        config.linear_num_value_heads),
-                    .value_heads     = pool.value_heads,
-                    .key_dim         = pool.key_head_dim,
-                    .value_dim       = pool.value_head_dim,
+                    .record_capacity = static_cast<std::int32_t>(
+                        (verify_columns + verify_width - 1) / verify_width),
+                    .width         = static_cast<std::int32_t>(verify_width),
+                    .conv_channels = pool.conv_channels,
+                    .qk_heads      = static_cast<std::int32_t>(std::uint64_t(pool.value_heads) *
+                                                               config.linear_num_key_heads /
+                                                               config.linear_num_value_heads),
+                    .value_heads   = pool.value_heads,
+                    .key_dim       = pool.key_head_dim,
+                    .value_dim     = pool.value_head_dim,
                 };
                 LayoutBuilder builder;
                 const auto layout   = plan_gdn_replay_records(builder, spec);
@@ -4838,8 +4859,8 @@ struct Executor::Impl {
         const std::size_t head = model.head_rank();
         RankBinding bind(device, head);
         if (mtp) {
-            const std::uint64_t cells = std::max<std::uint64_t>(
-                options.prefill_chunk, std::uint64_t(verify_width) * speculative_rows());
+            const std::uint64_t cells =
+                std::max<std::uint64_t>(options.prefill_chunk, verify_columns);
             mtp_ids       = DeviceBuffer(cells * 4);
             mtp_positions = DeviceBuffer(cells * 4);
             mtp_rope      = DeviceBuffer(cells * 4);
@@ -5398,7 +5419,7 @@ struct Executor::Impl {
         miss.read_ahead = std::any_of(ranks.begin(), ranks.end(),
                                       [](const auto& rank) { return rank.ahead_budget > 0; });
         // A verification's tokens, or a plain step's one token per sequence.
-        const std::uint32_t joint = std::max(verify_width * speculative_rows(), options.sequences);
+        const std::uint32_t joint = std::max(verify_columns, options.sequences);
         const bool pooled = std::all_of(layers.begin(), layers.end(), [&](const auto& plan) {
             return plan.rank < slot_pools.size() && slot_pools[plan.rank].slots != 0;
         });
@@ -6122,12 +6143,6 @@ struct Executor::Impl {
         return {.column = first, .count = end - first};
     }
 
-    // A verification's record row of the part: its position among the verified sequences.
-    [[nodiscard]] std::int32_t record_row(const Part& part) const {
-        const auto at = std::find(verified.begin(), verified.end(), part.sequence);
-        return static_cast<std::int32_t>(at - verified.begin());
-    }
-
     // Columns that one call of a mixer projection takes: consecutive parts of up to kVectorTokens
     // tokens together, kVectorTokens columns at most and every part whole, a wider part alone. A
     // GGUF projection's vector products give a column the same bits at any width up to
@@ -6473,25 +6488,16 @@ struct Executor::Impl {
         ops::lowrank_expand_add(u, 0, update->up, update->gate, y, s);
     }
 
-    // A verification's record rows of Gated DeltaNet layer `index` as the pass's q/k/v plane, so
-    // that the projection writes them in place: where every part's columns lie in the pass as in
-    // the records, whose rows are the round's widest width apart. Else null, and gdn_part copies.
-    [[nodiscard]] void* qkv_records(std::size_t index, const RankState& rank,
-                                    std::span<const Part> parts) const {
+    // A verification's records of Gated DeltaNet layer `index` as the pass's q/k/v plane, so that
+    // the projection writes them in place: a verification's columns lie in the records as in the
+    // pass. Null for any other pass.
+    [[nodiscard]] void* qkv_records(std::size_t index, const RankState& rank) const {
         if (!verifying) { return nullptr; }
-        const auto width = static_cast<std::int32_t>(active_verify_width);
-        for (const Part& part : parts) {
-            if (part.column != record_row(part) * width) { return nullptr; }
-        }
-        return rank.records
-            ->layer(static_cast<std::int32_t>(gdn_local[index]),
-                    static_cast<std::int32_t>(verified.size()), width)
-            .conv.data;
+        return rank.records->columns(static_cast<std::int32_t>(gdn_local[index]), 0, 1).conv.data;
     }
 
     void gdn_part(const LayerPlan& plan, std::size_t index, LayerState& state, RankState& rank,
-                  const Part& part, std::int32_t t, void* records = nullptr,
-                  bool recurrence = true) {
+                  const Part& part, std::int32_t t, bool recurrence = true) {
         const GdnPlan& g     = *plan.gdn;
         WorkspaceArena& ws   = *rank.workspace;
         const bool aside     = std::exchange(rank.side_convolution, false);
@@ -6506,25 +6512,13 @@ struct Executor::Impl {
         const auto vd = nv * static_cast<std::int32_t>(config.linear_value_head_dim);
         const auto dh = static_cast<std::int32_t>(config.linear_value_head_dim);
         Tensor qkv(columns(p.qkv, g.qkv.rows, column, 2), DType::BF16, {g.qkv.rows, n});
-        // A verification records its raw projection, the transitions and the gates for the fold
-        // that commits a prefix, and leaves the sequence's states as they were. The record rows
-        // are the round's widest width apart; a narrower row fills the first columns of its own.
+        // A verification records its raw projection (qkv_records, where it was written), the
+        // transitions and the gates for the fold that commits a prefix, and leaves the sequence's
+        // states as they were.
         std::optional<GdnReplayRecordLayer> record;
         if (verifying) {
-            const auto row = record_row(part);
-            const auto all = rank.records->layer(static_cast<std::int32_t>(gdn_local[index]),
-                                                 static_cast<std::int32_t>(verified.size()),
-                                                 static_cast<std::int32_t>(active_verify_width));
-            record = GdnReplayRecordLayer{all.conv.slice(2, row, 1).slice(1, 0, n),
-                                          all.key.slice(3, row, 1).slice(2, 0, n),
-                                          all.value.slice(3, row, 1).slice(2, 0, n),
-                                          all.gate.slice(3, row, 1).slice(2, 0, n)};
-            if (records == nullptr) {
-                CUDA_CHECK(cudaMemcpyAsync(record->conv.data, qkv.data,
-                                           std::size_t(g.qkv.rows) * std::size_t(n) * 2,
-                                           cudaMemcpyDeviceToDevice, s));
-            }
-            qkv = Tensor(record->conv.data, DType::BF16, {g.qkv.rows, n});
+            record = rank.records->columns(static_cast<std::int32_t>(gdn_local[index]), column, n);
+            qkv    = Tensor(record->conv.data, DType::BF16, {g.qkv.rows, n});
         }
         // Convolution of the projections' q/k/v planes into the part's columns of its own planes.
         Tensor q(columns(p.q, kd, column, 2), DType::BF16, {kd, n});
@@ -6567,7 +6561,12 @@ struct Executor::Impl {
         } else if (recurrence) {
             Tensor ssm(state.ssm.data, state.ssm.dtype, {dh, dh, nv});
             auto scope = ws.scope();
-            ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
+            step_columns(n, [&](std::int32_t c, std::int32_t m) {
+                Tensor to = o.slice(2, c, m);
+                ops::gated_delta_net(q3.slice(2, c, m), k3.slice(2, c, m), v3.slice(2, c, m),
+                                     gate.slice(1, c, m), beta.slice(1, c, m), scale, true, ws, ssm,
+                                     to, s);
+            });
         }
         if (aside) {
             CUDA_CHECK(cudaEventRecord(rank.side.join, s));
@@ -6727,9 +6726,9 @@ struct Executor::Impl {
         const std::span<const Part> parts(&part, 1);
         const std::int32_t t = part.column + part.count;
         const VisitPlan* loop = plan.loop ? &*plan.loop : nullptr;
-        void* const records   = qkv_records(index, rank, parts);
+        void* const records   = qkv_records(index, rank);
         gdn_project(*plan.gdn, rank, parts, t, loop, records);
-        gdn_part(plan, index, state, rank, part, t, records);
+        gdn_part(plan, index, state, rank, part, t);
         gdn_output(*plan.gdn, rank, parts, t, nullptr, loop);
     }
 
@@ -6753,7 +6752,7 @@ struct Executor::Impl {
         if (!verifying) { return nullptr; }
         const std::uint64_t rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
-        const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
+        const std::uint64_t columns = verify_columns;
         return static_cast<std::byte*>(rank.index_records.p) +
                (qsa_local[index] * columns + std::uint64_t(column)) * rows * 2;
     }
@@ -7152,7 +7151,7 @@ struct Executor::Impl {
         const auto nq        = query_heads(a);
         auto* const positions = const_cast<std::int32_t*>(in.positions);
         if (std::exchange(rank.raw_attention, false)) {
-            hc_columns(n, [&](std::int32_t c, std::int32_t m) {
+            step_columns(n, [&](std::int32_t c, std::int32_t m) {
                 const std::int32_t column = part.column + c;
                 const Tensor q(columns(p.q, d * nq, column, 2), DType::BF16, {d, nq, m});
                 const Tensor k(columns(p.k, d * nk, column, 2), DType::BF16, {d, nk, m});
@@ -7174,14 +7173,21 @@ struct Executor::Impl {
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
-        const Tensor tail(in.tail, DType::FP32,
-                          {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
+        Tensor tail(in.tail, DType::FP32,
+                    {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                         config.norm_unit_offset};
-        ops::qsa_indexer_pool(index, Tensor(positions, DType::I32, {1}), iw, config.rms_norm_eps,
-                              options.rope_yarn, tail, pooled, s, index_pages(state, rank));
-        const bool gated = qsa_side(a, 1, nullptr, true) != 0;
-        hc_columns(n, [&](std::int32_t c, std::int32_t m) {
+        const Tensor first(positions, DType::I32, {1});
+        if (in.keep_tail) {
+            ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, options.rope_yarn, tail,
+                                  pooled, s, index_pages(state, rank));
+        } else {
+            ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, options.rope_yarn,
+                                    pooled, tail, s, index_pages(state, rank));
+        }
+        // The gate of a pass of several parts applies to all of their columns at once (qsa_output).
+        const bool gated = n == t && qsa_side(a, 1, nullptr, true) != 0;
+        step_columns(n, [&](std::int32_t c, std::int32_t m) {
             const Part sub{.sequence = part.sequence,
                            .column   = part.column + c,
                            .count    = m,
@@ -7334,7 +7340,7 @@ struct Executor::Impl {
         if (kv_only && plan.gdn) {
             throw std::logic_error("qwen4_exp: a K/V-only layer is a sparse-attention one");
         }
-        void* const records = plan.gdn ? qkv_records(i, rank, parts) : nullptr;
+        void* const records = plan.gdn ? qkv_records(i, rank) : nullptr;
         if (plan.gdn) {
             gdn_project(*plan.gdn, rank, parts, t, loop, records);
         } else {
@@ -7357,7 +7363,7 @@ struct Executor::Impl {
             LayerState& state = state_of(part);
             if (k > first_branch) { restore_branch_layer(state, slot, rank, kMixerRegions); }
             if (plan.gdn) {
-                if (!convolved) { gdn_part(plan, i, state, rank, part, t, records, !together); }
+                if (!convolved) { gdn_part(plan, i, state, rank, part, t, !together); }
             } else {
                 qsa_part(*plan.qsa, state, rank, part, t, target_inputs(i, state, rank, part),
                          kv_only, grouped ? &rows : nullptr);
@@ -7618,7 +7624,7 @@ struct Executor::Impl {
                 : ExpertRouteBias{};
         // An exact wide verification routes kVectorTokens columns a call, as a decode step's
         // fused route does.
-        hc_columns(t, [&](std::int32_t c, std::int32_t n) {
+        step_columns(t, [&](std::int32_t c, std::int32_t n) {
             Tensor ids_part = ids.slice(1, c, n), weights_part = weights.slice(1, c, n),
                    shared_part = shared.slice(0, c, n);
             route_call(plan, Tensor(rank.mixed, DType::BF16, {h, t}).slice(1, c, n), rank,
@@ -7913,10 +7919,10 @@ struct Executor::Impl {
                                                 nullptr, nullptr, nullptr, y, s);
             return;
         }
-        // A verification past kVectorTokens keeps the fused decode kernels, in calls of up to that
-        // many columns: on an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns took
-        // 17.4 ms so and 20.7 ms through one wide call.
-        if (verifying && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
+        // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
+        // fused decode kernels in calls of up to that many columns: on an RTX 4090 (Qwen4-35B-A3B
+        // GSQ-RCO IQ3_S) a round of 14 columns took 17.4 ms so and 20.7 ms through one wide call.
+        if ((verifying || exact_wide) && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
             m.banks().device_resident &&
             ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
             const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
@@ -7977,11 +7983,12 @@ struct Executor::Impl {
         }
     }
 
-    // The hyper-connections of a pass's `t` columns: f(first, count) over the calls. An exact wide
-    // verification (exact_wide) takes them kVectorTokens columns a call, each column on a decode
-    // step's route (a wider call multiplies BF16 activations on the tensor cores).
+    // The calls over `t` columns of an Op whose route changes with the width: f(first, count). An
+    // exact wide pass (exact_wide) takes kVectorTokens columns a call, each column on a decode
+    // step's route: a wider hyper-connection call multiplies BF16 activations on the tensor cores,
+    // a wider recurrence takes the prompt kernels.
     template <typename F>
-    void hc_columns(std::int32_t t, F&& f) const {
+    void step_columns(std::int32_t t, F&& f) const {
         if (!exact_wide || t <= kVectorTokens) {
             f(0, t);
             return;
@@ -7991,10 +7998,10 @@ struct Executor::Impl {
         }
     }
 
-    // ops::hyper_connection_write of a stack [h, hc, t] over hc_columns.
+    // ops::hyper_connection_write of a stack [h, hc, t] over step_columns.
     void hc_write(const Tensor& stack, const Tensor& y, const Tensor& inject,
                   cudaStream_t s) const {
-        hc_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
+        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
             Tensor part = stack.slice(2, c, n);
             ops::hyper_connection_write(part, y.slice(1, c, n), inject.slice(1, c, n), s);
         });
@@ -8010,10 +8017,10 @@ struct Executor::Impl {
 
     // ops::hyper_connection_read of a stack [h, hc, t] into `mixed`, after the pending write of
     // `y` with `inject`'s old values when given (ops::hyper_connection_write_read, which needs
-    // `inject`), over hc_columns.
+    // `inject`), over step_columns.
     void hc_read(const Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
                  WorkspaceArena& ws, Tensor& mixed, Tensor* inject, cudaStream_t s) const {
-        hc_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
+        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
             Tensor part = stack.slice(2, c, n);
             Tensor out  = mixed.slice(1, c, n);
             std::optional<Tensor> inject_part;
@@ -10421,13 +10428,22 @@ struct Executor::Impl {
         }
     }
 
-    void decode(std::span<const std::uint32_t> batch, std::span<const std::int32_t> tokens) {
-        if (batch.empty() || batch.size() != tokens.size()) {
-            throw std::invalid_argument("qwen4_exp decode: one token per sequence");
+    void decode(std::span<const std::uint32_t> batch, std::span<const std::int32_t> tokens,
+                std::span<const std::uint32_t> widths = {}) {
+        // One token a sequence, or each sequence's own run of them.
+        const bool single =
+            std::all_of(widths.begin(), widths.end(), [](std::uint32_t w) { return w == 1; });
+        std::size_t total = widths.empty() ? batch.size() : 0;
+        for (const std::uint32_t width : widths) { total += width; }
+        if (batch.empty() || total != tokens.size() ||
+            (!widths.empty() && (widths.size() != batch.size() ||
+                                 std::find(widths.begin(), widths.end(), 0U) != widths.end()))) {
+            throw std::invalid_argument("qwen4_exp decode: one token or more per sequence");
         }
         check_tokens(tokens, static_cast<std::uint32_t>(tokens.size()));
         std::vector<Part> parts;
         parts.reserve(batch.size());
+        std::int32_t column = 0;
         for (std::size_t j = 0; j < batch.size(); ++j) {
             SequenceState* sequence = &sequences.at(batch[j]);
             for (const Part& other : parts) {
@@ -10435,30 +10451,45 @@ struct Executor::Impl {
                     throw std::invalid_argument("qwen4_exp decode: a sequence appears twice");
                 }
             }
-            parts.push_back({.sequence = sequence, .column = std::int32_t(j), .count = 1});
+            const auto count = widths.empty() ? 1 : static_cast<std::int32_t>(widths[j]);
+            parts.push_back({.sequence = sequence, .column = column, .count = count});
+            column += count;
         }
         std::vector<Committed> committed;
         std::vector<ContextRun> runs;
         for (const Part& part : parts) {
-            committed.push_back({part.sequence, part.column, 1, part.sequence->position,
-                                 tokens.subspan(std::size_t(part.column), 1)});
+            committed.push_back(
+                {part.sequence, part.column, part.count, part.sequence->position,
+                 tokens.subspan(std::size_t(part.column), std::size_t(part.count))});
             runs.push_back({part.sequence, part.column,
-                            part.sequence->drafter_follows ? 1 : 0, part.sequence->position});
+                            part.sequence->drafter_follows ? part.count : 0,
+                            part.sequence->position});
         }
         // The MTP block's catch-up waits for the run of steps of the same sequences to end
         // (DeferredRun), unless the deferred stacks cannot hold two of its steps.
-        const bool defers = mtp && 2 * parts.size() <= deferred_cells;
+        const bool defers = mtp && single && 2 * parts.size() <= deferred_cells;
         if (deferred.steps != 0 && !(defers && continues_run(batch))) { settle_mtp(); }
         // The decode graphs capture every column's DFlash2 features.
-        capture = {.first = 0, .count = drafter ? static_cast<std::int32_t>(parts.size()) : 0};
+        capture = {.first = 0, .count = drafter ? static_cast<std::int32_t>(tokens.size()) : 0};
+        // More than kVectorTokens columns keep a decode step's bits where they can
+        // (wide_columns_exact).
+        exact_wide = wide_exact_ready && tokens.size() > std::size_t(kVectorTokens) &&
+                     tokens.size() <= exact_columns();
         try {
+            const ops::detail::GgufColumnsAlone alone(exact_wide);
             pass(parts, tokens, static_cast<std::uint32_t>(tokens.size()));
         } catch (...) {
-            capture = {};
+            exact_wide = false;
+            capture    = {};
             throw;
         }
-        capture = {};
-        if (drafter) { dflash2_context(runs, features.p, 1); }
+        exact_wide = false;
+        capture    = {};
+        if (drafter && single) {
+            dflash2_context(runs, features.p, 1);
+        } else if (drafter) {
+            dflash2_context(runs, nullptr, 0);
+        }
         if (!mtp) { return; }
         if (!defers) {
             mtp_catch_up(committed);
@@ -10674,16 +10705,18 @@ struct Executor::Impl {
         }
         const std::span<const std::uint32_t> verified_batch =
             std::span(batch).first(std::min<std::size_t>(batch.size(), speculative_rows()));
-        const bool round = verified_batch.size() > 1 && (mtp || drafter) &&
-                           std::all_of(verified_batch.begin(), verified_batch.end(),
-                                       [&](std::uint32_t s) {
-                                           return can_draft(s) && fits(s, verify_width);
-                                       });
+        const std::uint32_t widest_row = std::min<std::uint32_t>(
+            verify_width, verify_columns / static_cast<std::uint32_t>(
+                                               std::max<std::size_t>(verified_batch.size(), 1)));
+        const bool round =
+            verified_batch.size() > 1 && (mtp || drafter) &&
+            std::all_of(verified_batch.begin(), verified_batch.end(),
+                        [&](std::uint32_t s) { return can_draft(s) && fits(s, widest_row); });
         if (round) {
             const std::size_t rows = verified_batch.size();
             std::vector<std::int32_t> batch_drafts(rows * options.draft_tokens);
             draft(verified_batch, std::vector<std::int32_t>(rows, kToken), batch_drafts);
-            verify(verified_batch, std::vector<std::int32_t>(rows * verify_width, kToken));
+            verify(verified_batch, std::vector<std::int32_t>(rows * widest_row, kToken));
             commit(verified_batch, std::vector<std::uint32_t>(rows, 1));
         }
         {
@@ -12412,8 +12445,14 @@ struct Executor::Impl {
         draft_prefetch->check();
     }
 
+    // The most columns of a pass that keeps a decode step's bits in every column.
+    [[nodiscard]] std::uint32_t exact_columns() const noexcept {
+        return wide_exact_ready ? std::uint32_t(ops::gguf::kWideVectorColumns)
+                                : std::uint32_t(kVectorTokens);
+    }
+
     void verify(std::span<const std::uint32_t> batch, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths = {}) {
+                std::span<const std::uint32_t> widths = {}, bool exact = false) {
         require_drafts("verify");
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> row_widths(widths.begin(), widths.end());
@@ -12427,7 +12466,7 @@ struct Executor::Impl {
             w = std::max(w, width);
         }
         if (b == 0 || b > speculative_rows() || row_widths.size() != b || w > verify_width ||
-            tokens.size() != total ||
+            total > verify_columns || tokens.size() != total ||
             std::find(row_widths.begin(), row_widths.end(), 0U) != row_widths.end()) {
             throw std::invalid_argument("qwen4_exp verify: an anchor and its drafts per sequence");
         }
@@ -12459,9 +12498,10 @@ struct Executor::Impl {
         // The verification graphs capture every column's DFlash2 features; commit() takes the
         // kept ones into the ring.
         capture = {.first = 0, .count = drafter ? static_cast<std::int32_t>(tokens.size()) : 0};
-        // A context lookup's verification of more than kVectorTokens columns gives each column a
-        // decode step's bits (wide_columns_exact).
-        exact_wide = wide_exact_ready && b == 1 && w > std::uint32_t(kVectorTokens);
+        // A verification of more than kVectorTokens columns gives each column a decode step's bits
+        // (wide_columns_exact) for one sequence, and for several where the caller asks.
+        exact_wide = wide_exact_ready && tokens.size() > std::size_t(kVectorTokens) &&
+                     (b == 1 || (exact && tokens.size() <= exact_columns()));
         try {
             {
                 const ops::detail::GgufColumnsAlone alone(exact_wide);
@@ -12519,7 +12559,7 @@ struct Executor::Impl {
         }
         const std::uint64_t index_rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
-        const std::uint64_t columns = std::uint64_t(verify_width) * speculative_rows();
+        const std::uint64_t columns = verify_columns;
         const auto stack_width      = std::int32_t(config.hc_count * config.hidden_size);
         // A rank's indexer tails advance over a sequence's kept positions' recorded projections in
         // one launch (the verification pooled the blocks they complete); its first position is
@@ -12589,12 +12629,18 @@ struct Executor::Impl {
         std::vector<ops::GdnReplayFoldRow> rows;
         for (std::size_t j = 0; j < verified.size(); ++j) {
             const auto slot = static_cast<std::int32_t>(verified[j]->slot);
-            rows.push_back({slot, slot, static_cast<std::int32_t>(kept[j])});
+            rows.push_back({slot, slot, static_cast<std::int32_t>(kept[j]), verified_columns[j]});
         }
         for (RankState& rank : ranks) {
             if (!rank.fold) { continue; }
             RankBinding bind(device, rank.rank);
-            rank.fold->execute(rows, static_cast<std::int32_t>(w), commits_on(rank));
+            // A fold takes eight rows.
+            for (std::size_t first = 0; first < rows.size(); first += kMaximumSpeculativeRows) {
+                rank.fold->execute(
+                    std::span(rows).subspan(
+                        first, std::min<std::size_t>(rows.size() - first, kMaximumSpeculativeRows)),
+                    static_cast<std::int32_t>(w), commits_on(rank));
+            }
         }
         if (chained) {
             RankState& rank = ranks[model.head_rank()];
@@ -13341,14 +13387,18 @@ std::uint32_t Executor::plain_step_width() const noexcept {
     // rounding change can alter even greedy tokens as unrelated requests join or leave.
     if (impl_->config.hidden_size == 2048 && impl_->device.size() == 1 &&
         impl_->model.options().experts == ExpertResidency::Device && impl_->gguf_experts()) {
-        return kVectorTokens;
+        return std::min(impl_->options.sequences, impl_->exact_columns());
     }
     return impl_->options.sequences;
 }
 
+std::uint32_t Executor::exact_columns() const noexcept { return impl_->exact_columns(); }
+
+std::uint32_t Executor::speculative_rows() const noexcept { return impl_->speculative_rows(); }
+
 void Executor::decode(std::span<const std::uint32_t> sequences,
-                      std::span<const std::int32_t> tokens) {
-    impl_->decode(sequences, tokens);
+                      std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
+    impl_->decode(sequences, tokens, widths);
 }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
@@ -13423,6 +13473,7 @@ std::uint32_t Executor::draft_tokens() const noexcept {
     return impl_->mtp || impl_->drafter ? impl_->options.draft_tokens : 0;
 }
 
+std::uint32_t Executor::verify_columns() const noexcept { return impl_->verify_columns; }
 std::uint32_t Executor::verify_tokens() const noexcept {
     return impl_->verify_width > 0 ? impl_->verify_width - 1 : 0;
 }
@@ -13458,9 +13509,10 @@ std::uint32_t Executor::draft(std::span<const std::uint32_t> sequences,
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
-                      std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
+                      std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths,
+                      bool exact) {
     impl_->settle_mtp();
-    impl_->verify(sequences, tokens, widths);
+    impl_->verify(sequences, tokens, widths, exact);
 }
 
 void Executor::commit(std::span<const std::uint32_t> sequences,

@@ -354,9 +354,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
                      text.value("hidden_size", std::int64_t{0}) == 2048;
     const bool gemma_moe = !flash_next && text.value("enable_moe_block", false);
     const bool single = options.max_concurrency == 1 && options.devices.size() <= 1;
-    // Qwen4-35B-A3B drafts with up to kMaximumSpeculativeRows requests on one device: the Engine's
-    // batch gate runs plain steps for the counts of requests whose plain steps commit faster.
-    const bool few = options.max_concurrency <= kMaximumSpeculativeRows && options.devices.size() <= 1;
+    // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
+    // gate runs plain steps for the counts of requests whose plain steps commit faster.
+    const bool few = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
     const bool two_drafts = (single && gemma_moe) || (few && a3b);
     const bool device_drafts = two_drafts || (latent && options.max_concurrency == 1);
     if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
@@ -393,12 +393,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
                                       ? SpeculativeOptions::kAutomaticDeviceDraftMinP
                                       : SpeculativeOptions::kAutomaticDraftMinP;
     }
-    // Qwen4-35B-A3B serving one request on one device also verifies a context lookup, up to
+    // Qwen4-35B-A3B on one device also verifies a context lookup, up to
     // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
-    // where the MTP block's chain stops at two drafts (three with host experts). So does Gemma 4
-    // 26B-A4B with device experts.
-    const bool lookup = a3b || (gemma_moe && options.expert_residency == ExpertResidency::Device);
-    if (single && lookup && speculative.lookup_ngram == 0) {
+    // where the MTP block's chain stops at two drafts (three with host experts). With device
+    // experts it does for several requests too, which share the round's columns. Gemma 4 26B-A4B
+    // with device experts does while it serves one request.
+    const bool device = options.expert_residency == ExpertResidency::Device;
+    const bool lookup = single ? a3b || (gemma_moe && device) : few && a3b && device;
+    if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;

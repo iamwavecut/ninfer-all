@@ -510,7 +510,6 @@ struct FoldAccess {
     std::int64_t recurrent_layer_stride;
     std::int64_t conv_layer_stride;
     std::int32_t layer_stride_columns;
-    std::int32_t width;
     GdnReplayFoldKernelRows rows;
     // FoldGeometryDynamic's shape; the fixed geometries ignore them.
     std::int32_t dynamic_qk_heads      = 0;
@@ -573,7 +572,7 @@ struct FoldAccess {
     __device__ __forceinline__ std::int64_t record_column(const RecurrentCoordinates& coord,
                                                           std::int32_t token) const {
         return static_cast<std::int64_t>(coord.layer) * layer_stride_columns +
-               static_cast<std::int64_t>(coord.batch) * width + token;
+               rows.row[coord.batch].first_column + token;
     }
 
     __device__ __forceinline__ const StateT*

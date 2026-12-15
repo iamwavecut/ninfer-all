@@ -378,28 +378,29 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
 The smaller tables are for machines short of disk space, and IQ4_NL is not for the GSQ-RCO builds
 ([the n-gram tables](#the-n-gram-tables)).
 
-Serving one to eight requests at once on one GPU with every expert, the engine drafts with the MTP
-block, two tokens a round, each round ending at the first draft at or below probability 0.8
-([MTP with a confidence floor on one GPU](#mtp-with-a-confidence-floor-on-one-gpu)); a
-step of several requests runs plain while plain steps of that many requests decode faster, which
-the engine measures as it serves ([Adaptive MTP](serving.md#adaptive-mtp)). On an RTX 3090
-(UD-IQ4_XS, INT8 KV, greedy 300-word stories, medians of five waves) 1, 2, 4 and 8 requests at once
-decoded 214.2, 269.6, 359.8 and 472.5 tok/s, and 170.8, 250.9, 363.5 and 481.6 without drafts: at
-four and eight requests 1.0% and 1.9% slower than plain steps throughout. At eight, an nsys
-profile showed 1.5% more GPU time a token, in the block's catch-up and prompt passes and in the
-rounds that verify drafts once fewer requests remain. Serving one request at
-a time, where the last eight tokens appeared earlier in the sequence it verifies up to 31 tokens of
-what followed them instead, seven with host experts ([Context lookup](#context-lookup)); with host
-experts it drafts three tokens a round at the floor 0.5, as Flash-Next does
+Serving one to 32 requests at once on one GPU with every expert, the engine drafts with the MTP
+block, two tokens a round, each round ending at the first draft at or below probability 0.8 ([MTP
+with a confidence floor on one GPU](#mtp-with-a-confidence-floor-on-one-gpu)); a step of several
+requests runs plain while plain steps of that many requests decode faster, which the engine measures
+as it serves ([Adaptive MTP](serving.md#adaptive-mtp)). Where a request's last eight tokens appeared
+earlier in its sequence, it verifies up to 31 tokens of what followed them instead, seven at first,
+then twice as many after each round that kept them all; beside other requests it does so once its
+last 48 tokens are a copy ([Context lookup](#context-lookup)). On an RTX 3090 (UD-IQ4_XS, INT8 KV,
+greedy 300-word stories, medians of five waves) 1, 2, 4 and 8 requests at once decoded 214.2, 269.6,
+359.8 and 472.5 tok/s, and 170.8, 250.9, 363.5 and 481.6 without drafts: at four and eight requests
+1.0% and 1.9% slower than plain steps throughout. At eight, an nsys profile showed 1.5% more GPU
+time a token, in the block's catch-up and prompt passes and in the rounds that verify drafts once
+fewer requests remain. With host experts it looks up at `--max-concurrency 1` only, up to seven
+tokens, and drafts three tokens a round at the floor 0.5, as Flash-Next does
 ([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
-go through the artifact's proposal head when it stores one, beside the rare tokens of the text itself
-([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
-`--spec none` decodes without drafts. [Speed on an RTX
-3090](#speed-on-an-rtx-3090) compares them. Where the MTP block and its rounds' buffers leave the
-requests' state, KV and workspace too little device memory, the engine warns and loads again
-without drafts: two requests of 524,288 positions with INT8 KV, the IQ4_NL table in RAM and Vision
-in overlay on an RTX 3090 started that way (the block takes 0.7 GiB of UD-IQ4_XS).
+go through the artifact's proposal head when it stores one, beside the rare tokens of the text
+itself ([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
+`--spec none` decodes without drafts. [Speed on an RTX 3090](#speed-on-an-rtx-3090) compares them.
+Where the MTP block and its rounds' buffers leave the requests' state, KV and workspace too little
+device memory, the engine warns and loads again without drafts: two requests of 524,288 positions
+with INT8 KV, the IQ4_NL table in RAM and Vision in overlay on an RTX 3090 started that way (the
+block takes 0.7 GiB of UD-IQ4_XS).
 
 In `ninfer-serve`, use [`--peer-prefill-span-chunks N`](serving.md#execution-behavior)
 to limit how long a short prompt waits behind a long prefill. The default is off.
@@ -451,9 +452,9 @@ For greedy comparisons across different groups of requests, use
 [`ninfer-serve --stable-prefill`](serving.md#stable-prefill). It keeps the text prompt
 chunk boundaries fixed when peers share a prefix. A partial chunk runs again for each reader.
 
-With GGUF experts on one GPU, the engine processes plain decode steps in groups of up to
-eight requests. Each request still gets one step per scheduler round. The groups keep
-the vector arithmetic of a single decode step when more requests join the batch.
+With GGUF experts on one GPU, a plain decode step holds up to 64 requests where passes of up to 64
+columns keep the arithmetic of a single decode step ([Wide verifications](#wide-verifications)), and
+up to eight elsewhere. Each request still gets one step per scheduler round.
 This also applies to plain steps between speculative rounds. It does not change prompt
 chunking or the configured concurrency limit.
 
@@ -1194,13 +1195,17 @@ experts keep 0.5.
 
 ### Context lookup
 
-Without `--spec`, a request served alone on one device (`--max-concurrency 1`) drafts with the MTP
-block and a context lookup (`--lookup-ngram 8`), with device or host experts: where its last eight
-tokens appeared earlier in the sequence, the round verifies up to 31 tokens of what followed them
-with device-resident GGUF experts and up to seven elsewhere (`--lookup-draft-tokens`, which sets
-the width explicitly) in place of the MTP block's drafts (two with device experts, three with host
-experts). Copying text from the prompt then commits several tokens a round; elsewhere the lookup
-rarely proposes. `--spec mtp` drafts without the lookup unless `--lookup-ngram` is given.
+Without `--spec`, a request on one device drafts with the MTP block and a context lookup
+(`--lookup-ngram 8`), with device experts up to `--max-concurrency 32` and with host experts at
+`--max-concurrency 1`: where its last eight tokens appeared earlier in the sequence, the round
+verifies up to 31 tokens of what followed them with device-resident GGUF experts and up to seven
+elsewhere (`--lookup-draft-tokens`, which sets the width explicitly) in place of the MTP block's
+drafts (two with device experts, three with host experts). The first lookup proposes seven tokens,
+and each one that the target keeps whole doubles the next. Copying text from the prompt then commits
+several tokens a round; elsewhere the lookup rarely proposes. Beside other requests, whose steps
+every column of a round delays, only a request that is copying looks up: one whose last 48 tokens
+are those before the place it proposes from. `--spec mtp` drafts without the lookup unless
+`--lookup-ngram` is given.
 
 Another RTX 3090 (350 W, its default limit, PCIe 4.0 x16, driver 595.91.07, EPYC 7502, CUDA 13.4.3,
 the build for `75;80;86;89;120a`, 2026-12-05), UD-IQ4_XS with the IQ4_NL table held in RAM
@@ -1246,11 +1251,12 @@ copied unchanged (698.3 and 707.2 against 696.4 and 685.3), with one word replac
 
 #### Wide verifications
 
-One request on one device with device-resident GGUF experts and no loop adapter verifies up to 64
-tokens with decoding's bits: the mixture of experts, its router, the hyper-connections and the
-sparse attention take the columns in groups of eight on the kernels a decode step runs, and the GGUF
-projections run every column with the vector kernel's arithmetic, so each column of a round equals
-the decode step at its position. The lookup there proposes up to 31 tokens by default.
+On one device with device-resident GGUF experts and no loop adapter, a round verifies up to 64
+columns, of one request or of several, with decoding's bits: the mixture of experts, its router, the
+hyper-connections and the sparse attention take the columns in groups of eight on the kernels a
+decode step runs, and the GGUF projections run every column with the vector kernel's arithmetic, so
+each column of a round equals the decode step at its position. The lookup there proposes up to 31
+tokens by default, and the requests of a round share its 64 columns.
 With `--lookup-draft-tokens 32` through `63`, it starts at 31. After it accepts at least
 31 drafts without a rejection, it proposes the requested width if the entire match fits
 inside the original prompt. A miss or rejection resets the limit to 31. The wider verifier

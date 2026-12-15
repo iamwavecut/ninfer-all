@@ -85,7 +85,7 @@ struct SpeculativeOptions {
     // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
     // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
     // to this width and a drafter's up to its own. 0 leaves it to the Engine:
-    // Qwen3.8-Flash-Next uses 31 on a single sequence with exact wide verification
+    // Qwen3.8-Flash-Next uses 31 where verifications of up to 64 columns are exact
     // (up to 63 when explicitly requested, for sustained copies from the prompt).
     // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
     // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.

@@ -1280,9 +1280,9 @@ the published Flash-Next and Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
 earlier in its sequence proposes what followed them then, up to its own width
-(`--lookup-draft-tokens`: by default 31 at `--max-concurrency 1` on one device with
-device-resident GGUF experts, where a verification of any width keeps the text of decoding without
-drafts, and 7 elsewhere; at most 63 there and 15 elsewhere, see
+(`--lookup-draft-tokens`: by default 31 on one device with device-resident GGUF experts, where a
+verification of up to 64 columns keeps the text of decoding without drafts, and 7 elsewhere; at
+most 63 there and 15 elsewhere, see
 [Context lookup](qwen4-35b-a3b.md#context-lookup))
 whatever the MTP round drafts (`--draft-tokens`, or with
 `--adaptive-mtp` the width the controller chose), in place of the MTP block's drafts; the MTP block drafts the other requests of the round, and none when every
@@ -1319,12 +1319,16 @@ against 154 of 400, so it ran 2.5% slower on rounds that were 8% shorter.
 
 #### MTP with several requests
 
-With device-resident experts, an MTP verification of several requests uses at most eight
-columns in total. Each request needs one column for its last token. Two requests can draft
-up to three tokens each, three or four can draft one each, and five or more take plain
-steps. This keeps verification on the same vector arithmetic as a decode step. The limit
-also applies when one of the requests copies from its context. A lone request keeps its
-configured width. The limit does not apply to DFlash2 or DSpine.
+With device-resident experts, an MTP verification keeps the vector arithmetic of a decode step, so
+that a request's text does not depend on the others. Two requests draft up to three tokens each and
+three or four one each, eight columns in total. Five to 32 draft one token each where GGUF
+experts on one device verify up to 64 columns with a decode step's bits, and decode in plain steps
+elsewhere. A lone request keeps its configured width. The limit does not apply to DFlash2 or DSpine.
+
+There, requests that cannot draft (a step of a structured answer, the end of a reasoning block) also
+share the pass of those that do, and a request that has copied at least 48 tokens from its context
+verifies up to 31 more of them, as many as the round's 64 columns allow
+([Context lookup](qwen4-35b-a3b.md#context-lookup)).
 
 A round of several requests verifies their anchors and drafts in one pass. With host experts and a
 CPU share, the CPU computes missing experts of a pass of up to eight tokens, and of a pass of up to

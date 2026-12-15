@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -99,12 +100,21 @@ std::vector<std::int32_t> selected_slots(std::int32_t rows) {
 }
 
 // physical_width > width packs a round's records at its own width inside blocks planned for the
-// wider one, as a decode frame shared by two draft windows does.
+// wider one, as a decode frame shared by two draft windows does. With `widths` each row records a
+// width of its own, its columns after the row before it, and `width` is the widest.
 int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
              const std::vector<std::int32_t>& commits, std::uint32_t seed,
              bool distinct_destination = false, std::int32_t physical_width = 0,
-             DType state_dtype = DType::FP32) {
+             DType state_dtype = DType::FP32, const std::vector<std::int32_t>& widths = {}) {
     if (physical_width == 0) { physical_width = width; }
+    const auto row_width = [&](std::int32_t row) {
+        return widths.empty() ? width : widths[static_cast<std::size_t>(row)];
+    };
+    const auto row_first = [&](std::int32_t row) {
+        std::int32_t first = 0;
+        for (std::int32_t before = 0; before < row; ++before) { first += row_width(before); }
+        return first;
+    };
     const std::vector<std::int32_t> source_slots = selected_slots(rows);
     std::vector<std::int32_t> destination_slots  = source_slots;
     if (distinct_destination) { destination_slots[0] = rows == 1 ? 1 : 3; }
@@ -143,8 +153,9 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
         for (std::int32_t row = 0; row < rows; ++row) {
             const std::int32_t commit = commits[static_cast<std::size_t>(row)];
             const std::int64_t record_column_base =
-                static_cast<std::int64_t>(layer) * kRecordCapacity * physical_width + row * width;
-            for (std::int32_t token = 0; token < (commit == 0 ? 0 : width); ++token) {
+                static_cast<std::int64_t>(layer) * kRecordCapacity * physical_width +
+                row_first(row);
+            for (std::int32_t token = 0; token < (commit == 0 ? 0 : row_width(row)); ++token) {
                 const std::int64_t column = record_column_base + token;
                 for (std::int32_t channel = 0; channel < profile.conv_channels; ++channel) {
                     conv_records[static_cast<std::size_t>(column) * profile.conv_channels +
@@ -245,7 +256,7 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             if (commit > 0) {
                 const std::int64_t record_column_base =
                     static_cast<std::int64_t>(layer) * kRecordCapacity * physical_width +
-                    row * width;
+                    row_first(row);
                 for (std::int32_t channel = 0; channel < profile.conv_channels; ++channel) {
                     const auto record_value = [&](std::int32_t token) {
                         return conv_records[static_cast<std::size_t>((record_column_base + token) *
@@ -298,8 +309,9 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     WorkspaceArena reference_workspace(256);
 
     for (std::int32_t layer = 0; layer < profile.layers; ++layer) {
-        const GdnReplayRecordLayer layer_records = records.layer(layer, rows, width);
         for (std::int32_t row = 0; row < rows; ++row) {
+            const GdnReplayRecordLayer row_records =
+                records.columns(layer, row_first(row), row_width(row));
             const auto initial_recurrent = stored_state(
                 initial_recurrent_values(recurrent_slot_elements, seed, layer, row), state_dtype);
             const Tensor actual_initial = state_pool.recurrent_slot(
@@ -326,8 +338,9 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             std::vector<float> g_host(static_cast<std::size_t>(profile.value_heads) * width);
             std::vector<float> beta_host(static_cast<std::size_t>(profile.value_heads) * width);
             const std::int64_t record_column_base =
-                static_cast<std::int64_t>(layer) * kRecordCapacity * physical_width + row * width;
-            for (std::int32_t token = 0; token < width; ++token) {
+                static_cast<std::int64_t>(layer) * kRecordCapacity * physical_width +
+                row_first(row);
+            for (std::int32_t token = 0; token < row_width(row); ++token) {
                 for (std::int32_t head = 0; head < profile.value_heads; ++head) {
                     const std::size_t source = static_cast<std::size_t>(
                         ((record_column_base + token) * profile.value_heads + head) * 2);
@@ -341,14 +354,12 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             beta_row.copy_from_host(beta_host.data(), beta_row.bytes);
             // Snapshot each transition of the same full W record block. Saving N must not
             // change the input width or regenerate any projection at N.
-            for (int token = 0; token < width; ++token) {
+            for (int token = 0; token < row_width(row); ++token) {
                 Tensor query = q_tensor.slice(2, token, 1).view({kStateDim, profile.qk_heads, 1});
-                Tensor key   = layer_records.key.slice(3, row, 1)
-                                 .slice(2, token, 1)
-                                 .view({kStateDim, profile.qk_heads, 1});
-                Tensor value = layer_records.value.slice(3, row, 1)
-                                   .slice(2, token, 1)
-                                   .view({kStateDim, profile.value_heads, 1});
+                Tensor key =
+                    row_records.key.slice(2, token, 1).view({kStateDim, profile.qk_heads, 1});
+                Tensor value =
+                    row_records.value.slice(2, token, 1).view({kStateDim, profile.value_heads, 1});
                 Tensor g_tensor(static_cast<float*>(g_row.p) + token * profile.value_heads,
                                 DType::FP32, {profile.value_heads, 1});
                 Tensor beta_tensor(static_cast<float*>(beta_row.p) + token * profile.value_heads,
@@ -374,19 +385,24 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             source_slots[static_cast<std::size_t>(row)],
             destination_slots[static_cast<std::size_t>(row)],
             commits[static_cast<std::size_t>(row)]};
+        if (!widths.empty()) {
+            fold_rows[static_cast<std::size_t>(row)].first_column = row_first(row);
+        }
     }
     const ops::GdnReplayFoldPlan fold_plan(records, state_pool.all_layers_view());
-    if (width > 16) {
-        const std::array invalid_rows{fold_rows[0], fold_rows[0]};
+    if (!widths.empty()) {
+        auto outside                  = fold_rows;
+        outside.back().first_column   = kRecordCapacity * physical_width - 1;
+        outside.back().commit_columns = 2;
         bool rejected = false;
         try {
-            fold_plan.execute(invalid_rows, width, nullptr);
+            fold_plan.execute(outside, width, nullptr);
         } catch (const std::invalid_argument& error) {
-            rejected = std::string_view(error.what()).find("active row count is out of range") !=
+            rejected = std::string_view(error.what()).find("leave the record block") !=
                        std::string_view::npos;
         }
         if (!rejected) {
-            std::cerr << "wide replay fold did not reject multiple active rows\n";
+            std::cerr << "replay fold did not reject columns past the record block\n";
             return 1;
         }
     }
@@ -852,6 +868,15 @@ int main(int argc, char** argv) {
     // that verifies every row at its anchor alone records one column a row.
     failures += run_case({48, 48, 10240}, 5, 3, {1, 3, 5}, 1826U, false, 9);
     failures += run_case({48, 48, 10240}, 1, 3, {1, 0, 1}, 1828U, false, 4);
+    // Rows of widths of their own, one after another: wider than the planned width, and several
+    // past 16 columns.
+    failures +=
+        run_case({30, 32, 8192}, 32, 4, {32, 9, 0, 7}, 1830U, true, 8, DType::FP32, {32, 16, 9, 7});
+    failures += run_case({30, 32, 8192}, 31, 2, {30, 31}, 1832U, false, 32, DType::FP32, {31, 31});
+    failures +=
+        run_case({48, 48, 10240}, 20, 3, {1, 20, 17}, 1834U, false, 8, DType::FP32, {2, 20, 18});
+    failures += run_case({30, 32, 8192}, 8, 8, {8, 1, 2, 3, 8, 5, 6, 7}, 1836U, true, 8,
+                         DType::FP32, {8, 8, 8, 8, 8, 8, 8, 8});
     for (const int commit : {0, 1, 4, 15, 16, 17, 30, 31, 32}) {
         failures += run_case({48, 48, 10240}, 32, 1, {commit}, 1925U + commit, true);
         failures += run_case({30, 32, 8192}, 32, 1, {commit}, 2025U + commit, true);
@@ -877,6 +902,10 @@ int main(int argc, char** argv) {
         run_case({48, 48, 10240}, 6, 8, {0, 1, 2, 3, 6, 4, 1, 5}, 1893U, true, 0, DType::FP16);
     failures += run_case({30, 32, 8192}, 32, 1, {31}, 1895U, true, 0, DType::FP16);
     failures += run_case({4, 24, 5120, 8}, 16, 2, {16, 7}, 1897U, false, 0, DType::FP16);
+    failures +=
+        run_case({30, 32, 8192}, 32, 4, {32, 9, 0, 7}, 1899U, true, 8, DType::FP16, {32, 16, 9, 7});
+    failures += run_case({30, 32, 8192}, 8, 8, {8, 1, 2, 3, 8, 5, 6, 7}, 1901U, true, 8,
+                         DType::FP16, {8, 8, 8, 8, 8, 8, 8, 8});
     failures += run_record_fold_rounds<16>();
     failures += run_record_fold_rounds<32>();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";
