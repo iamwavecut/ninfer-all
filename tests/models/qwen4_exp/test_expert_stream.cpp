@@ -19,6 +19,7 @@
 #include "core/file_read_error.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
+#include "core/vmm.h"
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_stream.h"
 
@@ -328,6 +329,50 @@ int run(int devices, bool direct, bool mirror) {
         const auto hits = half.stats().hits;
         check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 after growth");
         require(half.stats().hits - hits == 10, "grown slots are taken before residents'");
+        checked = &stream;
+        device.synchronize();
+    }
+    {
+        bool refused = false;
+        try {
+            ExpertStream small(device, paths, stream_layers(), std::vector<std::uint64_t>{9 * kOwn},
+                               true, reads);
+        } catch (const DeviceMemoryExhausted&) { refused = true; }
+        require(refused, "an automatic budget short of one call's experts is refused");
+    }
+    if (const std::uint64_t granule = vmm::granularity(device.rank(0).device)) {
+        // The shared pool of ten slots takes a granule, which holds every other expert of both
+        // layers, and gives it back: the experts in it leave, and later calls read them again.
+        ExpertStream elastic(device, paths, stream_layers(),
+                             std::vector<std::uint64_t>{10 * kShared + 4 * kOwn}, true, reads);
+        elastic.make_elastic();
+        require(elastic.elastic_bytes(0) == 0 && elastic.stats().slots == 14,
+                "an elastic pool starts with its own slots");
+        checked = &elastic;
+        check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 fills the fixed slots");
+        require(elastic.expand(0, granule - 1) == 0 && elastic.expand(0, 3 * granule) == granule,
+                "whole granules back, as many as the experts need");
+        require(elastic.elastic_bytes(0) == granule && elastic.stats().slots == 2 * kExperts + 4 &&
+                    elastic.pool_bytes(0) == granule + 10 * kShared + 4 * kOwn,
+                "a slot for every expert of the pool's layers");
+        for (int first = 0; first < kExperts; first += 10) {
+            std::vector<std::int32_t> ids;
+            for (int e = first; e < std::min(first + 10, kExperts); ++e) { ids.push_back(e); }
+            check(0, ids, "layer 0 in the elastic slots");
+            check(1, ids, "layer 1 in the elastic slots");
+        }
+        const auto hits = elastic.stats().hits;
+        check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "the first residents again");
+        require(elastic.stats().hits - hits == 10, "no expert left while the slots grew");
+        device.synchronize();
+        require(elastic.shrink(0, 1) == granule && elastic.stats().slots == 14,
+                "a granule leaves whole");
+        check(0, {4, 5, 6, 7, 8}, "layer 0 after the slots left");
+        check(1, {20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, "a full call after the slots left");
+        check(2, {0, 1, 2, 3}, "layer 2's own slots stay");
+        require(elastic.expand(0, granule) == granule, "the granule backs again");
+        check(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 0 in the slots backed again");
+        check(1, {20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, "layer 1 beside it");
         checked = &stream;
         device.synchronize();
     }

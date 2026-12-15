@@ -9,6 +9,10 @@
 // experts before CLOCK chooses a victim. Each device shares a pool sized for its widest
 // expert. A wider own_pool layer can have separate slots if the budget also covers the
 // widest call of the other layers.
+//
+// An elastic stream (make_elastic) takes its further slots from a growable region: the device
+// memory that the sequences' context has not reached holds experts (expand) and goes back to the
+// context as it grows (shrink).
 
 #include "core/device.h"
 #include "core/expert_disk.h"
@@ -54,9 +58,10 @@ struct ExpertStreamStats {
 class ExpertStream {
 public:
     // With `grows` (the automatic cache) the pools are laid out as `bytes_by_rank` lays them, but
-    // start at half of it, or at the widest call of their layers if that is more; grow() adds to
-    // them once startup is done. `disk`: a drive mirror whose copies the reads of odd stripes go
-    // to, and the direct path (core/expert_disk.h).
+    // start at half of it, or at the widest call of their layers if that is more; grow() or
+    // expand() adds to them once startup is done. A budget short of that call is
+    // DeviceMemoryExhausted. `disk`: a drive mirror whose copies the reads of odd stripes go to,
+    // and the direct path (core/expert_disk.h).
     ExpertStream(DeviceContext& device, const std::vector<std::filesystem::path>& files,
                  std::vector<ExpertStreamLayer> layers,
                  std::span<const std::uint64_t> bytes_by_rank, bool grows = false,
@@ -82,6 +87,18 @@ public:
     // budget sizes (not a layer's own slots, which hold its widest call), from `bytes_by_rank`,
     // taken before any slot that holds an expert. Returns the bytes each rank gave. At most once.
     std::vector<std::uint64_t> grow(std::span<const std::uint64_t> bytes_by_rank);
+    // Instead of grow: the pool of each rank that the budget sizes reserves addresses for every
+    // expert its slots lack, which expand backs and shrink unbacks in whole granules. Needs CUDA
+    // virtual memory management on every rank's device.
+    void make_elastic();
+    // The bytes of `rank`'s elastic slots backed now.
+    [[nodiscard]] std::uint64_t elastic_bytes(std::size_t rank) const;
+    // Between passes: up to `bytes` more of `rank`'s memory become empty slots. Returns the bytes
+    // backed.
+    std::uint64_t expand(std::size_t rank, std::uint64_t bytes);
+    // Between passes, once the rank's streams are done with the slots: at least `bytes` of its
+    // elastic slots leave with their experts, or all of them. Returns the bytes unbacked.
+    std::uint64_t shrink(std::size_t rank, std::uint64_t bytes);
     // The device memory the pools of `rank` hold.
     [[nodiscard]] std::uint64_t pool_bytes(std::size_t rank) const;
 

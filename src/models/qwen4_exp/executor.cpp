@@ -3864,15 +3864,15 @@ struct Executor::Impl {
 
     // ---- Context memory that grows -------------------------------------------------------------
 
-    // Beside GGUF host experts with an automatic cache, the device memory of the positions that no
-    // sequence has reached holds experts: the indexer's pooled keys, the KV the device keeps whole
-    // and a streamed layer's staging copy lie in growable regions. Startup backs them whole and
-    // plans everything beside them, so the cache's fixed slots and every buffer have the memory
-    // they need at the full context; grow_expert_cache then gives the cache what no sequence has
-    // reached, and it gives that back as the sequences grow (ensure_reach) and takes it again once
-    // they were reset (settle_reach).
+    // Beside GGUF host or disk experts with an automatic cache, the device memory of the positions
+    // that no sequence has reached holds experts: the indexer's pooled keys, the KV the device
+    // keeps whole and a streamed layer's staging copy lie in growable regions. Startup backs them
+    // whole and plans everything beside them, so the cache's fixed slots and every buffer have the
+    // memory they need at the full context; grow_expert_cache then gives the cache what no sequence
+    // has reached, and it gives that back as the sequences grow (ensure_reach) and takes it again
+    // once they were reset (settle_reach).
     [[nodiscard]] bool context_grows() const {
-        if (model.options().experts != ExpertResidency::Host || config.dense() ||
+        if (model.options().experts == ExpertResidency::Device || config.dense() ||
             options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) {
             return false;
         }
@@ -3897,7 +3897,7 @@ struct Executor::Impl {
 
     // Once every buffer is allocated: the growable ones, all backed whole.
     void plan_growth() {
-        if (!cache || !context_grows()) { return; }
+        if ((!cache && !stream) || !context_grows()) { return; }
         const auto add = [&](ElasticBuffer& buffer, std::size_t rank, std::uint64_t page_bytes,
                              std::int32_t slot, bool pool = false) {
             if (buffer.elastic()) { growing.push_back({&buffer, rank, page_bytes, slot, pool}); }
@@ -4086,7 +4086,7 @@ struct Executor::Impl {
                                                                  : 0;
         if (lacking == 0) { return true; }
         CUDA_CHECK(ninfer::wait_for_device());
-        return cache->shrink(rank, lacking) != 0;
+        return (cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking)) != 0;
     }
 
     // Before a pass over the positions below `end` of sequence `s`, between passes.
@@ -4137,7 +4137,7 @@ struct Executor::Impl {
 
     // Between passes, at the first narrow pass after a reset: the pages no sequence reaches leave
     // the device and the expert cache takes the memory, its new slots the most routed experts it
-    // lacks. At startup the profile fills them instead.
+    // lacks (the profile's at startup), a disk stream's the experts later calls read.
     void settle_reach(bool startup = false) {
         if (growing.empty() || !growth_started || !reach_stale) { return; }
         reach_stale = false;
@@ -4203,7 +4203,12 @@ struct Executor::Impl {
             }
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free > growth_margin) { (void)cache->expand(r, free - growth_margin, !startup); }
+            if (free <= growth_margin) { continue; }
+            if (cache) {
+                (void)cache->expand(r, free - growth_margin, !startup);
+            } else {
+                (void)stream->expand(r, free - growth_margin);
+            }
         }
         // A device that kept its pages keeps more than `reached` says.
         for (std::size_t s = 0; s < sequences.size(); ++s) {
@@ -10719,7 +10724,11 @@ struct Executor::Impl {
             added.assign(device.size(), 0);
             growth_margin  = keep;
             growth_started = true;
-            cache->make_elastic();
+            if (cache) {
+                cache->make_elastic();
+            } else {
+                stream->make_elastic();
+            }
             std::vector<std::uint64_t> state(device.size(), 0), stage(device.size(), 0);
             reach_stale = true;
             settle_reach(true);
@@ -10733,7 +10742,7 @@ struct Executor::Impl {
                 }
             }
             for (std::size_t r = 0; r < device.size(); ++r) {
-                added[r] = cache->elastic_bytes(r);
+                added[r] = cache ? cache->elastic_bytes(r) : stream->elastic_bytes(r);
                 memory.ranks[r].state_bytes -= state[r];
                 memory.ranks[r].workspace_bytes -= stage[r];
                 memory.state_bytes -= state[r];

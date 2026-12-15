@@ -5,6 +5,7 @@
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/file_read_error.h"
+#include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -184,8 +185,9 @@ struct Slot {
 };
 
 struct Pool {
-    // The slots from the first, then grow's after them.
+    // The slots from the first, then grow's or an elastic pool's after them.
     DeviceBuffer storage, grown;
+    GrowableRegion elastic;
     std::size_t rank = 0;
     bool own         = false; // a layer's own slots, sized to its widest call
     std::uint64_t slot_bytes = 0;
@@ -366,6 +368,13 @@ struct ExpertStream::Impl {
                 const std::uint64_t slot = slot_shape(members).first;
                 std::uint64_t widest     = 0;
                 for (const std::size_t i : members) { widest = std::max(widest, call_slots(i)); }
+                // Fewer slots would end the first prompt that routes to every expert of a layer.
+                if (grows && budget / slot < widest) {
+                    throw DeviceMemoryExhausted(
+                        "expert stream: the device memory left for disk experts holds " +
+                        std::to_string(budget / slot) + " of the " + std::to_string(widest) +
+                        " that one call can route to");
+                }
                 add_pool(rank, members, start(budget / slot, first, slot, widest));
                 continue;
             }
@@ -476,11 +485,94 @@ struct ExpertStream::Impl {
         return added;
     }
 
-    // Slot `s` of `pool`: its own block's, then grow's.
+    void make_elastic() {
+        if (grew) { throw std::logic_error("expert stream: the pools have grown already"); }
+        grew = true;
+        for (std::size_t p = 0; p < pools.size(); ++p) {
+            Pool& pool = pools[p];
+            if (pool.own || pool.slots.empty()) { continue; }
+            std::size_t experts = 0;
+            for (const Layer& layer : layers) {
+                if (layer.pool == p) { experts += layer.slot_of.size(); }
+            }
+            if (experts <= pool.slots.size()) { continue; }
+            RankBinding bind(device, pool.rank);
+            pool.elastic = GrowableRegion((experts - pool.slots.size()) * pool.slot_bytes,
+                                          {.device = device.rank(pool.rank).device});
+        }
+    }
+
+    // `pool` holds the slots that lie whole in the backed granules of its region, which always are
+    // its first ones.
+    void count_elastic(Pool& pool) {
+        const std::size_t fixed = pool.storage.bytes / pool.slot_bytes;
+        std::size_t experts     = 0;
+        for (const Layer& layer : layers) {
+            if (&pools[layer.pool] == &pool) { experts += layer.slot_of.size(); }
+        }
+        const std::size_t count = std::min<std::size_t>(
+            fixed + pool.elastic.mapped_bytes() / pool.slot_bytes, std::max(experts, fixed));
+        stats.slots += static_cast<std::uint32_t>(count);
+        stats.slots -= static_cast<std::uint32_t>(pool.slots.size());
+        pool.slots.resize(count);
+    }
+
+    std::uint64_t expand(std::size_t rank, std::uint64_t bytes) {
+        std::uint64_t added = 0;
+        for (Pool& pool : pools) {
+            if (pool.rank != rank || !pool.elastic) { continue; }
+            const std::uint64_t granule = pool.elastic.granule();
+            const std::uint64_t backed  = pool.elastic.mapped_bytes();
+            std::uint64_t more = std::min<std::uint64_t>((bytes - added) / granule * granule,
+                                                         pool.elastic.bytes() - backed);
+            RankBinding bind(device, rank);
+            // Another process may have taken the memory since the caller read what is free.
+            while (more != 0 && !pool.elastic.map(backed, more)) {
+                more = more / 2 / granule * granule;
+            }
+            if (more == 0) { continue; }
+            // Copies write the matrices only: each slot's tail stays zero.
+            CUDA_CHECK(ninfer::fill_and_wait(static_cast<std::byte*>(pool.elastic.data()) + backed,
+                                             0, more));
+            count_elastic(pool);
+            added += more;
+        }
+        return added;
+    }
+
+    std::uint64_t shrink(std::size_t rank, std::uint64_t bytes) {
+        std::uint64_t freed = 0;
+        for (Pool& pool : pools) {
+            if (pool.rank != rank || !pool.elastic || freed >= bytes) { continue; }
+            const std::uint64_t granule = pool.elastic.granule();
+            const std::uint64_t backed  = pool.elastic.mapped_bytes();
+            const std::uint64_t less =
+                std::min<std::uint64_t>((bytes - freed + granule - 1) / granule * granule, backed);
+            if (less == 0) { continue; }
+            const std::size_t count =
+                pool.storage.bytes / pool.slot_bytes + (backed - less) / pool.slot_bytes;
+            for (std::size_t s = count; s < pool.slots.size(); ++s) {
+                pool.unlink(static_cast<std::int32_t>(s));
+                const Slot& slot = pool.slots[s];
+                if (slot.expert >= 0) { layers[slot.layer].slot_of[slot.expert] = -1; }
+            }
+            pool.filled = std::min(pool.filled, count);
+            pool.hand   = pool.hand < count ? pool.hand : 0;
+            pool.retired.clear();
+            RankBinding bind(device, rank);
+            pool.elastic.unmap(backed - less, less);
+            count_elastic(pool);
+            freed += less;
+        }
+        return freed;
+    }
+
+    // Slot `s` of `pool`: its own block's, then grow's or the region's.
     static std::byte* slot_base(const Pool& pool, std::size_t s) {
         const std::size_t first = pool.storage.bytes / pool.slot_bytes;
-        return s < first ? static_cast<std::byte*>(pool.storage.p) + s * pool.slot_bytes
-                         : static_cast<std::byte*>(pool.grown.p) + (s - first) * pool.slot_bytes;
+        if (s < first) { return static_cast<std::byte*>(pool.storage.p) + s * pool.slot_bytes; }
+        auto* further = static_cast<std::byte*>(pool.elastic ? pool.elastic.data() : pool.grown.p);
+        return further + (s - first) * pool.slot_bytes;
     }
 
     ~Impl() {
@@ -869,15 +961,38 @@ ExpertStream::Ranges ExpertStream::storage(std::size_t layer) const {
         const auto begin = reinterpret_cast<std::uintptr_t>(block.p);
         return std::pair<std::uintptr_t, std::uintptr_t>{begin, begin + block.bytes};
     };
-    return {range(pool.storage), range(pool.grown)};
+    auto further = range(pool.grown);
+    if (pool.elastic) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(pool.elastic.data());
+        further          = {begin, begin + pool.elastic.mapped_bytes()};
+    }
+    return {range(pool.storage), further};
 }
 
 std::vector<std::uint64_t> ExpertStream::grow(std::span<const std::uint64_t> bytes_by_rank) {
     return impl_->grow(bytes_by_rank);
 }
 
-std::uint64_t ExpertStream::pool_bytes(std::size_t rank) const {
+void ExpertStream::make_elastic() { impl_->make_elastic(); }
+
+std::uint64_t ExpertStream::elastic_bytes(std::size_t rank) const {
     std::uint64_t bytes = 0;
+    for (const auto& pool : impl_->pools) {
+        if (pool.rank == rank) { bytes += pool.elastic.mapped_bytes(); }
+    }
+    return bytes;
+}
+
+std::uint64_t ExpertStream::expand(std::size_t rank, std::uint64_t bytes) {
+    return impl_->expand(rank, bytes);
+}
+
+std::uint64_t ExpertStream::shrink(std::size_t rank, std::uint64_t bytes) {
+    return impl_->shrink(rank, bytes);
+}
+
+std::uint64_t ExpertStream::pool_bytes(std::size_t rank) const {
+    std::uint64_t bytes = elastic_bytes(rank);
     for (const auto& pool : impl_->pools) {
         if (pool.rank == rank) { bytes += pool.storage.bytes + pool.grown.bytes; }
     }
