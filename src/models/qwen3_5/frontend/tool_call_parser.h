@@ -108,9 +108,15 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
     std::string_view name, std::span<const std::pair<std::string_view, std::string_view>> arguments,
     const ToolCallOutputContract& contract, ToolCallParseDiagnostics& diagnostics);
 
+// The tool whose call the prompt opened; std::invalid_argument when the contract does not declare
+// it.
+[[nodiscard]] const ToolCallOutputContract::Tool&
+forced_tool(const ToolCallOutputContract& contract);
+
 // Native Qwen tool-call envelope for a structured final-response request. A strict tool's
 // arguments follow its parameters' JSON Schema; another's remain non-strict values, with each
-// declared parameter emitted at most once in declaration order.
+// declared parameter emitted at most once in declaration order. When the prompt opened a forced
+// call, the format is the rest of that call and any further calls.
 [[nodiscard]] std::string structured_tool_call_format(const ToolCallOutputContract& contract);
 
 [[nodiscard]] bool has_strict_tools(const ToolCallOutputContract& contract) noexcept;

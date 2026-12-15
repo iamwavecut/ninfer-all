@@ -834,6 +834,22 @@ void test_prompt_and_output() {
                    !admits(*grammar, "", 'x'),
                "structured output beside tools admits the JSON and a calls block");
     }
+    {
+        // Beside a forced call the response format does not apply: the turn is the opened block.
+        auto input                     = user_prompt("Weather in Paris?");
+        input.options.enable_thinking  = false;
+        input.options.forced_tool_name = "get_weather";
+        input.options.tool_jsons.push_back(tool);
+        const auto session = frontend.make_output_session(
+            frontend.prepare(std::move(input)), {}, {}, {},
+            ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+        const auto grammar = session.grammar_state();
+        expect(grammar != nullptr && admits(*grammar, "", '<') && !admits(*grammar, "", '{') &&
+                   admits(*grammar, city, 't') &&
+                   admits(*grammar,
+                          city + "true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n", '<'),
+               "a forced call beside a response format starts in its parameters");
+    }
 }
 
 std::vector<std::uint8_t> synthetic_image(int width, int height) {
