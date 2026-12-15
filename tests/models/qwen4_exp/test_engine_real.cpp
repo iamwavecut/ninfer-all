@@ -1131,11 +1131,12 @@ void layer_slice_test(const char* artifact) {
     std::cout << "LAYER_SLICE_DONE failures=" << failures << '\n';
 }
 
-// Host experts with an automatic cache: the memory of the positions no request has reached holds
-// experts and goes back as requests grow. Short, long and short again, then both at once, give the
-// tokens of a cache of fixed size, whatever either holds.
+// Host and disk experts with an automatic cache: the memory of the positions no request has reached
+// holds experts and goes back as requests grow. Short, long and short again, then both at once,
+// give the tokens of a cache of fixed size, whatever either holds.
 void elastic_test(const char* artifact) {
-    const auto run = [&](bool automatic, std::uint32_t concurrency, bool shared) {
+    const auto run = [&](ninfer::ExpertResidency experts, bool automatic, std::uint32_t concurrency,
+                         bool shared) {
         auto o            = options(artifact, 4);
         o.devices         = {0};
         o.max_context     = 49152;
@@ -1144,14 +1145,15 @@ void elastic_test(const char* artifact) {
             shared ? ninfer::KvCapacityPolicy::explicit_capacity(65536)
                    : ninfer::KvCapacityPolicy::explicit_capacity(o.max_context * concurrency);
         o.context_cache.enabled = true;
-        o.expert_residency      = ninfer::ExpertResidency::Host;
+        o.expert_residency      = experts;
         if (!automatic) { o.expert_cache_bytes = std::uint64_t{2} << 30; }
         o.diagnostic_observer.callback = [](const ninfer::Diagnostic& event) {
             std::cerr << event.message << '\n';
         };
         ninfer::Engine engine(o);
-        std::cout << "ELASTIC automatic=" << automatic << " concurrency=" << concurrency
-                  << " shared=" << shared
+        const bool disk = experts == ninfer::ExpertResidency::Disk;
+        std::cout << "ELASTIC experts=" << (disk ? "disk" : "host") << " automatic=" << automatic
+                  << " concurrency=" << concurrency << " shared=" << shared
                   << " cache_mib=" << (engine.memory_summary().expert_cache_bytes >> 20)
                   << std::endl;
         std::vector<std::vector<ninfer::TokenId>> out;
@@ -1174,15 +1176,17 @@ void elastic_test(const char* artifact) {
         }
         return out;
     };
-    for (const auto& [concurrency, shared] :
-         {std::pair{1U, false}, std::pair{2U, false}, std::pair{2U, true}}) {
-        const auto fixed   = run(false, concurrency, shared);
-        const auto elastic = run(true, concurrency, shared);
-        for (std::size_t i = 0; i < fixed.size(); ++i) {
-            check(fixed[i] == elastic[i] && !fixed[i].empty(),
-                  "elastic context: concurrency " + std::to_string(concurrency) + " shared " +
-                      std::to_string(shared) + " request " + std::to_string(i) +
-                      " matches the fixed cache");
+    for (const auto experts : {ninfer::ExpertResidency::Host, ninfer::ExpertResidency::Disk}) {
+        for (const auto& [concurrency, shared] :
+             {std::pair{1U, false}, std::pair{2U, false}, std::pair{2U, true}}) {
+            const auto fixed   = run(experts, false, concurrency, shared);
+            const auto elastic = run(experts, true, concurrency, shared);
+            for (std::size_t i = 0; i < fixed.size(); ++i) {
+                check(fixed[i] == elastic[i] && !fixed[i].empty(),
+                      "elastic context: concurrency " + std::to_string(concurrency) + " shared " +
+                          std::to_string(shared) + " request " + std::to_string(i) +
+                          " matches the fixed cache");
+            }
         }
     }
     std::cout << "ELASTIC_DONE failures=" << failures << '\n';
