@@ -221,7 +221,7 @@ void test_hy4_grammars() {
         require(input.summary().starts_in_reasoning, "the prompt opens Hy4's reasoning");
         require(admits(*grammar, "a", close) && admits(*grammar, "a" + close, "{") &&
                     !admits(*grammar, "a" + close, "x") && !admits(*grammar, "a", end) &&
-                    !admits(*grammar, "a</think>", end),
+                    !admits(*grammar, "a", "</think>"),
                 "a response format follows </think:opensource>");
         (void)session.preview_model(tokens_of("plan" + close + "{\"a\":1}" + end), 256,
                                     ninfer::FinishReason::OutputLimit);

@@ -2134,6 +2134,13 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         text::StructuredOutputEnvelope envelope;
         if (prompt.data_->starts_in_reasoning) {
             envelope.reasoning_close = impl_->hy4 ? fi::kHy4ThinkClose : kThinkClose;
+            if (impl_->hy4) {
+                // OutputSession reads a plain `</think>` as a close too.
+                envelope.reasoning_format =
+                    Json{{"type", "any_text"},
+                         {"excludes", Json::array({fi::kHy4ThinkClose, kThinkClose})}}
+                        .dump();
+            }
         }
         if (impl_->inkling) {
             // Inkling writes its blocks' headers and any thinking blocks before a text block's
