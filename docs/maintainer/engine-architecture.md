@@ -766,7 +766,9 @@ still belongs to the matcher. Requests without a format are unchanged.
 The model frontend supplies its reasoning-close delimiter and native tool envelope. The text layer
 composes these with the final JSON grammar into one matcher. Thus a candidate token, or a speculative
 block, may cross from reasoning into tool calls or final JSON without an out-of-band phase switch.
-The first reasoning-close delimiter ends unrestricted reasoning. The model's tool grammar uses
+The first reasoning-close delimiter ends unrestricted reasoning. With strict tools and no final
+format, Qwen's call opener ends it too, in the matcher and in OutputSession at the same byte, so
+neither a call nor the end of the turn depends on a close marker the model left out. The model's tool grammar uses
 declared names and optional non-strict parameters in prompt declaration order. OutputSession also previews and
 commits forced thinking-control tokens through the matcher; the injected closure cannot leave the
 grammar in the reasoning phase. Framing and grammar state have identical rollback/commit ownership.

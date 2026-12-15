@@ -142,7 +142,8 @@ private:
                   std::shared_ptr<const frontend::InklingMarkers> inkling   = {},
                   std::shared_ptr<const text::BadWordsFilter> bad_words     = {},
                   std::optional<TokenId> compact_close                      = {},
-                  std::shared_ptr<const frontend::Hy4Markers> hy4           = {});
+                  std::shared_ptr<const frontend::Hy4Markers> hy4           = {},
+                  bool call_closes_reasoning                                = false);
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<BadWords> bad_words_;
 

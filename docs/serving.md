@@ -1471,6 +1471,8 @@ closed, when the turn published any content, when it ended at the output limit, 
 a stop string or a cancellation, or when prose, a quoted marker or a cut call follows the last
 call; the recovery pass for broken calls does not apply to thinking. Under strict tools the grammar
 admits the stop token only after the thinking closes, so a constrained turn never ends inside it.
+Instead, a `<tool_call>` the model writes while its thinking is open ends the thinking there: the
+call is constrained like any other, and only further calls or the end of the turn can follow it.
 Gemma 4's, Flint's, DeepSeek-V4.1's and Inkling 2's tool calls are read by their own decoders and are not
 recovered from their reasoning. Instead, when the request declares tools, a call that Gemma 4, Flint
 or Inkling 2 opens while its reasoning is still open ends the reasoning there, as the close marker
@@ -1528,7 +1530,8 @@ followed by a space, punctuation or other text on the same line, stays reasoning
 the thinking is not published as the answer. A marker at the end of a decode round waits for the
 next byte; the token that confirms it is not counted as thinking, and a stop token right after it
 ends the thinking there. Under a grammar (`response_format`, strict tools) the reasoning cannot
-contain the marker, so its first `</think>` is the close whatever follows it. A chat template that
+contain the marker, so its first `</think>` is the close whatever follows it, and under strict tools
+with Qwen's call syntax a `<tool_call>` closes it too. A chat template that
 writes the answer right after `</think>` ([Qwen4-35B-A3B's](qwen4-35b-a3b.md#chat-template))
 makes the model's `</think>` token the close whatever follows it, as DeepSeek-V4.1's is; the same
 text spelled by other tokens stays reasoning.
