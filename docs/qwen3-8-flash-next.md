@@ -891,6 +891,20 @@ tok/s instead of 2.52k, the same tokens
 memory goes to the expert cache, spans cost 3.7% of the prompt speed at 1,048,098 tokens and gained
 no decode speed, so they stay off there.
 
+Up to 6,144 blocks (24,576 positions), one block of threads selects a query's 512 from its whole row
+of scores in three to five reads. A longer row is cut into parts of 4,096 blocks. A sample of the row
+gives a score that a little more than 512 blocks are expected to reach, each part keeps the blocks
+that reach it in one read, and one block of threads selects the 512 among those. Where the parts keep
+fewer than 512 or more than 4,096 blocks, the query is selected from its whole row, so every query
+gets the same blocks in the same order either way. A prompt call's launches end at the blocks that its
+last query sees. On an RTX 3090 the selection of 1,024 queries over 250,000 blocks took 1.92 ms
+where whole rows took 6.81 ms, and that of one query 23 µs where 4,096-block parts without the sample
+took 97 µs; scores made to mislead the sample took up to five times the whole rows' time. On an RTX
+4090 (450 W; UD-IQ4_XS, INT8 KV, device experts, MTP with up to four drafts) a 791,014-token prompt
+ran at 4,674 tok/s instead of 4,321 and the answer after it at 256.5 tok/s instead of 243.8; prompts
+of 28,647 and 208,038 tokens at contexts from 49,152 to 1,048,576 ran within 1.3% of the whole rows'
+speed, with the same answers.
+
 #### Selective KV staging
 
 A short append can load just the 64-position pages that contain a selected four-position

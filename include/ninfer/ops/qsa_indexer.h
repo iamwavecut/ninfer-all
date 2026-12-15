@@ -87,21 +87,25 @@ struct QsaTailAdvance {
 void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor& first_position,
                          std::int32_t tokens, const Tensor* kept, cudaStream_t stream);
 
-// The workspace of any qsa_indexer_select call of at most `tokens` queries over `capacity` blocks
-// with the same `key_bytes`.
+// The workspace of a qsa_indexer_select call of at most `tokens` queries over at most `capacity`
+// blocks: the whole call's, or, where that takes more than a nonzero `span_bytes`, that of spans of
+// a multiple of 256 queries within it (at least 256).
 [[nodiscard]] std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens,
                                                              std::int32_t capacity,
-                                                             std::size_t key_bytes = 0);
+                                                             std::size_t span_bytes = 0);
 
 // Writes each query's selected blocks in increasing order into `selected` I32 [512, tokens] and
-// their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. Each
-// query's block scores take four bytes a block of the workspace; a call whose scores would take
-// more than a nonzero `key_bytes` scores its queries in spans of a multiple of 256 (at least 256,
-// except the remainder). The spans keep the whole call's scoring route and exact selections.
+// their number into `counts` I32 [tokens]. Run after qsa_indexer_append for the same tokens. The
+// launches cover the first `blocks` blocks of `pooled` (0: all of them, which a call that a graph
+// replays at later positions needs), no fewer than the last query sees; they score as launches over
+// all of `pooled` do, so `blocks` changes no selection. Each query's block scores take four bytes a
+// block of the workspace; a call that would take more than a nonzero `span_bytes` of it runs its
+// queries in the spans above, which keep the whole call's scoring route and exact selections: with
+// the workspace of `pooled`'s capacity as `span_bytes`, a call over fewer blocks stays within it.
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
-                        const std::int32_t* pages = nullptr);
+                        Tensor& counts, cudaStream_t stream, std::size_t span_bytes = 0,
+                        const std::int32_t* pages = nullptr, std::int32_t blocks = 0);
 
 } // namespace ninfer::ops
