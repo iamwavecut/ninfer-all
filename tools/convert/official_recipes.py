@@ -311,6 +311,21 @@ def qwen3_8_flash_next_nvfp4_hc8(model, recipe, sources):
                           source=_q8_0_source(parameter))
 
 
+def qwen3_8_flash_next_nvfp4_hc12(model, recipe, sources):
+    """qwen3_8_flash_next_nvfp4 with the hyper-connection matrices' BF16 words in 12 bits each, bit
+    for bit. One whose blocks have no such form keeps its BF16 words."""
+    from .coded_bf16 import coded_bf16_source, coded_format
+    from .methods import import_encoded
+
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if not _hyper_connection_matrix(name, parameter):
+            continue
+        if source := coded_bf16_source(parameter.source):
+            recipe.assign(name, format=coded_format(parameter.shape[1]).name,
+                          method=import_encoded, source=source)
+
+
 def _hyper_connection_matrix(name, parameter):
     """Whether `name` is a matrix of a hyper-connection or of the final mixer."""
     if not name.startswith(("text/", "mtp/")) or not parameter.projection:
@@ -624,6 +639,7 @@ RECIPES = {
     "qwen3_8_flash_next_q8": qwen3_8_flash_next_q8,
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
     "qwen3_8_flash_next_nvfp4_hc8": qwen3_8_flash_next_nvfp4_hc8,
+    "qwen3_8_flash_next_nvfp4_hc12": qwen3_8_flash_next_nvfp4_hc12,
     "qwen4_dense": qwen4_dense,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,

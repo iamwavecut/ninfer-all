@@ -385,12 +385,24 @@ struct HcPlan {
     }
 };
 
-// A hyper-connection matrix as stored: ggml Q8_0 blocks, or BF16 words.
-ops::HyperConnectionMatrix hc_matrix(const Model& model, WeightId id,
+// The 12-bit blocks the hyper-connection kernels read at a hidden width.
+constexpr QType hc_coded_format(std::int64_t hidden) {
+    return hidden == 2048 ? QType::BF16_C12_G256 : QType::BF16_C12_G320;
+}
+
+// A hyper-connection matrix as stored: ggml Q8_0 blocks, BF16 words or their 12-bit blocks.
+ops::HyperConnectionMatrix hc_matrix(const Model& model, const TextConfig& c, WeightId id,
                                      std::initializer_list<std::int32_t> shape) {
     const Weight w = native_weight(model.weight(id).view);
     if (w.qtype == QType::GGUF_Q8_0) {
         return {w.qdata, ops::HyperConnectionMatrix::Format::Q8_0};
+    }
+    if (coded_bf16_block_shape(w.qtype).elements != 0) {
+        if (w.qtype != hc_coded_format(c.hidden_size)) {
+            throw std::invalid_argument("a 12-bit hyper-connection matrix has blocks of another "
+                                        "hidden width");
+        }
+        return {w.qdata, ops::HyperConnectionMatrix::Format::BF16_C12};
     }
     return {direct(model, id, shape).data, ops::HyperConnectionMatrix::Format::BF16};
 }
@@ -401,14 +413,14 @@ HcPlan make_hc(const Model& model, const HyperConnectionWeights& w, const TextCo
     HcPlan out;
     out.norm        = direct(model, w.norm, {width}, c.fp32_direct ? DType::FP32 : DType::BF16);
     out.unit_offset = c.norm_unit_offset;
-    out.down = hc_matrix(model, w.down, {width, low});
-    out.up   = hc_matrix(model, w.up, {low, width});
+    out.down        = hc_matrix(model, c, w.down, {width, low});
+    out.up          = hc_matrix(model, c, w.up, {low, width});
     if (w.inject) {
-        out.inject = hc_matrix(model, *w.inject, {width, static_cast<std::int32_t>(c.hc_count)});
+        out.inject = hc_matrix(model, c, *w.inject, {width, static_cast<std::int32_t>(c.hc_count)});
     }
     if (w.prefill_inject) {
         out.prefill_inject =
-            hc_matrix(model, *w.prefill_inject, {width, static_cast<std::int32_t>(c.hc_count)});
+            hc_matrix(model, c, *w.prefill_inject, {width, static_cast<std::int32_t>(c.hc_count)});
     }
     return out;
 }
@@ -8224,8 +8236,16 @@ struct Executor::Impl {
         const std::int64_t hc_elements =
             std::int64_t(config.hc_count) * config.hidden_size * config.hc_lowrank;
         const auto add_hc = [&](const ops::HyperConnectionMatrix& m) {
-            add(m.data, m.format == ops::HyperConnectionMatrix::Format::Q8_0 ? hc_elements / 32 * 34
-                                                                              : hc_elements * 2);
+            switch (m.format) {
+            case ops::HyperConnectionMatrix::Format::BF16:
+                return add(m.data, hc_elements * 2);
+            case ops::HyperConnectionMatrix::Format::Q8_0:
+                return add(m.data, hc_elements / 32 * 34);
+            case ops::HyperConnectionMatrix::Format::BF16_C12: {
+                const auto block = coded_bf16_block_shape(hc_coded_format(config.hidden_size));
+                return add(m.data, hc_elements / block.elements * block.bytes);
+            }
+            }
         };
         const auto add_table = [&](const ExpertTable& table) {
             const auto& entries =

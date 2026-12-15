@@ -328,7 +328,8 @@ stored: the expert kernels take BF16 activations or choose their scales from eac
 ([Running](#running)). `qwen3_8_flash_next_nvfp4_hc8` writes the same model with the
 hyper-connection matrices as Q8_0 rows (HC8), as the GGUF conversions hold them: a token then reads
 half the bytes of those matrices, at the cost of their rounding
-([measurements](#an-nvfp4-checkpoint)).
+([measurements](#an-nvfp4-checkpoint)). `qwen3_8_flash_next_nvfp4_hc12` keeps the checkpoint's BF16
+words and stores them in [12 bits each](#hyper-connection-matrices-in-12-bits-a-word).
 
 `--source ngram=` names the table whose digest the model records. It is a table GGUF of the stock
 model (BF16, Q8_0 or IQ4_NL rows), or the checkpoint, whose own table is ModelOpt's FP8 rounding of the
@@ -1119,6 +1120,34 @@ and on disk alike.
   products from two to eight columns made automatic drafting 3.1% slower, and loading the weights
   with the streaming cache hint (`ld.global.cs`) changed the speed by -0.8% to +1.2%; none of these
   is used. Every run wrote the tokens of the build before.
+
+### Hyper-connection matrices in 12 bits a word
+
+The words of a BF16 hyper-connection matrix fit in 12 bits each without a change, because the
+exponents within a block of 256 words span little
+([`bf16_c12_g256`](maintainer/tensor-formats.md#37-coded-bf16)): the 250 matrices take 509 MiB
+instead of 672, and every token reads most of them. The form is an option of NVFP4 checkpoints
+(`qwen3_8_flash_next_nvfp4_hc12`) and of any artifact with BF16 matrices:
+
+```bash
+python3.11 scripts/pods/requantize_hc.py INPUT.ninfer OUTPUT.ninfer --format bf16_c12
+```
+
+The published artifacts do not use it; those converted from a GGUF hold Q8_0 matrices already.
+The NVFP4 Abliterated model on an RTX PRO 4500 Blackwell (200 W), every expert on the card, INT8 KV,
+a context of 65,536, one request without drafts, two runs each, 2026-12-15:
+
+| Matrices | Size, MiB | Code | Story | Summary of 9 KB | Summary of 120 KB | Cross-entropy |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 | 672 | 209.6 | 210.4 | 209.8 | 206.0 | 1.441638 |
+| BF16 in 12 bits | 509 | 214.9 | 215.1 | 213.4 | 209.1 | 1.441638 |
+| HC8 | 357 | 232.8 | 232.8 | 230.8 | 223.9 | 1.440625 |
+
+The speeds are decode tok/s; the cross-entropy is over 311,258 tokens of enwik8 in windows of 8,192.
+The narrow calls of decode steps add a row's FP32 products in another order than the BF16 kernels,
+so all four texts differ from theirs. Drafted speed follows the text: with automatic
+drafts of two tokens the four requests decoded at 324.2, 264.9, 322.7 and 334.9 tok/s in BF16 and
+at 341.5, 256.3, 269.2 and 316.0 in 12 bits, each with its own text.
 
 ### Expert kernels by width
 

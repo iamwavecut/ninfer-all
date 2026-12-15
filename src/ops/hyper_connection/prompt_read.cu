@@ -20,6 +20,7 @@
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/hyper_connection/coded_bf16.cuh"
 
 #include <cuda_fp16.h>
 
@@ -27,15 +28,19 @@
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kStreams = 4;
 
+using Format = HyperConnectionMatrix::Format;
+
 template <int Hidden>
 struct Shape {
     static constexpr int kRank    = Hidden / 8;
+    static constexpr int kCoded   = coded_bf16_block(kRank);
     static constexpr int kValues  = Hidden <= 4096 ? 4 : 8; // a thread's hidden values
     static constexpr int kThreads = Hidden / kValues;
     static constexpr int kWarps   = kThreads / 32;
@@ -69,41 +74,47 @@ __device__ __forceinline__ float four_over_warp(const float (&v)[4], int lane) {
     return s;
 }
 
-// A ggml Q8_0 block, a binary16 scale and 32 codes in 34 bytes, read whole into registers.
-struct Q8Block {
-    unsigned codes[8];
-    float d;
-};
-
 constexpr int kQ8Bytes = 34;
 
-__device__ __forceinline__ Q8Block load_q8(const unsigned char* at) {
-    const auto* words = reinterpret_cast<const unsigned short*>(at);
-    Q8Block out;
-    out.d = __half2float(__ushort_as_half(words[0]));
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        out.codes[i] = words[1 + 2 * i] | unsigned(words[2 + 2 * i]) << 16;
-    }
-    return out;
-}
+// A ggml Q8_0 block, a binary16 scale and 32 codes in 34 bytes, read whole into registers: run
+// `run` of 32 values of a matrix.
+struct Q8Run {
+    unsigned codes[8];
+    float d;
 
-__device__ __forceinline__ void store_q8(const Q8Block& block, void* at) {
-    auto* out = reinterpret_cast<__nv_bfloat162*>(at);
+    __device__ __forceinline__ static Q8Run load(const unsigned char* matrix, std::int64_t run) {
+        const auto* words = reinterpret_cast<const unsigned short*>(matrix + run * kQ8Bytes);
+        Q8Run out;
+        out.d = __half2float(__ushort_as_half(words[0]));
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        const unsigned pair = block.codes[i / 2] >> (i % 2 * 16);
-        out[i] = __floats2bfloat162_rn(block.d * static_cast<float>(static_cast<signed char>(pair)),
-                                       block.d *
-                                           static_cast<float>(static_cast<signed char>(pair >> 8)));
+        for (int i = 0; i < 8; ++i) {
+            out.codes[i] = words[1 + 2 * i] | unsigned(words[2 + 2 * i]) << 16;
+        }
+        return out;
     }
-}
+
+    // The values rounded to BF16.
+    __device__ __forceinline__ void store(void* at) const {
+        auto* out = reinterpret_cast<__nv_bfloat162*>(at);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const unsigned pair = codes[i / 2] >> (i % 2 * 16);
+            out[i] =
+                __floats2bfloat162_rn(d * static_cast<float>(static_cast<signed char>(pair)),
+                                      d * static_cast<float>(static_cast<signed char>(pair >> 8)));
+        }
+    }
+};
+
+// 32 consecutive values of a matrix whose blocks a kernel decodes into shared memory.
+template <int Hidden, Format F>
+using Run = std::conditional_t<F == Format::Q8_0, Q8Run, CodedRun<Shape<Hidden>::kCoded>>;
 
 // ------------------------------------------------------------------ the normalization
 
 constexpr int kNormTokens = 8;
 
-enum class Inject { None, Bf16, Q8 };
+enum class Inject { None, Bf16, Q8, Coded };
 
 template <int Hidden, bool Write, class Y, Inject Rows>
 __global__ void __launch_bounds__(Shape<Hidden>::kThreads)
@@ -140,6 +151,13 @@ __global__ void __launch_bounds__(Shape<Hidden>::kThreads)
                     w[r][4 * v + 1] = d * static_cast<float>(static_cast<signed char>(q01 >> 8));
                     w[r][4 * v + 2] = d * static_cast<float>(static_cast<signed char>(q23));
                     w[r][4 * v + 3] = d * static_cast<float>(static_cast<signed char>(q23 >> 8));
+                } else if constexpr (Rows == Inject::Coded) {
+                    constexpr std::int64_t kRowBytes =
+                        std::int64_t(kStreams) * Hidden / S::kCoded * kCodedBytes<S::kCoded>;
+                    float four[4];
+                    coded_four<S::kCoded>(inject + r * kRowBytes, at, four);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { w[r][4 * v + i] = four[i]; }
                 } else {
                     const auto* p = reinterpret_cast<const __nv_bfloat162*>(
                         reinterpret_cast<const __nv_bfloat16*>(inject) +
@@ -248,7 +266,7 @@ constexpr int kDownStride = kDownK * 2 + 16;
 constexpr int down_bytes(int tokens) { return (kDownRows + tokens) * kDownStride; }
 
 // The activations: warp pair w >> 1 takes 16 tokens, its two warps 16 rows each.
-template <int Hidden, bool Q8>
+template <int Hidden, Format F>
 __global__ void __launch_bounds__(256)
     hc_prompt_down_kernel(const void* __restrict__ down, const __nv_bfloat16* __restrict__ xn,
                           float* __restrict__ partial, int tokens) {
@@ -267,25 +285,24 @@ __global__ void __launch_bounds__(256)
         cp_async<16, Cache::cg>(cols + t * kDownStride + piece * 16,
                                 xn + std::int64_t(t0 + t) * kWidth + k0 + piece * 8);
     }
-    if constexpr (Q8) {
-        constexpr int kBlocks  = kDownK / 32;
+    if constexpr (F != Format::BF16) {
+        constexpr int kRuns    = kDownK / 32;
         const auto* const from = static_cast<const unsigned char*>(down);
-        // 256 blocks: one to four a thread.
-        Q8Block blocks[4];
+        // 256 runs of 32 values: one to four a thread.
+        Run<Hidden, F> runs[4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int p = threadIdx.x + n * threads;
-            if (p < kDownRows * kBlocks) {
-                blocks[n] = load_q8(from + (std::int64_t(r0 + p / kBlocks) * (kWidth / 32) +
-                                            k0 / 32 + p % kBlocks) *
-                                               kQ8Bytes);
+            if (p < kDownRows * kRuns) {
+                runs[n] = Run<Hidden, F>::load(from, std::int64_t(r0 + p / kRuns) * (kWidth / 32) +
+                                                         k0 / 32 + p % kRuns);
             }
         }
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int p = threadIdx.x + n * threads;
-            if (p < kDownRows * kBlocks) {
-                store_q8(blocks[n], rows + p / kBlocks * kDownStride + p % kBlocks * 64);
+            if (p < kDownRows * kRuns) {
+                runs[n].store(rows + p / kRuns * kDownStride + p % kRuns * 64);
             }
         }
     } else {
@@ -364,7 +381,7 @@ struct MixShared {
     static constexpr int kBytes     = kLow + 2 * kStage;
 };
 
-template <int Hidden, int Slice, bool Q8>
+template <int Hidden, int Slice, Format F>
 __global__ void __launch_bounds__(kMixThreads)
     hc_prompt_mix_kernel(const float* __restrict__ stack, const float* __restrict__ scales,
                          DirectWeight norm, float offset, const void* __restrict__ up,
@@ -383,25 +400,23 @@ __global__ void __launch_bounds__(kMixThreads)
     const int g = lane >> 2, tq = lane & 3;
     const int steps = (t1 - t0 + kMixTile - 1) / kMixTile * kSlices;
 
-    if constexpr (Q8) {
-        constexpr int kBlocks  = kRank / 32; // of a row
-        constexpr int kTurn    = kRank <= 320 ? kStreams * kMixHidden * kBlocks / kMixThreads : 5;
+    if constexpr (F != Format::BF16) {
+        constexpr int kRuns    = kRank / 32; // of a row, 32 values each
+        constexpr int kTurn    = kRank <= 320 ? kStreams * kMixHidden * kRuns / kMixThreads : 5;
         const auto* const rows = static_cast<const unsigned char*>(up);
-        for (int p = threadIdx.x; p < kStreams * kMixHidden * kBlocks; p += kTurn * kMixThreads) {
-            Q8Block blocks[kTurn];
+        for (int p = threadIdx.x; p < kStreams * kMixHidden * kRuns; p += kTurn * kMixThreads) {
+            Run<Hidden, F> runs[kTurn];
 #pragma unroll
             for (int n = 0; n < kTurn; ++n) {
-                const int row = (p + n * kMixThreads) / kBlocks;
-                blocks[n]     = load_q8(
-                    rows +
-                    (std::int64_t(row / kMixHidden * Hidden + d0 + row % kMixHidden) * kBlocks +
-                     (p + n * kMixThreads) % kBlocks) *
-                        kQ8Bytes);
+                const int row = (p + n * kMixThreads) / kRuns;
+                runs[n]       = Run<Hidden, F>::load(
+                    rows, std::int64_t(row / kMixHidden * Hidden + d0 + row % kMixHidden) * kRuns +
+                              (p + n * kMixThreads) % kRuns);
             }
 #pragma unroll
             for (int n = 0; n < kTurn; ++n) {
                 const int at = p + n * kMixThreads;
-                store_q8(blocks[n], up_rows + at / kBlocks * M::kUpStride + at % kBlocks * 64);
+                runs[n].store(up_rows + at / kRuns * M::kUpStride + at % kRuns * 64);
             }
         }
     } else {
@@ -514,21 +529,23 @@ __global__ void __launch_bounds__(kMixThreads)
 }
 
 template <int Hidden>
-void launch_norm(const PromptRead& read, const PromptWrite& write, const void* inject,
-                 bool inject_q8, __nv_bfloat16* normalized, float* parts, float* out,
-                 cudaStream_t stream) {
+void launch_norm(const PromptRead& read, const PromptWrite& write,
+                 const HyperConnectionMatrix& inject, __nv_bfloat16* normalized, float* parts,
+                 float* out, cudaStream_t stream) {
     const dim3 grid(kStreams, (read.tokens + kNormTokens - 1) / kNormTokens);
     const auto launch = [&]<bool Write, class Y, Inject Rows>() {
         hc_prompt_norm_kernel<Hidden, Write, Y, Rows><<<grid, Shape<Hidden>::kThreads, 0, stream>>>(
             read.stack, static_cast<const Y*>(write.y), write.previous, read.norm, read.eps,
-            read.unit_offset ? 1.0f : 0.0f, static_cast<const unsigned char*>(inject), read.tokens,
-            normalized, read.scales, parts);
+            read.unit_offset ? 1.0f : 0.0f, static_cast<const unsigned char*>(inject.data),
+            read.tokens, normalized, read.scales, parts);
     };
     const auto with_rows = [&]<bool Write, class Y>() {
-        if (inject == nullptr) {
+        if (inject.data == nullptr) {
             launch.template operator()<Write, Y, Inject::None>();
-        } else if (inject_q8) {
+        } else if (inject.format == Format::Q8_0) {
             launch.template operator()<Write, Y, Inject::Q8>();
+        } else if (inject.format == Format::BF16_C12) {
+            launch.template operator()<Write, Y, Inject::Coded>();
         } else {
             launch.template operator()<Write, Y, Inject::Bf16>();
         }
@@ -541,7 +558,7 @@ void launch_norm(const PromptRead& read, const PromptWrite& write, const void* i
         with_rows.template operator()<true, __nv_bfloat16>();
     }
     CUDA_CHECK(cudaGetLastError());
-    if (inject == nullptr) { return; }
+    if (inject.data == nullptr) { return; }
     const int count = kStreams * read.tokens;
     hc_prompt_inject_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
         reinterpret_cast<const float4*>(parts), out, count);
@@ -560,10 +577,10 @@ void allow_shared(int bytes) {
     });
 }
 
-template <int Hidden, bool Q8>
+template <int Hidden, Format F>
 void launch_down(const PromptRead& read, const void* down, const __nv_bfloat16* normalized,
                  float* partial, __nv_bfloat16* low, cudaStream_t stream) {
-    constexpr auto kKernel = hc_prompt_down_kernel<Hidden, Q8>;
+    constexpr auto kKernel = hc_prompt_down_kernel<Hidden, F>;
     allow_shared<kKernel>(down_bytes(kDownTile));
     constexpr int kRank = Shape<Hidden>::kRank, kParts = prompt_down_parts(Hidden);
     static_assert(kParts == kStreams * Hidden / kDownK && kParts % 4 == 0);
@@ -578,11 +595,11 @@ void launch_down(const PromptRead& read, const void* down, const __nv_bfloat16* 
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int Hidden, int Slice, bool Q8>
+template <int Hidden, int Slice, Format F>
 void launch_mix(const PromptRead& read, const void* up, const __nv_bfloat16* low,
                 __nv_bfloat16* mixed, cudaStream_t stream) {
     constexpr int kBytes  = MixShared<Hidden, Slice>::kBytes;
-    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, Q8>;
+    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, F>;
     allow_shared<kernel>(kBytes);
     kernel<<<dim3(Hidden / kMixHidden, (read.tokens + kMixSpan - 1) / kMixSpan), kMixThreads,
              kBytes, stream>>>(read.stack, read.scales, read.norm, read.unit_offset ? 1.0f : 0.0f,
@@ -590,29 +607,43 @@ void launch_mix(const PromptRead& read, const void* up, const __nv_bfloat16* low
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Calls `launch` with the matrix's format.
+template <class Launch>
+void with_format(const HyperConnectionMatrix& matrix, Launch&& launch) {
+    switch (matrix.format) {
+    case Format::BF16:
+        return launch.template operator()<Format::BF16>();
+    case Format::Q8_0:
+        return launch.template operator()<Format::Q8_0>();
+    case Format::BF16_C12:
+        return launch.template operator()<Format::BF16_C12>();
+    }
+}
+
 } // namespace
 
-void launch_prompt_norm(const PromptRead& read, const PromptWrite& write, const void* inject,
-                        bool inject_q8, __nv_bfloat16* normalized, float* parts, float* out,
-                        cudaStream_t stream) {
+void launch_prompt_norm(const PromptRead& read, const PromptWrite& write,
+                        const HyperConnectionMatrix& inject, __nv_bfloat16* normalized,
+                        float* parts, float* out, cudaStream_t stream) {
     switch (read.hidden) {
     case 2048:
-        return launch_norm<2048>(read, write, inject, inject_q8, normalized, parts, out, stream);
+        return launch_norm<2048>(read, write, inject, normalized, parts, out, stream);
     case 2560:
-        return launch_norm<2560>(read, write, inject, inject_q8, normalized, parts, out, stream);
+        return launch_norm<2560>(read, write, inject, normalized, parts, out, stream);
     case 5120:
-        return launch_norm<5120>(read, write, inject, inject_q8, normalized, parts, out, stream);
+        return launch_norm<5120>(read, write, inject, normalized, parts, out, stream);
     default:
         throw std::invalid_argument("hyper_connection: no prompt read of this hidden width");
     }
 }
 
-void launch_prompt_down(const PromptRead& read, const void* down, bool q8,
+void launch_prompt_down(const PromptRead& read, const HyperConnectionMatrix& down,
                         const __nv_bfloat16* normalized, float* partial, __nv_bfloat16* low,
                         cudaStream_t stream) {
     const auto launch = [&]<int Hidden>() {
-        return q8 ? launch_down<Hidden, true>(read, down, normalized, partial, low, stream)
-                  : launch_down<Hidden, false>(read, down, normalized, partial, low, stream);
+        with_format(down, [&]<Format F>() {
+            launch_down<Hidden, F>(read, down.data, normalized, partial, low, stream);
+        });
     };
     switch (read.hidden) {
     case 2048:
@@ -626,11 +657,12 @@ void launch_prompt_down(const PromptRead& read, const void* down, bool q8,
     }
 }
 
-void launch_prompt_mix(const PromptRead& read, const void* up, bool q8, const __nv_bfloat16* low,
-                       __nv_bfloat16* mixed, cudaStream_t stream) {
+void launch_prompt_mix(const PromptRead& read, const HyperConnectionMatrix& up,
+                       const __nv_bfloat16* low, __nv_bfloat16* mixed, cudaStream_t stream) {
     const auto launch = [&]<int Hidden, int Slice>() {
-        return q8 ? launch_mix<Hidden, Slice, true>(read, up, low, mixed, stream)
-                  : launch_mix<Hidden, Slice, false>(read, up, low, mixed, stream);
+        with_format(up, [&]<Format F>() {
+            launch_mix<Hidden, Slice, F>(read, up.data, low, mixed, stream);
+        });
     };
     switch (read.hidden) {
     case 2048:
