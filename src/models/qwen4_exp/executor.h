@@ -93,6 +93,15 @@ struct ExecutorOptions {
     // kImageBlockTokens positions, block after block, so later images of a state can share them
     // (--host-cache-sharing); false keeps each layer's together.
     bool image_blocks = false;
+    // Positions of sparse-attention KV that all sequences share; 0 gives
+    // each sequence max_context positions of its own. Otherwise each layer keeps one store of
+    // that many positions (in pages of 64, rounded down; at least max_context) in device memory
+    // or, for a streamed layer, in pinned host memory, with the indexer's pooled keys of the same
+    // pages on the device. Each sequence addresses the pages it holds through its page table
+    // (KvPages), holds none until reserve_context(), and reads a prefix another sequence
+    // computed from the same pages. The Engine sets it where every sequence's own max_context
+    // does not fit.
+    std::uint32_t context_capacity = 0;
     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
     // lives in pinned host memory, and the device keeps that many positions' blocks (at least
@@ -193,6 +202,9 @@ struct ExecutorMemory {
     bool streamed_kv            = false;
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
+    // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
+    // 0 without one.
+    std::uint32_t context_pages = 0;
     // A prompt span's tokens (0 without spans) and its planes' bytes, in workspace_bytes, with
     // those of its expert groups of up to span_group_tokens tokens (0 without groups).
     std::uint32_t span_tokens       = 0;
@@ -257,8 +269,24 @@ public:
     // tensor parallelism.
     [[nodiscard]] std::string tensor_parallel_routes() const;
 
-    // Empties the sequence: position zero, zero states, a fresh n-gram context.
+    // Empties the sequence: position zero, zero states, a fresh n-gram context. It keeps the
+    // context pages it holds.
     void reset(std::uint32_t sequence);
+    // The shared context store (ExecutorOptions::context_capacity): whether there is one, its
+    // pages of 64 positions, the free ones and those a sequence holds (a shared page counts for
+    // every sequence that reads it; max_context's pages without a store). A sequence's passes
+    // reach only the positions its pages cover from the first.
+    [[nodiscard]] bool shared_context() const noexcept;
+    [[nodiscard]] std::uint32_t context_pages() const noexcept;
+    [[nodiscard]] std::uint32_t free_context_pages() const noexcept;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    // Gives the sequence the pages of its first `tokens` positions that it lacks, or returns
+    // false, holding what it held, where the store has too few free; always true without a
+    // shared store. Outside capture, with no work of the sequence in flight.
+    [[nodiscard]] bool reserve_context(std::uint32_t sequence, std::uint32_t tokens);
+    // Returns the sequence's pages to the shared store (those another sequence reads stay its)
+    // and resets it.
+    void release_context(std::uint32_t sequence);
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass
     // on (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state
     // computed one way serves only prompts that run the same way: snapshots and images record it
