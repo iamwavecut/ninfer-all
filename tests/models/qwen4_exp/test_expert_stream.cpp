@@ -1,22 +1,23 @@
 // Disk-resident experts: after prepare(), every table entry of an expert the call routed to points
 // at a device slot holding exactly that expert's bytes from the files, including experts that
-// straddle the boundary between two files, whatever was evicted to make room, and every down matrix
-// is followed by zero bytes even where a larger down of another layer was before (the expert matrix
-// kernel reads past a down row's end); a call that routes to more experts than the cache holds is
-// refused; experts already resident are not read again; a call that releases its layer's other
-// residents gives their slots to later calls before any other resident's but after the empty
-// ones, except a released expert routed to again; a layer with slots of its own (the MTP block's
-// wider experts) evicts only its own, and shares the others' when the budget cannot hold both; a
-// pool that starts at half its budget keeps the budget's layout, and growing it adds empty slots
-// to the shared pool, which misses take before any resident's; lent slots do too, until they are
-// taken back, and nothing writes them then; a read that fails raises
-// FileReadError and leaves no slot taken for an expert it did not finish reading; and with two
-// devices, layers of two ranks that alternate through the one staging ring each read their experts
-// into slots on their own device. All of it holds with direct reads (through the host window), with
-// a drive mirror (the first file's experts lie in its second stripe, which the mirror serves), and
-// with both.
+// straddle the boundary between two files, whatever was evicted to make room, and every down
+// matrix is followed by zero bytes even where a larger down of another layer was before (the
+// expert matrix kernel reads past a down row's end); a call that routes to more experts than the
+// cache holds is refused; experts already resident are not read again; a miss takes an empty slot
+// first and then that of the expert with the smallest share of its layer's routes, the latest
+// counting most, and in a prompt span first one of a layer the span has passed; a layer with
+// slots of its own (the MTP block's wider experts) evicts only its own, and shares the others'
+// when the budget cannot hold both; a pool that starts at half its budget keeps the budget's
+// layout, and growing it adds empty slots to the shared pool, which misses take before any
+// resident's; lent slots do too, until they are taken back, and nothing writes them then; a read
+// that fails raises FileReadError and leaves no slot taken for an expert it did not finish
+// reading; and with two devices, layers of two ranks that alternate through the one staging ring
+// each read their experts into slots on their own device. All of it holds with direct reads
+// (through the host window), with a drive mirror (the first file's experts lie in its second
+// stripe, which the mirror serves), and with both.
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/device_wait.h"
 #include "core/file_read_error.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -175,8 +176,8 @@ int run(int devices, bool direct, bool mirror) {
         }
     };
     const auto check = [&](int layer, const std::vector<std::int32_t>& ids,
-                           const std::string& label, bool release_others = false) {
-        checked->prepare(layer, ids, release_others);
+                           const std::string& label, SpanCall span = SpanCall::None) {
+        checked->prepare(layer, ids, span);
         device.synchronize();
         verify(tables, layer, ids, label);
     };
@@ -194,39 +195,23 @@ int run(int devices, bool direct, bool mirror) {
         for (int i = 0; i < 6; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
         check(round % 2, ids, "churn " + std::to_string(round));
     }
-    // A span: layer 1 fills the ten slots, layer 0's first chunk takes four of them, and its last
-    // chunk (6 and 7) releases 3, 4 and 5; 7 takes one of their slots. Expert 5 is routed to again.
-    // Two later misses take the slot 4 left, then one by the hand: 5, 6 and 7 stay, and five of
-    // layer 1's experts.
-    check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 fills the slots");
-    check(0, {3, 4, 5, 6}, "a span's first chunk");
-    check(0, {6, 7}, "a span's last chunk", true);
-    check(0, {5}, "a released expert routed again");
-    check(1, {20, 21}, "misses after a release");
-    auto before = stream.stats();
-    check(0, {5, 6, 7}, "after the misses");
-    require(stream.stats().hits - before.hits == 3,
-            "the last chunk's experts and a released one routed again stay resident");
-    before = stream.stats();
-    check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 again");
-    require(stream.stats().hits - before.hits == 5,
-            "a release gives its slots to later misses before other residents'");
     // Layer 2 evicts only its own slots: layer 1's ten experts stay resident.
+    check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 fills the slots");
     check(2, {0, 1, 2, 3}, "layer 2's own slots");
     check(2, {4, 30}, "layer 2 evicts its own");
-    before = stream.stats();
+    const auto before = stream.stats();
     check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 beside layer 2");
     require(stream.stats().hits - before.hits == 10, "layer 2 takes none of the shared slots");
     bool refused = false;
     try {
         std::vector<std::int32_t> too_many;
         for (int e = 0; e < 11; ++e) { too_many.push_back(e); }
-        stream.prepare(1, too_many, false);
+        stream.prepare(1, too_many, SpanCall::None);
     } catch (const std::runtime_error&) { refused = true; }
     require(refused, "a call that needs more experts than slots is refused");
     refused = false;
     try {
-        stream.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3, 4}, false);
+        stream.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3, 4}, SpanCall::None);
     } catch (const std::runtime_error&) { refused = true; }
     require(refused, "a call that needs more experts than its own slots is refused");
     {
@@ -238,62 +223,87 @@ int run(int devices, bool direct, bool mirror) {
         ids[3] = 0;
         ids[4] = kExperts - 1;
         ids.back() = 7;
-        fresh.prepare(0, ids, false);
+        fresh.prepare(0, ids, SpanCall::Inner);
         device.synchronize();
         verify(tables, 0, {0, 7, kExperts - 1}, "wide masked routes");
         require(fresh.stats().routes == 3 && fresh.stats().hits == 0,
                 "load each local expert once");
         ids.insert(ids.end(), 2 * kExperts, 7);
-        fresh.prepare(0, ids, true);
+        fresh.prepare(0, ids, SpanCall::Last);
         require(fresh.stats().routes == 6 && fresh.stats().hits == 3,
                 "repeated prompt routes reuse the three slots");
     }
     {
-        // A wide last chunk touched the entire pool. Its five frequent experts should
-        // survive the next layer's misses. A later hit on 9 protects that slot too.
-        auto specs = stream_layers();
-        specs[0].recycle_cold = true;
-        ExpertStream fresh(device, paths, std::move(specs), budget, false, reads);
+        // The shared pool's ten slots hold five experts of each layer. Layer 0 routes to 0-2 again
+        // and layer 1 to all of its own, so two misses of layer 0 take the slots of 3 and 4.
+        ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
         checked = &fresh;
-        std::vector<std::int32_t> ids{5, 6, 7, 8, 9};
-        for (int i = 0; i < 20; ++i) {
-            ids.insert(ids.end(), {0, 1, 2, 3, 4});
-        }
-        check(0, ids, "wide last chunk", true);
-        check(0, ids, "wide last chunk already resident", true);
-        check(0, std::vector<std::int32_t>(80, 9), "new hit on a cold expert");
-        std::vector<std::int32_t> next;
-        for (int i = 0; i < 20; ++i) {
-            next.insert(next.end(), {10, 11, 12, 13});
-        }
-        check(1, next, "four misses after a wide prompt");
-        const auto hits = fresh.stats().hits;
-        check(0, {0, 1, 2, 3, 4, 9}, "surviving experts");
-        require(fresh.stats().hits - hits == 6, "a wide last chunk preserves hot and reused slots");
+        check(0, {0, 1, 2, 3, 4}, "layer 0 takes half the slots");
+        check(1, {0, 1, 2, 3, 4}, "layer 1 takes the others");
+        check(0, {0, 1, 2}, "three experts again");
+        check(1, {0, 1, 2, 3, 4}, "five experts again");
+        check(0, {5, 6}, "two misses");
+        auto hits = fresh.stats().hits;
+        check(0, {0, 1, 2, 5, 6}, "layer 0 after the misses");
+        check(1, {0, 1, 2, 3, 4}, "layer 1 after the misses");
+        require(fresh.stats().hits - hits == 10, "a miss takes the least routed expert's slot");
+        // A wide call to one expert of layer 1 halves the shares of its others, and the next misses
+        // of layer 0 take two of their slots.
+        check(1, std::vector<std::int32_t>(128, 0), "layer 1 narrows to one expert");
+        check(0, {7, 8}, "two more misses");
+        hits = fresh.stats().hits;
+        check(0, {0, 1, 2, 5, 6, 7, 8}, "layer 0 keeps its experts");
+        check(1, {0}, "layer 1 keeps its expert");
+        require(fresh.stats().hits - hits == 8, "a miss takes another layer's slot");
         checked = &stream;
     }
     {
-        // Empty slots go before released ones: in a fresh pool, layer 0's last chunk releases 0, 1
-        // and 2, and its miss and layer 1's five take empty slots, so all five stay resident.
+        // A wide call takes half of the average: 0-4 have all of one call's routes and 5-9 all of
+        // the next one's, and five misses take the slots of 0-4.
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
-        fresh.prepare(0, std::vector<std::int32_t>{0, 1, 2, 3}, false);
-        fresh.prepare(0, std::vector<std::int32_t>{3, 4}, true);
-        fresh.prepare(1, std::vector<std::int32_t>{0, 1, 2, 3, 4}, false);
+        checked = &fresh;
+        std::vector<std::int32_t> first, second;
+        for (int i = 0; i < 60; ++i) {
+            first.insert(first.end(), {0, 1, 2, 3, 4});
+            second.insert(second.end(), {5, 6, 7, 8, 9});
+        }
+        check(0, first, "a wide call");
+        check(0, second, "the next one");
+        check(1, {10, 11, 12, 13, 14}, "five misses after them");
         const auto hits = fresh.stats().hits;
-        fresh.prepare(0, std::vector<std::int32_t>{0, 1, 2, 3, 4}, false);
-        require(fresh.stats().hits - hits == 5,
-                "released experts keep their slots while empty ones remain");
-
-        // The pool is full. Release 0 and 1, hit 0, then release 0 again. Expert 1
-        // now has the oldest release. A stale entry for 0 would evict it first.
-        fresh.prepare(0, std::vector<std::int32_t>{2, 3, 4}, true);
-        fresh.prepare(0, std::vector<std::int32_t>{0}, false);
-        fresh.prepare(0, std::vector<std::int32_t>{2, 3, 4}, true);
-        fresh.prepare(1, std::vector<std::int32_t>{5}, false);
-        const auto after_miss = fresh.stats().hits;
-        fresh.prepare(0, std::vector<std::int32_t>{0}, false);
-        require(fresh.stats().hits == after_miss + 1,
-                "a hit cancels the old release even if the slot is released again");
+        check(0, {5, 6, 7, 8, 9}, "the latest experts again");
+        require(fresh.stats().hits - hits == 5, "the latest routes count most");
+        checked = &stream;
+    }
+    {
+        // Two spans over layers 0 and 1 and ten slots, so three quarters of an equal part are
+        // three. In the first one layer 0 holds seven experts, routed to 3-6 more, and layer 1's
+        // three misses past the empty slots take 0, 1 and 2. In the second, misses of layer 0 take
+        // slots of layer 1, which the span still comes to, before 3-6, which layer 0's last call
+        // routes to; and of layer 1 the least routed ones.
+        ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
+        checked = &fresh;
+        check(0, {0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6}, "a span's start", SpanCall::Inner);
+        check(0, {3, 4, 5, 6}, "its end", SpanCall::Last);
+        check(1, {0, 1, 2, 3, 4, 2, 3, 4}, "the next layer's start", SpanCall::Inner);
+        check(1, {2, 3, 4, 5}, "its end", SpanCall::Last);
+        check(0, {7, 8}, "the next span's start", SpanCall::Inner);
+        auto hits = fresh.stats().hits;
+        check(0, {3, 4, 5, 6}, "its end", SpanCall::Last);
+        require(fresh.stats().hits - hits == 4, "a span's later calls find their experts");
+        hits = fresh.stats().hits;
+        check(1, {2, 3, 4, 5}, "the next layer", SpanCall::Last);
+        require(fresh.stats().hits - hits == 4, "the least routed experts leave first");
+        checked = &stream;
+    }
+    {
+        // Empty slots go first: with three of them left, layer 1's three misses evict nothing.
+        ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
+        fresh.prepare(0, std::vector<std::int32_t>{0, 1, 2, 3, 4, 5, 6}, SpanCall::Last);
+        fresh.prepare(1, std::vector<std::int32_t>{0, 1, 2}, SpanCall::Last);
+        const auto hits = fresh.stats().hits;
+        fresh.prepare(0, std::vector<std::int32_t>{0, 1, 2, 3, 4, 5, 6}, SpanCall::None);
+        require(fresh.stats().hits - hits == 7, "empty slots are taken before residents'");
         device.synchronize();
     }
     {
@@ -303,9 +313,9 @@ int run(int devices, bool direct, bool mirror) {
         require(narrow.stats().slots == (10 * kShared + 3 * kOwn) / kOwn,
                 "a short budget shares slots fitting the widest expert");
         require(narrow.storage(0) == narrow.storage(2), "layer 2 shares the slots");
-        narrow.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3}, false);
-        narrow.prepare(0, std::vector<std::int32_t>{3, 7}, false);
-        narrow.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3}, false);
+        narrow.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3}, SpanCall::None);
+        narrow.prepare(0, std::vector<std::int32_t>{3, 7}, SpanCall::None);
+        narrow.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3}, SpanCall::None);
         require(narrow.stats().hits == 4, "the shared slots hold both layers' experts");
         device.synchronize();
     }
@@ -333,7 +343,8 @@ int run(int devices, bool direct, bool mirror) {
         // Two lent slots and a part of a third, dirty: misses take them empty and zeroed. Taken
         // back, they hold nothing, and the calls meanwhile leave them alone.
         DeviceBuffer lent(2 * kShared + 100);
-        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        require(fill_and_wait(lent.p, 0x5a, lent.bytes) == cudaSuccess,
+                "the lent block is writable");
         require(half.lend(0, lent.p, lent.bytes) == 2 * kShared && half.stats().slots == 21 &&
                     half.storage(0)[2].second - half.storage(0)[2].first == 2 * kShared &&
                     half.storage(2)[2].first == half.storage(2)[2].second &&
@@ -347,7 +358,8 @@ int run(int devices, bool direct, bool mirror) {
         half.reclaim(0);
         half.reclaim(0);
         device.synchronize();
-        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        require(fill_and_wait(lent.p, 0x5a, lent.bytes) == cudaSuccess,
+                "the lent block is writable");
         mark = half.stats().hits;
         check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 without the lent slots");
         require(half.stats().hits - mark == 10, "the pool's own slots keep their experts");
@@ -422,7 +434,8 @@ int run(int devices, bool direct, bool mirror) {
         ExpertStream both(device, paths, stream_layers(),
                           std::vector<std::uint64_t>{10 * kShared + 4 * kOwn}, true, reads);
         DeviceBuffer lent(2 * kShared);
-        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        require(fill_and_wait(lent.p, 0x5a, lent.bytes) == cudaSuccess,
+                "the lent block is writable");
         require(both.lend(0, lent.p, lent.bytes) == 2 * kShared && both.stats().slots == 16,
                 "an elastic pool borrows before it expands");
         both.make_elastic();
@@ -439,7 +452,8 @@ int run(int devices, bool direct, bool mirror) {
         device.synchronize();
         both.reclaim(0);
         device.synchronize();
-        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        require(fill_and_wait(lent.p, 0x5a, lent.bytes) == cudaSuccess,
+                "the lent block is writable");
         mark = both.stats().hits;
         check(0, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, "layer 0 without the lent slots");
         require(both.stats().hits - mark == 10, "the elastic slots keep their experts");
@@ -486,7 +500,7 @@ int run(int devices, bool direct, bool mirror) {
     bool failed = false;
     try {
         const std::vector<std::int32_t> past_cut{25, 26, 27};
-        stream.prepare(1, past_cut, false);
+        stream.prepare(1, past_cut, SpanCall::None);
     } catch (const FileReadError&) { failed = true; }
     require(failed, "a failed read raises FileReadError");
     {
@@ -537,7 +551,7 @@ int run(int devices, bool direct, bool mirror) {
         }
         const auto step = [&](int layer, const std::vector<std::int32_t>& experts,
                               const std::string& label) {
-            across.prepare(layer, experts, false);
+            across.prepare(layer, experts, SpanCall::None);
             for (std::size_t r = 0; r < 2; ++r) {
                 RankBinding bind(pair, r);
                 require(cudaDeviceSynchronize() == cudaSuccess, label + ": a device failed");
@@ -704,7 +718,7 @@ int run_fp8() {
     };
     const auto check = [&](int layer, const std::vector<std::int32_t>& ids,
                            const std::string& label) {
-        stream.prepare(layer, ids, false);
+        stream.prepare(layer, ids, SpanCall::None);
         device.synchronize();
         verify(layer, ids, label);
     };

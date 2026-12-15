@@ -57,8 +57,6 @@ struct ExecutorOptions {
     // Tokens per forward call: a prompt is fed in calls of at most this many.
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
-    // The engine only scores text (EnginePurpose::CausalScoring): no decode step follows a prompt.
-    bool scoring = false;
     // The n-gram table of the PLE layer. Empty runs the model without it: the PLE injection is
     // skipped, which is what an all-zero table would give.
     std::optional<NgramTableSource> ngram;

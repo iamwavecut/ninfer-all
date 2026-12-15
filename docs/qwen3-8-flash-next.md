@@ -320,7 +320,7 @@ Qwen4-35B-A3B) with its MTP block, three ([DFlash2](#dflash2-speculative-decodin
 the sparse-attention KV past 32,768 positions streams from host memory ([streamed
 KV](#streamed-sparse-attention-kv)), which leaves the device memory to the expert cache.
 Native-format experiments are retained for reference. The existing GGUF artifacts support both host
-and disk residency; disk residency uses a CLOCK device cache. Disk residency relies on the OS page
+and disk residency; disk residency reads into a device cache. Disk residency relies on the OS page
 cache for repeated file reads; the engine keeps no RAM cache of experts of its own, only the device
 cache and bounded transfer buffers.
 
@@ -328,10 +328,42 @@ With disk experts the engine loads each missing expert once per call, in ascendi
 When a call has at least as many route entries as the layer has experts, the CPU marks the local
 expert IDs and compacts the marks in place. The temporary list then takes one 32-bit word per
 expert, even for a long prompt chunk. Shorter lists use a sort. Both paths skip masked routes.
-The [Qwen4-35B-A3B profile](device-profiles.md#disk-expert-reuse-on-qwen4-35b-a3b)
-can reuse slots that hold the previous layer's least frequent experts before a CLOCK sweep.
-Flash-Next and Edge0 keep the existing replacement order. Neither has a measurement for this
-policy.
+
+### Slots of the expert stream
+
+Disk experts, and FP8 experts under both placements, stream through one pool of slots per device.
+A read takes an empty slot first, then that of the expert with the smallest share of its layer's
+routes. The share is an average over the layer's calls in which a route weighs 1/256, so a token of
+eight experts counts about 3%, and a call half at most: the end of a prompt counts more than its
+start, and the steps after it soon count more than the prompt.
+
+A prompt span runs the layers one after another, and each of them routes to nearly all its experts,
+so an order by recent use alone evicts the experts the next layers are about to need. In a span the
+layers that already ran therefore give their experts first, beginning with what a layer holds beyond
+three quarters of an equal part of the slots, and then the layers still to run, the last one first.
+
+Experts read on an RTX 3090 (24 GB) with the automatic cache, replayed from the traces of five
+requests (four for Q8_0) or one scored text, by order:
+
+| Experts | CLOCK | this order | least possible |
+|---|---:|---:|---:|
+| Qwen4-35B-A3B Q8_0 from disk, chunks of 1,024 tokens | 46,388 | 28,593 | 23,108 |
+| the same, 2,048 tokens | 37,310 | 24,209 | 18,625 |
+| Qwen4-35B-A3B FP8, host | 53,373 | 36,168 | 27,274 |
+| Flash-Next UD-IQ3_XXS from disk | 242,690 | 199,169 | 148,684 |
+| the same, scoring | 285,767 | 197,942 | 194,028 |
+
+Flash-Next UD-IQ3_XXS from disk on that card (350 W, files in the page cache, `--spec none`, BF16 KV,
+one run each, equal tokens), CLOCK and this order:
+
+| Prompt + output, tokens | Prompt, tok/s | Decode, tok/s |
+|---|---:|---:|
+| 14,839 + 256 | 1,575 -> 1,655 | 33.3 -> 34.8 |
+| 3,208 + 256 | 851 -> 943 | 35.2 -> 39.8 |
+| 24,198 + 256 | 1,781 -> 1,842 | 31.6 -> 33.7 |
+| 14,839 + 1,024 | 1,587 -> 1,704 | 33.5 -> 36.0 |
+
+The first step after a long prompt can take longer: 413 ms instead of 189 after 24,198 tokens.
 
 ### The expert cache
 
@@ -1582,15 +1614,12 @@ not.
   passes, copies the experts it needed most into its slots and points the tables at them: for
   every layer with mapped misses, and after a prompt chunk with staged ones. With disk experts the
   cache works per layer instead: once a layer has routed its tokens, the experts it lacks are read
-  into the slots least recently used (never one the same call needs), and only then do the
-  layer's experts run. A prompt longer than a chunk runs in the same spans as with host experts,
+  into [slots](#slots-of-the-expert-stream) the call does not need, and only then do the layer's
+  experts run. A prompt longer than a chunk runs in the same spans as with host experts,
   each chunk's experts on their own: the chunks of a span reach a layer one after another, so the
   experts the first chunks read are still in their slots for the later ones, and an expert is read
-  once per span rather than once per chunk. At a span's last chunk the layer's residents that chunk
-  does not route to are released: once no slot is empty, later reads take released slots first,
-  oldest release first, before the least recently used, unless a call routes to them again. The
-  span's later layers thus read their experts into the earlier layers' stale ones, and every layer
-  keeps the experts of the prompt's end. Empty slots are always taken first. The MTP block's experts
+  once per span rather than once per chunk.
+  The MTP block's experts
   (stored as Q8_0, wider than the text layers') have slots of their own, for the experts of one
   draft step of eight tokens (80 slots), when the rest of the budget still holds a text layer's
   widest call; the text layers' slots are then sized for their own experts (11,815 Q2_0 slots

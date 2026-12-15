@@ -1,6 +1,7 @@
 #pragma once
 
-// What an executor's score() hands its caller: the logits of a prompt's rows from one on, in pieces.
+// What an executor's score() hands its caller: the logits of a prompt's rows from one on, in
+// pieces.
 
 #include "core/tensor.h"
 
@@ -28,8 +29,8 @@ struct ScoreRows {
         return take != nullptr && base + end > first;
     }
     // The widest chunk of a prompt call whose chunks are `prompt` tokens otherwise and whose head
-    // calls take `head` rows: a span that reads logits runs the chunks score_chunks() would, for the
-    // same bits.
+    // calls take `head` rows: a span that reads logits runs the chunks score_chunks() would, for
+    // the same bits.
     [[nodiscard]] std::uint32_t chunk(std::uint32_t prompt, std::uint32_t head) const {
         return take != nullptr ? std::min(prompt, head) : prompt;
     }

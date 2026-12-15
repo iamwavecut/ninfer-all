@@ -1800,9 +1800,8 @@ struct Executor::Impl {
     bool span_hold = false;
     // Executor::set_span_progress: told as a span queues each layer.
     std::function<void(std::uint32_t, std::uint32_t)> span_progress;
-    // A span's last expert call of a layer: the disk cache releases the layer's experts the span's
-    // earlier calls read and this one does not route to.
-    bool span_last = false;
+    // Where the running expert call stands among its layer's calls of a span (ExpertStream).
+    SpanCall span_call = SpanCall::None;
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
     // workspace, whose handoff region receives one item at a time, and the merged embeddings of
@@ -5270,24 +5269,6 @@ struct Executor::Impl {
                 std::size_t(config.num_experts_per_tok) * options.prefill_chunk;
             const std::size_t widest_draft =
                 std::size_t(config.num_experts_per_tok) * kVectorTokens;
-            // A wide last chunk can touch nearly every expert. With a partial cache,
-            // CLOCK can then evict the next layer's inputs to keep this layer's cold tail. The
-            // decode steps after a prompt miss what the other order keeps, so it is a profile's
-            // choice there; scoring has none.
-            const bool recycle_cold =
-                options.scoring ||
-                (grows && device.size() == 1 && options.sequences == 1 && !verify_width &&
-                !config.loop && config.hidden_size == 2048 && config.num_experts == 256 &&
-                options.kv_cache == KvCacheStorage::Int8Group64 && options.max_context <= 32768 &&
-                options.hybrid_experts.route_bias == 0 && options.hybrid_experts.mirror.empty() &&
-                options.hybrid_experts.direct == ExpertDirect::Off &&
-                ops::device_route_schedule("qwen4_disk_cache/q8_0/int8/h2048",
-                                           options.prefill_chunk) == "frequency" &&
-                std::all_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
-                    const auto& m = plan.moe;
-                    return !m.native && !m.latent && m.gate.format == QType::GGUF_Q8_0 &&
-                           m.up.format == QType::GGUF_Q8_0 && m.down.format == QType::GGUF_Q8_0;
-                }));
             std::vector<ExpertStreamLayer> stream_layers;
             for (std::size_t i = 0; i < expert.size(); ++i) {
                 const auto& [plan, moe] = expert[i];
@@ -5297,10 +5278,9 @@ struct Executor::Impl {
                     .experts     = {moe->located_gate, moe->located_up, moe->located_down},
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
-                    .widest_call  = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool     = i >= text_experts(),
-                    .requantize   = plan->moe.requantize_fp8,
-                    .recycle_cold = recycle_cold && i < text_experts()});
+                    .widest_call = i >= text_experts() ? widest_draft : widest_call,
+                    .own_pool    = i >= text_experts(),
+                    .requantize  = plan->moe.requantize_fp8});
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, grows,
@@ -7989,7 +7969,7 @@ struct Executor::Impl {
                                    cudaMemcpyDeviceToHost, call_stream));
         CUDA_CHECK(ninfer::wait_for_stream(call_stream));
         stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                        span_last);
+                        span_call);
     }
 
     // The staged tokens' embeddings into `mixed` [hidden, t]: a media prompt's image and video
@@ -10183,7 +10163,7 @@ struct Executor::Impl {
                     rank.stack = chunk_stack(k);
                     chunk_planes(k);
                     span_hold = c + 1 < wide;
-                    span_last = c + 1 == calls.size();
+                    span_call = c + 1 == calls.size() ? SpanCall::Last : SpanCall::Inner;
                     Tensor stack(rank.stack, DType::FP32, {h, hc, t});
                     Tensor inject(rank.inject, DType::FP32, {hc, t});
                     if (last == k + 1) {
@@ -10198,7 +10178,7 @@ struct Executor::Impl {
                             ops::hyper_connection_write(
                                 stack, Tensor(span_y.p, DType::FP32, {h, t}), inject, st);
                         }
-                        if (span_last) {
+                        if (span_call == SpanCall::Last) {
                             // record_routes() reads the last call's last chunk's routes from the
                             // layer's record, where run_moe() leaves them.
                             const auto top = std::size_t(config.num_experts_per_tok);
@@ -10233,7 +10213,7 @@ struct Executor::Impl {
                 }
             }
             span_hold   = false;
-            span_last   = false;
+            span_call   = SpanCall::None;
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
             // The head reads the last rows of each named chunk, chunk after chunk, so that each
@@ -10302,7 +10282,7 @@ struct Executor::Impl {
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
             span_hold   = false;
-            span_last   = false;
+            span_call   = SpanCall::None;
             pooled_end  = ~std::size_t{0};
             throw;
         }
@@ -10938,7 +10918,10 @@ struct Executor::Impl {
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
         }
         if (stream && span_stack.p != nullptr) {
-            const std::uint64_t lent = stream->lend(0, span_stack.p, span_stack.bytes);
+            // Of a stack that follows the prompts (extend_span), the part that stays backed.
+            const std::uint64_t kept = span_kept != 0 ? span_kept : span_tokens;
+            const std::uint64_t lent =
+                stream->lend(0, span_stack.p, span_stack.bytes / span_tokens * kept);
             memory.ranks[0].expert_cache_bytes += lent;
             memory.ranks[0].workspace_bytes -= lent;
             memory.expert_cache_bytes += lent;
