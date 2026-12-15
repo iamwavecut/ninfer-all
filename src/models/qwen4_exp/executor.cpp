@@ -1575,7 +1575,8 @@ struct Executor::Impl {
         // The sequence slot whose positions it holds from its start; kStagePlane: one sequence's
         // at a time; kPagedPlane: every sequence's, through the page table; kRecurrentPlane: every
         // sequence's recurrent states, `page_bytes` each, in every one of `layers` runs of them
-        // `stride` apart from `first` on, backed while the sequence holds a position.
+        // `stride` apart from `first` on, backed while the sequence holds a position;
+        // kSpanPlane: a prompt span's tokens, `page_bytes` each, the first span_reach of them.
         std::int32_t slot = 0;
         // A streamed layer's pool: the first blocks' slots, as many as the sequence's positions.
         bool pool           = false;
@@ -1583,7 +1584,8 @@ struct Executor::Impl {
         std::uint32_t layers = 0;
     };
 
-    static constexpr std::int32_t kStagePlane = -1, kPagedPlane = -2, kRecurrentPlane = -3;
+    static constexpr std::int32_t kStagePlane = -1, kPagedPlane = -2, kRecurrentPlane = -3,
+                                  kSpanPlane = -4;
     std::vector<GrowingPlane> growing;
     std::vector<std::uint32_t> reached; // by sequence: the positions whose pages are backed
     // By sequence: the slots of its streamed layers' pools that are backed, which their resolves
@@ -1717,18 +1719,29 @@ struct Executor::Impl {
     // (plan_span_chunks).
     static constexpr std::uint32_t kLoneSpanChunks = 16;
     static constexpr std::uint64_t kLoneSpanShare  = 24;
+    // With disk experts whose cache takes what the context lacks (context_grows), a lone
+    // sequence's spans run to kDiskSpanTokens, or half of that: a long prompt then reads a layer's
+    // missing experts a quarter as often. The planes of the tokens past the span above (span_kept)
+    // are backed while such a prompt runs and go back to the cache at its first decode step; they
+    // may take at most 1 / kDiskSpanShare of the memory left for the cache (extend_span).
+    static constexpr std::uint32_t kDiskSpanTokens = 65536;
+    static constexpr std::uint64_t kDiskSpanShare  = 3;
     std::uint32_t span_chunks = kSpanChunks;
     std::uint32_t span_tokens = 0;
+    std::uint32_t span_kept                        = 0; // 0: the planes do not grow
+    std::uint32_t span_reach = 0; // with span_kept, the tokens whose planes are backed
     // The widest chunk a span runs in an expert call of its own (widest_lone_chunk).
     std::int32_t lone_tokens = ops::kGgufMoeSplitTokens;
-    DeviceBuffer span_stack, span_positions, span_rope, span_rows;
+    ElasticBuffer span_stack, span_rows;
+    DeviceBuffer span_positions, span_rope;
     // With the Vision tower: a media prompt's three-axis positions, [3, chunk] per chunk.
     DeviceBuffer span_mrope;
     // A span's n-gram rows, read in one batch while its layers before the first PLE layer run.
     std::unique_ptr<PinnedHostBuffer> span_host_rows;
     std::vector<std::uint64_t> span_row_ids;
     // Each chunk's MoE input and hyper-connection injection between a layer's two phases.
-    DeviceBuffer span_mixed, span_inject;
+    ElasticBuffer span_mixed;
+    DeviceBuffer span_inject;
     // A looping loop adapter's pass states of the span's tokens (LoopPlanes, column = token).
     DeviceBuffer span_loop_backing;
     LoopPlanes span_loop;
@@ -2062,6 +2075,7 @@ struct Executor::Impl {
         }
         allocate_attention_kv();
         allocate_staging();
+        extend_span();
         allocate_device_span();
         allocate_cache();
         plan_growth();
@@ -3969,6 +3983,11 @@ struct Executor::Impl {
                      .layers = rank.gdn->layer_count()});
             }
         }
+        if (span_kept != 0) {
+            for (ElasticBuffer* plane : {&span_stack, &span_rows, &span_mixed}) {
+                add(*plane, 0, plane->bytes / span_tokens, kSpanPlane);
+            }
+        }
         if (!growing.empty()) {
             reached.assign(sequences.size(), options.max_context);
             pool_limits.assign(sequences.size(), static_cast<std::int32_t>(stream_slots));
@@ -3991,6 +4010,10 @@ struct Executor::Impl {
                     plane.first + layer * plane.stride + sequences[s].slot * plane.page_bytes;
                 mark(at, at + plane.page_bytes);
             }
+            return;
+        }
+        if (plane.slot == kSpanPlane) {
+            mark(0, span_reach * plane.page_bytes);
             return;
         }
         const auto count = std::min<std::uint64_t>(
@@ -4147,6 +4170,21 @@ struct Executor::Impl {
         raise_pools(s, pool_limit(reach));
     }
 
+    // Before a span of `tokens`: the planes past those kept are backed for it, until the first
+    // narrow pass after it (settle_reach).
+    void ensure_span(std::uint32_t tokens) {
+        if (tokens <= span_reach || span_kept == 0) { return; }
+        span_reach  = span_tokens;
+        reach_stale = true;
+        std::vector<std::vector<char>> marks(growing.size());
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            const GrowableRegion& region = growing[i].buffer->region();
+            marks[i].assign(region.bytes() / region.granule(), 0);
+            if (growing[i].slot == kSpanPlane) { mark_reach(growing[i], 0, 0, marks[i]); }
+        }
+        back_marks(marks);
+    }
+
     // Before a rewind copies a shared page into physical page `page`.
     void back_page(std::size_t page) {
         if (growing.empty()) { return; }
@@ -4170,6 +4208,7 @@ struct Executor::Impl {
     void settle_reach(bool startup = false) {
         if (growing.empty() || !growth_started || !reach_stale) { return; }
         reach_stale = false;
+        span_reach  = span_kept;
         std::vector<std::uint32_t> target(sequences.size(), 0);
         for (std::size_t s = 0; s < sequences.size(); ++s) {
             if (sequences[s].position != 0) { target[s] = reach_for(sequences[s].position); }
@@ -9332,6 +9371,32 @@ struct Executor::Impl {
         allocate_span_planes(tokens, span_group > 1 ? group_tokens(span_group) : 0);
     }
 
+    // Once the context's buffers are in: the lone disk-expert sequence's longer span (see
+    // kDiskSpanTokens), whose further planes follow the prompts (ensure_span, settle_reach). A
+    // drafter's ring takes the features of two windows of a span at most, as planned.
+    void extend_span() {
+        const std::uint32_t kept = span_tokens;
+        if (kept == 0 || options.sequences != 1 || loops() || !context_grows() ||
+            model.options().experts != ExpertResidency::Disk ||
+            (drafter && 2 * std::uint64_t(drafter_window()) > kept)) {
+            return;
+        }
+        RankBinding bind(device, 0);
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t planes = memory.span_bytes;
+        for (const std::uint32_t most : {kDiskSpanTokens, kDiskSpanTokens / 2}) {
+            const std::uint32_t tokens = std::min(most, options.max_context);
+            if (tokens > kept && planes / kept * (tokens - kept) <= free / kDiskSpanShare) {
+                memory.ranks[0].workspace_bytes -= planes;
+                span_kept   = kept;
+                span_chunks = (tokens + options.prefill_chunk - 1) / options.prefill_chunk;
+                allocate_span_planes(tokens, 0);
+                return;
+            }
+        }
+    }
+
     // Device experts' span, once the caches and the drafter are in: the widest of kSpanChunks,
     // half and a quarter as many chunks whose planes, group planes and expert-call workspace fit
     // the memory free then, less the Engine's snapshots and holds (snapshot_reserve) and
@@ -9466,12 +9531,16 @@ struct Executor::Impl {
     // routes and output of an expert group of that many tokens.
     void allocate_span_planes(std::uint32_t tokens, std::uint32_t group) {
         span_tokens       = tokens;
+        span_reach        = tokens;
         const auto width  = std::size_t(config.hc_count) * config.hidden_size;
         RankBinding bind(device, 0);
-        span_stack     = DeviceBuffer(std::size_t(tokens) * width * 4);
+        const auto plane = [&](std::size_t bytes) {
+            return span_kept != 0 ? context_buffer(bytes, 0) : ElasticBuffer(bytes);
+        };
+        span_stack          = plane(std::size_t(tokens) * width * 4);
         span_positions = DeviceBuffer(std::size_t(tokens) * 4);
         span_rope      = DeviceBuffer(std::size_t(tokens) * 4);
-        span_mixed     = DeviceBuffer(std::size_t(tokens) * config.hidden_size * 2);
+        span_mixed          = plane(std::size_t(tokens) * config.hidden_size * 2);
         span_inject    = DeviceBuffer(std::size_t(tokens) * config.hc_count * 4);
         std::uint64_t bytes = span_stack.bytes + span_positions.bytes + span_rope.bytes +
                               span_mixed.bytes + span_inject.bytes;
@@ -9482,7 +9551,7 @@ struct Executor::Impl {
         if (table) {
             span_row_bytes = std::size_t(config.ngram_heads()) *
                              options.ngram->layout.row_bytes;
-            span_rows      = DeviceBuffer(std::size_t(tokens) * span_row_bytes);
+            span_rows      = plane(std::size_t(tokens) * span_row_bytes);
             span_host_rows = std::make_unique<PinnedHostBuffer>(span_rows.bytes);
             bytes += span_rows.bytes;
         }
@@ -9750,6 +9819,7 @@ struct Executor::Impl {
             }
             open_snapshot(*chunks[cut.chunk].sequence, *cut.state);
         }
+        ensure_span(static_cast<std::uint32_t>(n));
         RankBinding bind(device, 0);
         RankState& rank      = ranks[0];
         const cudaStream_t st = rank.stream;
@@ -10770,7 +10840,8 @@ struct Executor::Impl {
             reach_stale = true;
             settle_reach(true);
             for (const GrowingPlane& plane : growing) {
-                (plane.slot == kStagePlane ? stage : state)[plane.rank] +=
+                (plane.slot == kStagePlane || plane.slot == kSpanPlane ? stage
+                                                                       : state)[plane.rank] +=
                     plane.buffer->bytes - plane.buffer->prefix_bytes();
             }
             for (const auto& kept : snapshot_regions) {
