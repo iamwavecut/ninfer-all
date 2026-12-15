@@ -17,6 +17,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/pinned_memory.h"
+#include "core/vmm.h"
 #include "models/qwen4_exp/expert_cache.h"
 
 #include <cuda_runtime.h>
@@ -347,6 +348,135 @@ void loans(DeviceContext& device) {
     cudaStreamDestroy(transfer);
 }
 
+// An elastic cache: its further slots lie in granules that expand backs and shrink gives back, the
+// layers' slots in turn, so the same memory always holds the same slots. Experts that leave move
+// into colder slots, most routed first; new slots start empty or take the most routed experts the
+// cache lacks; no entry ever points at memory that is gone (verify reads every one).
+void elastic(DeviceContext& device) {
+    const std::uint64_t granule = vmm::granularity(device.rank(0).device);
+    if (granule == 0) {
+        std::cout << "elastic cache skipped: the device has no virtual memory management\n";
+        return;
+    }
+    std::mt19937 random{77u};
+    const auto unit = std::int64_t(granule / 16);
+    // Slots of 5/16 of a granule and a little more for layer 0, 3/16 for layer 1.
+    Bank g0{2 * unit, random}, u0{2 * unit, random}, d0{unit, random};
+    Bank g1{unit, random}, u1{unit, random}, d1{unit, random};
+    const Bank* banks[2][3]                    = {{&g0, &u0, &d0}, {&g1, &u1, &d1}};
+    const std::vector<ExpertCacheLayer> layers = {
+        {.rank = 0, .stream = device.stream, .gate = g0.view(), .up = u0.view(), .down = d0.view()},
+        {.rank = 0, .stream = device.stream, .gate = g1.view(), .up = u1.view(), .down = d1.view()},
+    };
+    const auto cached = [&](int l, const std::string& label) {
+        const auto gate = banks[l][0]->verify(label + " gate");
+        require(banks[l][1]->verify(label + " up") == gate &&
+                    banks[l][2]->verify(label + " down", 256) == gate,
+                label + ": a layer's three banks cache the same experts");
+        return gate;
+    };
+    const auto put = [&](ExpertCache& cache, std::size_t l, std::int32_t expert) {
+        ExpertCache::Admitted out;
+        if (!cache.admit_free(l, expert, out)) { return false; }
+        for (int k = 0; k < 3; ++k) {
+            const Bank& bank = *banks[l][k];
+            auto* table      = static_cast<const void**>(bank.table.p);
+            require(cudaMemcpy(out.slot[k], bank.pointers[expert], std::size_t(bank.bytes),
+                               cudaMemcpyHostToDevice) == cudaSuccess &&
+                        cudaMemcpy(table + expert, &out.slot[k], sizeof(void*),
+                                   cudaMemcpyHostToDevice) == cudaSuccess,
+                    "admit an expert");
+        }
+        return true;
+    };
+    const auto free_memory = [] {
+        std::size_t free = 0, total = 0;
+        require(cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemGetInfo(&free, &total) == cudaSuccess,
+                "free memory");
+        return free;
+    };
+    // The driver's page tables take a little more or less than the granules.
+    const auto near = [&](std::uint64_t a, std::uint64_t b) {
+        return (a > b ? a - b : b - a) <= 2 * granule;
+    };
+    ExpertCache cache(device, layers, std::vector<std::uint64_t>{2 * granule});
+    const auto own = cache.stats().slots;
+    cache.make_elastic();
+    require(cache.elastic() && cache.stats().slots == own && cache.elastic_bytes(0) == 0,
+            "an elastic cache starts with its own slots");
+    const auto ranges = cache.storage(0);
+    const auto before = free_memory();
+    const auto added  = cache.expand(0, 9 * granule + granule / 2, false);
+    const auto grown  = cache.stats().slots;
+    require(added > 6 * granule && added <= 9 * granule && added % granule == 0 && grown > own,
+            "expand backs whole granules within its bytes: " + std::to_string(added / granule));
+    require(near(before - free_memory(), added),
+            "the backed granules are the device memory it takes");
+    require(cache.storage(0) == ranges, "growing moves no address range");
+    cache.hand_over(0);
+    cache.hand_over(1);
+    for (std::size_t l = 0; l < 2; ++l) {
+        for (std::int32_t e = 0; e < kExperts && put(cache, l, e); ++e) {}
+    }
+    const auto full0 = cached(0, "expanded").size(), full1 = cached(1, "expanded").size();
+    require(full0 + full1 == grown, "every slot takes an expert");
+    // Expert e of both layers routes e + 1 times: the last ones are the ones to keep.
+    std::vector<std::int32_t> routes;
+    for (int e = 0; e < kExperts; ++e) { routes.insert(routes.end(), std::size_t(e + 1), e); }
+    cache.observe(0, routes, true);
+    cache.observe(1, routes, true);
+    const auto gave = cache.shrink(0, 3 * granule);
+    require(gave >= 3 * granule && gave < added && near(before - free_memory(), added - gave),
+            "shrink returns the granules to the device: " + std::to_string(gave / granule));
+    const auto less0 = cached(0, "shrunk"), less1 = cached(1, "shrunk");
+    require(less0.size() + less1.size() == cache.stats().slots && cache.stats().slots < grown,
+            "the remaining slots are full");
+    require(holds(less0, int(full0) - 1) && !holds(less0, 0) && holds(less1, int(full1) - 1) &&
+                !holds(less1, 0),
+            "the most routed experts stay");
+    require(cache.expand(0, gave, true) == gave && cache.stats().slots == grown,
+            "the same bytes back the same slots");
+    require(cudaDeviceSynchronize() == cudaSuccess, "the refill's copies");
+    cache.adapt();
+    const auto back0 = cached(0, "refilled");
+    require(back0.size() == full0 && holds(back0, kExperts - 1) && !holds(less0, kExperts - 1),
+            "the returned slots take the most routed experts outside the cache");
+    require(cache.shrink(0, ~std::uint64_t{0}) == added && cache.elastic_bytes(0) == 0 &&
+                cache.stats().slots == own && near(free_memory(), before),
+            "a cache gives back everything it took");
+    require(cached(0, "own slots").size() + cached(1, "own slots").size() == own,
+            "its own slots stay full");
+    require(cache.shrink(0, granule) == 0, "nothing more to give");
+
+    // Lent buffers come after the elastic addresses and leave them alone.
+    DeviceBuffer buffer(std::size_t(3 * granule));
+    cudaStream_t transfer = nullptr;
+    require(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking) == cudaSuccess, "a stream");
+    cache.lend(
+        std::vector<ExpertCache::Loan>{{.rank = 0, .base = buffer.p, .bytes = buffer.bytes}});
+    const auto lent = cache.stats().slots;
+    require(lent > own, "a lent buffer adds slots to an elastic cache");
+    require(cache.expand(0, 4 * granule, true) > 0, "an elastic cache with lent buffers grows");
+    require(cudaDeviceSynchronize() == cudaSuccess, "the refill's copies");
+    cache.adapt();
+    cache.reclaim(0, transfer);
+    require(cudaStreamSynchronize(transfer) == cudaSuccess &&
+                cudaMemsetAsync(buffer.p, 0xab, buffer.bytes, transfer) == cudaSuccess &&
+                cudaStreamSynchronize(transfer) == cudaSuccess,
+            "a wide pass writes the buffer");
+    (void)cached(0, "lent away");
+    (void)cached(1, "lent away");
+    require(cache.shrink(0, ~std::uint64_t{0}) > 0, "it shrinks while its buffers are away");
+    (void)cached(0, "shrunk while away");
+    cache.give_back(0, transfer);
+    require(cudaDeviceSynchronize() == cudaSuccess, "the buffer's refill");
+    cache.adapt();
+    require(cached(0, "returned").size() + cached(1, "returned").size() == lent,
+            "every slot it owns or borrows holds an expert");
+    cudaStreamDestroy(transfer);
+}
+
 // Three lent buffers of a rank (the two pool buffers and a span's stack): their slots follow one
 // another, and a reclaim and a return treat them as one.
 void three_loans(DeviceContext& device) {
@@ -609,6 +739,7 @@ int main() {
         profile(device);
         loans(device);
         three_loans(device);
+        elastic(device);
         two_ranks(devices);
         std::cout << "PASS qwen4_exp expert cache\n";
         return 0;

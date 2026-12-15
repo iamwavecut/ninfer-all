@@ -938,6 +938,33 @@ void spancap_test(const char* artifact) {
     std::cout << "SPANCAP spans=" << spans << " failures=" << failures << '\n';
 }
 
+// Whether two greedy answers with log probabilities agree up to where they first differ, and differ
+// there between two tokens that both runs score within 0.25 nat of each other: prompt steps of
+// other widths round differently, and the BF16 logits of this size are 0.125 apart.
+bool same_or_near_tie(const ninfer::GenerationResult& a, const ninfer::GenerationResult& b) {
+    const auto& left  = a.generated_token_ids;
+    const auto& right = b.generated_token_ids;
+    const auto at     = static_cast<std::size_t>(
+        std::mismatch(left.begin(), left.end(), right.begin(), right.end()).first - left.begin());
+    if (at == left.size() && left.size() == right.size()) { return true; }
+    if (at >= a.content_logprobs.size() || at >= b.content_logprobs.size()) { return false; }
+    const auto gap = [&](const ninfer::TokenLogprob& scored) {
+        float values[2]        = {-1e9F, 1e9F};
+        const auto candidates = {left[at], right[at]};
+        int k                  = 0;
+        for (const auto token : candidates) {
+            for (std::size_t j = 0; j < scored.top_ids.size(); ++j) {
+                if (scored.top_ids[j] == token) { values[k] = scored.top_values[j]; }
+            }
+            ++k;
+        }
+        return std::abs(values[0] - values[1]);
+    };
+    const float first = gap(a.content_logprobs[at]), second = gap(b.content_logprobs[at]);
+    std::cout << "NEAR_TIE token=" << at << " gaps=" << first << ',' << second << '\n';
+    return first <= 0.25F && second <= 0.25F;
+}
+
 // A prompt whose media pass --vision-max-merged is encoded in rounds: three images of 192 merged
 // tokens under a limit of 256 go one a round, the prompt steps stop where each next round starts,
 // and the answer is the one the Engine gives when it encodes all three at once; a single image
@@ -974,7 +1001,8 @@ void media_rounds_test(const char* artifact) {
     const auto input =
         make_input(512, 384, 3, "Describe how these three images differ, in two sentences.");
     const auto oversized = make_input(1024, 1024, 1, "Describe this image in one sentence.");
-    const auto r         = request(32);
+    auto r               = request(32);
+    r.execution.logprobs = true;
 
     struct RunResult {
         ninfer::GenerationResult multi;
@@ -1003,7 +1031,7 @@ void media_rounds_test(const char* artifact) {
           "the merged-token limit leaves the 192-token images whole");
     check(round_steps.processed.size() > whole_steps.processed.size(),
           "the prompt steps stop where each next media round starts");
-    check(rounds.generated_token_ids == whole.generated_token_ids,
+    check(same_or_near_tie(whole, rounds),
           "a prompt encoded in media rounds answers as one encoded at once");
     check(whole_run.oversized.prompt.has_media &&
               whole_run.oversized.generated_token_ids.size() == 32 &&
@@ -1092,6 +1120,63 @@ void layer_slice_test(const char* artifact) {
     check(refused, with_ple ? "PLE slice requires its companion table" :
                              "slice without PLE refuses unused table options");
     std::cout << "LAYER_SLICE_DONE failures=" << failures << '\n';
+}
+
+// Host experts with an automatic cache: the memory of the positions no request has reached holds
+// experts and goes back as requests grow. Short, long and short again, then both at once, give the
+// tokens of a cache of fixed size, whatever either holds.
+void elastic_test(const char* artifact) {
+    const auto run = [&](bool automatic, std::uint32_t concurrency, bool shared) {
+        auto o            = options(artifact, 4);
+        o.devices         = {0};
+        o.max_context     = 49152;
+        o.max_concurrency = concurrency;
+        o.kv_capacity =
+            shared ? ninfer::KvCapacityPolicy::explicit_capacity(65536)
+                   : ninfer::KvCapacityPolicy::explicit_capacity(o.max_context * concurrency);
+        o.context_cache.enabled = true;
+        o.expert_residency      = ninfer::ExpertResidency::Host;
+        if (!automatic) { o.expert_cache_bytes = std::uint64_t{2} << 30; }
+        o.diagnostic_observer.callback = [](const ninfer::Diagnostic& event) {
+            std::cerr << event.message << '\n';
+        };
+        ninfer::Engine engine(o);
+        std::cout << "ELASTIC automatic=" << automatic << " concurrency=" << concurrency
+                  << " shared=" << shared
+                  << " cache_mib=" << (engine.memory_summary().expert_cache_bytes >> 20)
+                  << std::endl;
+        std::vector<std::vector<ninfer::TokenId>> out;
+        auto kept                         = request(24);
+        kept.execution.allow_prefix_reuse = true;
+        for (const std::size_t length : {std::size_t{200}, std::size_t{40000}, std::size_t{300}}) {
+            const auto result = engine.generate(engine.prepare_tokens(tokens(length, 61)), kept);
+            out.push_back(result.generated_token_ids);
+        }
+        if (concurrency > 1) {
+            std::vector<ninfer::GenerationHandle> handles;
+            for (const std::size_t length : {std::size_t{150}, std::size_t{30000}}) {
+                handles.push_back(engine.submit(engine.prepare_tokens(tokens(length, 67)),
+                                                request(length < 1000 ? 96 : 24)));
+            }
+            for (auto& handle : handles) { out.push_back(handle.wait().generated_token_ids); }
+            // The long prompt's prefix comes back from the store or a slot.
+            const auto again = engine.generate(engine.prepare_tokens(tokens(40000, 61)), kept);
+            check(again.generated_token_ids == out[1], "elastic context: a kept prefix repeats");
+        }
+        return out;
+    };
+    for (const auto& [concurrency, shared] :
+         {std::pair{1U, false}, std::pair{2U, false}, std::pair{2U, true}}) {
+        const auto fixed   = run(false, concurrency, shared);
+        const auto elastic = run(true, concurrency, shared);
+        for (std::size_t i = 0; i < fixed.size(); ++i) {
+            check(fixed[i] == elastic[i] && !fixed[i].empty(),
+                  "elastic context: concurrency " + std::to_string(concurrency) + " shared " +
+                      std::to_string(shared) + " request " + std::to_string(i) +
+                      " matches the fixed cache");
+        }
+    }
+    std::cout << "ELASTIC_DONE failures=" << failures << '\n';
 }
 
 void hybrid_test(const char* artifact) {
@@ -1901,6 +1986,11 @@ int run_test() {
     if (const char* hybrid_only = std::getenv("NINFER_FLASH_NEXT_HYBRID_ONLY");
         hybrid_only && std::string_view(hybrid_only) == "1") {
         hybrid_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* elastic_only = std::getenv("NINFER_FLASH_NEXT_ELASTIC_ONLY");
+        elastic_only && std::string_view(elastic_only) == "1") {
+        elastic_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* slice_only = std::getenv("NINFER_FLASH_NEXT_SLICE_ONLY");

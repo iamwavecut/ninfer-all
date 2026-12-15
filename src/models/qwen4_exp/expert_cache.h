@@ -21,9 +21,14 @@
 // wide expert calls reach (lend): a wide pass takes them back (reclaim), keeping the most routed of
 // the experts they held in colder slots of the cache's own, and the next decode pass returns them
 // empty (give_back), to fill as decode routes.
+//
+// An elastic cache (make_elastic) takes its further slots from a growable region: the device memory
+// that the sequences' context has not reached holds experts (expand) and goes back to the context
+// as it grows (shrink).
 
 #include "core/device.h"
 #include "core/expert_tier.h"
+#include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/weight.h"
 
@@ -103,6 +108,26 @@ public:
     // where construction stopped). Returns the bytes each rank gave. At most once.
     std::vector<std::uint64_t> grow(std::span<const std::uint64_t> bytes_by_rank);
 
+    // Instead of grow, before lend: every layer reserves addresses for the experts its slots lack,
+    // which expand backs and shrink unbacks in whole granules. The slots come in one order, the
+    // profile's ranking where there is one and else a slot a layer in turn, and leave in its
+    // reverse, so the cache holds the same slots at the same size however it got there. Needs CUDA
+    // virtual memory management on every rank's device.
+    void make_elastic();
+
+    [[nodiscard]] bool elastic() const noexcept { return !elastic_.empty(); }
+
+    // The bytes of `rank`'s elastic slots backed now.
+    [[nodiscard]] std::uint64_t elastic_bytes(std::size_t rank) const;
+    // Between passes: up to `bytes` more of `rank`'s memory become slots. With `refill` they take
+    // the most routed experts the cache lacks (copies on the side stream, landing as a round's
+    // do); else, and past those, they are free. Returns the bytes backed.
+    std::uint64_t expand(std::size_t rank, std::uint64_t bytes, bool refill);
+    // Between passes: at least `bytes` of `rank`'s elastic slots leave, or all of them; their most
+    // routed experts move into the slots of colder ones. The rank's streams are done with the
+    // memory when it returns. Returns the bytes unbacked.
+    std::uint64_t shrink(std::size_t rank, std::uint64_t bytes);
+
     // Device buffers of a rank that only wide calls write, between decode passes.
     struct Loan {
         std::size_t rank = 0;
@@ -154,6 +179,13 @@ private:
     // admit's and admit_free's bookkeeping once `slot` of `layer` takes `expert`.
     void place(Layer& layer, std::size_t index, std::int32_t expert, std::int32_t slot,
                Admitted& out);
+    // Empties the slots [first, end) of layer `index`, every cached expert in them moving into an
+    // own slot before `limit` that is free or holds a less routed one, else leaving the cache; the
+    // copies and the layer's tables go on its compute stream. No copy into the layer is in flight.
+    void vacate(std::size_t index, std::uint32_t first, std::uint32_t end, std::uint32_t limit);
+    // The empty slots [first, end) of layer `index` take the most routed experts the cache lacks,
+    // copied on the rank's side stream; the rest become free slots, taken last.
+    void refill(std::size_t index, std::uint32_t first, std::uint32_t end);
     // A spare event of `rank`, or a new one made on its device.
     cudaEvent_t take_event(std::size_t rank);
     DeviceContext& device_;
@@ -185,6 +217,16 @@ private:
     std::vector<unsigned char> holding_;
     std::vector<cudaEvent_t> handover_;
     std::vector<Loan> loans_;
+
+    // By rank: an elastic cache's region, the layers in the order their slots come and how many
+    // slots of that order are backed.
+    struct Elastic {
+        GrowableRegion region;
+        std::vector<std::uint32_t> order;
+        std::size_t taken = 0;
+    };
+
+    std::vector<Elastic> elastic_;
     ExpertCacheStats stats_;
     // Guards the bookkeeping, which the misses' service thread changes through admit.
     mutable std::mutex mutex_;

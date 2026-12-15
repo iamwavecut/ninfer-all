@@ -607,6 +607,64 @@ int run_shared(KvCacheStorage storage, std::uint32_t seed, int owners, int slots
     return failures;
 }
 
+// A pool whose backing grows with its sequence: the resolves take the first `limit` slots, raised
+// before the calls that need more, also after a reset that keeps the limit.
+int run_limited(KvCacheStorage storage, std::uint32_t seed) {
+    constexpr int kLength = 8192, kSteps = 120;
+    Layer layer(storage, kLength, kLength / kBlock);
+    Sequence sequence(layer, seed, 64);
+    std::mt19937 random(seed ^ 0x1b873593u);
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const std::string base = std::string("kv_stream limited ") + storage_name(storage);
+    int failures = 0, limit = 0;
+    const auto raise = [&](int end) {
+        const int need = (end + kBlock - 1) / kBlock;
+        if (need <= limit) { return; }
+        limit = std::min(need + 16, layer.slots);
+        ops::kv_stream_limit(layer.map, limit, stream);
+    };
+    const auto within = [&](const std::string& label) {
+        const int wrong  = layer.check(label, stream);
+        const auto table = from_device<std::int32_t>(layer.map.table, std::size_t(layer.blocks));
+        const int last   = *std::max_element(table.begin(), table.end());
+        if (last >= limit) {
+            std::cerr << label << ": slot " << last << " lies past the limit " << limit << '\n';
+            return wrong + 1;
+        }
+        return wrong;
+    };
+    for (int step = 0; step < kSteps && failures == 0; ++step) {
+        if (step % 4 == 3) {
+            sequence.wide(64, stream);
+            continue;
+        }
+        if (step == kSteps / 2) { ops::kv_stream_reset(layer.map, stream, limit); }
+        const int t = 1 + int(random() % 3u); // the pool holds the blocks of three queries
+        raise(sequence.position() + t);
+        sequence.append(t, stream);
+        sequence.select(t, stream);
+        sequence.streamed(t, stream);
+        const std::string label =
+            base + " step " + std::to_string(step) + " limit=" + std::to_string(limit);
+        failures += sequence.compare(t, label, stream) + within(label);
+        sequence.advance(t);
+    }
+    const ops::KvStreamCounters counters = ops::kv_stream_counters(layer.map, stream);
+    if (counters.overflow || counters.copies == 0 || limit >= layer.slots) {
+        std::cerr << base << ": overflow=" << counters.overflow << " copies=" << counters.copies
+                  << " limit=" << limit << " of " << layer.slots << '\n';
+        ++failures;
+    }
+    // A reset without a limit gives every slot back.
+    ops::kv_stream_reset(layer.map, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::cout << base << ": " << counters.copies << " copies, limit " << limit << " of "
+              << layer.slots << '\n';
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -634,6 +692,7 @@ int main() {
             failures += run_selective_stage(storage, seed, tokens);
         }
         for (const Plan& plan : plans) { failures += run(storage, plan, seed++); }
+        failures += run_limited(storage, seed++);
     }
     // TP2's target attention has one KV head on either rank, while the
     // head rank also runs the unsharded MTP block. A3B uses groups of 8,
