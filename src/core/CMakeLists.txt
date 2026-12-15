@@ -8,6 +8,7 @@ add_library(ninfer_core_device STATIC
   device_wait.cu
   nvlink.cpp
   nvml_library.cpp
+  gpu_socket.cpp
   peer_preflight.cpp
   tensor_parallel.cu
 )

@@ -1626,6 +1626,7 @@ the others), the n-gram table as the separate artifact, one run per row:
 - **NUMA.** Unpinned on another two-socket RTX 3090 host (Xeon E5-2690 v4), Q2_0 decoded the short
   answer 9% slower with host experts and 43% slower with disk experts in the page cache than pinned
   to the GPU's node.
+  The Engine runs on [the GPU's socket](cli.md#hosts-with-several-cpu-sockets) by itself.
 - **The host.** Host and disk experts cross the host link, and disk experts are read by the CPU
   threads, so these rows measure the host as much as the card.
 

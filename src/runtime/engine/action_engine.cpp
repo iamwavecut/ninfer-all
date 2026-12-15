@@ -136,6 +136,7 @@ public:
 private:
     static DeviceContext open_device(const ActionEngineOptions& options) {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
+        runtime::run_beside_gpus(options.diagnostic_observer, {&options.device, 1});
         DeviceContext device(options.device);
         phase.complete();
         return device;
