@@ -1469,7 +1469,8 @@ void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
                     const auto& view = bound.at((*ids)[e].index).view;
                     if (!view.parts.empty()) {
                         auto& location = (*places)[e];
-                        const auto weight = native_weight(view);
+                        // A pinned FP8 expert is a row range of its layer's bank.
+                        const auto weight = native_weight(view, 0.0F, /*expert_bank=*/true);
                         location.pinned = static_cast<const std::byte*>(weight.qdata);
                         if (location.scale_bytes) {
                             location.pinned_scales = static_cast<const std::byte*>(weight.scales);
