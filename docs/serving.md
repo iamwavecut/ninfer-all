@@ -1550,6 +1550,15 @@ Gemma 4 one when it turns thinking on.
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
 
+A thinking request without a budget keeps output for its answer: when only
+`--thinking-answer-reserve` tokens (512 by default) of its output limit and the close below are left
+and the reasoning is still open, the reasoning closes as at a budget, so the reply ends with an
+answer and not inside its thinking. The reserve is at most a third of the output limit, or 64 tokens
+where a third is less; a limit of 91 tokens or less keeps none. `--thinking-answer-reserve 0` turns
+it off. Qwen4-35B-A3B UD-IQ4_XS answered truetok's core questions that think (MATH-500, GPQA
+Diamond, IFEval, MMLU-Pro; output limits of 2,560 and 1,536 tokens) with no empty reply instead of
+18 of 93 and solved 63 instead of 56; none that it had solved without the reserve was lost.
+
 Generated reasoning closes at a `</think>` followed by a line break (the model writes
 `\n</think>\n\n`) or by the end of the turn. A `</think>` the model quotes while reasoning,
 followed by a space, punctuation or other text on the same line, stays reasoning, so the rest of
@@ -3027,6 +3036,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--gdn-state-fp16` | keep the GDN recurrent state of the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4 in FP16, which halves it in each sequence, snapshot and Host StateImage ([quality trades](maintainer/quality-trade-experiments.md#fp16-gdn-state)) | FP32 |
 | `--default-max-tokens N` | output limit when omitted by a request; see [default output limit](#default-output-limit) | largest budget that keeps every lane admissible |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
+| `--thinking-answer-reserve N` | output tokens a thinking request without a budget keeps for its answer ([answer reserve](#openai-chat-completions)); `0` keeps none | `512` |
 | `--no-webui` | stop serving a WebUI built in with `NINFER_WEBUI_DIR` | served when built in |
 | `--webui-mcp-proxy` | relay the WebUI's MCP traffic at `/cors-proxy` (http and https targets) | off |
 | `--ui-config-file PATH` | a JSON object of WebUI settings, reported as `/props` `ui_settings` ([WebUI](#webui)) | none |

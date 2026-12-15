@@ -208,10 +208,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("prompt tokens", std::to_string(result.prompt.prompt_tokens));
     print_metric("reused prompt tokens", std::to_string(result.reused_prompt_tokens));
     print_metric("generated tokens", std::to_string(generated));
-    if (result.thinking.requested_budget) {
-        print_metric("thinking budget", std::to_string(*result.thinking.requested_budget));
+    if (result.thinking.requested_budget || result.thinking.effective_budget) {
+        if (result.thinking.requested_budget) {
+            print_metric("thinking budget", std::to_string(*result.thinking.requested_budget));
+        }
         if (result.thinking.effective_budget &&
-            *result.thinking.effective_budget != *result.thinking.requested_budget) {
+            result.thinking.effective_budget != result.thinking.requested_budget) {
             print_metric("effective thinking budget",
                          std::to_string(*result.thinking.effective_budget));
         }
@@ -399,6 +401,7 @@ int main(int argc, char** argv) {
         request.execution.banned_scripts          = cli.banned_scripts;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
+        request.execution.thinking.answer_reserve = cli.thinking_answer_reserve;
         request.execution.thinking.loop           = cli.reasoning_loop;
         request.stop.token_ids                    = cli.stop_token_ids;
         request.stop.strings                      = cli.stop_strings;

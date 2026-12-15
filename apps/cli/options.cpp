@@ -415,6 +415,9 @@ std::string usage_text(const char* argv0) {
            "  --reasoning-effort E          none, off, minimal, low, medium, high, xhigh or max\n"
            "  --thinking-budget N           cap model-origin thinking tokens; inserted\n"
            "                                control tokens count toward --max-new\n"
+           "  --thinking-answer-reserve N   without a budget, output tokens kept for the\n"
+           "                                answer, at most a third of --max-new: thinking\n"
+           "                                still open there closes (default 512; 0: off)\n"
            "  --reasoning-loop off|stop|conclude\n"
            "                                every 512 thinking tokens, test whether the\n"
            "                                thinking repeats whole passages; stop ends the\n"
@@ -716,6 +719,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.enable_thinking = on; })) {
         } else if (arg == "--thinking-budget") {
             options.thinking_budget = parse_u32(value(arg), "thinking-budget");
+        } else if (arg == "--thinking-answer-reserve") {
+            options.thinking_answer_reserve =
+                parse_u32(value(arg), "thinking-answer-reserve", true);
         } else if (arg == "--reasoning-loop") {
             options.reasoning_loop = ninfer::product::parse_reasoning_loop_action(value(arg));
         } else if (arg == "--reasoning-effort") {
