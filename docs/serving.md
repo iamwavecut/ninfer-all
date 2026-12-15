@@ -2828,7 +2828,8 @@ computes when the adapter's `lora_a` is r^T W, W being the site's weight. NInfer
 `lora_a` and does not check it against the weights: an adapter of another form steers the model
 differently from llama.cpp. Startup refuses a rank above one, a `lora_b` that differs between sites,
 any other projection (`attn_q`, the MoE experts and so on) and activated LoRA, naming the tensor.
-At most 8 adapters load, and their edits add up.
+At most 8 adapters load, and their edits add up. A PEFT adapter of any rank merges into an artifact
+at [conversion](weight-conversion.md#merge-a-lora-adapter).
 
 A request scales the adapters with llama.cpp's `lora` field on every API:
 `"lora": [{"id": 0, "scale": 1.5}]`. `id` is the adapter's position in the `--lora` and
