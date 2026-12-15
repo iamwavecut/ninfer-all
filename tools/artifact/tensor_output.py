@@ -42,6 +42,15 @@ class TensorOutput:
         self.format = get_format(obj.format)
         self._padding_initialized = False
         self._divisors: list[bytes | None] = [None] * obj.divisors
+        # Squared error of the stored values against the source's, and the source's energy.
+        self.squared_error = 0.0
+        self.energy = 0.0
+
+    def note_error(self, source: torch.Tensor, stored: torch.Tensor) -> None:
+        """Add what rounding `source` to `stored` cost to the conversion report's error."""
+        exact = source.to(device=stored.device, dtype=torch.float64)
+        self.squared_error += float((stored.to(torch.float64) - exact).square().sum())
+        self.energy += float(exact.square().sum())
 
     def write_bytes(self, offset: int, data: bytes | memoryview) -> None:
         self.writer.write_region(self.object.id, offset, data)
