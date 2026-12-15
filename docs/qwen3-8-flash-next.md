@@ -861,13 +861,29 @@ the text workspace if either of these conditions holds after loading the weights
 
 - The pooled keys and the scores of a prompt chunk need more than half the free device memory.
 - Full KV exceeds the free memory and the estimated streamed prompt budget also exceeds it.
-  The estimate includes the pooled keys, a 16,384-position pool, twice the staging copy (one
-  copy allows for text activations and scratch), the FP32 Gated DeltaNet matrices in each
+  The estimate includes the pooled keys, a 16,384-position pool a sequence, twice the staging copy
+  (one copy allows for text activations and scratch), the FP32 Gated DeltaNet matrices in each
   sequence's live state, snapshot and hold, and 320 MiB of headroom.
 
-In the second case the Engine caps the automatic prompt chunk at 128 tokens or the verification
-batch size, whichever is larger. This applies with or without Vision. Shorter chunks can reduce
-prompt throughput. An explicit `--prefill-chunk` keeps its size.
+In the second case several sequences take one pool a layer that they share, of at least 32,768
+positions, instead of one each, and the automatic prompt chunk is at most 512 tokens. Their
+snapshots go to pinned host memory where the device has no room for them. Where the shared pool does
+not fit either, and with one sequence, the chunk is at most 128 tokens or the verification batch
+size, whichever is larger. This applies with or without Vision. An explicit `--prefill-chunk` keeps
+its size.
+
+Qwen4-35B-A3B UD-IQ4_XS with eight sequences of 147,456 positions, INT8 KV, the n-gram table in RAM
+and device experts, a chunk of 128 tokens with a pool for each sequence -> one of 512 tokens with
+the shared pool, tok/s:
+
+| | RTX 4090, 450 W | RTX 3090, 370 W |
+|---|---:|---:|
+| Prompt of 2,109 tokens | 3,386 -> 6,107 | 2,159 -> 4,852 |
+| Prompt of 31,443 tokens | 2,930 -> 6,666 | 1,981 -> 5,117 |
+| Decode after each, one request | 348, 331 -> 359, 338 | 278, 268 -> 263, 257 |
+| Decode, four summaries | 541 -> 535 | 469 -> 458 |
+| Decode, two summaries beside two code answers | 1,308 -> 1,170 | 1,093 -> 951 |
+| Decode, four summaries beside four code answers | 698 -> 649 | 588 -> 559 |
 
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
 query in the workspace, beside each attention layer's pooled keys (512 bytes a block). A block of 256
