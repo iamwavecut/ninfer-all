@@ -104,12 +104,15 @@ constexpr std::int32_t kTensorPieceColumns = 1024;
 constexpr std::uint32_t kMaxChunk = 4096;
 static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
               TensorParallelExchange::kPieces);
-// With device experts, bound indexer scores to those of 1,024 queries over 262,144 positions,
-// whatever the KV residency. Longer contexts use fewer queries per span through the native
-// window. Spans keep each query's scoring route and selection. Host and disk experts score the
-// whole call at once.
-constexpr std::size_t kDeviceExpertSelectKeyBytes =
+// With device experts, bound the indexer's workspace to the scores of 1,024 queries over 262,144
+// positions, whatever the KV residency. Longer contexts use fewer queries per span through the
+// native window. Spans keep each query's scoring route and selection. Host and disk experts score
+// the whole call at once.
+constexpr std::size_t kDeviceExpertSelectBytes =
     std::size_t(1024) * (262144 / 4 + 1) * sizeof(std::int32_t);
+// The narrowest prompt call whose indexer launches end at the blocks its last query sees; a
+// narrower call is as wide as a verification, whose Graphs replay at later positions.
+constexpr std::uint32_t kPromptSelectTokens = 64;
 
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
 // latent MoE's (Edge0), whose experts route as they were trained for it.
@@ -1546,7 +1549,9 @@ struct Executor::Impl {
     // 393 MiB at 204,800 positions, of which the rest of startup took 160 MiB (233 MiB free after
     // it), and 258 MiB at 215,040 (79 MiB after), which streams with this headroom.
     static constexpr std::uint64_t kResidentHeadroom = 320ULL << 20;
-    const std::size_t select_key_bytes;
+    // The indexer's workspace: the bound its spans keep at the full context (0: none), then what
+    // the widest chunk takes there, within which a call over fewer blocks selects in wider spans.
+    std::size_t select_span_bytes = 0;
     std::uint32_t max_logit_rows = 0;
     // A verification takes at most kMaximumSpeculativeRows sequences; more decode in plain steps.
     [[nodiscard]] std::uint32_t speculative_rows() const noexcept {
@@ -1782,8 +1787,8 @@ struct Executor::Impl {
           // Dense Qwen4 without PLE has no n-gram hash: its constants stay empty.
           ngram(config.ple_embed_dim != 0 ? derive_ngram_hash_constants(config.ngram)
                                           : NgramHashConstants{}),
-          select_key_bytes(m.options().experts == ExpertResidency::Device ? kDeviceExpertSelectKeyBytes
-                                                                         : 0) {
+          select_span_bytes(
+              m.options().experts == ExpertResidency::Device ? kDeviceExpertSelectBytes : 0) {
         if (options.prefill_chunk == 0 || options.prefill_chunk > kMaxChunk || options.sequences == 0 ||
             options.max_context == 0) {
             throw std::invalid_argument("qwen4_exp executor: chunk must be in [1, 4096]");
@@ -3193,11 +3198,12 @@ struct Executor::Impl {
                                             &plan.qsa->value, &plan.qsa->index},
                                            t, fp32_outputs),
                      projection_workspace(plan.qsa->output, t)});
-                bytes = std::max({bytes,
-                                  ops::qsa_indexer_select_workspace_bytes(
-                                      t, static_cast<std::int32_t>(pooled_slots), select_key_bytes),
-                                  ops::kv_stream_visited_bytes(static_cast<std::int32_t>(pages)),
-                                  ops::sparse_softmax_attention_workspace_bytes(t)});
+                bytes =
+                    std::max({bytes,
+                              ops::qsa_indexer_select_workspace_bytes(
+                                  t, static_cast<std::int32_t>(pooled_slots), select_span_bytes),
+                              ops::kv_stream_visited_bytes(static_cast<std::int32_t>(pages)),
+                              ops::sparse_softmax_attention_workspace_bytes(t)});
             }
             if (plan.ple) {
                 bytes = std::max(
@@ -3513,6 +3519,11 @@ struct Executor::Impl {
                 total + (rank.media_workspace ? rank.media_workspace : rank.workspace)->capacity() +
                 (rank.rows_workspace ? rank.rows_workspace->capacity() : 0);
             ranks.push_back(std::move(rank));
+        }
+        if (select_span_bytes != 0) {
+            select_span_bytes = ops::qsa_indexer_select_workspace_bytes(
+                static_cast<std::int32_t>(options.prefill_chunk),
+                static_cast<std::int32_t>(pooled_slots), select_span_bytes);
         }
     }
 
@@ -7058,7 +7069,7 @@ struct Executor::Impl {
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail,
                                     indexing, index_pages(state, rank));
         }
-        qsa_attend(a, state, rank, part, t, index, first, read,
+        qsa_attend(a, state, rank, part, t, index, first, in.first, read,
                    (pooled_read || selective) ? &cache : nullptr, false, selective, rows);
         if (streamed && !pooled_read) {
             ops::kv_stream_evict(state.map, block(in.first),
@@ -7119,18 +7130,18 @@ struct Executor::Impl {
                            .count    = m,
                            .offset   = part.offset + std::uint32_t(c)};
             qsa_attend(a, state, rank, sub, t, index.slice(1, c, m),
-                       Tensor(positions + c, DType::I32, {1}), read, streamed ? &cache : nullptr,
-                       gated);
+                       Tensor(positions + c, DType::I32, {1}), in.first + std::uint32_t(c), read,
+                       streamed ? &cache : nullptr, gated);
         });
     }
 
     // The selection and attention of one part's queries, whose rotated rows are in the pass's
     // plane, over the KV in `read` (a streamed layer's pool, resolved from `host`) and the pooled
-    // keys, which hold the part's positions; `index` is the part's indexer projection and `first`
-    // its first position on the device. `gated`: the attention takes the output gate of the
-    // part's columns (qsa_part_wide).
+    // keys, which hold the part's positions; `index` is the part's indexer projection, `first` its
+    // first position on the device and `begin` the same on the host. `gated`: the attention takes
+    // the output gate of the part's columns (qsa_part_wide).
     void qsa_attend(const QsaPlan& a, LayerState& state, RankState& rank, const Part& part,
-                    std::int32_t t, const Tensor& index, const Tensor& first,
+                    std::int32_t t, const Tensor& index, const Tensor& first, std::uint32_t begin,
                     const PagedKVLayerView& read, const PagedKVLayerView* host = nullptr,
                     bool gated = false, bool selective = false,
                     ops::SparseDecodeRows* rows = nullptr) {
@@ -7141,6 +7152,14 @@ struct Executor::Impl {
         const auto d         = static_cast<std::int32_t>(config.head_dim);
         const auto nq        = query_heads(a);
         Tensor qo(columns(p.qo, d * nq, part.column, 2), DType::BF16, {d, nq, n});
+        // A prompt call's launches cover the blocks its last query sees; a decode round, which the
+        // Graphs replay at later positions, covers the whole context's.
+        const std::uint32_t blocks =
+            static_cast<std::uint32_t>(n) >= std::max(kPromptSelectTokens, verify_width + 1)
+                ? std::min(pooled_slots,
+                           (begin + static_cast<std::uint32_t>(n)) / config.indexer_compress_ratio +
+                               1)
+                : pooled_slots;
         const Tensor pooled(state.index_base(), DType::FP32,
                             {static_cast<std::int32_t>(config.indexer_head_dim),
                              static_cast<std::int32_t>(pooled_slots)});
@@ -7154,8 +7173,8 @@ struct Executor::Impl {
             auto scope = ws.scope();
             ops::qsa_indexer_select(index, first, iw, config.rms_norm_eps, options.rope_yarn,
                                     pooled, ws, selected, counts,
-                                    rank.side_index ? rank.side.stream : s, select_key_bytes,
-                                    index_pages(state, rank));
+                                    rank.side_index ? rank.side.stream : s, select_span_bytes,
+                                    index_pages(state, rank), static_cast<std::int32_t>(blocks));
         }
         // With the indexer on the side stream, the gate's plane is ready on the rank's own.
         const bool gate_here = std::exchange(rank.side_index, false);
@@ -11952,7 +11971,7 @@ struct Executor::Impl {
         ops::take_columns(row, column, s);
         const Part one{.sequence = &sequence, .column = 0, .count = 1};
         qsa_attend(a, sequence.mtp, rank, one, 1, Tensor(p.q, DType::BF16, {a.index.rows, 1}),
-                   Tensor(f.step_positions, DType::I32, {1}),
+                   Tensor(f.step_positions, DType::I32, {1}), sequence.position,
                    sequence_kv(sequence.mtp, rank, a.kv_heads));
         qsa_output(a, rank, std::span(&one, 1), 1, nullptr);
         mtp_leave(1, true);

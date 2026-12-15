@@ -271,8 +271,12 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false, bool 
     return failures;
 }
 
+// Where a case puts the pooled keys of the blocks that a split selection samples for a row's bound.
+enum class Sample { Any, Largest, Smallest };
+
 int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
-                   int workspace_tokens = 0, std::size_t key_bytes = 0, bool paged = false) {
+                   int workspace_tokens = 0, std::size_t span_bytes = 0, bool paged = false,
+                   Sample sample = Sample::Any) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
                  std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, 9100 + tokens, -2.0f, 2.0f);
@@ -282,6 +286,19 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     if (ties) { std::fill(seq.projection.begin(), seq.projection.end(), 0.0f); }
     std::vector<float> keys(std::size_t(capacity) * kDim);
     fill_uniform(keys, 9111, -2.0f, 2.0f);
+    if (sample != Sample::Any) {
+        // The sample of the rows of up to 96 x 1,024 blocks: one block of each `stride`, at the
+        // selection's phases.
+        const int blocks = (first + tokens) / 4, stride = std::max((blocks + 1023) / 1024, 2);
+        for (int i = 0; i < blocks / stride; ++i) {
+            const int b =
+                i * stride + static_cast<int>((static_cast<unsigned>(i) * 2654435761u >> 16) %
+                                              static_cast<unsigned>(stride));
+            for (int d = 0; d < kDim; ++d) {
+                keys[std::size_t(b) * kDim + d] *= sample == Sample::Largest ? 8.0f : 0.125f;
+            }
+        }
+    }
     // Public pooled keys are FP32 inputs to select; the oracle uses those exact values.
     std::vector<std::vector<double>> pooled(capacity, std::vector<double>(kDim));
     for (int b = 0; b < capacity; ++b) {
@@ -315,15 +332,15 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     Tensor counts(d_counts.data(), DType::I32, {tokens});
     const ops::QsaIndexerWeights weights{&norm, nullptr};
     WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(
-        workspace_tokens > 0 ? workspace_tokens : tokens, capacity, key_bytes));
+        workspace_tokens > 0 ? workspace_tokens : tokens, capacity, span_bytes));
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     int failures = 0;
     {
         const auto step = [&] {
-            ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(), pool, workspace,
-                                   selected, counts, stream, key_bytes,
-                                   paged ? static_cast<const int*>(table.data()) : nullptr);
+            ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(), pool,
+                                    workspace, selected, counts, stream, span_bytes,
+                                    paged ? static_cast<const int*>(table.data()) : nullptr);
         };
         cudaGraphExec_t graph = nullptr;
         for (int replay = 0; replay < 2; ++replay) {
@@ -350,6 +367,30 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
                 if (ties) {
                     for (int i = 0; i < sizes[t]; ++i) {
                         if (got[std::size_t(t) * kTop + i] != i) { ++failures; break; }
+                    }
+                }
+            }
+            if (replay == 0) {
+                // Launches over the blocks in use score and select as those over every block.
+                ops::qsa_indexer_select(
+                    projection, positions, weights, kEps, yarn.op(), pool, workspace, selected,
+                    counts, stream,
+                    ops::qsa_indexer_select_workspace_bytes(tokens, capacity, span_bytes),
+                    paged ? static_cast<const int*>(table.data()) : nullptr,
+                    std::min(capacity, (position + tokens) / 4 + 1));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const auto same = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
+                const auto same_sizes = from_device<int>(d_counts.data(), tokens);
+                for (int t = 0; t < tokens; ++t) {
+                    if (same_sizes[t] != sizes[t] ||
+                        !std::equal(got.begin() + std::size_t(t) * kTop,
+                                    got.begin() + std::size_t(t) * kTop +
+                                        std::clamp(sizes[t], 0, kTop),
+                                    same.begin() + std::size_t(t) * kTop)) {
+                        std::cerr << "qsa blocks in use: T=" << tokens << " p=" << position + t
+                                  << " differs\n";
+                        ++failures;
+                        break;
                     }
                 }
             }
@@ -390,7 +431,7 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
 int spanned_selection_case() {
     // Qwen4-35B-A3B: four 128-wide query heads, one key and four positions per block.
     constexpr int tokens = 257, first = 4097, capacity = (first + tokens) / 4 + 1;
-    constexpr std::size_t key_bytes = std::size_t(256) * capacity * sizeof(std::int32_t);
+    const std::size_t span_bytes = ops::qsa_indexer_select_workspace_bytes(256, capacity);
     std::vector<float> queries(std::size_t(tokens) * kProjection);
     std::vector<float> keys(std::size_t(capacity) * kDim);
     fill_uniform(queries, 9120, -2.0f, 2.0f);
@@ -436,7 +477,7 @@ int spanned_selection_case() {
         return std::pair{std::move(ids), std::move(sizes)};
     };
     const auto whole = select(0);
-    const auto spanned = select(key_bytes);
+    const auto spanned = select(span_bytes);
     if (whole != spanned || !std::all_of(spanned.second.begin(), spanned.second.end(),
                                          [](int count) { return count == kTop; })) {
         std::cerr << "qsa selection: spanned and unspanned results differ or lack a full top-k\n";
@@ -581,31 +622,58 @@ int main() {
     // Ties kept across the selection's per-warp segments, and a row that ends mid-warp.
     failures += selection_case(5, 2048, 9000, true);
     failures += selection_case(1, 8191, 40000);
-    // Split selections of a few queries past 4,096 blocks: a second part of one block, then of 100
-    // (all its blocks candidates), and ties across three parts.
+    // Split selections past 6,144 blocks, in one launch (a few queries over a few parts) and in
+    // three: rows on both sides of 6,144 visible blocks, a last part of one block, then of 100,
+    // ties across three parts (every key at the bound, more than the entries hold: rows selected
+    // whole), and queries of both kinds in one call.
+    failures += selection_case(12, 6200, 24570);
+    failures += selection_case(100, 6400, 24500);
     failures += selection_case(1, 4200, 16387);
-    failures += selection_case(2, 4300, 16784);
+    failures += selection_case(2, 8300, 32769);
+    failures += selection_case(3, 8300, 33165);
     failures += selection_case(3, 12000, 47990, true);
-    // A split call of 63 queries in the workspace of 64 (which select unsplit).
+    failures += selection_case(63, 12000, 47900, true);
+    failures += selection_case(9, 16384, 32760);
+    failures += selection_case(100, 16384, 32700);
+    failures += selection_case(8, 262144, 1048560);
     failures += selection_case(63, 8300, 32700, false, {}, 64);
+    // Rows whose sample misleads the bound: its blocks hold the largest keys (fewer than 512 of the
+    // row reach the bound) or the smallest (most do).
+    for (const Sample sample : {Sample::Largest, Sample::Smallest}) {
+        failures += selection_case(2, 12000, 47900, false, {}, 0, 0, false, sample);
+        failures += selection_case(70, 20000, 79900, false, {}, 0, 0, true, sample);
+    }
     failures += selection_case(128, 8192, 32700);
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
     failures += spanned_selection_case();
-    // Within a key budget (the executor's: the scores of 1,024 queries over 65,537
-    // blocks) a call selects at once if its scores fit, else span by span: 768 + 256 queries one
-    // block past the budget; 256 + 256 + 88 and 256 + 1 over a 1,048,576-token context's blocks.
+    // Within a workspace budget (the executor's: the scores of 1,024 queries over 65,537 blocks) a
+    // call selects at once if it fits, else span by span: 768 + 256 queries over 65,538 blocks;
+    // 256 + 256 + 88 and 256 + 1 over a 1,048,576-token context's blocks.
     const std::size_t budget = std::size_t(1024) * 65537 * 4;
     failures += selection_case(1024, 16385, 61000, true, {}, 0, budget);
     failures += selection_case(1024, 65538, 0, false, {}, 0, budget);
     failures += selection_case(600, 262145, 2050, false, {}, 0, budget);
     failures += selection_case(257, 262145, 32700, false, {}, 0, budget);
-    if (ops::qsa_indexer_select_workspace_bytes(1024, 65537, budget) < budget ||
+    if (ops::qsa_indexer_select_workspace_bytes(1024, 50000, budget) !=
+            ops::qsa_indexer_select_workspace_bytes(1024, 50000) ||
         ops::qsa_indexer_select_workspace_bytes(1024, 262145) < std::size_t(1024) * 262145 * 4) {
-        std::cout << "FAIL: a call within its key budget, or without one, selects span by span\n";
+        std::cout << "FAIL: a call within its budget, or without one, selects span by span\n";
         ++failures;
     }
+    // The workspace of a long context holds the calls of its shorter positions, in wider spans.
+    const std::size_t longest = ops::qsa_indexer_select_workspace_bytes(1024, 262145, budget);
+    for (const int capacity : {1000, 8192, 8193, 20000, 65536, 100000, 131072, 200000, 262144}) {
+        for (const int tokens : {1, 63, 64, 255, 256, 257, 1023, 1024}) {
+            if (ops::qsa_indexer_select_workspace_bytes(tokens, capacity, longest) > longest) {
+                std::cout << "FAIL: " << tokens << " queries over " << capacity
+                          << " blocks leave the workspace of 262,145\n";
+                ++failures;
+            }
+        }
+    }
+    failures += selection_case(257, 65538, 260000, false, {}, 0, longest);
     if (ops::qsa_indexer_select_workspace_bytes(1024, 262145, budget) >
         ops::qsa_indexer_select_workspace_bytes(256, 262145) + 4096) {
         std::cout << "FAIL: a 1,024-query call takes more workspace than its spans\n";
