@@ -3730,9 +3730,10 @@ int test_strict_call_ends_open_thinking(const Frontend& frontend) {
 
     // Feeds `text` in rounds of `round` tokens, then the stop token where the grammar admits it.
     const auto run = [&](const std::string& text, std::size_t round,
-                         ninfer::ThinkingControlOptions options = {}) {
+                         ninfer::ThinkingControlOptions options     = {},
+                         ninfer::StructuredOutputOptions structured = {}) {
         Turn turn;
-        auto session       = frontend.make_output_session(prompt, {}, {}, options);
+        auto session       = frontend.make_output_session(prompt, {}, {}, options, structured);
         const auto tokens  = fixture_tokenizer().encode(text);
         const auto publish = [&](const auto& output) {
             for (const auto& delta : output) {
@@ -3783,6 +3784,12 @@ int test_strict_call_ends_open_thinking(const Frontend& frontend) {
         failures += check(run(thinking + call + "\n" + call, round).calls.size() == 2 &&
                               run(thinking + call + call, round).calls.size() == 2,
                           "parallel strict calls in open thinking were not returned");
+        // Beside a response format the call ends the thinking too.
+        const Turn beside =
+            run(thinking + call, round, {}, {.kind = ninfer::StructuredOutputKind::JsonObject});
+        failures += check(beside.finished && beside.calls.size() == 1 &&
+                              beside.reasoning == thinking && beside.content.empty(),
+                          "a call in open thinking beside a response format was not returned");
         const Turn closed = run(thinking + "</think>\n\n" + call, round);
         failures += check(closed.calls.size() == 1 && closed.reasoning == thinking,
                           "a strict call after </think> changed");

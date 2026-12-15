@@ -132,12 +132,14 @@ forced_tool(const ToolCallOutputContract& contract);
 // or uniqueItems, which only the final-response path enforces) throws std::invalid_argument.
 [[nodiscard]] std::string tool_call_text_format(const ToolCallOutputContract& contract);
 
-// Beside tool_call_text_format, for a response that starts in thinking. A model can open a call
-// without closing its thinking: the call then ends the thinking. The first format is the thinking
-// up to `</think>` or `<tool_call>`, the second a whole response whose thinking ends at a call:
-// that text, then nothing but calls under the envelope above.
-[[nodiscard]] std::string reasoning_before_calls_format();
-[[nodiscard]] std::string calls_ending_reasoning_format(const ToolCallOutputContract& contract);
+// For a constrained response that starts in thinking. A model can open a call without closing its
+// thinking: the call then ends the thinking. The first format is the thinking up to its close
+// marker or `call`, the family's call opener (empty without tools); the second a whole response
+// whose thinking ends at a call: that text, then nothing but `calls`, the family's
+// *_structured_tool_call_format.
+[[nodiscard]] std::string open_reasoning_format(std::string_view close, std::string_view call);
+[[nodiscard]] std::string calls_ending_reasoning_format(const std::string& reasoning,
+                                                        const std::string& calls);
 
 // `code` is the Markdown code state of the text before `text`: a marker inside code is skipped.
 [[nodiscard]] ParsedToolCallOutput

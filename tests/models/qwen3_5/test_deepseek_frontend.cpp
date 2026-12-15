@@ -806,6 +806,49 @@ void test_prompt_and_output() {
                "strict call output: [" + turn.content + "]");
     }
     {
+        // A calls block opened in unfinished thinking ends the thinking there, under strict tools
+        // and beside a response format: the block is constrained and then the turn can end.
+        for (const bool json : {false, true}) {
+            auto input                    = user_prompt("Weather in Paris?");
+            input.options.enable_thinking = true;
+            input.options.tool_jsons.push_back(strict);
+            const auto prompt = frontend.prepare(std::move(input));
+            auto session      = frontend.make_output_session(
+                prompt, {}, {}, {},
+                ninfer::StructuredOutputOptions{.kind =
+                                                    json ? ninfer::StructuredOutputKind::JsonObject
+                                                         : ninfer::StructuredOutputKind::None});
+            const std::string block =
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n" + city +
+                "true\">Paris</｜DSML｜ parameter>\n" + parameter +
+                "days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls>";
+            const auto grammar = session.grammar_state();
+            expect(prompt.summary().starts_in_reasoning && grammar != nullptr &&
+                       !admits(*grammar, "Look.<｜DSML｜ calls>\n", 'x'),
+                   "a call in open thinking is constrained");
+            std::string reasoning, content;
+            const auto feed = [&](std::span<const ninfer::TokenId> tokens) {
+                const auto decision =
+                    session.preview_model(tokens, 100'000, ninfer::FinishReason::OutputLimit);
+                for (const auto& delta : session.commit_preview()) {
+                    (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) +=
+                        delta.text;
+                }
+                return decision.finish_reason;
+            };
+            for (const ninfer::TokenId token : bytes("Look." + block)) { feed({&token, 1}); }
+            const ninfer::TokenId end = frontend.default_stop_policy().token_ids.front();
+            expect(feed({&end, 1}) == ninfer::FinishReason::StopToken,
+                   "the turn ends after a call that ended its thinking");
+            const auto calls = session.take_tool_calls();
+            expect(reasoning == "Look." && content.empty() && calls.size() == 1 &&
+                       Json::parse(calls[0].arguments_json) ==
+                           Json({{"city", "Paris"}, {"days", 3}}),
+                   "a call in open thinking is returned: [" + reasoning + "|" + content + "]");
+        }
+    }
+    {
         // A forced strict call: the grammar starts in its parameters.
         auto input                     = user_prompt("Weather in Paris?");
         input.options.enable_thinking  = false;

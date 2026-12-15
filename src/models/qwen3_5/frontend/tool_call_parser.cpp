@@ -1155,19 +1155,17 @@ std::string tool_call_text_format(const ToolCallOutputContract& contract) {
     return Json{{"type", "sequence"}, {"elements", std::move(elements)}}.dump();
 }
 
-std::string reasoning_before_calls_format() {
-    return Json{{"type", "any_text"}, {"excludes", Json::array({"</think>", kToolOpen})}}.dump();
+std::string open_reasoning_format(std::string_view close, std::string_view call) {
+    // OutputSession reads `</think>` as a close in every family.
+    Json excludes = Json::array({"</think>"});
+    if (close != "</think>") { excludes.push_back(close); }
+    if (!call.empty()) { excludes.push_back(call); }
+    return Json{{"type", "any_text"}, {"excludes", std::move(excludes)}}.dump();
 }
 
-std::string calls_ending_reasoning_format(const ToolCallOutputContract& contract) {
-    Json alternatives = Json::array();
-    for (const auto& tool : contract.tools) { alternatives.push_back(call_format(tool)); }
-    return Json{
-        {"type", "sequence"},
-        {"elements", Json::array({Json::parse(reasoning_before_calls_format()),
-                                  Json{{"type", "plus"},
-                                       {"content", Json{{"type", "or"},
-                                                        {"elements", std::move(alternatives)}}}}})}}
+std::string calls_ending_reasoning_format(const std::string& reasoning, const std::string& calls) {
+    return Json{{"type", "sequence"},
+                {"elements", Json::array({Json::parse(reasoning), Json::parse(calls)})}}
         .dump();
 }
 
