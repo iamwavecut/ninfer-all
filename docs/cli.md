@@ -771,8 +771,10 @@ A value that is not a whole number of seconds fails startup.
 
 The registered model IDs have a native context limit of 262,144 tokens. `--max-context` accepts up
 to four times that, 1,048,576 tokens, with plain RoPE or YaRN (`--rope-yarn`) past the native
-window. What fits depends on the card, the artifact, the media workload, the output budget and the
-KV format. The artifact describes its model configuration and weight representations;
+window. Every family rotates by the exact product of a position and its FP32 frequency, which a
+rounded FP32 product misses by up to 0.03 radians at a million positions. What fits depends on the
+card, the artifact, the media workload, the output budget and the KV format. The artifact describes
+its model configuration and weight representations;
 `--kv-dtype` independently selects runtime KV storage, BF16 by default. Nine formats — `bf16`,
 `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `k8v4`, `nvfp4` — are accepted on every
 build target, and the tenth, `bf16p`, from sm_75 on: the Blackwell-only `mma.sync...kind::f8f6f4` restriction applies to FP8/NVFP4

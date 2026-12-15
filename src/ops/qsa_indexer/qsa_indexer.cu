@@ -20,6 +20,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/pre_sm80.cuh"
 #include "ops/common/radix_select.cuh"
+#include "ops/common/rope_angle.cuh"
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
@@ -129,7 +130,7 @@ struct QsaRope {
 // cos and sin of pair `pair` at `position` under YaRN.
 __device__ __forceinline__ void yarn_sincos(const QsaRope& rope, int pair, int position,
                                             float* sine, float* cosine) {
-    sincosf(static_cast<float>(position) * rope.inverse_frequency[pair], sine, cosine);
+    rope_sincos(static_cast<float>(position), rope.inverse_frequency[pair], sine, cosine);
     *sine *= rope.attention_factor;
     *cosine *= rope.attention_factor;
 }
@@ -158,8 +159,7 @@ __device__ void norm_rope_row(float* values, DirectWeight weight, float eps, boo
         if constexpr (Yarn) {
             yarn_sincos(rope, lane128, position, &sine, &cosine);
         } else {
-            const float angle = static_cast<float>(position) * rope_frequency(lane128);
-            sincosf(angle, &sine, &cosine);
+            rope_sincos(static_cast<float>(position), rope_frequency(lane128), &sine, &cosine);
         }
         const float x1 = values[lane128], x2 = values[lane128 + kRotaryPairs];
         values[lane128]                = x1 * cosine - x2 * sine;
@@ -657,8 +657,7 @@ __global__ void __launch_bounds__(kScoreThreads)
         if constexpr (Yarn) {
             yarn_sincos(rope, lane, position, &sine, &cosine);
         } else {
-            const float angle = static_cast<float>(position) * rope_frequency(lane);
-            sincosf(angle, &sine, &cosine);
+            rope_sincos(static_cast<float>(position), rope_frequency(lane), &sine, &cosine);
         }
         const float x1 = x[0], x2 = x[1];
         x[0] = x1 * cosine - x2 * sine;
