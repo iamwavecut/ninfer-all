@@ -664,11 +664,11 @@ StructuredCompiler::compile_format(const std::string& format,
                                  ? Json{{"type", "any_text"},
                                         {"excludes", Json::array({envelope.reasoning_close})}}
                                  : Json::parse(envelope.reasoning_format);
-            content        = Json{{"type", "sequence"},
-                                  {"elements", Json::array({std::move(reasoning),
-                                                            Json{{"type", "const_string"},
-                                                                 {"value", envelope.reasoning_close}},
-                                                            content})}};
+            content = Json{{"type", "sequence"},
+                           {"elements", Json::array({std::move(reasoning),
+                                                     Json{{"type", "const_string"},
+                                                          {"value", envelope.reasoning_close}},
+                                                     content})}};
         }
         if (!envelope.response_alternative_format.empty()) {
             content =

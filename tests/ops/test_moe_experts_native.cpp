@@ -189,15 +189,17 @@ struct E4m3Bank {
             }
             payloads.emplace_back(bytes);
             payloads.back().copy_from_host(raw.data(), raw.size());
-            WeightParent parent{weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
-                                                std::array<std::uint64_t, 2>{unsigned(n), unsigned(k)}),
-                                static_cast<const std::byte*>(payloads.back().p)};
+            WeightParent parent{
+                weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+                                std::array<std::uint64_t, 2>{unsigned(n), unsigned(k)}),
+                static_cast<const std::byte*>(payloads.back().p)};
             const WeightView view{{unsigned(n), unsigned(k)}, {{&parent, 0, std::uint64_t(n) * k}}};
             const ops::WeightInput input{view, ops::LinearPolicy::AllowA8};
             prepared.push_back(ops::prepare_native_expert(input, n, k, false));
             bool refused = false;
-            try { (void)ops::prepare_native_expert({view, ops::LinearPolicy::A16Only}, n, k, false); }
-            catch (const std::invalid_argument&) { refused = true; }
+            try {
+                (void)ops::prepare_native_expert({view, ops::LinearPolicy::A16Only}, n, k, false);
+            } catch (const std::invalid_argument&) { refused = true; }
             require(refused, "A16-only expert admitted the FP8 E4M3 tensor-core route");
         }
         std::vector<Weight> table(entries);
@@ -417,8 +419,8 @@ std::vector<double> expert(const E4m3Bank& gate, const E4m3Bank& up, const E4m3B
 // FP32 scale per 32-value group) and the weights stay row-scaled E4M3, so the oracle decodes the
 // stored E4M3 codes against their stored scales and evaluates the SwiGLU and the weighted merge in
 // FP64. Tokens below kMmaTokens (16) take the scalar path, which dequantizes the weights; the bound
-// is the same E4M3 activation bound as the integer A8 path. The scalar route runs on every card. Wider
-// calls need an E4M3 MMA image and must fail before launch if it is absent.
+// is the same E4M3 activation bound as the integer A8 path. The scalar route runs on every card.
+// Wider calls need an E4M3 MMA image and must fail before launch if it is absent.
 void run_e4m3() {
     E4m3Bank gate(I, H, DISTINCT, E, 21), up(I, H, DISTINCT, E, 35), down(H, I, DISTINCT, E, 49),
              sg(I, H, 1, 1, 63), su(I, H, 1, 1, 77), sd(H, I, 1, 1, 91);
@@ -431,7 +433,9 @@ void run_e4m3() {
             input[variant][c] = variant == 2 ? 0 : std::sin(float(c * 13 + variant * 7)) * 1.3f;
         }
         ninfer::test::round_to_bf16(input[variant]);
-        for (int e = 0; e < DISTINCT; ++e) { routed[variant].push_back(expert(gate, up, down, e, input[variant])); }
+        for (int e = 0; e < DISTINCT; ++e) {
+            routed[variant].push_back(expert(gate, up, down, e, input[variant]));
+        }
         shared_output[variant] = expert(sg, su, sd, 0, input[variant]);
     }
     const ops::NativeMoeWeights banks{gate.view(), up.view(), down.view(),
@@ -442,17 +446,22 @@ void run_e4m3() {
         std::vector<float> weights(ids.size()), shared(tokens);
         std::vector<double> expected(std::size_t(H) * tokens);
         for (int t = 0; t < tokens; ++t) {
-            for (int c = 0; c < H; ++c) { x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]); }
+            for (int c = 0; c < H; ++c) {
+                x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]);
+            }
             shared[t] = t == 0 ? 0 : 0.1f + (t % 7) * 0.1f;
             for (int slot = 0; slot < TOP; ++slot) {
                 const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
                 ids[t * TOP + slot] = e;
                 weights[t * TOP + slot] = float(slot + 1) / 55;
                 for (int c = 0; c < H; ++c) {
-                    expected[std::size_t(t) * H + c] += weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
+                    expected[std::size_t(t) * H + c] +=
+                        weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
                 }
             }
-            for (int c = 0; c < H; ++c) { expected[std::size_t(t) * H + c] += shared[t] * shared_output[t % 3][c]; }
+            for (int c = 0; c < H; ++c) {
+                expected[std::size_t(t) * H + c] += shared[t] * shared_output[t % 3][c];
+            }
         }
         DeviceBuffer dx(x.size() * 2), di(ids.size() * 4), dw(weights.size() * 4),
             ds(shared.size() * 4), dy(expected.size() * 4);
@@ -482,13 +491,15 @@ void run_e4m3() {
             require(std::isfinite(actual[j]), "E4M3 native expert output is not finite");
             const double delta = actual[j] - expected[j];
             error += delta * delta; norm += expected[j] * expected[j];
-            largest = std::max(largest, std::abs(delta)); peak = std::max(peak, std::abs(expected[j]));
+            largest = std::max(largest, std::abs(delta));
+            peak    = std::max(peak, std::abs(expected[j]));
         }
         const double relative = std::sqrt(error / std::max(norm, 1e-30));
         const double gross = largest / std::max(peak, 1e-15);
         std::cout << "native-e4m3 H=" << H << " T=" << tokens << " relative_l2=" << relative
                   << " max_over_peak=" << gross << '\n';
-        require(relative < 0.04 && gross < 0.16, "E4M3 native experts exceed their complete FP64 oracle bound");
+        require(relative < 0.04 && gross < 0.16,
+                "E4M3 native experts exceed their complete FP64 oracle bound");
     }
 }
 
@@ -496,9 +507,9 @@ void run_e4m3() {
 // tensor-core call through grouped_a16 -- the codes widen exactly to BF16 in the fragment load (the
 // codec the scalar small-T and dense A16 routes use) and the row's BF16 scale folds into the FP32
 // accumulator, the integer formats' grouped_a16 structure. The weights are therefore lossless
-// against the same FP64 oracle, and the bound matches the integer A16 routes': the activation is the
-// BF16 input and the only roundings are the FP32 accumulation and the per-group scale fold. Runs on
-// every target -- the BF16 MMA has a software path below sm_75, unlike the E4M3 MMA above.
+// against the same FP64 oracle, and the bound matches the integer A16 routes': the activation is
+// the BF16 input and the only roundings are the FP32 accumulation and the per-group scale fold.
+// Runs on every target -- the BF16 MMA has a software path below sm_75, unlike the E4M3 MMA above.
 void run_e4m3_a16() {
     E4m3Bank gate(I, H, DISTINCT, E, 21), up(I, H, DISTINCT, E, 35), down(H, I, DISTINCT, E, 49),
              sg(I, H, 1, 1, 63), su(I, H, 1, 1, 77), sd(H, I, 1, 1, 91);
@@ -511,7 +522,9 @@ void run_e4m3_a16() {
             input[variant][c] = variant == 2 ? 0 : std::sin(float(c * 13 + variant * 7)) * 1.3f;
         }
         ninfer::test::round_to_bf16(input[variant]);
-        for (int e = 0; e < DISTINCT; ++e) { routed[variant].push_back(expert(gate, up, down, e, input[variant])); }
+        for (int e = 0; e < DISTINCT; ++e) {
+            routed[variant].push_back(expert(gate, up, down, e, input[variant]));
+        }
         shared_output[variant] = expert(sg, su, sd, 0, input[variant]);
     }
     const ops::NativeMoeWeights banks{gate.view(true), up.view(true), down.view(true),
@@ -522,17 +535,22 @@ void run_e4m3_a16() {
         std::vector<float> weights(ids.size()), shared(tokens);
         std::vector<double> expected(std::size_t(H) * tokens);
         for (int t = 0; t < tokens; ++t) {
-            for (int c = 0; c < H; ++c) { x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]); }
+            for (int c = 0; c < H; ++c) {
+                x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]);
+            }
             shared[t] = t == 0 ? 0 : 0.1f + (t % 7) * 0.1f;
             for (int slot = 0; slot < TOP; ++slot) {
                 const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
                 ids[t * TOP + slot] = e;
                 weights[t * TOP + slot] = float(slot + 1) / 55;
                 for (int c = 0; c < H; ++c) {
-                    expected[std::size_t(t) * H + c] += weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
+                    expected[std::size_t(t) * H + c] +=
+                        weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
                 }
             }
-            for (int c = 0; c < H; ++c) { expected[std::size_t(t) * H + c] += shared[t] * shared_output[t % 3][c]; }
+            for (int c = 0; c < H; ++c) {
+                expected[std::size_t(t) * H + c] += shared[t] * shared_output[t % 3][c];
+            }
         }
         DeviceBuffer dx(x.size() * 2), di(ids.size() * 4), dw(weights.size() * 4),
             ds(shared.size() * 4), dy(expected.size() * 4);
@@ -551,24 +569,27 @@ void run_e4m3_a16() {
             require(std::isfinite(actual[j2]), "E4M3 a16-fallback expert output is not finite");
             const double delta = actual[j2] - expected[j2];
             error += delta * delta; norm += expected[j2] * expected[j2];
-            largest = std::max(largest, std::abs(delta)); peak = std::max(peak, std::abs(expected[j2]));
+            largest = std::max(largest, std::abs(delta));
+            peak    = std::max(peak, std::abs(expected[j2]));
         }
         const double relative = std::sqrt(error / std::max(norm, 1e-30));
         const double gross = largest / std::max(peak, 1e-15);
         std::cout << "native-e4m3-a16 H=" << H << " T=" << tokens << " relative_l2=" << relative
                   << " max_over_peak=" << gross << '\n';
-        require(relative < 0.001 && gross < 0.004,
-                "E4M3 a16-fallback experts exceed the integer A16 routes' complete FP64 oracle bound");
+        require(
+            relative < 0.001 && gross < 0.004,
+            "E4M3 a16-fallback experts exceed the integer A16 routes' complete FP64 oracle bound");
     }
 }
 
 // The int8 fallback's weight transform (dequant_e4m3_row_to_q8) against an independent oracle: the
-// same row-scaled E4M3 input the E4M3 route tests use, re-quantized group-wise (32 values) symmetrically around
-// zero. The oracle decodes the E4M3 codes exactly, widens by the stored BF16 row scale, and per group
-// takes amax/127 as its FP16 scale with round-to-nearest-even codes clamped to [-127, 127]; the
-// kernel's output is decoded through the RowSplit contract (codes at record*32+lane with
-// record = row*(k/32)+group, FP16 scales at (row*(k/32)+group)*2) and must land within half a group
-// scale of the true value -- a wrong layout, scale or code misses by whole values.
+// same row-scaled E4M3 input the E4M3 route tests use, re-quantized group-wise (32 values)
+// symmetrically around zero. The oracle decodes the E4M3 codes exactly, widens by the stored BF16
+// row scale, and per group takes amax/127 as its FP16 scale with round-to-nearest-even codes
+// clamped to [-127, 127]; the kernel's output is decoded through the RowSplit contract (codes at
+// record*32+lane with record = row*(k/32)+group, FP16 scales at (row*(k/32)+group)*2) and must land
+// within half a group scale of the true value -- a wrong layout, scale or code misses by whole
+// values.
 void run_dequant_q8() {
     for (const auto shape : {std::pair<int, int>{8, 64}, {512, 2048}, {2048, 512}}) {
         const int n = shape.first, k = shape.second;
@@ -599,7 +620,8 @@ void run_dequant_q8() {
             for (int g = 0; g < groups; ++g) {
                 float amax = 0.0f;
                 for (int lane = 0; lane < 32; ++lane) {
-                    amax = std::max(amax, std::fabs(float(exact[std::size_t(r) * k + g * 32 + lane])));
+                    amax =
+                        std::max(amax, std::fabs(float(exact[std::size_t(r) * k + g * 32 + lane])));
                 }
                 group_scale[std::size_t(r) * groups + g] = amax > 0.0f ? amax / 127.0f : 1.0f;
             }
@@ -608,8 +630,9 @@ void run_dequant_q8() {
         payload.copy_from_host(raw.data(), raw.size());
         const std::size_t out_bytes = ops::q8_row_split_parent_bytes(n, k);
         DeviceBuffer out(out_bytes);
-        ops::dequant_e4m3_row_to_q8(payload.p, static_cast<const std::byte*>(payload.p) + scale_offset,
-                                    n, k, out.p, nullptr);
+        ops::dequant_e4m3_row_to_q8(payload.p,
+                                    static_cast<const std::byte*>(payload.p) + scale_offset, n, k,
+                                    out.p, nullptr);
         std::vector<unsigned char> result(out_bytes, 0);
         out.copy_to_host(result.data(), result.size());
         double worst = 0;
@@ -620,7 +643,8 @@ void run_dequant_q8() {
                     std::uint16_t(result[scale_offset + record * 2]) |
                     (std::uint16_t(result[scale_offset + record * 2 + 1]) << 8);
                 const double sf = half_value(scale_word);
-                require(sf > 0 && std::isfinite(sf), "dequant_e4m3_row_to_q8 wrote a non-positive scale");
+                require(sf > 0 && std::isfinite(sf),
+                        "dequant_e4m3_row_to_q8 wrote a non-positive scale");
                 for (int lane = 0; lane < 32; ++lane) {
                     const std::int8_t code = std::int8_t(result[record * 32 + lane]);
                     const double got = double(code) * sf;

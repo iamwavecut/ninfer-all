@@ -834,9 +834,9 @@ std::string format_server_start_json(
         {"recover_invariant_failures", engine_options.recover_invariant_failures},
         {"wddm_evictable_budget", engine_options.wddm_evictable_budget},
         {"model_suspend", engine_options.suspend.enabled},
-        {"suspend_snapshot",
-         engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned ? "pinned"
-                                                                                  : "pageable"},
+        {"suspend_snapshot", engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned
+                                 ? "pinned"
+                                 : "pageable"},
         {"suspend_weights",
          engine_options.suspend.weights == SuspendWeightSource::Host ? "host" : "artifact"},
         {"auto_resume", engine_options.suspend.auto_resume},
@@ -845,7 +845,8 @@ std::string format_server_start_json(
         {"fp8_fuse_rmsnorm", engine_options.fp8_fuse_rmsnorm},
         {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
         {"ada_fp8", engine_options.ada_fp8},
-        {"ada_fp8_fallback", engine_options.ada_fp8_fallback == ninfer::AdaFp8Fallback::A16 ? "a16" : "int8"},
+        {"ada_fp8_fallback",
+         engine_options.ada_fp8_fallback == ninfer::AdaFp8Fallback::A16 ? "a16" : "int8"},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
         {"prefix_reuse", options.allow_prefix_reuse},
@@ -854,10 +855,9 @@ std::string format_server_start_json(
         {"speculative_draft_window", engine_options.speculative.draft_tokens},
         {"mtp_policy",
          engine_options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ? "adaptive" : "fixed"},
-        {"mtp_attention_window",
-         engine_options.speculative.mtp_attention_window
-             ? Json(*engine_options.speculative.mtp_attention_window)
-             : Json("auto")},
+        {"mtp_attention_window", engine_options.speculative.mtp_attention_window
+                                     ? Json(*engine_options.speculative.mtp_attention_window)
+                                     : Json("auto")},
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
