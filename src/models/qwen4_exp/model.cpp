@@ -1511,19 +1511,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
                                     "host and disk apply to MoE models");
     }
-    // If any stage needs a fallback, host FP8 experts go through the stream, which holds the stored
-    // codes or, under int8, requantizes cache misses in their slots.
-    bool stream_fp8 = false;
-    if (options.experts == ExpertResidency::Host && fp8_text_experts(reader)) {
-        for (std::size_t rank = 0; rank < device.size(); ++rank) {
-            const auto& d = device.rank(rank);
-            if (ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
-                !(options.ada_fp8 && d.compute_capability() == ops::kSm89ComputeCapability)) {
-                stream_fp8 = true;
-                break;
-            }
-        }
-    }
+    // Host FP8 experts go through the stream on every card: its slots serve all layers, where the
+    // native host banks' cache gives each layer the same number and admits one expert a call. The
+    // slots hold the stored codes or, under the int8 fallback, requantized misses.
+    const bool stream_fp8 = options.experts == ExpertResidency::Host && fp8_text_experts(reader);
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {
         if (options.tensor_split.size() != options.ranks || options.ranks < 2) {

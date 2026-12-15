@@ -79,8 +79,6 @@ ProjectionBytes planes(const Weight& weight) {
     case QType::Q5_G64_FP16: return {elements / 2, elements / 8, elements / 64 * 2};
     case QType::Q6_G64_FP16: return {elements / 2, elements / 4, elements / 64 * 2};
     case QType::Q8_G32_FP16: return {elements, 0, elements / 32 * 2};
-    // Keep one BF16 scale per output row alongside the E4M3 codes.
-    case QType::FP8_E4M3FN_ROW_BF16: return {elements, 0, std::size_t(weight.n) * 2};
     default: throw std::invalid_argument("hybrid experts: unsupported native format");
     }
 }
