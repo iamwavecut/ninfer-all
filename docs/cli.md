@@ -250,7 +250,7 @@ model of another hidden width, vocabulary or layer count. A Qwen3.5-core model c
 with a [condensed vocabulary](weight-conversion.md#a-condensed-vocabulary) refuses DFlash, DFlash2
 and DSpine, whose drafters predict the official token ids, and drafts with MTP or context lookup. Tencent's drafter for Qwen3.8-27B is
 published converted as
-[Qwen3.8-27B-DSpine-b16-NInfer.all](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer.all),
+[Qwen3.8-27B-DSpine-b16-NInfer-all](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all),
 and `python -m tools.convert --model CHECKPOINT --recipe dspine_q8 --out drafter.ninfer` converts
 another DSpine checkpoint (`dspine_bf16` keeps every weight in BF16). Every family takes a DSpine
 drafter: Qwen3.5-core models and Qwen3.8-Flash-Next with up to 15 drafts a round (its block of 16
@@ -695,9 +695,9 @@ and the first three where they take a loop adapter (`--loop-adapter`):
 
 ```bash
 # The repository's one .ninfer file.
-./build/apps/ninfer-serve WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer.all --kv-dtype rk8v4
+./build/apps/ninfer-serve WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all --kv-dtype rk8v4
 # A named file, for a repository that holds several.
-./build/apps/ninfer WaveCut/Qwen3.8-27B-DSpine-b16-NInfer.all:Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer \
+./build/apps/ninfer WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all:Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer \
   --prompt "Hello"
 ```
 
