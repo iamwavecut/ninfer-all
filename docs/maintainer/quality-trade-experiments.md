@@ -55,13 +55,19 @@ replay included.
 The 27B's GDN recurrent state is 48 layers x 48 heads x 128 x 128 FP32, 147 MiB per sequence slot,
 read and written every round. With `--gdn-state-fp16` the recurrence still computes in FP32 and only
 the stored state between steps is rounded: the four recurrent kernels (direct, batch update,
-record, replay fold) are templated on the storage type, and the chunked prefill kernels keep their
-FP32 interface with the wrapper staging FP16 through an FP32 workspace.
+record, replay fold) are templated on the storage type and round after every token, so a call of
+several tokens, a verification and the fold of its accepted tokens give what one call a token
+gives. The chunked prefill kernels keep their FP32 interface with the wrapper staging FP16 through
+an FP32 workspace, so a prompt step rounds once, at its end.
 
 Perplexity scores through prefill, which rounds the state only at chunk boundaries, so it cannot
 clear this option alone. `ninfer_gdn_state_fp16_test` runs 4,096 synthetic decode steps through the
 real Op with FP16 against FP32 state: the worst relative error is 0.339% at width 1 and 0.219% at
 width 4, flat over the run rather than growing. Greedy output on a real prompt was byte-identical.
+
+Qwen3.8-Flash-Next and Qwen4 take the same option: a Qwen4-35B-A3B sequence keeps 30 layers x 32
+heads x 128 x 128, 60 MiB in FP32. Its perplexity with the state rounded after every token and the
+decode speeds are in [Concurrent decoding](../qwen4-35b-a3b.md#concurrent-decoding).
 
 ## Integer activations
 

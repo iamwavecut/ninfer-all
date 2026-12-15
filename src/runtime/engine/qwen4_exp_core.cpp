@@ -464,6 +464,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     const runtime::RopeScalingPlan rope = runtime::resolve_rope_scaling(
         options, text.max_position_embeddings, runtime::kQwen4ExpRopeScaling);
     executor.rope_yarn       = rope.yarn;
+    executor.gdn_state_fp16  = options.gdn_state_fp16;
     // A chunk also holds a verification of every speculative row at once.
     const auto chunk_of = [&](std::uint32_t requested) {
         return std::max(std::clamp<std::uint32_t>(requested, 64, 4096),
@@ -1880,8 +1881,8 @@ struct Qwen4ExpCore::Impl {
         return std::string("qwen4_exp-image3-") +
                (stable_chunk ? "fixed" + std::to_string(stable_chunk) + "-" : "") +
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
-               "-kv" +
-               std::to_string(static_cast<int>(options.kv_cache)) +
+               "-kv" + std::to_string(static_cast<int>(options.kv_cache)) +
+               (options.gdn_state_fp16 ? "-gdn16" : "") +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dmtp() ? "-dmtp-" + instance.model->dmtp()->artifact_hex : "") +
                (instance.model->dspine() != nullptr

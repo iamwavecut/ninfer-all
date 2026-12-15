@@ -52,6 +52,9 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
     if (const char* ada = std::getenv("NINFER_FLASH_NEXT_ADA_FP8"); ada && *ada) {
         o.ada_fp8 = true;
     }
+    if (const char* state = std::getenv("NINFER_FLASH_NEXT_GDN_FP16"); state && *state == '1') {
+        o.gdn_state_fp16 = true;
+    }
     const char* devices = std::getenv("NINFER_FLASH_NEXT_DEVICES");
     std::string list = devices ? devices : "0,1";
     for (std::size_t begin = 0; begin < list.size();) {
@@ -579,8 +582,14 @@ void warm_prefix_test(const char* artifact) {
         check(fresh.reused_prompt_tokens == 0, "a request can opt out of prefix reuse");
         check(fresh.slot == -1 && fresh.session_digest.empty(),
               "a request that opts out leaves no cached session");
-        check(results[i].generated_token_ids == reference[i],
-              "each answer matches serial generation from an empty cache");
+        // A state kept in FP16 is rounded once more where a prompt resumes a stored prefix, so
+        // there its text may differ from a cold prompt's.
+        const bool same = results[i].generated_token_ids == reference[i];
+        if (setup.gdn_state_fp16) {
+            std::cout << "FP16_RESUMED_EQUALS_COLD " << same << '\n';
+        } else {
+            check(same, "each answer matches serial generation from an empty cache");
+        }
     }
     std::sort(reused.begin(), reused.end());
     std::cout << "WARM_PREFIX reused=";
