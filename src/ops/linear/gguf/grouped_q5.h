@@ -1,6 +1,8 @@
 #pragma once
 
-#include "ggml_bridge.h"
+#include "ggml_bridge_args.h"
+
+#include <cuda_runtime.h>
 
 namespace ninfer::ops::gguf {
 
