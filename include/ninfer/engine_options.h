@@ -743,7 +743,7 @@ struct EngineOptions {
     // docs/maintainer/quality-trade-experiments.md: lm_head_q4 costs +0.69% perplexity for a
     // C8 decode gain (~3%, real chat prompts); gdn_state_fp16 is free within measurement noise
     // (bit-identical greedy output, unchanged perplexity) for a ~2% C8 gain and a halved
-    // per-slot host state image.
+    // per-slot host state image. Qwen3.8-Flash-Next and Qwen4 take it too.
     bool lm_head_q4                        = false;
     bool gdn_state_fp16                    = false;
     // Device-memory trades that store a W8 vocabulary matrix at a narrower group-64 width while

@@ -14,6 +14,7 @@
 #include "ops/input_projection_test_common.h"
 #include "ops/op_tester.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -77,6 +78,19 @@ std::vector<float> initial_recurrent_values(std::size_t elements, std::uint32_t 
     return values;
 }
 
+// Recurrent values as a state of `dtype` stores them.
+std::vector<std::uint8_t> stored_state(const std::vector<float>& values, DType dtype) {
+    std::vector<std::uint8_t> bytes(values.size() * dtype_size(dtype));
+    if (dtype == DType::FP32) {
+        std::memcpy(bytes.data(), values.data(), bytes.size());
+        return bytes;
+    }
+    std::vector<__half> halves(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) { halves[i] = __float2half_rn(values[i]); }
+    std::memcpy(bytes.data(), halves.data(), bytes.size());
+    return bytes;
+}
+
 std::vector<std::int32_t> selected_slots(std::int32_t rows) {
     if (rows == 1) { return {2}; }
     std::vector<std::int32_t> slots{10, 2, 8, 0, 6, 4, 9, 1};
@@ -88,7 +102,8 @@ std::vector<std::int32_t> selected_slots(std::int32_t rows) {
 // wider one, as a decode frame shared by two draft windows does.
 int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
              const std::vector<std::int32_t>& commits, std::uint32_t seed,
-             bool distinct_destination = false, std::int32_t physical_width = 0) {
+             bool distinct_destination = false, std::int32_t physical_width = 0,
+             DType state_dtype = DType::FP32) {
     if (physical_width == 0) { physical_width = width; }
     const std::vector<std::int32_t> source_slots = selected_slots(rows);
     std::vector<std::int32_t> destination_slots  = source_slots;
@@ -96,7 +111,7 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     const std::int32_t slot_count = rows == 1 ? 3 : 11;
     const std::size_t recurrent_slot_elements =
         static_cast<std::size_t>(kStateDim) * kStateDim * profile.value_heads;
-    const std::size_t recurrent_slot_bytes = recurrent_slot_elements * sizeof(float);
+    const std::size_t recurrent_slot_bytes = recurrent_slot_elements * dtype_size(state_dtype);
     const std::size_t conv_slot_elements   = static_cast<std::size_t>(profile.conv_channels) * 3;
     const std::size_t conv_slot_bytes      = conv_slot_elements * sizeof(std::uint16_t);
 
@@ -188,14 +203,15 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
 
     LayoutBuilder state_builder;
     const LinearAttentionStatePoolLayout state_layout = plan_linear_attention_state_pool(
-        state_builder, {.layers         = static_cast<std::uint32_t>(profile.layers),
-                        .conv_channels  = profile.conv_channels,
-                        .conv_width     = 3,
-                        .value_heads    = profile.value_heads,
-                        .value_head_dim = kStateDim,
-                        .key_head_dim   = kStateDim,
-                        .slot_count     = slot_count,
-                        .conv_dtype     = DType::BF16});
+        state_builder, {.layers          = static_cast<std::uint32_t>(profile.layers),
+                        .conv_channels   = profile.conv_channels,
+                        .conv_width      = 3,
+                        .value_heads     = profile.value_heads,
+                        .value_head_dim  = kStateDim,
+                        .key_head_dim    = kStateDim,
+                        .slot_count      = slot_count,
+                        .conv_dtype      = DType::BF16,
+                        .recurrent_dtype = state_dtype});
     const std::size_t state_bytes = state_builder.finish(256);
     DeviceBuffer state_storage(state_bytes + 2 * kGuardBytes);
     state_storage.fill(0xa5);
@@ -275,7 +291,7 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     DeviceBuffer g_row(static_cast<std::size_t>(profile.value_heads) * width * sizeof(float));
     DeviceBuffer beta_row(static_cast<std::size_t>(profile.value_heads) * width * sizeof(float));
     const Tensor q_tensor(q.p, DType::BF16, {kStateDim, profile.qk_heads, width, 1});
-    Tensor local_state_tensor(local_state.p, DType::FP32,
+    Tensor local_state_tensor(local_state.p, state_dtype,
                               {kStateDim, kStateDim, profile.value_heads});
     Tensor output(out.p, DType::BF16, {kStateDim, profile.value_heads, width, 1});
     const float kScale = 1.0F / std::sqrt(128.0F);
@@ -284,8 +300,8 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     for (std::int32_t layer = 0; layer < profile.layers; ++layer) {
         const GdnReplayRecordLayer layer_records = records.layer(layer, rows, width);
         for (std::int32_t row = 0; row < rows; ++row) {
-            const auto initial_recurrent =
-                initial_recurrent_values(recurrent_slot_elements, seed, layer, row);
+            const auto initial_recurrent = stored_state(
+                initial_recurrent_values(recurrent_slot_elements, seed, layer, row), state_dtype);
             const Tensor actual_initial = state_pool.recurrent_slot(
                 static_cast<std::uint32_t>(layer), source_slots[static_cast<std::size_t>(row)]);
             cuda_check(cudaMemcpy(actual_initial.data, initial_recurrent.data(),
@@ -401,9 +417,10 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     int failures             = 0;
     const std::string suffix = " L=" + std::to_string(profile.layers) +
                                " Hv=" + std::to_string(profile.value_heads) +
-                               " T=" + std::to_string(width) + " B=" + std::to_string(rows);
-    std::vector<float> actual_recurrent(recurrent_slot_elements);
-    std::vector<float> expected_recurrent_host(recurrent_slot_elements);
+                               " T=" + std::to_string(width) + " B=" + std::to_string(rows) +
+                               (state_dtype == DType::FP16 ? " FP16 state" : "");
+    std::vector<std::uint8_t> actual_recurrent(recurrent_slot_bytes);
+    std::vector<std::uint8_t> expected_recurrent_host(recurrent_slot_bytes);
     std::vector<std::uint16_t> actual_conv(conv_slot_elements);
     std::vector<std::uint16_t> expected_conv_host(conv_slot_elements);
     for (std::int32_t layer = 0; layer < profile.layers; ++layer) {
@@ -444,12 +461,13 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
                 return failures + 1;
             }
             if (destination_slots[row] != source_slots[row]) {
-                const auto initial_values =
-                    initial_recurrent_values(recurrent_slot_elements, seed, layer, row);
+                const auto initial_values = stored_state(
+                    initial_recurrent_values(recurrent_slot_elements, seed, layer, row),
+                    state_dtype);
                 const Tensor source_state =
                     state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), source_slots[row]);
                 const auto source_recurrent =
-                    from_device<float>(source_state.data, recurrent_slot_elements);
+                    from_device<std::uint8_t>(source_state.data, recurrent_slot_bytes);
                 if (std::memcmp(source_recurrent.data(), initial_values.data(),
                                 recurrent_slot_bytes) != 0) {
                     std::cerr << "fold modified recurrent source" << suffix << " layer=" << layer
@@ -853,6 +871,12 @@ int main(int argc, char** argv) {
     failures += run_case({4, 12, 2560, 4}, 16, 2, {9, 16}, 1887U);
     failures += run_case({3, 9, 1920, 3}, 6, 3, {6, 2, 4}, 1889U, true);
     failures += run_case({3, 10, 2560, 5}, 16, 2, {13, 16}, 1891U);
+    // A state stored in FP16 is rounded after every token, so a fold gives the state of one call a
+    // token whatever the round accepted.
+    failures +=
+        run_case({48, 48, 10240}, 6, 8, {0, 1, 2, 3, 6, 4, 1, 5}, 1893U, true, 0, DType::FP16);
+    failures += run_case({30, 32, 8192}, 32, 1, {31}, 1895U, true, 0, DType::FP16);
+    failures += run_case({4, 24, 5120, 8}, 16, 2, {16, 7}, 1897U, false, 0, DType::FP16);
     failures += run_record_fold_rounds<16>();
     failures += run_record_fold_rounds<32>();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";

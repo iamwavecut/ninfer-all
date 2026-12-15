@@ -1911,7 +1911,7 @@ struct Executor::Impl {
                 stage / pages * states * options.sequences * (small_pool / kPagedKVPageSize);
             const auto recurrent = gdn_layers * options.sequences * config.linear_num_value_heads *
                                    config.linear_key_head_dim * config.linear_value_head_dim *
-                                   sizeof(float);
+                                   dtype_size(options.gdn_state_fp16 ? DType::FP16 : DType::FP32);
             // Budget a second stage for the text activations and scratch.
             const bool tight = verify_width > 0 && kv > free &&
                                keys + 2 * stage + pool +
@@ -4639,13 +4639,14 @@ struct Executor::Impl {
             RankBinding bind(device, rank.rank);
             const GdnPlan& g = *geometry[rank.rank];
             const LinearAttentionStatePoolSpec spec{
-                .layers         = count[rank.rank],
-                .conv_channels  = g.qkv.rows,
-                .conv_width     = static_cast<std::int32_t>(config.linear_conv_kernel_dim - 1),
-                .value_heads    = g.value_heads,
-                .value_head_dim = static_cast<std::int32_t>(config.linear_value_head_dim),
-                .key_head_dim   = static_cast<std::int32_t>(config.linear_key_head_dim),
-                .slot_count     = static_cast<std::int32_t>(options.sequences),
+                .layers          = count[rank.rank],
+                .conv_channels   = g.qkv.rows,
+                .conv_width      = static_cast<std::int32_t>(config.linear_conv_kernel_dim - 1),
+                .value_heads     = g.value_heads,
+                .value_head_dim  = static_cast<std::int32_t>(config.linear_value_head_dim),
+                .key_head_dim    = static_cast<std::int32_t>(config.linear_key_head_dim),
+                .slot_count      = static_cast<std::int32_t>(options.sequences),
+                .recurrent_dtype = options.gdn_state_fp16 ? DType::FP16 : DType::FP32,
             };
             LayoutBuilder builder;
             const auto layout = plan_linear_attention_state_pool(
@@ -6491,7 +6492,7 @@ struct Executor::Impl {
                                                beta.view({nv, n, 1}), scale, states, Tensor{}, slot,
                                                record->key, record->value, record->gate, o4, s);
         } else if (recurrence) {
-            Tensor ssm(state.ssm.data, DType::FP32, {dh, dh, nv});
+            Tensor ssm(state.ssm.data, state.ssm.dtype, {dh, dh, nv});
             auto scope = ws.scope();
             ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
         }
@@ -6543,7 +6544,6 @@ struct Executor::Impl {
             return false;
         }
         const Tensor pool = rank.gdn->layer_view(gdn_local[index]).recurrent;
-        if (pool.dtype != DType::FP32) { return false; }
         const std::size_t stride = pool.bytes() / std::size_t(pool.ne[3]);
         for (std::size_t k = 0; k < parts.size(); ++k) {
             const Part& part = parts[k];

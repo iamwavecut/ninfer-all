@@ -91,6 +91,10 @@ struct ExecutorOptions {
     // How the sparse-attention layers store their paged KV: any storage kv_cache_append writes
     // for two heads of 256.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // The Gated DeltaNet layers' recurrent state between steps in FP16 instead of FP32
+    // (--gdn-state-fp16): half the bytes of a sequence's slot, its snapshots and its images. The
+    // recurrence computes in FP32 either way.
+    bool gdn_state_fp16 = false;
     // Sequence images start with the KV and pooled keys of their whole blocks of
     // kImageBlockTokens positions, block after block, so later images of a state can share them
     // (--host-cache-sharing); false keeps each layer's together.

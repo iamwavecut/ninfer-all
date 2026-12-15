@@ -489,6 +489,26 @@ are unchanged. On a 24 GB RTX 3090 with Vision in overlay and INT8 KV streamed a
 their device snapshots would take 493 MiB beside 56 MiB free. The engine stops at
 startup only when the host lacks that memory too.
 
+`--gdn-state-fp16` stores the recurrent states and their snapshots in FP16, half the bytes,
+and the recurrence still computes in FP32. On an RTX 4090 with UD-IQ4_XS, INT8 KV, no drafter
+and 32 slots of 4,096 positions:
+
+| Requests at once | FP32 state | FP16 state |
+|---:|---:|---:|
+| 1 | 260 tok/s | 264 tok/s |
+| 8 | 667 tok/s | 695 tok/s |
+| 16 | 755 tok/s | 797 tok/s |
+| 32 | 973 tok/s | 1,018 tok/s |
+| State of the 32 sequences | 3,454 MiB | 2,494 MiB |
+| Their snapshots, in host memory here | 3,949 MiB | 2,029 MiB |
+
+It is off by default because the rounding changes the output: over 24,573 tokens of enwik8 the
+negative log-likelihood is 1.556365 with the FP32 state and 1.552501 with the FP16 state rounded
+after every token. Decoding rounds it after every token whether or not the round drafted, so
+speculative rounds give the text of decoding without drafts. A prompt rounds it where each of its
+steps ends, so a prompt that resumes a stored prefix may continue differently from the same
+prompt computed whole.
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for
