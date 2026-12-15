@@ -956,7 +956,9 @@ def configure(model, recipe, sources):
 Use this as an override. `request.values` traverses the prepared logical inputs in parent order,
 including explicit groups. `output.write_codes` performs the registered packing and validates
 codes/scales; the method should not duplicate that byte-layout logic. Direct output uses
-`output.write_values`. Keep source blocks and temporary device tensors bounded to the method's
+`output.write_values`. A method that calls `output.note_error(values, stored)` for each block, with
+the values it stored as floats, gets its [quantization error](#resources-files-and-inspection) into
+the conversion report. Keep source blocks and temporary device tensors bounded to the method's
 working set. `--rows-per-chunk` defaults to 512; custom methods own how they use it.
 
 ## Resources, files and inspection
@@ -1015,6 +1017,27 @@ deletes them, and refuses to start while another conversion is still writing the
 Conversion writes `models/my_qwen.ninfer.conversion.json` alongside the artifact, recording sources,
 methods, formats, component configs, files and timing. Existing output files are not overwritten.
 The report is useful for reproducing a recipe; the Engine reads the artifact itself.
+
+For every tensor that the recipe rounds, the report also records `relative_error`, the root mean
+square of the difference between the stored values and the source's over the source's own.
+`quantization_error` sums it up for each format and lists the ten tensors that lost the most, and the
+command prints a line for each. The text and Vision components of Qwen3.5-0.8B with `qwen3_6_27b`:
+
+```text
+wrote models/qwen35-08b.ninfer: 450 objects, 1 files, 11.4s
+  q4_g64_fp16: 72 tensors, relative error 11.3%, largest 13.4% in vision/layers/0/attention/query and 2 more
+  q5_g64_fp16: 96 tensors, relative error 5.34%, largest 6.94% in vision/layers/0/mlp/fc2
+  q6_g64_fp16: 3 tensors, relative error 2.55%, largest 2.55% in text/token_embedding
+  bf16: 18 tensors, relative error 0.184%, largest 0.228% in text/layers/22/gdn/norm
+  q8_g32_fp16: 2 tensors, relative error 0.54%, largest 0.541% in vision/merger/fc2
+```
+
+Tensors that a recipe imports as they are stored (GGUF blocks, FP8, NVFP4) or that the format holds
+exactly have no error to report. A tensor far above the others of its format, such as a layer that a
+fine-tune gave a few very large values, is the one to keep in a wider format
+([changing part of a recipe](#change-part-of-a-recipe)). The error of a tensor is not the error of
+the answers: to see that, score a text with the converted model and with a conversion of the same
+checkpoint in a wider format ([perplexity](perplexity.md)).
 
 ```bash
 python3 -m tools.artifact.inspect models/my_qwen.ninfer --objects --bindings

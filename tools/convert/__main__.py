@@ -13,7 +13,7 @@ import sys
 from collections.abc import Mapping
 
 from .official_recipes import RECIPES
-from .pipeline import convert
+from .pipeline import convert, describe
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from .qwen3_5 import _TEXT_ARCHITECTURES as QWEN3_5_ARCHITECTURES
 from .qwen3_5 import build_model as build_qwen3_5
@@ -327,8 +327,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         base = stack.enter_context(SafetensorsSource(args.model))
         architectures = base.config.get("architectures") or [None]
@@ -371,8 +370,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         flash_next = architectures[0] in QWEN4_EXP_ARCHITECTURES
         gemma4 = architectures[0] in GEMMA4_ARCHITECTURES
@@ -405,8 +403,7 @@ def main(argv=None):
                     progress=lambda index, total, job: print(
                         f"[{index+1}/{total}] {job.parameters[0]}: {job.spec.format} "
                         f"{job.spec.shape}", flush=True))
-                print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} "
-                      f"files, {report['seconds']:.1f}s", flush=True)
+                print(describe(report), flush=True)
                 return
             if args.loop_passes or args.loop_cd_omega is not None or args.loop_cd_ref:
                 raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a "
@@ -469,8 +466,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if architectures[0] in HY4_FLASH_ARCHITECTURES:
             components = tuple((args.components or "text,engram").split(","))
@@ -505,8 +501,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if architectures[0] in INKLING2_ARCHITECTURES:
             wanted = (args.components or "text").split(",")
@@ -549,8 +544,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":
@@ -573,8 +567,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if gemma4:
             wanted = (args.components or "text").split(",")
@@ -617,8 +610,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if args.layers is not None and not flash_next:
             raise ValueError("--layers is implemented for Qwen3.8-Flash-Next and dense Qwen4")
@@ -743,11 +735,9 @@ def main(argv=None):
             progress=progress,
             check=None if adapter is None else adapter.require_read,
         )
-        print(
-            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s"
-            + (f", {len(adapter.updated)} tensors updated by the LoRA adapter" if adapter else ""),
-            flush=True,
-        )
+        print(describe(report), flush=True)
+        if adapter is not None:
+            print(f"{len(adapter.updated)} tensors updated by the LoRA adapter", flush=True)
 
 
 if __name__ == "__main__":

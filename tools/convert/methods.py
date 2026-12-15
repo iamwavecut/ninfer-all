@@ -27,7 +27,7 @@ from tools.artifact.tensor_output import TensorOutput
 
 from .quantization.fp8_row import quantize_bf16_rows
 from . import imatrix
-from .quantization.groupwise import quantize_matrix, search_quantize_matrix
+from .quantization.groupwise import QuantizedMatrix, quantize_matrix, search_quantize_matrix
 from .sources.logical import EncodedRows, LogicalSource
 
 UseKey = tuple[str, str]
@@ -207,10 +207,18 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
             if dtype == torch.float16 and values.dtype != torch.float16 and not bool(
                     (values.to(torch.float16).to(values.dtype) == values).all()):
                 raise ValueError("fp16 conversion source is not exactly representable")
-            values = values.to(dtype=dtype)
-            output.write_values(begin, values)
+            stored = values.to(dtype=dtype)
+            if values.dtype.is_floating_point and values.dtype != dtype:
+                output.note_error(values, stored)
+            output.write_values(begin, stored)
 
     return request.job(produce=produce)
+
+
+def _grouped_values(encoded: QuantizedMatrix, k: int) -> torch.Tensor:
+    """The values `encoded` stores for the K logical columns."""
+    values = encoded.codes.to(torch.float32) * encoded.scales.to(torch.float32).unsqueeze(-1)
+    return values.reshape(values.shape[0], -1)[:, :k]
 
 
 def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
@@ -236,6 +244,7 @@ def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
             encoded = quantize_matrix(
                 values, request.target.format, device=request.device
             )
+            output.note_error(values, _grouped_values(encoded, k))
             output.write_codes(begin, encoded.codes, encoded.scales)
 
     return request.job(produce=produce)
@@ -295,6 +304,7 @@ def grouped_search(request: PrepareRequest) -> PreparedMethod:
                 negative_scales=negative,
                 device=request.device,
             )
+            output.note_error(values, _grouped_values(encoded, k))
             output.write_codes(begin, encoded.codes, encoded.scales)
 
     return request.job(produce=produce)
@@ -314,12 +324,10 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     def produce(output):
         for begin in range(0, n, chunk):
             end = min(n, begin + chunk)
-            values = (
-                request.values(begin * k, end * k)
-                .reshape(end - begin, k)
-                .to(torch.bfloat16)
-            )
-            encoded = quantize_bf16_rows(values, scale_dtype=scale_dtype)
+            values = request.values(begin * k, end * k).reshape(end - begin, k)
+            encoded = quantize_bf16_rows(values.to(torch.bfloat16), scale_dtype=scale_dtype)
+            output.note_error(values, encoded.codes.view(torch.float8_e4m3fn).to(torch.float32) *
+                              encoded.scales.to(torch.float32).unsqueeze(1))
             output.write_codes(begin, encoded.codes, encoded.scales)
 
     return request.job(produce=produce)
