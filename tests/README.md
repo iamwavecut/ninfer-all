@@ -238,6 +238,19 @@ NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-a
   ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
 ```
 
+Dexter-1 runs from its artifact against the answers of the release's PyTorch model
+([`reference.py`](models/dexter/reference.py) writes them in the environment of the release's
+server). The pointer, the gesture and the status of a BF16 artifact may be a tenth further from the
+release in FP32 than the release's own BF16 run, with no other choice of gesture or status; those of
+an INT8 artifact 1.6 times as far, with one choice in a hundred its own. Each kind of step must
+answer the same with the session's caches and without them:
+
+```bash
+NINFER_DEXTER_ARTIFACT=$PWD/models/Dexter-1-0.8B-INT8-ninfer-v3.ninfer \
+NINFER_DEXTER_FIRES=$PWD/out/dexter-fires \
+  ctest --test-dir build -R ninfer_dexter_real_test --output-on-failure
+```
+
 Run the 35B-A3B MoE route independently:
 
 ```bash

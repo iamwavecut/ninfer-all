@@ -329,6 +329,18 @@ ninfer-serve --config configs/flint-device.ini
 ninfer-serve --config configs/flint-host.ini
 ```
 
+## Dexter-1
+
+Steelman Labs' 0.8B mouse-control model behind the protocol of the release's own server
+([Dexter-1](dexter.md)).
+
+```bash
+hf download WaveCut/Dexter-1-0.8B-NInfer-all Dexter-1-0.8B-INT8-ninfer-v3.ninfer --local-dir models
+
+# One client at a time on port 8765: DEXTER_SERVER_URL=ws://HOST:8765/ws
+ninfer-serve --config configs/dexter-1.ini
+```
+
 ## DeepSeek-V4.1-Flash
 
 The model and its Engram table, published in the one row format the engine reads (IQ4_NL), are two

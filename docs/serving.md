@@ -2,7 +2,8 @@
 
 `build/apps/ninfer-serve` loads one v3 `.ninfer` artifact and exposes OpenAI-, Anthropic- and
 llama.cpp-compatible HTTP endpoints over one resident NInfer Engine, or serves a catalog of
-artifacts as a [router](#several-models-router), one Engine per loaded model.
+artifacts as a [router](#several-models-router), one Engine per loaded model. With a Dexter-1
+artifact it speaks that model's own protocol instead ([Dexter-1](dexter.md#endpoints)).
 
 ## Start the server
 

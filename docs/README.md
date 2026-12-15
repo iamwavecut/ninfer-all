@@ -29,6 +29,7 @@ spelling and defaults.
 | [DeepSeek-V4.1-Flash](deepseek-v41.md) | converting the GSQ-RCO IQ1_M and Coder GGUFs and their Engram table, what runs, reasoning and DSML tool calls, host and disk experts, the Engram table's residency, measurements and the numerical checks |
 | [Tencent Hy4-Flash](hy4-flash.md) | converting community GGUFs (kaitchup Q2_K_M, Xylolabs Q4M-E4) and their Engram shard, 4-stream iHC, hybrid gated MLA with cached k-pool indexer, latent MoE, host/disk experts and Hy4 tool-call markup |
 | [Inkling 2 Mini](inkling2.md) | converting a GGUF of Thinking Machines' looped Inkling 2 Mini with its vision tower and DSpark drafter, what runs, the looped state's kernels, tool-call blocks, expert residency, measurements against llama.cpp and the numerical checks |
+| [Dexter-1](dexter.md) | Steelman Labs' 0.8B mouse-control model behind the release's own client protocol: the two artifacts, step latency, one step per request, what runs, the checks and converting |
 | [Disk expert reads](expert-disk-reads.md) | disk experts striped over a second drive (`--expert-mirror`) and written by the drive straight into device memory (`--expert-direct`, NInfer's kernel modules) |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
 | [Device profiles](device-profiles.md) | per-GPU route profiles: the built-in RTX 3090/4090/5090/PRO 6000/TITAN RTX/Tesla V100 table, calibration at first start, `ninfer-calibrate` |

@@ -52,6 +52,9 @@ from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
 from .dspine import is_dspine
 from .dmtp import build_model as build_dmtp, is_dmtp
+from .dexter import RECIPES as DEXTER_RECIPES
+from .dexter import build_model as build_dexter
+from .dexter import is_dexter
 from .ternary import RECIPES as TERNARY_RECIPES
 
 
@@ -159,7 +162,7 @@ def _layers(value: str):
 def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES}
+               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES, **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -297,6 +300,36 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
+        if args.model.is_dir() and is_dexter(args.model):
+            if set(paths) - {"moments"} or overrides or args.layers or args.proposal or \
+                    args.components:
+                raise ValueError("Dexter-1 converts whole from its release folder: --model FOLDER "
+                                 "--recipe dexter_bf16, or dexter_int8 with --source moments=FILE")
+            weights = args.model / "pretrained_model"
+            base = stack.enter_context(SafetensorsSource(weights / "model.safetensors"))
+            statistics = stack.enter_context(SafetensorsSource(
+                weights / "policy_preprocessor_step_5_normalizer_processor.safetensors"))
+            sources = {"base": base} | {name: stack.enter_context(SafetensorsSource(path))
+                                        for name, path in paths.items()}
+            model = build_dexter(args.model, base, statistics, sources.get("moments"))
+            recipe = Recipe(model)
+            _function(args.recipe)(model, recipe, sources)
+            if args.override:
+                _function(args.override)(model, recipe, sources)
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                            "sources": {"base": {"path": str(args.model)}} |
+                            {name: {"path": str(path)} for name, path in paths.items()}},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
+                  f"{report['seconds']:.1f}s", flush=True)
+            return
         base = stack.enter_context(SafetensorsSource(args.model))
         architectures = base.config.get("architectures") or [None]
         adapter = None

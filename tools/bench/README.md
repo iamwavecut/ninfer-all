@@ -72,6 +72,18 @@ python3 tools/bench/run_agent_rotation.py --agents 4 --target-tokens 200000 \
     --out profiles/bench/agent-rotation/run.jsonl
 ```
 
+## Dexter step latency
+
+`run_dexter_latency.py` measures a [Dexter-1](../../docs/dexter.md) server as its client sees it,
+from the observation that asks to the actions: back to back and at the client's own pace, over new
+screens, a moving cursor and a still screen. It drives `ninfer-serve` and the release's
+`dexter-server` alike; `--post` takes the synchronous `POST /v1/step` of `ninfer-serve`. It needs
+`websockets` and `msgpack`, and a folder of screenshots as JPEG files:
+
+```bash
+python3 tools/bench/run_dexter_latency.py --url ws://127.0.0.1:8765/ws --frames screens
+```
+
 ## Corpus baker
 
 `ninfer_bench` benchmarks prefill at an exact length by slicing the first `P` token ids of a
