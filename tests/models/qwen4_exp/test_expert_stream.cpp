@@ -17,7 +17,9 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/file_read_error.h"
+#include "core/pinned_memory.h"
 #include "core/qtype.h"
+#include "core/weight.h"
 #include "models/qwen4_exp/expert_stream.h"
 
 #include <cuda_runtime.h>
@@ -417,6 +419,175 @@ int run(int devices, bool direct, bool mirror) {
     return 0;
 }
 
+// Row-scaled FP8 experts (fp8_e4m3fn_row_bf16): the stream reads each expert's codes and its BF16
+// scale plane -- which the artifact stores apart from the codes -- into the slot, codes first and
+// the plane immediately after, and the layer table holds the native kernel's Weight operands: qdata
+// at the codes, scales at the plane, in RowScale/BF16 geometry. A resident expert is not read
+// again, and a layer whose slots are its own evicts only its own.
+int run_fp8() {
+    DeviceContext device;
+    std::mt19937 random(4177u);
+    const std::string stem = "ninfer_expert_stream_fp8_" + std::to_string(std::random_device{}());
+    ExpertDiskReads reads; // serialized file reads
+    constexpr int kExperts = 16;
+    // Two layers; layer 1's experts are wider, as an MTP block's can be. Each projection stores
+    // row-scaled FP8 codes -- one byte per element -- and a BF16 scale plane, one scale per output
+    // row. The codes come first and the planes after, far from them, so the stream must follow
+    // scale_runs, not runs.
+    const std::int64_t rows[2][3]      = {{32, 32, 16}, {64, 64, 32}};
+    const std::int64_t row_bytes[2][3] = {{64, 64, 32}, {128, 128, 64}};
+    std::vector<std::uint8_t> file_bytes;
+    std::vector<std::vector<std::uint64_t>> code_off(6), scale_off(6);
+    for (int l = 0; l < 2; ++l) {
+        for (int k = 0; k < 3; ++k) {
+            for (int e = 0; e < kExperts; ++e) {
+                const std::int64_t bytes = rows[l][k] * row_bytes[l][k];
+                code_off[l * 3 + k].push_back(file_bytes.size());
+                file_bytes.resize(file_bytes.size() + std::size_t(bytes));
+                for (std::int64_t i = 0; i < bytes; ++i) {
+                    file_bytes[code_off[l * 3 + k][e] + std::size_t(i)] = std::uint8_t(random());
+                }
+            }
+        }
+    }
+    for (int l = 0; l < 2; ++l) {
+        for (int k = 0; k < 3; ++k) {
+            for (int e = 0; e < kExperts; ++e) {
+                const std::int64_t bytes = rows[l][k] * 2;
+                scale_off[l * 3 + k].push_back(file_bytes.size());
+                file_bytes.resize(file_bytes.size() + std::size_t(bytes));
+                for (std::int64_t i = 0; i < bytes; ++i) {
+                    file_bytes[scale_off[l * 3 + k][e] + std::size_t(i)] = std::uint8_t(random());
+                }
+            }
+        }
+    }
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / (stem + ".bin");
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(file_bytes.data()),
+                  static_cast<std::streamsize>(file_bytes.size()));
+    }
+    const std::vector<std::filesystem::path> paths = {path};
+    PinnedHostBuffer pinned(file_bytes.size());
+    std::memcpy(pinned.data(), file_bytes.data(), file_bytes.size());
+    const auto* host = static_cast<const std::byte*>(pinned.data());
+    std::vector<std::vector<ExpertLocation>> locations(6);
+    for (int l = 0; l < 2; ++l) {
+        for (int k = 0; k < 3; ++k) {
+            for (int e = 0; e < kExperts; ++e) {
+                const std::int64_t code  = rows[l][k] * row_bytes[l][k];
+                const std::int64_t scale = rows[l][k] * 2;
+                ExpertLocation loc;
+                loc.runs.at(0)       = {0, code_off[l * 3 + k][e], std::uint64_t(code)};
+                loc.scale_runs.at(0) = {0, scale_off[l * 3 + k][e], std::uint64_t(scale)};
+                loc.bytes       = std::uint64_t(code);
+                loc.scale_bytes = std::uint64_t(scale);
+                loc.format      = QType::FP8_E4M3FN_ROW_BF16;
+                loc.row_bytes   = row_bytes[l][k];
+                loc.rows        = std::int32_t(rows[l][k]);
+                // Mix a pinned expert with file reads in the same call. It has no
+                // file runs, so a missing scale copy cannot pass through a reread.
+                if (e == 3) {
+                    loc.pinned = host + code_off[l * 3 + k][e];
+                    loc.pinned_scales = host + scale_off[l * 3 + k][e];
+                    loc.runs = {};
+                    loc.scale_runs = {};
+                }
+                locations[l * 3 + k].push_back(loc);
+            }
+        }
+    }
+    // An FP8 layer's table holds the native kernel's Weight operands, not void* base pointers.
+    std::vector<DeviceBuffer> tables;
+    for (int i = 0; i < 6; ++i) { tables.emplace_back(kExperts * sizeof(Weight)); }
+    const auto stream_layers = [&] {
+        std::vector<ExpertStreamLayer> layers;
+        for (int l = 0; l < 2; ++l) {
+            layers.push_back(ExpertStreamLayer{
+                .rank        = 0,
+                .stream      = device.stream,
+                .experts     = {locations[l * 3], locations[l * 3 + 1], locations[l * 3 + 2]},
+                .tables      = {tables[l * 3].p, tables[l * 3 + 1].p, tables[l * 3 + 2].p},
+                .widest_call = std::size_t(l == 0 ? 6 : 4),
+                .own_pool    = l == 1});
+        }
+        return layers;
+    };
+    // Layer 1's own pool: four slots of 8448 + 8448 + 2560 bytes; the shared pool: six of
+    // 2304 + 2304 + 1024 -- each projection's codes and scale plane, the down's tail reserved.
+    const std::vector<std::uint64_t> budget = {4 * 19456 + 6 * 5632};
+    auto owner =
+        std::make_unique<ExpertStream>(device, paths, stream_layers(), budget, false, reads);
+    ExpertStream& stream = *owner;
+    require(stream.stats().slots == 10, "six shared slots and four of layer 1's own");
+    require(stream.storage(0) != stream.storage(1), "layer 1 has slots of its own");
+
+    // Every routed expert's table entry is a row-scaled FP8 Weight whose qdata and scales point
+    // into its slot: the codes, then the scale plane, each exactly the file's bytes.
+    const auto verify = [&](int layer, const std::vector<std::int32_t>& ids,
+                            const std::string& label) {
+        for (int k = 0; k < 3; ++k) {
+            std::vector<Weight> entries(kExperts);
+            tables[layer * 3 + k].copy_to_host(entries.data(), entries.size() * sizeof(Weight));
+            for (const std::int32_t e : ids) {
+                const auto&  loc = locations[layer * 3 + k][e];
+                const Weight& w  = entries[e];
+                require(w.qdata != nullptr, label + ": a routed expert has no slot");
+                require(w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                            w.layout == QuantLayout::RowScale && w.scale_dtype == DType::BF16,
+                        label + ": a slot is not a row-scaled FP8 Weight");
+                require(reinterpret_cast<const std::byte*>(w.scales) ==
+                                reinterpret_cast<const std::byte*>(w.qdata) + loc.bytes,
+                        label + ": the scale plane does not follow the codes");
+                std::vector<std::uint8_t> got(loc.bytes + loc.scale_bytes);
+                require(cudaMemcpy(got.data(), w.qdata, got.size(), cudaMemcpyDeviceToHost) ==
+                                cudaSuccess,
+                        label + ": a slot is not readable");
+                require(std::memcmp(got.data(), file_bytes.data() + code_off[layer * 3 + k][e],
+                                    loc.bytes) == 0,
+                        label + ": a slot's codes differ from the file's");
+                require(std::memcmp(got.data() + loc.bytes,
+                                    file_bytes.data() + scale_off[layer * 3 + k][e],
+                                    loc.scale_bytes) == 0,
+                        label + ": a slot's scale plane differs from the file's");
+            }
+        }
+    };
+    const auto check = [&](int layer, const std::vector<std::int32_t>& ids,
+                           const std::string& label) {
+        stream.prepare(layer, ids, false);
+        device.synchronize();
+        verify(layer, ids, label);
+    };
+    check(0, {3, 7, 12}, "first call");
+    check(1, {2, 5, 9}, "layer 1's own slots");
+    const auto after_first = stream.stats();
+    require(after_first.routes == 6 && after_first.hits == 0, "six distinct experts read");
+    check(0, {3, 7, 12}, "resident again");
+    require(stream.stats().hits == 3 && stream.stats().read_bytes == after_first.read_bytes,
+            "resident experts are not read again");
+    // Layer 0 churns through its six shared slots.
+    for (int round = 0; round < 12; ++round) {
+        std::vector<std::int32_t> ids;
+        for (int i = 0; i < 6; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+        check(0, ids, "churn " + std::to_string(round));
+    }
+    // Layer 1 (its own slots) evicts only its own: layer 0's residents stay.
+    check(0, {0, 1, 2, 3, 4, 5}, "layer 0 fills the shared slots");
+    for (int round = 0; round < 6; ++round) {
+        std::vector<std::int32_t> ids;
+        for (int i = 0; i < 4; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+        check(1, ids, "layer 1 churn " + std::to_string(round));
+    }
+    const auto before = stream.stats();
+    check(0, {0, 1, 2, 3, 4, 5}, "layer 0 beside layer 1");
+    require(stream.stats().hits - before.hits == 6, "layer 1 takes none of the shared slots");
+    owner.reset();
+    std::filesystem::remove(path);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -433,6 +604,8 @@ int main() {
                           << '\n';
             }
         }
+        run_fp8();
+        std::cout << "checked fp8\n";
         std::cout << "PASS qwen4_exp expert stream\n";
         return 0;
     } catch (const std::exception& error) {
