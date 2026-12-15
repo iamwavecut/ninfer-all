@@ -373,17 +373,18 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
                 !input.input_columns.data, "native expert requires a valid, unrotated input use");
     require(input.weight.shape == std::vector<std::uint64_t>{std::uint64_t(rows), std::uint64_t(columns)},
             "expert projection shape differs from its registered role");
-    const Weight w = native_weight(input.weight);
+    const Weight w = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
     require(supported(w.qtype), "native experts require BF16, Q2/Q4/Q5/Q6/Q8 or FP8 E4M3 row");
     if (w.qtype == QType::BF16) {
         require(w.layout == QuantLayout::Contiguous && !integer_a8,
                 "BF16 expert requires contiguous A16 operands");
     } else if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        // Row-scaled E4M3: one BF16 scale per output row, complete FP8 parent. The E4M3 activation
-        // policy (AllowA8) is what admits the tensor-core route; the operand carries no A8 flag of
-        // its own (run() reads the format).
+        // Row-scaled E4M3: one BF16 scale per output row; the binding may be a row-range slice of
+        // the fused expert parent (an expert bank), whose codes and per-row scales address that
+        // range exactly. The E4M3 activation policy (AllowA8) is what admits the tensor-core route;
+        // the operand carries no A8 flag of its own (run() reads the format).
         require(w.layout == QuantLayout::RowScale && w.padded_shape[1] == columns && w.scales,
-                "FP8 expert requires row-scaled E4M3 planes with a complete parent");
+                "FP8 expert requires row-scaled E4M3 planes");
     } else {
         require(is_row_split(w.layout) && w.padded_shape[1] == columns && w.scales &&
                     ((w.qtype != QType::Q5_G64_FP16 && w.qtype != QType::Q6_G64_FP16) || w.qhigh),

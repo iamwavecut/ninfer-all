@@ -623,7 +623,7 @@ NativeExpertTable make_native_table(const Model& model, std::span<const WeightId
     std::vector<Weight> operands;
     for (const WeightId id : ids) {
         const auto input  = model.input(id);
-        const auto source = native_weight(input.weight);
+        const auto source = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
         const auto format = source.qtype;
         // The fallback for a card without the FP8 A8 route (no --ada-fp8, or --ada-fp8 on a card
         // that cannot run it): a16 runs the stored row-scaled E4M3 planes on the A16 expert route
@@ -2768,8 +2768,12 @@ struct Executor::Impl {
             }
             return plan;
         }
+        // The native MoE detection reads the first gate expert's format. An expert bank's binding
+        // may be a row-range slice of its fused parent, so this expert-bank query carries the flag
+        // the compute bindings carry; the dense complete-parent ABI does not apply to it.
         if (!lw.moe.gate.empty() &&
-            !is_gguf(native_weight(model.weight(lw.moe.gate.front()).view).qtype)) {
+            !is_gguf(native_weight(model.weight(lw.moe.gate.front()).view, 0.0F,
+                                   /*expert_bank=*/true).qtype)) {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             NativeMoePlan native;
