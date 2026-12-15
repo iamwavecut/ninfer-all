@@ -8,7 +8,8 @@
 // ones, except a released expert routed to again; a layer with slots of its own (the MTP block's
 // wider experts) evicts only its own, and shares the others' when the budget cannot hold both; a
 // pool that starts at half its budget keeps the budget's layout, and growing it adds empty slots
-// to the shared pool, which misses take before any resident's; a read that fails raises
+// to the shared pool, which misses take before any resident's; lent slots do too, until they are
+// taken back, and nothing writes them then; a read that fails raises
 // FileReadError and leaves no slot taken for an expert it did not finish reading; and with two
 // devices, layers of two ranks that alternate through the one staging ring each read their experts
 // into slots on their own device. All of it holds with direct reads (through the host window), with
@@ -329,6 +330,46 @@ int run(int devices, bool direct, bool mirror) {
         const auto hits = half.stats().hits;
         check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 after growth");
         require(half.stats().hits - hits == 10, "grown slots are taken before residents'");
+        // Two lent slots and a part of a third, dirty: misses take them empty and zeroed. Taken
+        // back, they hold nothing, and the calls meanwhile leave them alone.
+        DeviceBuffer lent(2 * kShared + 100);
+        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        require(half.lend(0, lent.p, lent.bytes) == 2 * kShared && half.stats().slots == 21 &&
+                    half.storage(0)[2].second - half.storage(0)[2].first == 2 * kShared &&
+                    half.storage(2)[2].first == half.storage(2)[2].second &&
+                    half.pool_bytes(0) == 15 * kShared + 4 * kOwn,
+                "whole lent slots join the shared pool only");
+        check(0, {15, 16}, "misses into the lent slots");
+        auto mark = half.stats().hits;
+        check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 beside the lent slots");
+        check(0, {10, 11, 12, 13, 14}, "layer 0 beside the lent slots");
+        require(half.stats().hits - mark == 15, "lent slots are taken before residents'");
+        half.reclaim(0);
+        half.reclaim(0);
+        device.synchronize();
+        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        mark = half.stats().hits;
+        check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 without the lent slots");
+        require(half.stats().hits - mark == 10, "the pool's own slots keep their experts");
+        check(0, {15, 16, 20, 21, 22}, "the lent slots' experts read again");
+        require(half.stats().hits - mark == 10, "slots taken back hold no expert");
+        for (int round = 0; round < 6; ++round) {
+            std::vector<std::int32_t> ids;
+            for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+            check(round % 2, ids, "churn without the lent slots " + std::to_string(round));
+        }
+        std::vector<std::uint8_t> kept(lent.bytes);
+        lent.copy_to_host(kept.data(), kept.size());
+        require(std::all_of(kept.begin(), kept.end(), [](std::uint8_t b) { return b == 0x5a; }),
+                "nothing writes the slots taken back");
+        half.give_back(0);
+        half.give_back(0);
+        for (int round = 0; round < 12; ++round) {
+            std::vector<std::int32_t> ids;
+            for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+            check(round % 2, ids, "churn with the lent slots " + std::to_string(round));
+        }
+        device.synchronize();
         checked = &stream;
         device.synchronize();
     }
@@ -373,6 +414,68 @@ int run(int devices, bool direct, bool mirror) {
         require(elastic.expand(0, granule) == granule, "the granule backs again");
         check(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 0 in the slots backed again");
         check(1, {20, 21, 22, 23, 24, 25, 26, 27, 28, 29}, "layer 1 beside it");
+        checked = &stream;
+        device.synchronize();
+
+        // Lent slots lie before the region's. They go and come back while it keeps its experts, and
+        // it goes and comes back while they keep theirs.
+        ExpertStream both(device, paths, stream_layers(),
+                          std::vector<std::uint64_t>{10 * kShared + 4 * kOwn}, true, reads);
+        DeviceBuffer lent(2 * kShared);
+        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        require(both.lend(0, lent.p, lent.bytes) == 2 * kShared && both.stats().slots == 16,
+                "an elastic pool borrows before it expands");
+        both.make_elastic();
+        checked = &both;
+        check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 fills the fixed slots");
+        check(0, {0, 1}, "layer 0 in the lent slots");
+        require(both.expand(0, granule) == granule && both.stats().slots == 2 * kExperts + 6,
+                "the region's slots join the fixed and the lent ones");
+        check(0, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, "layer 0 in the elastic slots");
+        auto mark = both.stats().hits;
+        check(1, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, "layer 1 beside both");
+        check(0, {0, 1, 10, 11, 12, 13, 14, 15, 16, 17}, "layer 0 beside both");
+        require(both.stats().hits - mark == 20, "every expert has a slot of its own");
+        device.synchronize();
+        both.reclaim(0);
+        device.synchronize();
+        require(cudaMemset(lent.p, 0x5a, lent.bytes) == cudaSuccess, "the lent block is writable");
+        mark = both.stats().hits;
+        check(0, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, "layer 0 without the lent slots");
+        require(both.stats().hits - mark == 10, "the elastic slots keep their experts");
+        for (int first = 0; first < kExperts; first += 10) {
+            std::vector<std::int32_t> ids;
+            for (int e = first; e < std::min(first + 10, kExperts); ++e) { ids.push_back(e); }
+            check(0, ids, "layer 0 without the lent slots");
+            check(1, ids, "layer 1 without the lent slots");
+        }
+        device.synchronize();
+        require(both.shrink(0, granule) == granule && both.stats().slots == 16,
+                "the region leaves while the lent slots are away");
+        for (int round = 0; round < 6; ++round) {
+            std::vector<std::int32_t> ids;
+            for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+            check(round % 2, ids, "churn in the fixed slots " + std::to_string(round));
+        }
+        std::vector<std::uint8_t> kept(lent.bytes);
+        lent.copy_to_host(kept.data(), kept.size());
+        require(std::all_of(kept.begin(), kept.end(), [](std::uint8_t b) { return b == 0x5a; }),
+                "nothing writes the lent slots while they are away");
+        both.give_back(0);
+        check(0, {0, 1}, "layer 0 in the lent slots again");
+        require(both.expand(0, granule) == granule, "the region backs beside held lent slots");
+        for (int round = 0; round < 12; ++round) {
+            std::vector<std::int32_t> ids;
+            for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+            check(round % 2, ids, "churn with both " + std::to_string(round));
+        }
+        device.synchronize();
+        require(both.shrink(0, 1) == granule, "the region leaves beside held lent slots");
+        for (int round = 0; round < 12; ++round) {
+            std::vector<std::int32_t> ids;
+            for (int i = 0; i < 8; ++i) { ids.push_back(std::int32_t(random() % kExperts)); }
+            check(round % 2, ids, "churn with the lent slots alone " + std::to_string(round));
+        }
         checked = &stream;
         device.synchronize();
     }

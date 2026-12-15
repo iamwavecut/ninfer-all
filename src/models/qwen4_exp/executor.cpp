@@ -1693,7 +1693,8 @@ struct Executor::Impl {
     std::vector<SlotPool> slot_pools; // by rank; empty unless the experts are host resident
     // With the automatic expert cache the pool buffers and a span's stack (span_stack, which
     // only run_span writes) are cache slots between prompts (ExpertCache::lend): a wide pass takes
-    // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer.
+    // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer. An
+    // expert stream borrows the stack alone, from the last span to the next (ExpertStream::lend).
     bool pools_lent = false;
     std::vector<unsigned char> lent_ranks;
     std::unique_ptr<PinnedHostBuffer> slot_entries;
@@ -9145,6 +9146,7 @@ struct Executor::Impl {
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
         place_pools(wide);
+        if (stream) { stream->give_back(0); }
         if (hybrid) { hybrid->begin(cancelled, !warming); }
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
@@ -9906,6 +9908,7 @@ struct Executor::Impl {
             ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
         }
         place_pools(true);
+        if (stream) { stream->reclaim(0); }
         rank.projected         = nullptr;
         float* const own_stack = rank.stack;
         // The chunks' inputs, staged one after another as forward() stages them, kept in the
@@ -10933,6 +10936,13 @@ struct Executor::Impl {
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
+        }
+        if (stream && span_stack.p != nullptr) {
+            const std::uint64_t lent = stream->lend(0, span_stack.p, span_stack.bytes);
+            memory.ranks[0].expert_cache_bytes += lent;
+            memory.ranks[0].workspace_bytes -= lent;
+            memory.expert_cache_bytes += lent;
+            memory.workspace_bytes -= lent;
         }
         std::vector<std::uint64_t> added;
         if (!growing.empty()) {

@@ -79,9 +79,9 @@ public:
     // Reusing a slot cancels that offer.
     void prepare(std::size_t layer, std::span<const std::int32_t> ids, bool release_others);
     [[nodiscard]] ExpertStreamStats stats() const noexcept;
-    // The device memory of `layer`'s slots, its pool's own block and grow's (empty until then):
-    // a table entry inside either is a resident expert.
-    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 2>;
+    // The device memory of `layer`'s slots: its pool's own block, grow's and the lent one (both
+    // empty until then).
+    using Ranges = std::array<std::pair<std::uintptr_t, std::uintptr_t>, 3>;
     [[nodiscard]] Ranges storage(std::size_t layer) const;
     // Once startup's allocations are done: more empty slots for the pool of each rank that the
     // budget sizes (not a layer's own slots, which hold its widest call), from `bytes_by_rank`,
@@ -99,7 +99,14 @@ public:
     // Between passes, once the rank's streams are done with the slots: at least `bytes` of its
     // elastic slots leave with their experts, or all of them. Returns the bytes unbacked.
     std::uint64_t shrink(std::size_t rank, std::uint64_t bytes);
-    // The device memory the pools of `rank` hold.
+    // Once, for an elastic stream before its first expand: `bytes` at `base`, which the rank's
+    // layers use on their stream only while a prompt span runs, become slots of the pool that
+    // grow() or expand() adds to. Returns the bytes they take. The stream holds them until reclaim(), which forgets their experts; give_back()
+    // returns them empty. Both are no-ops when they change nothing.
+    std::uint64_t lend(std::size_t rank, void* base, std::uint64_t bytes);
+    void reclaim(std::size_t rank);
+    void give_back(std::size_t rank);
+    // The device memory the pools of `rank` own, the lent slots not included.
     [[nodiscard]] std::uint64_t pool_bytes(std::size_t rank) const;
 
 private:

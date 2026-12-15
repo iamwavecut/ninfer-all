@@ -283,7 +283,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | Option | Meaning |
 |---|---|
 | `--expert-residency device\|host\|disk` | expert banks in the stage devices' memory (default); in page-locked host memory that the expert kernels read across the bus; or left in the artifact's files, each layer's routed experts read into a device cache before they run |
-| `--expert-cache-mib N\|auto` | with host or disk experts, device memory for the most used experts: `auto` (default) starts at half of what each device has free after loading less a margin, and once the warm-up has captured the CUDA Graphs and loaded the kernels requests run, and every sequence's snapshot is in place, adds what is still free beyond 384 MiB (the startup line reports the cache and the graphs); with GGUF host or disk experts it also takes the memory of the context that no conversation has reached yet, and with host experts the prefill buffers, a prompt span's stack and the workspace of the span's expert calls between prompts ([the expert cache](#the-expert-cache)); `N` is the cache's size, which the warm-up leaves alone; `0` disables the host-mode cache (disk mode needs one) |
+| `--expert-cache-mib N\|auto` | with host or disk experts, device memory for the most used experts: `auto` (default) starts at half of what each device has free after loading less a margin, and once the warm-up has captured the CUDA Graphs and loaded the kernels requests run, and every sequence's snapshot is in place, adds what is still free beyond 384 MiB (the startup line reports the cache and the graphs); with GGUF host or disk experts it also takes the memory of the context that no conversation has reached yet, and between prompts a prompt span's stack and, with host experts, the prefill buffers and the workspace of the span's expert calls ([the expert cache](#the-expert-cache)); `N` is the cache's size, which the warm-up leaves alone; `0` disables the host-mode cache (disk mode needs one) |
 | `--expert-misses staged\|mapped` | GGUF host experts: a decode or verification call copies each routed expert its device cache lacks into device memory by the copy engine while the cached ones run, into a cache slot when one is free or when the expert's routes beat the coldest cached expert the call does not route ([the expert cache](#the-expert-cache)), else into staging (`staged`, the default); or its expert kernels read the missing experts across the bus (`mapped`) |
 | `--expert-dma-share F\|auto` | fraction of missing host experts that the GPU runs, `0..1`; the CPU computes the rest from RAM while the GPU runs the cached ones. `auto` (the default) gives each call of GGUF experts the split whose copies and CPU products end soonest by the times measured on earlier calls, and copies every miss of native experts. Calls of up to eight tokens (decode steps, one request's verification) give the CPU any missing expert, calls of 9 to 64 tokens (several requests' verifications, short prompt chunks) those with at most eight pairs; wider calls run every expert on the GPU. GGUF CPU products are the GPU's bit for bit ([the CPU share](#the-cpu-share)) |
 | `--expert-tail-skip N` | GGUF host experts with staged misses: a decode or verification call leaves out each routed expert its device cache lacks when every token of the call ranks it past place `N` (`1..9`) of its top ten, instead of copying it; the remaining experts keep their router weights (no renormalization). Lossy, off by default; prefill always runs every routed expert. On an RTX 3090 with Q2_0 and four short chat prompts, `7` decoded 9.0-17.6% and `6` 11.9-24.4% faster, copying 22-43% and 29-52% fewer expert bytes; perplexity over 5,115 tokens scored one token per call went from 4.667 to 4.710 with `7` and 4.688 with `6`, an order opposite to how much each leaves out, so that sample does not resolve the cost |
@@ -379,6 +379,13 @@ rounds to fill them again; buffers' slots left over stay free. On an RTX 4090 wi
 release's host experts the 256 tokens after a 31,865-token document decoded 1.052 times as fast as
 without the refill (geomean over the nine `--kv-dtype` formats, 0.992-1.118); after short prompts
 the ratio stayed within the run-to-run spread (code 0.993, prose 1.011).
+
+The expert stream (disk experts, and FP8 experts under both placements) borrows a span's stack with
+the automatic cache as well. A span takes it back, and the experts in it leave; the next pass
+returns it zeroed, and misses take its slots before any other expert's. With UD-IQ3_XXS from disk
+the loan raised decoding by 3-6%: 32.5 to 33.7 and 34.7 to 36.7 tokens/s on an RTX 3090, 51.9 to
+53.5 and 57.5 to 60.2 on an RTX PRO 4500 Blackwell (256 tokens after prompts of 14,839 and 3,208,
+one run each, equal tokens).
 
 With host experts the GPU holds only the dense weights (3.7 GB for the Q2_0 release), the
 per-request state and the expert cache; the host needs the expert banks in page-locked memory
@@ -1696,8 +1703,8 @@ the others), the n-gram table as the separate artifact, one run per row:
 
   The answers were the same text. With the span's stack in the automatic cache between prompts
   the engine started with 23.4 GiB of expert cache (14,544 slots) instead of 23.1 GiB (14,400);
-  with disk experts, which lend nothing, with 23.2 instead of 23.6 GiB. The 256 tokens after a
-  32,235-token prompt decoded at 73.0-80.7 tok/s (median 76.3 of five runs) against 75.1-80.8
+  with disk experts, whose stream did not borrow the stack then, with 23.2 instead of 23.6 GiB.
+  The 256 tokens after a 32,235-token prompt decoded at 73.0-80.7 tok/s (median 76.3 of five runs) against 75.1-80.8
   (77.5). After a 52-token prompt they decoded at 78.1-85.6 (median 82.4 of eight runs) against
   76.2-86.4 (81.8) on the build before the change; ten pairs against the eight-chunk build of an
   earlier commit gave 76.5-86.0 (81.4) against 81.2-86.6 (84.7), and that build ran 1.2% ahead of

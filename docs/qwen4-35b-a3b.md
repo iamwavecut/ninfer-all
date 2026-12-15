@@ -448,7 +448,33 @@ The MTP experts stay on the GPU under both placements.
 
 Prompts and scored windows longer than a chunk run layer by layer in
 [spans](qwen3-8-flash-next.md#execution), so a layer's uncached experts cross the bus
-once a span. @@NUMBERS@@
+once a span. One run each, host placement, `--spec none`, BF16 KV:
+
+| card, expert cache | prompt, tokens | by chunks, tok/s | in spans, tok/s |
+|---|---:|---:|---:|
+| RTX 3090 (350 W), automatic | 3,219 | 564 | 1,436 |
+| | 14,850 | 930 | 2,273 |
+| | 24,209 | 753 | 2,329 |
+| RTX PRO 4500 Blackwell (200 W), 11,249 MiB | 3,219 | 717 | 2,058 |
+| | 14,850, three requests | 923-933 | 4,475-4,713 |
+| RTX PRO 4500 Blackwell, automatic | 3,219 | 3,344 | 4,050 |
+| | 14,850 | 4,735 | 4,753 |
+| | 24,209 | 6,261 | 6,027 |
+
+With the automatic cache nearly all experts fit in the 32 GB of the RTX PRO 4500, and a span has little
+left to save. `ninfer-perplexity` scored 29,030 tokens (context 4,096, stride 2,048) with an
+11,249 MiB cache at 240 tok/s by chunks and 839 in spans on the RTX 3090, at 297 and 1,500 on the
+RTX PRO 4500, with equal perplexities.
+
+Decoding keeps its speed, because the stream borrows the span's stack for cached experts between
+prompts. On the RTX 3090 (automatic cache, equal tokens, one run each):
+
+| tokens after the prompt | by chunks, tok/s | in spans, tok/s |
+|---|---:|---:|
+| 256 after 3,219 | 76.9 | 76.5 |
+| 256 after 14,850 | 73.0 | 71.9 |
+| 256 after 24,209 | 73.6 | 73.6 |
+| 1,024 after 14,850 | 77.7 | 77.9 |
 
 ### Concurrent decoding
 
