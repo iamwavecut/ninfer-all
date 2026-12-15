@@ -286,17 +286,18 @@ EngineOptions with_family_attention(EngineOptions options) {
 // multiply the reads. Flash-Next takes its DFlash2 drafter where the artifact carries one, which
 // drafted faster than its MTP block, else the block; over pipeline stages, where DFlash2 does not
 // run, the block. Gemma 4 26B-A4B also takes its assistant with device experts when it serves one
-// request on one device, two drafts per round. Edge0's latent-MoE form of Flash-Next also drafts
+// request on one device. Edge0's latent-MoE form of Flash-Next also drafts
 // with device experts when it serves one request at a time: each layer's chain of group encoders,
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
 // once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
-// with its MTP block with device experts too when it serves up to eight requests on one device, two
-// drafts a round ending at the first draft at or below 0.5, through the proposal head of the published
-// artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) 1.35-1.40 times as fast on code, 1.14-1.19 on
-// greedy prose and 1.09-1.15 on prose at the release's sampling; three drafts without the floor
-// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. Under the batch gate, 1, 2, 4
+// with its MTP block with device experts too when it serves up to kMaximumMtpRows requests on one
+// device, through the proposal head of the published artifacts: on an RTX 3090 (UD-IQ4_XS,
+// UD-IQ1_S) two drafts a round decoded 1.35-1.40 times as fast on code, 1.14-1.19 on greedy prose
+// and 1.09-1.15 on prose at the release's sampling. Both MoEs draft up to six tokens a round that
+// ends at the first draft at or below 0.9 (docs/qwen4-35b-a3b.md#mtp-with-a-confidence-floor-on-
+// one-gpu, docs/gemma4.md#decoding-speed). Under the batch gate, 1, 2, 4
 // and 8 greedy story requests at once decoded 214.2, 269.6, 359.8 and 472.5 tok/s against 170.8,
 // 250.9, 363.5 and 481.6 without drafts (UD-IQ4_XS, RTX 3090). It keeps the block where the
 // artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
@@ -357,9 +358,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // Qwen4-35B-A3B drafts with up to kMaximumMtpRows requests on one device: the Engine's batch
     // gate runs plain steps for the counts of requests whose plain steps commit faster.
     const bool few = options.max_concurrency <= kMaximumMtpRows && options.devices.size() <= 1;
-    const bool two_drafts = (single && gemma_moe) || (few && a3b);
-    const bool device_drafts = two_drafts || (latent && options.max_concurrency == 1);
-    if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
+    const bool device_drafts =
+        (single && gemma_moe) || (few && a3b) || (latent && options.max_concurrency == 1);
+    const bool device = options.expert_residency == ExpertResidency::Device;
+    if ((device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
     }
@@ -379,26 +381,21 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = two_drafts && options.expert_residency == ExpertResidency::Device
-                                   ? SpeculativeOptions::kAutomaticDeviceDraftTokens
-                                   : SpeculativeOptions::kAutomaticDraftTokens;
-    // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
-    // --draft-min-p sets the floor. Qwen4-35B-A3B's two drafts with device experts stop at a
-    // higher floor: against 0.5, 0.8 decoded three prompts at three temperatures 0.9%, 1.5% and
-    // 2.4% faster on an RTX 3090, 4090 and 5090 (0.9 and 0.95 as fast as 0.8 on the 5090), and
-    // four requests at once 4.3% faster on the 5090; with host experts' three drafts it decoded
-    // code 9-15% slower there.
-    if (flash_next && !speculative.draft_min_p) {
-        speculative.draft_min_p = a3b && options.expert_residency == ExpertResidency::Device
-                                      ? SpeculativeOptions::kAutomaticDeviceDraftMinP
-                                      : SpeculativeOptions::kAutomaticDraftMinP;
+    // The chain stops at an unlikely draft, which the round would likely reject, unless
+    // --draft-min-p sets the floor. A high floor lets it run long where the block is sure (code,
+    // copies) and keeps it short in prose.
+    const bool long_chain    = a3b || gemma_moe;
+    speculative.draft_tokens = long_chain ? SpeculativeOptions::kAutomaticLongDraftTokens
+                                          : SpeculativeOptions::kAutomaticDraftTokens;
+    if ((flash_next || long_chain) && !speculative.draft_min_p) {
+        speculative.draft_min_p = long_chain ? SpeculativeOptions::kAutomaticLongDraftMinP
+                                             : SpeculativeOptions::kAutomaticDraftMinP;
     }
     // Qwen4-35B-A3B on one device also verifies a context lookup, up to
     // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
-    // where the MTP block's chain stops at two drafts (three with host experts). With device
+    // where the MTP block's chain stops at its first unlikely draft. With device
     // experts it does for several requests too, which share the round's columns. Gemma 4 26B-A4B
     // with device experts does while it serves one request.
-    const bool device = options.expert_residency == ExpertResidency::Device;
     const bool lookup = single ? a3b || (gemma_moe && device) : few && a3b && device;
     if (lookup && speculative.lookup_ngram == 0) {
         speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
