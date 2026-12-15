@@ -418,20 +418,21 @@ int check_packed_prompts(const Model& model, DeviceContext& device, ExecutorOpti
     return failures;
 }
 
-// The bytes of a snapshot's device buffers, layer after layer, then the MTP block's and the ring's.
+// The bytes of a snapshot's buffers (device or pinned host), layer after layer, then the MTP
+// block's and the ring's.
 std::vector<std::byte> snapshot_bytes(const SequenceSnapshot& snapshot) {
-    std::vector<const DeviceBuffer*> buffers;
+    std::vector<const models::qwen4_exp::SnapshotBuffer*> buffers;
     for (const auto& layer : snapshot.layers) {
         for (const auto& buffer : layer.buffers) { buffers.push_back(&buffer); }
     }
     for (const auto& buffer : snapshot.mtp) { buffers.push_back(&buffer); }
     buffers.push_back(&snapshot.ring);
     std::vector<std::byte> out;
-    for (const DeviceBuffer* buffer : buffers) {
+    for (const models::qwen4_exp::SnapshotBuffer* buffer : buffers) {
         if (buffer->bytes == 0) { continue; }
         const std::size_t at = out.size();
         out.resize(at + buffer->bytes);
-        if (cudaMemcpy(out.data() + at, buffer->p, buffer->bytes, cudaMemcpyDeviceToHost) !=
+        if (cudaMemcpy(out.data() + at, buffer->p, buffer->bytes, cudaMemcpyDefault) !=
             cudaSuccess) {
             throw std::runtime_error("reading a snapshot failed");
         }
@@ -1173,6 +1174,20 @@ int run(const char* artifact_path) {
         failures += check_speculative(*model, device, speculative, prompts, replayed);
     } else {
         std::cout << "DFlash2 speculative decoding: not checked (no drafter, or no drafts)\n";
+    }
+    {
+        // The Engine keeps the snapshots in pinned host memory where a device lacks their room:
+        // the same snapshots, restores and drafted outputs as in device memory.
+        std::cout << "snapshots in pinned host memory:\n";
+        ExecutorOptions host = options;
+        host.host_snapshots  = true;
+        failures += check_batch_and_snapshot(*model, device, host);
+        failures += check_prompt_cut(*model, device, host, "host snapshots");
+        if (load.mtp) {
+            host.draft_tokens = drafts;
+            failures += check_prompt_cut(*model, device, host, "host snapshots, MTP");
+            failures += check_speculative(*model, device, host, prompts, replayed);
+        }
     }
     if (load.experts != ExpertResidency::Disk) {
         std::cout << "eager decode (no CUDA graphs):\n";
