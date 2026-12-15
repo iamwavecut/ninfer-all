@@ -21,7 +21,14 @@ Every other model or adapter key starts `ninfer-serve <model> --config configs/<
 `--ngram-table` for the table it needs and, for an adapter, `--loop-adapter` over its base model
 ([launch recipes](../recipes.md)); a key without a configuration starts the server's defaults.
 `download-model <key>` fetches the key and what it needs: a model's table, an adapter's base model.
-Tables and drafters are fetched, not served by themselves.
+Tables and drafters are fetched, not served by themselves. The profile of such a key names another
+file of `configs/`, without `.ini`: `run.sh bonsai2-27b bonsai2-27b-8gb`.
+
+`setup-chat.{sh,ps1}` picks a key by the GPU's memory from `scripts/chat-models.txt`, whose lines
+give the smallest card each configuration was measured on ([what fits by memory](../gpus.md)),
+downloads it and starts `chat.{sh,bat}`: the launcher with the same arguments, plus a wait for
+`/health` that opens the [WebUI](../serving.md#webui) in the browser. On Windows it also writes the
+Start menu shortcut, and `install.ps1` runs it after a first install.
 
 The Docker image's `run <model> [profile]` command runs `run.sh` inside the container
 ([README](../../README.md#docker)). Started that way with driver 580.159.03, `run qwen38-27b` took

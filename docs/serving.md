@@ -1256,8 +1256,9 @@ A build configured with `-DNINFER_WEBUI_DIR=<dir>` compiles the files of a built
 `ninfer-serve` and serves them on `GET /`; any other `GET` path outside the API routes returns the
 entry page, for the UI's client-side router. The static files need no API key, the API routes it
 calls still do. `--no-webui` turns it off at startup. The Linux release packages and the Docker
-images carry llama.cpp's WebUI at the release `scripts/fetch-webui.sh` pins; the Windows packages
-carry none. The build never downloads anything: `scripts/fetch-webui.sh [tag]` unpacks one of
+images carry llama.cpp's WebUI at the release `scripts/fetch-webui.sh` pins, and so do the Windows
+packages. The packages' `setup-chat.sh` and `setup-chat.ps1` pick a model by the GPU's memory and
+`chat.sh` and `chat.bat` open its page in the browser. The build never downloads anything: `scripts/fetch-webui.sh [tag]` unpacks one of
 llama.cpp's released WebUIs, which speaks this server's `/props`, `/slots`, `/v1/models` and
 streamed Chat Completions, and prints the directory to configure with.
 

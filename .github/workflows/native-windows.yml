@@ -169,6 +169,13 @@ jobs:
           python .github/scripts/hf-build-cache.py restore
           --directory ~/AppData/Local/vcpkg/archives
           --family vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}-${{ inputs.cuda }}
+      # The packages serve llama.cpp's WebUI at the release fetch-webui.sh pins, as the Linux ones do.
+      - name: Fetch the WebUI
+        shell: bash
+        run: |
+          webui="$(scripts/fetch-webui.sh | sed -n 's/^configure with -DNINFER_WEBUI_DIR=//p')"
+          test -n "$webui"
+          echo "NINFER_WEBUI_DIR=$(cygpath -m "$webui")" >> "$GITHUB_ENV"
       - name: Configure with real FFmpeg libraries
         id: configure
         env:
@@ -203,7 +210,7 @@ jobs:
               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
               -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
               -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PTX=OFF -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
-              -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
+              -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON "-DNINFER_WEBUI_DIR=$env:NINFER_WEBUI_DIR"
             if ($LASTEXITCODE -eq 0) { break }
             $download = Select-String -Path build-release/configure.log -Quiet `
               -Pattern 'curl operation failed|failed to download'

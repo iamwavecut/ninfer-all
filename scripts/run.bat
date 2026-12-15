@@ -9,7 +9,8 @@ rem   model             profiles
 rem   qwen38-27b        tuned (default), int8, c8   <- recommended
 rem   qwen36-35b-a3b    tuned (default)
 rem   any other model or adapter key of model-catalog.txt (download-model.bat --list): its launch
-rem   configuration from configs\, or the server's defaults where it has none
+rem   configuration from configs\, or the server's defaults where it has none; the profile names
+rem   another file of configs\, without .ini (run.bat bonsai2-27b bonsai2-27b-8gb)
 rem
 rem A catalog key starts `ninfer-serve <model> --config <its configuration>`, with the n-gram table
 rem the model needs (--ngram-table) and, for an adapter key, the adapter over its base model
@@ -155,10 +156,7 @@ if "%TABLE_KEY%"=="-" goto :catalog_resolved
 call :catalog_lookup "%TABLE_KEY%"
 if /i "%E_KIND%"=="table" set "TABLE=%E_FILE%"
 :catalog_resolved
-if "%PROFILE_GIVEN%"=="" goto :catalog_profile
-echo Model %MODEL_KEY% has no profile %PROFILE_GIVEN%: it starts with its launch configuration. 1>&2
-exit /b 2
-:catalog_profile
+if not "%PROFILE_GIVEN%"=="" set "CONFIG=%PROFILE_GIVEN%.ini"
 set "PROFILE=catalog"
 set "CATALOG_KEY=1"
 goto :model_known
@@ -311,6 +309,8 @@ if "%CONFIG%"=="-" goto :catalog_table
 set "CONFIG_PATH=%~dp0configs\%CONFIG%"
 if /i "%SCRIPT_DIRNAME%"=="scripts" if exist "%ROOT%\configs\%CONFIG%" set "CONFIG_PATH=%ROOT%\configs\%CONFIG%"
 if exist "%CONFIG_PATH%" goto :catalog_config_found
+if not "%PROFILE_GIVEN%"=="" echo Model %MODEL_KEY% has no profile %PROFILE_GIVEN%: configs\ has no %CONFIG%. 1>&2
+if not "%PROFILE_GIVEN%"=="" exit /b 2
 echo Missing launch configuration "%CONFIG_PATH%" 1>&2
 exit /b 1
 :catalog_config_found

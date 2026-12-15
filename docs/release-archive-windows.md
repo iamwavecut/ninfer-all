@@ -47,7 +47,19 @@ DLL for its selected CUDA family. It does not load both families into one proces
 
 ## Quick start
 
-From the directory you unpacked, two commands (or double-click either file and pick a model):
+`setup-chat.ps1` does everything: it reads the GPU's memory, offers the models measured on a card of
+that size or smaller, downloads the chosen one (resumable, checked against its SHA-256), adds the
+Start menu shortcut "NInfer chat" and opens the model's chat page in the browser. Run it again to
+change the model:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup-chat.ps1
+powershell -ExecutionPolicy Bypass -File .\setup-chat.ps1 -Model gemma4-26b-a4b -Yes   # no questions
+```
+
+`chat.bat` takes the arguments of `run.bat` below and opens the page once the model is loaded.
+
+By hand it is two commands (or double-click either file and pick a model):
 
 ```powershell
 .\download-model.bat qwen38-27b        # ~19 GB, resumable, verifies size and SHA256; the DFlash2 bundle, it also carries the MTP weights
@@ -78,7 +90,8 @@ For the Qwen3.6-35B-A3B MoE instead, which serves more lanes:
 
 Every model of the README works the same way. `.\download-model.bat --list` prints the keys, a key
 brings what it needs (a model its n-gram table, an adapter its base model), and `run.bat` serves the
-model with its file in `configs\`; options after `--` go to the server:
+model with its file in `configs\`. A second argument names another file there, for example
+`run.bat bonsai2-27b bonsai2-27b-8gb`; options after `--` go to the server:
 
 ```powershell
 .\download-model.bat qwen4-35b-a3b-ud-iq4_xs
@@ -101,6 +114,9 @@ API key blank.
 | `ninfer-calibrate.exe`, `ninfer-perplexity.exe`, `ninfer-ngram-profile.exe` | calibration, scoring and n-gram tools |
 | `download-model.bat` | pinned, resumable artifact downloads with verification |
 | `run.bat` | serving profiles: `run.bat <model> [profile]`, any other model with its launch configuration, or double-click it to pick a model |
+| `setup-chat.ps1` | picks a model for the GPU, downloads it, adds a Start menu shortcut and opens its chat |
+| `chat.bat` | `run.bat` that also opens the chat page in the browser |
+| `chat-models.txt` | what `setup-chat.ps1` offers for each GPU memory size |
 | `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter at a pinned revision, with its size, SHA-256 and launch configuration |
 | `configs\*.ini` | [launch configuration files](cli.md#launch-configuration-files) of the [launch recipes](recipes.md): `ninfer-serve.exe --config configs\<file>.ini` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
