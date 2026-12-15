@@ -1827,7 +1827,11 @@ struct Executor::Impl {
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_stream(expert_peers[r].stream));
         }
-        if (fast_t_mask == 0) { fast_exchange.reset(); }
+        if (fast_t_mask == 0) {
+            fast_exchange.reset();
+        } else {
+            fast_exchange->set_timeout(FastDecodeExchange::kRunTimeoutNs);
+        }
     }
 
     // The exchange and every other rank's stream and workspace, before the deliveries take what

@@ -21,6 +21,10 @@ public:
     static constexpr std::size_t kMaxRanks      = 8;
     static constexpr std::size_t kMaxDownPieces = 4;
     static constexpr int kUpBlocks              = 8;
+    // How long one device waits for another before the exchange fails for good. A run waits as long
+    // as TensorParallelExchange does: a peer's reply can wait behind its experts' disk reads.
+    static constexpr std::uint64_t kProbeTimeoutNs = 15'000'000'000ULL;
+    static constexpr std::uint64_t kRunTimeoutNs   = 300'000'000'000ULL;
 
     struct DownPiece {
         const void* src        = nullptr;
@@ -63,6 +67,8 @@ public:
 
     void collect_fixed(Destinations dst, std::size_t count, std::uint32_t mask,
                        cudaStream_t stream);
+    // kProbeTimeoutNs until set; only between passes.
+    void set_timeout(std::uint64_t ns) noexcept;
     void cancel() noexcept;
     void check() const;
 

@@ -11,10 +11,9 @@
 namespace ninfer {
 namespace {
 
-constexpr std::size_t kAlignBytes       = 256;
-constexpr unsigned long long kTimeoutNs = 15'000'000'000ULL;
-constexpr int kDownThreads              = 512;
-constexpr int kUpThreads                = 256;
+constexpr std::size_t kAlignBytes = 256;
+constexpr int kDownThreads        = 512;
+constexpr int kUpThreads          = 256;
 
 constexpr std::size_t round_up_bytes(std::size_t v, std::size_t a) noexcept {
     return (v + a - 1) / a * a;
@@ -23,6 +22,7 @@ constexpr std::size_t round_up_bytes(std::size_t v, std::size_t a) noexcept {
 // Cache-line isolated (128B per flag) header in mapped pinned host memory.
 struct FastHostHeader {
     alignas(128) std::uint64_t failed;
+    std::uint64_t timeout_ns; // read only by a wait that has already spun for a while
     alignas(128) std::uint64_t down_flag[2][16];
     alignas(128) std::uint64_t drained_flag[2][FastDecodeExchange::kMaxRanks][16];
     alignas(128)
@@ -43,7 +43,7 @@ __device__ bool await_epoch(FastHostHeader& hdr, std::uint64_t& word, std::uint6
     for (unsigned spins = 0;; ++spins) {
         if (Flag(hdr.failed).load(cuda::memory_order_acquire)) { return false; }
         if (Flag(word).load(cuda::memory_order_acquire) >= target) { return true; }
-        if ((spins & 4095U) == 4095U && fast_clock() - begun > kTimeoutNs) {
+        if ((spins & 4095U) == 4095U && fast_clock() - begun > hdr.timeout_ns) {
             Flag(hdr.failed).store(1, cuda::memory_order_release);
             return false;
         }
@@ -226,6 +226,7 @@ FastDecodeExchange::FastDecodeExchange(const DeviceContext& context, std::size_t
     CUDA_CHECK(
         cudaHostAlloc(&host_mem_, total_host_bytes, cudaHostAllocPortable | cudaHostAllocMapped));
     std::memset(host_mem_, 0, total_host_bytes);
+    set_timeout(kProbeTimeoutNs);
 
     try {
         for (std::size_t r = 0; r < ranks_; ++r) {
@@ -369,6 +370,10 @@ void FastDecodeExchange::collect_fixed(Destinations dst, std::size_t count, std:
         static_cast<std::uint8_t*>(dev_mem_[0]), up_buf_offset_, up_stride_, dst, count, mask,
         static_cast<std::uint64_t*>(epochs_[0].p));
     CUDA_CHECK(cudaGetLastError());
+}
+
+void FastDecodeExchange::set_timeout(std::uint64_t ns) noexcept {
+    static_cast<FastHostHeader*>(host_mem_)->timeout_ns = ns;
 }
 
 void FastDecodeExchange::cancel() noexcept {
