@@ -552,7 +552,11 @@ format.
 
 The native tool envelope restricts calls to declared names and emits each declared parameter at most
 once, in the declaration order shown in the prompt. A non-strict tool's parameter values are free
-text; delimiter spellings that would make Qwen XML ambiguous are excluded.
+text; delimiter spellings that would make Qwen XML ambiguous are excluded. Every family but Flint
+writes these calls in its own markup: DeepSeek-V4.1's DSML, Inkling 2's and Hy4-Flash's call
+blocks, and Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`, whose arguments are free text. When
+`tool_choice` forced a call, the turn is that call and any further calls, and the response format
+does not apply to it.
 
 A tool marked `strict: true` (Chat `function.strict`, the Responses and Anthropic tool `strict`)
 gets its arguments under its parameters' JSON Schema, in the Qwen XML form the chat template
@@ -567,9 +571,9 @@ strict calls follow the same rules in its DSML form (`<｜DSML｜ parameter name
 string="true">` for a string value, `string="false">` and the JSON for any other). Inkling 2's
 strict calls hold the JSON its call blocks carry, `{"name":NAME,"args":{...}}` with the arguments
 under the schema; beside a response format its call blocks come before the text block that holds
-the response, or the turn holds call blocks and no text block. Gemma 4 and
-Flint refuse strict tools with HTTP 400, as their own tool-call markup has no grammar here; Flint
-also refuses a response format beside tools. Without
+the response, or the turn holds call blocks and no text block. Gemma 4, Hy4-Flash and
+Flint refuse strict tools with HTTP 400, as their own tool-call markup has no grammar for a
+schema's arguments here; Flint also refuses a response format beside tools. Without
 `--structured-output`, Chat Completions treats `strict` as the advisory flag OpenAI-compatible
 servers commonly do and runs the tool non-strict; Responses and Anthropic Messages refuse it with
 HTTP 400 `strict_tools_not_supported`, unless `--unconstrained-response-format` lets it run
