@@ -7,6 +7,7 @@
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/elastic_buffer.h"
 #include "core/gdn_replay_records.h"
 #include "core/host_worker_pool.h"
 #include "core/image_blocks.h"
@@ -938,7 +939,7 @@ struct LayerPlan {
 // One plane of a sparse-attention layer's paged KV, [leading, 64, heads, pages]: device memory,
 // or pinned host memory the device addresses directly when the layer streams.
 struct KvPlane {
-    DeviceBuffer device;
+    ElasticBuffer device;
     std::unique_ptr<PinnedHostBuffer> host;
     void* p             = nullptr;
     std::uint64_t bytes = 0;
@@ -956,10 +957,12 @@ struct LayerState {
     // Incomplete blocks and the MTP index stay private.
     bool paged_index = false;
     void* index_base() const { return paged_index ? backing->pooled.p : pooled.p; }
-    DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
+
+    ElasticBuffer pooled; // the indexer's pooled keys
+    DeviceBuffer tail;    // and its incomplete block
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
-    std::array<DeviceBuffer, 4> pool;
+    std::array<ElasticBuffer, 4> pool;
     // The pool's planes: `pool`, or with a shared pool (kv_resident_shared) the first sequence's.
     std::array<void*, 4> pool_at{};
     // The map: with a shared pool the first sequence's memory holds the slots' words and its own
@@ -1153,7 +1156,7 @@ struct RankState {
     void* logits            = nullptr; // head rank only
     // The Gated DeltaNet state of the rank's layers, one slot per sequence (gdn_local maps a layer
     // to its pool layer).
-    DeviceBuffer gdn_backing;
+    ElasticBuffer gdn_backing;
     std::unique_ptr<LinearAttentionStatePool> gdn;
     DeviceBuffer slot_ids; // I32 [sequences] = 0, 1, ...: a sequence's pool slot on the device
     // A pass's slot of each column (I32 [sequences]), staged by the first layer that takes its
@@ -1173,7 +1176,7 @@ struct RankState {
     // Streamed sparse-attention layers: a prompt chunk reads one layer's whole KV from this
     // device copy (the four planes, every page), which holds `kv_staged`'s positions before
     // `kv_staged_end`; the layers of a span's attention phase keep it across the span's chunks.
-    std::array<DeviceBuffer, 4> kv_staging;
+    std::array<ElasticBuffer, 4> kv_staging;
     std::array<void*, 4> stage_planes{};
     // When the Vision window shares the text scratch and stage, this arena owns both.
     std::unique_ptr<DeviceArena> media_workspace;
@@ -1555,6 +1558,34 @@ struct Executor::Impl {
     // Expert cache (host-resident experts): every layer's routes of the last pass, on its device
     // and in pinned host memory, and how many tokens they cover.
     std::unique_ptr<ExpertCache> cache;
+
+    // One buffer of a context's positions whose backing follows the sequences (plan_growth).
+    struct GrowingPlane {
+        ElasticBuffer* buffer    = nullptr;
+        std::size_t rank         = 0;
+        std::uint64_t page_bytes = 0; // kPagedKVPageSize positions
+        // The sequence slot whose positions it holds from its start; kStagePlane: one sequence's
+        // at a time; kPagedPlane: every sequence's, through the page table; kRecurrentPlane: every
+        // sequence's recurrent states, `page_bytes` each, in every one of `layers` runs of them
+        // `stride` apart from `first` on, backed while the sequence holds a position.
+        std::int32_t slot = 0;
+        // A streamed layer's pool: the first blocks' slots, as many as the sequence's positions.
+        bool pool           = false;
+        std::uint64_t first = 0, stride = 0;
+        std::uint32_t layers = 0;
+    };
+
+    static constexpr std::int32_t kStagePlane = -1, kPagedPlane = -2, kRecurrentPlane = -3;
+    std::vector<GrowingPlane> growing;
+    std::vector<std::uint32_t> reached; // by sequence: the positions whose pages are backed
+    // By sequence: the slots of its streamed layers' pools that are backed, which their resolves
+    // take (kv_stream_limit).
+    std::vector<std::int32_t> pool_limits;
+    std::vector<std::weak_ptr<SnapshotRegion>> snapshot_regions;
+    bool growth_started = false; // grow_expert_cache ran: until then everything stays backed
+    // A reset sequence's pages may go back to the expert cache (settle_reach).
+    bool reach_stale            = false;
+    std::uint64_t growth_margin = 0; // what the expert cache leaves free on each device
     // The routing profile that filled the cache's slots; grow_expert_cache fills its new ones.
     std::optional<ExpertRouteCounts> cache_profile;
     std::unique_ptr<HybridExperts> hybrid;
@@ -2010,6 +2041,7 @@ struct Executor::Impl {
         allocate_staging();
         allocate_device_span();
         allocate_cache();
+        plan_growth();
         require_wide_route();
         memory.streamed_kv       = stream_slots != 0;
         memory.kv_pool_positions = stream_slots * ops::kKvStreamPageTokens;
@@ -3823,11 +3855,361 @@ struct Executor::Impl {
                 state.paged_index
                     ? kv_physical_pages() * (kPagedKVPageSize / config.indexer_compress_ratio)
                     : pooled_slots;
-            state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * rows * 4);
+            state.pooled = context_buffer(std::uint64_t(config.indexer_head_dim) * rows * 4, rank);
         }
         state.tail = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
                                   (config.indexer_compress_ratio - 1) * 4);
         memory.ranks[rank].state_bytes += state.pooled.bytes + state.tail.bytes;
+    }
+
+    // ---- Context memory that grows -------------------------------------------------------------
+
+    // Beside GGUF host experts with an automatic cache, the device memory of the positions that no
+    // sequence has reached holds experts: the indexer's pooled keys, the KV the device keeps whole
+    // and a streamed layer's staging copy lie in growable regions. Startup backs them whole and
+    // plans everything beside them, so the cache's fixed slots and every buffer have the memory
+    // they need at the full context; grow_expert_cache then gives the cache what no sequence has
+    // reached, and it gives that back as the sequences grow (ensure_reach) and takes it again once
+    // they were reset (settle_reach).
+    [[nodiscard]] bool context_grows() const {
+        if (model.options().experts != ExpertResidency::Host || config.dense() ||
+            options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) {
+            return false;
+        }
+        const bool native = std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+            return plan.moe.native.has_value();
+        });
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            if (native || vmm::granularity(device.rank(r).device) == 0) { return false; }
+        }
+        return true;
+    }
+
+    // A buffer of a context's positions on the bound device of `rank`: growable where
+    // context_grows() and it takes more than a few granules.
+    [[nodiscard]] ElasticBuffer context_buffer(std::size_t bytes, std::size_t rank) const {
+        const int id = device.rank(rank).device;
+        if (context_grows() && bytes >= 4 * vmm::granularity(id)) {
+            return ElasticBuffer(bytes, id);
+        }
+        return ElasticBuffer(bytes);
+    }
+
+    // Once every buffer is allocated: the growable ones, all backed whole.
+    void plan_growth() {
+        if (!cache || !context_grows()) { return; }
+        const auto add = [&](ElasticBuffer& buffer, std::size_t rank, std::uint64_t page_bytes,
+                             std::int32_t slot, bool pool = false) {
+            if (buffer.elastic()) { growing.push_back({&buffer, rank, page_bytes, slot, pool}); }
+        };
+        for (SequenceState& sequence : sequences) {
+            const auto slot = static_cast<std::int32_t>(sequence.slot);
+            each_attention_state_of(sequence, [&](LayerState& state, std::size_t rank,
+                                                  std::uint32_t) {
+                add(state.pooled, rank,
+                    std::uint64_t(config.indexer_head_dim) * 4 *
+                        (kPagedKVPageSize / config.indexer_compress_ratio),
+                    state.paged_index ? kPagedPlane : slot);
+                for (KvPlane& plane : state.kv) {
+                    add(plane.device, rank, plane.bytes / pages,
+                        state.backing ? kPagedPlane : slot);
+                }
+                for (ElasticBuffer& pool : state.pool) {
+                    if (pool.p == nullptr) { continue; }
+                    add(pool, rank,
+                        pool.bytes / stream_slots * (kPagedKVPageSize / ops::kKvStreamPageTokens),
+                        slot, true);
+                }
+            });
+        }
+        for (RankState& rank : ranks) {
+            for (ElasticBuffer& stage : rank.kv_staging) {
+                add(stage, rank.rank, stage.bytes / pages, kStagePlane);
+            }
+            if (rank.gdn && rank.gdn_backing.elastic()) {
+                const auto states = rank.gdn->all_layers_view();
+                growing.push_back(
+                    {.buffer     = &rank.gdn_backing,
+                     .rank       = rank.rank,
+                     .page_bytes = states.recurrent_layer0.bytes() / sequences.size(),
+                     .slot       = kRecurrentPlane,
+                     .first      = static_cast<std::uint64_t>(
+                         static_cast<const std::byte*>(states.recurrent_layer0.data) -
+                         static_cast<const std::byte*>(rank.gdn_backing.p)),
+                     .stride = static_cast<std::uint64_t>(states.recurrent_layer_stride_bytes),
+                     .layers = rank.gdn->layer_count()});
+            }
+        }
+        if (!growing.empty()) {
+            reached.assign(sequences.size(), options.max_context);
+            pool_limits.assign(sequences.size(), static_cast<std::int32_t>(stream_slots));
+        }
+    }
+
+    // Marks the granules of `plane` that the positions [0, end) of sequence `s` touch.
+    void mark_reach(const GrowingPlane& plane, std::uint32_t s, std::uint32_t end,
+                    std::vector<char>& marks) const {
+        const std::uint64_t granule = plane.buffer->region().granule();
+        marks.resize(plane.buffer->region().bytes() / granule, 0);
+        const auto mark = [&](std::uint64_t first, std::uint64_t past) {
+            past = std::min<std::uint64_t>(past, plane.buffer->bytes);
+            for (std::uint64_t g = first / granule; g * granule < past; ++g) { marks[g] = 1; }
+        };
+        if (plane.slot == kRecurrentPlane) {
+            mark(0, plane.first); // the convolution windows
+            for (std::uint32_t layer = 0; end != 0 && layer < plane.layers; ++layer) {
+                const auto at =
+                    plane.first + layer * plane.stride + sequences[s].slot * plane.page_bytes;
+                mark(at, at + plane.page_bytes);
+            }
+            return;
+        }
+        const auto count = std::min<std::uint64_t>(
+            (std::uint64_t(end) + kPagedKVPageSize - 1) / kPagedKVPageSize, pages);
+        if (count == 0) { return; }
+        if (plane.slot == kPagedPlane) {
+            const auto& row = kv_pages.row(sequences[s].slot);
+            for (std::uint64_t page = 0; page < count; ++page) {
+                const auto at = std::uint64_t(row[page]) * plane.page_bytes;
+                mark(at, at + plane.page_bytes);
+            }
+        } else if (plane.slot == kStagePlane || plane.slot == std::int32_t(sequences[s].slot)) {
+            // The last page's slot past it (pooled_slots) goes with it.
+            mark(0, count == pages ? plane.buffer->bytes : count * plane.page_bytes);
+        }
+    }
+
+    // Passes run up to this many positions past the last one ensure_reach saw (drafts, a
+    // verification's width, a page's rest), and it backs whole steps.
+    static constexpr std::uint32_t kReachMargin = 1024, kReachStep = 4096;
+
+    [[nodiscard]] std::uint32_t reach_for(std::uint32_t position) const {
+        const std::uint64_t end = std::uint64_t(position) + kReachMargin;
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            (end + kReachStep - 1) / kReachStep * kReachStep, options.max_context));
+    }
+
+    // Between passes: the marked granules of each growing plane are backed, the expert cache
+    // giving memory back where a device has too little beside growth_margin.
+    void back_marks(const std::vector<std::vector<char>>& marks) {
+        std::vector<std::uint64_t> need(device.size(), 0);
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            const GrowableRegion& region = growing[i].buffer->region();
+            for (std::size_t g = 0; g < marks[i].size(); ++g) {
+                if (marks[i][g] && !region.mapped(g * region.granule(), region.granule())) {
+                    need[growing[i].rank] += region.granule();
+                }
+            }
+        }
+        if (std::all_of(need.begin(), need.end(), [](std::uint64_t bytes) { return bytes == 0; })) {
+            return;
+        }
+        // The slots that leave may be the last pass's to count or a queued copy's to read.
+        settle_routes();
+        forget_prefetches();
+        for (std::size_t r = 0; r < need.size(); ++r) {
+            if (need[r] == 0) { continue; }
+            RankBinding bind(device, r);
+            (void)make_room(r, need[r] + growth_margin);
+        }
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            if (need[growing[i].rank] == 0) { continue; }
+            GrowableRegion& region = growing[i].buffer->region();
+            const std::size_t r    = growing[i].rank;
+            RankBinding bind(device, r);
+            for (std::size_t g = 0; g < marks[i].size();) {
+                if (!marks[i][g]) {
+                    ++g;
+                    continue;
+                }
+                std::size_t end = g + 1;
+                while (end < marks[i].size() && marks[i][end]) { ++end; }
+                back_range(region, r, g * region.granule(), (end - g) * region.granule(),
+                           ranks[r].stream);
+                g = end;
+            }
+        }
+    }
+
+    // Maps a range of `region`, on the bound device of `rank`, the expert cache giving up more
+    // where the memory make_room left has gone since.
+    void back_range(GrowableRegion& region, std::size_t rank, std::size_t offset, std::size_t bytes,
+                    cudaStream_t zero) {
+        while (!region.map(offset, bytes, zero)) {
+            if (!make_room(rank, ~std::uint64_t{0})) {
+                throw DeviceMemoryExhausted(
+                    "qwen4_exp: no device memory left for a longer context");
+            }
+        }
+    }
+
+    // The pool slots that hold every block of the positions [0, reach).
+    [[nodiscard]] std::int32_t pool_limit(std::uint32_t reach) const {
+        return static_cast<std::int32_t>(std::min<std::uint64_t>(
+            (std::uint64_t(reach) + ops::kKvStreamPageTokens - 1) / ops::kKvStreamPageTokens,
+            stream_slots));
+    }
+
+    // The resolves of sequence `s` take its pools' first `limit` slots from here on, unless they
+    // take more already.
+    void raise_pools(std::uint32_t s, std::int32_t limit) {
+        if (stream_slots == 0 || shared_pool() || pool_limits[s] >= limit) { return; }
+        pool_limits[s] = limit;
+        each_attention_state_of(sequences[s],
+                                [&](LayerState& state, std::size_t rank, std::uint32_t) {
+                                    if (state.map.table == nullptr) { return; }
+                                    RankBinding bind(device, rank);
+                                    ops::kv_stream_limit(state.map, limit, ranks[rank].stream);
+                                });
+    }
+
+    // Sequence `s`'s recurrent states that are not backed whole, on every rank: what backs them
+    // zeroes them, since reset() passes them over.
+    template <class Visit>
+    void each_recurrent_range(std::uint32_t s, Visit&& visit) {
+        for (GrowingPlane& plane : growing) {
+            if (plane.slot != kRecurrentPlane) { continue; }
+            for (std::uint32_t layer = 0; layer < plane.layers; ++layer) {
+                visit(plane,
+                      plane.first + layer * plane.stride + sequences[s].slot * plane.page_bytes);
+            }
+        }
+    }
+
+    // Frees `bytes` of the bound rank's memory from the expert cache, a few granules at least when
+    // asked for more than the device has (~0). Whether the cache gave any.
+    bool make_room(std::size_t rank, std::uint64_t bytes) {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t lacking = bytes == ~std::uint64_t{0} ? std::uint64_t(64) << 20
+                                      : bytes > free             ? bytes - free
+                                                                 : 0;
+        if (lacking == 0) { return true; }
+        CUDA_CHECK(ninfer::wait_for_device());
+        return cache->shrink(rank, lacking) != 0;
+    }
+
+    // Before a pass over the positions below `end` of sequence `s`, between passes.
+    void ensure_reach(std::uint32_t s, std::uint32_t end) {
+        if (growing.empty() || std::min<std::uint64_t>(std::uint64_t(end) + kReachMargin / 2,
+                                                       options.max_context) <= reached[s]) {
+            return;
+        }
+        const std::uint32_t reach = reach_for(end);
+        std::vector<std::vector<char>> marks(growing.size());
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            marks[i].assign(
+                growing[i].buffer->region().bytes() / growing[i].buffer->region().granule(), 0);
+            mark_reach(growing[i], s, reach, marks[i]);
+        }
+        std::vector<std::pair<GrowingPlane*, std::uint64_t>> fresh;
+        each_recurrent_range(s, [&](GrowingPlane& plane, std::uint64_t at) {
+            if (!plane.buffer->region().mapped(at, plane.page_bytes)) {
+                fresh.push_back({&plane, at});
+            }
+        });
+        back_marks(marks);
+        for (const auto& [plane, at] : fresh) {
+            RankBinding bind(device, plane->rank);
+            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(plane->buffer->p) + at, 0,
+                                       plane->page_bytes, ranks[plane->rank].stream));
+        }
+        reached[s] = reach;
+        raise_pools(s, pool_limit(reach));
+    }
+
+    // Before a rewind copies a shared page into physical page `page`.
+    void back_page(std::size_t page) {
+        if (growing.empty()) { return; }
+        std::vector<std::vector<char>> marks(growing.size());
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            const GrowingPlane& plane   = growing[i];
+            const std::uint64_t granule = plane.buffer->region().granule();
+            marks[i].assign(plane.buffer->region().bytes() / granule, 0);
+            if (plane.slot != kPagedPlane) { continue; }
+            const std::uint64_t at = std::uint64_t(page) * plane.page_bytes;
+            for (std::uint64_t g = at / granule; g * granule < at + plane.page_bytes; ++g) {
+                marks[i][g] = 1;
+            }
+        }
+        back_marks(marks);
+    }
+
+    // Between passes, at the first narrow pass after a reset: the pages no sequence reaches leave
+    // the device and the expert cache takes the memory, its new slots the most routed experts it
+    // lacks. At startup the profile fills them instead.
+    void settle_reach(bool startup = false) {
+        if (growing.empty() || !growth_started || !reach_stale) { return; }
+        reach_stale = false;
+        std::vector<std::uint32_t> target(sequences.size(), 0);
+        for (std::size_t s = 0; s < sequences.size(); ++s) {
+            if (sequences[s].position != 0) { target[s] = reach_for(sequences[s].position); }
+        }
+        std::vector<std::vector<char>> keep(growing.size());
+        std::vector<std::uint64_t> spare(device.size(), 0);
+        for (std::size_t i = 0; i < growing.size(); ++i) {
+            const GrowableRegion& region = growing[i].buffer->region();
+            keep[i].assign(region.bytes() / region.granule(), 0);
+            for (std::uint32_t s = 0; s < sequences.size(); ++s) {
+                // A rewound sequence's blocks may lie in any slot its pools ever took.
+                const bool taken = growing[i].pool && target[s] != 0;
+                mark_reach(growing[i], s,
+                           taken ? std::max(target[s], std::uint32_t(pool_limits[s]) *
+                                                           ops::kKvStreamPageTokens)
+                                 : target[s],
+                           keep[i]);
+            }
+            // A shared store's unheld entries name its spare page.
+            if (growing[i].slot == kPagedPlane && store_pages != 0) {
+                const auto at = std::uint64_t(kv_pages.spare()) * growing[i].page_bytes;
+                for (std::uint64_t g = at / region.granule();
+                     g * region.granule() < at + growing[i].page_bytes; ++g) {
+                    keep[i][g] = 1;
+                }
+            }
+            for (std::size_t g = 0; g < keep[i].size(); ++g) {
+                if (!keep[i][g] && region.mapped(g * region.granule(), region.granule())) {
+                    spare[growing[i].rank] += region.granule();
+                }
+            }
+        }
+        std::vector<std::shared_ptr<SnapshotRegion>> empty;
+        std::erase_if(snapshot_regions, [&](const std::weak_ptr<SnapshotRegion>& kept) {
+            auto region = kept.lock();
+            if (!region) { return true; }
+            if (!region->used && region->buffer.elastic()) {
+                spare[region->rank] += region->buffer.region().mapped_bytes();
+                empty.push_back(std::move(region));
+            }
+            return false;
+        });
+        // Less than this is not worth the wait for the device.
+        constexpr std::uint64_t kLeast = 64ULL << 20;
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            if (!startup && spare[r] < kLeast) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_device());
+            for (std::size_t i = 0; i < growing.size(); ++i) {
+                if (growing[i].rank != r) { continue; }
+                GrowableRegion& region = growing[i].buffer->region();
+                for (std::size_t g = 0; g < keep[i].size(); ++g) {
+                    if (!keep[i][g]) { region.unmap(g * region.granule(), region.granule()); }
+                }
+            }
+            for (const auto& kept : empty) {
+                if (kept->rank == r) {
+                    kept->buffer.region().unmap(0, kept->buffer.region().bytes());
+                }
+            }
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (free > growth_margin) { (void)cache->expand(r, free - growth_margin, !startup); }
+        }
+        // A device that kept its pages keeps more than `reached` says.
+        for (std::size_t s = 0; s < sequences.size(); ++s) {
+            reached[s] = std::min(reached[s], target[s]);
+            if (target[s] == 0) { pool_limits[s] = 0; }
+        }
     }
 
     // Every sparse-attention state of every sequence, with its rank and KV heads (0: the
@@ -4016,7 +4398,7 @@ struct Executor::Impl {
                 plane.host = std::make_unique<PinnedHostBuffer>(bytes_needed);
                 plane.p = plane.host->data();
             } else {
-                plane.device = DeviceBuffer(bytes_needed);
+                plane.device = context_buffer(bytes_needed, rank);
                 plane.p = plane.device.p;
             }
             // A shared allocation counts once, with its owner, at its own size.
@@ -4027,8 +4409,11 @@ struct Executor::Impl {
                 if (pool_owner != nullptr && pool_owner != &state) {
                     state.pool_at[i] = pool_owner->pool_at[i];
                 } else {
-                    state.pool[i] = DeviceBuffer(
-                        kv_plane_bytes(i, ops::kKvStreamPageTokens, stream_slots, heads));
+                    const auto pooled =
+                        kv_plane_bytes(i, ops::kKvStreamPageTokens, stream_slots, heads);
+                    // A pool the sequences share stays whole: any of them may take any slot.
+                    state.pool[i]    = pool_owner == nullptr ? context_buffer(pooled, rank)
+                                                             : ElasticBuffer(pooled);
                     state.pool_at[i] = state.pool[i].p;
                     device_kv += state.pool[i].bytes;
                 }
@@ -4089,7 +4474,8 @@ struct Executor::Impl {
             const auto planes = kv_planes();
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0 || rank.media_workspace) { continue; }
-                rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages, heads));
+                rank.kv_staging[i] =
+                    context_buffer(kv_plane_bytes(i, kPagedKVPageSize, pages, heads), rank.rank);
                 rank.stage_planes[i] = rank.kv_staging[i].p;
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
@@ -4137,6 +4523,7 @@ struct Executor::Impl {
     void remap_kv(std::uint32_t slot, std::size_t keep, const KvPrefix* prefix, bool partial) {
         if (!kv_pages.enabled()) { return; }
         const auto copy = [&](std::size_t from, std::size_t to) {
+            back_page(to);
             const auto part = [&](std::size_t r, const LayerState& state) {
                 if (!state.backing) { return; }
                 RankBinding bind(device, r);
@@ -4162,6 +4549,11 @@ struct Executor::Impl {
             if (mtp) { part(model.head_rank(), sequences[slot].mtp); }
         };
         if (!kv_pages.remap(slot, keep, prefix, partial, copy)) { return; }
+        // The pages past `keep` may be others, which nothing has reached yet.
+        if (!growing.empty()) {
+            reached[slot] = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(reached[slot], std::uint64_t(keep) * kPagedKVPageSize));
+        }
         publish_row(slot);
     }
 
@@ -4180,9 +4572,17 @@ struct Executor::Impl {
         if (store_pages == 0) { return true; }
         const SequenceState& sequence = sequences.at(s);
         const auto need = (std::uint64_t(tokens) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        const auto held = kv_pages.held(sequence.slot);
+        const auto held               = kv_pages.held(sequence.slot);
+        const auto leading            = kv_pages.leading(sequence.slot);
         if (!kv_pages.reserve(sequence.slot, need)) { return false; }
-        if (kv_pages.held(sequence.slot) != held) { publish_row(sequence.slot); }
+        if (kv_pages.held(sequence.slot) != held) {
+            // Nothing has reached the new pages yet.
+            if (!growing.empty()) {
+                reached[s] = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(reached[s], std::uint64_t(leading) * kPagedKVPageSize));
+            }
+            publish_row(sequence.slot);
+        }
         return true;
     }
 
@@ -4248,8 +4648,11 @@ struct Executor::Impl {
                 .slot_count     = static_cast<std::int32_t>(options.sequences),
             };
             LayoutBuilder builder;
-            const auto layout = plan_linear_attention_state_pool(builder, spec);
-            rank.gdn_backing  = DeviceBuffer(builder.finish(256, "Gated DeltaNet state"));
+            const auto layout = plan_linear_attention_state_pool(
+                builder, spec,
+                context_grows() ? vmm::granularity(device.rank(rank.rank).device) : 0);
+            rank.gdn_backing =
+                context_buffer(builder.finish(256, "Gated DeltaNet state"), rank.rank);
             rank.gdn          = std::make_unique<LinearAttentionStatePool>(
                 DeviceSpan{rank.gdn_backing.p, rank.gdn_backing.bytes}, layout);
             memory.ranks[rank.rank].state_bytes += rank.gdn_backing.bytes;
@@ -5235,6 +5638,16 @@ struct Executor::Impl {
                  {state.history.p, state.history.bytes}}};
     }
 
+    // Whether a state region of rank `r` may be written: false for a recurrent state whose memory
+    // the expert cache has.
+    [[nodiscard]] bool backed(std::size_t r, const void* data, std::size_t bytes) const {
+        const ElasticBuffer& states = ranks[r].gdn_backing;
+        if (!states.elastic()) { return true; }
+        const auto at = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data) -
+                                                   reinterpret_cast<std::uintptr_t>(states.p));
+        return at >= states.bytes || states.region().mapped(at, bytes);
+    }
+
     void reset(std::uint32_t s) {
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
@@ -5257,23 +5670,28 @@ struct Executor::Impl {
                 RankBinding bind(device, r);
                 const cudaStream_t stream = ranks[r].stream;
                 for (const auto& [data, bytes] : recurrent_regions(state)) {
-                    if (data != nullptr) { CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream)); }
+                    // A recurrent state that is not backed is zeroed once it is (ensure_reach).
+                    if (data != nullptr && backed(r, data, bytes)) {
+                        CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream));
+                    }
                 }
                 // Shared rows are written in full before scoring. Clearing the owner
                 // allocation here would also erase other sequences' live rows.
                 if (!state.paged_index && state.pooled.p != nullptr) {
-                    CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.bytes, stream));
+                    CUDA_CHECK(
+                        cudaMemsetAsync(state.pooled.p, 0, state.pooled.prefix_bytes(), stream));
                 }
             });
         }
         if (mtp) {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t stream = ranks[model.head_rank()].stream;
-            for (DeviceBuffer* buffer : {&sequence.mtp.pooled, &sequence.mtp.tail}) {
-                CUDA_CHECK(cudaMemsetAsync(buffer->p, 0, buffer->bytes, stream));
-            }
+            CUDA_CHECK(cudaMemsetAsync(sequence.mtp.pooled.p, 0, sequence.mtp.pooled.prefix_bytes(),
+                                       stream));
+            CUDA_CHECK(cudaMemsetAsync(sequence.mtp.tail.p, 0, sequence.mtp.tail.bytes, stream));
         }
         forget_streamed_kv(sequence);
+        reach_stale = true;
     }
 
     // Whether the streamed layers' pools are shared by the sequences (kv_resident_shared).
@@ -5285,10 +5703,17 @@ struct Executor::Impl {
     // stands for them, after a reset or a loaded image rewrote what their positions hold.
     void forget_streamed_kv(SequenceState& sequence) {
         if (stream_slots == 0) { return; }
+        // Its pools' slots that are backed stay the ones its resolves take.
+        std::int32_t limit = 0;
+        if (growth_started && !shared_pool()) {
+            auto& taken = pool_limits[sequence.slot];
+            taken       = std::max(1, std::min(taken, pool_limit(reached[sequence.slot])));
+            limit       = taken;
+        }
         const auto forget = [&](LayerState& state, std::size_t rank) {
             if (state.map.table == nullptr) { return; }
             RankBinding bind(device, rank);
-            ops::kv_stream_reset(state.map, ranks[rank].stream);
+            ops::kv_stream_reset(state.map, ranks[rank].stream, limit);
             if (ranks[rank].kv_staged == &state) {
                 ranks[rank].kv_staged = nullptr;
                 ranks[rank].kv_staged_end = 0;
@@ -8588,7 +9013,13 @@ struct Executor::Impl {
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
-        place_pools(t > kVectorTokens && !served_by_misses(t));
+        const bool wide = t > kVectorTokens && !served_by_misses(t);
+        if (!wide) { settle_reach(); }
+        for (const Part& part : parts) {
+            ensure_reach(part.sequence->slot,
+                         part.sequence->position + part.offset + std::uint32_t(part.count));
+        }
+        place_pools(wide);
         if (hybrid) { hybrid->begin(cancelled, !warming); }
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
@@ -9275,7 +9706,7 @@ struct Executor::Impl {
                 chunks[cut.chunk - 1].sequence != chunks[cut.chunk].sequence) {
                 throw std::logic_error("qwen4_exp: a span's cut lies outside its sequence");
             }
-            size_snapshot(*chunks[cut.chunk].sequence, *cut.state);
+            open_snapshot(*chunks[cut.chunk].sequence, *cut.state);
         }
         RankBinding bind(device, 0);
         RankState& rank      = ranks[0];
@@ -9288,6 +9719,9 @@ struct Executor::Impl {
         };
         settle_routes();
         forget_prefetches();
+        for (const SpanChunk& chunk : chunks) {
+            ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
+        }
         place_pools(true);
         rank.projected         = nullptr;
         float* const own_stack = rank.stack;
@@ -9787,7 +10221,7 @@ struct Executor::Impl {
             throw std::invalid_argument(
                 "qwen4_exp forward_prompt_branches: lengths unlike the tokens");
         }
-        size_snapshot(sequence, at);
+        open_snapshot(sequence, at);
         const std::uint32_t position = sequence.position;
         at.context                   = sequence.context;
         branch_origin                = &at;
@@ -10254,9 +10688,36 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
         }
-        const auto added = cache    ? cache->grow(bytes)
-                           : stream ? stream->grow(bytes)
-                                    : hybrid->grow(bytes);
+        std::vector<std::uint64_t> added;
+        if (!growing.empty()) {
+            // The positions no sequence has reached hold experts until one does.
+            added.assign(device.size(), 0);
+            growth_margin  = keep;
+            growth_started = true;
+            cache->make_elastic();
+            std::vector<std::uint64_t> state(device.size(), 0), stage(device.size(), 0);
+            reach_stale = true;
+            settle_reach(true);
+            for (const GrowingPlane& plane : growing) {
+                (plane.slot == kStagePlane ? stage : state)[plane.rank] +=
+                    plane.buffer->bytes - plane.buffer->prefix_bytes();
+            }
+            for (const auto& kept : snapshot_regions) {
+                if (const auto region = kept.lock()) {
+                    memory.growing_bytes += region->buffer.bytes - region->buffer.prefix_bytes();
+                }
+            }
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                added[r] = cache->elastic_bytes(r);
+                memory.ranks[r].state_bytes -= state[r];
+                memory.ranks[r].workspace_bytes -= stage[r];
+                memory.state_bytes -= state[r];
+                memory.workspace_bytes -= stage[r];
+                memory.growing_bytes += state[r] + stage[r];
+            }
+        } else {
+            added = cache ? cache->grow(bytes) : stream ? stream->grow(bytes) : hybrid->grow(bytes);
+        }
         for (std::size_t r = 0; r < added.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += added[r];
             memory.expert_cache_bytes += added[r];
@@ -12048,7 +12509,7 @@ struct Executor::Impl {
 
     void snapshot(std::uint32_t s, SequenceSnapshot& out) {
         SequenceState& sequence = sequences.at(s);
-        size_snapshot(sequence, out);
+        open_snapshot(sequence, out);
         copy_state(sequence, out, true);
         out.position        = sequence.position;
         out.context         = sequence.context;
@@ -12056,10 +12517,47 @@ struct Executor::Impl {
         out.loop_cd_off     = sequence.loop_cd_off;
     }
 
+    // `out` with its buffers, backed: what it is about to keep goes there. Between passes.
+    void open_snapshot(const SequenceState& sequence, SequenceSnapshot& out) {
+        size_snapshot(sequence, out);
+        for (const auto& kept : out.regions) {
+            kept->used = true;
+            if (!kept->buffer.elastic()) { continue; }
+            GrowableRegion& region = kept->buffer.region();
+            const auto lacking     = region.unmapped_bytes(0, kept->buffer.bytes);
+            if (lacking == 0) { continue; }
+            settle_routes();
+            forget_prefetches();
+            RankBinding bind(device, kept->rank);
+            (void)make_room(kept->rank, lacking + growth_margin);
+            back_range(region, kept->rank, 0, kept->buffer.bytes, nullptr);
+        }
+    }
+
+    // Executor::release_snapshot.
+    void release_snapshot(SequenceSnapshot& out) {
+        for (const auto& kept : out.regions) {
+            reach_stale = reach_stale || kept->used;
+            kept->used  = false;
+        }
+        out.position = 0;
+    }
+
+    static constexpr std::size_t kSnapshotAlign = 256;
+
     // Gives `out` its buffers, sized as `sequence`'s regions, unless it has them.
     void size_snapshot(const SequenceState& sequence, SequenceSnapshot& out) {
         if (out.layers.size() != state_count()) {
             out.layers.clear();
+            out.regions.clear();
+            const auto bytes = snapshot_bytes();
+            for (std::size_t r = 0; cache && context_grows() && r < bytes.size(); ++r) {
+                if (bytes[r] == 0) { continue; }
+                RankBinding bind(device, r);
+                out.regions.push_back(std::make_shared<SnapshotRegion>(
+                    SnapshotRegion{.buffer = context_buffer(bytes[r], r), .rank = r}));
+                snapshot_regions.push_back(out.regions.back());
+            }
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 each_part(sequence, i,
                           [&](std::size_t r, const LayerPlan&, const LayerState& state) {
@@ -12067,7 +12565,7 @@ struct Executor::Impl {
                               SequenceSnapshot::Layer layer;
                               for (const auto& [data, bytes] : recurrent_regions(state)) {
                                   layer.buffers.push_back(
-                                      snapshot_buffer(data != nullptr ? bytes : 0));
+                                      snapshot_buffer(data != nullptr ? bytes : 0, r, out));
                               }
                               out.layers.push_back(std::move(layer));
                           });
@@ -12075,22 +12573,34 @@ struct Executor::Impl {
         }
         if (mtp && out.mtp.empty()) {
             RankBinding bind(device, model.head_rank());
-            out.mtp.push_back(snapshot_buffer(sequence.mtp.tail.bytes));
-            out.mtp.push_back(snapshot_buffer(sequence.mtp_pending.bytes));
+            const std::size_t head = model.head_rank();
+            out.mtp.push_back(snapshot_buffer(sequence.mtp.tail.bytes, head, out));
+            out.mtp.push_back(snapshot_buffer(sequence.mtp_pending.bytes, head, out));
         }
         if (drafter && out.ring.bytes == 0) {
             RankBinding bind(device, model.head_rank());
             const auto lane = ring->slot_view(0);
-            out.ring = snapshot_buffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
+            out.ring = snapshot_buffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers,
+                                       model.head_rank(), out);
         }
     }
 
-    // A snapshot's buffer of `bytes` (none for 0): device memory on the bound device, or pinned
-    // host memory with host_snapshots.
-    [[nodiscard]] SnapshotBuffer snapshot_buffer(std::size_t bytes) const {
+    // A snapshot's buffer of `bytes` (none for 0): device memory on the bound device of `rank`,
+    // in the snapshot's region there if it has one, or pinned host memory with host_snapshots.
+    [[nodiscard]] SnapshotBuffer snapshot_buffer(std::size_t bytes, std::size_t rank,
+                                                 SequenceSnapshot& snapshot) const {
         SnapshotBuffer out;
         out.bytes = bytes;
         if (bytes == 0) { return out; }
+        for (const auto& region : snapshot.regions) {
+            if (region->rank != rank) { continue; }
+            if (region->taken + bytes > region->buffer.bytes) {
+                throw std::logic_error("qwen4_exp snapshot: a region smaller than its buffers");
+            }
+            out.p = static_cast<std::byte*>(region->buffer.p) + region->taken;
+            region->taken += (bytes + kSnapshotAlign - 1) / kSnapshotAlign * kSnapshotAlign;
+            return out;
+        }
         if (options.host_snapshots) {
             out.host = std::make_unique<PinnedHostBuffer>(bytes);
             out.p    = out.host->data();
@@ -12106,20 +12616,24 @@ struct Executor::Impl {
     std::vector<std::uint64_t> snapshot_bytes() {
         std::vector<std::uint64_t> bytes(device.size(), 0);
         if (options.host_snapshots) { return bytes; }
+        const auto add = [&](std::size_t r, std::uint64_t size) {
+            bytes.at(r) += (size + kSnapshotAlign - 1) / kSnapshotAlign * kSnapshotAlign;
+        };
         const SequenceState& sequence = sequences.at(0);
         for (std::size_t i = 0; i < layers.size(); ++i) {
             each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
                 for (const auto& [data, size] : recurrent_regions(state)) {
-                    if (data != nullptr) { bytes.at(r) += size; }
+                    if (data != nullptr) { add(r, size); }
                 }
             });
         }
         if (mtp) {
-            bytes.at(model.head_rank()) += sequence.mtp.tail.bytes + sequence.mtp_pending.bytes;
+            add(model.head_rank(), sequence.mtp.tail.bytes);
+            add(model.head_rank(), sequence.mtp_pending.bytes);
         }
         if (drafter) {
             const auto lane = ring->slot_view(0);
-            bytes.at(model.head_rank()) += (lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers;
+            add(model.head_rank(), (lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
         }
         return bytes;
     }
@@ -12167,6 +12681,7 @@ struct Executor::Impl {
         }
         SequenceState& sequence = sequences.at(s);
         if (followed.sequence == &sequence) { followed = {}; }
+        ensure_reach(s, from.position);
         copy_state(sequence, const_cast<SequenceSnapshot&>(from), false);
         if (tensor() && stream_slots != 0) { forget_streamed_kv(sequence); }
         const auto stable = immutable_kv(from.position);
@@ -12438,6 +12953,7 @@ struct Executor::Impl {
             throw std::runtime_error(
                 "qwen4_exp image: the shared context store has too few free pages for the image");
         }
+        ensure_reach(s, image.position);
         const auto copied = copy_image(
             image_regions(sequence, nullptr, image.position, image_blocks(image.position), shared),
             pages, page_bytes, false);
@@ -12580,6 +13096,10 @@ bool Executor::reserve_context(std::uint32_t sequence, std::uint32_t tokens) {
 
 void Executor::release_context(std::uint32_t sequence) { impl_->release_context(sequence); }
 
+void Executor::expect_context(std::uint32_t sequence, std::uint32_t tokens) {
+    impl_->ensure_reach(sequence, std::min(tokens, impl_->options.max_context));
+}
+
 void Executor::mention(std::span<const std::int32_t> tokens) {
     if (impl_->mentions) { impl_->mentions->mention(tokens); }
 }
@@ -12675,6 +13195,10 @@ std::uint64_t Executor::graph_bytes() const { return impl_->graph_bytes; }
 void Executor::size_snapshot(SequenceSnapshot& out) {
     impl_->size_snapshot(impl_->sequences.at(0), out);
 }
+
+void Executor::release_snapshot(SequenceSnapshot& out) { impl_->release_snapshot(out); }
+
+bool Executor::context_grows() const noexcept { return impl_->growth_started; }
 
 std::vector<std::uint64_t> Executor::snapshot_bytes() const { return impl_->snapshot_bytes(); }
 

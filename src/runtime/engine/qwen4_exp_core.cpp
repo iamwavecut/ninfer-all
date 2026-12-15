@@ -740,6 +740,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         double(instance->executor->memory().workspace_bytes) / 1048576.0,
         double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
         double(instance->executor->graph_bytes()) / 1048576.0);
+    if (const std::uint64_t growing = instance->executor->memory().growing_bytes; growing != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: the expert cache holds the %.0f MiB of context memory that no "
+                           "request has reached and gives them back as requests grow",
+                           family.c_str(), double(growing) / 1048576.0);
+    }
     if (model->vision_overlay()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1053,6 +1059,8 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t hold_tokens = 0;
         std::uint64_t last_used = 0;
         bool disposable         = false; // its last request's
+        // When rest_idle first saw it without a request.
+        std::optional<Clock::time_point> idle_since;
     };
 
     // One row of a sampling call: the request's parameters at its position.
@@ -1181,6 +1189,10 @@ struct Qwen4ExpCore::Impl {
     SessionSlots session;
     // Shorter prefixes prefill faster than their recurrent state (about 114 MB) copies back.
     static constexpr std::size_t kMinStoredTokens = 128;
+    // rest_idle: the tokens a request has decoded, and how long a sequence has been idle, before
+    // the idle one leaves the device.
+    static constexpr std::size_t kRestTokens      = 32;
+    static constexpr auto kRestAfter              = std::chrono::seconds(10);
     static constexpr auto kPinAheadGrace          = std::chrono::milliseconds(50);
     // --prefix-cache-file: the store written at a clean stop and read at startup.
     std::filesystem::path cache_file;
@@ -1566,6 +1578,7 @@ struct Qwen4ExpCore::Impl {
                     }
                     publish_stats();
                 }
+                rest_idle();
                 worked = step();
                 check_progress();
             } catch (const ops::CpuExpertCancelled&) {
@@ -2028,6 +2041,39 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
+    // Where the sequences' device memory holds experts until they reach it, what an idle sequence
+    // keeps there (its recurrent state and snapshots, its pages and pools) is worth more to a
+    // request that decodes: once one has run for kRestTokens tokens, a sequence idle for kRestAfter
+    // goes to the prefix store, one a step, and the next prompt that continues it loads it back.
+    void rest_idle() {
+        auto& executor = *instance.executor;
+        if (slots.size() < 2 || !reuse_prefixes || !store.enabled() || !executor.context_grows()) {
+            return;
+        }
+        const bool decoding = std::ranges::any_of(slots, [](const Slot& slot) {
+            return slot.request && slot.request->generated.size() >= kRestTokens;
+        });
+        const auto now      = Clock::now();
+        std::optional<std::uint32_t> oldest;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            Slot& slot = slots[s];
+            if (slot.request) {
+                slot.idle_since.reset();
+                continue;
+            }
+            if (!slot.idle_since) { slot.idle_since = now; }
+            if (!decoding || executor.position(s) == 0 || now - *slot.idle_since < kRestAfter) {
+                continue;
+            }
+            if (!oldest || slot.last_used < slots[*oldest].last_used) { oldest = s; }
+        }
+        if (!oldest) { return; }
+        retire(*oldest);
+        clear_session(*oldest);
+        executor.release_snapshot(slots[*oldest].snapshot);
+        executor.release_snapshot(slots[*oldest].hold);
+    }
+
     // After a restore during request `r`: a rewind into pages it shared on a full store may have
     // given some up, which it holds again before its next pass.
     void refill(const Request& r) {
@@ -2166,6 +2212,7 @@ struct Qwen4ExpCore::Impl {
             forget(slot);
         }
         refill(r);
+        executor.expect_context(s, prompt_n);
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
         slot.request     = request;

@@ -283,7 +283,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | Option | Meaning |
 |---|---|
 | `--expert-residency device\|host\|disk` | expert banks in the stage devices' memory (default); in page-locked host memory that the expert kernels read across the bus; or left in the artifact's files, each layer's routed experts read into a device cache before they run |
-| `--expert-cache-mib N\|auto` | with host or disk experts, device memory for the most used experts: `auto` (default) starts at half of what each device has free after loading less a margin, and once the warm-up has captured the CUDA Graphs and loaded the kernels requests run, and every sequence's snapshot is in place, adds what is still free beyond 384 MiB (the startup line reports the cache and the graphs); with host experts it also takes the prefill buffers, a prompt span's stack and the workspace of the span's expert calls between prompts ([the expert cache](#the-expert-cache)); `N` is the cache's size, which the warm-up leaves alone; `0` disables the host-mode cache (disk mode needs one) |
+| `--expert-cache-mib N\|auto` | with host or disk experts, device memory for the most used experts: `auto` (default) starts at half of what each device has free after loading less a margin, and once the warm-up has captured the CUDA Graphs and loaded the kernels requests run, and every sequence's snapshot is in place, adds what is still free beyond 384 MiB (the startup line reports the cache and the graphs); with GGUF host experts it also takes the memory of the context that no conversation has reached yet, and with host experts the prefill buffers, a prompt span's stack and the workspace of the span's expert calls between prompts ([the expert cache](#the-expert-cache)); `N` is the cache's size, which the warm-up leaves alone; `0` disables the host-mode cache (disk mode needs one) |
 | `--expert-misses staged\|mapped` | GGUF host experts: a decode or verification call copies each routed expert its device cache lacks into device memory by the copy engine while the cached ones run, into a cache slot when one is free or when the expert's routes beat the coldest cached expert the call does not route ([the expert cache](#the-expert-cache)), else into staging (`staged`, the default); or its expert kernels read the missing experts across the bus (`mapped`) |
 | `--expert-dma-share F\|auto` | fraction of missing host experts that the GPU runs, `0..1`; the CPU computes the rest from RAM while the GPU runs the cached ones. `auto` (the default) gives each call of GGUF experts the split whose copies and CPU products end soonest by the times measured on earlier calls, and copies every miss of native experts. Calls of up to eight tokens (decode steps, one request's verification) give the CPU any missing expert, calls of 9 to 64 tokens (several requests' verifications, short prompt chunks) those with at most eight pairs; wider calls run every expert on the GPU. GGUF CPU products are the GPU's bit for bit ([the CPU share](#the-cpu-share)) |
 | `--expert-tail-skip N` | GGUF host experts with staged misses: a decode or verification call leaves out each routed expert its device cache lacks when every token of the call ranks it past place `N` (`1..9`) of its top ten, instead of copying it; the remaining experts keep their router weights (no renormalization). Lossy, off by default; prefill always runs every routed expert. On an RTX 3090 with Q2_0 and four short chat prompts, `7` decoded 9.0-17.6% and `6` 11.9-24.4% faster, copying 22-43% and 29-52% fewer expert bytes; perplexity over 5,115 tokens scored one token per call went from 4.667 to 4.710 with `7` and 4.688 with `6`, an order opposite to how much each leaves out, so that sample does not resolve the cost |
@@ -387,6 +387,53 @@ flight, into a 256 MB page-locked staging ring, so the page cache keeps whatever
 spare and the rest comes from the disk. A read of the artifact's files that fails while the Engine
 runs (an expert or an n-gram row) fails the requests of that round with `unavailable`; the expert
 cache forgets what it held, the Engine counts an `engine_recoveries` and serves the queue on.
+
+### Experts in unused context memory
+
+With the automatic cache and GGUF host experts, the cache also holds the context memory that no
+conversation has reached: the indexer's pooled keys, the KV that stays on the device, the streamed
+layers' pools and staging copy, and the recurrent states and snapshots of sequences that hold
+nothing. Startup allocates everything at the full `--max-context` first, so a context that starts
+always fits, then gives the memory past what each sequence holds to the cache as more slots (one
+granule of CUDA virtual memory, 2 MiB, at a time, the experts the profile ranks next). Before a pass
+runs past what its sequence has reached, the cache returns the memory of the next 4,096 positions:
+the most routed experts in those slots move into the slots of colder ones, the rest leave. A reset
+sequence's memory goes back to the cache with its next short pass, which fills the slots with the
+most routed experts the cache lacks. With several sequences, one that has been idle for ten seconds
+while another decodes moves to the
+[context cache](serving.md#context-cache-of-the-other-families) in host memory, and the next prompt
+that continues it copies it back. The startup log reports the memory that the cache holds this way.
+A cache of a fixed size (`--expert-cache-mib N`), disk experts and native MoE experts keep the
+context's memory allocated.
+
+Qwen4-35B-A3B UD-IQ4_XS on an RTX 3090 (390 W, EPYC 7K62, PCIe 4.0 x16), with another allocation
+leaving the card the free memory of the first column: host experts, `int8` KV, MTP of four drafts,
+the n-gram table in RAM, 256 tokens after each prompt, the mean of two rounds that differ by at most
+2%. Decode tok/s with the context's memory allocated -> held by the cache; the answers are the same:
+
+| Free memory | Context, requests | after 3,216 tokens | after 2,109 | after 28,647 |
+|---|---|---:|---:|---:|
+| 7,800 MiB | 262,144, one | 149.7 -> 168.5 | 115.7 -> 129.0 | 108.0 -> 117.0 |
+| 7,800 MiB | 65,536, four | 127.3 -> 165.3 | 101.6 -> 124.0 | 90.7 -> 107.1 |
+| 11,600 MiB | 1,048,576, one | 173.6 -> 217.6 | 132.9 -> 169.7 | 126.7 -> 162.2 |
+| 11,600 MiB | 65,536, four | 194.7 -> 225.3 | 147.8 -> 174.4 | 144.8 -> 161.3 |
+
+One request ran at a time, also where the server holds four. Prompts of 2,109 to 28,647 tokens took
+between 12% less and 5% more time. With four sequences a prompt of 7 new tokens after a cached
+conversation answered its first token after 54-96 ms instead of 43-56 ms; with one, after 40-67 ms
+instead of 46-67 ms.
+
+Four conversations of 26,706 to 29,063 tokens one after another (128 tokens each, 65,536 positions,
+four sequences), then a chat of 3,216 tokens twice and the first conversation again, the same card
+and two rounds, the same answers, decode tok/s:
+
+| Free memory | the four conversations, mean | the chat | the chat again | the first conversation again |
+|---|---:|---:|---:|---:|
+| 7,800 MiB | 81.3 -> 92.9 | 119.6 -> 138.4 | 105.6 -> 125.7 | 85.6 -> 91.2 |
+| 11,600 MiB | 132.9 -> 140.8 | 164.7 -> 186.7 | 162.3 -> 187.8 | 125.3 -> 136.0 |
+
+One of the four decoded 9% slower with 7,800 MiB, where its rounds carried half the drafts. The first
+token of the conversation that returned from host memory took 131-141 ms instead of 97-107 ms.
 
 ### Host experts that do not all fit
 

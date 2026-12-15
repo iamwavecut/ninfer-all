@@ -20,6 +20,7 @@
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/elastic_buffer.h"
 #include "core/pinned_memory.h"
 #include "core/tensor.h"
 #include "ninfer/ops/rope.h"
@@ -216,6 +217,9 @@ struct ExecutorMemory {
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
     bool kv_pool_shared             = false; // one pool that the sequences share
+    // Device memory of the positions that no sequence had reached when startup ended, which the
+    // host experts' cache holds until one does: in neither state_bytes nor workspace_bytes.
+    std::uint64_t growing_bytes = 0;
     // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
     // 0 without one.
     std::uint32_t context_pages = 0;
@@ -246,6 +250,15 @@ struct SnapshotBuffer {
     std::size_t bytes = 0;
 };
 
+// One rank's device buffers of a snapshot whose backing holds experts while the snapshot keeps
+// nothing (Executor::release_snapshot).
+struct SnapshotRegion {
+    ElasticBuffer buffer;
+    std::size_t rank  = 0;
+    std::size_t taken = 0; // bytes given to its buffers
+    bool used         = false;
+};
+
 struct SequenceSnapshot {
     struct Layer {
         std::vector<SnapshotBuffer> buffers; // ssm, conv, tail, history; empty where absent
@@ -256,6 +269,9 @@ struct SequenceSnapshot {
     // The DFlash2 drafter: the sequence's context ring lane (every layer's K, then its V).
     SnapshotBuffer ring;
     bool drafter_follows   = false;
+    // Where the context's memory grows (grow_expert_cache): the device buffers of each rank lie in
+    // one region.
+    std::vector<std::shared_ptr<SnapshotRegion>> regions;
     // The state was computed without the loop adapter's LoopCD-Hidden (Executor::set_loop_cd);
     // restore() sets the sequence so again.
     bool loop_cd_off       = false;
@@ -314,6 +330,10 @@ public:
     // Returns the sequence's pages to the shared store (those another sequence reads stay its)
     // and resets it.
     void release_context(std::uint32_t sequence);
+    // Between passes: the sequence is about to run up to `tokens` positions, whose device memory
+    // the host experts' cache gives back in one step rather than as the prompt reaches it. No
+    // effect where the context's memory does not grow (grow_expert_cache).
+    void expect_context(std::uint32_t sequence, std::uint32_t tokens);
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass
     // on (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state
     // computed one way serves only prompts that run the same way: snapshots and images record it
@@ -348,6 +368,12 @@ public:
     [[nodiscard]] std::uint64_t graph_bytes() const;
     // Gives `out` the device buffers snapshot() fills for a sequence, unless it has them.
     void size_snapshot(SequenceSnapshot& out);
+    // The snapshot keeps nothing any more: where the context's memory grows, its device memory may
+    // hold experts until the next snapshot into it.
+    void release_snapshot(SequenceSnapshot& out);
+    // Whether the sequences' device memory holds experts until they reach it (grow_expert_cache),
+    // so that a sequence reset while it is idle gives its own to the others.
+    [[nodiscard]] bool context_grows() const noexcept;
     // The device bytes those buffers take, by device rank (none with host_snapshots).
     [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
     // Snapshots sized from now on take pinned host memory (ExecutorOptions::host_snapshots). The
