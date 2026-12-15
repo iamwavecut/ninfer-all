@@ -527,8 +527,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         executor.kv_resident_shared = true;
         return true;
     };
-    const bool chosen_drafts = options.speculative.automatic &&
-                               options.speculative.backend != SpeculativeBackend::None;
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
                           device.size() == 1 && !chosen_drafts;
     const std::uint32_t context_positions =
@@ -726,20 +726,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         std::snprintf(snapshot_place, sizeof(snapshot_place), "%.0f MiB",
                       double(snapshot_bytes) / 1048576.0);
     }
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
-                       "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %s, "
-                       "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
-                       family.c_str(), model->stages().stages(),
-                       instance->executor->options().prefill_chunk,
-                       options.peer_prefill_span_chunks,
-                       spans.c_str(), mlp_place.c_str(),
-                       table_place.c_str(),
-                       double(instance->executor->memory().state_bytes) / 1048576.0,
-                       snapshot_place,
-                       double(instance->executor->memory().workspace_bytes) / 1048576.0,
-                       double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
-                       double(instance->executor->graph_bytes()) / 1048576.0);
+    publish_diagnostic(
+        options.diagnostic_observer, DiagnosticLevel::Info,
+        "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
+        "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %s, "
+        "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
+        family.c_str(), model->stages().stages(), instance->executor->options().prefill_chunk,
+        options.peer_prefill_span_chunks, spans.c_str(), mlp_place.c_str(), table_place.c_str(),
+        double(instance->executor->memory().state_bytes) / 1048576.0, snapshot_place,
+        double(instance->executor->memory().workspace_bytes) / 1048576.0,
+        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
+        double(instance->executor->graph_bytes()) / 1048576.0);
     if (model->vision_overlay()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1995,20 +1992,17 @@ struct Qwen4ExpCore::Impl {
     }
 
     // Whether sequence `s` can hold the request's pages with the free ones and those the idle
-    // sequences would give back (hold_context); a page an idle sequence shares with a busy one
-    // stays, so this can promise more than hold_context finds. Always true without a shared
-    // store.
+    // sequences would give back (hold_context). Always true without a shared store.
     [[nodiscard]] bool context_fits(const Request& r, std::uint32_t s) const {
         const auto& executor = *instance.executor;
         if (!executor.shared_context()) { return true; }
-        const std::uint64_t want = context_pages_of(context_grant(r));
-        const std::uint64_t held = executor.held_pages(s);
-        if (want <= held) { return true; }
-        std::uint64_t room = executor.free_context_pages();
+        std::vector<std::uint32_t> idle;
         for (std::uint32_t t = 0; t < slots.size(); ++t) {
-            if (t != s && !slots[t].request) { room += executor.held_pages(t); }
+            if (t == s || !slots[t].request) { idle.push_back(t); }
         }
-        return want - held <= room;
+        // With no request running every page comes back, and the store holds one max_context.
+        return idle.size() == slots.size() ||
+               context_pages_of(context_grant(r)) <= executor.attainable_pages(idle);
     }
 
     // Gives sequence `s` the pages of its first `tokens` positions in the shared context store,
@@ -4756,9 +4750,10 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     MemorySummary out;
     out.device                    = devices.front().device;
     out.max_context               = impl_->max_context;
-    out.kv_capacity = impl_->instance.executor->shared_context()
-                          ? impl_->instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
-                          : device_kv_capacity(*impl_);
+    out.kv_capacity =
+        impl_->instance.executor->shared_context()
+            ? impl_->instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
+            : device_kv_capacity(*impl_);
     out.kv_cache                      = impl_->instance.executor->options().kv_cache;
     out.host_kv_capacity_bytes        = impl_->store.host_budget();
     out.host_cache_refused_bytes      = impl_->host_refused;

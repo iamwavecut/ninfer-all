@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -16,9 +17,9 @@ using KvPrefix = std::vector<std::weak_ptr<const std::int32_t>>;
 
 // Without a capacity every slot owns `pages` physical pages from the start, and a page that
 // stops being shared returns to a free list that copy-on-write draws from. With a capacity
-// (ExecutorOptions::context_capacity) the pool holds that many pages plus a spare one for all slots: a slot
-// holds none until reserve(), its unheld entries name the spare page, and release() returns
-// what it held. A shared page counts once however many slots read it.
+// (ExecutorOptions::context_capacity) the pool holds that many pages plus a spare one for all
+// slots: a slot holds none until reserve(), its unheld entries name the spare page, and release()
+// returns what it held. A shared page counts once however many slots read it.
 class KvPages {
 public:
     void allocate(std::uint32_t slots, std::uint32_t pages, std::uint32_t capacity = 0) {
@@ -47,6 +48,7 @@ public:
 
     bool enabled() const { return !rows_.empty(); }
     const auto& row(std::uint32_t slot) const { return rows_[slot]; }
+
     // Logical positions' worth of pages that more than one slot reads.
     std::size_t shared() const {
         if (capacity_ == 0) { return free_.size(); }
@@ -56,14 +58,32 @@ public:
     // The capacity mode: the pages of the pool (without the spare), the free ones, the spare
     // page unheld entries name, and a slot's held pages.
     std::uint32_t capacity() const { return capacity_; }
+
     std::size_t free_pages() const { return free_.size(); }
+
     std::int32_t spare() const { return spare_; }
+
     std::size_t held(std::uint32_t slot) const {
         if (capacity_ == 0) { return rows_[slot].size(); }
         std::size_t count = 0;
         for (const auto page : rows_[slot]) { count += page != spare_; }
         return count;
     }
+
+    // The pages one of `slots` can hold once the others have released theirs: the free ones and
+    // those that no slot outside `slots` reads. Reserving up to that many for it succeeds then,
+    // whatever it shares with the slots outside or a rewind gives up.
+    std::size_t attainable(std::span<const std::uint32_t> slots) const {
+        std::vector<std::uint32_t> readers(physical_.size());
+        std::size_t count = free_.size();
+        for (const std::uint32_t slot : slots) {
+            for (const auto page : rows_[slot]) {
+                if (page != spare_) { count += ++readers[page] == physical_[page].refs; }
+            }
+        }
+        return count;
+    }
+
     // Logical pages from the first that the slot holds without a gap.
     std::size_t leading(std::uint32_t slot) const {
         const auto& table = rows_[slot];
@@ -77,8 +97,8 @@ public:
     // false where too few pages are free. Always true without a capacity.
     bool reserve(std::uint32_t slot, std::size_t count) {
         if (capacity_ == 0) { return true; }
-        auto& table = rows_[slot];
-        count = std::min(count, table.size());
+        auto& table         = rows_[slot];
+        count               = std::min(count, table.size());
         std::size_t lacking = 0;
         for (std::size_t i = 0; i < count; ++i) { lacking += table[i] == spare_; }
         if (lacking > free_.size()) { return false; }
@@ -194,6 +214,7 @@ private:
         std::uint32_t refs = 1;
         std::shared_ptr<const std::int32_t> name;
     };
+
     // One reader fewer: a page nobody reads goes back to the free list.
     void drop(std::int32_t page) {
         auto& old = physical_[page];

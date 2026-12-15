@@ -304,6 +304,9 @@ public:
     [[nodiscard]] std::uint32_t context_pages() const noexcept;
     [[nodiscard]] std::uint32_t free_context_pages() const noexcept;
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    // The pages one of `sequences` can hold once the others have released theirs, whatever it
+    // shares with the sequences outside them.
+    [[nodiscard]] std::uint32_t attainable_pages(std::span<const std::uint32_t> sequences) const;
     // Gives the sequence the pages of its first `tokens` positions that it lacks, or returns
     // false, holding what it held, where the store has too few free; always true without a
     // shared store. Outside capture, with no work of the sequence in flight.

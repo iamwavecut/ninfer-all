@@ -1,10 +1,11 @@
 // A streamed sparse-attention layer (kv_stream.h) against the same layer kept resident: one
 // sequence's K and V go through kv_cache_append into a resident identity-layout cache and into the
-// streamed layer's host copy, scattered through a page table,; before every narrow call's attention kv_stream_resolve makes the
-// call's blocks resident in a small device pool, and sparse_softmax_attention over the pool must
-// give the resident attention's output bit for bit, since only the addresses differ. After every
-// call the map must be consistent (each slot names the block whose table entry names it) and every
-// resident block's bytes must equal the host copy's in every plane: no slot is ever stale.
+// streamed layer's host copy, scattered through a page table,; before every narrow call's attention
+// kv_stream_resolve makes the call's blocks resident in a small device pool, and
+// sparse_softmax_attention over the pool must give the resident attention's output bit for bit,
+// since only the addresses differ. After every call the map must be consistent (each slot names the
+// block whose table entry names it) and every resident block's bytes must equal the host copy's in
+// every plane: no slot is ever stale.
 //
 // The calls cover single decode steps against a pool of one query's minimum (every step evicts),
 // verification widths up to 16 with rejected positions rewritten by the next call, wide prompt
@@ -97,8 +98,9 @@ struct Layer {
     // other names it as `first`, with its own owner index.
     Layer(KvCacheStorage s, int length, int pool_slots, int kv_heads = 2, int group = 12,
           int owners = 1, int owner = 0, Layer* first = nullptr)
-        : storage(s), heads(kv_heads), query_heads(kv_heads * group), pages((length + kPage - 1) / kPage), slots(pool_slots),
-          blocks(pages * (kPage / kBlock)), specs(plane_specs(s)) {
+        : storage(s), heads(kv_heads), query_heads(kv_heads * group),
+          pages((length + kPage - 1) / kPage), slots(pool_slots), blocks(pages * (kPage / kBlock)),
+          specs(plane_specs(s)) {
         for (const PlaneSpec& plane : specs) {
             const std::size_t page_bytes = row_bytes(plane) * kPage * heads;
             resident.push_back(std::make_unique<GuardedDeviceBuffer>(page_bytes * pages));
@@ -162,9 +164,9 @@ struct Layer {
         resident_view = view([&](std::size_t i) { return resident[i]->data(); }, kPage, pages,
                              identity_table);
         host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, host_pages,
-                             Tensor(host_table_memory.p, DType::I32, {pages}));
+                         Tensor(host_table_memory.p, DType::I32, {pages}));
         pool_view     = view([&](std::size_t i) { return pool_data[i]; }, kBlock, slots,
-                             Tensor(map.table, DType::I32, {blocks}));
+                         Tensor(map.table, DType::I32, {blocks}));
     }
 
     // Every resident block's bytes against the host copy, and the map's consistency.
@@ -192,7 +194,8 @@ struct Layer {
                 for (int head = 0; head < heads; ++head) {
                     const std::size_t source =
                         ((std::size_t(host_table[std::size_t(b / 16)]) * heads + head) * kPage +
-                         (b % 16) * kBlock) * row;
+                         (b % 16) * kBlock) *
+                        row;
                     const std::size_t target = (std::size_t(slot) * heads + head) * kBlock * row;
                     if (std::memcmp(h + source, slots_bytes[i].data() + target, kBlock * row) != 0) {
                         std::cerr << label << ": resident block " << b << " (slot " << slot
@@ -555,13 +558,12 @@ int run_shared(KvCacheStorage storage, std::uint32_t seed, int owners, int slots
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const auto table = from_device<std::int32_t>(layers.front()->map.table,
                                                          std::size_t(layers.front()->blocks));
-            const auto named = from_device<std::int32_t>(layers.front()->map.slot_block,
-                                                         std::size_t(slots));
+            const auto named =
+                from_device<std::int32_t>(layers.front()->map.slot_block, std::size_t(slots));
             const bool emptied =
                 std::all_of(table.begin(), table.end(), [](int x) { return x == -1; }) &&
-                std::none_of(named.begin(), named.end(), [&](int x) {
-                    return x >= 0 && x / layers.front()->blocks == 0;
-                });
+                std::none_of(named.begin(), named.end(),
+                             [&](int x) { return x >= 0 && x / layers.front()->blocks == 0; });
             if (!emptied) {
                 std::cerr << base << ": the reset owner still holds blocks\n";
                 ++failures;
@@ -572,7 +574,7 @@ int run_shared(KvCacheStorage storage, std::uint32_t seed, int owners, int slots
         }
         for (int o = 0; o < owners && failures == 0; ++o) {
             Sequence& sequence = *sequences[std::size_t(o)];
-            const int t = widths[std::size_t(random()) % widths.size()];
+            const int t        = widths[std::size_t(random()) % widths.size()];
             if (sequence.position() + t > kLength) { continue; }
             sequence.append(t, stream);
             sequence.select(t, stream);
@@ -585,8 +587,8 @@ int run_shared(KvCacheStorage storage, std::uint32_t seed, int owners, int slots
         }
         if (step % 9 == 0) {
             for (int o = 0; o < owners; ++o) {
-                failures += layers[std::size_t(o)]->check(base + " step " + std::to_string(step),
-                                                          stream);
+                failures +=
+                    layers[std::size_t(o)]->check(base + " step " + std::to_string(step), stream);
             }
         }
     }

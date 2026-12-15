@@ -55,6 +55,13 @@ int main() {
     check(std::equal(store.row(1).begin(), store.row(1).begin() + 5, store.row(0).begin()));
     check(store.reserve(1, 8) && store.free_pages() == 4 && store.leading(1) == 8);
     check(!store.reserve(2, 8) && store.held(2) == 0 && store.free_pages() == 4);
+    // Slots 0 and 1 share five pages, and slot 1 reads three alone: an idle slot's release frees
+    // only the pages no busy slot reads.
+    const auto attainable = [&](std::vector<std::uint32_t> slots) {
+        return store.attainable(slots);
+    };
+    check(attainable({2}) == 4 && attainable({0, 2}) == 4 && attainable({1, 2}) == 7);
+    check(attainable({0, 1, 2}) == 12);
     store.release(0);
     check(store.held(0) == 0 && store.free_pages() == 4 && store.resident(base) == 5);
     check(store.shared() == 0);

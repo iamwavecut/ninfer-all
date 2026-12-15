@@ -450,22 +450,22 @@ KvStreamMap kv_stream_shared_map(void* memory, std::int32_t blocks, std::int32_t
 }
 
 KvStreamMap kv_stream_owner_map(const KvStreamMap& shared, void* table, std::int32_t owner) {
-    require(shared.tables != nullptr && table != nullptr, "an owner needs a shared map and a table");
+    require(shared.tables != nullptr && table != nullptr,
+            "an owner needs a shared map and a table");
     require(owner >= 0 && owner < shared.owners, "the owner is outside the shared map");
     KvStreamMap map = shared;
     map.table       = static_cast<std::int32_t*>(table);
     map.owner       = owner;
-    CUDA_CHECK(cudaMemcpy(map.tables + owner, &map.table, sizeof(map.table),
-                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(
+        cudaMemcpy(map.tables + owner, &map.table, sizeof(map.table), cudaMemcpyHostToDevice));
     return map;
 }
 
 KvStreamMap kv_stream_map(void* memory, std::int32_t blocks, std::int32_t slots) {
     require(memory != nullptr, "the map needs memory");
     auto* at = static_cast<unsigned char*>(memory);
-    return kv_stream_owner_map(kv_stream_shared_map(at + kv_stream_table_bytes(blocks), blocks,
-                                                    slots, 1),
-                               at, 0);
+    return kv_stream_owner_map(
+        kv_stream_shared_map(at + kv_stream_table_bytes(blocks), blocks, slots, 1), at, 0);
 }
 
 void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream) {

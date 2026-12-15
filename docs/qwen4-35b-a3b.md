@@ -1509,25 +1509,29 @@ copy and the prompt span, at least 32,768. With a drafter, the minimum falls to 
 the indexer needs over half the free memory or the [streamed prompt budget](qwen3-8-flash-next.md#streamed-sparse-attention-kv)
 exceeds it. With device experts, the [indexer](qwen3-8-flash-next.md#streamed-sparse-attention-kv)
 scores large calls in spans even with explicit `--kv-resident` or fully resident KV.
-With several sequences on one GPU, where every sequence's own pool of those blocks does not fit
-the device beside the sequences' snapshots, the engine loads again with one pool a layer that the sequences share, each with its
-own table of the blocks it holds there, and logs a warning; the startup line then reads `(N
-positions a layer, shared by the sequences)`. A single busy sequence may then keep up to N
-positions resident, and outputs are unchanged. Where every sequence's own pool fits, each keeps
-it.
-With several sequences on one GPU, where every sequence's own `--max-context` positions of
-sparse-attention KV do not fit the device or the pinned host memory beside the rest, the engine
-loads again with one store that the sequences share, of one sequence's `--max-context` fewer at a
-time, and logs a warning naming the positions it keeps. A request then holds the pages of its
-prompt, output and drafts while it runs and waits in the queue while they are not free; idle
-sequences give theirs back, their state going to the context cache first. Outputs are unchanged.
+
+With several sequences on one GPU, the engine shares what does not fit beside the rest, loads
+again and logs a warning. Outputs are unchanged.
+
+- One streamed pool a layer that the sequences share, each with its own table of the blocks it
+  holds there, where every sequence's own pool does not fit beside the snapshots. The startup line
+  then reads `(N positions a layer, shared by the sequences)`, and a single busy sequence may keep
+  up to N positions resident.
+- One store of sparse-attention KV that the sequences share, where every sequence's own
+  `--max-context` positions do not fit the device or the pinned host memory. The store holds one
+  sequence's `--max-context` fewer at a time until it fits, and the warning names its positions. A
+  request then holds the pages of its prompt, output and drafts while it runs, and waits in the
+  queue while they are not free; idle sequences give theirs back, their state going to the context
+  cache first.
+
 Drafts the engine chose itself (no `--spec`) are dropped first where they do not fit, and the
-store is shared only where the sequences' own positions do not fit without them; with `--spec mtp`
-the drafts stay and the store is shared instead. On a 24 GB RTX 3090 with UD-IQ4_XS, INT8 KV,
-Vision in overlay and `--kv-resident 16384`, three sequences of 524,288 positions start without
-drafts (110 tok/s decoding alone after 120K tokens), or with `--spec mtp --draft-tokens 2` and
-MTP drafts sharing 524,288 positions (169 tok/s). With
-`--max-concurrency auto` the engine picks the sequences that fit instead.
+context store is shared only where the sequences' own positions do not fit without them; with
+`--spec mtp` the drafts stay and the store is shared instead. With `--max-concurrency auto` the
+engine picks the sequences that fit. On a 24 GB RTX 3090 with UD-IQ4_XS, INT8 KV, Vision in overlay
+and `--kv-resident 16384`, three sequences of 524,288 positions start without drafts (110 tok/s
+decoding alone after 120K tokens), or with `--spec mtp --draft-tokens 2` sharing 524,288 positions
+(169 tok/s).
+
 On an RTX 3090 with MTP,
 204,800 positions of UD-IQ4_XS stay on the device (2,608 MiB of state, 233 MiB left free) and a
 summary after 190,322 tokens decoded at 230.6 tok/s (234.5 and 235.9 from the context cache), the

@@ -17,10 +17,11 @@ namespace ninfer::ops {
  * block, every KV head, every plane of the storage -- with the residency map below in device
  * memory at fixed addresses, which captured graphs keep.
  *
- * The host copy is laid out as a resident layer with an optional block table (identity when absent): planes
- * [leading, 64, heads, pages], in the order kv_cache_append writes through the table. The pool's
- * planes are [leading, 4, heads, slots] and the map's `table` is its block table: block b lives in
- * slot table[b], or nowhere (-1). sparse_softmax_attention reads the pool through that table.
+ * The host copy is laid out as a resident layer with an optional block table (identity when
+ * absent): planes [leading, 64, heads, pages], in the order kv_cache_append writes through the
+ * table. The pool's planes are [leading, 4, heads, slots] and the map's `table` is its block table:
+ * block b lives in slot table[b], or nowhere (-1). sparse_softmax_attention reads the pool through
+ * that table.
  *
  * Before the attention of up to kKvStreamMaxTokens queries at consecutive positions
  * first .. first + tokens - 1, after the append that wrote those positions into the host copy,

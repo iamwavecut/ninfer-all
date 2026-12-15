@@ -1230,9 +1230,9 @@ int run(const char* artifact_path) {
         check(store, "streamed KV, one shared context store", alone);
         store.kv_resident_shared = true;
         check(store, "streamed KV, one shared pool and context store", alone);
-        ExecutorOptions resident = options;
-        resident.sequences       = 3;
-        const auto device_kv     = generate(*model, device, resident, prompts, failures);
+        ExecutorOptions resident  = options;
+        resident.sequences        = 3;
+        const auto device_kv      = generate(*model, device, resident, prompts, failures);
         resident.context_capacity = resident.max_context;
         check(resident, "device KV, one shared context store", device_kv);
     }
