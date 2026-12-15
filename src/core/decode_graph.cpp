@@ -1,5 +1,6 @@
 #include "core/decode_graph.h"
 
+#include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/graph_branch.h"
 #include "core/device_wait.h"
@@ -145,6 +146,11 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            throw DeviceMemoryExhausted(std::string("cudaGraphInstantiate failed: ") +
+                                        cudaGetErrorString(err));
+        }
         CUDA_CHECK(err);
     }
     exec_ = exec;

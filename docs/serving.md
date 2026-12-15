@@ -241,9 +241,18 @@ the same replies.
 
 ### Vision residency
 
-By default (`--vision-residency auto`) the Vision tower stays on the GPU, and with the routed experts
-of an MoE model in host memory or on disk it goes to pinned host memory (`overlay`): its device
-memory then holds more experts. The table gives the decode speed, in tok/s, of the same five
+By default (`--vision-residency auto`) the Vision tower stays on the GPU, except in three cases
+where it goes to pinned host memory (`overlay`):
+
+- the routed experts of an MoE model are in host memory or on disk: the tower's device memory then
+  holds more of them;
+- Qwen3.8-Flash-Next or Qwen4 with every expert on one GPU, where the weights do not leave room for
+  the requests' whole context beside the tower;
+- Qwen3.8-Flash-Next, Qwen4, Gemma 4, DeepSeek-V4.1 or Inkling 2, where the GPU refuses the
+  requests' state, KV or CUDA Graphs at startup: the Engine frees the attempt, logs a warning and
+  loads again.
+
+The first table gives the decode speed, in tok/s, of the same five
 replies (two texts, a conversation of two 1,024 x 1,024 images and a follow-up turn) and the time to
 the first token of the two image prompts, the mean of two runs, on an RTX PRO 4500 Blackwell (200 W)
 held to 11,600 MiB of free memory, with the experts in host memory and INT8 KV, 2026-12-15:
@@ -257,11 +266,26 @@ held to 11,600 MiB of free memory, with the experts in host memory and INT8 KV, 
 | Inkling 2 Mini | `resident` | 85.3 | 81.1 | 87.6 | 82.2 | 85.5 | 1,233 and 939 ms |
 | | `overlay` | 87.3 | 90.2 | 89.6 | 84.1 | 87.8 | 1,255 and 917 ms |
 
-With every expert on the GPU, Qwen4-35B-A3B and Gemma 4 decode within 1 tok/s of each other either
-way and an image prompt takes 5 to 27 ms longer with `overlay`, so the tower stays there. It also
-stays for the Qwen3.5 core, whose overlay borrows its window from the weights on the device: with host
-experts, Qwen3.6-35B-A3B NVFP4 leaves 896 MiB of them, and an encode window of the default
-`--vision-max-merged` needs 960 MiB.
+With every expert on the GPU and room for the context, Qwen4-35B-A3B and Gemma 4 decode within
+1 tok/s of each other either way and an image prompt takes 5 to 27 ms longer with `overlay`, so the
+tower stays there. Where the context's KV and index keys do not fit beside it, a resident tower
+narrows the prompt steps and leaves fewer graphs. Qwen4-35B-A3B UD-IQ4_XS with INT8 KV, the MTP
+block and the IQ4_NL table in RAM on an RTX 4090 (24 GB), one request after another, 2026-12-15:
+
+| `--max-context` | Tower | Prompt of 1,890, 24,457 and 65,336 tokens, tok/s | Decode after each, tok/s | First image prompt |
+|---:|---|---:|---:|---:|
+| 65,536 | `resident` | 7,126, 8,240, 7,798 | 334, 348, 307 | 271 ms |
+| | `overlay` (`auto`) | 9,760, 12,642, 12,462 | 379, 383, 362 | 362 ms |
+| 131,072 | `resident` | 7,258, 8,166, 7,308 | 335, 349, 305 | 307 ms |
+| | `overlay` (`auto`) | 8,551, 10,451, 10,298 | 357, 374, 324 | 328 ms |
+| 262,144 | `resident` | does not start | | |
+| | `overlay` (`auto`) | 8,838, 9,866, 9,161 | 335, 343, 299 | 348 ms |
+
+The second and third prompts reused 1,280 and 23,808 tokens.
+
+The tower also stays for the Qwen3.5 core, whose overlay borrows its window from the weights on the
+device: with host experts, Qwen3.6-35B-A3B NVFP4 leaves 896 MiB of them, and an encode window of the
+default `--vision-max-merged` needs 960 MiB.
 
 `resident` keeps the Vision tower, its encode workspace and the item handoff on the device for the
 process lifetime. `overlay` removes that cost on memory-tight cards: the tower lives in pinned host
@@ -3051,7 +3075,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--reasoning-loop off\|stop\|conclude` | reasoning-loop guard for thinking-enabled requests: end the reply or close the thinking when it keeps repeating itself (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
 | `--default-reasoning-effort E` | effort for requests that name none: `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` | unset |
 | `--vision` | enable media input and load Vision GPU allocations | off |
-| `--vision-residency auto\|resident\|overlay\|cpu` | `auto` is `overlay` with the routed experts off the GPU, the tower's memory then holding more of them (a Qwen3.5-core model's tower stays), and `resident` otherwise. `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)) | `auto` |
+| `--vision-residency auto\|resident\|overlay\|cpu` | `auto` is `overlay` with the routed experts off the GPU, the tower's memory then holding more of them (a Qwen3.5-core model's tower stays), or where the tower leaves the requests' context too little device memory, and `resident` otherwise ([Vision residency](#vision-residency)). `overlay` keeps the Vision tower in pinned host memory and encodes each image inside a window borrowed from the evict-ranked text weight tail, so `--vision` no longer reserves device memory and `--kv-capacity auto` resolves the no-vision capacity; requires `--vision` and CUDA virtual memory management; Gemma 4 keeps its tower's blocks pinned and streams them through a two-block device window instead. `--vision-offload on\|off` is accepted as an alias for `overlay\|resident`. `cpu` decodes the tower to host FP32 and encodes on CPU threads with no device Vision memory (see [Vision residency](#vision-residency)); it caps `--vision-max-merged` at 256 unless given. Qwen3.8-Flash-Next and Qwen4 keep it resident or, with `overlay`, in pinned memory, each item's blocks streaming through a window that starts the first device's workspace, sized at startup for `--vision-max-merged`, and refuse `cpu` ([Qwen3.8-Flash-Next](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)) | `auto` |
 | `--vision-cpu` | `--vision` with `--vision-residency cpu` | off |
 | `--vision-max-merged N` | merged-token budget of one media item, `[64, 16384]`; larger images and video frame pairs are downscaled at preprocessing instead of being rejected, and the overlay window is sized for it. Gemma 4 (at least 70): the most soft tokens an image or video frame takes, rounded down to its budgets 70, 140, 280, 560, 1120; an image takes 280 (70 at `detail: low`, this bound at `detail: high`), a video frame 70 | 16384 |
 | `--vision-embedding-cache` | Reuse projected BF16 image and video embeddings in the Qwen4 and Flash-Next media cache. Requires `--vision`. | off |

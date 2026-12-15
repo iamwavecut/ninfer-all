@@ -121,9 +121,14 @@ EngineOptions with_family_embedding(EngineOptions options) {
 // With the routed experts off the device, the tower's memory holds more of them in the device
 // cache, and an item's blocks reach the GPU while the one before computes. The Qwen3.5 Program's
 // overlay instead borrows its window from the weights that stay on the device: an MoE's are smaller
-// than the window of the default --vision-max-merged.
+// than the window of the default --vision-max-merged. Flash-Next's family with every expert on one
+// device chooses at load, by what the weights leave for the context (construct_qwen4_exp).
 EngineOptions with_family_vision(EngineOptions options) {
     if (options.vision_residency != VisionResidency::Auto) { return options; }
+    if (options.enable_vision && options.expert_residency == ExpertResidency::Device &&
+        options.devices.size() <= 1 && runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        return options;
+    }
     const bool streams = options.enable_vision &&
                          options.expert_residency != ExpertResidency::Device &&
                          own_family_artifact(options.artifact_path);
@@ -757,56 +762,84 @@ public:
         construct(std::move(engine_options));
     }
 
-    // The family's instance and core. A drafter the Engine chose itself (no --spec,
-    // with_family_speculation) adds its weights and its rounds' buffers to the device; where the
-    // device then refuses the requests' state, KV or workspace, the Engine frees the attempt and
-    // loads again without drafts, as it would have before it chose them. Qwen4-35B-A3B at two
-    // requests of 524,288 positions with INT8 KV and Vision in overlay on an RTX 3090 (24 GB)
-    // started with 406 MiB free without its MTP block, whose 0.7 GiB then left too little.
+    // The family's instance and core. Where the device refuses the requests' state, KV, workspace
+    // or graphs, the Engine frees the attempt and loads again without what it put there by itself:
+    // - The Vision tower (--vision-residency auto) of a family with a core of its own goes to
+    //   pinned host memory.
+    // - The drafter (no --spec, with_family_speculation) goes, with its rounds' buffers.
+    //   Qwen4-35B-A3B at two requests of 524,288 positions with INT8 KV and Vision in overlay on
+    //   an RTX 3090 (24 GB) started with 406 MiB free without its MTP block, whose 0.7 GiB then
+    //   left too little.
     void construct(EngineOptions requested) {
-        if (!options.speculative.automatic ||
-            options.speculative.backend == SpeculativeBackend::None) {
-            construct_family();
-            return;
-        }
-        // The attempt's failed phases end the startup only where the Engine does not load again:
-        // they wait here and reach the observer when the failure is not the device's memory.
-        const StartupObserver observer = options.startup_observer;
-        const auto failed = std::make_shared<std::vector<StartupEvent>>();
-        if (observer.callback) {
-            options.startup_observer.callback = [observer, failed](const StartupEvent& event) {
-                if (event.status == StartupStatus::Failed) {
-                    failed->push_back(event);
-                } else {
-                    observer.callback(event);
+        for (;;) {
+            const bool tower = options.enable_vision &&
+                               requested.vision_residency == VisionResidency::Auto &&
+                               options.vision_residency != VisionResidency::Overlay &&
+                               own_family_artifact(options.artifact_path);
+            const bool drafts = options.speculative.automatic &&
+                                options.speculative.backend != SpeculativeBackend::None;
+            if (!tower && !drafts) {
+                construct_family();
+                return;
+            }
+            // The attempt's failed phases end the startup only where the Engine does not load
+            // again: they wait here and reach the observer when the failure is not the device's
+            // memory.
+            const StartupObserver observer = options.startup_observer;
+            const auto failed              = std::make_shared<std::vector<StartupEvent>>();
+            if (observer.callback) {
+                options.startup_observer.callback = [observer, failed](const StartupEvent& event) {
+                    if (event.status == StartupStatus::Failed) {
+                        failed->push_back(event);
+                    } else {
+                        observer.callback(event);
+                    }
+                };
+            }
+            const auto replay = [&] {
+                options.startup_observer = observer;
+                for (const StartupEvent& event : *failed) {
+                    try {
+                        observer.callback(event);
+                    } catch (...) {}
                 }
             };
-        }
-        try {
-            construct_family();
-            options.startup_observer = observer;
-            return;
-        } catch (const DeviceMemoryExhausted& error) {
-            release_family();
-            runtime::publish_diagnostic(
-                options.diagnostic_observer, DiagnosticLevel::Warning,
-                "speculation: the drafts chosen without --spec do not fit the device beside the "
-                "requests' state, KV and workspace (%s); loading again without drafts",
-                error.what());
-        } catch (...) {
-            options.startup_observer = observer;
-            for (const StartupEvent& event : *failed) {
-                try {
-                    observer.callback(event);
-                } catch (...) {}
+            try {
+                construct_family();
+                options.startup_observer = observer;
+                return;
+            } catch (const DeviceMemoryExhausted& error) {
+                // The load itself may have streamed the tower (construct_qwen4_exp).
+                const bool resident = options.vision_residency != VisionResidency::Overlay;
+                if (!(tower && resident) && !drafts) {
+                    replay();
+                    throw;
+                }
+                release_family();
+                if (tower && resident) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "Vision: the tower does not fit the device beside the requests' state, KV "
+                        "and workspace (%s); loading again with it in pinned host memory",
+                        error.what());
+                    requested.vision_residency = VisionResidency::Overlay;
+                } else {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "speculation: the drafts chosen without --spec do not fit the device "
+                        "beside the requests' state, KV and workspace (%s); loading again without "
+                        "drafts",
+                        error.what());
+                    requested.speculative.automatic = false;
+                    // The floor applies only to drafts.
+                    requested.speculative.draft_min_p.reset();
+                }
+            } catch (...) {
+                replay();
+                throw;
             }
-            throw;
+            options = prepared_engine_options(requested);
         }
-        requested.speculative.automatic = false;
-        // The floor applies only to drafts.
-        requested.speculative.draft_min_p.reset();
-        options = prepared_engine_options(std::move(requested));
-        construct_family();
     }
 
     // Frees a construction attempt's core and instance, and with them their device memory.
