@@ -377,6 +377,21 @@ call still claims at most `kv_stream_minimum_slots(width)` slots and never one s
 (a new request, a loaded image) clears its table and frees only the slots that name it. N must still cover one call's
 minimum; an idle sequence then holds no device pool, and a single busy sequence may keep up to N positions resident.
 
+**Shared context store (`ExecutorOptions::context_capacity` N):** the sequences' KV pages (`KvPages`, which also shares prefixes
+between sequences) come from one pool of `N / 64` pages plus a spare page instead of `max_context` positions for each
+sequence: each QSA layer (and the MTP layer) keeps the KV of those pages in device memory, or in pinned host memory for
+a streamed layer, and the pooled keys of the same pages on the device. A sequence holds no pages until
+`Executor::reserve_context` gives it those of its first positions; its unheld table entries name the spare page and its
+passes refuse positions past the pages it holds from the first. `release_context` gives its pages back; a page another
+sequence still reads stays that sequence's. A shared page that a rewind must write takes a free page; where none is
+left it is given up and the engine reserves the gap again. The engine reserves `min(max_context, prompt + output +
+drafts + 2)` positions when it begins a request, and after any restore during it; the oldest request waits in the
+queue while that does not fit the free pages and those of idle sequences, which give their pages back (their state
+going to the context cache first), least recently used first. With 0 nothing changes. The Engine sets N only where
+building the executor with every sequence's own `max_context` runs out of device or pinned host memory
+(`DeviceMemoryExhausted`, `HostMemoryExhausted`) or leaves too little for the snapshots, on one device without an
+automatic concurrency and without drafts it chose itself (those it drops first): it builds it again with N of one sequence's `max_context` fewer at a time, down to one.
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):

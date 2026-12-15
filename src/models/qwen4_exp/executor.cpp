@@ -1251,6 +1251,9 @@ struct Executor::Impl {
     std::vector<SequenceState> sequences;
     ImageFloors image_floors;
     KvPages kv_pages;
+    // The shared context store (ExecutorOptions::context_capacity): the pages of 64 positions the
+    // sequences hold between them, 0 without one.
+    std::uint32_t store_pages = 0;
     // A layer's index in its rank's Gated DeltaNet pool, and in its rank's indexer records.
     std::vector<std::uint32_t> gdn_local, qsa_local;
     // MTP speculative decoding (options.draft_tokens > 0). The MTP layer's index in the per-layer
@@ -1706,6 +1709,19 @@ struct Executor::Impl {
         }
         pages          = (options.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize;
         pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
+        if (options.context_capacity != 0) {
+            store_pages = options.context_capacity / kPagedKVPageSize;
+            if (store_pages < pages) {
+                throw std::invalid_argument(
+                    "qwen4_exp: the context capacity must hold max_context positions (" +
+                    std::to_string(std::uint64_t(pages) * kPagedKVPageSize) + ")");
+            }
+            if (store_pages >= std::uint64_t(pages) * options.sequences) {
+                throw std::invalid_argument(
+                    "qwen4_exp: a context capacity of max_context positions or more for every "
+                    "sequence shares nothing; leave it unset");
+            }
+        }
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
@@ -1730,7 +1746,10 @@ struct Executor::Impl {
                 gdn_layers += config.layer_types[config.visit_layer(i)] == MixerKind::GatedDeltaNet;
             }
             const auto states = config.visits() - gdn_layers + (verify_width > 0 && !masked);
-            const auto keys = states * options.sequences * config.indexer_head_dim * pooled_slots *
+            const auto keys = states * config.indexer_head_dim *
+                              (store_pages != 0 ? std::uint64_t(store_pages + 1) *
+                                                      (kPagedKVPageSize / config.indexer_compress_ratio)
+                                                : std::uint64_t(options.sequences) * pooled_slots) *
                               sizeof(float);
             const auto indexer = keys + ops::qsa_indexer_select_workspace_bytes(
                                             static_cast<std::int32_t>(options.prefill_chunk),
@@ -1741,7 +1760,7 @@ struct Executor::Impl {
                 kv += kv_plane_bytes(i, kPagedKVPageSize, pages);
             }
             const auto stage = kv;
-            kv *= states * options.sequences;
+            kv = kv / pages * states * kv_physical_pages();
             // Count the FP32 Gated DeltaNet matrices in the live state, snapshot and hold
             // (snapshot_reserve; the live state alone with host_snapshots). They take 180 MiB for
             // one A3B sequence. Without them the 1,024-token chunk left 63 MiB for 123 MiB of
@@ -1749,7 +1768,8 @@ struct Executor::Impl {
             // A small explicit chunk reduces the score workspace but still needs this pool
             // planned before the text and streamed Vision workspaces are allocated.
             constexpr auto small_pool = kDefaultKvResidentPositions / 2;
-            const auto pool = kv / pages * (small_pool / kPagedKVPageSize);
+            const auto pool = stage / pages * states * options.sequences *
+                              (small_pool / kPagedKVPageSize);
             const auto recurrent = gdn_layers * options.sequences * config.linear_num_value_heads *
                                    config.linear_key_head_dim * config.linear_value_head_dim *
                                    sizeof(float);
@@ -1872,6 +1892,7 @@ struct Executor::Impl {
         memory.streamed_kv       = stream_slots != 0;
         memory.kv_pool_positions = stream_slots * ops::kKvStreamPageTokens;
         memory.kv_pool_shared    = shared_pool();
+        memory.context_pages     = store_pages;
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
             memory.workspace_bytes += rank.workspace_bytes;
@@ -3607,15 +3628,35 @@ struct Executor::Impl {
         return cache;
     }
 
+    // Whether the sequences address one KV allocation through page tables (KvPages): to share
+    // prefixes between sequences with the context image store, or with a shared context store.
+    [[nodiscard]] bool share_kv() const noexcept {
+        return (options.image_blocks && options.sequences > 1) || store_pages != 0;
+    }
+
+    // The physical pages of a layer's shared KV allocation: the shared context store's with its
+    // spare page, else every sequence's max_context.
+    [[nodiscard]] std::uint64_t kv_physical_pages() const noexcept {
+        return store_pages != 0 ? std::uint64_t(store_pages) + 1
+                                : std::uint64_t(pages) * options.sequences;
+    }
+
+    // The positions the sequence's passes may reach: max_context, or with a shared context store
+    // those its pages cover from the first without a gap.
+    [[nodiscard]] std::uint32_t reach(const SequenceState& sequence) const {
+        if (store_pages == 0) { return options.max_context; }
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            options.max_context, kv_pages.leading(sequence.slot) * kPagedKVPageSize));
+    }
+
     // A sparse-attention layer's per-sequence state before its KV (allocate_attention_kv): the
     // indexer's pooled keys and tail.
     void allocate_attention_state(LayerState& state, std::size_t rank, bool target = false,
                                   std::uint32_t slot = 0) {
-        state.paged_index = target && options.image_blocks && options.sequences > 1;
+        state.paged_index = target && share_kv();
         if (!state.paged_index || slot == 0) {
             const std::uint64_t rows = state.paged_index
-                ? std::uint64_t(options.sequences) * pages *
-                      (kPagedKVPageSize / config.indexer_compress_ratio)
+                ? kv_physical_pages() * (kPagedKVPageSize / config.indexer_compress_ratio)
                 : pooled_slots;
             state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * rows * 4);
         }
@@ -3667,6 +3708,8 @@ struct Executor::Impl {
                     whole += kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
                 }
             });
+            // A shared context store keeps its pages once for every sequence.
+            if (store_pages != 0) { whole = whole / options.sequences / pages * kv_physical_pages(); }
             // The snapshots and holds of every rank, against the first device's free memory as
             // `whole` is.
             std::uint64_t snapshots = 0;
@@ -3681,8 +3724,8 @@ struct Executor::Impl {
                 fit_stream_pool(free, snapshots, kResidentHeadroom);
             }
         }
-        if (options.image_blocks && options.sequences > 1) {
-            kv_pages.allocate(options.sequences, pages);
+        if (share_kv()) {
+            kv_pages.allocate(options.sequences, pages, store_pages);
             for (auto& rank : ranks) {
                 RankBinding bind(device, rank.rank);
                 rank.sequence_tables = DeviceBuffer(std::size_t(pages) * options.sequences * 4);
@@ -3799,7 +3842,8 @@ struct Executor::Impl {
             if (planes[i].first == 0) { continue; }
             KvPlane& plane = state.kv[i];
             plane.bytes    = kv_plane_bytes(i, kPagedKVPageSize, pages, heads);
-            const auto bytes_needed = plane.bytes * (state.backing ? options.sequences : 1U);
+            const auto bytes_needed =
+                state.backing ? plane.bytes / pages * kv_physical_pages() : plane.bytes;
             if (state.backing && state.slot != 0) {
                 plane.p = state.backing->kv[i].p;
             } else if (stream_slots != 0) {
@@ -3809,6 +3853,10 @@ struct Executor::Impl {
                 plane.device = DeviceBuffer(bytes_needed);
                 plane.p = plane.device.p;
             }
+            // A shared allocation counts once, with its owner, at its own size.
+            const auto counted = store_pages == 0 ? plane.bytes
+                                 : state.slot == 0 ? bytes_needed
+                                                   : 0;
             if (stream_slots != 0) {
                 if (pool_owner != nullptr && pool_owner != &state) {
                     state.pool_at[i] = pool_owner->pool_at[i];
@@ -3818,9 +3866,9 @@ struct Executor::Impl {
                     state.pool_at[i] = state.pool[i].p;
                     device_kv += state.pool[i].bytes;
                 }
-                memory.host_kv_bytes += plane.bytes;
+                memory.host_kv_bytes += counted;
             } else {
-                device_kv += plane.bytes;
+                device_kv += counted;
             }
         }
         if (stream_slots != 0) {
@@ -3888,7 +3936,7 @@ struct Executor::Impl {
         if (state.backing) {
             table = static_cast<std::int32_t*>(rank.sequence_tables.p) + std::size_t(state.slot) * pages;
         }
-        const auto count = pages * (state.backing ? options.sequences : 1U);
+        const auto count = state.backing ? kv_physical_pages() : std::uint64_t(pages);
         return kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize,
                        static_cast<std::int32_t>(count), table, static_cast<std::int32_t>(pages), heads);
     }
@@ -3928,7 +3976,7 @@ struct Executor::Impl {
                 RankBinding bind(device, r);
                 if (state.paged_index) {
                     auto* base = static_cast<std::byte*>(state.index_base());
-                    const auto size = state.backing->pooled.bytes / options.sequences / pages;
+                    const auto size = state.backing->pooled.bytes / kv_physical_pages();
                     CUDA_CHECK(cudaMemcpyAsync(base + to * size, base + from * size, size,
                                                cudaMemcpyDeviceToDevice, ranks[r].stream));
                 }
@@ -3948,12 +3996,36 @@ struct Executor::Impl {
             if (mtp) { part(model.head_rank(), sequences[slot].mtp); }
         };
         if (!kv_pages.remap(slot, keep, prefix, partial, copy)) { return; }
+        publish_row(slot);
+    }
+
+    // The slot's page table on every rank, once the work in flight that reads it is done.
+    void publish_row(std::uint32_t slot) {
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
             rank.sequence_tables.copy_from_host(kv_pages.row(slot).data(), pages * 4,
                                                 std::size_t(slot) * pages * 4);
         }
+    }
+
+    // Executor::reserve_context.
+    [[nodiscard]] bool reserve_context(std::uint32_t s, std::uint32_t tokens) {
+        if (store_pages == 0) { return true; }
+        const SequenceState& sequence = sequences.at(s);
+        const auto need = (std::uint64_t(tokens) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+        const auto held = kv_pages.held(sequence.slot);
+        if (!kv_pages.reserve(sequence.slot, need)) { return false; }
+        if (kv_pages.held(sequence.slot) != held) { publish_row(sequence.slot); }
+        return true;
+    }
+
+    // Executor::release_context.
+    void release_context(std::uint32_t s) {
+        if (store_pages != 0 && kv_pages.release(sequences.at(s).slot)) {
+            publish_row(sequences.at(s).slot);
+        }
+        reset(s);
     }
 
     // Before a prompt chunk of a streamed layer: the rank's staging copy holds the layer's
@@ -8298,8 +8370,9 @@ struct Executor::Impl {
         followed     = {};
         for (const Part& part : parts) {
             if (part.sequence->position + part.offset + std::uint32_t(part.count) >
-                options.max_context) {
-                throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
+                reach(*part.sequence)) {
+                throw std::invalid_argument(
+                    "qwen4_exp forward: the sequence exceeds max_context or its context pages");
             }
         }
         pass_slots.assign(tokens.size(), 0);
@@ -8906,8 +8979,9 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
         }
         SequenceState& sequence = sequences.at(s);
-        if (sequence.position + tokens.size() > options.max_context) {
-            throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
+        if (sequence.position + tokens.size() > reach(sequence)) {
+            throw std::invalid_argument(
+                "qwen4_exp forward: the sequence exceeds max_context or its context pages");
         }
         std::vector<SpanChunk> chunks;
         const auto chunk_up = [&](std::size_t begin, std::size_t end, std::uint32_t until) {
@@ -8957,7 +9031,7 @@ struct Executor::Impl {
                     throw std::invalid_argument("qwen4_exp forward_pieces: a sequence in two pieces");
                 }
             }
-            if (piece.tokens.empty() || sequence.position + piece.tokens.size() > options.max_context) {
+            if (piece.tokens.empty() || sequence.position + piece.tokens.size() > reach(sequence)) {
                 throw std::invalid_argument(
                     "qwen4_exp forward_pieces: a piece is empty or exceeds max_context");
             }
@@ -9699,6 +9773,18 @@ struct Executor::Impl {
             count = std::min(count, room);
             forward(0, std::span(tokens).first(count), 1, {});
         };
+        // With a shared context store every sequence holds pages for the chunk and the rounds
+        // after it, and all of them give their pages back at the end.
+        if (store_pages != 0) {
+            const std::uint32_t round = verify_width + options.draft_tokens + 2;
+            const std::uint32_t first = std::max(chunk, 2U) + 8 * round + kPagedKVPageSize;
+            for (std::uint32_t s = 0; s < options.sequences; ++s) {
+                if (!reserve_context(s, std::min(first, options.max_context))) {
+                    throw std::invalid_argument("qwen4_exp: the context capacity cannot hold the "
+                                                "warm-up's passes");
+                }
+            }
+        }
         warming = true;
         prefill(1);
         if (verify_width > 1) { prefill(verify_width); }
@@ -9714,7 +9800,7 @@ struct Executor::Impl {
         // stay eager, and commits a token.
         const std::uint32_t sequence = 0;
         const auto fits = [&](std::uint32_t s, std::uint32_t count) {
-            return sequences.at(s).position + count <= options.max_context;
+            return sequences.at(s).position + count <= reach(sequences.at(s));
         };
         // Room for both runs: the commit and the decode step between them take a position each.
         const bool drafting =
@@ -9879,6 +9965,9 @@ struct Executor::Impl {
             RankBinding bind(device, rank.rank);
             CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
         }
+        if (store_pages != 0) {
+            for (std::uint32_t s = 0; s < options.sequences; ++s) { release_context(s); }
+        }
         warming = false;
     }
 
@@ -9907,7 +9996,7 @@ struct Executor::Impl {
             if (b == 1 && (options.draft_min_p <= 0.0F || full <= 2)) { continue; }
             const auto rows = batch.first(b);
             if (!std::all_of(rows.begin(), rows.end(), [&](std::uint32_t s) {
-                    return can_draft(s) && sequences.at(s).position + full <= options.max_context;
+                    return can_draft(s) && sequences.at(s).position + full <= reach(sequences.at(s));
                 })) {
                 return;
             }
@@ -10960,7 +11049,7 @@ struct Executor::Impl {
     [[nodiscard]] bool followable(const SequenceState& sequence, std::uint32_t width) const {
         if (!follows() || width < 2 || width > options.draft_tokens + 1 ||
             !sequence.drafter_follows || sequence.position == 0 ||
-            sequence.position + width + options.draft_tokens + 1 > options.max_context) {
+            sequence.position + width + options.draft_tokens + 1 > reach(sequence)) {
             return false;
         }
         if (drafter) { return true; }
@@ -11313,7 +11402,7 @@ struct Executor::Impl {
                 throw std::invalid_argument("qwen4_exp draft: the sequence's drafter does not "
                                             "follow its tokens");
             }
-            if (sequence->position + options.draft_tokens + 1 > options.max_context) {
+            if (sequence->position + options.draft_tokens + 1 > reach(*sequence)) {
                 throw std::invalid_argument("qwen4_exp draft: the round passes max_context");
             }
             if (anchors[j] < 0 || std::uint32_t(anchors[j]) >= config.vocab_size) {
@@ -11855,7 +11944,8 @@ struct Executor::Impl {
             for (const auto& [data, size] : recurrent_regions(state)) {
                 if (data != nullptr) { bytes.at(r) += size; }
             }
-            bytes.at(r) += state.pooled.bytes / (state.paged_index ? options.sequences : 1U) +
+            bytes.at(r) += (state.paged_index ? state.pooled.bytes / kv_physical_pages() * pages
+                                              : state.pooled.bytes) +
                            state.map_memory.bytes;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 bytes.at(r) += (stream_slots ? 0 : state.kv[i].bytes) + state.pool[i].bytes;
@@ -12146,6 +12236,11 @@ struct Executor::Impl {
         }
         const auto shared = kv_pages.resident(image.prefix);
         remap_kv(s, shared, &image.prefix, false);
+        // With a shared context store the pages the image fills past the resident prefix.
+        if (!reserve_context(s, image.position)) {
+            throw std::runtime_error(
+                "qwen4_exp image: the shared context store has too few free pages for the image");
+        }
         const auto copied = copy_image(
             image_regions(sequence, nullptr, image.position, image_blocks(image.position), shared),
             pages, page_bytes, false);
@@ -12261,6 +12356,19 @@ std::string Executor::tensor_parallel_routes() const {
 }
 
 void Executor::reset(std::uint32_t sequence) { impl_->reset(sequence); }
+bool Executor::shared_context() const noexcept { return impl_->store_pages != 0; }
+std::uint32_t Executor::context_pages() const noexcept { return impl_->store_pages; }
+std::uint32_t Executor::free_context_pages() const noexcept {
+    return impl_->store_pages != 0 ? std::uint32_t(impl_->kv_pages.free_pages()) : 0;
+}
+std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
+    if (impl_->store_pages == 0) { return impl_->pages; }
+    return std::uint32_t(impl_->kv_pages.held(impl_->sequences.at(sequence).slot));
+}
+bool Executor::reserve_context(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->reserve_context(sequence, tokens);
+}
+void Executor::release_context(std::uint32_t sequence) { impl_->release_context(sequence); }
 
 void Executor::mention(std::span<const std::int32_t> tokens) {
     if (impl_->mentions) { impl_->mentions->mention(tokens); }
