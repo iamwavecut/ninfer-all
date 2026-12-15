@@ -8,7 +8,8 @@
 #   qwen38-27b        tuned (default), int8, c8   <- recommended
 #   qwen36-35b-a3b    tuned (default)
 #   any other model or adapter key of model-catalog.txt (download-model.sh --list): its launch
-#   configuration from configs/, or the server's defaults where it has none
+#   configuration from configs/, or the server's defaults where it has none; the profile names
+#   another file of configs/, without .ini (run.sh bonsai2-27b bonsai2-27b-8gb)
 #
 # A catalog key starts `ninfer-serve <model> --config <its configuration>`, with the n-gram table
 # the model needs (--ngram-table) and, for an adapter key, the adapter over its base model
@@ -119,10 +120,8 @@ case "$model_key" in
       *) printf '%s is a %s, not a model: download-model.sh fetches it with the models that need it.\n' \
            "$model_key" "$kind" >&2; exit 2 ;;
     esac
-    if [[ -n "$profile" ]]; then
-      printf 'Model %s has no profile %s: it starts with its launch configuration.\n' "$model_key" "$profile" >&2
-      exit 2
-    fi
+    given_config="$profile"
+    [[ -z "$given_config" ]] || config="$given_config.ini"
     profile='catalog'
     catalog_key=1
     adapter=''
@@ -290,6 +289,10 @@ case "$model_key/$profile" in
     else
       config_path="$root/configs/$config"
       [[ -f "$config_path" ]] || config_path="$script_dir/configs/$config"
+      if [[ ! -f "$config_path" && -n "$given_config" ]]; then
+        printf 'Model %s has no profile %s: configs/ has no %s\n' "$model_key" "$given_config" "$config" >&2
+        exit 2
+      fi
       if [[ ! -f "$config_path" ]]; then
         printf 'Missing launch configuration %s (looked in %s and %s)\n' "$config" "$root/configs" \
           "$script_dir/configs" >&2

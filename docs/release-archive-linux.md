@@ -91,6 +91,14 @@ workflow packages both Native release archives as `cuda12.9` and `cuda13.4`, wit
 ## Start a model
 
 ```bash
+./setup-chat.sh
+```
+
+It reads the GPU's memory, offers the models measured on a card of that size or smaller, downloads
+the chosen one and starts it with `chat.sh`, which takes the arguments of `run.sh` and opens the
+model's chat page in the browser (or prints its address). By hand:
+
+```bash
 ./download-model.sh qwen38-27b
 ./run.sh qwen38-27b
 ```
@@ -99,7 +107,8 @@ workflow packages both Native release archives as `cuda12.9` and `cuda13.4`, wit
 n-gram tables and the official artifacts. A key brings what it needs (a model its n-gram table, an
 adapter its base model). `run.sh` serves `qwen38-27b` and `qwen36-35b-a3b` with their
 [measured profiles](maintainer/launcher-profiles.md) and any other model or adapter key with its
-file in `configs/`; options after `--` go to the server:
+file in `configs/`. A second argument names another file there (`run.sh bonsai2-27b
+bonsai2-27b-8gb`); options after `--` go to the server:
 
 ```bash
 ./download-model.sh qwen4-35b-a3b-ud-iq4_xs
