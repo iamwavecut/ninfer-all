@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <future>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -938,38 +940,14 @@ void spancap_test(const char* artifact) {
     std::cout << "SPANCAP spans=" << spans << " failures=" << failures << '\n';
 }
 
-// Whether two greedy answers with log probabilities agree up to where they first differ, and differ
-// there between two tokens that both runs score within 0.25 nat of each other: prompt steps of
-// other widths round differently, and the BF16 logits of this size are 0.125 apart.
-bool same_or_near_tie(const ninfer::GenerationResult& a, const ninfer::GenerationResult& b) {
-    const auto& left  = a.generated_token_ids;
-    const auto& right = b.generated_token_ids;
-    const auto at     = static_cast<std::size_t>(
-        std::mismatch(left.begin(), left.end(), right.begin(), right.end()).first - left.begin());
-    if (at == left.size() && left.size() == right.size()) { return true; }
-    if (at >= a.content_logprobs.size() || at >= b.content_logprobs.size()) { return false; }
-    const auto gap = [&](const ninfer::TokenLogprob& scored) {
-        float values[2]        = {-1e9F, 1e9F};
-        const auto candidates = {left[at], right[at]};
-        int k                  = 0;
-        for (const auto token : candidates) {
-            for (std::size_t j = 0; j < scored.top_ids.size(); ++j) {
-                if (scored.top_ids[j] == token) { values[k] = scored.top_values[j]; }
-            }
-            ++k;
-        }
-        return std::abs(values[0] - values[1]);
-    };
-    const float first = gap(a.content_logprobs[at]), second = gap(b.content_logprobs[at]);
-    std::cout << "NEAR_TIE token=" << at << " gaps=" << first << ',' << second << '\n';
-    return first <= 0.25F && second <= 0.25F;
-}
-
 // A prompt whose media pass --vision-max-merged is encoded in rounds: three images of 192 merged
 // tokens under a limit of 256 go one a round, the prompt steps stop where each next round starts,
 // and the answer is the one the Engine gives when it encodes all three at once; a single image
-// larger than 256 merged tokens is downscaled at preprocessing.
-// NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+// larger than 256 merged tokens is downscaled at preprocessing. The images are plain colours to
+// name in order, which the model answers with one clear token after another: the rounds' prompt
+// steps have other widths and round differently, and an open question's first token then moves by
+// as much as it does when a few pixels change by one. NINFER_FLASH_NEXT_EXPERTS=host|disk places
+// the experts.
 void media_rounds_test(const char* artifact) {
     auto o            = options(artifact, 4);
     o.enable_vision   = true;
@@ -979,16 +957,28 @@ void media_rounds_test(const char* artifact) {
         if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
         if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
     }
-    const auto make_input = [](int width, int height, int count, const char* question) {
+    using Colour         = std::array<std::uint8_t, 3>;
+    const auto plain_ppm = [](int width, int height, const Colour& colour) {
+        const std::string header =
+            "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        for (int pixel = 0; pixel < width * height; ++pixel) {
+            ppm.insert(ppm.end(), colour.begin(), colour.end());
+        }
+        return ppm;
+    };
+    const auto make_input = [&](int width, int height, std::initializer_list<Colour> colours,
+                                const char* question) {
         ninfer::ChatMessage user;
         user.role = ninfer::ChatRole::User;
-        for (int i = 0; i < count; ++i) {
+        int i     = 0;
+        for (const Colour& colour : colours) {
             ninfer::MessagePart image;
             image.kind              = ninfer::MessagePartKind::Media;
             image.media.kind        = ninfer::MediaKind::Image;
-            image.media.bytes       = gradient_ppm(width, height, 61 * i);
+            image.media.bytes       = plain_ppm(width, height, colour);
             image.media.media_type  = "image/x-portable-pixmap";
-            image.media.source_name = "round" + std::to_string(i) + ".ppm";
+            image.media.source_name = "round" + std::to_string(i++) + ".ppm";
             user.parts.push_back(std::move(image));
         }
         user.parts.push_back(ninfer::MessagePart{
@@ -999,10 +989,13 @@ void media_rounds_test(const char* artifact) {
         return prompt_input;
     };
     const auto input =
-        make_input(512, 384, 3, "Describe how these three images differ, in two sentences.");
-    const auto oversized = make_input(1024, 1024, 1, "Describe this image in one sentence.");
-    auto r               = request(32);
-    r.execution.logprobs = true;
+        make_input(512, 384, {{220, 20, 20}, {20, 160, 40}, {20, 40, 220}},
+                   "Name the color of each image in order, one word each, separated by commas.");
+    const auto oversized =
+        make_input(1024, 1024, {{220, 20, 20}}, "Describe this image in one sentence.");
+    const auto r                        = request(32);
+    auto colours                        = r;
+    colours.stop.include_model_defaults = true;
 
     struct RunResult {
         ninfer::GenerationResult multi;
@@ -1013,8 +1006,9 @@ void media_rounds_test(const char* artifact) {
         auto limited                     = o;
         limited.vision_max_merged_tokens = merged_limit;
         ninfer::Engine engine(limited);
-        auto handle = engine.submit(engine.prepare(input), r, ninfer::OutputConsumerMode::Streaming,
-                                    {.prompt_progress = true});
+        auto handle =
+            engine.submit(engine.prepare(input), colours, ninfer::OutputConsumerMode::Streaming,
+                          {.prompt_progress = true});
         auto multi  = handle.wait(&steps);
         auto single = engine.generate(engine.prepare(oversized), r);
         return RunResult{std::move(multi), std::move(single)};
@@ -1024,14 +1018,20 @@ void media_rounds_test(const char* artifact) {
     const auto round_run = run(256, round_steps);
     const auto& whole    = whole_run.multi;
     const auto& rounds   = round_run.multi;
-    check(whole.prompt.has_media && whole.generated_token_ids.size() == 32 &&
-              rounds.generated_token_ids.size() == 32,
-          "media prompts complete with and without rounds");
+    const auto named     = [](const ninfer::GenerationResult& result) {
+        std::string text = result.content;
+        std::transform(text.begin(), text.end(), text.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto red = text.find("red"), green = text.find("green"), blue = text.find("blue");
+        return red < green && green < blue && blue != std::string::npos;
+    };
+    check(whole.prompt.has_media && named(whole) && named(rounds),
+          "media prompts name the images in order with and without rounds");
     check(rounds.prompt.prompt_tokens == whole.prompt.prompt_tokens,
           "the merged-token limit leaves the 192-token images whole");
     check(round_steps.processed.size() > whole_steps.processed.size(),
           "the prompt steps stop where each next media round starts");
-    check(same_or_near_tie(whole, rounds),
+    check(whole.generated_token_ids == rounds.generated_token_ids,
           "a prompt encoded in media rounds answers as one encoded at once");
     check(whole_run.oversized.prompt.has_media &&
               whole_run.oversized.generated_token_ids.size() == 32 &&
