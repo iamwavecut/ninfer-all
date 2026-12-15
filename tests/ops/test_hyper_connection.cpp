@@ -564,13 +564,16 @@ int main() {
             failures += run_case(4, true, false, 7901u + hidden, false, false, q8);
         }
     }
+    // Prompt widths around the launches' tiles and spans, and on both sides of the down product's
+    // change of form.
     for (const int hidden : {2048, 2560, 5120}) {
         use_geometry(hidden, hidden / 8);
-        for (const char* route : {"grouped", "fused"}) {
-            const ops::DeviceRouteForce force(
-                "hyper_connection_prompt/q8_0/" + std::to_string(hidden), route);
-            failures += run_case(9, true, false, 8000u + hidden, false, false, true);
-            failures += run_case(17, true, true, 8100u + hidden, true, true, true, true);
+        for (const int tokens : {9, 17, 63, 64, 65, 128, 129, 257}) {
+            if (hidden == 5120 && tokens > 129) { continue; }
+            const std::uint32_t seed = 8000u + hidden + tokens;
+            const bool q8            = tokens != 17 && tokens != 65;
+            failures += run_case(tokens, tokens != 63, tokens % 3 == 0, seed, tokens % 4 != 0,
+                                 tokens % 2 == 1, q8, tokens > 64, q8 && tokens == 128);
         }
     }
     // Refusals: an unsupported geometry and an inject output without inject rows.

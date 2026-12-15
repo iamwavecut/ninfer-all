@@ -191,7 +191,6 @@
      "routes": {
         "qwen4_sparse_rows/int8/h2048": [[3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
         "qwen4_plain_graphs/int8/h2048": [[1, ""], [2, "on"], [3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
-        "hyper_connection_prompt/q8_0/2048": [[383, ""], [512, "fused"]],
         "kv_stream/selected/int8/h2": [[196607, ""], [262144, "on"]],
         "gguf_shared_middle/q8_0/2048": [[1, ""], [8, "prepared"]],
         "attn_i8_small/h24/int8/w2": [[8192, "4x2x32e"], [1048576, ""]],

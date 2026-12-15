@@ -2327,6 +2327,51 @@ Ampere and Blackwell cards take tensor cores for `bf16`, `fp16` and `bf16p`; Tur
 storage that the kernel decodes to FP16 tiles (all but `bf16` and `bf16p`, whose BF16 MMAs Turing
 emulates). Volta emulates every MMA and keeps the SIMT kernel. The RTX 5080's `bf16p` margin is 3%.
 
+For `int8` (the rows above decode it to FP16 tiles) Ampere, Ada and Blackwell cards run a kernel of
+its own, whose s8 tensor-core products read the codes as the cache stores them: a score is the exact
+integer product of the key's codes with three 8-bit digits of the rotated query, and an output sums
+the value codes against the probabilities in the same form. Milliseconds of a call of 1,024 queries
+at two KV heads of eight query heads (Qwen4-35B-A3B; twelve for Qwen3.8-Flash-Next), the kernel that
+ran before and this one, the median of 24 runs:
+
+| Selected positions from | RTX 3090, 8 query heads | RTX 3090, 12 | RTX 4090, 8 | RTX 4090, 12 |
+|---:|---:|---:|---:|---:|
+| 8,192 | 6.59 → 1.53 | 9.27 → 1.67 | 2.91 → 0.78 | 3.67 → 0.80 |
+| 196,608 | 6.78 → 2.20 | 9.26 → 2.29 | 2.84 → 0.82 | 3.73 → 0.90 |
+| 1,000,000 | 6.84 → 2.48 | 9.29 → 2.54 | 2.92 → 1.87 | 4.16 → 1.90 |
+
+The hyper-connection reads of more than eight tokens also run in launches of their own on those
+cards: one normalizes the stack and takes the inject rows, the next multiplies by the down matrix
+(one cuBLAS product past 128 tokens), and the last multiplies by the up matrix and mixes the streams,
+all three without writing the normalized stack or the gate logits in FP32 between them. A prompt
+chunk's MLP output enters the stack inside the next layer's first read. One read of Q8_0 down and up
+matrices took, in microseconds before and after:
+
+| Tokens | RTX 3090, hidden 2048 | RTX 3090, 2560 | RTX 4090, 2048 | RTX 4090, 2560 |
+|---:|---:|---:|---:|---:|
+| 64 | 74 → 57 | 89 → 65 | 45 → 31 | 50 → 40 |
+| 1,024 | 497 → 390 | 711 → 597 | 300 → 172 | 410 → 237 |
+| 2,048 | 880 → 747 | 1294 → 1089 | 663 → 408 | 888 → 571 |
+
+At dense Qwen4's hidden size of 5120 the RTX 4090 gains too (1,024 tokens: 1098 → 899), and the
+RTX 30 series keeps the cuBLAS form beyond 256 tokens, where the new one was 1-5% slower.
+
+Prompt speed of one request with both, tokens/s, in parentheses the release of 2026-12-15:
+`ninfer-serve --kv-dtype int8 --max-context 262144 --spec mtp --draft-tokens 2`, UD-IQ4_XS on the
+GPU, the IQ4 n-gram table in RAM, the mean of two runs.
+
+| Prompt tokens | RTX 3090 | RTX PRO 4500 Blackwell |
+|---:|---:|---:|
+| 2,955 | 5,734 (4,644) | 8,429 (6,547) |
+| 28,647 | 6,103 (4,512) | 9,143 (6,469) |
+| 131,302 | 5,679 (4,272) | 8,656 (6,224) |
+
+A decode round takes as long as before (8.4-9.4 ms on the RTX 3090, 7.0-7.7 ms on the RTX PRO 4500).
+The answers are not the earlier ones word for word, because the prompt's sums round in another
+order. The quality does not change: on an RTX 4090 the mean NLL of the first 1,150,000 bytes of
+enwik8 is 1.429925 (1.430436 with the earlier kernels) in windows of 8,192 tokens and 1.395699
+(1.395268) in windows of 65,536.
+
 ## Streamed KV with tensor parallelism
 
 With Qwen4-35B-A3B on two tensor-parallel devices, the default (`--kv-resident auto`)
