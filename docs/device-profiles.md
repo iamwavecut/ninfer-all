@@ -47,7 +47,9 @@ Up to three layers answer, per route key:
    entries also took the other keys they lacked from that run and kept the bands they had.
    The RTX PRO 5000 entry adds nine GGUF projections, two BF16 routers and the Q6 head
    with 2,048 inputs, measured on December 14, 2026 at 300 W with CUDA 13.4. It keeps
-   the 169 earlier keys and their bands. A measured entry keeps the built-in bands of the keys
+   the 169 earlier keys and their bands. The grouped Q5_K columns
+   (`gguf_grouped_columns/q5_k`) of the RTX 3090, 4090 and 5090 entries were measured on December
+   15, 2026 at each card's default power limit with CUDA 13.4. A measured entry keeps the built-in bands of the keys
    calibration does not measure (below), and the
    RTX 3090 entry also keeps its `gguf_vector/*` bands, which whole-model decode chose. Variants
    that report different names have their own entries, such as the PRO 6000's Workstation (600 W),
