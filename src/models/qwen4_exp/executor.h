@@ -106,6 +106,12 @@ struct ExecutorOptions {
     // snapshot or a restore crosses the bus (a few milliseconds). The Engine leaves it off and
     // turns it on (keep_snapshots_in_host) where a device lacks the room for them.
     bool host_snapshots = false;
+    // A streamed layer's device pool (kv_resident) is one that every sequence shares, each with a
+    // residency table of its own (ops::kv_stream_shared_map), instead of one a sequence: one
+    // device. Calls of the sequences take one another's slots as they need them. The Engine
+    // leaves it off and builds the executor again with it where the sequences' own pools do not
+    // fit the device.
+    bool kv_resident_shared = false;
     // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
     // KV stays on the device when, once everything else is allocated, it leaves room for the
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
@@ -200,6 +206,7 @@ struct ExecutorMemory {
     bool streamed_kv            = false;
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
+    bool kv_pool_shared             = false; // one pool that the sequences share
     // A prompt span's tokens (0 without spans) and its planes' bytes, in workspace_bytes, with
     // those of its expert groups of up to span_group_tokens tokens (0 without groups).
     std::uint32_t span_tokens       = 0;

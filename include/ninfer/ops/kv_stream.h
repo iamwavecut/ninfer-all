@@ -34,6 +34,12 @@ namespace ninfer::ops {
  * A wide call (a prompt chunk) reads its layer from a fully resident staging copy instead, and
  * kv_stream_evict then drops the blocks it wrote from the pool.
  *
+ * A pool may be shared by `owners` sequences (kv_stream_shared_map): every owner keeps a table of
+ * its own blocks (kv_stream_owner_map) and they share the slots, their stamps and the clock, so a
+ * call may take a slot from another owner's block, whose table entry then becomes -1. Calls of
+ * different owners must run in order on one stream (an owner's attention reads its slots before
+ * the next owner's resolve may take them). slot_block names owner * blocks + block.
+ *
  * The residency scheme (the map, the claim of a missing block, the clock sweep that never takes a
  * slot of the current call) follows Strata's kv_stream (MIT licence, see CONTRIBUTORS.md).
  */
@@ -50,7 +56,9 @@ struct KvStreamMap {
     std::int32_t* copy_block = nullptr; // [slots + 8] a resolve's copies: block
     std::int32_t* copy_slot  = nullptr; // [slots + 8] and its slot
     std::int32_t* control    = nullptr; // epoch, hand, copies, overflow, then u64 counters
+    std::int32_t** tables    = nullptr; // [owners] every owner's table (device pointers)
     std::int32_t blocks = 0, slots = 0;
+    std::int32_t owner = 0, owners = 1; // this map's owner of the pool, and how many share it
 };
 
 // The slots a pool needs so that one call of `tokens` queries always fits.
@@ -62,8 +70,25 @@ struct KvStreamMap {
 [[nodiscard]] std::size_t kv_stream_map_bytes(std::int32_t blocks, std::int32_t slots);
 [[nodiscard]] KvStreamMap kv_stream_map(void* memory, std::int32_t blocks, std::int32_t slots);
 
-// Every block evicted, every slot free, the counters zero. Capturable.
+// A pool shared by `owners` sequences of `blocks` blocks each: the slots' words, the control and
+// the owners' table pointers (256-byte aligned, kv_stream_shared_bytes), with no owner's table:
+// kv_stream_owner_map gives each owner its map, over a table of kv_stream_table_bytes(blocks).
+// kv_stream_reset_shared clears it once before any owner's reset.
+[[nodiscard]] std::size_t kv_stream_shared_bytes(std::int32_t blocks, std::int32_t slots,
+                                                 std::int32_t owners);
+[[nodiscard]] std::size_t kv_stream_table_bytes(std::int32_t blocks);
+[[nodiscard]] KvStreamMap kv_stream_shared_map(void* memory, std::int32_t blocks,
+                                               std::int32_t slots, std::int32_t owners);
+// Records the owner's table in the shared map's pointers (a synchronous copy: setup only).
+[[nodiscard]] KvStreamMap kv_stream_owner_map(const KvStreamMap& shared, void* table,
+                                              std::int32_t owner);
+
+// Every block evicted, every slot free, the counters zero. Capturable. On a shared pool: the
+// owner's blocks only (its table and the slots that hold its blocks); the clock, the stamps and
+// the counters stay.
 void kv_stream_reset(const KvStreamMap& map, cudaStream_t stream);
+// A shared pool: every slot free and the counters zero; the owners' tables stay as they are.
+void kv_stream_reset_shared(const KvStreamMap& map, cudaStream_t stream);
 
 // See above. `selected` I32 [512, tokens] and `counts` I32 [tokens] are the indexer's blocks,
 // `first_position` a device I32 word; `host` the host copy, `pool` the device

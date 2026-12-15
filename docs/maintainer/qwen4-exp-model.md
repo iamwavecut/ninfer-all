@@ -365,6 +365,18 @@ A snapshot's buffers (`SnapshotBuffer`) are then pinned host memory; every copy 
 `cudaMemcpyDefault`, so the prompt cut, a read's branches, restore and image saves cross the bus (about 62 MiB a
 snapshot for A3B with MTP, a few milliseconds), and `snapshot_bytes()` leaves them out of the device budget.
 
+**Shared streaming pool (`ExecutorOptions::kv_resident_shared`):** where the sparse-attention KV streams, each layer's
+device pool of N positions' blocks is one that every sequence shares instead of one per sequence. The Engine builds the
+executor again with it, on one device with several sequences, where the executor built without it runs out of device
+memory (`DeviceMemoryExhausted`) or leaves too little for the sequences' snapshots. Each sequence keeps its own residency table (block to slot); the slots, their stamps, the
+clock and the counters are shared (`ops::kv_stream_shared_map`), and a slot names its owner and block
+(`owner * blocks + block`). A resolve that takes a slot holding another sequence's block clears that sequence's table
+entry, so a table never names a slot whose bytes are not its block's. The sequences' calls of a layer run in order on
+its rank's stream, so a sequence's attention has read its slots before the next sequence's resolve may take them; each
+call still claims at most `kv_stream_minimum_slots(width)` slots and never one stamped by itself. Resetting a sequence
+(a new request, a loaded image) clears its table and frees only the slots that name it. N must still cover one call's
+minimum; an idle sequence then holds no device pool, and a single busy sequence may keep up to N positions resident.
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):

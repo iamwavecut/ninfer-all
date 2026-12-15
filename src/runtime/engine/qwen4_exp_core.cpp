@@ -499,7 +499,37 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
-    instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+    // Where the sequences' state does not fit the device beside the rest, the Engine gives up what
+    // costs a request least first. Their snapshots go to pinned host memory (below). Then the
+    // executor is built again, on one device, with one streamed-KV pool a layer that the sequences
+    // share in place of one each (ExecutorOptions::kv_resident_shared): a shared pool of the same
+    // slots serves several busy sequences with fewer blocks each. Where it all fits, nothing
+    // changes.
+    const bool may_share = executor.sequences > 1 && device.size() == 1 &&
+                           (executor.kv_resident != 0 || executor.kv_resident_when_short);
+    const auto share_pool = [&](const char* why) {
+        if (!may_share || executor.kv_resident_shared) { return false; }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "%s: the sequences' own streamed-KV pools do not fit the device (%s); "
+                           "loading again with one pool a layer that they share",
+                           family.c_str(), why);
+        instance->executor.reset();
+        device.synchronize();
+        executor.kv_resident_shared = true;
+        return true;
+    };
+    const auto build_executor = [&] {
+        for (;;) {
+            try {
+                instance->executor =
+                    std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+                return;
+            } catch (const DeviceMemoryExhausted& error) {
+                if (!share_pool(error.what())) { throw; }
+            }
+        }
+    };
+    build_executor();
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.
@@ -540,22 +570,31 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // the room for them, they take pinned host memory instead: a snapshot or restore then
         // crosses the bus (a few milliseconds) and decode is unchanged. On an RTX 3090, A3B's
         // UD-IQ4_XS at four sequences of 262,144 positions with Vision in overlay needed 493 MiB
-        // for them beside 56 MiB free. A concurrency whose snapshots neither a device nor the host
-        // has the memory for stops here by name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences
-        // of 2,048 positions had run out of memory in them (124 MiB a sequence) without saying
-        // why.
-        const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
-        const std::vector<std::uint64_t> room     = rank_free_bytes(device);
-        std::uint64_t all_ranks                   = 0;
-        std::optional<std::size_t> short_rank;
-        for (std::size_t r = 0; r < snapshot.size(); ++r) {
-            const std::uint64_t need = kept * executor.sequences * snapshot[r];
-            all_ranks += need;
-            if (!short_rank && need > room.at(r)) { short_rank = r; }
-        }
-        if (short_rank) {
+        // for them beside 56 MiB free. Where the host lacks the memory too, streamed KV gives the
+        // room (share_pool), and a concurrency whose snapshots still do not fit stops here by
+        // name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences of 2,048 positions had run out of
+        // memory in them (124 MiB a sequence) without saying why.
+        std::uint64_t all_ranks = 0;
+        for (;;) {
+            const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
+            const std::vector<std::uint64_t> room     = rank_free_bytes(device);
+            std::optional<std::size_t> short_rank;
+            all_ranks = 0;
+            for (std::size_t r = 0; r < snapshot.size(); ++r) {
+                const std::uint64_t need = kept * executor.sequences * snapshot[r];
+                all_ranks += need;
+                if (!short_rank && need > room.at(r)) { short_rank = r; }
+            }
+            if (!short_rank) { break; }
             const std::size_t r      = *short_rank;
             const std::uint64_t need = kept * executor.sequences * snapshot[r];
+            char what[512];
+            std::snprintf(what, sizeof(what),
+                          "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
+                          "%llu MiB free beside their state",
+                          family.c_str(), executor.sequences,
+                          static_cast<unsigned long long>(need >> 20U), r,
+                          static_cast<unsigned long long>(room.at(r) >> 20U));
             std::optional<std::uint64_t> host = available_host_memory_bytes();
             if (const auto pinnable = pinnable_host_memory_bytes(device)) {
                 host = host ? std::min(*host, *pinnable) : *pinnable;
@@ -563,31 +602,26 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             if (!host || *host >= all_ranks + kGrowthMargin) {
                 instance->executor->keep_snapshots_in_host();
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                                   "%s: %u sequences' snapshots take %llu MiB of device %zu, "
-                                   "which has %llu MiB free beside their state; they stay in "
-                                   "pinned host memory (%llu MiB)",
-                                   family.c_str(), executor.sequences,
-                                   static_cast<unsigned long long>(need >> 20U), r,
-                                   static_cast<unsigned long long>(room.at(r) >> 20U),
+                                   "%s; they stay in pinned host memory (%llu MiB)", what,
                                    static_cast<unsigned long long>(all_ranks >> 20U));
-            } else {
-                // Fewer sequences also give back their own state.
-                const std::uint64_t own  = instance->executor->sequence_bytes().at(r);
-                const std::uint64_t each = own + kept * snapshot[r];
-                const std::uint64_t fit  = (room.at(r) + executor.sequences * own) / each;
-                char what[512];
-                std::snprintf(what, sizeof(what),
-                              "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
-                              "%llu MiB free beside their state, and the host lacks %llu MiB of "
-                              "pinned memory for them; about %llu sequences fit: lower "
-                              "--max-concurrency or --max-context",
-                              family.c_str(), executor.sequences,
-                              static_cast<unsigned long long>(need >> 20U), r,
-                              static_cast<unsigned long long>(room.at(r) >> 20U),
-                              static_cast<unsigned long long>(all_ranks >> 20U),
-                              static_cast<unsigned long long>(fit));
-                throw std::runtime_error(what);
+                break;
             }
+            if (instance->executor->memory().streamed_kv && share_pool(what)) {
+                build_executor();
+                instance->executor->warm_up();
+                continue;
+            }
+            // Fewer sequences also give back their own state.
+            const std::uint64_t own  = instance->executor->sequence_bytes().at(r);
+            const std::uint64_t each = own + kept * snapshot[r];
+            const std::uint64_t fit  = (room.at(r) + executor.sequences * own) / each;
+            const std::size_t length = std::strlen(what);
+            std::snprintf(what + length, sizeof(what) - length,
+                          ", and the host lacks %llu MiB of pinned memory for them; about %llu "
+                          "sequences fit: lower --max-concurrency or --max-context",
+                          static_cast<unsigned long long>(all_ranks >> 20U),
+                          static_cast<unsigned long long>(fit));
+            throw std::runtime_error(what);
         }
         (instance->executor->options().host_snapshots ? host_snapshot_bytes : snapshot_bytes) =
             all_ranks;
@@ -733,9 +767,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
-                           "of its blocks on the device (%u positions a layer)",
+                           "of its blocks on the device (%u positions a layer%s)",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
-                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions);
+                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions,
+                           memory.kv_pool_shared ? ", shared by the sequences" : "");
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =
