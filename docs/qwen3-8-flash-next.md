@@ -632,7 +632,8 @@ repeated requests that hit every row generated no faster.
 `--ngram-residency ram` reads the whole table into RAM at startup (2 MiB pages where Linux offers
 them), and `ram-hot` reads only the rows a hot-row profile ranks most used, as many as
 `--ngram-ram-mib` holds beside their index (a bit per table row, 40 MiB), and reads the rest from
-the file as `disk` does. A row depends on its token and the two before it and nothing else, so a
+the file as `disk` does. Rows that exceed the memory the host, or the container's limit, has
+available are refused before any is read. A row depends on its token and the two before it and nothing else, so a
 profile is counted from text alone, without running the model:
 
 The selected table artifact may carry a profile in `ngram.resources.hot_profile`.
