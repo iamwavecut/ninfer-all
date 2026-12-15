@@ -524,6 +524,10 @@ std::string encode_json_string(std::string_view value) { return Json(std::string
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
+        // An optional string is null only as the bare word, which the templates write for it.
+        if (admits_type(types, SchemaType::Null) && ascii_case_equal(framed, "null")) {
+            return {.json_value = "null"};
+        }
         return {.json_value = encode_json_string(framed)};
     }
 
