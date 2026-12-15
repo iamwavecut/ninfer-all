@@ -243,6 +243,21 @@ void latest_match_across_offsets() {
     }
 }
 
+void a_copy_is_as_long_as_it_agrees() {
+    LookupCursor cursor;
+    std::vector<TokenId> ledger{9, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4};
+    TokenId out[4]{};
+    require(!lookup_copies(ledger, cursor, 2), "no source, no copy");
+    require(lookup_draft(ledger, 2, 4, out, cursor) == 4 && out[0] == 5, "wrong source");
+    require(lookup_copies(ledger, cursor, 4), "the last four tokens are the source's");
+    require(!lookup_copies(ledger, cursor, 5), "the fifth one back is not");
+    require(!lookup_copies(ledger, cursor, 6), "a source without that many tokens before it");
+    ledger.push_back(5);
+    require(lookup_copies(ledger, cursor, 5), "the copy grows with the ledger");
+    ledger.push_back(60);
+    require(!lookup_copies(ledger, cursor, 1), "a changed token ends it");
+}
+
 void indexed_proposals_match_the_scan() {
     LookupIndex index;
     for (const std::uint32_t n : {1U, 4U, 7U, 8U, 9U, 16U}) {
@@ -276,6 +291,7 @@ int main() {
         a_copy_keeps_its_source();
         a_stale_source_falls_back_to_the_scan();
         an_edit_resumes_the_copy();
+        a_copy_is_as_long_as_it_agrees();
         a_lookup_round_has_its_own_width();
         std::printf("lookup draft checks passed\n");
         return 0;

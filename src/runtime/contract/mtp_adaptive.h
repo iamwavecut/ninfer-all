@@ -833,7 +833,7 @@ private:
     double plain_seconds_  = 0.0;
 };
 
-// Whether a step of `rows` decoding requests (1 to kAdaptiveMtpMaximumBatch) runs a speculative
+// Whether a step of `rows` decoding requests (1 to kMaximumRows) runs a speculative
 // round or a plain batched step: a SpeculationGate for each count of requests, timed only on steps
 // that ran every one of those requests and nothing else. Each row's drafts cost a verification
 // column, and how a card's rounds grow with columns sets the count from which plain steps commit
@@ -844,6 +844,8 @@ private:
 // near), else in rounds.
 class BatchSpeculationGate final {
 public:
+    static constexpr std::size_t kMaximumRows = 32;
+
     [[nodiscard]] bool speculates(std::size_t rows) const noexcept {
         if (rows == 0 || rows > gates_.size()) { return true; }
         const SpeculationGate& gate = gates_[rows - 1U];
@@ -889,7 +891,7 @@ private:
         return {};
     }
 
-    std::array<SpeculationGate, kAdaptiveMtpMaximumBatch> gates_{};
+    std::array<SpeculationGate, kMaximumRows> gates_{};
 };
 
 // How many of a request's drafts survive against what the drafter's probabilities predict: moving

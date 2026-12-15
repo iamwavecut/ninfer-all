@@ -288,8 +288,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         throw std::invalid_argument("--spec mtp, dflash2 and dspine require --draft-tokens in "
                                     "[1,15]");
     }
-    // MTP verifies at most kMaximumSpeculativeRows sequences at once and steps the rest plainly;
-    // a block drafter keeps a slot of its own for every sequence.
+    // MTP verifies at most Executor::speculative_rows sequences at once and steps the rest
+    // plainly; a block drafter keeps a slot of its own for every sequence.
     if ((dflash2 || dspine || dmtp) && options.max_concurrency > kMaximumSpeculativeRows) {
         throw std::invalid_argument(family + "'s DMTP, DFlash2 and DSpine drafters run at most " +
                                     std::to_string(kMaximumSpeculativeRows) +
@@ -1178,6 +1178,10 @@ struct Qwen4ExpCore::Impl {
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
     const std::uint32_t plain_width;
+    // The most requests of a round (Executor::speculative_rows).
+    const std::uint32_t draft_rows;
+    // The columns of a pass that keep a decode step's bits in each (Executor::exact_columns).
+    const std::uint32_t exact_columns;
     const bool limit_verification_columns;
     // The verification columns a round of two to four DFlash2 requests with device experts keeps
     // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
@@ -1290,15 +1294,17 @@ struct Qwen4ExpCore::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           vision_cache(options.vision_embedding_cache && options.media_cache_bytes != 0
-                           ? i.frontend.vision_embedding_cache() : nullptr),
+                           ? i.frontend.vision_embedding_cache()
+                           : nullptr),
           reuse_prefixes(options.context_cache.enabled),
-          stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk : 0),
-          drafts(i.executor->draft_tokens()),
-          lookup_ngram(options.speculative.lookup_ngram),
+          stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk
+                                                            : 0),
+          drafts(i.executor->draft_tokens()), lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
-          plain_width(i.executor->plain_step_width()),
+          plain_width(i.executor->plain_step_width()), draft_rows(i.executor->speculative_rows()),
+          exact_columns(i.executor->exact_columns()),
           limit_verification_columns(options.speculative.backend == SpeculativeBackend::DMtp ||
                                      (options.speculative.backend == SpeculativeBackend::Mtp &&
                                       options.expert_residency == ExpertResidency::Device)),
@@ -3455,6 +3461,7 @@ struct Qwen4ExpCore::Impl {
         const Tensor* logits = nullptr;
         std::size_t column   = 0;
         std::int32_t purpose = ops::kSamplePurposeDecode;
+        std::size_t lead     = 0; // the tokens a round fed ahead of the row's anchor
     };
 
     // Applies the output policy to a sampled token: publishes what it accepts, then either
@@ -3485,7 +3492,7 @@ struct Qwen4ExpCore::Impl {
             static_cast<std::uint8_t*>(hold_logits.p) + std::size_t(r.slot) * bytes,
             static_cast<const std::uint8_t*>(draws.logits->data) + (draws.column + index) * stride,
             bytes, cudaMemcpyDeviceToDevice, instance.executor->head_stream()));
-        r.words_fed     = slots[r.slot].fed.size() + (committed ? 0 : 1) + index;
+        r.words_fed     = slots[r.slot].fed.size() + (committed ? 0 : draws.lead + 1) + index;
         r.words_purpose = draws.purpose;
         r.words_wanted  = holds_ready;
     }
@@ -3704,13 +3711,13 @@ struct Qwen4ExpCore::Impl {
     // copies every missing expert to the GPU, and its drafts cost more than they keep. Several
     // DFlash2 requests with device experts verify a planned width instead (BatchWidthPlanner);
     // where the executor offers none, and in a round with a context lookup, two to four keep their
-    // round within round_columns. More than kMaximumSpeculativeRows requests decode without drafts.
+    // round within round_columns. More than draft_rows requests decode without drafts.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t b, std::uint32_t widest) const {
-        if (b > kMaximumSpeculativeRows) { return 0; }
+        if (b > draft_rows) { return 0; }
         // The same cap applies to copies mixed with MTP. With no room beyond the
         // anchors, decode_step takes an ordinary step and keeps the MTP state current.
         if (limit_verification_columns) {
-            return models::qwen4_exp::device_mtp_drafts(b, widest);
+            return models::qwen4_exp::device_mtp_drafts(b, widest, exact_columns);
         }
         if (b == 0) { return widest; }
         if (round_tokens != 0) {
@@ -3735,103 +3742,198 @@ struct Qwen4ExpCore::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // One step of every decoding request: those that speculate run one MTP round together, those
-    // that feed one token otherwise run as one batch, whose experts read their weights once; one
-    // feeding a thinking-control suffix runs alone. Returns the tokens the requests that ran fed on
-    // average, at least one.
+    // One row of a speculative round: what its request feeds (its next token, after the tokens of a
+    // control span or of a stop string's match), and what may follow it.
+    struct RoundRow {
+        std::shared_ptr<Request> request;
+        bool drafts = false;         // the drafter proposes for the row
+        bool late   = false;         // its mask is not waited for: the round keeps its logits
+        std::vector<TokenId> lookup; // what followed the same tokens earlier in its sequence
+
+        [[nodiscard]] std::uint32_t lead() const {
+            return static_cast<std::uint32_t>(request->feed.size()) - 1U;
+        }
+    };
+
+    // A context lookup (--lookup-ngram N) for a request whose last N tokens, its next one last,
+    // appeared earlier in its sequence: up to `width` of the tokens that followed then, in place
+    // of the drafter's guess, which is weakest where the output repeats its input; verification
+    // keeps it exact. With `copies_only` a request that is not copying (CopyWindow) proposes none.
+    [[nodiscard]] std::vector<TokenId> look_up(Request& r, std::uint32_t width, bool copies_only) {
+        std::vector<TokenId>& ledger = slots[r.slot].fed;
+        const std::uint32_t room     = std::min(width, max_context - r.position - 1);
+        std::vector<TokenId> out(room);
+        if (room == 0) { return out; }
+        ledger.push_back(r.feed.front());
+        auto& cursor = slots[r.slot].lookup_cursor;
+        const auto matched =
+            runtime::lookup_draft(ledger, lookup_ngram, room, out.data(), cursor, &r.lookup_index);
+        auto found =
+            r.copy_window.limit(matched, width, ledger.size() - cursor.lag, r.prompt_tokens.size());
+        if (copies_only &&
+            !runtime::lookup_copies(ledger, cursor, models::qwen4_exp::CopyWindow::kCopied)) {
+            found = 0;
+        }
+        if (found == 0) { r.copy_window = {}; }
+        ledger.pop_back();
+        out.resize(found);
+        return out;
+    }
+
+    // One step of every decoding request, in one pass of the model where the requests fit one: a
+    // speculative round when any of them has drafts, in which the others run the tokens they feed,
+    // else plain steps of up to plain_width tokens, whose experts read their weights once. Returns
+    // the tokens the requests that ran fed on average, at least one.
     double decode_step() {
         auto& executor = *instance.executor;
-        std::vector<std::shared_ptr<Request>> batch, alone, speculative, deferred;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->words_wanted) { keep_words_hold(*slot.request); }
             if (slot.request && slot.request->hold_wanted) { keep_hold(*slot.request); }
         }
+        const auto start = Clock::now();
+        // Requests whose logits waited for their masks take their tokens first and run in this
+        // step with the others.
+        std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
             const std::shared_ptr<Request> request = slot.request;
-            if (!request || !request->decoding) { continue; }
-            if (request->awaiting_sample) {
-                // Its logits wait for its grammar mask; a cancellation need not.
-                if (mask_ready(*request)) {
-                    if (mask_usable(request)) { deferred.push_back(request); }
-                } else if (request->cancelled.load(std::memory_order_acquire)) {
-                    finish_now(request, FinishReason::Cancelled);
-                }
-                continue;
-            }
-            if (speculates(*request)) {
-                speculative.push_back(request);
-            } else {
-                (request->feed.size() == 1 ? batch : alone).push_back(request);
+            if (!request || !request->decoding || !request->awaiting_sample) { continue; }
+            // Its logits wait for its grammar mask; a cancellation need not.
+            if (mask_ready(*request)) {
+                if (mask_usable(request)) { deferred.push_back(request); }
+            } else if (request->cancelled.load(std::memory_order_acquire)) {
+                finish_now(request, FinishReason::Cancelled);
             }
         }
-        const bool drafts_fit = speculative.empty() || round_drafts(speculative.size(), drafts) != 0;
-        // The decoding requests alone, every one able to draft: a step the batch gate times, plain
-        // while plain steps of that many requests commit tokens faster than rounds.
-        const std::size_t gated =
-            drafts_fit && batch.empty() && alone.empty() && deferred.empty() ? speculative.size() : 0;
-        if (!speculative.empty() && (!drafts_fit || !batch_gate.speculates(gated))) {
-            batch.insert(batch.end(), speculative.begin(), speculative.end());
-            speculative.clear();
+        if (!deferred.empty()) {
+            sample_deferred(deferred);
+            for (const Slot& slot : slots) {
+                if (slot.request && slot.request->words_wanted) { keep_words_hold(*slot.request); }
+                if (slot.request && slot.request->hold_wanted) { keep_hold(*slot.request); }
+            }
         }
-        if (batch.empty() && alone.empty() && speculative.empty() && deferred.empty()) { return 1; }
+        std::vector<std::shared_ptr<Request>> plain, speculative;
+        for (const Slot& slot : slots) {
+            const std::shared_ptr<Request>& request = slot.request;
+            if (!request || !request->decoding || request->awaiting_sample) { continue; }
+            (speculates(*request) ? speculative : plain).push_back(request);
+        }
+        if (plain.empty() && speculative.empty()) { return 1; }
         std::vector<std::pair<const Request*, std::uint32_t>> fed_from;
-        for (const auto* group : {&alone, &batch, &speculative}) {
+        for (const auto* group : {&plain, &speculative}) {
             for (const auto& request : *group) {
                 fed_from.emplace_back(request.get(), request->position);
             }
         }
-        const auto start = Clock::now();
-        if (!deferred.empty()) { sample_deferred(deferred); }
-        for (const auto& request : alone) {
-            Request& r = *request;
-            // A structured row without its mask yet starts it now, to fill while the step runs.
-            if (r.constrained && !r.mask) { schedule_mask(r); }
-            executor.forward(r.slot, r.feed, 1);
-            Slot& slot = slots[r.slot];
-            slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
-            r.position += static_cast<std::uint32_t>(r.feed.size());
-            if (!mask_ready(r)) {
-                defer_sample(r, executor.logits(1), 0, ops::kSamplePurposeDecode);
-                continue;
+        const std::size_t ran = fed_from.size();
+        // The requests a round would hold: all of them where one verification takes every row, else
+        // those with drafts, the others in passes of their own.
+        const std::size_t joint = round_takes(plain, speculative.size()) ? ran : speculative.size();
+        const bool drafts_fit   = round_drafts(joint, drafts) != 0;
+        // The decoding requests alone, every one able to draft: a step the batch gate times, plain
+        // while plain steps of that many requests commit tokens faster than rounds.
+        const std::size_t gated = drafts_fit && plain.empty() && deferred.empty() ? ran : 0;
+        const bool drafting = !speculative.empty() && drafts_fit && batch_gate.speculates(gated);
+        std::vector<RoundRow> rows;
+        std::size_t lookups = 0;
+        if (lookup_ngram != 0 && !speculative.empty() && joint <= draft_rows) {
+            const std::size_t others  = joint == ran ? feed_columns(plain) : 0;
+            const std::uint32_t width = lookup_width(speculative.size(), others);
+            const bool copies_only    = joint > 1 && runs_join();
+            for (const auto& request : speculative) {
+                rows.push_back({.request = request, .drafts = drafting});
+                if (width != 0) { rows.back().lookup = look_up(*request, width, copies_only); }
+                lookups += !rows.back().lookup.empty();
             }
-            const SampleRow row = sample_row(r);
-            TokenId token       = 0;
-            runtime::RawTokenLogprob logprob;
-            sample(std::span(&row, 1), ops::kSamplePurposeDecode, std::span(&token, 1),
-                   std::span(&logprob, 1));
-            try {
-                if (!mask_usable(request)) { continue; }
-                const Tensor logits = executor.logits(1);
-                accept(request, token, row.logprobs ? &logprob : nullptr, Draws{.logits = &logits});
-                next_mask(request);
-            } catch (...) { fail(request, std::current_exception()); }
+        } else if (drafting) {
+            for (const auto& request : speculative) {
+                rows.push_back({.request = request, .drafts = true});
+            }
         }
-        // Keep one scheduler round. Each group consumes its logits before the next
-        // pass overwrites them, including deferred samples of constrained rows.
-        std::span<const std::shared_ptr<Request>> remaining(batch);
-        while (!remaining.empty()) {
-            const auto group = remaining.first(std::min<std::size_t>(plain_width, remaining.size()));
-            plain_step(group);
-            remaining = remaining.subspan(group.size());
+        if (drafting || lookups != 0) {
+            if (joint == ran) {
+                for (const auto& request : plain) {
+                    const bool late = request->constrained && !request->mask_cost.speculates();
+                    rows.push_back({.request = request, .late = late});
+                }
+                plain.clear();
+            }
+            // The rows sampled in the round come first (speculative_round).
+            std::stable_partition(rows.begin(), rows.end(),
+                                  [](const RoundRow& row) { return !row.late; });
+        } else {
+            plain.insert(plain.end(), speculative.begin(), speculative.end());
+            rows.clear();
         }
-        if (!speculative.empty()) { speculative_round(speculative); }
+        plain_steps(plain);
+        if (!rows.empty()) { speculative_round(rows); }
         const double step_seconds = seconds(start, Clock::now());
         {
             std::lock_guard lock(stats_mutex);
             stats.decode_rounds += 1;
-            stats.decode_row_rounds += batch.size() + alone.size() + speculative.size();
+            stats.decode_row_rounds += ran;
             stats.decode_seconds_total += step_seconds;
         }
         std::uint64_t fed = 0;
         for (const auto& [request, position] : fed_from) {
             fed += request->position > position ? request->position - position : 0;
         }
-        if (gated != 0) {
+        if (gated != 0 && lookups == 0) {
             batch_gate.observe(gated, static_cast<std::uint32_t>(std::min<std::uint64_t>(fed, UINT32_MAX)),
                                step_seconds);
         }
-        return fed_from.empty() ? 1.0 : std::max(1.0, double(fed) / double(fed_from.size()));
+        return std::max(1.0, double(fed) / double(ran));
+    }
+
+    [[nodiscard]] static std::size_t
+    feed_columns(std::span<const std::shared_ptr<Request>> requests) {
+        std::size_t columns = 0;
+        for (const auto& request : requests) { columns += request->feed.size(); }
+        return columns;
+    }
+
+    // Whether one verification may hold `plain` requests, which feed their tokens without drafts,
+    // beside `speculative` ones: as many rows as it takes, and every row's tokens, with a draft for
+    // each of the others, within the columns that keep a decode step's bits.
+    [[nodiscard]] bool round_takes(std::span<const std::shared_ptr<Request>> plain,
+                                   std::size_t speculative) const {
+        if (speculative == 0 || plain.size() + speculative > draft_rows) { return false; }
+        if (plain.empty()) { return true; }
+        // A planned width runs rows of one width from its own graphs.
+        if (!instance.executor->batch_widths(speculative).empty()) { return false; }
+        const std::size_t widest = runs_join() ? std::size_t(verify_drafts) + 1U : 1U;
+        return std::all_of(plain.begin(), plain.end(),
+                           [&](const auto& request) { return request->feed.size() <= widest; }) &&
+               feed_columns(plain) + 2 * speculative <= joint_columns();
+    }
+
+    // Whether a request that feeds several tokens (a control span, a stop string's match) shares a
+    // pass with others, and has a decode step's bits alone too, so that its text does not depend on
+    // them. Elsewhere it runs alone, as a prompt does.
+    [[nodiscard]] bool runs_join() const {
+        return exact_columns > std::uint32_t(models::qwen4_exp::kVectorTokens);
+    }
+
+    // The columns of a round that holds requests without drafts.
+    [[nodiscard]] std::size_t joint_columns() const {
+        return std::max(exact_columns, round_tokens);
+    }
+
+    // The most drafts a context lookup proposes for a row of a round of `b`, beside `others`
+    // columns of requests without drafts: its own width alone, and for several requests what keeps
+    // the round within the columns that have a decode step's bits, or where no more than a decode
+    // call's have them, what round_drafts keeps.
+    [[nodiscard]] std::uint32_t lookup_width(std::size_t b, std::size_t others) const {
+        if (b == 1 && others == 0) { return lookup_drafts; }
+        if (runs_join()) {
+            return std::min(lookup_drafts,
+                            static_cast<std::uint32_t>((exact_columns - others) / b) - 1U);
+        }
+        const std::uint32_t width = round_drafts(b, lookup_drafts);
+        return others == 0
+                   ? width
+                   : std::min(width,
+                              static_cast<std::uint32_t>((joint_columns() - others) / b) - 1U);
     }
 
     // Keeps logits row `row` of `source` for the request until its grammar mask is ready.
@@ -3883,78 +3985,117 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
-    // One batched decode step of the requests that feed one token, whose experts read their weights
-    // once. A grammar row whose mask is still being computed keeps its logits for later; the step
-    // itself does not wait for the mask.
+    // Plain steps of the requests, in passes of up to plain_width tokens: each request feeds its
+    // next token, or the tokens of a control span or of a stop string's match before it.
+    void plain_steps(std::span<const std::shared_ptr<Request>> requests) {
+        while (!requests.empty()) {
+            std::size_t count = 0, columns = 0;
+            while (count < requests.size() &&
+                   (count == 0 ||
+                    (columns + requests[count]->feed.size() <= plain_width &&
+                     (runs_join() || (columns == count && requests[count]->feed.size() == 1))))) {
+                columns += requests[count++]->feed.size();
+            }
+            plain_step(requests.first(count));
+            requests = requests.subspan(count);
+        }
+    }
+
+    // One batched decode step, whose experts read their weights once. A grammar row whose mask is
+    // still being computed keeps its logits for later; the step itself does not wait for the mask.
     void plain_step(std::span<const std::shared_ptr<Request>> batch) {
         auto& executor = *instance.executor;
-        std::vector<std::uint32_t> sequences;
+        std::vector<std::uint32_t> sequences, widths;
         std::vector<TokenId> tokens;
+        std::vector<std::size_t> last; // each request's logits column
         for (const auto& request : batch) {
             sequences.push_back(request->slot);
-            tokens.push_back(request->feed.front());
+            widths.push_back(static_cast<std::uint32_t>(request->feed.size()));
+            tokens.insert(tokens.end(), request->feed.begin(), request->feed.end());
+            last.push_back(tokens.size() - 1);
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
-        executor.decode(sequences, tokens);
-        const Tensor logits = executor.logits(static_cast<std::uint32_t>(batch.size()));
+        const bool single = tokens.size() == batch.size();
+        if (!single && (!runs_join() || tokens.size() > exact_columns)) {
+            // A run alone in its pass leaves its last token's logits only, in column 0.
+            executor.forward(sequences.front(), tokens, 1);
+            last.front() = 0;
+        } else {
+            executor.decode(sequences, tokens,
+                            single ? std::span<const std::uint32_t>{} : std::span(widths));
+        }
+        const Tensor logits = executor.logits(static_cast<std::uint32_t>(last.back() + 1));
         std::vector<std::shared_ptr<Request>> now;
         std::vector<std::size_t> columns;
         for (std::size_t b = 0; b < batch.size(); ++b) {
             const auto& request = batch[b];
-            slots[request->slot].fed.push_back(request->feed.front());
-            request->position += 1;
+            auto& ledger        = slots[request->slot].fed;
+            ledger.insert(ledger.end(), request->feed.begin(), request->feed.end());
+            request->position += widths[b];
             if (mask_ready(*request)) {
                 now.push_back(request);
-                columns.push_back(b);
+                columns.push_back(last[b]);
             } else {
-                defer_sample(*request, logits, b, ops::kSamplePurposeDecode);
+                defer_sample(*request, logits, last[b], ops::kSamplePurposeDecode);
             }
         }
         std::vector<SampleRow> rows;
         for (const auto& request : now) { rows.push_back(sample_row(*request)); }
-        std::optional<Tensor> source;
-        if (now.size() != batch.size() && !now.empty()) {
+        // The sampler reads its rows' logits side by side: a row moves down to its own, past rows
+        // already read.
+        for (std::size_t j = 0; j < now.size(); ++j) {
+            if (columns[j] == j) { continue; }
             RankBinding bind(device, executor.head_rank());
-            const std::size_t bytes = vocab_rows * sizeof(__nv_bfloat16);
-            for (std::size_t j = 0; j < now.size(); ++j) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(deferred_logits.p) + j * bytes,
-                                           static_cast<const std::uint8_t*>(logits.data) + columns[j] * bytes,
-                                           bytes, cudaMemcpyDeviceToDevice, executor.head_stream()));
-            }
-            source.emplace(Tensor(deferred_logits.p, DType::BF16,
-                                  {static_cast<std::int32_t>(vocab_rows), static_cast<std::int32_t>(now.size())}));
+            const std::size_t bytes =
+                static_cast<std::size_t>(logits.ne[0]) * sizeof(__nv_bfloat16);
+            auto* const data = static_cast<std::uint8_t*>(logits.data);
+            CUDA_CHECK(cudaMemcpyAsync(data + j * bytes, data + columns[j] * bytes, bytes,
+                                       cudaMemcpyDeviceToDevice, executor.head_stream()));
         }
         std::vector<TokenId> sampled(now.size());
         std::vector<runtime::RawTokenLogprob> logprobs(now.size());
-        if (!now.empty()) {
-            sample(rows, ops::kSamplePurposeDecode, sampled, logprobs, source ? &*source : nullptr);
-        }
+        if (!now.empty()) { sample(rows, ops::kSamplePurposeDecode, sampled, logprobs); }
         for (std::size_t b = 0; b < now.size(); ++b) {
             if (drafts > 0) { ++now[b]->speculative.fallback_steps; }
             try {
                 if (!mask_usable(now[b])) { continue; }
                 accept(now[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr,
-                       Draws{.logits = source ? &*source : &logits,
-                             .column = source ? b : columns[b]});
+                       Draws{.logits = &logits, .column = b});
                 next_mask(now[b]);
             } catch (...) { fail(now[b], std::current_exception()); }
         }
     }
 
-    // One MTP round of each request: the MTP block drafts from its anchor, the target verifies the
-    // anchor and the drafts at once, the acceptance licenses a run of tokens on the device (the
-    // accepted drafts and a correction or bonus, sampled as the request samples, so the output
-    // follows the target's distribution), the output policy takes what it accepts of the run, and
-    // the executor commits the tokens fed up to the last of them.
-    void speculative_round(const std::vector<std::shared_ptr<Request>>& batch) {
-        auto& executor      = *instance.executor;
-        const std::size_t b = batch.size();
-        std::vector<std::uint32_t> sequences;
+    // One round of the rows: the drafter drafts from the anchors of those it proposes for, a
+    // context lookup proposed for others, the target verifies every row's anchor and its drafts at
+    // once (with the tokens the row feeds ahead of its anchor), the acceptance licenses a run of
+    // tokens a row on the device (the accepted drafts and a correction or bonus, sampled as the
+    // request samples, so the output follows the target's distribution), the output policy takes
+    // what it accepts of the run, and the executor commits the tokens fed up to the last of them.
+    // A row without drafts gets the one token a plain step would give it. The late rows, the last
+    // ones, keep their logits until their masks are ready, as a plain step's do.
+    void speculative_round(std::span<const RoundRow> round) {
+        auto& executor        = *instance.executor;
+        const std::size_t all = round.size();
+        // The rows the round samples: j of `b`, the late ones after them.
+        const std::size_t b = static_cast<std::size_t>(std::count_if(
+            round.begin(), round.end(), [](const RoundRow& row) { return !row.late; }));
+        std::vector<std::shared_ptr<Request>> batch;
+        std::vector<std::uint32_t> sequences, leads;
         std::vector<TokenId> anchors;
-        for (const auto& request : batch) {
-            sequences.push_back(request->slot);
-            anchors.push_back(request->feed.front());
+        std::size_t lookups = 0, drafting = 0, fed_ahead = 0, fixed = 0;
+        for (const RoundRow& row : round) {
+            batch.push_back(row.request);
+            sequences.push_back(row.request->slot);
+            anchors.push_back(row.request->feed.back());
+            leads.push_back(row.lead());
+            lookups += !row.lookup.empty();
+            drafting += row.drafts && row.lookup.empty();
+            fed_ahead += row.lead();
+            fixed += row.request->feed.size() + row.lookup.size();
+            // A late row without its mask yet starts it now, to fill while the round runs.
+            if (row.late && !row.request->mask) { schedule_mask(*row.request); }
         }
         const auto round_start = Clock::now();
         // With --adaptive-mtp the controller picks a lone request's steps from its draft survival
@@ -3964,10 +4105,15 @@ struct Qwen4ExpCore::Impl {
         // its requests has reached the floor or the round's width, so a wider round runs nearly
         // every step for all of them, and verifying fewer drafts than ran wastes the rest. Under
         // the automatic drafting with a CPU share, round_drafts() bounds the steps.
-        const bool adapts   = mtp_controller && b == 1;
-        std::uint32_t steps =
-            std::min(round_drafts(b, drafts),
-                     mtp_controller && b > 1 ? SpeculativeOptions::kAutomaticDraftTokens : drafts);
+        const bool adapts   = mtp_controller && all == 1;
+        std::uint32_t steps = std::min(
+            round_drafts(all, drafts),
+            mtp_controller && all > 1 ? SpeculativeOptions::kAutomaticDraftTokens : drafts);
+        if (fed_ahead != 0 && drafting != 0) {
+            // round_takes left each of them a draft.
+            const std::size_t room = joint_columns() - std::min(joint_columns(), fixed);
+            steps = std::min(steps, std::max(1U, static_cast<std::uint32_t>(room / drafting)));
+        }
         if (adapts) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             std::vector<std::uint32_t> available, room;
@@ -3988,48 +4134,29 @@ struct Qwen4ExpCore::Impl {
             steps = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, drafts);
         }
-        // Each row's drafts, at the stride of the widest round.
+        // Each row's drafts, at the stride of the widest round: a lookup's are there, the drafter
+        // proposes the others'. A lookup proposes up to its own width, whatever the drafter's
+        // rounds draft; the drafter drafts for no row when every one has a proposal.
         std::vector<TokenId> all_drafts(b * verify_drafts);
-        std::vector<std::uint32_t> draft_extents(b, steps);
-        // Context lookup (--lookup-ngram N): a row whose last N tokens, its anchor last, appeared
-        // earlier in its sequence proposes what followed then, in place of the MTP block's guess,
-        // which is weakest where the output repeats its input; verification keeps it exact. It
-        // proposes up to its own width (--lookup-draft-tokens) within what a round of `b` keeps
-        // (round_drafts: a wider verification also routes to more experts) and the context leaves,
-        // whatever the drafter's rounds draft. The MTP block drafts the other rows only, and no
-        // row when all have a proposal.
+        std::vector<std::uint32_t> draft_extents(b, 0);
         std::vector<char> looked_up(b, 0);
-        std::size_t lookups = 0;
         std::uint32_t mtp_steps = 0;
-        if (lookup_ngram != 0) {
-            const std::uint32_t lookup_steps = round_drafts(b, lookup_drafts);
-            for (std::size_t j = 0; j < b; ++j) {
-                std::vector<TokenId>& ledger = slots[batch[j]->slot].fed;
-                const std::uint32_t room =
-                    std::min(lookup_steps, max_context - batch[j]->position - 1);
-                ledger.push_back(anchors[j]);
-                auto& cursor = slots[batch[j]->slot].lookup_cursor;
-                const auto matched = runtime::lookup_draft(
-                    ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    cursor, &batch[j]->lookup_index);
-                const auto found = batch[j]->copy_window.limit(
-                    matched, lookup_steps, ledger.size() - cursor.lag, batch[j]->prompt_tokens.size());
-                if (found == 0) { batch[j]->copy_window = {}; }
-                ledger.pop_back();
-                if (found != 0) {
-                    looked_up[j]     = 1;
-                    draft_extents[j] = found;
-                    ++lookups;
-                }
-            }
+        for (std::size_t j = 0; j < b; ++j) {
+            const std::vector<TokenId>& found = round[j].lookup;
+            looked_up[j]                      = !found.empty();
+            draft_extents[j] = looked_up[j]      ? static_cast<std::uint32_t>(found.size())
+                               : round[j].drafts ? steps
+                                                 : 0U;
+            std::copy(found.begin(), found.end(),
+                      all_drafts.begin() + std::ptrdiff_t(j * verify_drafts));
         }
-        const auto batch_widths = executor.batch_widths(b);
-        const bool plans        = lookups == 0 && !batch_widths.empty();
+        const auto batch_widths = executor.batch_widths(all);
+        const bool plans        = drafting == all && !batch_widths.empty();
         if (plans) {
             steps = drafts;
             draft_extents.assign(b, steps);
         }
-        if (lookups < b) {
+        if (drafting != 0) {
             std::vector<std::uint32_t> mtp_sequences;
             std::vector<TokenId> mtp_anchors;
             // Each row's MTP block draws its drafts with the keys its verification columns draw
@@ -4037,7 +4164,7 @@ struct Qwen4ExpCore::Impl {
             std::vector<ops::SamplingConfig> mtp_configs;
             std::vector<std::int32_t> mtp_lengths;
             for (std::size_t j = 0; j < b; ++j) {
-                if (looked_up[j]) { continue; }
+                if (looked_up[j] || !round[j].drafts) { continue; }
                 mtp_sequences.push_back(sequences[j]);
                 mtp_anchors.push_back(anchors[j]);
                 mtp_configs.push_back(runtime::draft_sampling(*sample_row(*batch[j]).params));
@@ -4048,7 +4175,7 @@ struct Qwen4ExpCore::Impl {
             mtp_steps = executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, mtp_extents, steps,
                                        mtp_configs, mtp_lengths);
             for (std::size_t j = 0, m = 0; j < b; ++j) {
-                if (looked_up[j]) { continue; }
+                if (looked_up[j] || !round[j].drafts) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * drafts), drafts,
                             all_drafts.begin() + std::ptrdiff_t(j * verify_drafts));
                 draft_extents[j] = mtp_extents[m++];
@@ -4109,23 +4236,22 @@ struct Qwen4ExpCore::Impl {
             proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * verify_drafts),
                             all_drafts.begin() + std::ptrdiff_t(j * verify_drafts + k));
         }
-        // The rows are packed at their own widths, no row verifying columns it cannot take; a row
-        // that gathers logprobs keeps every row at the round's width, the layout their gather
-        // reads, and so does a planned width, whose graphs run rows of one width.
-        const bool packed =
-            !plans && std::none_of(batch.begin(), batch.end(), [](const auto& request) {
-                return request->options.execution.logprobs;
-            });
-        std::vector<std::uint32_t> widths(b);
-        std::vector<std::int32_t> starts(b);
+        // The rows are packed at their own widths, no row verifying columns it cannot take, unless
+        // a planned width's graphs run rows of one width. starts[j] is the column of row j's
+        // anchor, after the tokens the row feeds ahead of it.
+        std::vector<std::uint32_t> widths(all);
+        std::vector<std::int32_t> starts(all);
         std::vector<TokenId> tokens;
-        for (std::size_t j = 0; j < b; ++j) {
-            const std::size_t own = packed ? draft_extents[j] : k;
-            starts[j]             = static_cast<std::int32_t>(tokens.size());
-            widths[j]             = static_cast<std::uint32_t>(own + 1);
-            tokens.push_back(anchors[j]);
-            tokens.insert(tokens.end(), proposed.begin() + std::ptrdiff_t(j * k),
-                          proposed.begin() + std::ptrdiff_t(j * k + own));
+        for (std::size_t j = 0; j < all; ++j) {
+            const std::size_t own = j >= b ? 0 : plans ? k : draft_extents[j];
+            const auto& feed      = batch[j]->feed;
+            tokens.insert(tokens.end(), feed.begin(), feed.end());
+            starts[j] = static_cast<std::int32_t>(tokens.size()) - 1;
+            widths[j] = static_cast<std::uint32_t>(feed.size() + own);
+            if (own != 0) {
+                tokens.insert(tokens.end(), proposed.begin() + std::ptrdiff_t(j * k),
+                              proposed.begin() + std::ptrdiff_t(j * k + own));
+            }
         }
         const auto verified_columns = static_cast<std::int32_t>(tokens.size());
         // A structured row's masks, one per column after its own drafts, fill in parallel while
@@ -4140,12 +4266,13 @@ struct Qwen4ExpCore::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
-        executor.verify(sequences, tokens, widths);
+        // A planned width's graphs were timed on the route several sequences' columns take.
+        executor.verify(sequences, tokens, widths, !plans);
 
         RankBinding bind(device, executor.head_rank());
         const cudaStream_t stream = executor.head_stream();
         std::vector<SampleRow> rows;
-        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
+        for (std::size_t j = 0; j < b; ++j) { rows.push_back(sample_row(*batch[j])); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
         auto* configs = static_cast<ops::SamplingConfig*>(host_spec->data());
@@ -4197,7 +4324,7 @@ struct Qwen4ExpCore::Impl {
         std::copy(proposed.begin(), proposed.end(), staged);
         for (std::size_t j = 0; j < b; ++j) {
             staged[b * k + j]       = static_cast<std::int32_t>(draft_extents[j]);
-            staged[b * (k + 1) + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * (k + 1) + j] = static_cast<std::int32_t>(batch[j]->position + leads[j]);
             staged[b * (k + 2) + j] = starts[j];
         }
         CUDA_CHECK(cudaMemcpyAsync(spec_inputs.p, configs,
@@ -4219,13 +4346,25 @@ struct Qwen4ExpCore::Impl {
         auto* host_values =
             reinterpret_cast<float*>(host_ids + slots.size() * w * kMaximumTokenLogprobs);
         if (gather) {
-            Tensor ids(logprob_ids.p, DType::I32, {ops::kLogprobTopK, columns, rows_n});
-            Tensor values(logprob_values.p, DType::FP32, {ops::kLogprobTopK, columns, rows_n});
-            Tensor lse(logprob_lse.p, DType::FP32, {columns, rows_n});
             const Tensor flag(logprob_flag.p, DType::I32, {1});
-            ops::logprob_topk(logits.view({logits.ne[0], columns, rows_n}), device_config, &drafted,
-                              static_cast<std::int32_t>(domain), ids, values, lse, flag,
-                              *sample_workspace, stream);
+            // Each row's own columns, into its stride of the round's width.
+            for (std::size_t j = 0; j < b; ++j) {
+                if (!rows[j].logprobs) { continue; }
+                const auto own       = static_cast<std::int32_t>(draft_extents[j] + 1);
+                const std::size_t at = j * w * kMaximumTokenLogprobs;
+                const Tensor row_logits(static_cast<__nv_bfloat16*>(logits.data) +
+                                            std::size_t(starts[j]) * std::size_t(logits.ne[0]),
+                                        DType::BF16, {logits.ne[0], own, 1});
+                const Tensor row_drafts(inputs + j * k, DType::I32, {std::max(own - 1, 1), 1});
+                Tensor ids(static_cast<std::int32_t*>(logprob_ids.p) + at, DType::I32,
+                           {ops::kLogprobTopK, own, 1});
+                Tensor values(static_cast<float*>(logprob_values.p) + at, DType::FP32,
+                              {ops::kLogprobTopK, own, 1});
+                Tensor lse(static_cast<float*>(logprob_lse.p) + j * w, DType::FP32, {own, 1});
+                ops::logprob_topk(row_logits, device_config + j, own > 1 ? &row_drafts : nullptr,
+                                  static_cast<std::int32_t>(domain), ids, values, lse, flag,
+                                  *sample_workspace, stream);
+            }
             CUDA_CHECK(cudaMemcpyAsync(host_ids, logprob_ids.p, top * sizeof(std::int32_t),
                                        cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaMemcpyAsync(host_values, logprob_values.p, top * sizeof(float),
@@ -4255,13 +4394,17 @@ struct Qwen4ExpCore::Impl {
                 accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
                 stream, &column_starts);
         }
+        // The late rows' logits stay until their masks are ready.
+        for (std::size_t j = b; j < all; ++j) {
+            defer_sample(*batch[j], logits, std::size_t(starts[j]), ops::kSamplePurposeDecode);
+        }
         auto* host = staged + b * (k + 3);
         CUDA_CHECK(
             cudaMemcpyAsync(host, run_words, b * (w + 2) * 4, cudaMemcpyDeviceToHost, stream));
         // A lone request's next drafts follow on the device, while the host takes the run. After a
         // lookup's round the next one mostly proposes from the context again.
         bool chained = false;
-        if (b == 1 && !adapts && lookups == 0) {
+        if (all == 1 && drafting == 1 && !adapts) {
             spec_taken->record(stream);
             const ops::SamplingConfig sampler = runtime::draft_sampling(*rows.front().params);
             chained =
@@ -4277,8 +4420,8 @@ struct Qwen4ExpCore::Impl {
 
         // The output policy takes its part of each licensed run; the executor then keeps the tokens
         // fed up to the last one taken.
-        std::vector<std::uint32_t> kept(b, 1);
-        std::vector<char> failed(b, 0);
+        std::vector<std::uint32_t> kept(all, 1);
+        std::vector<char> failed(all, 0);
         for (std::size_t j = 0; j < b; ++j) {
             const auto& request           = batch[j];
             Request& r                    = *request;
@@ -4313,17 +4456,22 @@ struct Qwen4ExpCore::Impl {
                     records.push_back(record);
                 }
             }
-            r.speculative.rounds += 1;
-            // The MTP draft chain's steps run for the round; a lookup proposes what it found.
-            r.speculative.drafted_tokens += looked_up[j] ? draft_extents[j] : mtp_steps;
-            r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            if (!looked_up[j] && !round[j].drafts) {
+                // A row without drafts takes the token a plain step would give it.
+                if (drafts > 0) { ++r.speculative.fallback_steps; }
+            } else {
+                r.speculative.rounds += 1;
+                // The MTP draft chain's steps run for the round; a lookup proposes what it found.
+                r.speculative.drafted_tokens += looked_up[j] ? draft_extents[j] : mtp_steps;
+                r.speculative.accepted_tokens += std::uint32_t(drafts_n);
+            }
             if (looked_up[j]) {
                 // Reported with the n-gram proposals: what the context, not the model, proposed.
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
                 r.copy_window.observe(draft_extents[j], std::uint32_t(drafts_n));
-            } else if (mtp_controller) {
+            } else if (mtp_controller && round[j].drafts) {
                 r.mtp_signal.observe(std::min<std::uint32_t>(draft_extents[j], steps),
                                      std::uint32_t(drafts_n));
                 ++r.speculative.rounds_per_window[steps - 1];
@@ -4344,7 +4492,9 @@ struct Qwen4ExpCore::Impl {
             } else {
                 try {
                     taken = accept(request, run_tokens, records, false,
-                                   Draws{.logits = &logits, .column = std::size_t(starts[j])});
+                                   Draws{.logits = &logits,
+                                         .column = std::size_t(starts[j]),
+                                         .lead   = leads[j]});
                 } catch (...) {
                     fail(request, std::current_exception());
                     failed[j] = 1;
@@ -4373,13 +4523,15 @@ struct Qwen4ExpCore::Impl {
                 }
             }
         }
-        // A row whose stop string's match began inside its run keeps the tokens before the match.
+        // A row whose stop string's match began inside its run keeps the tokens before the match;
+        // every row keeps what it fed ahead of its anchor.
         std::vector<std::uint32_t> committed = kept;
-        for (std::size_t j = 0; j < b; ++j) {
+        for (std::size_t j = 0; j < all; ++j) {
             if (const auto fewer = std::exchange(batch[j]->commit_tokens, std::nullopt);
                 fewer && !failed[j]) {
                 committed[j] = std::min(*fewer, kept[j]);
             }
+            committed[j] += leads[j];
         }
         executor.commit(sequences, committed);
         // The controller measures the rounds it picked of MTP drafts only: a lookup changes the
@@ -4393,14 +4545,16 @@ struct Qwen4ExpCore::Impl {
             }
             packed_planner.observe(static_cast<std::uint32_t>(verified_columns), round_seconds);
         }
-        for (std::size_t j = 0; j < b; ++j) {
+        for (std::size_t j = 0; j < all; ++j) {
             Request& r = *batch[j];
             if (failed[j]) { continue; } // its sequence keeps nothing for the context cache
             Slot& slot = slots[r.slot];
-            // The verification fed the anchor and the drafts; the sequence keeps the first ones.
-            slot.fed.insert(slot.fed.end(), tokens.begin() + starts[j],
-                            tokens.begin() + starts[j] + std::ptrdiff_t(committed[j]));
+            // The verification fed the row's tokens and the drafts; the sequence keeps the first
+            // ones.
+            const auto first = tokens.begin() + (starts[j] - std::ptrdiff_t(leads[j]));
+            slot.fed.insert(slot.fed.end(), first, first + std::ptrdiff_t(committed[j]));
             r.position += committed[j];
+            if (j >= b) { continue; } // sampled once its mask is ready
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
                 // A request the round ended finishes on the session its slot keeps now.
