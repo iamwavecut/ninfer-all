@@ -34,6 +34,25 @@ The `dev` configure preset also enables all benchmarks, alongside products and t
 [Build system](../docs/maintainer/build-system.md) for presets and dependencies. Tests use a
 Python interpreter; a benchmark-only configuration does not require one.
 
+## DeepSeek V4.1 exchange
+
+With benchmarks enabled, build `cmake --build build --target ninfer_v41_exchange_bench`.
+Expose exactly two or four idle GPUs with host-staged links to rank zero. The benchmark
+refuses peer links rather than overriding topology detection. No model file is needed.
+
+```bash
+build/bench/ninfer_v41_exchange_bench 32
+compute-sanitizer --tool racecheck --error-exitcode 73 build/bench/ninfer_v41_exchange_bench 1 0 1
+```
+
+The first argument is passes per sample. The optional last two arguments isolate graph
+mode (0 eager, 1 graph) and transport (0 StageLink, 1 mapped) for correctness checks.
+Without them, the benchmark reports median microseconds per step over seven alternating
+samples after warmup. Each pass has 16 steps. Rows 1 through 8 and a mixed sequence use
+synthetic Q8_1-shaped input, hidden size 5120 and six routes. Both paths run the same
+synthetic peer work and fixed-point reduction and check every sum against an independent
+integer reference. Timings include generation and verification, not model inference.
+
 ## Product benchmark
 
 The benchmark slices exact token counts from `bench/fixtures/bench_corpus.ids`, calls
