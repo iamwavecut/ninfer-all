@@ -1451,10 +1451,11 @@ device experts at 65,130.
 
 ### Long prompts with disk experts
 
-If a prompt needs two passes over the expert weights, try `--prefill-chunk 2048`.
-Check the span size in the engine's startup line. With a single request, the larger
-chunk can put the entire prompt in one span. The engine can then process all its
-chunks at each layer before it reads the next layer's experts.
+A prompt that fits one span reads each layer's missing experts once. One request at a time with the
+automatic cache gets spans of up to 65,536 tokens
+([Flash-Next](qwen3-8-flash-next.md#long-prompts-with-disk-experts)). With `--expert-cache-mib`,
+where a span holds sixteen chunks, try `--prefill-chunk 2048` if a prompt needs two. The engine's
+startup line names the span.
 
 For example, the Q8_0 artifact has 31.875 GiB of routed experts in its text layers.
 This Linux host had 31.26 GiB of RAM and a 21.22 GiB container limit. A single

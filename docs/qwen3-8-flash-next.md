@@ -451,6 +451,34 @@ prompt, the mean of two rounds, the answers the same:
 
 Prompts took between 5% more and 22% less time.
 
+### Long prompts with disk experts
+
+Each layer of a prompt span reads the experts its cache lacks from the files once, so a longer span
+reads them for more tokens. At `--max-concurrency 1` with disk experts and the automatic cache, a
+prompt runs in spans of up to 65,536 tokens, or 32,768, where the memory of the planes that hold
+such a span's tokens (37 KiB a token of Qwen4-35B-A3B with the features of its drafter) is at most a
+third of what is left for the cache. The planes past a span of sixteen chunks belong to the cache: a
+prompt that needs them takes them back, and the first short pass after it returns them. Host experts
+keep sixteen chunks: spans of 32 and 64 ran prompts of 30,831 and 122,320 tokens at 0.97-1.00 of
+their speed on an RTX 4090. Looped models keep them too.
+
+Prompt tok/s of Qwen4-35B-A3B's UD-IQ4_XS on an RTX PRO 4500 Blackwell (200 W, EPYC 7B13, the
+n-gram table in RAM, INT8 KV, a context of 262,144), spans of sixteen chunks -> these, the mean of
+two or three runs, with the artifact's pages in the OS page cache or evicted all along:
+
+| Card memory | Expert file pages | 30,831 tokens | 122,320 tokens | 2,286 tokens after them |
+|---|---|---:|---:|---:|
+| 11,600 MiB | cached | 2,215 -> 3,609 | 3,189 -> 4,197 | 856 -> 942 |
+| 11,600 MiB | evicted | 1,431 -> 1,873 | 1,423 -> 2,776 | 228 -> 187 |
+| 7,800 MiB | cached | 1,903 -> 3,684 | 2,342 -> 3,847 | 705 -> 861 |
+| 7,800 MiB | evicted | 948 -> 1,985 | 1,021 -> 2,094 | 219 -> 179 |
+
+Every answer was the same. A short prompt right after a long one reads the experts the span's planes
+displaced again, so with evicted pages it took 2 s longer, where the long prompt before it took 42
+to 61 s less.
+
+A request that is cancelled during a span ends with it.
+
 ### Host experts that do not all fit
 
 The page-locked block of GGUF host experts holds them in the artifact's order while they fit the
@@ -995,8 +1023,9 @@ in arrival order. Prompts prefill a step at a time, each step from the prompt wi
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
 one chunk or, on one GPU, a span of chunks. With host or disk experts the limit is eight
-chunks, or sixteen at `--max-concurrency 1`. With device experts, spans usually hold two,
-four or eight chunks depending on the memory left after snapshots and holds. A single
+chunks, or sixteen at `--max-concurrency 1`; a long prompt with disk experts and the automatic cache
+then runs in [longer ones](#long-prompts-with-disk-experts). With device experts, spans usually hold
+two, four or eight chunks depending on the memory left after snapshots and holds. A single
 sequence with streamed KV can group more small chunks as described above. These limits
 apply with or without media (see [Execution](#execution)). While other requests decode,
 a span is two chunks at most,
