@@ -6,6 +6,7 @@
 // from the stack and its scales.
 
 #include "ops/common/device_tier.h"
+#include "ninfer/ops/hyper_connection.h"
 #include "ops/common/direct_weight.cuh"
 
 #include <cuda_bf16.h>
@@ -51,19 +52,19 @@ struct PromptWrite {
 // Writes the stack (with a write), `scales`, the normalized stack rounded to BF16 and, with inject
 // rows, the injection: `parts` [4, 4, tokens] takes every row's sum over every stream on the way.
 // `out` may be `write.previous`.
-void launch_prompt_norm(const PromptRead& read, const PromptWrite& write, const void* inject,
-                        bool inject_q8, __nv_bfloat16* normalized, float* parts, float* out,
-                        cudaStream_t stream);
+void launch_prompt_norm(const PromptRead& read, const PromptWrite& write,
+                        const HyperConnectionMatrix& inject, __nv_bfloat16* normalized,
+                        float* parts, float* out, cudaStream_t stream);
 
 // The low-rank activations `low` [hidden / 8, tokens] from the normalized stack and the `down`
-// matrix (Q8_0 or BF16), with `partial` [hidden / 8, tokens, prompt_down_parts(hidden)] on the way.
-void launch_prompt_down(const PromptRead& read, const void* down, bool q8,
+// matrix, with `partial` [hidden / 8, tokens, prompt_down_parts(hidden)] on the way.
+void launch_prompt_down(const PromptRead& read, const HyperConnectionMatrix& down,
                         const __nv_bfloat16* normalized, float* partial, __nv_bfloat16* low,
                         cudaStream_t stream);
 
 // mixed [hidden, tokens] from the low-rank activations and the `up` matrix, each row's hidden / 8
 // inputs contiguous.
-void launch_prompt_mix(const PromptRead& read, const void* up, bool q8, const __nv_bfloat16* low,
-                       __nv_bfloat16* mixed, cudaStream_t stream);
+void launch_prompt_mix(const PromptRead& read, const HyperConnectionMatrix& up,
+                       const __nv_bfloat16* low, __nv_bfloat16* mixed, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

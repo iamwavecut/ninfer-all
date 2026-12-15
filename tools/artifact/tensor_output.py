@@ -14,6 +14,7 @@ from .codecs.fp8_row import encode_fp8_row_interleaved, encode_fp8_row_scaled
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
+    CodedBf16Format,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
@@ -24,6 +25,7 @@ from .formats import (
 from .layouts import (
     block_scale_geometry,
     gguf_blocks_geometry,
+    row_blocks_geometry,
     row_scale_geometry,
     row_interleaved_geometry,
     row_split_geometry,
@@ -157,9 +159,11 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + row_begin * 2, block[local.scale_plane_offset :]
             )
-        elif isinstance(self.format, GgufFormat):
-            # The rows are the exporter's own block bytes; nothing is decoded or re-encoded.
-            g = gguf_blocks_geometry(self.format, obj.shape)
+        elif isinstance(self.format, (GgufFormat, CodedBf16Format)):
+            # The rows are the source's own block bytes; nothing is decoded or re-encoded.
+            geometry = (gguf_blocks_geometry if isinstance(self.format, GgufFormat)
+                        else row_blocks_geometry)
+            g = geometry(self.format, obj.shape)
             block = codes.contiguous()
             if block.dtype != torch.uint8 or tuple(block.shape) != (rows, g.row_bytes):
                 raise ValueError(

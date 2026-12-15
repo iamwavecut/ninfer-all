@@ -156,6 +156,16 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes_per_row = mul(k / block.elements, block.bytes);
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
+    } else if (layout == QuantLayout::RowBlocks) {
+        const auto block = coded_bf16_block_shape(format);
+        if (block.elements == 0 || k % std::uint64_t(block.elements)) {
+            throw std::invalid_argument(
+                "RowBlocks requires a 12-bit BF16 format over whole blocks");
+        }
+        out.group_size         = block.elements;
+        out.code_bytes_per_row = mul(k / block.elements, block.bytes);
+        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        out.scale_offset       = out.code_bytes;
     } else if (layout == QuantLayout::RowScale) {
         if (format != QType::FP8_E4M3FN_ROW_BF16) {
             throw std::invalid_argument("RowScale requires row-scaled FP8");
