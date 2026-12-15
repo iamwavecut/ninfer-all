@@ -2107,7 +2107,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     std::shared_ptr<text::GrammarState> grammar;
-    bool call_closes_reasoning = false;
+    // The call opener that ends open thinking under this grammar; empty where none does.
+    std::string_view reasoning_call;
     text::validate_structured_output(structured);
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
@@ -2134,14 +2135,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         }
         text::StructuredOutputEnvelope envelope;
         if (prompt.data_->starts_in_reasoning) {
-            envelope.reasoning_close = impl_->hy4 ? fi::kHy4ThinkClose : kThinkClose;
-            if (impl_->hy4) {
-                // OutputSession reads a plain `</think>` as a close too.
-                envelope.reasoning_format =
-                    Json{{"type", "any_text"},
-                         {"excludes", Json::array({fi::kHy4ThinkClose, kThinkClose})}}
-                        .dump();
-            }
+            envelope.reasoning_close  = impl_->hy4 ? fi::kHy4ThinkClose : kThinkClose;
+            envelope.reasoning_format = fi::open_reasoning_format(envelope.reasoning_close, {});
         }
         if (impl_->inkling) {
             // Inkling writes its blocks' headers and any thinking blocks before a text block's
@@ -2173,14 +2168,22 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             return qwen ? fi::is_qwen_call_delimiter(bytes)
                         : impl_->gemma != nullptr && impl_->gemma->markup(token);
         };
-        // Qwen can open a call without closing its thinking. Left as thinking, that call is not
+        // A model can open a call without closing its thinking. Left as thinking, that call is not
         // constrained and the stop token stays masked after it, so the model writes calls until
         // its output limit. It ends the thinking instead, in the grammar and in the session.
-        if (structured.kind == StructuredOutputKind::None && tools && qwen &&
-            !envelope.reasoning_close.empty() && tools->forced_tool_name.empty()) {
-            envelope.reasoning_format            = fi::reasoning_before_calls_format();
-            envelope.response_alternative_format = fi::calls_ending_reasoning_format(*tools);
-            call_closes_reasoning                = true;
+        if (tools && prompt.data_->starts_in_reasoning && !impl_->inkling && !impl_->gemma &&
+            tools->forced_tool_name.empty()) {
+            reasoning_call = impl_->deepseek ? fi::kDeepSeekCallsOpen
+                             : impl_->hy4    ? fi::kHy4CallsOpen
+                                             : fi::kToolOpen;
+            const std::string calls =
+                !envelope.alternative_format.empty() ? envelope.alternative_format
+                : impl_->deepseek ? fi::deepseek_structured_tool_call_format(*tools)
+                                  : fi::structured_tool_call_format(*tools);
+            envelope.reasoning_format =
+                fi::open_reasoning_format(envelope.reasoning_close, reasoning_call);
+            envelope.response_alternative_format =
+                fi::calls_ending_reasoning_format(envelope.reasoning_format, calls);
         }
         const auto compiler_for_request = [&]() -> std::unique_ptr<text::StructuredCompiler>& {
             return tools && impl_->separate_call_vocabulary ? impl_->call_compiler
@@ -2272,7 +2275,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, call_closes_reasoning);
+        impl_->compact_close, impl_->hy4, reasoning_call);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

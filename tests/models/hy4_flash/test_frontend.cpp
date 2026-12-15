@@ -238,6 +238,9 @@ void test_hy4_grammars() {
         require(admits(*grammar, close, "{") && admits(*grammar, close, kHy4CallsOpen) &&
                     !admits(*grammar, close, "x") && !admits(*grammar, close + "<tool_call>", "\n"),
                 "beside tools the response is JSON or a block of calls");
+        require(admits(*grammar, "a" + head, "g") && !admits(*grammar, "a" + head, "x") &&
+                    admits(*grammar, "a" + head + "get_weather" + city + tail, end),
+                "a block of calls opened in the reasoning ends it");
         require(admits(*grammar, close + head, "g") && !admits(*grammar, close + head, "x"),
                 "a call names a declared function");
         require(admits(*grammar, close + head + "get_weather" + city + tail, end),
