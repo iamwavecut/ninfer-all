@@ -124,6 +124,14 @@ struct Prompt {
 
 // Runs every prompt from an empty sequence of a fresh executor; returns each prompt's greedy tokens
 // and counts the answers that miss their fact.
+// With a shared context store, gives the sequence the pages of its first `positions` positions.
+void hold_context(Executor& executor, std::uint32_t sequence, std::size_t positions) {
+    const auto count = std::min<std::size_t>(positions, executor.options().max_context);
+    if (!executor.reserve_context(sequence, static_cast<std::uint32_t>(count))) {
+        throw std::runtime_error("the shared context store has too few free pages");
+    }
+}
+
 std::vector<std::vector<int>> generate(const Model& model, DeviceContext& device,
                                        const ExecutorOptions& options,
                                        const std::vector<Prompt>& prompts, int& failures) {
@@ -137,9 +145,10 @@ std::vector<std::vector<int>> generate(const Model& model, DeviceContext& device
     std::vector<std::vector<int>> out;
     std::vector<__nv_bfloat16> logits(model.config().vocab_size);
     for (const auto& prompt : prompts) {
-        executor.reset(0);
+        executor.release_context(0);
         const auto ids = tokenizer.encode(prompt.text, {.parse_added_tokens = true});
         std::vector<std::int32_t> tokens(ids.begin(), ids.end());
+        hold_context(executor, 0, tokens.size() + std::size_t(prompt.max_tokens) + 1);
         const auto prefill_start = Clock::now();
         const std::size_t step = executor.prompt_step();
         for (std::size_t at = 0; at < tokens.size(); at += step) {
@@ -235,6 +244,8 @@ int check_batch_and_snapshot(const Model& model, DeviceContext& device, Executor
     constexpr int kSteps = 24;
     options.sequences    = static_cast<std::uint32_t>(texts.size());
     Executor executor(model, device, options);
+    constexpr std::size_t kHeld = 128;
+    for (std::uint32_t s = 0; s < texts.size(); ++s) { hold_context(executor, s, kHeld); }
     std::vector<__nv_bfloat16> logits(model.config().vocab_size);
     std::vector<std::vector<int>> alone;
     for (std::uint32_t s = 0; s < texts.size(); ++s) {
@@ -308,6 +319,7 @@ int check_batch_and_snapshot(const Model& model, DeviceContext& device, Executor
     executor.snapshot(0, snapshot);
     const auto before = decode_alone(executor, model, 0, first, kSteps, logits);
     executor.restore(0, snapshot);
+    hold_context(executor, 0, kHeld);
     const auto after = decode_alone(executor, model, 0, first, kSteps, logits);
     const bool same  = before == after && before == alone[0];
     std::cout << (same ? "OK   " : "FAIL ") << "restored sequence continues as before\n";
@@ -418,20 +430,21 @@ int check_packed_prompts(const Model& model, DeviceContext& device, ExecutorOpti
     return failures;
 }
 
-// The bytes of a snapshot's device buffers, layer after layer, then the MTP block's and the ring's.
+// The bytes of a snapshot's buffers (device or pinned host), layer after layer, then the MTP
+// block's and the ring's.
 std::vector<std::byte> snapshot_bytes(const SequenceSnapshot& snapshot) {
-    std::vector<const DeviceBuffer*> buffers;
+    std::vector<const models::qwen4_exp::SnapshotBuffer*> buffers;
     for (const auto& layer : snapshot.layers) {
         for (const auto& buffer : layer.buffers) { buffers.push_back(&buffer); }
     }
     for (const auto& buffer : snapshot.mtp) { buffers.push_back(&buffer); }
     buffers.push_back(&snapshot.ring);
     std::vector<std::byte> out;
-    for (const DeviceBuffer* buffer : buffers) {
+    for (const models::qwen4_exp::SnapshotBuffer* buffer : buffers) {
         if (buffer->bytes == 0) { continue; }
         const std::size_t at = out.size();
         out.resize(at + buffer->bytes);
-        if (cudaMemcpy(out.data() + at, buffer->p, buffer->bytes, cudaMemcpyDeviceToHost) !=
+        if (cudaMemcpy(out.data() + at, buffer->p, buffer->bytes, cudaMemcpyDefault) !=
             cudaSuccess) {
             throw std::runtime_error("reading a snapshot failed");
         }
@@ -1173,6 +1186,55 @@ int run(const char* artifact_path) {
         failures += check_speculative(*model, device, speculative, prompts, replayed);
     } else {
         std::cout << "DFlash2 speculative decoding: not checked (no drafter, or no drafts)\n";
+    }
+    {
+        // The Engine keeps the snapshots in pinned host memory where a device lacks their room:
+        // the same snapshots, restores and drafted outputs as in device memory.
+        std::cout << "snapshots in pinned host memory:\n";
+        ExecutorOptions host = options;
+        host.host_snapshots  = true;
+        failures += check_batch_and_snapshot(*model, device, host);
+        failures += check_prompt_cut(*model, device, host, "host snapshots");
+        if (load.mtp) {
+            host.draft_tokens = drafts;
+            failures += check_prompt_cut(*model, device, host, "host snapshots, MTP");
+            failures += check_speculative(*model, device, host, prompts, replayed);
+        }
+    }
+    {
+        // What the sequences share where their own state does not fit, as the Engine builds it: one
+        // device pool a streamed layer, one store of the context of fewer sequences, and both. The
+        // tokens are those of their own state, three sequences decoding in turn and batched, and
+        // a restore.
+        ExecutorOptions own = options;
+        own.sequences       = 3;
+        own.kv_resident     = 2048;
+        const auto alone    = generate(*model, device, own, prompts, failures);
+        const auto check    = [&](ExecutorOptions shared, const char* what,
+                               const std::vector<std::vector<int>>& expected) {
+            std::cout << what << ":\n";
+            const auto together = generate(*model, device, shared, prompts, failures);
+            for (std::size_t i = 0; i < prompts.size(); ++i) {
+                const bool same = together[i] == expected[i];
+                std::cout << (same ? "SAME " : "FAIL ") << what << " versus own state, prompt " << i
+                          << '\n';
+                failures += same ? 0 : 1;
+            }
+            failures += check_batch_and_snapshot(*model, device, shared);
+        };
+        ExecutorOptions pool    = own;
+        pool.kv_resident_shared = true;
+        check(pool, "streamed KV, one shared pool", alone);
+        ExecutorOptions store  = own;
+        store.context_capacity = own.max_context;
+        check(store, "streamed KV, one shared context store", alone);
+        store.kv_resident_shared = true;
+        check(store, "streamed KV, one shared pool and context store", alone);
+        ExecutorOptions resident  = options;
+        resident.sequences        = 3;
+        const auto device_kv      = generate(*model, device, resident, prompts, failures);
+        resident.context_capacity = resident.max_context;
+        check(resident, "device KV, one shared context store", device_kv);
     }
     if (load.experts != ExpertResidency::Disk) {
         std::cout << "eager decode (no CUDA graphs):\n";

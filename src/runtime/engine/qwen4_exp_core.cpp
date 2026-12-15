@@ -6,10 +6,12 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/host_memory.h"
 #include "core/host_pages.h"
 #include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -498,7 +500,64 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
-    instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+    // Where the sequences' state does not fit the device or the pinned host memory beside the
+    // rest, the Engine gives up what costs a request least first:
+    // - Their snapshots go to pinned host memory (below).
+    // - One streamed-KV pool a layer that the sequences share replaces one each (ExecutorOptions::
+    //   kv_resident_shared): a pool of the same slots serves several busy sequences with fewer
+    //   blocks each.
+    // - The sequences share one store of the context of fewer of them (ExecutorOptions::
+    //   context_capacity), one sequence's max_context fewer at a time, down to one: a request
+    //   then holds the pages of its prompt, output and drafts while it runs, and waits in the
+    //   queue while they are not free.
+    // The last two build the executor again, on one device. Where it all fits, nothing changes.
+    // The context is not shared with an automatic concurrency, which already picks the sequences
+    // that fit, nor with drafts the Engine chose itself (no --spec), which it first drops where
+    // they do not fit (Engine::Impl::construct).
+    const bool may_share = executor.sequences > 1 && device.size() == 1 &&
+                           (executor.kv_resident != 0 || executor.kv_resident_when_short);
+    const auto share_pool = [&](const char* why) {
+        if (!may_share || executor.kv_resident_shared) { return false; }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "%s: the sequences' own streamed-KV pools do not fit the device (%s); "
+                           "loading again with one pool a layer that they share",
+                           family.c_str(), why);
+        instance->executor.reset();
+        device.synchronize();
+        executor.kv_resident_shared = true;
+        return true;
+    };
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
+                          device.size() == 1 && !chosen_drafts;
+    const std::uint32_t context_positions =
+        (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
+    std::uint32_t pooled = executor.sequences;
+    std::string pooled_why;
+    const auto pool_fewer = [&](const char* why) {
+        if (!may_pool || pooled <= 1) { return false; }
+        if (pooled_why.empty()) { pooled_why = why; }
+        instance->executor.reset();
+        device.synchronize();
+        --pooled;
+        executor.context_capacity = pooled * context_positions;
+        return true;
+    };
+    const auto build_executor = [&] {
+        for (;;) {
+            try {
+                instance->executor =
+                    std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+                return;
+            } catch (const DeviceMemoryExhausted& error) {
+                if (!share_pool(error.what()) && !pool_fewer(error.what())) { throw; }
+            } catch (const HostMemoryExhausted& error) {
+                if (!pool_fewer(error.what())) { throw; }
+            }
+        }
+    };
+    build_executor();
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.
@@ -528,36 +587,80 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // (structured output) keeps.
     const bool holds = options.context_cache.enabled || options.structured_output;
     const std::uint64_t kept = holds ? 2 : 1;
-    std::uint64_t snapshot_bytes = 0;
+    std::uint64_t snapshot_bytes      = 0;
+    std::uint64_t host_snapshot_bytes = 0;
     {
         // The first request would otherwise load every kernel it reaches, and requests would take
         // device memory for them and for the CUDA Graphs the warm-up captures.
         StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
         instance->executor->warm_up();
-        // The snapshots are sized now, beside the sequences' other state; a concurrency whose
-        // snapshots a device lacks the memory for stops here by name. On an RTX 5090, A3B's
-        // UD-IQ4_XS at 64 sequences of 2,048 positions had run out of memory in them (124 MiB a
-        // sequence) without saying why.
-        const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
-        const std::vector<std::uint64_t> room     = rank_free_bytes(device);
-        for (std::size_t r = 0; r < snapshot.size(); ++r) {
+        // The snapshots are sized now, beside the sequences' other state. Where a device lacks
+        // the room for them, they take pinned host memory instead: a snapshot or restore then
+        // crosses the bus (a few milliseconds) and decode is unchanged. On an RTX 3090, A3B's
+        // UD-IQ4_XS at four sequences of 262,144 positions with Vision in overlay needed 493 MiB
+        // for them beside 56 MiB free. Where the host lacks the memory too, the sequences share
+        // streamed pools or context (share_pool, pool_fewer), and a concurrency whose snapshots
+        // still do not fit stops here by name. On an RTX 5090, A3B's UD-IQ4_XS at 64 sequences of
+        // 2,048 positions had run out of memory in them (124 MiB a sequence) without saying why.
+        std::uint64_t all_ranks = 0;
+        for (;;) {
+            const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
+            const std::vector<std::uint64_t> room     = rank_free_bytes(device);
+            std::optional<std::size_t> short_rank;
+            all_ranks = 0;
+            for (std::size_t r = 0; r < snapshot.size(); ++r) {
+                const std::uint64_t need = kept * executor.sequences * snapshot[r];
+                all_ranks += need;
+                if (!short_rank && need > room.at(r)) { short_rank = r; }
+            }
+            if (!short_rank) { break; }
+            const std::size_t r      = *short_rank;
             const std::uint64_t need = kept * executor.sequences * snapshot[r];
-            snapshot_bytes += need;
-            if (need <= room.at(r)) { continue; }
+            char what[512];
+            std::snprintf(what, sizeof(what),
+                          "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
+                          "%llu MiB free beside their state",
+                          family.c_str(), executor.sequences,
+                          static_cast<unsigned long long>(need >> 20U), r,
+                          static_cast<unsigned long long>(room.at(r) >> 20U));
+            std::optional<std::uint64_t> host = available_host_memory_bytes();
+            if (const auto pinnable = pinnable_host_memory_bytes(device)) {
+                host = host ? std::min(*host, *pinnable) : *pinnable;
+            }
+            if (!host || *host >= all_ranks + kGrowthMargin) {
+                instance->executor->keep_snapshots_in_host();
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "%s; they stay in pinned host memory (%llu MiB)", what,
+                                   static_cast<unsigned long long>(all_ranks >> 20U));
+                break;
+            }
+            if ((instance->executor->memory().streamed_kv && share_pool(what)) ||
+                pool_fewer(what)) {
+                build_executor();
+                instance->executor->warm_up();
+                continue;
+            }
             // Fewer sequences also give back their own state.
             const std::uint64_t own  = instance->executor->sequence_bytes().at(r);
             const std::uint64_t each = own + kept * snapshot[r];
             const std::uint64_t fit  = (room.at(r) + executor.sequences * own) / each;
-            char what[512];
-            std::snprintf(what, sizeof(what),
-                          "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
-                          "%llu MiB free beside their state; about %llu sequences fit: lower "
-                          "--max-concurrency or --max-context",
-                          family.c_str(), executor.sequences,
-                          static_cast<unsigned long long>(need >> 20U), r,
-                          static_cast<unsigned long long>(room.at(r) >> 20U),
+            const std::size_t length = std::strlen(what);
+            std::snprintf(what + length, sizeof(what) - length,
+                          ", and the host lacks %llu MiB of pinned memory for them; about %llu "
+                          "sequences fit: lower --max-concurrency or --max-context",
+                          static_cast<unsigned long long>(all_ranks >> 20U),
                           static_cast<unsigned long long>(fit));
             throw std::runtime_error(what);
+        }
+        (instance->executor->options().host_snapshots ? host_snapshot_bytes : snapshot_bytes) =
+            all_ranks;
+        if (pooled < executor.sequences) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                               "%s: %u sequences of %u positions do not fit (%s); they share the "
+                               "sparse-attention KV of %u positions, and a request waits for the "
+                               "pages of its prompt and output",
+                               family.c_str(), executor.sequences, executor.max_context,
+                               pooled_why.c_str(), executor.context_capacity);
         }
         instance->snapshots.resize(executor.sequences);
         for (auto& snapshot : instance->snapshots) { instance->executor->size_snapshot(snapshot); }
@@ -615,20 +718,25 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                       double(m.span_bytes) / 1048576.0, groups);
         spans = line;
     }
-    publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
-                       "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %.0f MiB, "
-                       "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
-                       family.c_str(), model->stages().stages(),
-                       instance->executor->options().prefill_chunk,
-                       options.peer_prefill_span_chunks,
-                       spans.c_str(), mlp_place.c_str(),
-                       table_place.c_str(),
-                       double(instance->executor->memory().state_bytes) / 1048576.0,
-                       double(snapshot_bytes) / 1048576.0,
-                       double(instance->executor->memory().workspace_bytes) / 1048576.0,
-                       double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
-                       double(instance->executor->graph_bytes()) / 1048576.0);
+    char snapshot_place[96];
+    if (host_snapshot_bytes != 0) {
+        std::snprintf(snapshot_place, sizeof(snapshot_place), "%.0f MiB in pinned host memory",
+                      double(host_snapshot_bytes) / 1048576.0);
+    } else {
+        std::snprintf(snapshot_place, sizeof(snapshot_place), "%.0f MiB",
+                      double(snapshot_bytes) / 1048576.0);
+    }
+    publish_diagnostic(
+        options.diagnostic_observer, DiagnosticLevel::Info,
+        "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
+        "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %s, "
+        "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
+        family.c_str(), model->stages().stages(), instance->executor->options().prefill_chunk,
+        options.peer_prefill_span_chunks, spans.c_str(), mlp_place.c_str(), table_place.c_str(),
+        double(instance->executor->memory().state_bytes) / 1048576.0, snapshot_place,
+        double(instance->executor->memory().workspace_bytes) / 1048576.0,
+        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
+        double(instance->executor->graph_bytes()) / 1048576.0);
     if (model->vision_overlay()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -693,9 +801,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
-                           "of its blocks on the device (%u positions a layer)",
+                           "of its blocks on the device (%u positions a layer%s)",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
-                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions);
+                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions,
+                           memory.kv_pool_shared ? ", shared by the sequences" : "");
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =
@@ -1847,6 +1956,9 @@ struct Qwen4ExpCore::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        if (instance.executor->shared_context()) {
+            hold_context(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         if (!restore_stored(s, tokens, media)) { return false; }
         Slot& slot = slots[s];
         forget(slot);
@@ -1856,11 +1968,67 @@ struct Qwen4ExpCore::Impl {
         return true;
     }
 
-    // Sequence `s` holds nothing.
+    // Sequence `s` holds nothing, nor context pages of a shared store.
     void clear_session(std::uint32_t s) {
-        instance.executor->reset(s);
+        instance.executor->release_context(s);
         if (store.enabled()) { lineages[s] = {}; }
         forget(slots[s]);
+    }
+
+    // The positions of a shared context store the request holds while it
+    // runs: its prompt, its output and a speculative round past them (a read's branches, up to
+    // max_context).
+    [[nodiscard]] std::uint32_t context_grant(const Request& r) const {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        if (r.branches || prompt_n >= max_context) { return max_context; }
+        const std::uint64_t output = effective_output_capacity(
+            r.options.execution.requested_output_tokens, max_context, prompt_n);
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            max_context, std::uint64_t(prompt_n) + output + verify_drafts + 2));
+    }
+
+    [[nodiscard]] static std::uint32_t context_pages_of(std::uint32_t tokens) {
+        return (tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    }
+
+    // Whether sequence `s` can hold the request's pages with the free ones and those the idle
+    // sequences would give back (hold_context). Always true without a shared store.
+    [[nodiscard]] bool context_fits(const Request& r, std::uint32_t s) const {
+        const auto& executor = *instance.executor;
+        if (!executor.shared_context()) { return true; }
+        std::vector<std::uint32_t> idle;
+        for (std::uint32_t t = 0; t < slots.size(); ++t) {
+            if (t == s || !slots[t].request) { idle.push_back(t); }
+        }
+        // With no request running every page comes back, and the store holds one max_context.
+        return idle.size() == slots.size() ||
+               context_pages_of(context_grant(r)) <= executor.attainable_pages(idle);
+    }
+
+    // Gives sequence `s` the pages of its first `tokens` positions in the shared context store,
+    // taking them from idle sequences, the least recently used first: what each holds goes to the
+    // prefix store before its pages do.
+    void hold_context(std::uint32_t s, std::uint32_t tokens) {
+        auto& executor = *instance.executor;
+        while (!executor.reserve_context(s, tokens)) {
+            std::optional<std::uint32_t> victim;
+            for (std::uint32_t t = 0; t < slots.size(); ++t) {
+                if (t == s || slots[t].request || executor.held_pages(t) == 0) { continue; }
+                if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
+            }
+            if (!victim) {
+                throw RequestError(RequestErrorKind::Overloaded,
+                                   "the shared context store has no free pages");
+            }
+            if (reuse_prefixes) { retire(*victim); }
+            clear_session(*victim);
+        }
+    }
+
+    // After a restore during request `r`: a rewind into pages it shared on a full store may have
+    // given some up, which it holds again before its next pass.
+    void refill(const Request& r) {
+        if (instance.executor->shared_context()) { hold_context(r.slot, context_grant(r)); }
     }
 
     // Moves queued requests into free sequences, oldest first: each into the free sequence whose
@@ -1888,6 +2056,12 @@ struct Qwen4ExpCore::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                // With a shared context store the oldest request waits for its pages, which the
+                // running requests give back as they finish, until its deadline.
+                if (!context_fits(*pending.front(), *best) &&
+                    Clock::now() <= pending.front()->deadline) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1930,6 +2104,7 @@ struct Qwen4ExpCore::Impl {
                                "prepared prompt exceeds Engine max_context");
         }
         r.admitted = Clock::now();
+        if (executor.shared_context()) { hold_context(s, context_grant(r)); }
         // Resume from the sequence's live state when the prompt continues it, else from the
         // snapshot at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
@@ -1987,6 +2162,7 @@ struct Qwen4ExpCore::Impl {
             // The snapshot's prefix is about to be overwritten.
             forget(slot);
         }
+        refill(r);
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
         slot.request     = request;
@@ -2550,6 +2726,7 @@ struct Qwen4ExpCore::Impl {
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
                 if (restore_stored(r.slot, tokens, media)) {
+                    refill(r);
                     forget(slot);
                     slot.fed     = tokens;
                     slot.media   = media;
@@ -2870,6 +3047,7 @@ struct Qwen4ExpCore::Impl {
                 }
                 if (!shared) {
                     executor.restore(r.slot, slot.snapshot);
+                    refill(r);
                     slot.fed   = slot.anchor;
                     slot.media = slot.anchor_media;
                 }
@@ -3219,6 +3397,7 @@ struct Qwen4ExpCore::Impl {
                 throw std::logic_error("Qwen4-family core kept no state at a banned word's hold");
             }
             executor.restore(r.slot, slot.hold);
+            refill(r);
             r.position -= static_cast<std::uint32_t>(slot.fed.size() - back_to);
             slot.fed.resize(back_to);
         }
@@ -3254,6 +3433,7 @@ struct Qwen4ExpCore::Impl {
         Slot& slot    = slots[r.slot];
         if (slot.hold_tokens == 0 || slot.hold_tokens > slot.fed.size()) { return; }
         instance.executor->restore(r.slot, slot.hold);
+        refill(r);
         slot.fed.resize(slot.hold_tokens);
         slot.hold_tokens = 0;
     }
@@ -4113,6 +4293,7 @@ struct Qwen4ExpCore::Impl {
         }
         // Logits for position p predict token p + 1; the executor keeps at most 512 logit rows.
         const std::uint32_t chunk = std::min<std::uint32_t>(executor.options().prefill_chunk, 512);
+        if (executor.shared_context()) { hold_context(0, n); }
         executor.reset(0);
         if (store.enabled()) { lineages[0] = {}; }
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
@@ -4569,7 +4750,10 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     MemorySummary out;
     out.device                    = devices.front().device;
     out.max_context               = impl_->max_context;
-    out.kv_capacity               = device_kv_capacity(*impl_);
+    out.kv_capacity =
+        impl_->instance.executor->shared_context()
+            ? impl_->instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
+            : device_kv_capacity(*impl_);
     out.kv_cache                      = impl_->instance.executor->options().kv_cache;
     out.host_kv_capacity_bytes        = impl_->store.host_budget();
     out.host_cache_refused_bytes      = impl_->host_refused;
