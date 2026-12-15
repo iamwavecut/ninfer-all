@@ -160,9 +160,9 @@ ninfer-serve --config configs/looped-bonsai2.5-27b-mtp.ini
 Every expert on the GPUs, in pinned host memory, or on disk.
 
 ```bash
-hf download WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer.all \
+hf download WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all \
   Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer.all \
+hf download WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all \
   Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer --local-dir models
 
 # Every expert on one RTX PRO 6000 (96 GB), 32,768 tokens; the table's rows read from its file.
@@ -207,9 +207,9 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 Every expert on one 24 GB GPU, or in pinned host memory.
 
 ```bash
-hf download WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer.all \
+hf download WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all \
   Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer.all \
+hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
   Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
 
 # Every expert on one 24 GB GPU: 262,144 tokens of INT8 KV, the sparse-attention KV that does not
@@ -217,7 +217,7 @@ hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer.all \
 ninfer-serve --config configs/qwen4-35b-a3b.ini
 
 # One 24 GB GPU, Q8_0: the experts in pinned host memory, the most used of them cached on the GPU.
-hf download WaveCut/Qwen4-35B-A3B-Q8_0-NInfer.all \
+hf download WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-all \
   Qwen4-35B-A3B-Q8_0-ninfer-v3.ninfer --local-dir models
 ninfer-serve --config configs/qwen4-35b-a3b-host.ini
 ```
@@ -244,10 +244,10 @@ Converted from Edge0's release folders ([convert](edge0.md#convert)) and publish
 with the base model's Vision tower and without its n-gram table, and the table once for all four.
 
 ```bash
-hf download WaveCut/Edge0-ngram-table-FP8-NInfer.all Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Edge0-120B-q3k-NInfer.all Edge0-120B-q3k-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Edge0-145B-q3k-NInfer.all Edge0-145B-q3k-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Edge0-145B-NVFP4-NInfer.all Edge0-145B-NVFP4-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Edge0-ngram-table-FP8-NInfer-all Edge0-ngram-table-FP8-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Edge0-120B-q3k-NInfer-all Edge0-120B-q3k-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Edge0-145B-q3k-NInfer-all Edge0-145B-q3k-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Edge0-145B-NVFP4-NInfer-all Edge0-145B-NVFP4-ninfer-v3.ninfer --local-dir models
 
 # Every expert on one 48 GB GPU, 32,768 tokens; one request at a time drafts with the MTP block.
 ninfer-serve --config configs/edge0-120b-q3k-device.ini
@@ -261,7 +261,7 @@ ninfer-serve --config configs/edge0-145b-nvfp4-disk.ini
 
 - **Other releases.** Each release runs with any of the three files and its own artifact on the
   command line (`ninfer-serve models/<file>.ninfer --config ...`); all four share the table.
-  [WaveCut/Edge0-120B-NVFP4-NInfer.all](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer.all)
+  [WaveCut/Edge0-120B-NVFP4-NInfer-all](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-all)
   is the fourth.
 - **Memory.** Host experts pin 40.1 GB of RAM for Edge0-145B-q3k, 47.6 GB for -NVFP4, 28.6 GB for
   Edge0-120B-q3k and 34.0 GB for -NVFP4; device experts need about 36 GB of GPU memory for
@@ -306,7 +306,7 @@ The dense 31B from the same QAT release ([Gemma 4 31B](gemma4.md#gemma-4-31b)); 
 weights need a 24 GB card and run on one GPU.
 
 ```bash
-hf download WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer.all gemma-4-31B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer \
+hf download WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all gemma-4-31B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer \
   --local-dir models
 
 # One request over a 56K-token context, two drafts a round, images and video (59,392 tokens
@@ -319,7 +319,7 @@ ninfer-serve --config configs/gemma4-31b.ini
 Unsloth's UD-Q4_K_XL GGUF as one artifact ([Flint](flint.md)); 23.4 GiB of weights fit a 32 GB card.
 
 ```bash
-hf download WaveCut/Flint-UD-Q4_K_XL-NInfer.all flint-UD-Q4_K_XL-ninfer-v3.ninfer --local-dir models
+hf download WaveCut/Flint-UD-Q4_K_XL-NInfer-all flint-UD-Q4_K_XL-ninfer-v3.ninfer --local-dir models
 
 # Every expert on a 32 GB GPU: about 25.5 GiB for one 32K-token sequence.
 ninfer-serve --config configs/flint-device.ini
@@ -336,9 +336,9 @@ artifacts; the routed experts (106.7 GiB) never fit one card, so they live in pi
 stay in the file ([DeepSeek-V4.1-Flash](deepseek-v41.md)).
 
 ```bash
-hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all \
   DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 
 # One GPU and room to pin 106.7 GiB of host memory: the experts in RAM, the most used cached on the
@@ -352,7 +352,7 @@ ninfer-serve --config configs/deepseek-v4.1-flash-disk.ini
 ISTA-DASLab's expert-pruned Coder build reads the same table; its routed experts take 61.5 GiB:
 
 ```bash
-hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all \
   DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-ninfer-v3.ninfer --local-dir models
 ninfer-serve --config configs/deepseek-v4.1-flash-coder-host.ini
 ```
@@ -361,9 +361,9 @@ DeepSeek-V4.1-Flash-1214, Atomic Chat's GSQ-RCO IQ2_XXS build of the 1214 releas
 of its own; its routed experts take 123.0 GiB:
 
 ```bash
-hf download WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all \
   DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-host.ini
 # Less RAM:
@@ -374,9 +374,9 @@ The [Uncensored build](deepseek-v41.md#uncensored), OpenUncensored's edit of the
 same GGUF, reads the same table:
 
 ```bash
-hf download WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all \
   DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer.all \
+hf download WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all \
   DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer --local-dir models
 ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-host.ini
 # Less RAM:
@@ -390,7 +390,7 @@ drafter as one artifact ([Inkling 2 Mini](inkling2.md)); 15.0 GiB of weights wit
 these configs draft with.
 
 ```bash
-hf download WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer.all Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer \
+hf download WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer \
   --local-dir models
 
 # A 24 GB GPU: one request over a 64K-token context with images, drafted by DSpark; an RTX 3090
@@ -410,7 +410,7 @@ IsValorum's APEX-I MiniPlus V2.1 (12.8 GiB, IQ3 experts, its Q8_0 vision tower) 
 configs with its path on the command line, which wins over the file's `model`:
 
 ```bash
-hf download WaveCut/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-NInfer.all \
+hf download WaveCut/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-NInfer-all \
   Inkling-2-Mini-APEX-I-MiniPlus-V2.1-ninfer-v3.ninfer --local-dir models
 
 # 16 GB: every expert on the GPU, images and DSpark over an 8K-token context, 14.7 GiB planned

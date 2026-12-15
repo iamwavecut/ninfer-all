@@ -35,11 +35,11 @@ and the NInfer artifacts carry that tower. The models are under the Edge0 Commun
 licenses.
 
 NInfer artifacts of the four releases are published with the Vision tower and without the table:
-[Edge0-145B-NVFP4](https://huggingface.co/WaveCut/Edge0-145B-NVFP4-NInfer.all),
-[Edge0-145B-q3k](https://huggingface.co/WaveCut/Edge0-145B-q3k-NInfer.all),
-[Edge0-120B-NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer.all) and
-[Edge0-120B-q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer.all). The table is published
-once, as [Edge0-ngram-table-FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer.all)
+[Edge0-145B-NVFP4](https://huggingface.co/WaveCut/Edge0-145B-NVFP4-NInfer-all),
+[Edge0-145B-q3k](https://huggingface.co/WaveCut/Edge0-145B-q3k-NInfer-all),
+[Edge0-120B-NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-all) and
+[Edge0-120B-q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-all). The table is published
+once, as [Edge0-ngram-table-FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all)
 ([downloads](recipes.md#edge0-145b-and-edge0-120b)). It is the recommended table; Flash-Next's smaller
 IQ4_NL table is for machines short of disk space
 ([which table to use](qwen3-8-flash-next.md#which-table-to-use)). The commands below use their file names.

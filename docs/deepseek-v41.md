@@ -379,18 +379,18 @@ To change the number of routed experts per token, see
 [experimental MoE routing](cli.md#experimental-moe-routing).
 
 Three artifacts are published: the model, with the STQ drafter and the vision tower, as
-[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer.all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer.all),
+[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-all),
 ISTA-DASLab's Coder build with the same drafter and tower as
-[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer.all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer.all),
+[WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all),
 and the table both read as
-[WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer.all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer.all).
+[WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all).
 The [1214 release](#deepseek-v41-flash-1214), Atomic Chat's GSQ-RCO IQ2_XXS build with the
 release's drafter and vision tower, is published as
-[WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer.all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer.all),
+[WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-NInfer-all),
 its [Uncensored](#uncensored) build as
-[WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer.all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer.all),
+[WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-NInfer-all),
 and the table both read as
-[WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer.all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer.all);
+[WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all);
 each model reads only its own release's table. The commands below run it with its two paths.
 
 ```bash

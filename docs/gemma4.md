@@ -210,7 +210,7 @@ python -m tools.convert --model models/gemma4/hf --recipe gemma4_gguf --componen
 ```
 
 This conversion (14.75 GiB) is published as
-[WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer.all](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer.all).
+[WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all).
 
 ## Running
 
@@ -535,7 +535,7 @@ ninfer models/gemma-4-31B-it-heretic-i1-IQ4_XS-dflash-dspark.ninfer --prompt "..
 ```
 
 The conversion takes 87 seconds and writes one 18.9 GiB file, published as
-[WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer.all](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer.all):
+[WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all):
 the GGUF's blocks as stored and each drafter's projections as Q8_G32 rows (1.5 GiB each). A run
 loads only the drafter it names: the weights take 15.6 GiB on the GPU without one, 17.1 GiB with
 DFlash and 17.3 GiB with DSpark (its Markov tables), and the drafter's rings, features and
@@ -936,7 +936,7 @@ python -m tools.convert --model models/gemma4-31b/hf --recipe gemma4_gguf --comp
 ```
 
 The conversion takes about a minute and writes one 17.77 GiB file, published as
-[WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer.all](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer.all).
+[WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all).
 
 The longest `--max-context` that `ninfer-serve` starts with for one sequence on the 24 GB RTX 3090,
 context cache on; the first five leave 0.29 to 0.32 GiB free after startup:
