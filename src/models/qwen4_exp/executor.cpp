@@ -2257,6 +2257,12 @@ struct Executor::Impl {
                    ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens);
         });
     }
+
+    [[nodiscard]] bool nvfp4_experts() const noexcept {
+        return std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+            return !plan.dense && plan.moe.gate.format == QType::GGUF_NVFP4;
+        });
+    }
     [[nodiscard]] bool contrasts() const noexcept { return loops() && config.loop->cd_omega != 0; }
 
     // The rows of a pass's mixer products (VisitPlan::Entry::mixer_rank), the most of any pass.
@@ -12445,10 +12451,11 @@ struct Executor::Impl {
         draft_prefetch->check();
     }
 
-    // The most columns of a pass that keeps a decode step's bits in every column.
+    // The most columns of a pass that keeps a decode step's bits in every column. NVFP4 experts
+    // keep them in a wide verification of one sequence, not in every pass of several.
     [[nodiscard]] std::uint32_t exact_columns() const noexcept {
-        return wide_exact_ready ? std::uint32_t(ops::gguf::kWideVectorColumns)
-                                : std::uint32_t(kVectorTokens);
+        return wide_exact_ready && !nvfp4_experts() ? std::uint32_t(ops::gguf::kWideVectorColumns)
+                                                    : std::uint32_t(kVectorTokens);
     }
 
     void verify(std::span<const std::uint32_t> batch, std::span<const std::int32_t> tokens,
