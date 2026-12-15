@@ -380,6 +380,9 @@ public:
     [[nodiscard]] bool context_grows() const noexcept;
     // The device bytes those buffers take, by device rank (none with host_snapshots).
     [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
+    // The device memory each rank's planes and workspace would take beyond the present, with prompt
+    // calls of up to `tokens` tokens instead of ExecutorOptions::prefill_chunk.
+    [[nodiscard]] std::vector<std::uint64_t> chunk_growth_bytes(std::uint32_t tokens) const;
     // Snapshots sized from now on take pinned host memory (ExecutorOptions::host_snapshots). The
     // Engine calls it before it sizes the sequences' snapshots, where a device lacks their room.
     void keep_snapshots_in_host() noexcept;

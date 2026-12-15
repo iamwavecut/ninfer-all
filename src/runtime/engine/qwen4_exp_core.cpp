@@ -48,6 +48,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <bit>
@@ -85,6 +86,15 @@ constexpr std::uint64_t kHistorySpanMargin = 128ULL << 20;
 // has the room. The executor runs them in pieces of 1024 whose exchanges cross while the next
 // piece computes, so a chunk computes what chunks of 1024 do.
 constexpr std::uint32_t kTensorPrefillChunk = 2048;
+
+// One sequence without --prefill-chunk: the widest of these steps that leaves kWideChunkMargin,
+// for the kernels and graphs the warm-up loads and what requests still allocate. Qwen4-35B-A3B
+// UD-IQ4_XS prompts of 30,831 tokens ran at 5,175, 6,042 and 6,517 tok/s in steps of 1,024, 2,048
+// and 4,096 on an RTX 3090. Several sequences keep 1,024: a wider step would hold the decoding
+// ones back for longer. So does streamed KV, whose pools the wider step shrinks: on an RTX 4090 at
+// 262,144 positions it ran prompts of 2,109 to 65,301 tokens at 0.91-0.98 of their speed.
+constexpr std::array<std::uint32_t, 2> kWidePrefillChunks{4096, 2048};
+constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 
 std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
     return static_cast<std::uint64_t>(
@@ -578,6 +588,36 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             executor.prefill_chunk = chunk_of(kTensorPrefillChunk);
             instance->executor =
                 std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+        }
+    }
+    if (executor.sequences == 1 && options.prefill_chunk == 0 && !options.tensor_parallel &&
+        !options.context_cache.stable_prefill &&
+        options.expert_residency == ExpertResidency::Device &&
+        instance->executor->options().prefill_chunk == executor.prefill_chunk &&
+        !instance->executor->memory().streamed_kv) {
+        const std::uint32_t narrow = executor.prefill_chunk;
+        const std::uint64_t kept =
+            options.context_cache.enabled || options.structured_output ? 2 : 1;
+        const std::vector<std::uint64_t> free     = rank_free_bytes(device);
+        const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
+        for (const std::uint32_t wide : kWidePrefillChunks) {
+            if (wide <= narrow) { break; }
+            const std::vector<std::uint64_t> growth = instance->executor->chunk_growth_bytes(wide);
+            bool room                               = true;
+            for (std::size_t r = 0; r < free.size(); ++r) {
+                room = room && free[r] >= growth.at(r) + kept * snapshot.at(r) + kWideChunkMargin;
+            }
+            if (!room) { continue; }
+            instance->executor.reset();
+            device.synchronize();
+            executor.prefill_chunk = wide;
+            build_executor();
+            if (!instance->executor->memory().streamed_kv) { break; }
+            instance->executor.reset();
+            device.synchronize();
+            executor.prefill_chunk = narrow;
+            build_executor();
+            break;
         }
     }
     device.synchronize();

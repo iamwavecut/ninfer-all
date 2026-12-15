@@ -2392,6 +2392,43 @@ order. The quality does not change: on an RTX 4090 the mean NLL of the first 1,1
 enwik8 is 1.429925 (1.430436 with the earlier kernels) in windows of 8,192 tokens and 1.395699
 (1.395268) in windows of 65,536.
 
+## Prompt steps of one sequence
+
+With one sequence (`--max-concurrency 1`), every expert and the KV on one GPU and no
+`--prefill-chunk`, the Engine runs a prompt in steps of 4,096 tokens, or 2,048, where the step's
+larger activations and workspace leave 384 MiB of device memory beside the snapshots; otherwise in
+steps of 1,024. The startup line names the step. Prompt tok/s of Qwen4-35B-A3B UD-IQ4_XS with INT8
+KV by the prompt's length, and the device workspace of a step, 2026-12-15:
+
+| Step | RTX 3090: 2,953 tokens | 30,831 | 117,275 | RTX PRO 4500 (200 W): 2,953 | 30,831 | 117,275 | Workspace |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,024 | 4,963 | 5,174 | 4,946 | 8,279 | 9,179 | 8,705 | 929 MiB |
+| 2,048 | 5,490 | 6,043 | 5,804 | 8,457 | 9,538 | 9,082 | 1,104 MiB |
+| 4,096 | 5,935 | 6,518 | 6,257 | 8,681 | 9,511 | 9,136 | 1,455 MiB |
+
+On an RTX 4090 (450 W), on the CPUs of its NUMA node, a server with MTP, the context cache and
+`--max-context 131072` read prompts of 2,109, 24,457 and 65,301 tokens at these prompt tok/s, two
+runs each:
+
+| Step | 2,109 tokens | 24,457 | 65,301 |
+|---:|---:|---:|---:|
+| 1,024 | 8,909-8,983 | 10,483-10,493 | 10,573-10,590 |
+| 4,096 | 10,160-10,198 | 12,692-12,717 | 12,896-12,942 |
+
+The wider step left 438 MiB of device memory free instead of 968, and the server started in 7.7 s
+instead of 6.6. A step of another width rounds differently, as `--prefill-chunk` does, so an answer
+can take other words.
+
+Steps stay at 1,024 tokens:
+
+- for several sequences, since a wider one holds the decoding ones back for longer;
+- where the sparse-attention KV [streams](qwen3-8-flash-next.md#streamed-sparse-attention-kv) from
+  host memory, whose device pools the wider step shrinks: at `--max-context 262144` on the RTX 4090,
+  steps of 4,096 read the same prompts at 8,276-8,344, 9,864-9,890 and 9,898-9,914 tok/s against
+  8,508-8,892, 10,322-10,325 and 10,196;
+- with experts in host memory: on the RTX 3090 with 11,600 MiB of device memory, steps of 2,048 ran
+  prompts 3% faster and steps of 4,096 up to 12% slower.
+
 ## Streamed KV with tensor parallelism
 
 With Qwen4-35B-A3B on two tensor-parallel devices, the default (`--kv-resident auto`)
