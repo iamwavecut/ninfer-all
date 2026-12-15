@@ -1992,8 +1992,13 @@ struct Executor::Impl {
                         options.kv_resident_shared = true;
                         auto_positions             = kDefaultKvResidentPositions;
                     }
-                    options.prefill_chunk = std::min(
-                        options.prefill_chunk, std::max(share ? kSharedPoolChunk : 128U, minimum));
+                    // A sequence alone reads its prompts fastest in steps of 256 tokens; 128 and
+                    // 512 are slower (docs/qwen3-8-flash-next.md).
+                    const std::uint32_t chunk = share                    ? kSharedPoolChunk
+                                                : options.sequences == 1 ? 256U
+                                                                         : 128U;
+                    options.prefill_chunk =
+                        std::min(options.prefill_chunk, std::max(chunk, minimum));
                     max_logit_rows = std::min(options.prefill_chunk, kScoreRows);
                 }
             } else {
