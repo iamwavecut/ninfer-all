@@ -115,11 +115,15 @@ device, which also holds the model, serves fewer experts, so that every device's
 same time over its bus; [expert
 parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)).
 
-Vector decode and verification calls of up to eight rows automatically use mapped host
-memory when two to eight distinct devices support host mapping and every link to rank zero
-uses host staging in both directions. The exchange broadcasts the packed input and gathers
-the same 64-bit fixed-point parts for the existing reduction. Prompt chunks, peer-to-peer
-and mixed topologies, and devices without host mapping keep `StageLink`. See the
+At startup, DeepSeek-V4.1 compares mapped host memory with `StageLink` for each vector
+decode and verification width from one to eight rows. This probe runs on two to eight
+distinct devices when all support host mapping and every link to rank zero uses host staging
+in both directions. It uses CUDA Graphs or eager execution to match the run.
+
+A width uses mapped host memory only if its median transfer time is below 98% of the
+`StageLink` median. Other widths, prompt chunks, peer-to-peer and mixed topologies keep
+`StageLink`. If the probe fails, all widths keep `StageLink`. Both paths gather the same
+64-bit fixed-point parts for the existing reduction. See the
 [transport benchmark](../bench/README.md#deepseek-v41-exchange).
 
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
