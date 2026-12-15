@@ -35,13 +35,10 @@ struct ExpertStreamLayer {
     // The MTP block, whose experts may be stored wider than the text layers': with slots of their
     // own, the text layers' slots are not sized for them.
     bool own_pool = false;
-    // Re-quantize this layer's row-scaled FP8 experts as they stream in (the fallback for a card
-    // without the FP8 A8 route): `dequant_mode` a16 dequantizes them to BF16 (lossless, larger slots),
-    // int8 to Q8 group-32 (slots near the stored E4M3 size); the layer's tables hold those
-    // operands and the native kernel runs the matching route. Ignored unless the layer's experts are
-    // row-scaled FP8.
-    bool dequant = false;
-    AdaFp8Fallback dequant_mode = AdaFp8Fallback::A16;
+    // The int8 fallback of row-scaled FP8 experts: requantize each one to Q8 group-32 as it streams
+    // in, and hold that operand in the layer's tables. The a16 fallback runs the stored codes and
+    // converts nothing.
+    bool requantize = false;
     // At a wide span boundary, prefer less frequent experts over the next CLOCK victim.
     bool recycle_cold = false;
 };

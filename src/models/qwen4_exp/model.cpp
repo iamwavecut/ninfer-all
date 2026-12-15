@@ -1510,8 +1510,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw std::invalid_argument("dense Qwen4 has no routed experts: --expert-residency "
                                     "host and disk apply to MoE models");
     }
-    // Keep host FP8 codes packed. If any stage needs a fallback, use the stream
-    // to convert cache misses instead of allocating every decoded expert on the GPU.
+    // If any stage needs a fallback, host FP8 experts go through the stream, which holds the stored
+    // codes or, under int8, requantizes cache misses in their slots.
     bool stream_fp8 = false;
     if (options.experts == ExpertResidency::Host && fp8_text_experts(reader)) {
         for (std::size_t rank = 0; rank < device.size(); ++rank) {

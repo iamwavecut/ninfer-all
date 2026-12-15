@@ -571,20 +571,13 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
     return out;
 }
 
-// A layer's table for disk-resident row-scaled FP8 experts: the expert stream materializes the
-// native kernel's Weight operands here (each resident expert's codes and their row scales sit in its
-// slot), so the device table holds Weight structs rather than void* base pointers. Every entry is a
-// default Weight until the stream makes the expert resident. Under the fallback `dequant`, the stream
-// stores the re-quantized operands: BF16 (a16, the default, lossless) or Q8 group-32 (int8), so the table's
-// format is that runtime format and the native kernel runs the matching route.
-ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bool dequant,
-                                   AdaFp8Fallback fallback) {
+// A layer's table for streamed row-scaled FP8 experts: the expert stream writes the native kernel's
+// Weight operands here as experts become resident in its slots; every other entry is a default
+// Weight. `requantize` (the int8 fallback) makes them Q8 group-32 operands.
+ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bool requantize) {
     ExpertTable out;
-    // The banks' shared STORED format, checked for consistency; `out.format` is the runtime format the
-    // native kernel runs (BF16 or Q8 under the fallback), which differs from the stored one, so the
-    // comparison below must use stored_format, not out.format.
+    // The banks' shared stored format; `out.format` is the one the kernel runs.
     QType stored_format = QType::GGUF_Q8_0;
-    const QType runtime = fallback == AdaFp8Fallback::A16 ? QType::BF16 : QType::Q8_G32_FP16;
     for (const auto& location : locations) {
         if (location.format != QType::FP8_E4M3FN_ROW_BF16 || location.scale_bytes == 0) {
             throw std::invalid_argument(
@@ -592,7 +585,7 @@ ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bo
         }
         if (out.row_bytes == 0) {
             stored_format = location.format;
-            out.format    = dequant ? runtime : location.format;
+            out.format    = requantize ? QType::Q8_G32_FP16 : location.format;
             out.row_bytes = location.row_bytes;
             out.rows      = location.rows;
         } else if (location.format != stored_format || location.row_bytes != out.row_bytes ||
@@ -767,12 +760,9 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
-    // The A16 fallback for a disk-resident row-scaled FP8 bank whose FP8 A8 route is not live: the
-    // expert stream dequantizes each expert (BF16 under a16, Q8 group-32 under int8) and
-    // the located tables hold those operands, so the native kernel runs the matching route. False on
-    // the FP8 A8 route and for every other placement.
-    bool dequant_fp8 = false;
-    AdaFp8Fallback dequant_mode = AdaFp8Fallback::A16;
+    // Streamed row-scaled FP8 experts under the int8 fallback: the stream requantizes each one to Q8
+    // group-32, and the located tables hold those operands.
+    bool requantize_fp8 = false;
     // Tensor parallelism: the routed experts [expert_begin, expert_end) the rank holds, the only
     // entries of its tables that are set; the shared expert's tables hold the rank's run of it. A
     // latent MoE's rank holds the layer's groups [group_begin, group_end) and the experts they
@@ -1927,7 +1917,7 @@ struct Executor::Impl {
             options.hybrid_experts.dma_share.value_or(1.0F) < 1.0F &&
             std::any_of(layers.begin(), layers.end(), [](const LayerPlan& layer) {
                 const auto& m = layer.moe;
-                return m.dequant_fp8 ||
+                return m.requantize_fp8 ||
                        (m.native && m.native->gate.format == QType::FP8_E4M3FN_ROW_BF16);
             })) {
             throw std::invalid_argument(
@@ -2849,24 +2839,23 @@ struct Executor::Impl {
         if (lw.moe.gate.empty() && !lw.moe.located_gate.empty() &&
             lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
-            // The fallback: with the FP8 A8 route not live, the stream dequantizes each expert (BF16
-            // under the default --ada-fp8-fallback a16, Q8 group-32 under int8) and the located tables
-            // hold those operands; the native kernel runs the matching route.
-            const auto& d = device.rank(rank);
-            const bool dequant = ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
-                !(model.options().ada_fp8 && d.compute_capability() == ops::kSm89ComputeCapability);
-            const auto mode = model.options().ada_fp8_fallback;
-            plan.moe.gate = make_located_fp8_table(lw.moe.located_gate, dequant, mode);
-            plan.moe.up   = make_located_fp8_table(lw.moe.located_up, dequant, mode);
-            plan.moe.down = make_located_fp8_table(lw.moe.located_down, dequant, mode);
-            plan.moe.dequant_fp8 = dequant;
-            plan.moe.dequant_mode = mode;
+            // Where the FP8 A8 route is not live, a16 runs the stored codes on the A16 route, as the
+            // device banks do (make_native_table), and int8 runs the stream's Q8 operands.
+            const auto& d       = device.rank(rank);
+            const bool fallback = ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
+                                  !(model.options().ada_fp8 &&
+                                    d.compute_capability() == ops::kSm89ComputeCapability);
+            const bool requantize =
+                fallback && model.options().ada_fp8_fallback == AdaFp8Fallback::Int8;
+            plan.moe.gate           = make_located_fp8_table(lw.moe.located_gate, requantize);
+            plan.moe.up             = make_located_fp8_table(lw.moe.located_up, requantize);
+            plan.moe.down           = make_located_fp8_table(lw.moe.located_down, requantize);
+            plan.moe.requantize_fp8 = requantize;
             NativeMoePlan native;
-            const QType routed = !dequant ? QType::FP8_E4M3FN_ROW_BF16
-                              : mode == AdaFp8Fallback::A16 ? QType::BF16 : QType::Q8_G32_FP16;
-            native.gate.format = routed;
-            native.up.format   = routed;
-            native.down.format = routed;
+            for (NativeExpertTable* bank : {&native.gate, &native.up, &native.down}) {
+                bank->format   = plan.moe.gate.format;
+                bank->e4m3_a16 = fallback && !requantize;
+            }
             native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1), shared_width, h, device.rank(rank).stream);
             native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1), shared_width, h, device.rank(rank).stream);
             native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h, shared_width, device.rank(rank).stream);
@@ -4615,8 +4604,7 @@ struct Executor::Impl {
                                     plan->moe.down.table_p()},
                     .widest_call  = i >= text_experts() ? widest_draft : widest_call,
                     .own_pool     = i >= text_experts(),
-                    .dequant      = plan->moe.dequant_fp8,
-                    .dequant_mode = plan->moe.dequant_mode,
+                    .requantize   = plan->moe.requantize_fp8,
                     .recycle_cold = recycle_cold && i < text_experts()});
             }
             stream = std::make_unique<ExpertStream>(
@@ -7134,14 +7122,17 @@ struct Executor::Impl {
         // tables; the shared expert stays device-resident through the native path.
         // With FP8 text experts the MTP block runs from its device banks.
         if (stream && layer < text_experts() &&
-            (m.gate.format == QType::FP8_E4M3FN_ROW_BF16 || m.dequant_fp8)) {
+            (m.gate.format == QType::FP8_E4M3FN_ROW_BF16 || m.requantize_fp8)) {
             prepare_stream_experts(layer, ids, t, index, s);
             Tensor y(rank.y, DType::FP32, {h, t});
             auto scope = ws.scope();
             const ops::NativeMoeWeights banks{
-                {m.gate.format, static_cast<const Weight*>(m.gate.table_p()), false},
-                {m.up.format, static_cast<const Weight*>(m.up.table_p()), false},
-                {m.down.format, static_cast<const Weight*>(m.down.table_p()), false},
+                {m.gate.format, static_cast<const Weight*>(m.gate.table_p()), false,
+                 m.native->gate.e4m3_a16},
+                {m.up.format, static_cast<const Weight*>(m.up.table_p()), false,
+                 m.native->up.e4m3_a16},
+                {m.down.format, static_cast<const Weight*>(m.down.table_p()), false,
+                 m.native->down.e4m3_a16},
                 m.native->shared_gate.view(), m.native->shared_up.view(),
                 m.native->shared_down.view(), m.native->experts};
             ops::moe_experts_native(mixed, ids, weights, with_shared, banks, nullptr, ws, y, s);

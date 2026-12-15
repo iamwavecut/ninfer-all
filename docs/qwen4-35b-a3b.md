@@ -409,9 +409,9 @@ Row-scaled E4M3 experts also support host and disk placement. With `--ada-fp8` o
 a supported GPU, the cache holds the stored codes and BF16 row scales. Leave
 `--expert-dma-share` unset or set it to 1. The GPU computes all FP8 products.
 Blackwell runs the native route without the flag. On cards without the A8 route,
-`--ada-fp8-fallback a16` (the default) expands the rows to BF16. The optional
-`int8` fallback requantizes the rows and can change the output. Both fallbacks
-convert on cache misses. Each slot holds the stored and converted rows. Host
+`--ada-fp8-fallback a16` (the default) runs the stored codes with BF16
+activations. The optional `int8` fallback requantizes each expert on a cache miss
+and can change the output; its slots hold the stored and converted rows. Host
 placement pins the stored rows up to the host limit and reads the rest from disk.
 The MTP experts stay on the GPU with streamed FP8 text experts.
 
