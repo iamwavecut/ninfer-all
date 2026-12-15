@@ -498,7 +498,32 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
-    instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+    // Where every sequence's own streamed-KV pool does not fit the device beside the rest (its
+    // construction or, below, the snapshots run out of device memory), one pool a layer that the
+    // sequences share does: the executor is built again with it (ExecutorOptions::
+    // kv_resident_shared). Where their own pools fit, nothing changes, since a shared pool of the
+    // same slots serves several busy sequences with fewer blocks each. On one device only.
+    const bool may_share = executor.sequences > 1 && !executor.kv_resident_shared &&
+                           device.size() == 1 &&
+                           (executor.kv_resident != 0 || executor.kv_resident_when_short);
+    const auto share_pool = [&](const char* why) {
+        instance->executor.reset();
+        device.synchronize();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "%s: the sequences' own streamed-KV pools do not fit the device (%s); "
+                           "loading again with one pool a layer that they share",
+                           family.c_str(), why);
+        executor.kv_resident_shared = true;
+        instance->executor =
+            std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+    };
+    try {
+        instance->executor =
+            std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
+    } catch (const DeviceMemoryExhausted& error) {
+        if (!may_share) { throw; }
+        share_pool(error.what());
+    }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.
@@ -537,25 +562,43 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // The snapshots are sized now, beside the sequences' other state; a concurrency whose
         // snapshots a device lacks the memory for stops here by name. On an RTX 5090, A3B's
         // UD-IQ4_XS at 64 sequences of 2,048 positions had run out of memory in them (124 MiB a
-        // sequence) without saying why.
-        const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
-        const std::vector<std::uint64_t> room     = rank_free_bytes(device);
-        for (std::size_t r = 0; r < snapshot.size(); ++r) {
+        // sequence) without saying why. With streamed KV, the sequences first share one pool a
+        // layer (share_pool): on an RTX 3090, A3B's UD-IQ4_XS at three sequences of 262,144
+        // positions with Vision in overlay and --kv-resident 32768 left 116 MiB for 370 MiB of
+        // snapshots beside their own pools.
+        for (;;) {
+            const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
+            const std::vector<std::uint64_t> room     = rank_free_bytes(device);
+            std::optional<std::size_t> short_rank;
+            snapshot_bytes = 0;
+            for (std::size_t r = 0; r < snapshot.size(); ++r) {
+                const std::uint64_t need = kept * executor.sequences * snapshot[r];
+                snapshot_bytes += need;
+                if (!short_rank && need > room.at(r)) { short_rank = r; }
+            }
+            if (!short_rank) { break; }
+            const std::size_t r      = *short_rank;
             const std::uint64_t need = kept * executor.sequences * snapshot[r];
-            snapshot_bytes += need;
-            if (need <= room.at(r)) { continue; }
+            char what[512];
+            std::snprintf(what, sizeof(what),
+                          "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
+                          "%llu MiB free beside their state",
+                          family.c_str(), executor.sequences,
+                          static_cast<unsigned long long>(need >> 20U), r,
+                          static_cast<unsigned long long>(room.at(r) >> 20U));
+            if (may_share && !executor.kv_resident_shared &&
+                instance->executor->memory().streamed_kv) {
+                share_pool(what);
+                instance->executor->warm_up();
+                continue;
+            }
             // Fewer sequences also give back their own state.
             const std::uint64_t own  = instance->executor->sequence_bytes().at(r);
             const std::uint64_t each = own + kept * snapshot[r];
             const std::uint64_t fit  = (room.at(r) + executor.sequences * own) / each;
-            char what[512];
-            std::snprintf(what, sizeof(what),
-                          "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
-                          "%llu MiB free beside their state; about %llu sequences fit: lower "
-                          "--max-concurrency or --max-context",
-                          family.c_str(), executor.sequences,
-                          static_cast<unsigned long long>(need >> 20U), r,
-                          static_cast<unsigned long long>(room.at(r) >> 20U),
+            const std::size_t length = std::strlen(what);
+            std::snprintf(what + length, sizeof(what) - length,
+                          "; about %llu sequences fit: lower --max-concurrency or --max-context",
                           static_cast<unsigned long long>(fit));
             throw std::runtime_error(what);
         }
@@ -693,9 +736,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
-                           "of its blocks on the device (%u positions a layer)",
+                           "of its blocks on the device (%u positions a layer%s)",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
-                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions);
+                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions,
+                           memory.kv_pool_shared ? ", shared by the sequences" : "");
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

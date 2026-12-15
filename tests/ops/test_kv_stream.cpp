@@ -1,6 +1,6 @@
 // A streamed sparse-attention layer (kv_stream.h) against the same layer kept resident: one
 // sequence's K and V go through kv_cache_append into a resident identity-layout cache and into the
-// streamed layer's reverse-mapped host copy; before every narrow call's attention kv_stream_resolve makes the
+// streamed layer's host copy, scattered through a page table,; before every narrow call's attention kv_stream_resolve makes the
 // call's blocks resident in a small device pool, and sparse_softmax_attention over the pool must
 // give the resident attention's output bit for bit, since only the addresses differ. After every
 // call the map must be consistent (each slot names the block whose table entry names it) and every
@@ -83,30 +83,59 @@ struct Layer {
     std::vector<PlaneSpec> specs;
     std::vector<std::unique_ptr<GuardedDeviceBuffer>> resident, pool;
     std::vector<std::unique_ptr<PinnedHostBuffer>> host;
-    DeviceBuffer identity, reverse, map_memory;
+    // The host copy goes through a page table that reverses its pages after an unused first one
+    // (`host_pages`), as a shared context store's would scatter them.
+    DeviceBuffer identity, host_table_memory, map_memory, table_memory;
+    // The pool's planes: this layer's own, or with a shared pool the first owner's.
+    std::vector<void*> pool_data;
+    std::vector<std::int32_t> host_table;
+    int host_pages = 0;
     ops::KvStreamMap map;
     PagedKVLayerView resident_view{}, host_view{}, pool_view{};
 
-    Layer(KvCacheStorage s, int length, int pool_slots, int kv_heads = 2, int group = 12)
+    // With `owners` > 1 the layers share one pool: the first (`first` null) holds it and every
+    // other names it as `first`, with its own owner index.
+    Layer(KvCacheStorage s, int length, int pool_slots, int kv_heads = 2, int group = 12,
+          int owners = 1, int owner = 0, Layer* first = nullptr)
         : storage(s), heads(kv_heads), query_heads(kv_heads * group), pages((length + kPage - 1) / kPage), slots(pool_slots),
           blocks(pages * (kPage / kBlock)), specs(plane_specs(s)) {
         for (const PlaneSpec& plane : specs) {
             const std::size_t page_bytes = row_bytes(plane) * kPage * heads;
             resident.push_back(std::make_unique<GuardedDeviceBuffer>(page_bytes * pages));
             resident.back()->fill(0);
-            host.push_back(std::make_unique<PinnedHostBuffer>(page_bytes * pages));
-            std::memset(host.back()->data(), 0, page_bytes * pages);
-            pool.push_back(
-                std::make_unique<GuardedDeviceBuffer>(row_bytes(plane) * kBlock * heads * slots));
-            pool.back()->fill(0);
+            host.push_back(std::make_unique<PinnedHostBuffer>(page_bytes * (pages + 1)));
+            std::memset(host.back()->data(), 0, page_bytes * (pages + 1));
+            if (first == nullptr) {
+                pool.push_back(std::make_unique<GuardedDeviceBuffer>(row_bytes(plane) * kBlock *
+                                                                     heads * slots));
+                pool.back()->fill(0);
+                pool_data.push_back(pool.back()->data());
+            } else {
+                pool_data.push_back(first->pool_data[pool_data.size()]);
+            }
         }
         std::vector<std::int32_t> table(static_cast<std::size_t>(pages));
         std::iota(table.begin(), table.end(), 0);
-        identity = to_device(table);
-        std::iota(table.rbegin(), table.rend(), 0);
-        reverse = to_device(table);
-        map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
-        map        = ops::kv_stream_map(map_memory.p, blocks, slots);
+        identity   = to_device(table);
+        host_pages = pages + 1;
+        host_table.resize(static_cast<std::size_t>(pages));
+        for (int page = 0; page < pages; ++page) { host_table[std::size_t(page)] = pages - page; }
+        host_table_memory = to_device(host_table);
+        if (owners == 1) {
+            map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
+            map        = ops::kv_stream_map(map_memory.p, blocks, slots);
+        } else {
+            ops::KvStreamMap shared;
+            if (first == nullptr) {
+                map_memory = DeviceBuffer(ops::kv_stream_shared_bytes(blocks, slots, owners));
+                shared     = ops::kv_stream_shared_map(map_memory.p, blocks, slots, owners);
+                ops::kv_stream_reset_shared(shared, nullptr);
+            } else {
+                shared = first->map;
+            }
+            table_memory = DeviceBuffer(ops::kv_stream_table_bytes(blocks));
+            map          = ops::kv_stream_owner_map(shared, table_memory.p, owner);
+        }
         ops::kv_stream_reset(map, nullptr);
         const auto view = [&](auto data_of, std::int32_t page_tokens, std::int32_t count,
                               Tensor table_tensor) {
@@ -132,9 +161,9 @@ struct Layer {
         const Tensor identity_table(identity.p, DType::I32, {pages});
         resident_view = view([&](std::size_t i) { return resident[i]->data(); }, kPage, pages,
                              identity_table);
-        host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, pages,
-                             Tensor(reverse.p, DType::I32, {pages}));
-        pool_view     = view([&](std::size_t i) { return pool[i]->data(); }, kBlock, slots,
+        host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, host_pages,
+                             Tensor(host_table_memory.p, DType::I32, {pages}));
+        pool_view     = view([&](std::size_t i) { return pool_data[i]; }, kBlock, slots,
                              Tensor(map.table, DType::I32, {blocks}));
     }
 
@@ -145,12 +174,14 @@ struct Layer {
         const auto slot_block = from_device<std::int32_t>(map.slot_block, std::size_t(slots));
         std::vector<std::vector<std::uint8_t>> slots_bytes;
         for (std::size_t i = 0; i < specs.size(); ++i) {
-            slots_bytes.push_back(from_device<std::uint8_t>(pool[i]->data(), pool[i]->bytes()));
+            slots_bytes.push_back(from_device<std::uint8_t>(
+                pool_data[i], row_bytes(specs[i]) * kBlock * heads * slots));
         }
+        const int base = map.owner * blocks;
         for (int b = 0; b < blocks; ++b) {
             const int slot = table[std::size_t(b)];
             if (slot == -1) { continue; }
-            if (slot < 0 || slot >= slots || slot_block[std::size_t(slot)] != b) {
+            if (slot < 0 || slot >= slots || slot_block[std::size_t(slot)] != base + b) {
                 std::cerr << label << ": block " << b << " maps to slot " << slot
                           << " which does not name it\n";
                 return 1;
@@ -160,7 +191,8 @@ struct Layer {
                 const auto* h         = static_cast<const std::uint8_t*>(host[i]->data());
                 for (int head = 0; head < heads; ++head) {
                     const std::size_t source =
-                        ((std::size_t(pages - 1 - b / 16) * heads + head) * kPage + (b % 16) * kBlock) * row;
+                        ((std::size_t(host_table[std::size_t(b / 16)]) * heads + head) * kPage +
+                         (b % 16) * kBlock) * row;
                     const std::size_t target = (std::size_t(slot) * heads + head) * kBlock * row;
                     if (std::memcmp(h + source, slots_bytes[i].data() + target, kBlock * row) != 0) {
                         std::cerr << label << ": resident block " << b << " (slot " << slot
@@ -171,8 +203,10 @@ struct Layer {
             }
         }
         for (int slot = 0; slot < slots; ++slot) {
-            const int b = slot_block[std::size_t(slot)];
-            if (b >= 0 && table[std::size_t(b)] != slot) {
+            const int named = slot_block[std::size_t(slot)];
+            if (named < 0 || named / blocks != map.owner) { continue; }
+            const int b = named - base;
+            if (table[std::size_t(b)] != slot) {
                 std::cerr << label << ": slot " << slot << " names block " << b
                           << " whose table entry is " << table[std::size_t(b)] << '\n';
                 return 1;
@@ -464,7 +498,7 @@ int run_selective_stage(KvCacheStorage storage, std::uint32_t seed, int tokens) 
             const auto* host = static_cast<const std::uint8_t*>(layer.host[i]->data());
             for (int page = 0; page < layer.pages; ++page) {
                 const std::size_t base = std::size_t(page) * page_bytes;
-                const auto source = std::size_t(layer.pages - 1 - page) * page_bytes;
+                const auto source = std::size_t(layer.host_table[std::size_t(page)]) * page_bytes;
                 const bool equal = expected.count(page) != 0
                     ? std::memcmp(staged.data() + base, host + source, page_bytes) == 0
                     : std::all_of(staged.begin() + base, staged.begin() + base + page_bytes,
@@ -481,6 +515,93 @@ int run_selective_stage(KvCacheStorage storage, std::uint32_t seed, int tokens) 
     CUDA_CHECK(cudaStreamDestroy(stream));
     std::cout << "selective staging " << storage_name(storage) << ": "
               << (failures == 0 ? "ok" : "FAILED") << '\n';
+    return failures;
+}
+
+// Several sequences share one pool (a shared map, one table each): their narrow calls interleave
+// on one stream, each against its own resident twin, so a call often takes the slots another
+// sequence's blocks held. Midway one owner is reset, as a new request would: its blocks leave the
+// pool, the others' stay consistent, and it carries on from an empty table.
+int run_shared(KvCacheStorage storage, std::uint32_t seed, int owners, int slots,
+               const std::vector<int>& widths) {
+    constexpr int kLength = 16000, kPrompt = 9000, kSteps = 90;
+    std::vector<std::unique_ptr<Layer>> layers;
+    std::vector<std::unique_ptr<Sequence>> sequences;
+    for (int o = 0; o < owners; ++o) {
+        layers.push_back(std::make_unique<Layer>(storage, kLength, slots, 2, 12, owners, o,
+                                                 o == 0 ? nullptr : layers.front().get()));
+        sequences.push_back(std::make_unique<Sequence>(*layers.back(), seed + 31u * o, 64));
+    }
+    std::mt19937 random(seed ^ 0x2545f491u);
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const std::string base = std::string("kv_stream shared ") + storage_name(storage) +
+                             " owners=" + std::to_string(owners) +
+                             " slots=" + std::to_string(slots);
+    int failures = 0;
+    for (int o = 0; o < owners; ++o) {
+        // Different prompt lengths, so the owners' blocks differ in number and position.
+        const int prompt = kPrompt - 700 * o;
+        for (int done = 0; done < prompt;) {
+            const int t = std::min(64, prompt - done);
+            sequences[std::size_t(o)]->wide(t, stream);
+            done += t;
+        }
+    }
+    int calls = 0;
+    for (int step = 0; step < kSteps && failures == 0; ++step) {
+        if (step == kSteps / 2) {
+            ops::kv_stream_reset(layers.front()->map, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const auto table = from_device<std::int32_t>(layers.front()->map.table,
+                                                         std::size_t(layers.front()->blocks));
+            const auto named = from_device<std::int32_t>(layers.front()->map.slot_block,
+                                                         std::size_t(slots));
+            const bool emptied =
+                std::all_of(table.begin(), table.end(), [](int x) { return x == -1; }) &&
+                std::none_of(named.begin(), named.end(), [&](int x) {
+                    return x >= 0 && x / layers.front()->blocks == 0;
+                });
+            if (!emptied) {
+                std::cerr << base << ": the reset owner still holds blocks\n";
+                ++failures;
+            }
+            for (int o = 0; o < owners; ++o) {
+                failures += layers[std::size_t(o)]->check(base + " after a reset", stream);
+            }
+        }
+        for (int o = 0; o < owners && failures == 0; ++o) {
+            Sequence& sequence = *sequences[std::size_t(o)];
+            const int t = widths[std::size_t(random()) % widths.size()];
+            if (sequence.position() + t > kLength) { continue; }
+            sequence.append(t, stream);
+            sequence.select(t, stream);
+            sequence.streamed(t, stream);
+            ++calls;
+            const std::string label = base + " owner " + std::to_string(o) + " step " +
+                                      std::to_string(step) + " T=" + std::to_string(t);
+            failures += sequence.compare(t, label, stream);
+            sequence.advance(t > 1 ? 1 + int(random() % std::uint32_t(t)) : t);
+        }
+        if (step % 9 == 0) {
+            for (int o = 0; o < owners; ++o) {
+                failures += layers[std::size_t(o)]->check(base + " step " + std::to_string(step),
+                                                          stream);
+            }
+        }
+    }
+    for (int o = 0; o < owners; ++o) {
+        failures += layers[std::size_t(o)]->check(base + " at the end", stream);
+    }
+    const ops::KvStreamCounters counters = ops::kv_stream_counters(layers.front()->map, stream);
+    if (counters.overflow || counters.copies == 0) {
+        std::cerr << base << ": overflow=" << counters.overflow << " copies=" << counters.copies
+                  << '\n';
+        ++failures;
+    }
+    std::cout << base << ": " << calls << " calls, " << counters.lookups << " lookups, "
+              << counters.copies << " copies\n";
+    CUDA_CHECK(cudaStreamDestroy(stream));
     return failures;
 }
 
@@ -526,6 +647,13 @@ int main() {
                              4097, 24, {1, 2, 3}, true, true, false},
                             seed++, heads, group);
         }
+    }
+    // A shared pool: at one call's minimum every call takes the other owners' slots; larger, the
+    // owners' blocks live side by side.
+    for (const KvCacheStorage storage : {KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16}) {
+        failures += run_shared(storage, seed++, 3, ops::kv_stream_minimum_slots(1), {1});
+        failures += run_shared(storage, seed++, 4, ops::kv_stream_minimum_slots(4), {1, 2, 3, 4});
+        failures += run_shared(storage, seed++, 4, 3 * ops::kv_stream_minimum_slots(4), {1, 4});
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_stream\n";
     return failures == 0 ? 0 : 1;

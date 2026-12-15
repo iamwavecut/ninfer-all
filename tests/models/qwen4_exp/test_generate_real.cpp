@@ -1174,6 +1174,26 @@ int run(const char* artifact_path) {
     } else {
         std::cout << "DFlash2 speculative decoding: not checked (no drafter, or no drafts)\n";
     }
+    {
+        // Streamed KV in one device pool a layer that the sequences share, as the Engine builds it
+        // where their own pools do not fit: the same tokens as each sequence's own pool, three
+        // sequences decoding in turn and batched, and a restore.
+        std::cout << "streamed KV, one pool shared by the sequences:\n";
+        ExecutorOptions own = options;
+        own.sequences       = 3;
+        own.kv_resident     = 2048;
+        ExecutorOptions shared    = own;
+        shared.kv_resident_shared = true;
+        const auto alone  = generate(*model, device, own, prompts, failures);
+        const auto pooled = generate(*model, device, shared, prompts, failures);
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            const bool same = pooled[i] == alone[i];
+            std::cout << (same ? "SAME" : "FAIL") << " shared pool versus own pools, prompt " << i
+                      << '\n';
+            failures += same ? 0 : 1;
+        }
+        failures += check_batch_and_snapshot(*model, device, shared);
+    }
     if (load.experts != ExpertResidency::Disk) {
         std::cout << "eager decode (no CUDA graphs):\n";
         options.cuda_graphs = false;
