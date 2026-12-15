@@ -3,6 +3,7 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "ops/common/device_route.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/grouped_q5.h"
 
 #include <cuda_runtime.h>
