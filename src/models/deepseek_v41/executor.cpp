@@ -24,6 +24,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/stq/stq_linear.h"
 
@@ -2891,11 +2892,14 @@ struct Executor::Impl {
             gguf::quantize_vector_activation(grouped, group_k, pairs, nullptr, act, stream);
             const gguf::MoeTable table{static_cast<const void* const*>(p.output_groups.p),
                                        row_bytes(p.output_a), output_rank, group_k};
-            gguf::MoeOutput out;
-            out.f32         = latent;
-            const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
-            gguf::moe_vector_product(type, table, group_routing(t), groups, 1, 1, act, pairs, out,
-                                     chunk, stream);
+            if (type != gguf::GgmlType::Q5_K ||
+                !gguf::try_grouped_q5(table, groups, t, act, latent, stream)) {
+                gguf::MoeOutput out;
+                out.f32         = latent;
+                const int chunk = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;
+                gguf::moe_vector_product(type, table, group_routing(t), groups, 1, 1, act, pairs,
+                                         out, chunk, stream);
+            }
             if (scale != nullptr) {
                 kernels::unscale_columns(latent, output_rank, output_rank, pairs, scale, stream);
             }
