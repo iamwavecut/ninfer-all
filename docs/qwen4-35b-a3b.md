@@ -413,7 +413,7 @@ Blackwell runs the native route without the flag. On cards without the A8 route,
 activations. The optional `int8` fallback requantizes each expert on a cache miss
 and can change the output; its slots hold the stored and converted rows. Host
 placement pins the stored rows up to the host limit and reads the rest from disk.
-The MTP experts stay on the GPU with streamed FP8 text experts.
+The MTP experts stay on the GPU under both placements.
 
 The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight
