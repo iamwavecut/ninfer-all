@@ -224,8 +224,8 @@ ninfer-serve --config configs/qwen4-35b-a3b-host.ini
 
 - **Other releases.** The other conversions take the same files with their own artifact on the
   command line (`ninfer-serve models/<file>.ninfer --config ...`) and the same table: the first for
-  UD-IQ1_S, GSQ-RCO IQ2_S, IQ3_XXS Uncensored and IQ3_S, and for the NVFP4 builds on a 32 GB RTX 50
-  series card; the second for UD-Q4_K_M.
+  UD-IQ1_S, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_XXS Uncensored and IQ3_S, and for the NVFP4 builds on a
+  32 GB RTX 50 series card; the second for UD-Q4_K_M.
   [Published artifacts](qwen4-35b-a3b.md#published-artifacts) lists them, and the
   [measurements](qwen4-35b-a3b.md#long-contexts-with-device-experts) show an RTX 3090 decoding
   UD-IQ4_XS at 135.9 tok/s without drafts and 179.6 with MTP after a 261,666-token prompt.
