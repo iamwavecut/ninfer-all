@@ -49,6 +49,9 @@ enum class VisionResidency : std::uint8_t {
     Resident, // fixed Vision GPU allocations for the process lifetime
     Overlay,  // tower host-pinned; each image borrows device memory inside a bounded window
     Cpu,      // tower decoded to FP32 host memory and run on CPU threads; no device Vision memory
+    // Overlay where the routed experts are off the device (the tower's memory then holds experts),
+    // Resident otherwise. The Engine resolves it before it loads the model.
+    Auto,
 };
 
 // Qwen3.5 family: where the input token embedding lives. The table is only read as a gather of

@@ -93,7 +93,7 @@ int launch_configuration_tests() {
     failures += check(overridden.enable_thinking == false && !overridden.thinking_budget,
                       "--no-thinking must take the file's thinking budget away");
     failures += check(!overridden.enable_vision &&
-                          overridden.vision_residency == ninfer::VisionResidency::Resident,
+                          overridden.vision_residency == ninfer::VisionResidency::Auto,
                       "--no-vision must take the file's vision residency away");
 
     const std::string later = write("later.ini", "max-context = 16384\nspec = dflash2\n");

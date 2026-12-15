@@ -2104,8 +2104,12 @@ int main() {
         failures += check(overlay.vision_max_merged_tokens == 12288U,
                           "--vision-max-merged did not set the merged-token budget");
         const ServeOptions resident = parse({"ninfer-serve", "model.ninfer", "--vision"});
-        failures += check(resident.vision_residency == ninfer::VisionResidency::Resident,
-                          "vision residency does not default to resident");
+        failures += check(resident.vision_residency == ninfer::VisionResidency::Auto,
+                          "vision residency does not default to auto");
+        failures += check(
+            parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-residency", "resident"})
+                    .vision_residency == ninfer::VisionResidency::Resident,
+            "--vision-residency resident did not select resident residency");
         failures += check(resident.vision_max_merged_tokens == 16384U,
                           "vision merged-token budget does not default to the item maximum");
         bool overlay_without_vision_rejected = false;
