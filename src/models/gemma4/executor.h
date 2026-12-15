@@ -27,6 +27,7 @@
 #include "models/expert_profile.h"
 #include "models/gemma4/kv_format.h"
 #include "models/gemma4/model.h"
+#include "models/score_rows.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 
@@ -197,6 +198,12 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
                  std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a text prompt in one pass, each continuing the sequence from its position:
     // branch b runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at
     // most kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's

@@ -17,6 +17,7 @@
 #include "models/hy4_flash/engram.h"
 #include "models/hy4_flash/model.h"
 #include "models/qwen4_exp/ngram_table.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 
 #include <cuda_runtime.h>
@@ -105,6 +106,10 @@ public:
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions, in chunks of up
+    // to kMaxLogitRows, and hands `take` the logits of the rows from `first_row` on, in order.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     void forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                           std::span<const std::uint32_t> lengths);
     void forward_prompt_branches(std::uint32_t sequence, std::span<const std::int32_t> prompt,

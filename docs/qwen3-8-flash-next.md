@@ -1485,10 +1485,12 @@ not.
   phase that precedes them, and a span's short last chunk runs from the same pool (a 5,669-token
   prompt prefilled at 1,334 instead of 678 tokens/s on an RTX 3090 when spans came; the bank-shaped
   pool and the two phases then took a 9,297-token Q2_0 prompt from 1.12-1.18k to 1.35k tokens/s from
-  a cold expert cache). The expert phase runs a whole span's chunks in one call (16,384 tokens of
-  sixteen 1,024-token chunks under `--max-concurrency 1`) while that call's workspace takes at most a
-  quarter of the memory free when the engine starts, else eight chunks, else 6,144 tokens; each chunk
-  is routed on its own, so the matrix kernel takes 128-column tiles rather than the 32 of a
+  a cold expert cache). Streamed [FP8 experts](qwen4-35b-a3b.md#fp8-experts) run in spans too, and
+  so do the windows that [`ninfer-perplexity`](perplexity.md) scores. The expert phase runs a
+  whole span's chunks in one call (16,384 tokens of sixteen 1,024-token chunks under
+  `--max-concurrency 1`) while that call's workspace takes at most a quarter of the memory free
+  when the engine starts, else eight chunks, else 6,144 tokens; each chunk is routed on its own,
+  so the matrix kernel takes 128-column tiles rather than the 32 of a
   1,024-token chunk. A last chunk of up to 64 tokens (eight with `--expert-tail-skip`) runs alone,
   after the layer's wider calls, since it may copy experts into cache slots those calls read (with
   IQ3_S, a 31,860-token prompt's expert matrix products took 4.47 instead of 6.52 s on an RTX 3090 at

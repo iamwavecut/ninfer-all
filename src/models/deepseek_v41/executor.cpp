@@ -4201,10 +4201,13 @@ struct Executor::Impl {
     // span's residual streams, its blocks' coefficients and its index selections stay between
     // blocks in memory borrowed from an elastic expert cache (borrow_span), else in the workspace;
     // each chunk's arithmetic is forward()'s, and the logits are the span's last rows.
+    // `score` reads the logits of the span's rows instead, and every row runs its decoder blocks.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const ImageRows> images = {},
-                      std::uint32_t state_at = 0, NextPromptCall next = {}) {
-        const int n = int(tokens.size()), c = int(options.prefill_chunk);
+                      std::uint32_t state_at = 0, NextPromptCall next = {},
+                      const ScoreRows& score = {}) {
+        const int n = int(tokens.size());
+        const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
             logit_rows > std::min<std::uint32_t>(n, kMaxLogitRows)) {
             throw std::invalid_argument("deepseek_v41 forward: invalid prompt span");
@@ -4221,6 +4224,16 @@ struct Executor::Impl {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk.
                 const int half = (n / 2 + c - 1) / c * c;
+                if (score.take != nullptr) {
+                    if (half >= n) {
+                        score_chunks(sequence, tokens, score);
+                        return;
+                    }
+                    forward_span(sequence, tokens.first(std::size_t(half)), 0, {}, 0, {}, score);
+                    forward_span(sequence, tokens.subspan(std::size_t(half)), 0, {}, 0, {},
+                                 score.from(std::size_t(half)));
+                    return;
+                }
                 const auto first_images = slice_images(images, 0, std::size_t(half));
                 const auto last_images  = slice_images(images, std::size_t(half), std::size_t(n));
                 const auto last_flags   = image_flags(last_images, std::size_t(n - half));
@@ -4234,7 +4247,9 @@ struct Executor::Impl {
         }
         // The span's rows the decoder blocks run (all of them but under a prefill tail) and the
         // rows the drafter taps: those within the window before the state the caller keeps.
-        const int decoder_row = decoder_start(sequence, first, n, logit_rows, state_at);
+        const int decoder_row =
+            decoder_start(sequence, first, n, score.take != nullptr ? std::uint32_t(n) : logit_rows,
+                          state_at);
         const int tap_row     = drafter ? tap_start(first, n, state_at) : n;
         const int tapped      = n - tap_row;
         std::size_t taken = 0;
@@ -4318,8 +4333,8 @@ struct Executor::Impl {
                 mixes(p.hc_attention, hc, s.t, mix_scratch, a);
                 // The last block of a chunk before the span's logit rows: its window latents alone
                 // (unless a DSpine drafter reads its output).
-                const bool kv_only =
-                    v + 1 == visits.size() && hi <= n - int(logit_rows) && !spine_taps_last();
+                const bool kv_only = v + 1 == visits.size() && hi <= n - int(logit_rows) &&
+                                     !score.before(std::size_t(hi)) && !spine_taps_last();
                 attention(p, hc, entered, s.t, s, topk + std::size_t(lo) * index_topk,
                           candidates ? candidates + std::size_t(lo) * candidate_words : nullptr, a,
                           kv_only, &visit);
@@ -4339,18 +4354,61 @@ struct Executor::Impl {
             spine->commit(spine->lane(sequence), first + std::uint32_t(spine_row), 0,
                           std::uint32_t(n - spine_row), stream);
         }
-        if (logit_rows > 0) {
-            const int last = n - int(logit_rows);
-            Tensor x       = alloc_bf16(hidden, int(logit_rows));
-            kernels::hc_pre_norm(h + std::int64_t(last) * streams * hidden,
-                                 ffn_site.pre + std::int64_t(last) * streams, final_norm,
-                                 int(logit_rows), streams, hidden, eps,
-                                 static_cast<__nv_bfloat16*>(x.data), nullptr, stream);
-            head_logits(static_cast<const __nv_bfloat16*>(x.data), int(logit_rows), 0);
+        const auto read_head = [&](int row, int count) {
+            auto head_scope = workspace->scope();
+            Tensor x        = alloc_bf16(hidden, count);
+            kernels::hc_pre_norm(h + std::int64_t(row) * streams * hidden,
+                                 ffn_site.pre + std::int64_t(row) * streams, final_norm, count,
+                                 streams, hidden, eps, static_cast<__nv_bfloat16*>(x.data), nullptr,
+                                 stream);
+            head_logits(static_cast<const __nv_bfloat16*>(x.data), count, 0);
+        };
+        if (logit_rows > 0) { read_head(n - int(logit_rows), int(logit_rows)); }
+        for (int row = 0; row < n; row += c) {
+            const int t = std::min(c, n - row);
+            if (!score.before(std::size_t(row + t))) { continue; }
+            read_head(row, t);
+            score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
         give_back(borrowed);
         decoder_ran(sequence, first + std::uint32_t(n), decoder_row, n);
         positions[sequence] = first + std::uint32_t(n);
+    }
+
+    // Executor::score.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take) {
+        const ScoreRows rows{.take = &take, .first = first_row};
+        const std::size_t step = span_tokens != 0 ? span_tokens : tokens.size();
+        for (std::size_t at = 0; at < tokens.size(); at += step) {
+            const auto part = tokens.subspan(at, std::min(step, tokens.size() - at));
+            if (span_tokens != 0) {
+                forward_span(sequence, part, 0, {}, 0, {}, rows.from(at));
+            } else {
+                score_chunks(sequence, part, rows.from(at));
+            }
+        }
+    }
+
+    // score() in chunks of one head call's rows.
+    void score_chunks(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                      const ScoreRows& rows) {
+        models::score_chunks(tokens, std::min(options.prefill_chunk, kMaxLogitRows), rows,
+                             [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                                 // Without logits the last block keeps only its window latents, and
+                                 // a prefill tail shorter than the chunk would leave rows out, which
+                                 // scoring runs.
+                                 if (tail_rows != 0 && tail_rows < part.size()) {
+                                     logit_rows = std::uint32_t(part.size());
+                                 }
+                                 forward(sequence, part, logit_rows);
+                                 return row_logits(part.size());
+                             });
+    }
+
+    // The first `rows` logit rows.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
     // Whether prompt chunks of several sequences may share a pass (forward_pieces): not with a
@@ -5088,6 +5146,11 @@ std::string Executor::engram_description() const {
 
 std::string Executor::expert_cpu_description() const {
     return impl_->delivery ? impl_->delivery->cpu_description() : std::string();
+}
+
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    impl_->score(sequence, tokens, first_row, take);
 }
 
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }

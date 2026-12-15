@@ -230,6 +230,10 @@ quarter of the layer's equal share of the pool from these candidates. A hit make
 ineligible. A call with fewer than two route entries per expert clears the candidates.
 The policy changes which weights stay on the GPU. It does not discard any routed product.
 
+[`ninfer-perplexity`](perplexity.md) uses `frequency` at every chunk size, on every card and for
+every family member whose experts stream from disk or as FP8 rows from host memory: no decode step
+follows a scored window.
+
 See [request times and decode tradeoffs](qwen4-35b-a3b.md#disk-expert-reuse).
 
 ## Qwen4 serving on the RTX PRO 5000

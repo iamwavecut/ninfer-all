@@ -446,6 +446,10 @@ and can change the output; its slots hold the stored and converted rows. Host
 placement pins the stored rows up to the host limit and reads the rest from disk.
 The MTP experts stay on the GPU under both placements.
 
+Prompts and scored windows longer than a chunk run layer by layer in
+[spans](qwen3-8-flash-next.md#execution), so a layer's uncached experts cross the bus
+once a span. @@NUMBERS@@
+
 ### Concurrent decoding
 
 For greedy comparisons across different groups of requests, use

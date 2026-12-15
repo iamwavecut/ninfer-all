@@ -34,6 +34,7 @@
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"
+#include "models/score_rows.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "runtime/contract/vision_embedding_cache.h"
 
@@ -56,6 +57,8 @@ struct ExecutorOptions {
     // Tokens per forward call: a prompt is fed in calls of at most this many.
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
+    // The engine only scores text (EnginePurpose::CausalScoring): no decode step follows a prompt.
+    bool scoring = false;
     // The n-gram table of the PLE layer. Empty runs the model without it: the PLE injection is
     // skipped, which is what an all-zero table would give.
     std::optional<NgramTableSource> ngram;
@@ -412,6 +415,13 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const std::int32_t> next = {},
                  PromptCut cut = {}, std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. With prompt spans the tokens run
+    // prompt_step() at a time, so that experts kept off the GPU cross the bus once for a step's
+    // rows; without them, and while an expert profile is recorded (a span counts its last chunk's
+    // routes alone), in chunks of up to 512.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Whether forward_pieces() runs: prompt steps are layer-major spans.
     [[nodiscard]] bool packs_prompts() const noexcept;
     // Called on the calling thread of forward() and forward_pieces() as a layer-major span has
