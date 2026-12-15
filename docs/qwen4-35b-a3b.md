@@ -467,6 +467,15 @@ even if every request sets `cache_prompt` to `false`. A 16-slot UD-IQ4_XS server
 with INT8 KV, 2048 positions per slot and no drafter on an RTX 4090 used 987 MiB
 for snapshots with prefix reuse off and 1974 MiB with it on.
 
+When the device lacks the room for every slot's snapshots beside the slots' state, the
+engine keeps them in pinned host memory instead and logs it; the startup line then reads
+`snapshots N MiB in pinned host memory`. A snapshot or a restore then crosses the bus
+(about 62 MiB for UD-IQ4_XS with MTP, a few milliseconds), and outputs and decode speed
+are unchanged. On a 24 GB RTX 3090 with Vision in overlay and INT8 KV streamed at
+16,384 resident positions, this is what lets four slots of 262,144 positions start:
+their device snapshots would take 493 MiB beside 56 MiB free. The engine stops at
+startup only when the host lacks that memory too.
+
 ## Checks on the release
 
 On one RTX A6000 (48 GB, 300 W of 300 W, driver 595.112.07, CUDA 13.4.3, the build for

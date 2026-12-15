@@ -359,6 +359,12 @@ Consequences:
 **1.6.3 KV and indexer cache per QSA layer:** K, V: 2 heads x 256 x 2 (K,V) = 1024 values/token (2 KiB in BF16,
 24 KiB/token over 12 layers); pooled indexer keys 128 FP32 per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
 
+**Snapshots in host memory:** where a device lacks the room for the sequences' snapshots and holds beside their
+state, the Engine calls `Executor::keep_snapshots_in_host()` before it sizes them (`ExecutorOptions::host_snapshots`).
+A snapshot's buffers (`SnapshotBuffer`) are then pinned host memory; every copy to and from them takes
+`cudaMemcpyDefault`, so the prompt cut, a read's branches, restore and image saves cross the bus (about 62 MiB a
+snapshot for A3B with MTP, a few milliseconds), and `snapshot_bytes()` leaves them out of the device budget.
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):
