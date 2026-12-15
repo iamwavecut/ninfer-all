@@ -30,6 +30,7 @@
 // its span's rows, and a prompt chunk's image rows take the place of their tokens' embeddings.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
@@ -51,8 +52,8 @@
 namespace ninfer::models::inkling2 {
 
 // The device lacks the memory the options need; the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {

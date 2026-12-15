@@ -9,6 +9,7 @@
 // context-lookup verification/commit, checkpoints, and host context images.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_delivery.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
@@ -30,8 +31,8 @@
 
 namespace ninfer::models::hy4_flash {
 
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {

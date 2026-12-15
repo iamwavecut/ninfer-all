@@ -96,6 +96,32 @@ constexpr std::uint32_t kTensorPrefillChunk = 2048;
 constexpr std::array<std::uint32_t, 2> kWidePrefillChunks{4096, 2048};
 constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 
+// --vision-residency auto where one device holds every expert: the tower stays on it where the
+// weights leave room for the requests' whole context and for this much beside it at hidden 2048,
+// which the widest prompt step, the recurrent states with their snapshots, the graphs and the
+// margins take (Qwen4-35B-A3B with MTP and Vision: 2,223 MiB on an RTX 4090, and 384 of margin).
+constexpr std::uint64_t kVisionRoom = 2608ULL << 20;
+
+// Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
+// them: what a context whose KV does not stream takes on the device.
+std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const EngineOptions& options,
+                            bool mtp) {
+    std::uint64_t states = mtp ? 1 : 0;
+    for (std::uint32_t visit = 0; visit < text.visits(); ++visit) {
+        states += text.layer_types[text.visit_layer(visit)] !=
+                  models::qwen4_exp::MixerKind::GatedDeltaNet;
+    }
+    const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
+    const std::uint32_t resident = models::qwen4_exp::resident_positions(
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
+    const std::uint64_t positions =
+        resident != 0 ? std::min(resident, options.max_context) : options.max_context;
+    const std::uint64_t keys = std::uint64_t(text.indexer_head_dim) * sizeof(float) *
+                               options.max_context / text.indexer_compress_ratio;
+    return states * options.max_concurrency *
+           (positions * text.num_key_value_heads * layout.physical_bytes_per_token_head() + keys);
+}
+
 std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
@@ -187,7 +213,7 @@ bool is_qwen4_exp_artifact(const std::filesystem::path& path) {
     return models::qwen4_exp::is_qwen4_exp(*reader);
 }
 
-ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device) {
+ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& device) {
     const auto start = Clock::now();
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
@@ -424,6 +450,21 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             load.tensor_split = models::qwen4_exp::default_tensor_split(
                 reader, load, rank_free_bytes(device), rank_copy_bandwidth(device));
         }
+    }
+    // A tower that crowds the context off the device costs every prompt and round more than an
+    // item's blocks take to arrive from host memory (docs/serving.md#vision-residency).
+    if (options.enable_vision && options.vision_residency == VisionResidency::Auto) {
+        std::uint64_t free = 0;
+        {
+            RankBinding bind(device, 0);
+            free = device.free_bytes();
+        }
+        const std::uint64_t needed = models::qwen4_exp::weight_bytes(reader, load) +
+                                     context_bytes(text, options, mtp) +
+                                     kVisionRoom * text.hidden_size / 2048;
+        load.vision_overlay = needed > free;
+        options.vision_residency =
+            load.vision_overlay ? VisionResidency::Overlay : VisionResidency::Resident;
     }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer,

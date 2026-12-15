@@ -418,6 +418,12 @@ private:
 [[nodiscard]] std::vector<std::uint64_t> expert_ends(std::uint32_t experts,
                                                      std::span<const double> split);
 
+// The stored bytes a load of `options` puts on one device that holds every expert: the components
+// it names and a DSpine drafter, without what it keeps in host memory (the token embedding, a
+// streamed Vision tower).
+[[nodiscard]] std::uint64_t weight_bytes(const artifact::Reader& reader,
+                                         const LoadOptions& options);
+
 // A tensor split for ranks with `free_bytes` of device memory and `speed`: in proportion to speed,
 // except that a rank takes no more of the text layers' routed experts than it has room for once
 // rank 0 holds everything else `options` loads (the stored bytes of the components it names) and

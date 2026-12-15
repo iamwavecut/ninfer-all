@@ -1356,26 +1356,44 @@ std::vector<std::uint64_t> expert_ends(std::uint32_t experts, std::span<const do
     return split_shares(experts, unit_positions(experts, 1), split);
 }
 
+namespace {
+
+// Whether a load of `options` binds the artifact's parameter `name`.
+bool loads(const LoadOptions& options, std::string_view name) {
+    return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
+           (options.proposal && name.starts_with("proposal/")) ||
+           (options.dflash2 && name.starts_with("dflash2/")) ||
+           (options.vision && name.starts_with("vision/"));
+}
+
+// The standalone drafters' weights (--draft-model), which rank 0 or the head's rank holds.
+std::uint64_t drafter_bytes(const LoadOptions& options) {
+    if (options.dspine.empty()) { return 0; }
+    return dspine::weight_bytes(options.dspine) +
+           dspine::head_write_bytes(dspine::read_config(options.dspine));
+}
+
+} // namespace
+
+std::uint64_t weight_bytes(const artifact::Reader& reader, const LoadOptions& options) {
+    return drafter_bytes(options) + models::stored_bytes(reader, [&](std::string_view name) {
+               return loads(options, name) &&
+                      !(options.host_embedding && name == "text/token_embedding") &&
+                      !(options.vision_overlay && name.starts_with("vision/"));
+           });
+}
+
 std::vector<double> default_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed) {
     // A DSpine drafter and its head-write table also sit on rank 0.
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
-    if (!options.dspine.empty() && !rank_free.empty()) {
-        const std::uint64_t drafter =
-            dspine::weight_bytes(options.dspine) +
-            dspine::head_write_bytes(dspine::read_config(options.dspine));
-        rank_free.front() -= std::min(rank_free.front(), drafter);
+    if (!rank_free.empty()) {
+        rank_free.front() -= std::min(rank_free.front(), drafter_bytes(options));
     }
     // The MTP block's experts stay whole on rank 0 with the rest of the block.
     return models::default_expert_split(
-        reader,
-        [&](std::string_view name) {
-            return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
-                   (options.proposal && name.starts_with("proposal/")) ||
-                   (options.dflash2 && name.starts_with("dflash2/")) ||
-                   (options.vision && name.starts_with("vision/"));
-        },
+        reader, [&](std::string_view name) { return loads(options, name); },
         [](std::string_view name) {
             // What the split divides: the routed experts, or dense Qwen4's MLP rows (the mixers'
             // heads divide with them; the MLP is the bulk of a dense layer).
