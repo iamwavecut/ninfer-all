@@ -212,8 +212,8 @@ __global__ void quantize_groups(const Source* x, int columns, signed char* codes
 // The E4M3 activation counterpart of quantize_groups: one E4M3 code per value with one FP32 scale
 // per 32-value group (the group's amax over E4M3's largest finite value, 448). The scales feed the
 // grouped_e4m3 MMA's FP32 epilogue scaling exactly as the integer path's scales feed grouped_mma.
-// Only sm_89 runs it: the E4M3 MMA traps on earlier images, and the host dispatch keeps the FP8
-// bank off those builds.
+// sm_89 and 120a images run it: the E4M3 MMA traps on every other one, and the host dispatch keeps
+// the FP8 bank off those cards.
 template <typename Source, int K>
 __global__ void quantize_groups_e4m3(const Source* x, int columns, unsigned char* codes,
                                      float* scales) {

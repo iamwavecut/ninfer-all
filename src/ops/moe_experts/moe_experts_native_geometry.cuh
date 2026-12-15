@@ -222,8 +222,9 @@ void launch_grouped_a16(const void* input, const Weight* first, const Weight* se
 // feed the plain m16n8k32 e4m3 MMA, whose fragment layout is the s8 one (ops/common/mma.cuh), so
 // the weight/activation fragment loads below are grouped_mma's unchanged. The MMA accumulates in
 // FP32; the epilogue applies the per-row weight scale and the per-group activation scale in FP32,
-// exactly as grouped_mma applies its integer scales. Only sm_89 runs this: mma_fp8_e4m3 traps on
-// earlier images, and the host dispatch (moe_experts_native.cu) keeps the FP8 bank off those builds.
+// exactly as grouped_mma applies its integer scales. sm_89 and 120a images run this:
+// mma_fp8_e4m3 traps on every other one, and the host dispatch (moe_experts_native.cu) keeps the FP8
+// bank off those cards.
 template <bool Shared, bool Middle, bool Fused>
 __global__ void grouped_e4m3(const unsigned char* q, const float* scales, const Weight* first,
                              const Weight* second, RouteGroups groups, int tokens, float* output) {
@@ -485,12 +486,13 @@ void launch_bank(const Tensor& m, const Tensor& ids, const NativeExpertTable& ga
                  cudaStream_t stream, bool middle_pass) {
     const int top = ids.ne[0];
     // The FP8 E4M3 tensor-core form: row-scaled E4M3 weights x E4M3 activations, the plain m16n8k32
-    // MMA on sm_89. Its weights are not row-split integer codes, so the grouped/grouped_a16/scalar
-    // paths below (which read them through packed_four) do not apply; the E4M3 kernel reads the
-    // codes and the per-row BF16 scales directly. Only tokens >= kMmaTokens reach here with an E4M3
-    // bank (run() keeps a smaller call on the scalar path, which dequantizes the weights). An
-    // e4m3_a16 bank skips this: grouped_a16 widens its codes exactly to BF16 in the fragment load
-    // and folds the row scale in the FP32 accumulator, on every target.
+    // MMA on sm_89 or its block-scaled form on 120a. Its weights are not row-split integer codes,
+    // so the grouped/grouped_a16/scalar paths below (which read them through packed_four) do not
+    // apply; the E4M3 kernel reads the codes and the per-row BF16 scales directly. Only tokens >=
+    // kMmaTokens reach here with an E4M3 bank (run() keeps a smaller call on the scalar path, which
+    // dequantizes the weights). An e4m3_a16 bank skips this: grouped_a16 widens its codes exactly
+    // to BF16 in the fragment load and folds the row scale in the FP32 accumulator, on every
+    // target.
     if (m.ne[1] >= kMmaTokens) {
         if (!gate.e4m3_a16 && middle_pass && gate.format == QType::FP8_E4M3FN_ROW_BF16) {
             return launch_grouped_e4m3<Shared, true, true>(
