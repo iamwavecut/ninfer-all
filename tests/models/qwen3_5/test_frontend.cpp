@@ -5101,6 +5101,33 @@ int test_forced_tool_call(const Frontend& frontend) {
                       "an unfinished argument was not reported as a malformed call");
     failures += check(truncated.content.empty(),
                       "a reported malformed call left markup in content");
+
+    // A response format does not replace the call the prompt opened: the grammar takes the call's
+    // arguments and further calls, then the end of the turn.
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking  = false;
+    input.options.forced_tool_name = "TaskUpdate";
+    input.options.tool_jsons.emplace_back(kForcedToolDefinition);
+    const auto constrained = frontend.make_output_session(
+        frontend.prepare(std::move(input)), {}, {}, {},
+        ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+    const auto admitted = [&](const std::string& prefix, ninfer::TokenId next) {
+        const auto state = constrained.grammar_state()->fork();
+        try {
+            state->accept(fixture_tokenizer().encode(prefix));
+        } catch (const std::exception&) { return false; }
+        std::vector<std::uint32_t> mask((fixture_tokenizer().vocab_size() + 31) / 32);
+        state->fill_masks(mask, {});
+        return ((mask[next / 32] >> (next % 32)) & 1U) != 0;
+    };
+    const std::string body = "<parameter=taskId>\n1\n</parameter>\n</function>\n</tool_call>";
+    failures += check(admitted("<", fixture_tokenizer().encode("parameter").front()) &&
+                          !admitted("", fixture_tokenizer().encode("{").front()) &&
+                          admitted(body, frontend.default_stop_policy().token_ids.front()) &&
+                          !admitted(body, fixture_tokenizer().encode("x").front()),
+                      "a response format replaced a forced call");
     return failures;
 }
 
