@@ -306,12 +306,14 @@ std::size_t q8_scale_offset(std::int32_t rows, std::int32_t cols) {
     const std::size_t base = std::size_t(rows) * std::size_t(cols);
     return (base + 255) / 256 * 256;
 }
+
 // The int8 fallback's re-quantization: one thread per (row, group) widens the group's 32 E4M3 codes
 // (exactly, through the A16 codec's pair converter), scales them by the row's BF16 scale, and
-// re-quantizes symmetrically around zero with one FP16 scale for the group -- the RowSplit Q8 layout
-// the native kernel's Q8 route reads (record = row*groups+group, lane within the record).
+// re-quantizes symmetrically around zero with one FP16 scale for the group -- the RowSplit Q8
+// layout the native kernel's Q8 route reads (record = row*groups+group, lane within the record).
 __global__ void dequant_e4m3_row_to_q8_kernel(std::int32_t rows, std::int32_t groups,
-                                              const std::uint8_t* codes, const __nv_bfloat16* row_scales,
+                                              const std::uint8_t* codes,
+                                              const __nv_bfloat16* row_scales,
                                               std::uint8_t* out_codes, __half* out_scales) {
     const int idx = int(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= rows * groups) { return; }

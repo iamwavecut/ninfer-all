@@ -440,10 +440,10 @@ ExpertLocation locate(const artifact::Reader& reader, const std::string& name, s
     const auto& part     = found->second.parts.front();
     const auto& geometry = reader.geometry(part.object);
     if (geometry.format == QType::FP8_E4M3FN_ROW_BF16) {
-        // Row-scaled FP8: a fused parent stores every expert's projection as one row range, with the
-        // codes plane (one byte per element) and the BF16 scale plane (one scale per output row)
-        // apart -- the scales sit after the parent's 256-aligned code plane. `runs`/`bytes` carry the
-        // codes; `scale_runs`/`scale_bytes` the scales.
+        // Row-scaled FP8: a fused parent stores every expert's projection as one row range, with
+        // the codes plane (one byte per element) and the BF16 scale plane (one scale per output
+        // row) apart -- the scales sit after the parent's 256-aligned code plane. `runs`/`bytes`
+        // carry the codes; `scale_runs`/`scale_bytes` the scales.
         if (geometry.shape.size() != 2 || geometry.shape[1] != k ||
             part.end - part.begin != rows * k || part.begin % k != 0) {
             throw artifact::ArtifactError(
@@ -1811,7 +1811,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // --ada-fp8 promises the sm_89 A8 routes. A build without their unit cannot honor it at all and
     // refuses to load; a rank that cannot run them (a card that is neither sm_89 nor Blackwell)
     // instead falls back to the A16 route below, so the flag degrades gracefully on older cards
-    // rather than refusing to start. The per-weight demotion and its diagnostic report the fallback.
+    // rather than refusing to start. The per-weight demotion and its diagnostic report the
+    // fallback.
     if (options.ada_fp8 && !kFp8A8Sm89Built) {
         throw std::invalid_argument(
             "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");

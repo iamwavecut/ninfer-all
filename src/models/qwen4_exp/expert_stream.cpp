@@ -238,8 +238,8 @@ struct ExpertStream::Impl {
         // copy at `entry_size` per expert, `table_staging` the pinned buffer the rewrite copies
         // through.
         bool fp8 = false;
-        // An FP8 bank under the int8 fallback: each slot holds the requantized expert after its E4M3
-        // source, and the table the requantized operand.
+        // An FP8 bank under the int8 fallback: each slot holds the requantized expert after its
+        // E4M3 source, and the table the requantized operand.
         bool requantize = false;
         std::size_t entry_size = sizeof(void*);
         std::array<std::vector<std::byte>, 3> mirror;
@@ -796,9 +796,9 @@ struct ExpertStream::Impl {
                 }
                 if (k == 2 && !layer.fp8) {
                     // The GGUF matrix kernel reads past a down row's end into the slot's tail, so a
-                    // smaller down's tail is zeroed again. A row-scaled FP8 expert's kernel reads no
-                    // further than its scales -- and the bytes past its codes are the scale plane,
-                    // which must stay -- so its tail is never read and needs no zeroing.
+                    // smaller down's tail is zeroed again. A row-scaled FP8 expert's kernel reads
+                    // no further than its scales -- and the bytes past its codes are the scale
+                    // plane, which must stay -- so its tail is never read and needs no zeroing.
                     if (slot.down_written > location.bytes) {
                         batch_copies.push_back({target + location.bytes, nullptr,
                                                 static_cast<std::size_t>(std::min(
@@ -810,7 +810,8 @@ struct ExpertStream::Impl {
                     // After the slot's codes and scales; flush() writes it once they have arrived.
                     std::byte* dest = target + aligned(location.bytes + location.scale_bytes);
                     batch_requantize.push_back({target, target + location.bytes, location.rows,
-                                                static_cast<std::int32_t>(location.row_bytes), dest});
+                                                static_cast<std::int32_t>(location.row_bytes),
+                                                dest});
                     const Weight operand = requantized_expert_weight(location, dest);
                     std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(Weight),
                                 &operand, sizeof(Weight));

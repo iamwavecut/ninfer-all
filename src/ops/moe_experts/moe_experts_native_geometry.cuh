@@ -217,14 +217,14 @@ void launch_grouped_a16(const void* input, const Weight* first, const Weight* se
 }
 
 // The FP8 E4M3 tensor-core form of the grouped MMA (moe_experts_native.cu's grouped_mma is the
-// integer one). The weights are row-scaled E4M3 (one BF16 scale per output row, fp8_e4m3fn_row_bf16)
-// and the activation is E4M3 with one FP32 scale per 32-value group (quantize_groups_e4m3): both
-// feed the plain m16n8k32 e4m3 MMA, whose fragment layout is the s8 one (ops/common/mma.cuh), so
-// the weight/activation fragment loads below are grouped_mma's unchanged. The MMA accumulates in
-// FP32; the epilogue applies the per-row weight scale and the per-group activation scale in FP32,
-// exactly as grouped_mma applies its integer scales. sm_89 and 120a images run this:
-// mma_fp8_e4m3 traps on every other one, and the host dispatch (moe_experts_native.cu) keeps the FP8
-// bank off those cards.
+// integer one). The weights are row-scaled E4M3 (one BF16 scale per output row,
+// fp8_e4m3fn_row_bf16) and the activation is E4M3 with one FP32 scale per 32-value group
+// (quantize_groups_e4m3): both feed the plain m16n8k32 e4m3 MMA, whose fragment layout is the s8
+// one (ops/common/mma.cuh), so the weight/activation fragment loads below are grouped_mma's
+// unchanged. The MMA accumulates in FP32; the epilogue applies the per-row weight scale and the
+// per-group activation scale in FP32, exactly as grouped_mma applies its integer scales. sm_89 and
+// 120a images run this: mma_fp8_e4m3 traps on every other one, and the host dispatch
+// (moe_experts_native.cu) keeps the FP8 bank off those cards.
 template <bool Shared, bool Middle, bool Fused>
 __global__ void grouped_e4m3(const unsigned char* q, const float* scales, const Weight* first,
                              const Weight* second, RouteGroups groups, int tokens, float* output) {
@@ -279,7 +279,8 @@ __global__ void grouped_e4m3(const unsigned char* q, const float* scales, const 
         const float w1 = __bfloat162float(wscale[row + 8]);
         float u0 = 0, u1 = 0;
         if constexpr (Fused) {
-            const __nv_bfloat16* uscale = static_cast<const __nv_bfloat16*>(second[selected.x].scales);
+            const __nv_bfloat16* uscale =
+                static_cast<const __nv_bfloat16*>(second[selected.x].scales);
             u0 = __bfloat162float(uscale[row]);
             u1 = __bfloat162float(uscale[row + 8]);
         }
@@ -293,7 +294,8 @@ __global__ void grouped_e4m3(const unsigned char* q, const float* scales, const 
             const int input1 = Middle ? pair1 / (groups.top + 1) : pair1;
             unsigned x0 = 0, x1 = 0;
             if (load_pair >= 0) {
-                const auto* x = reinterpret_cast<const unsigned*>(q + std::int64_t(load_input) * K + column);
+                const auto* x =
+                    reinterpret_cast<const unsigned*>(q + std::int64_t(load_input) * K + column);
                 x0 = x[0]; x1 = x[1];
             }
             const float xs0 = pair0 < 0 ? 0 : scales[std::int64_t(input0) * (K / 32) + group];
@@ -697,12 +699,14 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
     if (input_a8) {
         const int groups = tokens * (kHidden / 32);
         if (input_e4m3) {
-            quantize_groups_e4m3<__nv_bfloat16, kHidden><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(m.data), tokens,
-                reinterpret_cast<unsigned char*>(input_q), input_scales);
+            quantize_groups_e4m3<__nv_bfloat16, kHidden>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(m.data), tokens,
+                    reinterpret_cast<unsigned char*>(input_q), input_scales);
         } else {
-            quantize_groups<__nv_bfloat16, kHidden><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(m.data), tokens, input_q, input_scales);
+            quantize_groups<__nv_bfloat16, kHidden>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(m.data), tokens, input_q, input_scales);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -717,11 +721,14 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
         (shared != nullptr && banks.shared_down.integer_a8)) {
         const int groups = tokens * (top + 1) * (kWidth / 32);
         if (middle_e4m3) {
-            quantize_groups_e4m3<float, kWidth><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-                middle_p, tokens * (top + 1), reinterpret_cast<unsigned char*>(middle_q), middle_scales);
+            quantize_groups_e4m3<float, kWidth>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    middle_p, tokens * (top + 1), reinterpret_cast<unsigned char*>(middle_q),
+                    middle_scales);
         } else {
-            quantize_groups<float, kWidth><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-                middle_p, tokens * (top + 1), middle_q, middle_scales);
+            quantize_groups<float, kWidth>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    middle_p, tokens * (top + 1), middle_q, middle_scales);
         }
         CUDA_CHECK(cudaGetLastError());
     }
