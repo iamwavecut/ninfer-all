@@ -415,16 +415,6 @@ tower (`--vision`, resident on the device or, with `--vision-residency overlay`,
 host memory as [Flash-Next's](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache) is; `cpu` is
 refused for this family; video is not checked on this model). Tensor parallelism needs GGUF expert banks.
 
-Row-scaled E4M3 experts also support host and disk placement. With `--ada-fp8` on
-a supported GPU, the cache holds the stored codes and BF16 row scales. Leave
-`--expert-dma-share` unset or set it to 1. The GPU computes all FP8 products.
-Blackwell runs the native route without the flag. On cards without the A8 route,
-`--ada-fp8-fallback a16` (the default) runs the stored codes with BF16
-activations. The optional `int8` fallback requantizes each expert on a cache miss
-and can change the output; its slots hold the stored and converted rows. Host
-placement pins the stored rows up to the host limit and reads the rest from disk.
-The MTP experts stay on the GPU under both placements.
-
 The routed experts of an [NVFP4 conversion](#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight
 tokens on the BF16 tensor cores of sm_80 and newer cards: the stored weights times the BF16 inputs,
@@ -441,6 +431,18 @@ What differs at hidden 2048:
 - A KV head of the sparse attention serves eight query heads. Prompt calls of more than eight
   tokens attend on tensor cores where that measured faster than the SIMT kernel
   ([measurements](#prompt-attention-on-tensor-cores)).
+
+### FP8 experts
+
+Row-scaled E4M3 experts also support host and disk placement. With `--ada-fp8` on
+a supported GPU, the cache holds the stored codes and BF16 row scales. Leave
+`--expert-dma-share` unset or set it to 1. The GPU computes all FP8 products.
+Blackwell runs the native route without the flag. On cards without the A8 route,
+`--ada-fp8-fallback a16` (the default) runs the stored codes with BF16
+activations. The optional `int8` fallback requantizes each expert on a cache miss
+and can change the output; its slots hold the stored and converted rows. Host
+placement pins the stored rows up to the host limit and reads the rest from disk.
+The MTP experts stay on the GPU under both placements.
 
 ### Concurrent decoding
 
