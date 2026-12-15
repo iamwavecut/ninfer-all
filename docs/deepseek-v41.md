@@ -115,6 +115,17 @@ device, which also holds the model, serves fewer experts, so that every device's
 same time over its bus; [expert
 parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)).
 
+At startup, DeepSeek-V4.1 compares mapped host memory with `StageLink` for each vector
+decode and verification width from one to eight rows. This probe runs on two to eight
+distinct devices when all support host mapping and every link to rank zero uses host staging
+in both directions. It uses CUDA Graphs or eager execution to match the run.
+
+A width uses mapped host memory only if its median transfer time is below 98% of the
+`StageLink` median. Other widths, prompt chunks, peer-to-peer and mixed topologies keep
+`StageLink`. If the probe fails, all widths keep `StageLink`. Both paths gather the same
+64-bit fixed-point parts for the existing reduction. See the
+[transport benchmark](../bench/README.md#deepseek-v41-exchange).
+
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
 `gguf_moe_matrix/<format>`, [device profiles](device-profiles.md#what-is-calibrated)) at every
 column tile, 16 to 128 columns, for the Q8_0 and Q5_K dense projections and for IQ1_M expert banks
