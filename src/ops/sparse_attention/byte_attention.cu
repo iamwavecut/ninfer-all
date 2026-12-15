@@ -453,7 +453,11 @@ void launch(const ByteAttention& call, cudaStream_t stream) {
 
 template <int Group>
 void launch(const ByteAttention& call, cudaStream_t stream) {
-    (call.streamed ? launch<Group, 2> : launch<Group, 6>)(call, stream);
+    if (call.streamed) {
+        launch<Group, 2>(call, stream);
+    } else {
+        launch<Group, 6>(call, stream);
+    }
 }
 
 } // namespace
