@@ -131,6 +131,14 @@ context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-om
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
+Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
+vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
+generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),
+which `ninfer-serve` offers through the release's WebSocket protocol and a synchronous
+`POST /v1/step`. Its towers' matrices are BF16 or INT8 with INT8 activations (an FP16 scale per 64
+weights, an FP32 one per 64 activations). A step reuses the image embeddings, keys, values and
+recurrent states of the part of its prefix that did not change, bit for bit. It runs on one GPU and
+takes no KV formats, drafting, text endpoints, pipeline stages or tensor parallelism.
 Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
 routed experts that the device cache lacks, CPU threads may compute a share from the host copy
 while the GPU copies and runs the rest (hybrid execution, `--expert-dma-share`), including a share

@@ -10,6 +10,7 @@ memory. It serves the
 OpenAI, Anthropic and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
 answers [typed decisions](docs/serving.md#typed-decisions): choice, yes/no and score questions about
 a state, each option with its probability, through TypeSafe's System One and OpenAI's Decisions APIs.
+It also serves Steelman Labs' mouse-control model [Dexter-1](docs/dexter.md), a step in 3 to 13 ms on an RTX 4090.
 
 **[What's New](#whats-new)** · [Quick start](#quick-start) · [Supported GPUs](#supported-gpus) · [Supported Models](#supported-models) ·
 [Highlights](#highlights) · [Features](#features) · [Docker](#docker) · [Building](#building) ·
@@ -34,7 +35,7 @@ carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits ea
 
 <!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; the item explains nothing: no descriptions, mechanisms, conditions, option values, model lists, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
 
-- **2026-12-15:** Qwen4-35B-A3B [QUASAR IQ2_S](docs/qwen4-35b-a3b.md#quasar-iq2_s), [published](#qwen4-35b-a3b), and [FP8 experts](docs/qwen4-35b-a3b.md#fp8-experts). Faster DeepSeek-V4.1 [decode on several GPUs](docs/deepseek-v41.md#decode-exchange-between-cards). [Copies of one model](docs/serving.md#copies-of-one-model). [Shared context store](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts). [Elastic expert cache](docs/qwen3-8-flash-next.md#experts-in-unused-context-memory). [LoRA adapters at conversion](docs/weight-conversion.md#merge-a-lora-adapter).
+- **2026-12-15:** [Dexter-1](docs/dexter.md), [published](#dexter-1). Qwen4-35B-A3B [QUASAR IQ2_S](docs/qwen4-35b-a3b.md#quasar-iq2_s), [published](#qwen4-35b-a3b), and [FP8 experts](docs/qwen4-35b-a3b.md#fp8-experts). Faster DeepSeek-V4.1 [decode on several GPUs](docs/deepseek-v41.md#decode-exchange-between-cards). [Copies of one model](docs/serving.md#copies-of-one-model). [Shared context store](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts). [Elastic expert cache](docs/qwen3-8-flash-next.md#experts-in-unused-context-memory). [LoRA adapters at conversion](docs/weight-conversion.md#merge-a-lora-adapter).
 - **2026-12-14:** [DeepSeek-V4.1-Flash-1214](docs/deepseek-v41.md#deepseek-v41-flash-1214) and its [Uncensored build](docs/deepseek-v41.md#uncensored), [published](#deepseek-v41-flash). [Concurrent prefill by default](docs/serving.md#execution-behavior). [Shared active KV pages](docs/serving.md#shared-pages). [Peer prefill span cap](docs/serving.md#execution-behavior). Faster [grouped attention](docs/device-profiles.md#grouped-attention-on-qwen4-35b-a3b), [Qwen4 serving](docs/device-profiles.md#qwen4-serving-on-the-rtx-pro-5000), [disk expert reuse](docs/qwen4-35b-a3b.md#disk-expert-reuse) and [weight loading](docs/performance.md#weight-loading).
 - **2026-12-13:** [Qwen4 DMTP](docs/qwen4-35b-a3b.md#dmtp-drafting). [Ada FP8 prefill](docs/maintainer/qwen3_5-model.md#ada-fp8-prefill). [Vision embedding cache](docs/serving.md#vision-embedding-cache). [Experimental MoE routing](docs/cli.md#experimental-moe-routing). [Shared Inkling 2 KV pool](docs/inkling2.md#shared-kv-page-pool). [Streamed KV on two GPUs](docs/qwen4-35b-a3b.md#streamed-kv-with-tensor-parallelism). [Adaptive video geometry](docs/serving.md#adaptive-video-geometry). Faster [concurrent decode](docs/device-profiles.md#plain-decode-graphs-on-qwen4-35b-a3b), [Q8 prompt injection](docs/device-profiles.md#qwen4-prompt-injection), [cached conversations](docs/qwen3-8-flash-next.md#concurrent-prefix-reuse), [short appends](docs/qwen3-8-flash-next.md#selective-kv-staging), [tokenization](docs/maintainer/qwen3_5-model.md#tokenization), [prompt copies](docs/qwen4-35b-a3b.md#wide-verifications) and [streamed prefill](docs/qwen3-8-flash-next.md#streamed-sparse-attention-kv).
 - **2026-12-12:** Qwen4-35B-A3B [wide context-lookup rounds](docs/qwen4-35b-a3b.md#wide-verifications), faster [long-context decode](docs/qwen4-35b-a3b.md#long-contexts-with-device-experts) and [cached appends](docs/qwen3-8-flash-next.md#selective-kv-staging); [banned scripts](docs/serving.md#banned-scripts).
@@ -373,6 +374,12 @@ Tencent's [DSpine drafter for Qwen3.8-27B](https://huggingface.co/WaveCut/Qwen3.
 (2.27 GiB, Q8 layers and a BF16 code bridge) is an artifact of its own, which
 `--spec dspine --draft-model` loads beside any Qwen3.8-27B artifact.
 
+### Dexter-1
+
+| Model | Size, GiB | Weights | Notes |
+|---|---:|---|---|
+| [Dexter-1 0.8B](https://huggingface.co/WaveCut/Dexter-1-0.8B-NInfer-all) | 1.08 / 1.61 | INT8 (recommended) / BF16 | Steelman Labs' mouse-control model behind the release's own client protocol ([Dexter-1](docs/dexter.md)) |
+
 ### N-gram tables
 
 A model names the table it was converted with by digest; pass the table with `--ngram-table`. Its rows
@@ -602,7 +609,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 *Click a section to expand it.*
 
 <details>
-<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2 and 2.5, loop adapters, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 Mini</summary>
+<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2 and 2.5, loop adapters, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 Mini, Dexter-1</summary>
 
 - **Qwen3.5 family.** Dense and MoE (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) with MTP,
   DFlash (35B-A3B) and DFlash2 (Qwen3.8-27B, 35B-A3B) drafters, Vision for images and video, and
@@ -695,6 +702,12 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   and decodes at 111.4 tok/s, 95.9 after 10,000 tokens, against llama.cpp's 1,228, 58.6 and 55.9 on
   the same GGUF; DSpark decodes greedy answers 1.14 to 1.41 times as fast
   ([Inkling 2 Mini](docs/inkling2.md)).
+- **Dexter-1 0.8B.** Steelman Labs' vision-language-action model reads a task, the screen and the
+  cursor's history and answers with mouse movements, one forward pass a step. `ninfer-serve` speaks
+  the protocol of the release's own server, so its clients connect unchanged. On an RTX 4090 a step
+  takes 13.1 ms on a new screen, 7.8 ms when the cursor moved and 2.8 ms on a still screen, against
+  90.6, 87.0 and 86.7 ms on the release's PyTorch server
+  ([Dexter-1](docs/dexter.md)).
 - **CPU share of host and disk experts.** With Flash-Next, Gemma 4, Flint, Inkling 2 or native Qwen3.5/3.6
   MoE experts off the GPU, or DeepSeek-V4.1-Flash's experts in host memory, CPU threads compute a
   share of each decode call's cache misses from host memory while the GPU copies the rest, bit for
