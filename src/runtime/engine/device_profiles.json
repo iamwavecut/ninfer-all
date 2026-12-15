@@ -8524,7 +8524,7 @@
         "gguf_moe_columns/q8_0/whole": [[8, ""]],
         "gguf_moe_matrix/nvfp4": [[16, ""], [256, "async"], [1024, ""]]
      }},
-    {"hardware_class": "nvidia-rtx-a4000-sm86", "multiprocessors": 48, "origin": "built in: RTX A4000 at 140 W, 2026-11-23; MoE vector columns at 140 W, 2026-11-24; ternary small-T 33-64 columns at 140 W, 2026-11-28",
+    {"hardware_class": "nvidia-rtx-a4000-sm86", "multiprocessors": 48, "origin": "built in: RTX A4000 at 140 W, 2026-11-23; MoE vector columns at 140 W, 2026-11-24; ternary small-T 33-64 columns at 140 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 140 W, 2026-12-15",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "4x2x32e"], [1048576, ""]],
@@ -8685,7 +8685,22 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[2, ""], [8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[8, ""]]
+        "gguf_moe_columns/q8_0/whole": [[8, ""]],
+        "gguf_matrix/ptq1_0": [[32, ""], [64, "async"], [129, ""], [768, "async"], [1024, ""], [1280, "async"], [2048, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[6, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x10240": [[6, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x2048": [[4, "aligned_r2"], [5, "static_k"], [6, "aligned_r2"], [7, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "static_k"], [4, "aligned_r2"], [5, "static_k"], [6, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x6144": [[6, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/256x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/512x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/6144x2048": [[4, "aligned_r2"], [5, "static_k"], [6, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "moe_dense_rows/bf16": [[512, "mma"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[64, ""], [128, "simt"], [16384, ""]],
+        "moe_route/bf16/2048": [[8, "two_columns"]],
+        "moe_route/bf16/2560": [[8, ""]],
+        "q6_head/248320x2048": [[8, "small_t"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-2060-sm75", "multiprocessors": 34, "origin": "built in: RTX 2060 at 184 W, 2026-11-19; ternary small-T 33-64 columns at 184 W, 2026-11-28",
      "routes": {
