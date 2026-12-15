@@ -938,6 +938,33 @@ void spancap_test(const char* artifact) {
     std::cout << "SPANCAP spans=" << spans << " failures=" << failures << '\n';
 }
 
+// Whether two greedy answers with log probabilities agree up to where they first differ, and differ
+// there between two tokens that both runs score within 0.25 nat of each other: prompt steps of
+// other widths round differently, and the BF16 logits of this size are 0.125 apart.
+bool same_or_near_tie(const ninfer::GenerationResult& a, const ninfer::GenerationResult& b) {
+    const auto& left  = a.generated_token_ids;
+    const auto& right = b.generated_token_ids;
+    const auto at     = static_cast<std::size_t>(
+        std::mismatch(left.begin(), left.end(), right.begin(), right.end()).first - left.begin());
+    if (at == left.size() && left.size() == right.size()) { return true; }
+    if (at >= a.content_logprobs.size() || at >= b.content_logprobs.size()) { return false; }
+    const auto gap = [&](const ninfer::TokenLogprob& scored) {
+        float values[2]        = {-1e9F, 1e9F};
+        const auto candidates = {left[at], right[at]};
+        int k                  = 0;
+        for (const auto token : candidates) {
+            for (std::size_t j = 0; j < scored.top_ids.size(); ++j) {
+                if (scored.top_ids[j] == token) { values[k] = scored.top_values[j]; }
+            }
+            ++k;
+        }
+        return std::abs(values[0] - values[1]);
+    };
+    const float first = gap(a.content_logprobs[at]), second = gap(b.content_logprobs[at]);
+    std::cout << "NEAR_TIE token=" << at << " gaps=" << first << ',' << second << '\n';
+    return first <= 0.25F && second <= 0.25F;
+}
+
 // A prompt whose media pass --vision-max-merged is encoded in rounds: three images of 192 merged
 // tokens under a limit of 256 go one a round, the prompt steps stop where each next round starts,
 // and the answer is the one the Engine gives when it encodes all three at once; a single image
@@ -974,7 +1001,8 @@ void media_rounds_test(const char* artifact) {
     const auto input =
         make_input(512, 384, 3, "Describe how these three images differ, in two sentences.");
     const auto oversized = make_input(1024, 1024, 1, "Describe this image in one sentence.");
-    const auto r         = request(32);
+    auto r               = request(32);
+    r.execution.logprobs = true;
 
     struct RunResult {
         ninfer::GenerationResult multi;
@@ -1003,7 +1031,7 @@ void media_rounds_test(const char* artifact) {
           "the merged-token limit leaves the 192-token images whole");
     check(round_steps.processed.size() > whole_steps.processed.size(),
           "the prompt steps stop where each next media round starts");
-    check(rounds.generated_token_ids == whole.generated_token_ids,
+    check(same_or_near_tie(whole, rounds),
           "a prompt encoded in media rounds answers as one encoded at once");
     check(whole_run.oversized.prompt.has_media &&
               whole_run.oversized.generated_token_ids.size() == 32 &&
