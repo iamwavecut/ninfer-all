@@ -379,6 +379,55 @@ a sleeping model as it is and neither load nor wake it. Neither do `/tokenize`, 
 `/apply-template`, which run on the host. The `/models` routes exist on a single-model server too,
 whose catalog is its one model.
 
+## Copies of one model
+
+`--copies "0;1"` loads the artifact once per device list, separated by `;`, and serves the copies
+under the model's one name at one address: every copy is an Engine in the one process, with its own
+weights, caches and `--max-concurrency` requests. A list of several devices is one copy split over
+them, as `--devices` splits it, so `--copies "0,1;2,3"` runs two copies of two GPUs each. Every
+other option applies to each copy; one that needs several devices (`--tensor-parallel`,
+`--stage-layers`) is dropped for a copy that has one.
+
+```bash
+./build/apps/ninfer-serve models/qwen4-35b-a3b.ninfer --copies "0;1" --max-concurrency 8
+```
+
+Each request goes to the copy that will answer it first by this rule: the bytes of the prompt that
+the copy has not read yet, plus 32 KiB for every request it is running, plus 128 KiB for every
+request that would wait there for a place. A conversation therefore returns to the copy that holds
+its prefix, and new conversations spread over the copies. The server remembers what a copy read by
+hashes of the conversation's text, at every message and every 4 KiB; a model's reasoning does not
+count, because clients leave it out of the next turn.
+
+- `/v1/models` lists the model once. A copy after the first one is `NAME@2`, `NAME@3`: a request that
+  names such an id runs on that copy, and `/metrics`, `/slots`, `/props` and `/v1/load`, which report
+  the first copy, report another with `?model=NAME@2`. The request counters of `/metrics` count all
+  copies.
+- `/health` stays `ok` while one copy serves. Requests go around a copy whose Engine failed.
+- `--prefix-cache-file` and `--disk-kv-path` get the suffix `.copy2`, `.copy3` for the copies after
+  the first, so each keeps its own file.
+- Every copy holds its whole share in host memory too: an n-gram table with `--ngram-residency
+  ram`, host experts and `--host-kv-mib` count once per copy.
+- `--copies` serves one artifact: it excludes `--device`, `--devices` and the router's
+  `--models-dir` and `--models-preset`.
+
+Copies multiply the speed of many requests at once; one request runs at the speed of one copy. For
+one fast request, or a model larger than one card, split the model instead
+(`--devices`, `--tensor-parallel`). Qwen4-35B-A3B UD-IQ4_XS on two RTX 3090 (390 W and 350 W, PCIe
+4.0 x8 each), 16,384-token contexts, `--kv-dtype int8`, no drafts, 16 places per copy, 512 tokens a
+request, decode tok/s of all requests together:
+
+| Requests at once | One GPU | `--copies "0;1"` | `--devices 0,1 --tensor-parallel` |
+|---:|---:|---:|---:|
+| 1 | 176.4 | 173.0 | 196.7 |
+| 2 | 267.6 | 349.9 | 198.5 |
+| 4 | 394.8 | 537.5 | 345.6 |
+| 8 | 566.3 | 801.9 | 538.2 |
+| 16 | 633.2 | 1,136.2 | 555.4 |
+
+With 32 requests one GPU runs 16 and queues the rest: the batch, prompts included, gives 420 tok/s
+there and 772 tok/s over two copies.
+
 ## Structured output
 
 NInfer uses the vendored XGrammar v0.2.7 C++ compiler and token matcher to constrain final
@@ -2856,6 +2905,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--device N` | CUDA device index | `0` |
 | `--devices A,B,...` | one pipeline stage per listed CUDA device (2 to 8; the cards may differ where the build runs on each; see [pipeline stages](maintainer/pipeline-stages.md)); on the Qwen3.5 family MTP, DFlash, DFlash2 and resident or CPU Vision run across the stages (the Vision tower stays on the first device; `--vision-residency overlay` is refused); overrides `--device` | none |
+| `--copies "A;B,C;..."` | one copy of the model per device list (2 to 8 lists), served under one name; each request goes to the copy that holds its prefix or has the most room ([copies of one model](#copies-of-one-model)) | none |
 | `--stage-layers A,B,...` | layers per stage, in `--devices` order; omitted means a split chosen from each device's free memory | memory-balanced |
 | `--tensor-parallel` | the `--devices` share every layer instead of dividing the layers: GDN heads, KV heads with their query heads and cache, and dense FFN rows or MoE experts per device, the head, the shared expert and MTP on the first; Qwen3.5-core models in every weight format, MoE experts on the devices ([tensor parallelism](maintainer/pipeline-stages.md#tensor-parallelism)); Qwen3.8-Flash-Next by GDN key heads, sparse-attention KV heads and GGUF expert banks on the devices ([its tensor parallelism](maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next)); Gemma 4, Flint and Inkling 2 divide only their routed experts on the devices, DeepSeek-V4.1-Flash its host or disk experts ([expert parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)) | off |
 | `--tensor-split A,B,...` | with `--tensor-parallel`, the relative size of each device's share, one positive number per `--devices` entry; shares end on whole stored blocks, so the split is the nearest one the weights allow; on a Qwen MoE divided by whole experts the first device's share includes the shared expert it runs, so it takes fewer routed experts | by each card's measured copy bandwidth (cards of one model take the mean of theirs), capped by its free memory beside the Engine's reservation |

@@ -174,6 +174,7 @@ std::string read_ui_settings(const char* path) {
 // Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
 constexpr product::SettingAlias kSettingAliases[] = {
     {"device", "devices"},
+    {"copies", "devices"},
     {"vram-headroom-mib", "kv-headroom-mib"},
     {"full-draft-head", "lm-head-draft"},
     {"vision-offload", "vision-residency"},
@@ -253,6 +254,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
            "                                excludes --device\n"
+           "  --copies \"A;B,C;...\"         one copy of the model per device list, 2..8, each\n"
+           "                                with its own lanes and caches, behind one name; a\n"
+           "                                conversation returns to the copy that read it\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
            "                                split by free memory)\n"
            "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
@@ -638,7 +642,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
-           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default off)\n"
+           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default "
+           "off)\n"
            "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
@@ -816,6 +821,31 @@ std::vector<int> parse_device_list(std::string_view value) {
     // Repeated ids are deliberately permitted: they put several stages on one card, which saves no
     // memory but exercises the whole split path on a single-GPU machine.
     return devices;
+}
+
+// "0;1,2": one copy of the model on device 0 and one on devices 1 and 2.
+std::vector<std::string> parse_copies(std::string_view value) {
+    std::vector<std::string> copies;
+    std::vector<int> seen;
+    for (;;) {
+        const std::size_t end = value.find(';');
+        copies.emplace_back(value.substr(0, end));
+        for (const int device : parse_device_list(copies.back())) {
+            if (std::find(seen.begin(), seen.end(), device) != seen.end()) {
+                throw std::invalid_argument("--copies names device " + std::to_string(device) +
+                                            " twice");
+            }
+            seen.push_back(device);
+        }
+        if (end == std::string_view::npos) { break; }
+        value.remove_prefix(end + 1);
+    }
+    if (copies.size() < 2 || copies.size() > kMaximumDevices) {
+        throw std::invalid_argument("--copies takes between two and " +
+                                    std::to_string(kMaximumDevices) +
+                                    " device lists separated by ';'");
+    }
+    return copies;
 }
 
 // "30,34": the layers each pipeline stage owns, one count per device in --devices. Whether they add
@@ -1407,6 +1437,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
             device_explicit = true;
+            continue;
+        }
+        if (arg == "--copies") {
+            options.copies = parse_copies(require_value("--copies"));
             continue;
         }
         if (arg == "--devices") {
@@ -2174,6 +2208,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
     }
+    if (!options.copies.empty()) {
+        if (device_explicit || !options.devices.empty()) {
+            throw product::OptionConflict({"copies", "devices"},
+                                          "--copies names every copy's devices: it excludes "
+                                          "--device and --devices");
+        }
+        if (options.router()) {
+            throw product::OptionConflict({"copies", "models-dir", "models-preset"},
+                                          "--copies serves one model: give an artifact path");
+        }
+        // The server's own options are checked against the copy with the most devices; each
+        // copy's are parsed again with its devices (copy_options).
+        for (const std::string& devices : options.copies) {
+            std::vector<int> list = parse_device_list(devices);
+            if (list.size() > options.devices.size()) { options.devices = std::move(list); }
+        }
+    }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw product::OptionConflict(
             {"stage-layers", "devices"}, "--stage-layers needs --devices naming more than one device");
@@ -2390,6 +2441,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.startup_argv =
         product::redact_arguments(std::move(startup), {"--api-key", "--admin-token"});
     return options;
+}
+
+ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
+    product::CommandLine command_line{.program  = options.startup_argv.front(),
+                                      .artifact = options.artifact_path,
+                                      .layers   = options.model_layers};
+    command_line.layers.push_back(
+        {.source = "--copies", .arguments = {"--devices", options.copies.at(index)}});
+    ServeOptions copy = parse_serve_options(command_line);
+    if (index != 0) {
+        const std::string suffix = ".copy" + std::to_string(index + 1);
+        for (std::filesystem::path* path :
+             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path}) {
+            if (!path->empty()) { *path += suffix; }
+        }
+    }
+    return copy;
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

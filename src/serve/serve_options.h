@@ -93,6 +93,9 @@ struct ServeOptions {
     // head and round state. Empty keeps the single-device route selected by `device`. Mutually
     // exclusive with --device.
     std::vector<int> devices;
+    // --copies: the device list of each copy of the model, one Engine per entry behind the one
+    // name (copy_options gives each its options). Empty runs one Engine on `device` or `devices`.
+    std::vector<std::string> copies;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
     // The `devices` share every layer instead (tensor parallelism).
@@ -294,6 +297,10 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
 ServeOptions parse_serve_options(const product::CommandLine& command_line);
+// The options copy `index` of --copies runs with: the server's, parsed again with that copy's
+// device list in place of --copies, so options that need several devices fall away where it has
+// one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).
+ServeOptions copy_options(const ServeOptions& options, std::size_t index);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);
