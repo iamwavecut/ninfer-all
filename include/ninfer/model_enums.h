@@ -80,12 +80,14 @@ enum class ExpertResidency : std::uint8_t {
 };
 
 // The fallback a Qwen4Exp FP8 model's experts run when their FP8 A8 route is not live (no --ada-fp8,
-// or a card that cannot run it). Int8 re-quantizes the row-scaled E4M3 experts to Q8 group-32: the
-// device slots stay about the size of the stored E4M3 (near-full expert-cache residency), at the cost
-// of a lossy second quantization. A16 dequantizes them to BF16: lossless, but the slots grow and the
-// expert cache holds fewer experts. Consulted only when the fallback triggers.
+// or a card that cannot run it). A16 runs the stored row-scaled E4M3 on the A16 expert route: the
+// codes widen exactly to BF16 in the fragment load and the row scale folds into the FP32 accumulator
+// (the integer formats' grouped_a16 structure), so the weights stay lossless and the slots stay the
+// stored E4M3's size. Int8 re-quantizes them to Q8 group-32: the device slots stay about the size of
+// the stored E4M3 (near-full expert-cache residency), at the cost of a lossy second quantization.
+// Consulted only when the fallback triggers.
 enum class AdaFp8Fallback : std::uint8_t {
-    A16  = 0, // default: lossless BF16 dequantization
+    A16  = 0, // default: exact E4M3 widening on the A16 expert route, lossless
     Int8 = 1, // opt-in: lossy Q8 group-32 re-quantization
 };
 

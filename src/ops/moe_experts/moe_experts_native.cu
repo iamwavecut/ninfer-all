@@ -146,6 +146,17 @@ __device__ unsigned weight_pair(const Weight& w, int row, int column, float& sca
         scale = 1.0f;
         const auto* words = static_cast<const __nv_bfloat16*>(w.qdata);
         return *reinterpret_cast<const unsigned*>(words + std::int64_t(row) * K + column);
+    } else if constexpr (Format == QType::FP8_E4M3FN_ROW_BF16) {
+        // Row-scaled E4M3: one code per weight, one BF16 scale per row. Widen the pair at
+        // (column, column+1) exactly to BF16 -- the codec the scalar small-T and dense A16 routes
+        // use -- and hand the row's scale back for grouped_a16's FP32 fold. The scale is constant
+        // over K, so folding it per group is exact; column is even, so the pair is one uint16.
+        scale = __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+        const auto* codes = static_cast<const std::uint16_t*>(w.qdata);
+        detail::Fp8A16PairBits widened;
+        widened.bits = detail::fp8_e4m3x2_to_bf16x2_bits(
+            codes[std::int64_t(row) * (K / 2) + column / 2]);
+        return widened.bits;
     } else {
         const unsigned packed = unsigned(packed_four<Format, K>(w, row, column & ~3, scale));
         const int shift = (column & 2) * 8;
@@ -237,8 +248,9 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
             // call narrower than the tensor-core threshold -- dequantizes the codes against the
             // stored row scales and multiplies the unquantized activation, exactly as the BF16 case
             // above multiplies BF16 weights. packed_four reads the row-split integer layouts and
-            // never runs for this format. An FP8 bank's integer_a8 is false (its activation is E4M3,
-            // quantized by the tensor-core route), so q and x_scales stay unread here.
+            // never runs for this format. An FP8 bank's integer_a8 is false on both routes (the A8
+            // route quantizes the activation to E4M3 for the tensor-core kernel; the a16 fallback
+            // keeps the BF16/FP32 activations), so q and x_scales stay unread here.
             const auto* codes = static_cast<const unsigned char*>(w.qdata) + std::int64_t(row) * K;
             const float weight_scale =
                 __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
@@ -270,6 +282,8 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
 void validate(const NativeExpertTable& bank) {
     require(bank.experts && supported(bank.format), "unsupported or empty native expert bank");
     require(!bank.integer_a8 || bank.format != QType::BF16, "BF16 experts require A16 compute");
+    require(!bank.e4m3_a16 || bank.format == QType::FP8_E4M3FN_ROW_BF16,
+            "e4m3_a16 applies only to row-scaled E4M3 experts");
 }
 
 
@@ -286,37 +300,6 @@ constexpr int kHidden = 2048, kWidth = 512;
 } // namespace moe_a3b
 
 } // namespace
-
-namespace {
-// The A16 fallback's weight transform: widen each E4M3 pair to a BF16 pair (the exact codec above,
-// whose software path runs on every target) and scale the row by its BF16 scale.
-__global__ void dequant_e4m3_row_kernel(std::int32_t rows, std::int32_t cols,
-                                        const std::uint16_t* codes, const __nv_bfloat16* scales,
-                                        __nv_bfloat162* out) {
-    const int pair = int(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int row  = int(blockIdx.y);
-    if (row >= rows || pair * 2 >= cols) { return; }
-    const float scale = __bfloat162float(scales[row]);
-    detail::Fp8A16PairBits w;
-    w.bits = detail::fp8_e4m3x2_to_bf16x2_bits(
-        static_cast<unsigned>(codes[std::int64_t(row) * (cols / 2) + pair]));
-    w.pair.x = __float2bfloat16(__bfloat162float(w.pair.x) * scale);
-    w.pair.y = __float2bfloat16(__bfloat162float(w.pair.y) * scale);
-    out[std::int64_t(row) * (cols / 2) + pair] = w.pair;
-}
-} // namespace
-
-void dequant_e4m3_row_to_bf16(const void* codes, const void* scales, std::int32_t rows,
-                              std::int32_t cols, void* out, cudaStream_t stream) {
-    require(rows > 0 && cols > 0 && cols % 2 == 0,
-            "dequant_e4m3_row_to_bf16: rows and cols must be positive and cols even");
-    const int pairs = cols / 2;
-    const dim3 grid((pairs + 255) / 256, static_cast<unsigned>(rows));
-    dequant_e4m3_row_kernel<<<grid, 256, 0, stream>>>(
-        rows, cols, static_cast<const std::uint16_t*>(codes),
-        static_cast<const __nv_bfloat16*>(scales), static_cast<__nv_bfloat162*>(out));
-    CUDA_CHECK(cudaGetLastError());
-}
 
 namespace {
 std::size_t q8_scale_offset(std::int32_t rows, std::int32_t cols) {

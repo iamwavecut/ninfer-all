@@ -488,14 +488,16 @@ void launch_bank(const Tensor& m, const Tensor& ids, const NativeExpertTable& ga
     // MMA on sm_89. Its weights are not row-split integer codes, so the grouped/grouped_a16/scalar
     // paths below (which read them through packed_four) do not apply; the E4M3 kernel reads the
     // codes and the per-row BF16 scales directly. Only tokens >= kMmaTokens reach here with an E4M3
-    // bank (run() keeps a smaller call on the scalar path, which dequantizes the weights).
+    // bank (run() keeps a smaller call on the scalar path, which dequantizes the weights). An
+    // e4m3_a16 bank skips this: grouped_a16 widens its codes exactly to BF16 in the fragment load
+    // and folds the row scale in the FP32 accumulator, on every target.
     if (m.ne[1] >= kMmaTokens) {
-        if (middle_pass && gate.format == QType::FP8_E4M3FN_ROW_BF16) {
+        if (!gate.e4m3_a16 && middle_pass && gate.format == QType::FP8_E4M3FN_ROW_BF16) {
             return launch_grouped_e4m3<Shared, true, true>(
                 reinterpret_cast<const unsigned char*>(input_q), input_scales, gate.experts,
                 up.experts, groups, m.ne[1], middle, stream);
         }
-        if (!middle_pass && down.format == QType::FP8_E4M3FN_ROW_BF16) {
+        if (!down.e4m3_a16 && !middle_pass && down.format == QType::FP8_E4M3FN_ROW_BF16) {
             return launch_grouped_e4m3<Shared, false, false>(
                 reinterpret_cast<const unsigned char*>(middle_q), middle_scales, down.experts,
                 nullptr, groups, m.ne[1], products, stream);
@@ -626,16 +628,22 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
             validate(*bank);
         }
     }
-    // An FP8 E4M3 bank quantizes its activation to E4M3 (amax/448, one FP32 scale per 32-value
-    // group); an integer A8 bank quantizes to int8 (amax/127). Either may drive the activation.
+    // An FP8 E4M3 bank on the A8 route quantizes its activation to E4M3 (amax/448, one FP32 scale
+    // per 32-value group); an integer A8 bank quantizes to int8 (amax/127). Either may drive the
+    // activation. An e4m3_a16 bank widens its codes exactly in the fragment load and reads the
+    // BF16/FP32 activations directly, so it never drives quantization -- and the wide-call guard
+    // below must not demand the E4M3 MMA image for it either: the A16 route is the portable
+    // fallback for cards without that image.
     const bool input_e4m3 =
-        banks.gate.format == QType::FP8_E4M3FN_ROW_BF16 ||
-        banks.up.format == QType::FP8_E4M3FN_ROW_BF16 ||
-        (shared != nullptr && (banks.shared_gate.format == QType::FP8_E4M3FN_ROW_BF16 ||
-                               banks.shared_up.format == QType::FP8_E4M3FN_ROW_BF16));
+        (banks.gate.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.gate.e4m3_a16) ||
+        (banks.up.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.up.e4m3_a16) ||
+        (shared != nullptr &&
+         ((banks.shared_gate.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.shared_gate.e4m3_a16) ||
+          (banks.shared_up.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.shared_up.e4m3_a16)));
     const bool middle_e4m3 =
-        banks.down.format == QType::FP8_E4M3FN_ROW_BF16 ||
-        (shared != nullptr && banks.shared_down.format == QType::FP8_E4M3FN_ROW_BF16);
+        (banks.down.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.down.e4m3_a16) ||
+        (shared != nullptr && banks.shared_down.format == QType::FP8_E4M3FN_ROW_BF16 &&
+         !banks.shared_down.e4m3_a16);
     if (tokens >= kMmaTokens && (input_e4m3 || middle_e4m3)) {
         detail::require_fp8_a8_card();
     }

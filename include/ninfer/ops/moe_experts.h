@@ -428,12 +428,16 @@ void moe_latent_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weig
  * Weight operands, all in `format`: BF16 or Q2/Q4/Q5/Q6/Q8 row-split weights. The operands
  * retain their actual code/high/scale planes and layout; no selected-weight repack is needed.
  * `integer_a8` selects private group-32 activation quantization and signed-byte dot products;
- * BF16 banks take A16 only. Preparation validates the represented shapes and storage.
+ * BF16 banks take A16 only. A row-scaled E4M3 bank defaults to the E4M3-activation A8 route;
+ * `e4m3_a16` instead runs it on the A16 route -- the codes widen exactly to BF16 in the fragment
+ * load and the row scale folds into the FP32 accumulator, so the activations stay BF16 and the
+ * stored plane stays one byte a code. Preparation validates the represented shapes and storage.
  */
 struct NativeExpertTable {
     QType format = QType::BF16;
     const Weight* experts = nullptr;
     bool integer_a8 = false;
+    bool e4m3_a16 = false;
 };
 
 struct NativeMoeWeights {
@@ -444,12 +448,6 @@ struct NativeMoeWeights {
 
 [[nodiscard]] Weight prepare_native_expert(const WeightInput& input, std::int32_t rows,
                                            std::int32_t columns, bool integer_a8);
-// Dequantize a row-scaled E4M3 expert projection to BF16, the A16 fallback for a card without the
-// FP8 A8 route: out[r][c] = bf16(e4m3(code[r][c])) * scale[r]. `codes` is the stored E4M3 plane
-// (rows*cols bytes, row-major), `scales` the BF16 per-row scale (rows values), `out` the BF16 result
-// (rows*cols*2 bytes); all device pointers on the current device. cols must be even.
-void dequant_e4m3_row_to_bf16(const void* codes, const void* scales, std::int32_t rows,
-                              std::int32_t cols, void* out, cudaStream_t stream);
 // The int8 fallback's weight transform: re-quantize a row-scaled E4M3 projection to Q8 group-32, the
 // layout the native expert kernel's Q8 route reads (RowSplit, one FP16 scale per 32-value group).
 // `out` holds the codes (rows*cols bytes, record = row*(cols/32)+group, lane within the record)
