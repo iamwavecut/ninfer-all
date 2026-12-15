@@ -5,8 +5,9 @@
 // in shared memory, each lane scoring one key and accumulating eight output dims online. Up to
 // eight queries split their positions over CTAs of 64 positions each (a grid fixed for any
 // position, so a graph replays it), and a second launch merges the partial softmaxes; wider calls
-// run the whole list in one CTA per (query, KV head), on tensor cores from Ampere on
-// (sparse_attention_tc_kernel, below).
+// run the whole list in one CTA per (query, KV head), on tensor cores where the card's generation
+// runs the storage faster there (sparse_attention_tc_kernel, below; byte_attention.cu for int8
+// keys and values).
 //
 // A quantized cache is decoded while a tile is staged, sixteen dimensions per thread, to FP16 in
 // shared memory: keys in the rotated basis the append stored them in, against a query rotated by
@@ -32,6 +33,7 @@
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
+#include "ops/sparse_attention/byte_attention.h"
 #include "ops/sparse_attention/split.h"
 
 #include <cuda_bf16.h>
@@ -1108,6 +1110,28 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
         std::snprintf(key, sizeof(key), "sparse_attention/%s/%d/%dx%d/%s", format, 1 << Shift,
                       planes.heads, Group, split ? "split" : "simt");
         route = device_route_schedule(key, tokens);
+    }
+    if constexpr (Storage == KvCacheStorage::Int8Group64) {
+        if (!split && route != "scalar" && route != "packed" &&
+            detail::byte_attention_faster(current_device_tier())) {
+            detail::launch_byte_attention({.q           = q,
+                                           .first       = first,
+                                           .selected    = selected,
+                                           .counts      = counts,
+                                           .k_pages     = planes.k,
+                                           .v_pages     = planes.v,
+                                           .k_scales    = planes.k_scale,
+                                           .v_scales    = planes.v_scale,
+                                           .block_table = table,
+                                           .out         = out,
+                                           .scale       = scale,
+                                           .tokens      = tokens,
+                                           .kv_heads    = planes.heads,
+                                           .group       = Group,
+                                           .streamed    = Shift == 2},
+                                          stream);
+            return;
+        }
     }
     if (!split && route != "scalar" && route != "packed" &&
         launch_tensor_cores<Group, Storage, Shift>(q, first, selected, counts, planes, table,

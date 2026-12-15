@@ -1343,18 +1343,24 @@ not.
 ## Execution
 
 - The residual is a four-stream hyper-connection stack kept in FP32 between layers.
+  A read of more than eight tokens runs from Ampere on in three launches that keep the normalized
+  stack and the gate logits out of device memory
+  ([measurements](qwen4-35b-a3b.md#prompt-attention-on-tensor-cores)); older cards run cuBLAS
+  products beside FP32 kernels.
 - The 36 Gated DeltaNet layers run the Qwen3.5 GDN kernels with a sigmoid output gate; the 12 sparse
   attention layers run the block indexer and attend only to the blocks it selects (plain dense
   attention below 2,051 positions). A call of more than eight tokens attends on tensor cores where
   they measured faster than the SIMT kernel (1,024 queries over 2,051 positions): on Blackwell in
-  every KV format, on Ampere and Ada in all but the 8-bit-key formats (`int8`, `rk8v4`, `fp8`,
-  `k8v4`), on Turing in all but `bf16` and `bf16p`, whose BF16 tiles it emulates. Volta keeps the
-  SIMT kernel. One CTA per token and KV head takes the head's twelve query heads as one 16-row
-  tile against 32-position tiles of the selected keys and values.
-  A BF16 cache scores exact BF16 products in FP32 and takes the probabilities in three BF16 parts,
-  all 24 bits of each; FP16 tiles (an FP16 or a decoded cache) take the query and the probabilities
-  in two FP16 parts, about 22 bits of each; the softmax and the sums stay FP32. The outputs are not
-  the SIMT kernel's bits, so a later layer's indexer can select other blocks
+  every KV format, on Ampere and Ada in all but the 8-bit-key formats `rk8v4`, `fp8` and `k8v4`, on
+  Turing in all but `bf16` and `bf16p`, whose BF16 tiles it emulates. Volta keeps the SIMT kernel.
+  One CTA per token and KV head takes the head's twelve query heads as one 16-row tile against
+  32-position tiles of the selected keys and values. A BF16 cache scores exact BF16 products in FP32
+  and takes the probabilities in three BF16 parts, all 24 bits of each; FP16 tiles (an FP16 or a
+  decoded cache) take the query and the probabilities in two FP16 parts, about 22 bits of each; the
+  softmax and the sums stay FP32. From Ampere on an `int8` cache enters s8 products as it is stored,
+  against three 8-bit digits of the query and of the probabilities
+  ([measurements](qwen4-35b-a3b.md#prompt-attention-on-tensor-cores)). The outputs are not the SIMT
+  kernel's bits, so a later layer's indexer can select other blocks
   ([measurements](#prompt-attention-on-tensor-cores)).
 - The PLE layer reads its 16 n-gram rows per token from the table's file (IQ4_NL rows decoded on
   the GPU).
@@ -1953,8 +1959,8 @@ The hyper-connection projections (97 down/up pairs and 96 inject matrices) are s
 0.67 GB instead of 1.27 GB in BF16. On the rented RTX 3090 of the tier measurements, plain decode
 went from 81.3-93.6 to 84.5-97.7 tok/s and decode with three MTP drafts from 84.5-114.4 to 83.0-120.4.
 Up to eight tokens the kernels decode the weights to exact FP32 values; wider calls round them to
-BF16 for the tensor-core products, which costs prompts and batches of nine or more tokens 5-57% more
-for these reads. For target decoding and verification calls of up to eight tokens,
+BF16 for the tensor-core products
+([measurements](qwen4-35b-a3b.md#prompt-attention-on-tensor-cores)). For target decoding and verification calls of up to eight tokens,
 the device profile selects the [hyper-connection schedule](device-profiles.md) at width
 one. This keeps the order of the sums when the batch or draft count changes.
 For each group of four FP32 values in stream normalization, the kernel rounds the
@@ -1989,8 +1995,10 @@ the SIMT kernel's time over the tensor-core kernel's, 2026-11-23:
 | `rk2v4-e8` | 1.07 | 1.07 | 1.53 |
 
 The engine runs the tensor-core kernel where the column is above 1: Blackwell in every format,
-Ampere and Ada in all but the four 8-bit-key formats, Turing in all but `bf16` and `bf16p`. The
-Turing column is an Op result only: no Flash-Next prompt was timed on a Turing card.
+Ampere and Ada in all but the four 8-bit-key formats, Turing in all but `bf16` and `bf16p`. From
+Ampere on `int8` has a tensor-core kernel of its own
+([measurements](qwen4-35b-a3b.md#prompt-attention-on-tensor-cores)), which the table does not
+include. The Turing column is an Op result only: no Flash-Next prompt was timed on a Turing card.
 
 The IQ3_S release with host experts (`ninfer-serve --expert-residency host --max-context 65536
 --spec none`), one request with a 31,867-token and one with a 5,468-token prompt, prefill in

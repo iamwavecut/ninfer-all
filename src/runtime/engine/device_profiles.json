@@ -191,7 +191,6 @@
      "routes": {
         "qwen4_sparse_rows/int8/h2048": [[3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
         "qwen4_plain_graphs/int8/h2048": [[1, ""], [2, "on"], [3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
-        "hyper_connection_prompt/q8_0/2048": [[383, ""], [512, "fused"]],
         "kv_stream/selected/int8/h2": [[196607, ""], [262144, "on"]],
         "gguf_shared_middle/q8_0/2048": [[1, ""], [8, "prepared"]],
         "attn_i8_small/h24/int8/w2": [[8192, "4x2x32e"], [1048576, ""]],
@@ -2375,7 +2374,7 @@
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
         "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]]
      }},
-    {"hardware_class": "nvidia-rtx-pro-4500-blackwell-sm120", "multiprocessors": 82, "origin": "built in: RTX PRO 4500 Blackwell at 200 W, 2026-11-23; MoE vector columns at 200 W, 2026-11-24; ternary small-T 33-64 columns at 200 W, 2026-11-28",
+    {"hardware_class": "nvidia-rtx-pro-4500-blackwell-sm120", "multiprocessors": 82, "origin": "built in: RTX PRO 4500 Blackwell at 200 W, 2026-11-23; MoE vector columns at 200 W, 2026-11-24; ternary small-T 33-64 columns at 200 W, 2026-11-28; PTQ1_0 matrix, GGUF projection, hyper-connection, head, route and dense-row keys at 200 W, 2026-12-15",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[8192, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -2536,7 +2535,28 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]]
+        "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]],
+        "gguf_matrix/ptq1_0": [[32, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[5, "static_k"], [6, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[3, ""], [6, "aligned_r4"], [7, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[5, "aligned_r2"], [6, "static_k"], [7, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x6144": [[3, ""], [4, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[3, "aligned_r4"], [4, "aligned_r2"], [6, "aligned_r4"], [8, "static_k"]],
+        "hyper_connection/bf16/2048": [[8, ""]],
+        "hyper_connection/bf16/2560": [[8, ""]],
+        "hyper_connection/bf16/5120": [[8, ""]],
+        "hyper_connection/q8_0/2048": [[8, ""]],
+        "hyper_connection/q8_0/2560": [[6, "narrow"], [7, ""], [8, "narrow"]],
+        "hyper_connection/q8_0/5120": [[7, "narrow"], [8, ""]],
+        "moe_dense_rows/bf16": [[16384, ""]],
+        "moe_dense_rows/mxfp8": [[16384, ""]],
+        "moe_route/bf16/2048": [[4, "two_columns"], [8, ""]],
+        "moe_route/bf16/2560": [[5, ""], [6, "two_columns"], [8, ""]],
+        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]]
      }},
     {"hardware_class": "nvidia-rtx-pro-5000-blackwell-sm120", "multiprocessors": 110, "origin": "built in: RTX PRO 5000 Blackwell at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles, MoE vector columns at 300 W, 2026-12-07; GGUF projections, BF16 router and Q6 head at 300 W, 2026-12-14; gguf_grouped_columns keys from FutoTan's measurement, 2026-12-15",
      "routes": {
