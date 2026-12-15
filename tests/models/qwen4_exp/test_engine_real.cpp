@@ -1248,11 +1248,16 @@ void hybrid_test(const char* artifact) {
 // verification graphs, logprob strides and recovery. Without --spec, host experts draft with the
 // DFlash2 drafter of an artifact that carries one (Qwen4-35B-A3B keeps its MTP block),
 // kAutomaticDFlash2Tokens a round with the floor kAutomaticDFlash2MinP, else with the MTP block,
-// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP; --draft-min-p sets another
-// floor (zero: the whole window). DFlash2 drafts at most seven tokens a round.
+// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP (Qwen4-35B-A3B:
+// kAutomaticLongDraftTokens and kAutomaticLongDraftMinP); --draft-min-p sets another floor (zero:
+// the whole window). DFlash2 drafts at most seven tokens a round.
 void draft_confidence_test(const char* artifact) {
     const auto input = tokens(128, 47);
     std::vector<ninfer::TokenId> one_draft;
+    const ninfer::artifact::Reader reader(artifact);
+    const auto& text = reader.directory().components.at("text").config;
+    const bool a3b   = text.contains("num_experts") && !text.contains("latent_moe") &&
+                     text.value("hidden_size", std::int64_t{0}) == 2048;
     struct Case {
         unsigned drafts;
         std::optional<float> floor;
@@ -1277,9 +1282,11 @@ void draft_confidence_test(const char* artifact) {
             const bool dflash2 = resolved.backend == ninfer::SpeculativeBackend::DFlash2;
             check((dflash2 || resolved.backend == ninfer::SpeculativeBackend::Mtp) &&
                       drafts == (dflash2 ? SpeculativeOptions::kAutomaticDFlash2Tokens
+                                 : a3b   ? SpeculativeOptions::kAutomaticLongDraftTokens
                                          : SpeculativeOptions::kAutomaticDraftTokens) &&
                       floor == c.floor.value_or(dflash2 ? SpeculativeOptions::kAutomaticDFlash2MinP
-                                                        : SpeculativeOptions::kAutomaticDraftMinP),
+                                                : a3b ? SpeculativeOptions::kAutomaticLongDraftMinP
+                                                      : SpeculativeOptions::kAutomaticDraftMinP),
                   "host experts draft with the automatic drafter's width, and its floor unless "
                   "one is set");
         }
@@ -1323,12 +1330,8 @@ void draft_confidence_test(const char* artifact) {
                   "variable-width generation recovers after cancellation");
         }
     }
-    // Qwen4-35B-A3B's device experts draft kAutomaticDeviceDraftTokens a round without --spec,
-    // through the first draft at or below kAutomaticDeviceDraftMinP.
-    const ninfer::artifact::Reader reader(artifact);
-    if (const auto& text = reader.directory().components.at("text").config;
-        text.contains("num_experts") && !text.contains("latent_moe") &&
-        text.value("hidden_size", std::int64_t{0}) == 2048) {
+    // Qwen4-35B-A3B's device experts draft as many without --spec.
+    if (a3b) {
         using ninfer::SpeculativeOptions;
         auto o                  = options(artifact);
         o.devices               = {0};
@@ -1339,9 +1342,9 @@ void draft_confidence_test(const char* artifact) {
         ninfer::Engine engine(o);
         const auto& resolved = engine.options().speculative;
         check(resolved.backend == ninfer::SpeculativeBackend::Mtp &&
-                  resolved.draft_tokens == SpeculativeOptions::kAutomaticDeviceDraftTokens &&
-                  resolved.draft_min_p == SpeculativeOptions::kAutomaticDeviceDraftMinP,
-              "A3B's device experts draft with their own width and floor");
+                  resolved.draft_tokens == SpeculativeOptions::kAutomaticLongDraftTokens &&
+                  resolved.draft_min_p == SpeculativeOptions::kAutomaticLongDraftMinP,
+              "A3B's device experts draft with the long chain's width and floor");
         const auto result = engine.generate(engine.prepare_tokens(input), request(64));
         check(result.generated_token_ids.size() == 64 && result.speculative.rounds > 0,
               "A3B's device experts draft at their floor");

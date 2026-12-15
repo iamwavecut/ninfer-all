@@ -58,8 +58,8 @@ struct SpeculativeOptions {
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses Flash-Next MTP (automatic; kAutomaticDeviceDraftMinP for
-    // Qwen4-35B-A3B's device experts), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic; kAutomaticLongDraftMinP for
+    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
@@ -111,28 +111,28 @@ struct SpeculativeOptions {
     // The backend was left to the Engine (no --spec): a MoE model whose artifact carries a drafter
     // drafts with it, since a verification window's routes share the layer's missing experts:
     // Qwen3.8-Flash-Next with host experts with its DFlash2 drafter, kAutomaticDFlash2Tokens a
-    // round verified through the first draft at or below kAutomaticDFlash2MinP, or without one
-    // with its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
+    // round verified through the first draft at or below kAutomaticDFlash2MinP, or without one with
+    // its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
     // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
-    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round ending at the first
-    // draft at or below kAutomaticDeviceDraftMinP, with its MTP block
-    // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
-    // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
-    // them unless lookup_ngram is set; Flint at max_concurrency
-    // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
-    // with its assistant, kAutomaticDraftTokens a round with host or disk experts; its 26B-A4B
-    // also takes kAutomaticDeviceDraftTokens beside the context lookup with device experts at
-    // max_concurrency 1 on one device; Inkling 2 at
+    // max_concurrency up to kMaximumMtpRows on one device, with device or host experts
+    // kAutomaticLongDraftTokens a round ending at the first draft at or below
+    // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
+    // drafter, its MTP rounds at max_concurrency 1 on one device, device or host experts, with a
+    // context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint
+    // at max_concurrency 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram
+    // is set; the Gemma 4 26B-A4B with its assistant, kAutomaticLongDraftTokens and
+    // kAutomaticLongDraftMinP, with host or disk experts and, beside the context lookup, with
+    // device experts at max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
-    static constexpr std::uint32_t kAutomaticDeviceDraftTokens = 2;
+    static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
-    static constexpr float kAutomaticDeviceDraftMinP           = 0.8F;
+    static constexpr float kAutomaticLongDraftMinP             = 0.9F;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;

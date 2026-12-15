@@ -1211,8 +1211,8 @@ on one device ([DFlash2](#dflash2-speculative-decoding); a Qwen4-35B-A3B artifac
 block); with disk experts it decodes without
 drafts ([below](#mtp-with-several-requests)), and `--spec none` decodes without drafts. An
 [Edge0](edge0.md#drafting) artifact also drafts with device experts when the engine serves one
-request at a time, and a [Qwen4-35B-A3B](qwen4-35b-a3b.md#running) artifact then drafts two tokens
-a round on one device. Decoding
+request at a time, and a [Qwen4-35B-A3B](qwen4-35b-a3b.md#running) artifact drafts up to six tokens a
+round with host experts and, on one device, with device experts. Decoding
 requests then run rounds: the MTP block (one more sparse-attention layer with its own 512-expert
 MoE, its own final mixer and the model's head, or the artifact's proposal head) drafts N tokens
 from the stack the model left at the request's last position (the head's argmax at each step; with `--gumbel-sampling` a sampled
@@ -1243,8 +1243,8 @@ The first draft at or below the floor participates in verification. Eager chains
 the confidence on the host between steps. Verification widths up to 8 have their own CUDA Graphs. A round of several requests runs without
 graphs; the graphs of a single request's passes are captured at startup and shared by the
 sequences. The floor is part of the disk context-cache profile. `--spec mtp` keeps the full window
-unless `--draft-min-p` is set; the automatic drafting uses 0.5 (0.8 for Qwen4-35B-A3B's two
-drafts with device experts, [MTP with a confidence
+unless `--draft-min-p` is set; the automatic drafting uses 0.5 (0.9 for Qwen4-35B-A3B's six
+drafts, [MTP with a confidence
 floor](qwen4-35b-a3b.md#mtp-with-a-confidence-floor-on-one-gpu)) unless `--draft-min-p` sets another
 floor (0 keeps the full window). On an RTX 4090 with the IQ3_S release's
 host experts (EPYC 7V13, 32-CPU quota, 64K context; 256 greedy tokens after a code prompt, a prose

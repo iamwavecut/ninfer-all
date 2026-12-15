@@ -583,8 +583,8 @@ llama.cpp `23b0202`'s `llama-server` with the same GGUF and drafter (`--spec-typ
 thinking off) decodes the same greedy requests at 131.4 tok/s plainly, 186.4 with one draft, 201.6
 with two and 195.2 with three (acceptance 0.79, 0.70, 0.61).
 
-Two drafts are the best default: within 1% of three on short prompts, ahead after long ones and
-when sampling. `--adaptive-mtp` with three drafts kept all three on this set (293.7), and
+Without a floor two drafts decode best: within 1% of three on short prompts, ahead after long ones
+and when sampling. `--adaptive-mtp` with three drafts kept all three on this set (293.7), and
 `--lookup-ngram 8` at three drafts a round found little to copy (292.9). On the corpus
 continuation of `ninfer_bench` (`-pg 10000,256;40000,256`), where the source text repeats, two
 drafts decode at 236.1 tok/s after 10,000 tokens and 210.1 after 40,000 (plain: 190.4 and 162.2).
@@ -597,12 +597,21 @@ Python function and a summary of a 2,000-token text decoded within 0.3% of the a
 same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram 4` cost 7% on the
 Python function (287.0 against 308.5).
 
-With host or disk experts, an artifact with the assistant uses three drafts per round by default.
-With device experts, 26B-A4B uses two drafts per round at `--max-concurrency 1` on one GPU.
-This setting also uses `--lookup-ngram 8`, which cost 0.5% on the 14 prompts below (640.8-641.2 against 637.5 tok/s on
-an RTX 5090, the same answers); it was not measured on the 31B or with host or disk experts, whose
-default adds none. The assistant takes device memory that a start without it leaves to the context;
-`--spec none` leaves it out.
+26B-A4B drafts with its assistant by default with host or disk experts, and with device experts at
+`--max-concurrency 1` on one GPU: up to six tokens a round, which ends at the first draft at or
+below probability 0.9 (`--draft-min-p`). Over ten requests of up to 512 tokens (code, summaries,
+reasoning, stories in Russian, JSON; greedy or sampled; INT8 KV, a context of 32,768, no context
+lookup, two runs each with the same texts, 2026-12-15) an RTX PRO 4500 Blackwell (200 W) decoded, by
+drafts and floor, 367.2 tok/s (2, none), 369.9 (2, 0.8), 388.7 (4, 0.5), 399.6 (4, 0.8), 410.1 (6,
+0.8), 415.0 (6, 0.9) and 407.3 (7, 0.8); no request was slower at six drafts and 0.9 than at two.
+With host experts and 9,600 MiB of that card free, the same requests decoded at 242.5 tok/s (3
+drafts, no floor), 246.7 (3, 0.5), 260.5 (4, 0.9), 253.2 (6, 0.8) and 269.0 (6, 0.9), each faster at
+six drafts and 0.9 than at three.
+
+With device experts it also uses `--lookup-ngram 8`, which cost 0.5% on the 14 prompts below
+(640.8-641.2 against 637.5 tok/s on an RTX 5090, the same answers); it was not measured on the 31B
+or with host or disk experts, whose default adds none. The assistant takes device memory that a
+start without it leaves to the context; `--spec none` leaves it out.
 
 26B-A4B, 14 prompts of up to 400 greedy output tokens, int8 KV, one request on one GPU,
 December 8, 2026. Each cell gives aggregate decode tokens per second for one server start.

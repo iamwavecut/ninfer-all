@@ -379,20 +379,19 @@ The smaller tables are for machines short of disk space, and IQ4_NL is not for t
 ([the n-gram tables](#the-n-gram-tables)).
 
 Serving one to 32 requests at once on one GPU with every expert, the engine drafts with the MTP
-block, two tokens a round, each round ending at the first draft at or below probability 0.8 ([MTP
-with a confidence floor on one GPU](#mtp-with-a-confidence-floor-on-one-gpu)); a step of several
-requests runs plain while plain steps of that many requests decode faster, which the engine measures
-as it serves ([Adaptive MTP](serving.md#adaptive-mtp)). Where a request's last eight tokens appeared
-earlier in its sequence, it verifies up to 31 tokens of what followed them instead, seven at first,
-then twice as many after each round that kept them all; beside other requests it does so once its
-last 48 tokens are a copy ([Context lookup](#context-lookup)). On an RTX 3090 (UD-IQ4_XS, INT8 KV,
-greedy 300-word stories, medians of five waves) 1, 2, 4 and 8 requests at once decoded 214.2, 269.6,
-359.8 and 472.5 tok/s, and 170.8, 250.9, 363.5 and 481.6 without drafts: at four and eight requests
-1.0% and 1.9% slower than plain steps throughout. At eight, an nsys profile showed 1.5% more GPU
-time a token, in the block's catch-up and prompt passes and in the rounds that verify drafts once
-fewer requests remain. With host experts it looks up at `--max-concurrency 1` only, up to seven
-tokens, and drafts three tokens a round at the floor 0.5, as Flash-Next does
-([MTP](qwen3-8-flash-next.md#mtp-speculative-decoding)), also where the artifact carries RadixArk's
+block, up to six tokens a round, each round ending at the first draft at or below probability 0.9
+([MTP with a confidence floor on one GPU](#mtp-with-a-confidence-floor-on-one-gpu)); a step of
+several requests runs plain while plain steps of that many requests decode faster, which the engine
+measures as it serves ([Adaptive MTP](serving.md#adaptive-mtp)). Where a request's last eight tokens
+appeared earlier in its sequence, it verifies up to 31 tokens of what followed them instead, seven
+at first, then twice as many after each round that kept them all; beside other requests it does so
+once its last 48 tokens are a copy ([Context lookup](#context-lookup)). On an RTX 3090 (UD-IQ4_XS,
+INT8 KV, greedy 300-word stories, medians of five waves) 1, 2, 4 and 8 requests at once decoded
+214.2, 269.6, 359.8 and 472.5 tok/s, and 170.8, 250.9, 363.5 and 481.6 without drafts: at four and
+eight requests 1.0% and 1.9% slower than plain steps throughout. At eight, an nsys profile showed
+1.5% more GPU time a token, in the block's catch-up and prompt passes and in the rounds that verify
+drafts once fewer requests remain. With host experts it looks up at `--max-concurrency 1` only, up
+to seven tokens, and drafts as with device experts, also where the artifact carries RadixArk's
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](#dflash2-drafting)). The drafts
 go through the artifact's proposal head when it stores one, beside the rare tokens of the text
 itself ([Drafted rounds](#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
@@ -848,10 +847,10 @@ five-sentence summary, tokens a round in parentheses:
 | Placement | Drafts | UD-Q8_K_XL, tok/s | Q8_0, tok/s |
 |---|---|---:|---:|
 | One GPU | none | 137.8 | 150.9 |
-|  | automatic: MTP, 2 drafts, and context lookup | 233.5 (2.36) | 268.7 (2.49) |
+|  | MTP, 2 drafts, and context lookup (then automatic) | 233.5 (2.36) | 268.7 (2.49) |
 |  | MTP, 3 drafts | 256.4 (2.89) | 294.1 (3.04) |
 | Experts in host memory | none | 120.6 | not run |
-|  | automatic: MTP, 3 drafts, and context lookup | 247.9 (2.85) | 275.1 (3.00) |
+|  | MTP, 3 drafts, and context lookup (then automatic) | 247.9 (2.85) | 275.1 (3.00) |
 |  | the same, half of the decode misses on the CPU | 248.2 (2.85) | not run |
 |  | MTP, 3 drafts | 250.6 (2.89) | not run |
 | Experts on disk | none, the automatic choice | 91.5 | not run |
@@ -1025,7 +1024,7 @@ cell, two where a range is given:
 | UD-Q4_K_M | in host memory | 122.8 | 173.7 | 152.5 | not run | 2.45, 1.83 |
 | Q8_0 | in host memory | 103.0 | 123.9 | 113.4 | not run | 2.37, 1.81 |
 
-With host experts the engine drafts three tokens a round and keeps 2.67 GiB (UD-Q4_K_M) or
+With host experts the engine drafted three tokens a round and kept 2.67 GiB (UD-Q4_K_M) or
 2.83 GiB (Q8_0) of weights on the GPU beside the expert cache; greedy prose without drafts decoded
 at 126.6 and 109.5 tok/s, so drafting gained 20% and 3.6% on prose, 41% and 20% on code. Every run
 with drafts wrote the tokens of the same run without them. The automatic rows predate the
@@ -1060,7 +1059,8 @@ and on disk alike.
   their values in the codes' order, two tables and four byte permutations a word, and the sums of
   several columns share their lane exchanges. [Expert kernels by width](#expert-kernels-by-width)
   has the numbers.
-- Two drafts a round decode faster than three at this step cost. Through the whole head with the
+- Without a high floor two drafts a round decoded faster than three at this step cost
+  ([with one](#mtp-with-a-confidence-floor-on-one-gpu) six do). Through the whole head with the
   floor 0.5, UD-IQ4_XS decoded 227.8 tok/s with two drafts and 211.8 with three on code, 185.1 and
   176.6 on greedy prose; UD-IQ1_S 245.9 and 239.4 on code, 199.5 and 202.8 on prose. Without the
   floor, three drafts decoded UD-IQ4_XS's prose at 155.5 tok/s, slower than none (161.8). Through the
@@ -1180,18 +1180,32 @@ For all five settings, each build returned the same reasoning and answer for eac
 two-draft, 0.5-floor setting, then the automatic one, on the 4090 measured 331.9 and 334.0 tokens
 per second.
 
-The automatic two drafts with device experts stop at the floor 0.8. Against 0.5 (UD-IQ4_XS, the
-IQ4_NL table in RAM, INT8 KV, a 32,768-token context, 384 tokens of code, an explanation and a story
-in Russian at temperatures 0, 0.7 and 1, each twice, 2026-12-12), the sum of the 18 decode rates rose
-0.86% on an RTX 3090 (13 of 18 faster, -0.8% to +4.4%), 1.51% on an RTX 4090 (16 faster; code at
-0.7 lost 1.7% and 3.2%) and 2.43% on an RTX 5090 (15 faster, -1.1% to +11.8%). On the 5090 the
-floors 0.9 and 0.95 summed within 0.1% of 0.8, and four requests at once (`--max-concurrency 4`,
-greedy stories, three waves) decoded 672, 704 and 679 tok/s against 634, 667 and 672 (+4.3%). After
-a 252,351-token prompt (RTX 3090, 262,144 positions, 256 greedy tokens) the floors 0.8 and 0.5
-decoded 219.2 and 219.3 tok/s, and 234.3 to 234.7 and 233.5 from the cached prompt. With
-host experts, whose rounds draft three tokens, 0.8 decoded code 15% and 9% slower than 0.5 on the
-5090 (greedy and at temperature 1) and the explanation and story within -9% to +4%, so host
-experts keep 0.5.
+Without `--spec` a round drafts up to six tokens and ends at the first draft at or below 0.9, with
+device and with host experts. The floor lets the chain run on through code, lists and copies, where
+the block is sure of every token, and ends it after one or two drafts in prose. The table gives the
+decode speed (the mean time a token, as tok/s) over ten requests of up to 512 tokens by drafts and
+floor, through `ninfer-serve` without the context lookup, 2026-12-15: code rewritten and written, a
+summary and a critique of 9,000-byte texts, an explanation and two stories in Russian, a word problem
+and a JSON list, greedy or at temperatures 0.7 and 1, two runs each. UD-IQ4_XS, the IQ4_NL table in
+RAM, INT8 KV, a context of 32,768; the host-expert runs left 11,600 MiB of device memory free. Each
+card gave the same texts in every row.
+
+| Drafts, floor | RTX 3090 (370 W) | RTX PRO 4500 Blackwell (200 W) | RTX 3090, host experts | RTX PRO 4500, host experts |
+|---|---:|---:|---:|---:|
+| 2, 0.8 | 286.3 | 342.8 | | |
+| 3, 0.5 | | | 204.0 | 211.4 |
+| 3, 0.8 | 302.8 | 355.5 | 207.4 | 192.5 |
+| 4, 0.8 | 306.3 | 365.3 | 209.9 | 215.3 |
+| 6, 0.8 | 314.0 | 372.9 | 213.8 | 220.0 |
+| 6, 0.9 (automatic) | 315.4 | 375.0 | 214.0 | 223.7 |
+| 7, 0.9 | 316.1 | 374.9 | | |
+| 8, 0.8 | 295.8 | | | |
+| 12, 0.8 | 292.1 | | | |
+
+With device experts six drafts at 0.9 gained most on code and JSON (333.1 to 416.1 tok/s on the RTX
+3090, 391.1 to 493.5 on the RTX PRO 4500) and nothing on the stories (222.4 and 221.9 to 221.8 and
+220.8; 277.1 and 274.7 to 277.4 and 270.6). Past seven drafts a verification has more than eight
+columns, which take other kernels, and a round costs more than its extra drafts bring.
 
 ### Context lookup
 
@@ -1200,12 +1214,11 @@ Without `--spec`, a request on one device drafts with the MTP block and a contex
 `--max-concurrency 1`: where its last eight tokens appeared earlier in the sequence, the round
 verifies up to 31 tokens of what followed them with device-resident GGUF experts and up to seven
 elsewhere (`--lookup-draft-tokens`, which sets the width explicitly) in place of the MTP block's
-drafts (two with device experts, three with host experts). The first lookup proposes seven tokens,
-and each one that the target keeps whole doubles the next. Copying text from the prompt then commits
-several tokens a round; elsewhere the lookup rarely proposes. Beside other requests, whose steps
-every column of a round delays, only a request that is copying looks up: one whose last 48 tokens
-are those before the place it proposes from. `--spec mtp` drafts without the lookup unless
-`--lookup-ngram` is given.
+drafts. The first lookup proposes seven tokens, and each one that the target keeps whole doubles the
+next. Copying text from the prompt then commits several tokens a round; elsewhere the lookup rarely
+proposes. Beside other requests, whose steps every column of a round delays, only a request that is
+copying looks up: one whose last 48 tokens are those before the place it proposes from. `--spec mtp`
+drafts without the lookup unless `--lookup-ngram` is given.
 
 Another RTX 3090 (350 W, its default limit, PCIe 4.0 x16, driver 595.91.07, EPYC 7502, CUDA 13.4.3,
 the build for `75;80;86;89;120a`, 2026-12-05), UD-IQ4_XS with the IQ4_NL table held in RAM
@@ -1219,7 +1232,7 @@ the 2K text with "Repeat the text above word for word" (400), and six short prom
 |---|---:|---:|---:|---:|---:|---:|
 | none | 166.4 | 166.7 | 163.6 | 161.8 | 163.3 | 165.1 |
 | MTP, 2 drafts | 198.5-199.6 | 245.2-246.8 | 231.0-231.8 | 237.7-238.6 | 266.5-267.5 | 238.9-239.8 |
-| MTP and lookup 8, 7 drafts (automatic) | 199.0 | 245.3-245.5 | 230.1-230.3 | 237.7-237.8 | 497.2 | 246.6-246.8 |
+| MTP and lookup 8, 7 drafts (then automatic) | 199.0 | 245.3-245.5 | 230.1-230.3 | 237.7-237.8 | 497.2 | 246.6-246.8 |
 | MTP and lookup 12, 7 drafts | 198.9 | 245.4 | 228.5 | 237.9 | 493.7 | 246.5 |
 | MTP and lookup 6, 7 drafts | 199.0 | 245.5 | 231.6 | 234.0 | 502.5 | 246.3 |
 | MTP and lookup 4, 7 drafts | 199.2 | 238.9 | 224.3 | 225.7 | 502.6 | 244.5 |
@@ -1290,7 +1303,7 @@ tokens of WikiText (206). Decode tok/s, the range of two or three runs where giv
 | none | 166.0-169.0 | 155.7-168.3 | 166.5-166.7 | 166.7-170.6 | 157.5-167.1 |
 | MTP, 2 drafts, and lookup 8, 7 drafts | 583.3-586.6 | 602.1-604.2 | 600.6-603.8 | 208.1-222.4 | 227.8-266.1 |
 | MTP, 2 drafts, and lookup 8, 15 drafts | 624.4 | 646.7 | 647.2 | 223.7 | 266.8 |
-| MTP, 2 drafts, and lookup 8, 31 drafts (automatic) | 642.5-647.1 | 669.8-673.3 | 669.0-673.5 | 222.9-224.3 | 266.3-268.0 |
+| MTP, 2 drafts, and lookup 8, 31 drafts (then automatic) | 642.5-647.1 | 669.8-673.3 | 669.0-673.5 | 222.9-224.3 | 266.3-268.0 |
 | the same with the KV of 4,096 positions resident | 645.7-648.2 | 670.0-671.5 | 673.0-673.2 | 224.2 | 267.5-267.6 |
 | MTP, 12 drafts | 415.4 | 393.1 | 378.0 | 77.8 | 122.9 |
 
@@ -1309,7 +1322,7 @@ prompts and settings once each:
 |---|---:|---:|---:|---:|---:|
 | none | 363.3 | 360.8 | 362.3 | 372.4 | 360.6 |
 | MTP, 2 drafts, and lookup 8, 7 drafts | 1,162.2 | 1,237.3 | 1,234.1 | 449.1 | 520.0 |
-| MTP, 2 drafts, and lookup 8, 31 drafts (automatic) | 1,450.1 | 1,589.7 | 1,587.9 | 448.8 | 521.6 |
+| MTP, 2 drafts, and lookup 8, 31 drafts (then automatic) | 1,450.1 | 1,589.7 | 1,587.9 | 448.8 | 521.6 |
 
 There 31 lookup drafts copied 1.25-1.29 times as fast as seven, the story and the summary within
 0.3%, and every text and log-probability equaled decoding without drafts.
@@ -2159,11 +2172,11 @@ summary of 126,811 tokens of WikiText, cold and then from the context cache. Tok
 | Card | Drafts | Code | Explanation | Story | Script edit | Summary 127K |
 |---|---|---:|---:|---:|---:|---:|
 | RTX 4090 | none | 267.3, 268.2 | 268.5, 268.5 | 268.4, 268.4 | 262.4 | 239.7, 239.6 |
-| | automatic (MTP, 2 drafts, and lookup) | 391.0, 384.4 | 363.0, 366.8 | 322.2, 323.8 | 1,059.8 | 323.9, 325.0 |
+| | MTP, 2 drafts, and lookup (then automatic) | 391.0, 384.4 | 363.0, 366.8 | 322.2, 323.8 | 1,059.8 | 323.9, 325.0 |
 | | DFlash2, 4, floor 0.7 | 492.8, 508.3 | 372.9, 373.1 | 256.5, 257.5 | 526.9 | 290.4, 284.4 |
 | | DFlash2, 4, floor 0.7, and lookup 8 | 417.7, 365.4 | 371.4, 373.1 | 257.0, 255.7 | 884.4 | 287.6, 288.2 |
 | RTX 5090 | none | 337.4, 381.1 | 330.8, 381.6 | 339.8, 381.0 | 370.5 | 331.0, 336.9 |
-| | automatic (MTP, 2 drafts, and lookup) | 519.6, 503.0 | 519.2, 523.1 | 471.6, 468.9 | 1,353.8 | 493.3, 490.1 |
+| | MTP, 2 drafts, and lookup (then automatic) | 519.6, 503.0 | 519.2, 523.1 | 471.6, 468.9 | 1,353.8 | 493.3, 490.1 |
 | | DFlash2, 4, floor 0.7 | 723.2, 530.8 | 545.9, 554.3 | 362.0, 362.9 | 790.3 | 406.4, 414.1 |
 | | DFlash2, 4, floor 0.7, and lookup 8 | 545.0, 492.5 | 541.8, 553.8 | 359.6, 356.6 | 1,377.1 | 398.2, 397.9 |
 
