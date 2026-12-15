@@ -77,6 +77,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/ple_inject/ple_inject.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ple_inject/ngram_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/qsa_indexer/qsa_indexer.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/sparse_attention/byte_attention.cu"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_attention/sparse_attention.cu"
   "${CMAKE_CURRENT_LIST_DIR}/sparse_attention/split.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kv_stream/kv_stream.cu"
