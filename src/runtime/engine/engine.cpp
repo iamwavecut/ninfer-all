@@ -1,4 +1,6 @@
 #include "ninfer/engine.h"
+
+#include "ninfer/action.h"
 #include "text/bad_words.h"
 #include "text/banned_scripts.h"
 #include "text/structured_output.h"
@@ -386,6 +388,11 @@ EngineOptions with_family_speculation(EngineOptions options) {
 
 // The Engine's options: each family's resolution of the request's, then their normalization.
 EngineOptions prepared_engine_options(EngineOptions options) {
+    if (ActionEngine::accepts(options.artifact_path)) {
+        throw std::invalid_argument("this artifact is an action model (DexterPolicy): it answers "
+                                    "observations with cursor rows, not prompts with text, and "
+                                    "runs in a server of its own, ninfer-serve FILE");
+    }
     return runtime::normalize_engine_options(with_family_speculation(
         with_family_context_cache(with_family_attention(with_family_steering(with_family_embedding(
             with_family_kv_host_tier(with_expert_options(std::move(options)))))))));
