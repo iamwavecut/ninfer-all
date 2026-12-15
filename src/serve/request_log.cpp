@@ -654,10 +654,12 @@ std::string format_request_done(const RequestLogContext& context,
             << "us/round";
     }
     out << " speculative=" << speculative_str(metrics);
-    if (outcome.thinking.requested_budget) {
-        out << " thinking_budget=" << *outcome.thinking.requested_budget;
+    if (outcome.thinking.requested_budget || outcome.thinking.effective_budget) {
+        if (outcome.thinking.requested_budget) {
+            out << " thinking_budget=" << *outcome.thinking.requested_budget;
+        }
         if (outcome.thinking.effective_budget &&
-            *outcome.thinking.effective_budget != *outcome.thinking.requested_budget) {
+            outcome.thinking.effective_budget != outcome.thinking.requested_budget) {
             out << " effective_thinking_budget=" << *outcome.thinking.effective_budget;
         }
         out << " model_thinking=" << outcome.thinking.model_thinking_tokens
@@ -776,6 +778,7 @@ std::string format_server_start_json(
         {"default_thinking",
          options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
         {"default_thinking_budget", std::move(default_thinking_budget)},
+        {"thinking_answer_reserve", options.thinking_answer_reserve},
         {"reasoning_loop", product::reasoning_loop_name(options.reasoning_loop)},
         {"default_reasoning_effort", std::move(default_reasoning_effort)},
         {"default_preserve_thinking",

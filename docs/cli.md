@@ -78,7 +78,9 @@ The inserted suffix is never truncated, and a request is never rejected for lack
 When the output capacity left after the budget cannot hold the complete tokenizer-derived control
 suffix plus one post-close model token, Engine lowers the effective budget so both fit. When the
 whole capacity is no larger than that, the budget cannot be enforced, so thinking runs to the
-`--max-new` limit and may end inside the reasoning. The run summary prints `effective thinking
+`--max-new` limit and may end inside the reasoning. Without a budget the Engine keeps the last
+`--thinking-answer-reserve` tokens of `--max-new` for the answer
+([serving](serving.md#openai-chat-completions)). The run summary prints `effective thinking
 budget` when it differs from the requested one, and nothing extra when the budget is unenforced; the
 exact rule is in [Chat Completions](serving.md#openai-chat-completions).
 
@@ -455,6 +457,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--chat-template FILE` | use a local Jinja template | artifact template |
 | `--no-thinking` | disable thinking | template default |
 | `--thinking-budget N` | positive model-origin thinking-token cap; omitted means unlimited | unset |
+| `--thinking-answer-reserve N` | without a budget, output tokens kept for the answer, at most a third of `--max-new`: thinking still open there closes as at a budget; `0` keeps none | `512` |
 | `--reasoning-loop off\|stop\|conclude` | end the reply or close the thinking when it keeps repeating itself | `off` |
 | `--reasoning-effort none\|off\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template (`off` aliases `none`) | template default |
 | `--greedy` | exact argmax decoding | off |

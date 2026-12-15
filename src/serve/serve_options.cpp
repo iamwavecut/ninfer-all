@@ -694,6 +694,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                prompts\n"
            "  --default-thinking-budget N   cap model-origin thinking of thinking requests;\n"
            "                                control tokens count toward the output limit\n"
+           "  --thinking-answer-reserve N   output tokens a thinking request without a budget\n"
+           "                                keeps for its answer, at most a third of its\n"
+           "                                output limit: reasoning still open there closes\n"
+           "                                as at a budget (default 512; 0: off)\n"
            "  --thinking-budget-message TEXT\n"
            "                                notice a request gets at its thinking budget;\n"
            "                                the canonical </think> close is appended when\n"
@@ -1603,6 +1607,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+            continue;
+        }
+        if (arg == "--thinking-answer-reserve") {
+            const std::uint64_t reserve =
+                parse_u64(require_value("--thinking-answer-reserve"), "thinking-answer-reserve");
+            if (reserve > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--thinking-answer-reserve is out of range");
+            }
+            options.thinking_answer_reserve = static_cast<std::uint32_t>(reserve);
             continue;
         }
         if (arg == "--default-reasoning-effort") {

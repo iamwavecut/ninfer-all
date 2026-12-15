@@ -798,6 +798,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             request_options.execution.thinking.budget = request.thinking_budget
                                                             ? request.thinking_budget
                                                             : options_.default_thinking_budget;
+            request_options.execution.thinking.answer_reserve = options_.thinking_answer_reserve;
             request_options.execution.thinking.loop = options_.reasoning_loop;
             prepared.thinking_budget                = request_options.execution.thinking.budget;
         }
@@ -807,6 +808,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 request_options.execution.thinking.answer_now->mark_answering();
             }
             request_options.execution.thinking.budget.reset();
+            request_options.execution.thinking.answer_reserve = 0;
             prepared.thinking_budget.reset();
             prepared.effective_thinking_budget.reset();
         }
