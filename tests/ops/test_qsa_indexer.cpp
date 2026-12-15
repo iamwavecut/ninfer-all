@@ -65,8 +65,8 @@ std::vector<double> norm_rope(std::vector<double> x, const std::vector<float>& w
     const double attention = yarn.factor > 1.0 ? 0.1 * std::log(yarn.factor) + 1.0 : 1.0;
     for (int i = 0; i < 32; ++i) {
         const float frequency = pair_frequency(i, yarn);
-        const float angle     = static_cast<float>(position) * frequency;
-        const double c = std::cos(double(angle)) * attention, s = std::sin(double(angle)) * attention;
+        const double angle    = double(position) * double(frequency);
+        const double c = std::cos(angle) * attention, s = std::sin(angle) * attention;
         const double x1 = x[i], x2 = x[i + 32];
         x[i]      = x1 * c - x2 * s;
         x[i + 32] = x2 * c + x1 * s;

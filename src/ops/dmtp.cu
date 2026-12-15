@@ -1,5 +1,6 @@
 #include "ninfer/ops/dmtp.h"
 #include "core/device_launch.h"
+#include "ops/common/rope_angle.cuh"
 
 #include <cuda_bf16.h>
 #include <cmath>
@@ -104,8 +105,8 @@ History view(const CyclicKVCacheLayerView& cache) {
 }
 
 __device__ void rotate_pair(B* destination, const B* source, int p, int i) {
-    float angle = p * powf(1e7f, -float(i) / 32.f);
-    float c = cosf(angle), s = sinf(angle);
+    float c, s;
+    rope_sincos(float(p), powf(1e7f, -float(i) / 32.f), &s, &c);
     float a = source[i], b = source[i + 32];
     destination[i]      = B(a * c - b * s);
     destination[i + 32] = B(a * s + b * c);
