@@ -61,7 +61,7 @@ struct Options {
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool enable_vision  = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                     = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;

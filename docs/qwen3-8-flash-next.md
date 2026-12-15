@@ -1092,7 +1092,8 @@ The resident and overlay paths share the prepared-media RAM limits. The option d
 The optional `--vision-adaptive-video` mode uses resource-bounded video geometry and native temporal
 execution items; see [media preprocessing](serving.md#media-urls). Checkpoint geometry remains the default.
 
-`--vision-residency overlay` keeps the tower in pinned host memory instead. Each item's blocks
+With the experts in host memory or on disk, or with `--vision-residency overlay`, the tower stays in
+pinned host memory instead ([why](serving.md#vision-residency)). Each item's blocks
 upload into a window at the start of the first device's workspace, two layer slots taking turns a
 layer ahead of the encode, and the item encodes there with the same kernels on the same weights:
 tokens and log probabilities are the resident tower's. The window is sized at startup for the

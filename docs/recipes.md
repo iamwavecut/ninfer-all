@@ -45,7 +45,7 @@ is `true`):
 | `--rope-yarn` | past the native window, YaRN instead of plain RoPE |
 | `--spec`, `--draft-tokens`, `--draft-model` | the speculative backend (`mtp`, `dflash`, `dflash2`, `dspine` with its drafter artifact) and the drafts of a round (1 to 15; 1 to 7 for Gemma 4, whose 31B also takes `dflash` and `dspark` from an artifact carrying that drafter) |
 | `--adaptive-mtp` | pick each round's width from the drafts' measured survival: MTP, and on Qwen3.5-core models DFlash, DFlash2 and DSpine (`--draft-tokens` or half) |
-| `--vision`, `--vision-residency`, `--vision-max-merged` | image and video input, where the tower lives (`overlay` borrows device memory per image), and the merged-token budget of one item |
+| `--vision`, `--vision-residency`, `--vision-max-merged` | image and video input, where the tower lives (by default on the GPU, in host memory with host or disk experts), and the merged-token budget of one item |
 | `--max-concurrency` | requests admitted at once, 1 to 8 |
 | `--devices` | one pipeline stage per listed GPU (Linux) |
 | `--expert-residency`, `--expert-cache-mib` | native Qwen MoE, Gemma 4, Qwen3.8-Flash-Next, Flint, DeepSeek-V4.1-Flash and Inkling 2: where the routed experts live and their persistent device cache budget ([expert residency](cli.md#common-options)) |

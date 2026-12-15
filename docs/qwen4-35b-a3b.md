@@ -411,7 +411,7 @@ in pinned host memory with a device cache (`--expert-residency host`) or in the 
 drafting (`--spec mtp`), pipeline stages (`--devices`) and tensor parallelism (`--tensor-parallel`:
 Gated DeltaNet key heads, sparse-attention KV heads and routed experts), every Flash-Next
 `--kv-dtype`, one to 64 concurrent requests, the context cache, and images through the Vision
-tower (`--vision`, resident on the device or, with `--vision-residency overlay`, streamed from pinned
+tower (`--vision`, resident on the device or, with host or disk experts, streamed from pinned
 host memory as [Flash-Next's](qwen3-8-flash-next.md#sequences-kv-and-the-context-cache) is; `cpu` is
 refused for this family; video is not checked on this model). Tensor parallelism needs GGUF expert banks.
 

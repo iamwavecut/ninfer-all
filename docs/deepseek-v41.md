@@ -873,10 +873,11 @@ positions) reads images with `--vision`:
 - **When it runs.** Each image is encoded once per request, when a prompt chunk first reaches its
   span, and its rows stay in host memory until the prompt is done. Prefix reuse keys an image by
   its content and grid, so a cached prompt with another picture at the same place is not reused.
-- **Residency.** `--vision-residency resident` (the default) keeps the tower's 0.90 GiB of BF16
-  matrices on the GPU; `overlay` keeps the 32 blocks' 0.77 GiB in pinned host memory and copies
-  each block's matrices into one of two device slots while the block before computes, the patch
-  projection and the aligner (0.14 GiB) staying on the GPU. Both give the same rows bit for bit.
+- **Residency.** `--vision-residency overlay`, the default with host or disk experts, keeps the 32
+  blocks' 0.77 GiB in pinned host memory and copies each block's matrices into one of two device
+  slots while the block before computes, the patch projection and the aligner (0.14 GiB) staying on
+  the GPU; `resident` keeps the tower's 0.90 GiB of BF16 matrices there. Both give the same rows bit
+  for bit.
   `cpu` is refused: this family's tower runs on the GPU. The device memory either takes comes out
   of the expert cache (on an RTX 4090 with host experts, 135 of its 1,126 expert slots resident and
   32 with `overlay`); an encode's 365 MiB of scratch fits in the prompt chunks' workspace.

@@ -131,7 +131,7 @@ struct ServeOptions {
     // families with an Engine core of their own then accept.
     std::string catalog_cache_flag;
     bool enable_vision      = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                  = false;
     bool vision_embedding_cache                 = false;

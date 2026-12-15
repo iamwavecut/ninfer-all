@@ -435,12 +435,14 @@ std::string usage_text(const char* argv0) {
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
            "                                allocations\n"
-           "  --vision-residency resident|overlay|cpu\n"
+           "  --vision-residency auto|resident|overlay|cpu\n"
            "                                overlay keeps the Vision tower in host memory\n"
            "                                and borrows device memory per image (alias\n"
            "                                --vision-offload); cpu runs it on CPU threads\n"
            "                                with no device Vision memory, and caps\n"
-           "                                --vision-max-merged at 256 unless given\n"
+           "                                --vision-max-merged at 256 unless given; auto\n"
+           "                                (the default) is overlay with the routed\n"
+           "                                experts off the device, resident otherwise\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
            "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
            "                                (default off; preserves frame sampling)\n"
@@ -722,19 +724,22 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.enable_vision = on; })) {
         } else if (arg == "--vision-residency") {
             const std::string_view mode = value(arg);
-            if (mode == "resident") {
+            if (mode == "auto") {
+                options.vision_residency = VisionResidency::Auto;
+            } else if (mode == "resident") {
                 options.vision_residency = VisionResidency::Resident;
             } else if (mode == "overlay") {
                 options.vision_residency = VisionResidency::Overlay;
             } else if (mode == "cpu") {
                 options.vision_residency = VisionResidency::Cpu;
             } else {
-                throw std::invalid_argument("--vision-residency must be resident, overlay or cpu");
+                throw std::invalid_argument(
+                    "--vision-residency must be auto, resident, overlay or cpu");
             }
         } else if (product::switch_option(arg, "vision-cpu", [&](bool on) {
                        // The gzenz fork's switch for Vision on CPU threads.
                        if (on) { options.enable_vision = true; }
-                       options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Resident;
+                       options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Auto;
                    })) {
         } else if (arg == "--vision-offload") {
             // The Wallawalla47 fork's switch for the same overlay residency.
@@ -887,7 +892,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         throw product::OptionConflict({"vision-adaptive-video", "vision"},
                                       "--vision-adaptive-video requires --vision");
     }
-    if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
+    if ((options.vision_residency == VisionResidency::Overlay ||
+         options.vision_residency == VisionResidency::Cpu) &&
+        !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");
     }
