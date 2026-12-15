@@ -935,9 +935,9 @@ the text workspace if either of these conditions holds after loading the weights
 In the second case several sequences take one pool a layer that they share, of at least 32,768
 positions, instead of one each, and the automatic prompt chunk is at most 512 tokens. Their
 snapshots go to pinned host memory where the device has no room for them. Where the shared pool does
-not fit either, and with one sequence, the chunk is at most 128 tokens or the verification batch
-size, whichever is larger. This applies with or without Vision. An explicit `--prefill-chunk` keeps
-its size.
+not fit either the chunk is at most 128 tokens or the verification batch size, whichever is larger.
+One sequence takes at most 256 tokens. This applies with or without Vision. An explicit
+`--prefill-chunk` keeps its size.
 
 Qwen4-35B-A3B UD-IQ4_XS with eight sequences of 147,456 positions, INT8 KV, the n-gram table in RAM
 and device experts, a chunk of 128 tokens with a pool for each sequence -> one of 512 tokens with
@@ -951,6 +951,20 @@ the shared pool, tok/s:
 | Decode, four summaries | 541 -> 535 | 469 -> 458 |
 | Decode, two summaries beside two code answers | 1,308 -> 1,170 | 1,093 -> 951 |
 | Decode, four summaries beside four code answers | 698 -> 649 | 588 -> 559 |
+
+One sequence of 1,048,576 positions with the same model, KV format and table placement on the
+RTX 4090, prompt tok/s in two runs:
+
+| Prompt tokens | Chunk of 128 | 256 | 512 |
+|---|---:|---:|---:|
+| 3,216 | 6,830, 7,059 | 8,342, 8,557 | 6,264, 6,231 |
+| 24,457 | 7,224, 7,253 | 8,597, 8,648 | 6,346, 6,351 |
+| 65,301 | 6,886, 6,931 | 8,263, 8,290 | 5,721, 5,716 |
+| 791,014 (one run) | 4,678 | 5,313 | |
+| 24,457 with the Vision tower (one run) | 7,273 | 7,471 | |
+
+The answer to the shortest prompt is the same text at the three sizes and decoded at 782-789 tok/s
+with 128 and 256. The answers to the others differ, as they do between any two chunk sizes.
 
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
 query in the workspace, beside each attention layer's pooled keys (512 bytes a block). A block of 256
