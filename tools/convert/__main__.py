@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from .qwen3_5 import _TEXT_ARCHITECTURES as QWEN3_5_ARCHITECTURES
 from .qwen3_5 import build_model as build_qwen3_5
 from .qwen4_exp import _ARCHITECTURES as QWEN4_EXP_ARCHITECTURES
 from .qwen4_exp import has_ple as qwen4_has_ple
@@ -26,6 +27,7 @@ from .edge0 import RECIPES as EDGE0_RECIPES
 from .edge0 import Edge0Pack, with_latent_moe
 from .recipe import Recipe
 from .sources.gguf import GGUFFile, open_gguf
+from .sources.lora import LoraSource
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
 from .gemma4 import ARCHITECTURES as GEMMA4_ARCHITECTURES
@@ -202,6 +204,8 @@ def main(argv=None):
         metavar="NAME=PATH",
         help="named source such as quantized, dflash, dflash2, mtp (replaces the base MTP head) or "
         "loop (a loop adapter's safetensors, its metadata in the .json of the same name); "
+        "lora=DIR, a PEFT LoRA adapter merged into the weights of --model while they convert "
+        "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); "
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
         "and MTP block are the defaults of gguf, ngram and mtp",
     )
@@ -295,6 +299,12 @@ def main(argv=None):
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         architectures = base.config.get("architectures") or [None]
+        adapter = None
+        if "lora" in paths:
+            if architectures[0] not in {*QWEN3_5_ARCHITECTURES, *QWEN4_EXP_ARCHITECTURES}:
+                raise ValueError("--source lora merges into a Qwen3.5-core, Qwen3.8-Flash-Next or "
+                                 "Qwen4 safetensors checkpoint")
+            base = adapter = stack.enter_context(LoraSource(base, paths.pop("lora")))
         if args.ngram_sha256 is not None and (architectures[0] not in QWEN4_EXP_ARCHITECTURES
                                               or not qwen4_has_ple(base.config)):
             raise ValueError("--ngram-sha256 requires Qwen3.8-Flash-Next or Qwen4 MoE with PLE")
@@ -677,6 +687,9 @@ def main(argv=None):
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
+        if adapter is not None:
+            provenance["sources"]["lora"] = {"path": str(adapter.adapter_path),
+                                             "updated_tensors": len(adapter.updated)}
         if args.compat_bf16:
             provenance["compat_bf16"] = True
         if args.override:
@@ -695,9 +708,11 @@ def main(argv=None):
             rows_per_chunk=args.rows_per_chunk,
             max_file_bytes=args.max_file_bytes,
             progress=progress,
+            check=None if adapter is None else adapter.require_read,
         )
         print(
-            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
+            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s"
+            + (f", {len(adapter.updated)} tensors updated by the LoRA adapter" if adapter else ""),
             flush=True,
         )
 

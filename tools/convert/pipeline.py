@@ -35,7 +35,10 @@ def convert(
     rows_per_chunk: int = 512,
     max_file_bytes: int | None = None,
     progress: Callable[[int, int, WeightJob], None] | None = None,
+    check: Callable[[], None] | None = None,
 ) -> dict:
+    """Writes `model` as `recipe` configures it. `check` runs once every weight is written; what it
+    raises discards the artifact."""
     path = Path(output)
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
@@ -118,6 +121,8 @@ def convert(
                 ) from error
         for spec, data in prepared.auxiliaries:
             writer.write_object(spec.id, data)
+        if check is not None:
+            check()
         report["artifact_id"] = writer.artifact_id.hex()
         report["files"] = [
             {

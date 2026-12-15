@@ -746,6 +746,42 @@ values. To preserve existing compatible encoded words, also provide `read_encode
 `EncodedRows`, and the format's required divisor accessors. Their definitions are in
 [`sources/logical.py`](../tools/convert/sources/logical.py).
 
+## Merge a LoRA adapter
+
+`--source lora=DIR` adds a PEFT LoRA adapter to the weights of `--model` while they convert, with any
+recipe of the Qwen3.5 core, Qwen3.8-Flash-Next or Qwen4 that takes the weights from the safetensors
+checkpoint:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.6-35B-A3B \
+  --recipe qwen3_6_35b_a3b \
+  --source lora=/path/to/adapter \
+  --components text,vision,mtp \
+  --out models/my_qwen.ninfer
+```
+
+`DIR` is what PEFT's `save_pretrained` writes, `adapter_config.json` and
+`adapter_model.safetensors`. The artifact is an ordinary one: the engine runs it at the speed and
+memory of the model without the adapter, and the adapter cannot be switched off or scaled in it.
+
+- The sum `W + scale * B A` is formed in FP32 and the recipe's format rounds it once, so a quantized
+  artifact does not pass through a BF16 checkpoint of the merged model.
+- Any rank and any updated matrix converts: attention, Gated DeltaNet, MLP, router, output head,
+  embedding, and the routed experts of an MoE, which PEFT trains as one stacked parameter
+  (`target_parameters`) with a block of factors per expert. `rank_pattern`, `alpha_pattern`,
+  `use_rslora` and `modules_to_save` are read.
+- Refused, by name: DoRA, QALoRA and activated LoRA, trained biases, `layer_replication`, an
+  initialization that changed the base weights (PiSSA, LoftQ, CorDA, OLoRA, LoRA-GA), and an embedding
+  update in a model whose output head is tied to it. Merge such an adapter with PEFT and convert the
+  result.
+- The converter stops without an artifact when the adapter updates a tensor the conversion never
+  read: one of a component left out of `--components`, or one the recipe takes from another source,
+  such as a GGUF or an NVFP4 checkpoint given with `--source`.
+
+The server's [`--lora`](serving.md#lora-adapters-and-control-vectors) is another mechanism: a
+llama.cpp adapter that removes one direction from the residual, scaled per request.
+
 ## Convert from a GGUF quant instead of the full checkpoint
 
 The base `--model` checkpoint only needs to supply `config.json` and the frontend
