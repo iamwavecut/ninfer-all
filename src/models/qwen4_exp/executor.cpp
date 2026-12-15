@@ -7209,7 +7209,8 @@ struct Executor::Impl {
             run_through_slots(plan, rank, t, index, ids, weights, with_shared)) {
             return;
         }
-        if (stream) {
+        // The stream has no entry for an MTP block that runs from its device banks.
+        if (stream && (layer < text_experts() || mtp_expert_layer())) {
             prepare_stream_experts(layer, ids, t, index, s);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
