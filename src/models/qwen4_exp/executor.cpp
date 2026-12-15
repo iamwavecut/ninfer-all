@@ -12664,6 +12664,30 @@ struct Executor::Impl {
         return out;
     }
 
+    // What prompt calls of up to `tokens` tokens would add to the planes and the workspace, by
+    // rank.
+    std::vector<std::uint64_t> chunk_growth_bytes(std::uint32_t tokens) {
+        const std::uint32_t present = options.prefill_chunk;
+        std::vector<std::uint64_t> growth(ranks.size());
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            // Every plane but the logits' holds a call's columns.
+            const std::uint64_t logits =
+                r == model.head_rank() ? std::uint64_t(config.vocab_size) * max_logit_rows * 2 : 0;
+            const std::uint64_t planes =
+                ranks[r].activations.bytes -
+                std::min<std::uint64_t>(logits, ranks[r].activations.bytes) +
+                ranks[r].loop_backing.bytes;
+            growth[r] = planes * tokens / present - planes;
+            RankBinding bind(device, r);
+            const std::uint64_t workspace = workspace_bytes(r);
+            options.prefill_chunk         = tokens;
+            const std::uint64_t wide      = workspace_bytes(r);
+            options.prefill_chunk         = present;
+            growth[r] += wide - std::min(wide, workspace);
+        }
+        return growth;
+    }
+
     // What size_snapshot gives a snapshot of sequence 0 in device memory, by rank (nothing with
     // host_snapshots).
     std::vector<std::uint64_t> snapshot_bytes() {
@@ -13254,6 +13278,10 @@ void Executor::release_snapshot(SequenceSnapshot& out) { impl_->release_snapshot
 bool Executor::context_grows() const noexcept { return impl_->growth_started; }
 
 std::vector<std::uint64_t> Executor::snapshot_bytes() const { return impl_->snapshot_bytes(); }
+
+std::vector<std::uint64_t> Executor::chunk_growth_bytes(std::uint32_t tokens) const {
+    return impl_->chunk_growth_bytes(tokens);
+}
 
 void Executor::keep_snapshots_in_host() noexcept { impl_->options.host_snapshots = true; }
 
