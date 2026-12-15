@@ -656,7 +656,7 @@ position of `--config` on the command line. A later layer overrides an earlier o
 
 - An option replaces every earlier option of the same setting: a value, a repeatable option's whole
   list (one `--stop` on the command line drops every `stop` line of a file), a switch in either
-  form, and the other spellings of the setting (`--device` replaces a file's `devices`,
+  form, and the other spellings of the setting (`--device` replaces a file's `devices` or `copies`,
   `--full-draft-head` its `lm-head-draft`).
 - An option that contradicts an earlier layer's option drops that option: `--spec none` also drops
   a file's `draft-tokens` and `adaptive-mtp`, `--spec mtp` its `draft-model`, `--no-thinking` drops

@@ -368,7 +368,8 @@ int main(int argc, char** argv) {
         std::unique_ptr<ninfer::serve::GenerationService> first;
         if (!options.router()) {
             try {
-                first = make_service(options);
+                first = make_service(
+                    options.copies.empty() ? options : ninfer::serve::copy_options(options, 0));
             } catch (const std::exception& exception) {
                 // The startup log names the phase that failed; this is why.
                 startup_log.report_error(exception.what(), "--max-concurrency or --max-context");
@@ -380,6 +381,18 @@ int main(int argc, char** argv) {
                                                .options         = options,
                                                .arguments       = options.effective_arguments,
                                                .load_on_startup = true});
+            for (std::size_t copy = 1; copy < options.copies.size(); ++copy) {
+                const std::string model            = definitions.front().id;
+                ninfer::serve::ServeOptions copied = ninfer::serve::copy_options(options, copy);
+                copied.model_id_override           = model;
+                std::vector<std::string> arguments = copied.effective_arguments;
+                definitions.push_back(
+                    ninfer::serve::ModelDefinition{.id = model + "@" + std::to_string(copy + 1),
+                                                   .options         = std::move(copied),
+                                                   .arguments       = std::move(arguments),
+                                                   .load_on_startup = true,
+                                                   .copy_of         = model});
+            }
         } else {
             std::optional<ninfer::product::ConfigFile> preset;
             if (options.models_preset) {
@@ -415,9 +428,9 @@ int main(int argc, char** argv) {
         ninfer::serve::ModelRegistry registry(
             std::move(definitions),
             ninfer::serve::RegistryPolicy{
-                .models_max  = options.models_max,
-                .autoload    = options.models_autoload,
-                .sleep_idle  = std::chrono::seconds(options.sleep_idle_seconds),
+                .models_max   = options.router() ? options.models_max : 0,
+                .autoload     = options.models_autoload,
+                .sleep_idle   = std::chrono::seconds(options.sleep_idle_seconds),
                 .unload_idle  = std::chrono::seconds(options.unload_idle_seconds),
                 .switch_after = std::chrono::seconds(options.models_switch_seconds),
                 .hold_min     = std::chrono::seconds(options.models_hold_seconds)},

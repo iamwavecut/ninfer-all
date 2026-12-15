@@ -1627,6 +1627,42 @@ int main() {
     } catch (const std::invalid_argument&) { zero_stage_rejected = true; }
     failures += check(zero_stage_rejected, "a stage with no layers was accepted");
 
+    // --copies runs one Engine per device list. Each copy's options are parsed for its own devices:
+    // an option that needs several falls away where the copy has one.
+    const ServeOptions copies =
+        parse({"ninfer-serve", "model.ninfer", "--copies", "0,1;2", "--tensor-parallel",
+               "--max-concurrency", "4", "--prefix-cache-file", "cache.bin", "--port", "9000"});
+    failures += check(copies.copies == std::vector<std::string>{"0,1", "2"} && copies.port == 9000,
+                      "--copies did not reach serving options");
+    const ServeOptions copied_pair = copy_options(copies, 0);
+    failures +=
+        check(copied_pair.devices == std::vector<int>{0, 1} && copied_pair.tensor_parallel &&
+                  copied_pair.copies.empty() && copied_pair.max_concurrency == 4 &&
+                  copied_pair.context_cache.hybrid.persistent_file.filename() == "cache.bin",
+              "the first copy did not take its devices and the server's options");
+    const ServeOptions copied_single = copy_options(copies, 1);
+    failures += check(
+        copied_single.devices == std::vector<int>{2} && !copied_single.tensor_parallel &&
+            copied_single.max_concurrency == 4 &&
+            copied_single.context_cache.hybrid.persistent_file.filename() == "cache.bin.copy2",
+        "a copy on one device kept an option that needs several, or the first one's file");
+    for (const char* value : {"0", "0;", "0;0", "0,1;1", "0;a", ";1", ""}) {
+        bool refused = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--copies", value});
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "a malformed --copies list was accepted");
+    }
+    for (const std::vector<std::string>& other :
+         {std::vector<std::string>{"--device", "0"}, std::vector<std::string>{"--devices", "0"}}) {
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer", "--copies", "0;1"};
+        arguments.insert(arguments.end(), other.begin(), other.end());
+        bool refused = false;
+        try {
+            (void)parse(arguments);
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "--copies was accepted beside another device option");
+    }
     // --tensor-parallel shares every layer over the --devices, so it needs more than one.
     failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel"})
                           .tensor_parallel,
