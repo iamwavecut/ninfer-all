@@ -6,12 +6,26 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <span>
 #include <vector>
 
 namespace ninfer {
+
+// A single staged download only saves work with multiple receivers and no peer links.
+// Check both directions of every pair so an asymmetric or mixed fabric keeps StageLink.
+template <class PeerAccess>
+bool share_expert_input(std::size_t ranks, PeerAccess reachable) {
+    if (ranks < 3) { return false; }
+    for (std::size_t from = 0; from < ranks; ++from) {
+        for (std::size_t to = 0; to < ranks; ++to) {
+            if (from != to && reachable(from, to)) { return false; }
+        }
+    }
+    return true;
+}
 
 // The data path of expert parallelism. Rank 0 runs a MoE layer up to its routing; every rank holds
 // a range of the layer's routed experts. For one MoE call rank 0 sends its input (whatever the
@@ -20,8 +34,8 @@ namespace ninfer {
 // its own part.
 //
 // A call is `send` (rank 0's stream), then per peer `receive`, the peer's work into `part`, and
-// `reply` (the peer's stream), then `collect` (rank 0's stream). Every half is a StageLink half,
-// so the protocol is legal eagerly and inside one capture that spans every rank's stream: the
+// `reply` (the peer's stream), then `collect` (rank 0's stream). A shared download uses the same
+// per-piece fences as StageLink with a separate drain per receiver. During capture the
 // peers' streams join rank 0's capture at `receive` and rejoin it at `collect`. Calls alternate
 // between two slots; a call reuses a slot only after rank 0 has collected the call before it,
 // which is after every peer drained that call's input.
@@ -61,13 +75,26 @@ public:
     [[nodiscard]] std::size_t device_bytes(std::size_t rank) const;
 
 private:
+    struct DownSlot {
+        void* host         = nullptr; // portable pinned host buffer shared by all peers
+        std::size_t pieces = 1;
+        std::array<cudaEvent_t, kLinkPipelineDepth> filled{};
+    };
+
     struct Peer {
-        std::unique_ptr<StageLink> down, up; // rank 0 to the peer, and back
+        int device = 0;
+        std::unique_ptr<StageLink> down, up; // down is null for a shared download
+        std::array<std::array<cudaEvent_t, kLinkPipelineDepth>, 2> drained{};
+        std::array<std::array<unsigned long long, kLinkPipelineDepth>, 2> drained_capture{};
         DeviceBuffer input, part;            // on the peer
         DeviceBuffer received;               // on rank 0
     };
 
+    void release_download() noexcept;
+
+    int root_device_         = 0;
     std::size_t input_bytes_ = 0, part_bytes_ = 0;
+    std::array<DownSlot, 2> down_slots_{};
     std::vector<Peer> peers_; // by rank; rank 0's is empty
     std::size_t next_slot_ = 0;
 };

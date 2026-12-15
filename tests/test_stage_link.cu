@@ -12,6 +12,7 @@
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/expert_parallel.h"
 #include "core/stage_link.h"
 #include "cuda_availability.h"
 
@@ -204,6 +205,36 @@ int run() {
         }
         failures += expect(exhausted, "device slots past the card are DeviceMemoryExhausted");
         failures += expect(cudaGetLastError() == cudaSuccess, "the refusal leaves no last error");
+    }
+
+    // Ranks on the same card are peer-accessible. Exercise the per-peer StageLink fallback
+    // through the exchange, including reuse of both slots and the reply direction.
+    {
+        constexpr std::size_t bytes = ninfer::kLinkMinimumPipelinedBytes + 13;
+        ninfer::ExpertParallelExchange exchange(ctx, bytes, bytes);
+        DeviceBytes input(bytes);
+        const auto root = ctx.rank(0).stream;
+        for (unsigned iteration = 0; iteration < 4; ++iteration) {
+            const auto sent = pattern(bytes, 200 + iteration);
+            // The rank stream is non-blocking. Order the upload before its first read.
+            CUDA_CHECK(
+                cudaMemcpyAsync(input.get(), sent.data(), bytes, cudaMemcpyHostToDevice, root));
+            const auto slot = exchange.send(input.get(), bytes, root);
+            for (std::size_t rank = 1; rank < ctx.size(); ++rank) {
+                const auto stream    = ctx.rank(rank).stream;
+                const auto* received = exchange.receive(rank, bytes, slot, stream);
+                CUDA_CHECK(cudaMemcpyAsync(exchange.part(rank), received, bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+                exchange.reply(rank, bytes, slot, stream);
+            }
+            const auto replies = exchange.collect(bytes, slot, root);
+            ctx.synchronize();
+            for (const auto* reply : replies) {
+                std::vector<std::uint8_t> got(bytes);
+                CUDA_CHECK(cudaMemcpy(got.data(), reply, bytes, cudaMemcpyDeviceToHost));
+                failures += expect_payload(got, sent, "expert exchange StageLink round trip");
+            }
+        }
     }
 
     // 1. Byte integrity, every transport and size, ring reused many times over.
@@ -441,7 +472,21 @@ int run() {
 
 int run_stage_link_test() {
     try {
-        return run();
+        const auto none = [](std::size_t, std::size_t) { return false; };
+        const auto all  = [](std::size_t, std::size_t) { return true; };
+        int failures    = expect(ninfer::share_expert_input(3, none), "share a staged fan-out");
+        failures += expect(!ninfer::share_expert_input(2, none), "one peer keeps StageLink");
+        failures += expect(!ninfer::share_expert_input(3, all), "P2P keeps StageLink");
+        for (std::size_t a = 0; a < 3; ++a) {
+            for (std::size_t b = 0; b < 3; ++b) {
+                if (a == b) { continue; }
+                failures +=
+                    expect(!ninfer::share_expert_input(
+                               3, [=](std::size_t i, std::size_t j) { return i == a && j == b; }),
+                           "a single directed peer link keeps StageLink for the entire exchange");
+            }
+        }
+        return failures + run();
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         return 1;
