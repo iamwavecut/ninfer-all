@@ -2107,6 +2107,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     std::shared_ptr<text::GrammarState> grammar;
+    bool call_closes_reasoning = false;
     text::validate_structured_output(structured);
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
@@ -2172,6 +2173,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             return qwen ? fi::is_qwen_call_delimiter(bytes)
                         : impl_->gemma != nullptr && impl_->gemma->markup(token);
         };
+        // Qwen can open a call without closing its thinking. Left as thinking, that call is not
+        // constrained and the stop token stays masked after it, so the model writes calls until
+        // its output limit. It ends the thinking instead, in the grammar and in the session.
+        if (structured.kind == StructuredOutputKind::None && tools && qwen &&
+            !envelope.reasoning_close.empty() && tools->forced_tool_name.empty()) {
+            envelope.reasoning_format            = fi::reasoning_before_calls_format();
+            envelope.response_alternative_format = fi::calls_ending_reasoning_format(*tools);
+            call_closes_reasoning                = true;
+        }
         const auto compiler_for_request = [&]() -> std::unique_ptr<text::StructuredCompiler>& {
             return tools && impl_->separate_call_vocabulary ? impl_->call_compiler
                                                             : impl_->grammar_compiler;
@@ -2258,11 +2268,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(impl_->tokenizer, std::move(policy), output,
-                         prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, prompt.data_->tool_call_output,
-                         std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4);
+    return OutputSession(
+        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
+        impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
+        impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
+        impl_->compact_close, impl_->hy4, call_closes_reasoning);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

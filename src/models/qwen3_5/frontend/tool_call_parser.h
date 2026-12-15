@@ -132,6 +132,13 @@ forced_tool(const ToolCallOutputContract& contract);
 // or uniqueItems, which only the final-response path enforces) throws std::invalid_argument.
 [[nodiscard]] std::string tool_call_text_format(const ToolCallOutputContract& contract);
 
+// Beside tool_call_text_format, for a response that starts in thinking. A model can open a call
+// without closing its thinking: the call then ends the thinking. The first format is the thinking
+// up to `</think>` or `<tool_call>`, the second a whole response whose thinking ends at a call:
+// that text, then nothing but calls under the envelope above.
+[[nodiscard]] std::string reasoning_before_calls_format();
+[[nodiscard]] std::string calls_ending_reasoning_format(const ToolCallOutputContract& contract);
+
 // `code` is the Markdown code state of the text before `text`: a marker inside code is skipped.
 [[nodiscard]] ParsedToolCallOutput
 parse_qwen_tool_call_output(const std::string& text, std::size_t max_tool_name_length,
