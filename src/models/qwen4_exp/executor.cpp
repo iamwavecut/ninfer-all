@@ -1549,6 +1549,9 @@ struct Executor::Impl {
     // 393 MiB at 204,800 positions, of which the rest of startup took 160 MiB (233 MiB free after
     // it), and 258 MiB at 215,040 (79 MiB after), which streams with this headroom.
     static constexpr std::uint64_t kResidentHeadroom = 320ULL << 20;
+    // The automatic prompt step of several sequences that share one streamed pool a layer because
+    // their own do not fit.
+    static constexpr std::uint32_t kSharedPoolChunk = 512;
     // The indexer's workspace: the bound its spans keep at the full context (0: none), then what
     // the widest chunk takes there, within which a call over fewer blocks selects in wider spans.
     std::size_t select_span_bytes = 0;
@@ -1912,24 +1915,39 @@ struct Executor::Impl {
             // A small explicit chunk reduces the score workspace but still needs this pool
             // planned before the text and streamed Vision workspaces are allocated.
             constexpr auto small_pool = kDefaultKvResidentPositions / 2;
-            const auto pool =
-                stage / pages * states * options.sequences * (small_pool / kPagedKVPageSize);
+            const auto pool_bytes     = [&](std::uint32_t positions) {
+                return stage / pages * states * (positions / kPagedKVPageSize);
+            };
             const auto recurrent = gdn_layers * options.sequences * config.linear_num_value_heads *
                                    config.linear_key_head_dim * config.linear_value_head_dim *
                                    dtype_size(options.gdn_state_fp16 ? DType::FP16 : DType::FP32);
             // Budget a second stage for the text activations and scratch.
-            const bool tight = verify_width > 0 && kv > free &&
-                               keys + 2 * stage + pool +
-                                       (options.host_snapshots ? 1 : 3) * recurrent +
-                                       kResidentHeadroom >
-                                   free;
+            const auto streamed_fits = [&](std::uint64_t pools, bool snapshots) {
+                return keys + 2 * stage + pools + (snapshots ? 3 : 1) * recurrent +
+                           kResidentHeadroom <=
+                       free;
+            };
+            const bool tight =
+                verify_width > 0 && kv > free &&
+                !streamed_fits(options.sequences * pool_bytes(small_pool), !options.host_snapshots);
             const bool short_of_memory = tight || (verify_width > 0 && 2 * indexer > free);
             fit_pool = true;
             if (short_of_memory) {
                 auto_positions = small_pool;
                 if (options.fit_prefill_chunk && tight) {
                     const auto minimum = verify_width * speculative_rows();
-                    options.prefill_chunk = std::min(options.prefill_chunk, std::max(128U, minimum));
+                    // One pool a layer that the sequences share, instead of one each, leaves room
+                    // for wider prompt steps and the experts' span. Their snapshots go to pinned
+                    // host memory where they do not fit (keep_snapshots_in_host).
+                    const bool share =
+                        options.sequences > 1 &&
+                        streamed_fits(pool_bytes(kDefaultKvResidentPositions), false);
+                    if (share) {
+                        options.kv_resident_shared = true;
+                        auto_positions             = kDefaultKvResidentPositions;
+                    }
+                    options.prefill_chunk = std::min(
+                        options.prefill_chunk, std::max(share ? kSharedPoolChunk : 128U, minimum));
                     max_logit_rows = std::min(options.prefill_chunk, 512U);
                 }
             } else {
