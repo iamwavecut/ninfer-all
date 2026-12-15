@@ -551,8 +551,10 @@ struct Executor::Impl {
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
-        growing             = !model.expert_banks().empty() && !options.expert_cache_bytes &&
-                  vmm::granularity(device_id) != 0;
+        const bool rank0_has_experts =
+            expert_ranges.empty() || expert_ranges[0].second > expert_ranges[0].first;
+        growing = !model.expert_banks().empty() && rank0_has_experts &&
+                  !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
         heads       = int(config.num_attention_heads);
@@ -819,12 +821,18 @@ struct Executor::Impl {
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (options.dspine) { make_spine(); }
-        allocate_expert_peers();
-        if (split_by_room) { size_expert_ranges(); }
-        if (!model.expert_banks().empty()) { plan_delivery(); }
-        // Last, when the host experts have their memory. Disk experts keep the page cache.
-        if (engram && model.expert_residency() != ExpertResidency::Disk) {
-            (void)engram->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+        try {
+            allocate_expert_peers();
+            if (split_by_room) { size_expert_ranges(); }
+            if (!model.expert_banks().empty()) { plan_delivery(); }
+            // Last, when the host experts have their memory. Disk experts keep the page cache.
+            if (engram && model.expert_residency() != ExpertResidency::Disk) {
+                (void)engram->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+            }
+        } catch (...) {
+            // A failed construction never runs ~Impl. Destroy deliveries before their streams.
+            release_expert_peers();
+            throw;
         }
     }
 
@@ -1502,20 +1510,8 @@ struct Executor::Impl {
         const auto [first, last] =
             expert_ranges.empty() ? std::pair<std::uint32_t, std::uint32_t>{0, config.num_experts}
                                   : expert_ranges[0];
-        std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);
-        // One whole-layer bank at least (the transport adds a second where memory allows).
-        const auto bank     = bank_bytes(last - first);
         const auto metadata = delivery_metadata();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const auto cache = options.expert_cache_bytes.value_or(0);
-        if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-            throw InsufficientMemory("DeepSeek-V4.1: expert delivery needs " +
-                std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
-                std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
-                std::to_string(launch_reserve() >> 20) +
-                " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
-        }
+        const auto cache    = options.expert_cache_bytes.value_or(0);
         ExpertDeliveryOptions transport;
         transport.pair_capacity   = options.prefill_chunk * config.top_k_experts;
         transport.top_k           = config.top_k_experts;
@@ -1528,33 +1524,47 @@ struct Executor::Impl {
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
             throw std::invalid_argument("DeepSeek-V4.1: the DMA share must be 0..1 and CPU threads 0..256");
         }
-        std::vector<CpuExpertLayer> cpu_layers;
-        bool computes = false;
-        for (const auto& b : model.expert_banks()) {
-            cpu_layers.push_back({b.gate_up_type, b.down_type, std::int64_t(b.gate_up_row_bytes),
-                                  std::int64_t(b.down_row_bytes)});
-            computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
+        if (last > first) {
+            std::vector<ExpertDeliveryLayer> sources = delivery_sources(first, last);
+            const auto bank                          = bank_bytes(last - first);
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
+                throw InsufficientMemory(
+                    "DeepSeek-V4.1: expert delivery needs " +
+                    std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
+                    std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
+                    std::to_string(launch_reserve() >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
+            }
+            std::vector<CpuExpertLayer> cpu_layers;
+            bool computes = false;
+            for (const auto& b : model.expert_banks()) {
+                cpu_layers.push_back({b.gate_up_type, b.down_type,
+                                      std::int64_t(b.gate_up_row_bytes),
+                                      std::int64_t(b.down_row_bytes)});
+                computes = computes || CpuExperts::computes(cpu_layers.back(), hidden, width);
+            }
+            // Disk experts need the same read for CPU compute as for copying. Only split them
+            // at an explicit share. Under expert parallelism each rank copies every miss.
+            const bool cpu_share =
+                expert_ranges.empty() &&
+                (options.expert_dma_share ? dma_share < 1
+                                          : model.expert_residency() == ExpertResidency::Host);
+            if (computes && cpu_share) {
+                cpu_experts =
+                    std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
+                                                 int(config.top_k_experts), config.swiglu_limit);
+                transport.cpu.products      = cpu_experts.get();
+                transport.cpu.input_bytes   = cpu_experts->input_bytes();
+                transport.cpu.product_bytes = cpu_experts->product_bytes();
+                transport.cpu.share         = 1.0 - double(dma_share);
+                transport.cpu.balance       = !options.expert_dma_share;
+                transport.cpu.threads       = options.expert_cpu_threads;
+            }
+            delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
+                                                        std::move(sources), transport);
         }
-        // A disk expert the CPU computes needs the same file read as a copied one; on an RTX 4090
-        // host every split of disk experts decoded slower than copying every miss, so the CPU
-        // computes disk experts only at an explicit share.
-        // Under expert parallelism every rank copies all of its misses.
-        const bool cpu_share =
-            expert_ranges.empty() &&
-            (options.expert_dma_share ? dma_share < 1
-                                      : model.expert_residency() == ExpertResidency::Host);
-        if (computes && cpu_share) {
-            cpu_experts = std::make_unique<CpuExperts>(std::move(cpu_layers), hidden, width,
-                int(config.top_k_experts), config.swiglu_limit);
-            transport.cpu.products      = cpu_experts.get();
-            transport.cpu.input_bytes   = cpu_experts->input_bytes();
-            transport.cpu.product_bytes = cpu_experts->product_bytes();
-            transport.cpu.share         = 1.0 - double(dma_share);
-            transport.cpu.balance       = !options.expert_dma_share;
-            transport.cpu.threads       = options.expert_cpu_threads;
-        }
-        delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
-                                                    std::move(sources), transport);
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             const auto [begin, end] = expert_ranges[r];
             RankBinding bind(device, r);
@@ -1581,11 +1591,19 @@ struct Executor::Impl {
             expert_peers[r].delivery = std::make_unique<ExpertDelivery>(
                 rank, model.expert_files(), delivery_sources(begin, end), peer);
         }
+        // A captured resident call skips the service, including its route counters. Keep the
+        // normal path when recording a profile, and for single-device execution.
+        if (!expert_peers.empty() && !options.record_expert_profile) {
+            std::vector<ExpertDelivery*> targets{delivery.get()};
+            for (std::size_t r = 1; r < expert_peers.size(); ++r) {
+                targets.push_back(expert_peers[r].delivery.get());
+            }
+            ExpertDelivery::preload_ranks(targets);
+        }
     }
 
     void set_expert_ranges(std::span<const double> weights) {
-        const auto ends =
-            split_shares(config.num_experts, unit_positions(config.num_experts, 1), weights);
+        const auto ends = split_experts(config.num_experts, weights);
         expert_ranges.clear();
         for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
             expert_ranges.emplace_back(std::uint32_t(ends[r]), std::uint32_t(ends[r + 1]));
@@ -1891,12 +1909,13 @@ struct Executor::Impl {
     // memory and the banks together, so the cache keeps most of its slots while a span runs.
     [[nodiscard]] std::uint32_t plan_span() const {
         if (model.expert_banks().empty()) { return 0; }
-        const std::uint64_t chunk = plan_workspace(0), bank = bank_bytes();
+        const bool empty_root     = !expert_ranges.empty() && expert_ranges[0].second == 0;
+        const std::uint64_t chunk = plan_workspace(0), bank = empty_root ? 0 : bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = chunk + launch_reserve() + unbacked() +
-                                    (growing ? kKvHeadroom : 0) + delivery_metadata() +
-                                    options.expert_cache_bytes.value_or(0);
+        const std::uint64_t fixed =
+            chunk + launch_reserve() + unbacked() + (growing ? kKvHeadroom : 0) +
+            (empty_root ? 0 : delivery_metadata() + options.expert_cache_bytes.value_or(0));
         if (free <= fixed + 2 * bank) { return 0; }
         const std::uint64_t room = free - fixed - 2 * bank;
         const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
@@ -2154,7 +2173,13 @@ struct Executor::Impl {
 
     ~Impl() {
         settle_ahead(); // the reader's threads write no more into the pinned sets
-        if (delivery || growing || fast_exchange) { ninfer::wait_for_stream(stream); }
+        if (delivery || !expert_peers.empty() || growing || fast_exchange) {
+            ninfer::wait_for_stream(stream);
+        }
+        release_expert_peers();
+    }
+
+    void release_expert_peers() noexcept {
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             if (expert_peers[r].stream == nullptr) { continue; }
             RankBinding bind(device, r);
@@ -2162,6 +2187,7 @@ struct Executor::Impl {
             expert_peers[r].delivery.reset();
             expert_peers[r].workspace.reset();
             cudaStreamDestroy(expert_peers[r].stream);
+            expert_peers[r].stream = nullptr;
         }
         divided_head.reset();
     }
@@ -3282,8 +3308,10 @@ struct Executor::Impl {
             gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
             routing = gguf::moe_sort_routes(mine, pairs, n, routing_space, on);
         }
-        const ExpertDelivery::Call call =
-            from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
+        std::optional<ExpertDelivery::Call> call;
+        if (!from.fully_resident()) {
+            call = from.begin(std::size_t(p.delivery_layer), mine, std::uint32_t(pairs), on);
+        }
         const auto* tables = from.tables(std::size_t(p.delivery_layer));
         const auto [gate_up_aligned, down_aligned] = delivered_aligned16(p, from);
         const gguf::MoeTable gate_up{tables + 2 * n, p.gate_up_row_bytes, 2 * w, hidden,
@@ -3311,8 +3339,10 @@ struct Executor::Impl {
             out.weights        = weights;
             const auto compute = [&](const std::int32_t* set) {
                 gguf::MoeRouting part = routing;
-                part.active_count     = set;
-                part.active           = set + 1;
+                if (set) {
+                    part.active_count = set;
+                    part.active       = set + 1;
+                }
                 gguf::moe_vector_product(p.gate_up_type, gate_up, part, max_active, k, k, xq, t,
                                          rows, chunk, on);
                 kernels::clamped_swiglu_vector(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k,
@@ -3320,12 +3350,15 @@ struct Executor::Impl {
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, on);
             };
-            compute(call.cached_experts);
-            from.await(on);
-            compute(call.missing_experts);
+            // A resident rank runs the same products once over the original local routing.
+            compute(call ? call->cached_experts : nullptr);
+            if (call) {
+                from.await(on);
+                compute(call->missing_experts);
+            }
             return;
         }
-        from.await(on);
+        if (call) { from.await(on); }
         if (matrix_route(p, true, p.gate_up_type, 2 * w, hidden, t)) {
             void* act = take(gguf::moe_matrix_activation_bytes(hidden, pairs));
             gguf::quantize_moe_matrix_activation(
@@ -3406,25 +3439,38 @@ struct Executor::Impl {
                 expert_exchange->reply(r, part, slot, peer.stream);
             }
         }
-        auto* fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
-        expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t, fixed,
-                    *workspace, stream);
+        unsigned long long* fixed = nullptr;
+        if (delivery) {
+            fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
+            expert_part(p, *delivery, expert_ranges[0], xq, xb, scale, ids, weights, t, fixed,
+                        *workspace, stream);
+        }
         shared(t <= gguf::kMaxVectorColumns ? xq : nullptr);
         std::vector<const unsigned long long*> parts;
+        // An empty root takes the first complete peer reply as its accumulator.
+        const auto append = [&](unsigned long long* received) {
+            if (!fixed) {
+                fixed = received;
+            } else {
+                parts.push_back(received);
+            }
+        };
         if (mapped) {
             FastDecodeExchange::Destinations dst;
             for (std::size_t r = 1; r < device.size(); ++r) {
                 dst.parts[r] = static_cast<unsigned long long*>(expert_exchange->received(r));
-                parts.push_back(dst.parts[r]);
+                append(dst.parts[r]);
             }
             fast_exchange->collect_fixed(dst, std::size_t(t) * hidden, fast_peer_mask, stream);
         } else {
             for (void* received : expert_exchange->collect(part, slot, stream)) {
-                parts.push_back(static_cast<const unsigned long long*>(received));
+                append(static_cast<unsigned long long*>(received));
             }
         }
-        gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
-                              stream);
+        if (!parts.empty()) {
+            gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
+                                  stream);
+        }
         kernels::MoeCombineArgs combine;
         combine.y      = y;
         combine.tokens = t;
@@ -3444,7 +3490,7 @@ struct Executor::Impl {
         auto* ids     = alloc<std::int32_t>(pairs);
         auto* weights = alloc<float>(pairs);
         const ExpertRouteBias held =
-            p.delivery_layer >= 0 && options.expert_route_bias > 0 &&
+            delivery && p.delivery_layer >= 0 && options.expert_route_bias > 0 &&
                     (!prompt_pass || options.expert_route_bias_prompts)
                 ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
                 : ExpertRouteBias{};
@@ -4868,12 +4914,14 @@ struct Executor::Impl {
                 reset_state(0);
             }
         }
-        if (delivery) {
-            const auto first =
-                profile_slice(expert_ranges.empty() ? 0 : expert_ranges[0].first,
-                              expert_ranges.empty() ? config.num_experts : expert_ranges[0].second);
-            delivery->drain();
-            delivery->prime(first ? &*first : nullptr);
+        if (delivery || !expert_peers.empty()) {
+            if (delivery) {
+                const auto first = profile_slice(expert_ranges.empty() ? 0 : expert_ranges[0].first,
+                                                 expert_ranges.empty() ? config.num_experts
+                                                                       : expert_ranges[0].second);
+                delivery->drain();
+                delivery->prime(first ? &*first : nullptr);
+            }
             for (std::size_t r = 1; r < expert_peers.size(); ++r) {
                 const auto slice = profile_slice(expert_ranges[r].first, expert_ranges[r].second);
                 RankBinding bind(device, r);
@@ -4881,7 +4929,7 @@ struct Executor::Impl {
                 expert_peers[r].delivery->prime(slice ? &*slice : nullptr);
             }
             std::lock_guard lock(expert_stats_mutex);
-            expert_startup_stats = delivery->stats();
+            if (delivery) { expert_startup_stats = delivery->stats(); }
             for (std::size_t r = 1; r < expert_peers.size(); ++r) {
                 expert_peers[r].startup = expert_peers[r].delivery->stats();
             }
@@ -5107,9 +5155,9 @@ void Executor::check_experts() const {
     }
 }
 ExpertDeliveryStats Executor::expert_stats() const {
-    if (!impl_->delivery) { return {}; }
     std::lock_guard lock(impl_->expert_stats_mutex);
-    ExpertDeliveryStats out = impl_->delivery->stats() - impl_->expert_startup_stats;
+    ExpertDeliveryStats out{};
+    if (impl_->delivery) { out = impl_->delivery->stats() - impl_->expert_startup_stats; }
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
         const auto& peer = impl_->expert_peers[r];
         out              = out + (peer.delivery->stats() - peer.startup);
@@ -5117,8 +5165,9 @@ ExpertDeliveryStats Executor::expert_stats() const {
     return out;
 }
 ExpertRouteCounts Executor::expert_totals() const {
-    if (!impl_->delivery) { return {}; }
-    ExpertRouteCounts out = impl_->delivery->totals();
+    if (!impl_->delivery && impl_->expert_peers.empty()) { return {}; }
+    ExpertRouteCounts out = impl_->delivery ? impl_->delivery->totals()
+                                            : ExpertRouteCounts(impl_->model.expert_banks().size());
     // Expert parallelism: every rank's counts at its experts' places.
     for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
         const auto first  = impl_->expert_ranges[r].first;

@@ -135,7 +135,9 @@ struct ExecutorOptions {
     // routed experts, which it serves from host memory or the files through a delivery and device
     // cache of its own; everything else stays on rank 0. Empty with several ranks: shares that give
     // every rank's misses the same bus time from the memory left for its cache (delivery_shares).
+    // A leading zero leaves rank 0 without routed experts. Every peer has a positive share.
     std::vector<double> expert_split;
+    bool record_expert_profile = false;
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
