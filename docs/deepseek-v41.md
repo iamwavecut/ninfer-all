@@ -125,14 +125,22 @@ parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-para
 
 At startup, DeepSeek-V4.1 compares mapped host memory with `StageLink` for each vector
 decode and verification width from one to eight rows. This probe runs on two to eight
-distinct devices when all support host mapping and every link to rank zero uses host staging
-in both directions. It uses CUDA Graphs or eager execution to match the run.
+distinct devices that all support host mapping, with or without peer access. It uses CUDA Graphs
+or eager execution to match the run.
 
 A width uses mapped host memory only if its median transfer time is below 98% of the
-`StageLink` median. Other widths, prompt chunks, peer-to-peer and mixed topologies keep
+`StageLink` median. Other widths, prompt chunks and ranks that share a device keep
 `StageLink`. If the probe fails, all widths keep `StageLink`. Both paths gather the same
 64-bit fixed-point parts for the existing reduction. See the
 [transport benchmark](https://iamwavecut.github.io/ninfer-all/bench/#deepseek-v41-exchange).
+
+On RTX A40s with peer access (PCIe 4.0 x16, two EPYC 7662 sockets, 2026-12-16) the benchmark's
+mapped exchange took 45 us against 70 for one column between four cards in a CUDA Graph, 74 against
+84 for three and 113 against 93 for four: plain decode uses it there, and a verification of four
+columns or more `StageLink`. GSQ-RCO Coder IQ2_XXS with host experts decoded 256 greedy tokens at
+58.2-58.3 tok/s on four cards against 55.4-55.5 with `StageLink` at every width, and at 54.5 against
+52.7-52.9 on two; with `--spec dspark` at 72.1 against 70.6 and at 66.8-67.1 against 65.6-65.7. Every
+answer was the same.
 
 ### Prompt tiles
 

@@ -1708,6 +1708,8 @@ struct Executor::Impl {
         return bytes + std::max(vector, matrix) + (std::size_t(1) << 20);
     }
 
+    // Between two cards StageLink stages through the host whether or not they have peer access, so
+    // peer access does not decide here: the measurement at startup picks the faster of the two.
     bool can_use_fast_exchange() const {
         if (device.size() < 2 || device.size() > FastDecodeExchange::kMaxRanks) { return false; }
         for (std::size_t r = 0; r < device.size(); ++r) {
@@ -1715,7 +1717,6 @@ struct Executor::Impl {
             for (std::size_t prev = 0; prev < r; ++prev) {
                 if (device.rank(prev).device == dev) { return false; }
             }
-            if (r != 0 && (device.peer_access(0, r) || device.peer_access(r, 0))) { return false; }
             int can_map = 0;
             if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess) {
                 (void)cudaGetLastError(); // Don't report a failed probe on the next kernel launch.
