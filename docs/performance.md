@@ -57,11 +57,19 @@ drafts with the tokens committed per verify round in brackets.
 
 ## Weight loading
 
-For a contiguous run of device weights larger than 64 MiB, the loader can read ahead
-into up to four existing pinned buffers. It still uploads in file order. The benefit
+For a contiguous run of device weights larger than 8 MiB, the loader reads ahead
+into up to four pinned 8 MiB buffers, two reads at a time. It still uploads in file order. The benefit
 depends on how many reads the storage can serve at once.
 
-On one Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
+On a Linux host with an RTX 3090, a Samsung 970 EVO (PCIe 3.0) and CUDA 13.4, `serve`
+with `--models-max 1` switched between two Qwen4-35B-A3B artifacts of 20.2 and 19.0 GiB.
+Both files were dropped from the page cache before each switch. The median switch over
+eight switches in ABBA order took 42.28 s with the previous shape (64 MiB slots, four reads
+in flight, eight host read threads) and 14.68 s with this one. Eight host read threads with
+the new slots took 15.88 s. The previous shape read this drive at 0.6–1.0 GiB/s; this one
+reads about 3.2 GiB/s, its rated sequential speed. Greedy output matched on every run.
+
+With the previous shape, on one Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
 35.8 GiB for Qwen4-35B-A3B Q8_0 with an external IQ4_NL table. With sequential
 reads, the weight phase took 8.1–9.3 s. With read-ahead it took 5.8–6.1 s.
 Time from launch to server readiness averaged 15.64 → 12.88 s over four pairs

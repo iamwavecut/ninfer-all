@@ -33,8 +33,12 @@
 namespace ninfer::artifact {
 namespace {
 
-constexpr std::size_t kSlotBytes        = 64ULL * 1024 * 1024;
+// Device weights stream through up to four 8 MiB slots with two direct reads in flight. A
+// Samsung 970 EVO (PCIe 3.0) read 0.6-1.0 GiB/s with 64 MiB slots and four or two reads in flight,
+// and 3.2 GiB/s, its rated sequential read, with this shape.
+constexpr std::size_t kSlotBytes        = 8ULL * 1024 * 1024;
 constexpr std::size_t kMaximumSlotCount = 4;
+constexpr std::size_t kReadsInFlight    = 2;
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -201,7 +205,9 @@ std::vector<RepeatedRange> take_repeated_ranges(std::vector<CopyRange>& ranges) 
 // Host-kept objects are read in pieces of this size on this many threads: enough reads in flight
 // to keep an NVMe drive busy, and the copies out of staging keep pace on the same threads.
 constexpr std::uint64_t kHostPieceBytes = 16ULL << 20U;
-constexpr std::size_t kHostReadThreads  = 8;
+// Two threads, like the two device reads in flight above: more concurrent direct reads slowed
+// the 970 EVO (four in flight: 0.7 GiB/s).
+constexpr std::size_t kHostReadThreads  = 2;
 
 // An object's stored bytes and where the load keeps them on the host.
 struct HostReadTarget {
@@ -603,7 +609,8 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             auto ahead = span.begin;
             std::size_t issue = next_slot;
             for (auto source = span.begin; source < span.end; source += slot_bytes) {
-                while (parallel && ahead < span.end && issue - next_slot < slot_count) {
+                while (parallel && ahead < span.end &&
+                       issue - next_slot < std::min(slot_count, kReadsInFlight)) {
                     const auto index = issue++ % slot_count;
                     auto& slot       = *slots[index];
                     slot.wait();
