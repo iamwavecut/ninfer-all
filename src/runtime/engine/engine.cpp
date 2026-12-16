@@ -403,6 +403,16 @@ EngineOptions prepared_engine_options(EngineOptions options) {
                                     "observations with cursor rows, not prompts with text, and "
                                     "runs in a server of its own, ninfer-serve FILE");
     }
+    if (options.memory_plan) {
+        ContextCacheOptions& cache = options.context_cache;
+        cache.hybrid.persistent_file.clear();
+        cache.disk_kv_path.clear();
+        cache.disk_kv_capacity_bytes = 0;
+        cache.disk_kv_restore        = false;
+        cache.disk_kv_directstorage  = false;
+        options.hybrid_experts.record_profile.clear();
+        options.slot_auto_save.enabled = false;
+    }
     return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(
         with_family_attention(with_family_steering(with_family_vision(with_family_embedding(
             with_family_kv_host_tier(with_expert_options(std::move(options))))))))));
@@ -1138,7 +1148,10 @@ public:
     }
 
     // A request arrived: its devices are in use (core/device_wait.h).
-    void note_use() const noexcept {
+    void note_use() const {
+        if (options.memory_plan) {
+            throw std::logic_error("a memory plan holds no weights and answers no request");
+        }
         for (const int id : device.device_ids()) { note_device_use(id); }
     }
 

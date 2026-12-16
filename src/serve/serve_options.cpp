@@ -292,6 +292,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
+           "  --memory-plan                 report the memory this start takes, on every device\n"
+           "                                and the host, without reading the weights, and exit\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -1713,6 +1715,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.gpu_clock_floor_mhz = static_cast<std::uint32_t>(mhz);
             continue;
         }
+        if (arg == "--memory-plan") {
+            options.memory_plan = true;
+            continue;
+        }
         if (arg == "--cuda-graph-allowance-mib") {
             const std::uint64_t mib =
                 parse_u64(require_value("--cuda-graph-allowance-mib"), "cuda-graph-allowance-mib");
@@ -2416,6 +2422,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "router mode takes its models from --models-dir / --models-preset, not an artifact "
             "path");
+    }
+    if (options.memory_plan && (options.router() || !options.copies.empty())) {
+        throw product::OptionConflict({"memory-plan", "models-dir", "models-preset", "copies"},
+                                      "--memory-plan measures one model on its devices: give an "
+                                      "artifact path without --copies");
     }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},

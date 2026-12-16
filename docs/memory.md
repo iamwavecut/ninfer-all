@@ -156,6 +156,38 @@ requests at `--max-context 40960`. It does not probe allocations or resize the p
 The single-request CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 
+### Memory plan
+
+`ninfer-serve MODEL [options] --memory-plan` answers whether a configuration fits before a start:
+it prints the devices' memory, the pinned host memory and the capacity lines of a normal start, and
+exits. The status is 0 when the server would start with these options; otherwise the command prints the error
+of that start and exits with 1. It does not listen on the port, write a cache or slot file, or
+record an expert profile.
+
+The figures come from the start itself: the engine allocates every weight, cache, workspace and
+graph on the devices, with zeros in place of the weights. So the plan needs the card, its free
+memory and, with host experts, the pinned host memory. Stop another server on the same card first,
+or the plan shows what is left beside it. Only the weights and the n-gram rows are not read.
+
+With Qwen4-35B-A3B on a Tesla V100 (32 GB), the plan printed the figures of the start in all six
+configurations:
+
+| Options | Weights | State and workspace | Expert cache | Pinned host memory | Free | Plan | Start |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| UD-IQ4_XS, no drafts, context 16,384 | 18.5 GiB | 4.43 GiB | — | — | 8.28 GiB | 10.4 s | 12.5 s |
+| automatic drafts, two requests of 32,768 | 19.3 GiB | 3.85 GiB | — | — | 7.84 GiB | 13.3 s | 15.5 s |
+| `--expert-residency host`, 32,768 | 2.54 GiB | 4.04 GiB | 16.8 GiB | 16.8 GiB | 7.81 GiB | 17.4 s | 16.0 s |
+| `--expert-residency disk`, 32,768 | 2.29 GiB | 1.03 GiB | 16.8 GiB | — | 11.2 GiB | 11.3 s | 12.7 s |
+| `--vision`, 16,384 | 20.1 GiB | 5.52 GiB | — | — | 5.44 GiB | 15.7 s | 20.2 s |
+| NVFP4 Abliterated, 16,384 | 20.9 GiB | 4.49 GiB | — | — | 5.65 GiB | 17.8 s | 20.3 s |
+
+The files were in the page cache, so the start read them at 4 to 9 GiB/s: most of a start is the other
+work, which the plan repeats. A start from storage also waits for the weights, and the plan does not.
+
+Every model that `ninfer-serve` loads takes the option, also through `--config`. The router
+(`--models-dir`) and `--copies` refuse it: plan each model or copy by itself. `ninfer`, `ninfer-perplexity`
+and Dexter-1 do not have it.
+
 ### KV host tier
 
 `--kv-host-mib N|auto` continues the Qwen3.5 family's KV pool past the device into N MiB of pinned

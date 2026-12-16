@@ -1940,10 +1940,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->dflash2_config_  = std::move(dflash2_config);
     model->dflash2_weights_ = std::move(dflash2_weights);
     if (!options.dmtp.empty()) {
-        model->dmtp_ = std::make_unique<DmtpModel>(options.dmtp, device, observer);
+        model->dmtp_ =
+            std::make_unique<DmtpModel>(options.dmtp, device, observer, reader.weights());
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     model->shares_         = std::move(shares);
     return model;

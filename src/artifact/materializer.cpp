@@ -722,6 +722,21 @@ UploadTotals upload_device_objects(const Reader& reader,
     return totals;
 }
 
+// Zeros every rank's weight arena instead of uploading to it (WeightValues::Zero).
+UploadTotals clear_device_objects(const MaterializationPlan& plan,
+                                  std::span<std::byte* const> bases, DeviceContext& device,
+                                  StartupPhaseScope& phase, std::uint64_t done) {
+    for (std::size_t rank = 0; rank < bases.size(); ++rank) {
+        if (!bases[rank]) { continue; }
+        const ScopedRank bound(device, rank);
+        check_cuda(cudaMemset(bases[rank], 0, static_cast<std::size_t>(plan.device_capacity(rank))),
+                   "zero the weight arena");
+        check_cuda(ninfer::wait_for_device(), "finish zeroing the weight arena");
+    }
+    phase.complete(done, done);
+    return {};
+}
+
 // Where the pinned block holds each placement it keeps: every placement that must be pinned at its
 // plan offset, then the Residency::PinnedOrFiles ones in order while they fit the memory the host
 // has available and MaterializeOptions::files_after_bytes, or without that cap, on Windows and
@@ -991,22 +1006,31 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
     const StartupObserver no_observer;
     const auto& observer = startup_observer ? *startup_observer : no_observer;
+    // The weights stay zero: the device arenas are cleared and the pinned and mapped blocks keep
+    // the zero pages the system gave them. Host objects are read, as code on the host may check
+    // them.
+    const bool zeroed    = reader.weights() == WeightValues::Zero;
     std::uint64_t total  = 0;
-    for (const auto& placement : plan.device_objects) {
-        total = checked_add(total, placement.bytes, "device payload bytes");
+    if (!zeroed) {
+        for (const auto& placement : plan.device_objects) {
+            total = checked_add(total, placement.bytes, "device payload bytes");
+        }
     }
     // The objects kept on the host (the pinned block's, and Host objects nobody has read yet) are
     // read first and count toward the same progress.
     std::uint64_t host_total = 0;
     const PinnedLayout pinned_layout = lay_out_pinned(reader, plan, options, device);
-    for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
-        host_total = checked_add(host_total, plan.pinned_objects[i].bytes, "pinned payload bytes");
-    }
-    for (const auto& held : pinned_layout.pieces) {
-        host_total = checked_add(host_total, held.piece.bytes, "pinned payload bytes");
-    }
-    for (const auto& placement : plan.mapped_objects) {
-        host_total = checked_add(host_total, placement.bytes, "mapped payload bytes");
+    if (!zeroed) {
+        for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
+            host_total =
+                checked_add(host_total, plan.pinned_objects[i].bytes, "pinned payload bytes");
+        }
+        for (const auto& held : pinned_layout.pieces) {
+            host_total = checked_add(host_total, held.piece.bytes, "pinned payload bytes");
+        }
+        for (const auto& placement : plan.mapped_objects) {
+            host_total = checked_add(host_total, placement.bytes, "mapped payload bytes");
+        }
     }
     for (const auto& placement : plan.host_objects) {
         if (placement.data.empty()) {
@@ -1074,6 +1098,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         out.stats_.device_capacity_by_rank.push_back(capacity);
     }
     std::vector<HostReadTarget> host_reads;
+    // A block's bytes where they were read; zeroed ones hold no divisor, which then comes from the
+    // file.
+    const auto read_bytes_of = [&](std::span<const std::byte> block) {
+        return zeroed ? std::span<const std::byte>{} : block;
+    };
     // The pinned and the mapped block are laid out alike: ascending, aligned, non-overlapping
     // placements of whole stored objects, read straight into the block.
     const auto host_block = [&](std::span<const PinnedPlacement> placements,
@@ -1096,6 +1125,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             }
             placed[placement.object.index] = true;
             previous_end                   = placement.offset + placement.bytes;
+            if (zeroed) { continue; }
             host_reads.push_back({reader.directory().tensor(placement.object).offset,
                                   placement.bytes, pages->data() + placement.offset});
         }
@@ -1106,12 +1136,14 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             throw ArtifactError("pinned Host backing exceeds size_t");
         }
         out.pinned_ = std::make_unique<HostPages>(static_cast<std::size_t>(pinned_layout.end));
-        for (std::size_t i = 0; i < pinned_layout.offsets.size(); ++i) {
+        const std::size_t whole = zeroed ? 0 : pinned_layout.offsets.size();
+        for (std::size_t i = 0; i < whole; ++i) {
             const auto& placement = plan.pinned_objects[i];
             host_reads.push_back({reader.directory().tensor(placement.object).offset,
                                   placement.bytes, out.pinned_->data() + pinned_layout.offsets[i]});
         }
         for (const auto& [piece, offset] : pinned_layout.pieces) {
+            if (zeroed) { break; }
             host_reads.push_back(
                 {checked_add(reader.directory().tensor(piece.object).offset, piece.begin,
                              "pinned piece offset"),
@@ -1147,8 +1179,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             const auto& geometry = reader.geometry(placement.object);
             const std::span<std::byte> destination(out.mapped_->data() + placement.offset,
                                                    static_cast<std::size_t>(placement.bytes));
-            const auto divisor =
-                read_divisor(reader, placement.object, geometry, destination, out.stats_);
+            const auto divisor = read_divisor(reader, placement.object, geometry,
+                                              read_bytes_of(destination), out.stats_);
             out.objects_.at(placement.object.index).mapped =
                 WeightParent{geometry, static_cast<const std::byte*>(alias) + placement.offset,
                              divisor};
@@ -1190,7 +1222,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         const auto& geometry = reader.geometry(placement.object);
         const std::span<std::byte> destination(out.pinned_->data() + pinned_layout.offsets[i],
                                                static_cast<std::size_t>(placement.bytes));
-        const auto divisor = read_divisor(reader, placement.object, geometry, destination, out.stats_);
+        const auto divisor = read_divisor(reader, placement.object, geometry,
+                                          read_bytes_of(destination), out.stats_);
         // CPU expert products and host-block consumers require the original CPU address.
         out.objects_.at(placement.object.index).pinned =
             WeightParent{geometry, destination.data(), divisor};
@@ -1271,9 +1304,10 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         object.device = WeightParent{geometry, static_cast<const std::byte*>(storage.data),
                                      divisor, stored_geometry.format};
     }
-    const UploadTotals upload = upload_device_objects(reader, plan.device_objects,
-                                                      out.arena_bases(), device, observer, phase,
-                                                      host_total, total);
+    const UploadTotals upload =
+        zeroed ? clear_device_objects(plan, out.arena_bases(), device, phase, host_total)
+               : upload_device_objects(reader, plan.device_objects, out.arena_bases(), device,
+                                       observer, phase, host_total, total);
     out.stats_.read_bytes = checked_add(out.stats_.read_bytes, upload.read_bytes, "read bytes");
     out.stats_.h2d_bytes  = upload.h2d_bytes;
     out.stats_.peak_staging_bytes =

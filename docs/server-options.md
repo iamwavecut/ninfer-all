@@ -184,6 +184,12 @@ Pin the session statistics panel beneath the console log on an interactive termi
 
 Pretty stderr verbosity.
 
+#### `--memory-plan`
+
+`--memory-plan` · **Default** off
+
+Print the memory that the other options take on these devices, then exit. The server does not read the weights and does not open its port ([memory plan](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan)).
+
 ### Devices and parallelism
 
 #### `--device`
