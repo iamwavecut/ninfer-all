@@ -1,4 +1,4 @@
-:root {
+:root:not(.dark) {
   --vp-c-brand-1: #2059d7;
   --vp-c-brand-2: #1745ab;
   --vp-c-brand-3: #2059d7;
@@ -23,6 +23,51 @@
 .vp-doc summary {
   cursor: pointer;
   color: var(--vp-c-brand-1);
+}
+
+.vp-doc details {
+  margin: 1rem 0;
+  padding: .8rem 1rem;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+}
+
+.vp-doc details[open] > summary {
+  margin-bottom: 1rem;
+}
+
+.vp-doc :is(h1, h2, h3, h4, p, li, :not(pre) > code) {
+  overflow-wrap: anywhere;
+}
+
+.vp-doc table {
+  max-width: 100%;
+  overscroll-behavior-x: contain;
+}
+
+.vp-doc td {
+  overflow-wrap: break-word;
+}
+
+.vp-doc :is(th, td) code {
+  white-space: normal;
+}
+
+.vp-doc h4 > code {
+  font-size: 1em;
+}
+
+.vp-doc h4 {
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 1rem;
+}
+
+.vp-doc .header-anchor {
+  overflow-wrap: normal;
+}
+
+.vp-doc :is(td, th) {
+  vertical-align: top;
 }
 
 .vp-doc details img {

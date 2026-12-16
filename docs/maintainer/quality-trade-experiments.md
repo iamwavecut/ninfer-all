@@ -67,7 +67,7 @@ width 4, flat over the run rather than growing. Greedy output on a real prompt w
 
 Qwen3.8-Flash-Next and Qwen4 take the same option: a Qwen4-35B-A3B sequence keeps 30 layers x 32
 heads x 128 x 128, 60 MiB in FP32. Its perplexity with the state rounded after every token and the
-decode speeds are in [Concurrent decoding](../qwen4-35b-a3b.md#concurrent-decoding).
+decode speeds are in [Concurrent decoding](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#concurrent-decoding).
 
 ## Integer activations
 
@@ -103,7 +103,7 @@ by measured token width, and the TMA A8 route
 stays `120a`-only. The numerics are the 120a path with its `ue8m0` scaling: per-token activation
 scale (amax/448) times the stored row scale, applied in the epilogue in FP32.
 
-On a 48 GB RTX 4090 the [Linux comparison](../performance/rtx-4090-fp8-a8-2026-11.md#linux-scoring-comparison)
+On a 48 GB RTX 4090 the [Linux comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html#linux-scoring-comparison)
 with the same binary and the flag off and on scores 1,180 and 2,251 tokens/s on
 `ninfer-ppl-1m-v1` in quick mode. Perplexity rises from 4.273506 to 4.280909 (+0.173%).
 The largest increase is +0.287% on English long-form text. The flag defaults to off.
@@ -121,7 +121,7 @@ worst of the four full-corpus domains +0.246% (`chinese_reference`). The gain on
 T=32 up, and 1.86× at T=5–8 on 34816×5120, where the A16 route is pathologically slow and the
 width gate keeps A8 on (the DFlash2 verify width). The measurements, the per-width schedule
 selections and the width gates are on the
-[RTX 4090 FP8 A8 page](../performance/rtx-4090-fp8-a8-2026-11.md).
+[RTX 4090 FP8 A8 page](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html).
 
 Qualification: the e4m3 fragment and codec tests against an independent FP32 accumulator (bound
 2^-10 of magnitude), the five production shapes through their real dispatch against the same

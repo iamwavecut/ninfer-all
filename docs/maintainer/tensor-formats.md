@@ -2,8 +2,8 @@
 
 This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
-applicable, and conformance boundaries. [Container framing](artifact-container.md),
-[physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
+applicable, and conformance boundaries. [Container framing](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html),
+[physical layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html), weight recipes and runtime-state codecs are defined
 separately.
 
 ## 1. Registered formats
@@ -151,7 +151,7 @@ bits; the conversion method decides how an FP32 source becomes those bits.
 
 A **weight recipe** selects the format and conversion method for each logical parameter or
 region. Parameter meaning and shape come from the architecture. Source selection, grouping and
-per-input activation permissions are described in the [conversion guide](../weight-conversion.md).
+per-input activation permissions are described in the [conversion guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html).
 
 ### 2.6 Storage layout
 
@@ -424,7 +424,7 @@ Decoding takes `U = B + (code & 7)`, or the exception's `U`. A block holds at mo
 a matrix with a block that needs more has no coded form and stays `bf16`. The codes span a factor of
 2^16 below the block's largest value. Of the 1,386,752 blocks of Qwen4-35B-A3B's hyper-connection
 matrices 4% need an exception and none more than six; one matrix of Qwen3.8-Flash-Next has a block
-with ten. [Storage layouts](storage-layouts.md#7-row_blocks_v1)
+with ten. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1)
 gives the bytes; [`coded_bf16.py`](../../tools/convert/coded_bf16.py) writes and reads them, and the
 consumer is the hyper-connection Op.
 

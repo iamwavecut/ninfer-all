@@ -4,7 +4,7 @@ NInfer builds from its source tree with CMake 3.28+ and C++/CUDA 20.
 `CMAKE_CUDA_ARCHITECTURES` lists one or more of `60`, `61`, `70`, `75`, `80`, `86` (the default), `89` and
 `120a` ([several architectures](#builds-of-several-architectures)); configure refuses anything
 else. CUDA 12.8 or newer builds `75` and the `sm_8x` targets, a build with `60`, `61` or `70` needs CUDA 12.x
-([Pascal](../build-linux.md#pascal-sm_60-sm_61), [Tesla V100](../build-linux.md#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
+([Pascal](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61), [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
 newer except 13.2.0 and 13.2.1, so Pascal/Volta and `120a` cannot share a build.
 
 ## Code tiers
@@ -97,7 +97,7 @@ BF16 route, so the outputs are the same bits. It loads the next K group into reg
 current group's MMAs. A device profile can run any 8-column K-split tile on four K warps at four
 CTAs an SM (`q8_ksplit/<rows>x<k>` -> `kw4`, `ops/linear/q8/q8_ksplit_config.h`); the TITAN RTX
 profile does so where `ninfer-calibrate` measured it faster
-([TITAN RTX measurements](../performance/titan-rtx-2026-10.md)).
+([TITAN RTX measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html)).
 
 ### Pascal tier (`60`, `61`)
 
@@ -170,7 +170,7 @@ and the host follows that image's tier for every launch, so each card runs the k
 route catalog and built-in profile of its own single-architecture build. The route catalog and its
 digest are per tier (`calibration_route_catalog`), so a calibrated profile entry applies to the
 same card in any build that runs it on the same tier. `DeviceContext` admits ranks of different
-compute capabilities when each runs the build's code (`docs/maintainer/pipeline-stages.md`).
+compute capabilities when each runs the build's code ([pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)).
 Compile time and binary size grow with the number of architectures.
 
 Most objects carry machine code for each listed architecture. A card of `sm_89`
@@ -247,9 +247,9 @@ The compile PDB is fixed to `CMakeFiles/ninfer_ggml_quants.dir/ninfer_ggml_quant
 CMake otherwise changes `/Fd`
 from the static library's named PDB to a directory for object libraries, changing the cache key.
 
-Product commands and prerequisites are in the README's [Quick start](../../README.md#quick-start) and
-[Building](../../README.md#building) sections; test and measurement workflows live in
-[tests](../../tests/README.md) and [benchmarks](../../bench/README.md).
+Product commands and prerequisites are in the README's [Quick start](https://iamwavecut.github.io/ninfer-all/#quick-start) and
+[Building](https://iamwavecut.github.io/ninfer-all/#building) sections; test and measurement workflows live in
+[tests](https://iamwavecut.github.io/ninfer-all/tests/) and [benchmarks](https://iamwavecut.github.io/ninfer-all/bench/).
 
 ## Configuration
 
@@ -267,7 +267,7 @@ The default configuration is Release. Ninja links and archives share the single-
 
 The opt-in kernel, build and platform options (`NINFER_SM120_NATIVE`, `NINFER_PDL`,
 `NINFER_MULTICALL`, the SFU and Windows options, and the rest) are listed in the
-[Linux build guide](../build-linux.md#build-options).
+[Linux build guide](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#build-options).
 
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg belongs
@@ -279,7 +279,7 @@ separately from CMake and CTest.
 Python 3.11 describes the maintained environment, not a configuration version gate. The CUDA
 version gates refuse the releases that miscompile a target's kernels: a `120a` build refuses CUDA
 12.8 and 12.9 and CUDA 13.2.0 and 13.2.1, a build with `70` refuses CUDA 13
-([CUDA toolkits](../build-linux.md#cuda-toolkits) has the measurements). The generated
+([CUDA toolkits](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#cuda-toolkits) has the measurements). The generated
 `ninfer_build_id.h` records the compiler release and the architectures as `NINFER_TOOLCHAIN`, which
 `--version` and the startup log print.
 Windows builds find vcpkg's FFmpeg without imposing library version floors; Linux builds compile
@@ -354,7 +354,7 @@ project includes and the two CUDA archive policies.
 Component declaration order is not the execution dependency graph: CMake resolves named target
 links during generation. Model runtime can refer to the runtime support target declared later;
 support links core, while Engine links model runtime. The ownership and dependency contracts are
-defined by [Engine architecture](engine-architecture.md) and [Op development](op-development.md).
+defined by [Engine architecture](https://iamwavecut.github.io/ninfer-all/docs/maintainer/engine-architecture.html) and [Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html).
 
 ## Explicit source ownership
 
@@ -422,7 +422,7 @@ read carries no device code.
 contains the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend
 on `setmaxnreg` register transfer, which RDC would discard. Their owning family manifests register
 these sources into that target; host launchers connect them to the normal Ops. No CUDA target
-records source lines unless `NINFER_CUDA_LINEINFO=ON` ([build options](../build-linux.md#build-options)).
+records source lines unless `NINFER_CUDA_LINEINFO=ON` ([build options](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#build-options)).
 The tables change no machine code: the CUDA 13.4 Linux package of November 22, 2026 had the same
 109,406 kernel code sections with and without them. With them its runtime library took 2,566 MiB
 instead of 939 MiB, the sm_86 images 5,858 MiB expanded instead of 1,615 MiB, and on an RTX 3090

@@ -203,6 +203,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .experts_per_token = hybrid.experts_per_token,
                                         .experts           = options.expert_residency,
                                         .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                        .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
                                         .load_engram       = !table.disabled,
                                         .engram_table      = table.path};
     if (options.tensor_parallel) {

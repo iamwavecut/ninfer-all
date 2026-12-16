@@ -125,8 +125,7 @@ jobs:
             --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
-  # A change that reaches no CUDA unit and few host units needs no object jobs: the package jobs
-  # compile it over the last build's cache (change_scopes.py, object_shards).
+  # Package jobs compile small changes over the aggregate, including local CUDA edits.
   windows-objects:
     needs: [changes, validate]
     if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
@@ -273,7 +272,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
           HF_HUB_DISABLE_TELEMETRY: '1'
         run: |
-          python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
+          python3.11 -m pip install -qq --disable-pip-version-check huggingface_hub==1.17.0
           python3.11 .github/scripts/archive-linux-artifact.py
       - uses: actions/upload-artifact@v7
         env:
@@ -286,7 +285,7 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'push' && 1 || 7 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
@@ -295,6 +294,7 @@ jobs:
           name: universal-linux-logs
           path: universal-package.log
           if-no-files-found: ignore
+          retention-days: 7
 
   universal-windows:
     name: Assemble universal windows package
@@ -314,7 +314,7 @@ jobs:
           avail=$(df -B1 --output=avail . | tail -1)
           echo "Free disk: $((avail >> 30)) GiB"
           if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
-          command -v 7z > /dev/null || { sudo apt-get update && sudo apt-get install -y p7zip-full; }
+          command -v 7z > /dev/null || .github/scripts/install-ubuntu-packages.sh p7zip-full
       - uses: actions/download-artifact@v8
         with:
           pattern: native-windows-cuda-*
@@ -336,7 +336,7 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'push' && 1 || 7 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
@@ -345,6 +345,7 @@ jobs:
           name: universal-windows-logs
           path: universal-package.log
           if-no-files-found: ignore
+          retention-days: 7
 
   containers:
     name: Docker images from Linux artifacts

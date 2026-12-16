@@ -3,13 +3,13 @@
 DFlash backends propose several tokens with one masked-block forward, conditioned on committed
 target hidden features. The target verifies the proposal causally and remains the output authority.
 NInfer implements DFlash and DFlash2 as optional components of the
-[Qwen3.5 model](qwen3_5-model.md), and DFlash2 as one of
-[Qwen3.8-Flash-Next](qwen4-exp-model.md) ([below](#qwen38-flash-next)) and of
-[Inkling 2](../inkling2.md) ([below](#inkling-2)). Their private config and
+[Qwen3.5 model](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html), and DFlash2 as one of
+[Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen4-exp-model.html) ([below](#qwen38-flash-next)) and of
+[Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html) ([below](#inkling-2)). Their private config and
 bindings select the stored weights; startup chooses one backend, draft width and proposal head.
 
 This reference owns model mathematics, proposal distributions and backend state. Scheduling,
-publication and common transactions are defined by [Engine architecture](engine-architecture.md).
+publication and common transactions are defined by [Engine architecture](https://iamwavecut.github.io/ninfer-all/docs/maintainer/engine-architecture.html).
 
 ## Configuration and current geometries
 
@@ -309,8 +309,8 @@ cross-round convolution history.
 
 Device fork, turn checkpoints, Host replicas and restore carry the backend context together with
 target state and continuation metadata. Their coverage must agree. These rules are shared with
-[context scheduling](resource-scheduling-and-context-cache.md) and
-[ReplaySSM](replayssm-gdn.md).
+[context scheduling](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html) and
+[ReplaySSM](https://iamwavecut.github.io/ninfer-all/docs/maintainer/replayssm-gdn.html).
 
 ## Qwen3.8-Flash-Next
 
@@ -348,7 +348,7 @@ Q4_0 blocks, which Linear runs as stored; its norms and convolution bases are BF
 words are BF16 values) and its codebooks are Q4_0 rows the selector gathers
 ([`candidate_selector.h`](../../include/ninfer/ops/candidate_selector.h)). The selector reads no
 other block type: beside the matrices of nazeshinjite's Q8_0 GGUF, `--codebooks-gguf` takes the
-codebooks from the Q4_0 GGUF ([measured](../qwen3-8-flash-next.md#convert)). Each layer's context
+codebooks from the Q4_0 GGUF ([measured](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#convert)). Each layer's context
 K/V projections bind the layer's own K/V objects. `scripts/pods/attach_dflash2.py` appends the
 component to a converted artifact without changing its other bytes. The config accepts one to eight
 local layers over a window of 2048 or 4096 with the heads, convolution and selector listed.
@@ -383,7 +383,7 @@ operands and the two calls:
 
 ## Qwen4-35B-A3B
 
-[Qwen4-35B-A3B](../qwen4-35b-a3b.md) takes [RadixArk's drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
+[Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) takes [RadixArk's drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 an SGLang release of BF16 safetensors, through the Flash-Next executor and drafter above with this
 geometry:
 
@@ -452,14 +452,14 @@ other projections as Q8_G32 rows, as the Qwen3.5 recipe does.
 
 [`models/dflash2`](../../src/models/dflash2/drafter.h) composes the drafter from the runtime-shape
 Ops, and [`dspine::Runtime`](../../src/models/dspine/runtime.h) runs it as it runs a DSpine
-drafter ([DSpine](dspine.md#state)): a ring lane of 2048 positions per sequence (5
+drafter ([DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html#state)): a ring lane of 2048 positions per sequence (5
 layers * (2-byte K + 2-byte V) * 8 heads * 128 * 2048 = 40 MiB), the taps of every pass, commits,
 snapshots and context-cache images. In the Engine it is a block drafter as DSpark is: a round drafts
 for one decoding request, up to 7 drafts, with the adaptive width (`--adaptive-mtp`), the timing
 gate and `--draft-min-p` over the selector's confidence. The target keeps a draft only while it
 equals its own keyed draw, so the output is plain decoding's at any temperature; q is not read.
 The window bounds what the drafter sees: an answer that copies text from more than 2048 positions
-back is drafted from the last 2048 only ([measurements](../inkling2.md#measurements)).
+back is drafted from the last 2048 only ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#measurements)).
 
 ## Gemma 4
 

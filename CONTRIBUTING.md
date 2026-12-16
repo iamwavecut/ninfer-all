@@ -9,8 +9,8 @@ approach.
 ## Project scope and decisions
 
 NInfer-all is an intentionally focused inference engine. Contributions are evaluated against the
-supported product described in [`README.md`](README.md), the public documentation map in
-[`docs/README.md`](docs/README.md), and the applicable architecture documents. Broader
+supported product described in [`README.md`](https://iamwavecut.github.io/ninfer-all/), the public documentation map in
+[`docs/README.md`](https://iamwavecut.github.io/ninfer-all/docs/), and the applicable architecture documents. Broader
 compatibility or generality is not a benefit by itself when it adds a product contract or
 maintenance surface that the project does not intend to own.
 
@@ -107,7 +107,7 @@ rule, its pull request names the rule and gives the reason.
 An optimization must not change model output. Exact transforms, codecs and expert placements stay
 exact: device, host and disk residency and the CPU share of expert products give the same results.
 Floating-point changes stay within the oracle criterion of each Op
-([Op development](docs/maintainer/op-development.md)).
+([Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html)).
 
 A change that trades accuracy for speed is lossy. Examples: skipped or truncated experts, tokens or
 vocabulary; approximate attention or sampling; lower precision than the current default in storage,
@@ -136,24 +136,24 @@ parallelism, serving features, and kernels that several families call.
   reason.
 - A new family brings the shared features of the other families: the `--kv-dtype` formats it can
   store, concurrency above one, CUDA Graphs, 2048-token prompt chunks, grouped Q/K/V projections,
-  `--tensor-parallel`, YaRN, and the serving features in [docs/serving.md](docs/serving.md).
+  `--tensor-parallel`, YaRN, and the serving features in [docs/serving.md](https://iamwavecut.github.io/ninfer-all/docs/serving.html).
 
 ### Every platform
 
-A change builds and runs on every supported target: `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` and
-`120a`; CUDA 12.x and 13.x (`sm_70` builds only with 12.x, `120a` only with 13.1 or newer except 13.2.0 and 13.2.1); Linux
-with GCC and Windows with MSVC ([build system](docs/maintainer/build-system.md),
-[Windows build](docs/build-windows.md)).
+Support Linux with GCC and Windows with MSVC. Cover `sm_60`, `sm_61` and `sm_70` with CUDA 12.x,
+and `sm_75`, `sm_80`, `sm_86` and `sm_89` with CUDA 12.x and 13.x. For `120a`, use CUDA 13.1
+or later except 13.2.0 and 13.2.1 ([build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html),
+[Windows build](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html)).
 
 - A kernel that needs newer instructions or more shared memory is gated by compute capability, and
   the other targets keep a working route. A format, option or artifact that runs on one card class
   only is not a supported feature.
-- Routes and tuning constants come from measured [device profiles](docs/device-profiles.md). A
+- Routes and tuning constants come from measured [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html). A
   constant from upstream, another fork or another card is a hypothesis until it is measured on each
   card that it affects.
 - Add a profile for a GPU model that has no built-in one: calibrate it at its default power limit
-  ([Calibrating by hand](docs/device-profiles.md#calibrating-by-hand)) and add its row to
-  [docs/gpus.md](docs/gpus.md).
+  ([Calibrating by hand](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#calibrating-by-hand)) and add its row to
+  [docs/gpus.md](https://iamwavecut.github.io/ninfer-all/docs/gpus.html).
 - Memory budgets and defaults follow the free memory of the card and the host. They do not assume
   one card size: check the smallest card that the change affects.
 
@@ -167,7 +167,7 @@ measured on the affected families, card classes and KV formats.
 - A change that wins on some and loses on others selects itself from measured conditions (device
   profile, request shape, free memory), or stays behind an option until it can.
 - A lossy mode is never the default, except the KV format a release trained with: Inkling 2 stores
-  its full-attention KV in MXFP8 ([Inkling 2](docs/inkling2.md#kv-cache)).
+  its full-attention KV in MXFP8 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)).
 
 ### Comparable measurements
 
@@ -180,18 +180,23 @@ measured on the affected families, card classes and KV formats.
 - A comparison with another engine uses that engine's latest release with its fastest documented
   configuration, on the same host and weights. Record its version and each flag with the reason for
   it, and show its lossy modes as separate rows. A perplexity comparison with llama.cpp uses the
-  same windows and KV type ([Perplexity](docs/perplexity.md)).
+  same windows and KV type ([Perplexity](https://iamwavecut.github.io/ninfer-all/docs/perplexity.html)).
 
 ### Documentation describes the current state
 
+- Write documentation, diagrams and navigation in English. Keep literal test inputs and outputs exact.
+- Put each procedure or contract in one guide. Link readers to the published page and section under
+  `https://iamwavecut.github.io/ninfer-all/`. Link source files and downloads to their actual locations.
+  Keep same-page anchors local. Add each new guide to [the sidebar](site/.vitepress/navigation.mjs).
+  Check light and dark themes for style changes.
 - Documents describe what the project is and does now. They contain no dated logs, run or CI
   histories, retry stories, accounts of what was tried, author host paths, server setups or copies
   of upstream pages. Measurements are reference tables with their conditions. A rejected approach
   gets at most one sentence, where it explains a current choice. Credits go to
-  [CONTRIBUTORS.md](CONTRIBUTORS.md); git history keeps the rest.
+  [CONTRIBUTORS.md](https://iamwavecut.github.io/ninfer-all/CONTRIBUTORS.html); git history keeps the rest.
 - A user-visible change updates, in the same pull request, the family guide,
-  [docs/cli.md](docs/cli.md) and [docs/serving.md](docs/serving.md) where they apply, the
-  executable's `--help`, the README model catalog for a new artifact, and the news for a novelty.
+  [docs/cli.md](https://iamwavecut.github.io/ninfer-all/docs/cli.html) and [docs/serving.md](https://iamwavecut.github.io/ninfer-all/docs/serving.html) where they apply, the
+  executable's `--help`, the [model catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html) for a new artifact, and the news for a novelty.
 - Keep the full history of novelties in [CHANGELOG](./CHANGELOG), newest first. Add one line
   per date. Link each new capability or measured speedup to its guide. Group speedups for the day.
   Skip fixes, recovery of lost speed, diagnostics, internal work, CI, tests, tooling and docs.
@@ -217,8 +222,8 @@ measured on the affected families, card classes and KV formats.
 
 - A new kernel gets an independent FP32 or FP64 oracle test at real model shapes and route
   boundaries, for every schedule it can take, and one `compute-sanitizer` racecheck and synccheck
-  run ([Op development](docs/maintainer/op-development.md)).
-- Tests follow [tests/README.md](tests/README.md). A test that needs a real artifact is skipped when
+  run ([Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html)).
+- Tests follow [tests/README.md](https://iamwavecut.github.io/ninfer-all/tests/). A test that needs a real artifact is skipped when
   the artifact is absent.
 - Product modes and tuning are command-line or serve options, or device-profile entries.
   Environment variables only force routes for diagnosis and A/B runs; a mode that users need is
@@ -241,9 +246,9 @@ semantic contracts. In particular:
 
 Use the existing project workflows:
 
-- [`tests/README.md`](tests/README.md) for test organization and commands;
-- [`bench/README.md`](bench/README.md) for product and operator benchmarks; and
-- [`docs/maintainer/op-development.md`](docs/maintainer/op-development.md) for numerical Op
+- [`tests/README.md`](https://iamwavecut.github.io/ninfer-all/tests/) for test organization and commands;
+- [`bench/README.md`](https://iamwavecut.github.io/ninfer-all/bench/) for product and operator benchmarks; and
+- [`docs/maintainer/op-development.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html) for numerical Op
   development and qualification.
 
 Run the focused checks needed to establish the changed behavior and its material claims. Record the
@@ -281,8 +286,8 @@ Choose the verification details relevant to your change:
 |---|---|
 | Bug fix | The trigger, expected behavior, and verification of the fix. |
 | Recipe or conversion method | The source, target representation, conversion command, and which stages were actually verified: conversion, loading, or execution. |
-| New Op or shape | Supported inputs, independent numerical verification, and relevant boundaries. Follow [Op development](docs/maintainer/op-development.md). |
-| Performance tuning | Correctness evidence and measurements at the claimed scope on the cards it affects: an Op benchmark for an Op claim, a whole request for an end-to-end claim. A route or schedule change states which [device profiles](docs/device-profiles.md) it changes. |
+| New Op or shape | Supported inputs, independent numerical verification, and relevant boundaries. Follow [Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html). |
+| Performance tuning | Correctness evidence and measurements at the claimed scope on the cards it affects: an Op benchmark for an Op claim, a whole request for an end-to-end claim. A route or schedule change states which [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) it changes. |
 | Runtime or interface change | Reproduction and verification of the affected behavior. |
 | Documentation, build, or tooling | Checks relevant to the change, such as links, affected build targets, or tool invocations. |
 

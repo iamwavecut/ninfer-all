@@ -39,7 +39,7 @@ fi
 # model-catalog.txt feeds both download scripts and both launchers. Each line has ten fields, none
 # empty (Windows' for /f merges empty fields), a unique key, a size and a sha256; it needs only keys
 # that exist (a model only tables, an adapter exactly one model), and its configuration is in
-# configs/. Every NInfer artifact the README links is a key, so the launchers follow the model list.
+# configs/. The guide marks upstream artifacts without launcher keys as manual downloads.
 catalog_problems="$(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog" | awk -F'|' '
   NF != 10 { print $1 ": " NF " fields"; next }
   {
@@ -70,8 +70,9 @@ while IFS='|' read -r key _ _ _ _ _ _ _ config _; do
 done < <(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog")
 while IFS= read -r repository; do
   grep -qF -- "|$repository|" "$catalog" ||
-    catalog_problems+=$'\n'"README links $repository, which model-catalog.txt lacks"
-done < <(grep -o 'huggingface\.co/[A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*NInfer[A-Za-z0-9_.-]*' "$repo_root/README.md" |
+    catalog_problems+=$'\n'"The download guide links $repository, which model-catalog.txt lacks"
+done < <(grep -vF '| Manual download |' "$repo_root/docs/models.md" |
+  grep -o 'huggingface\.co/[A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*NInfer[A-Za-z0-9_.-]*' |
   sed 's|^huggingface\.co/||' | sort -u)
 if [[ -n "${catalog_problems//$'\n'/}" ]]; then
   printf 'model-catalog.txt:\n%s\n' "$catalog_problems" >&2

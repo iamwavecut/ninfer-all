@@ -57,8 +57,8 @@ Toolkit on master when the inputs change. Its tag includes a hash of the Dockerf
 patches, media versions and build options. Hosted CI and native jobs use the matching image with
 the Toolkit, build tools, ccache and static FFmpeg, dav1d and Mbed TLS libraries. The image retains
 the pinned source archives for licensing and packaging. Publication runs independently of the
-release. Forks, temporary runners and jobs without a matching image use the Debian installer and
-build the libraries from the archives that `cmake/MediaSources.cmake` pins. Windows builds only
+release. Forks look up the public images anonymously. Temporary runners and jobs without a
+matching image use the Debian installer and build the libraries from the archives that `cmake/MediaSources.cmake` pins. Windows builds only
 Mbed TLS from these archives. CUDA 12.9 also needs matching
 `noexcept(true)` declarations for `sinpi`, `cospi`, `sinpif` and `cospif` with glibc 2.41.
 A version-guarded script patches those declarations and inline helper signatures, without changing
@@ -69,7 +69,7 @@ Compilation needs no GPU. Driver installation is not part of either build.
 Before any compilation, a run that will publish allocates its release tag `YYYY-MM-DD.N` (UTC date
 and daily build number; a retry of an already released revision gets that release's tag) and passes
 it to every build as `NINFER_VERSION`. The binaries report it as their version (`ninfer-serve
---version`, [server version](../serving.md#server-version)), and the packagers refuse a build that
+--version`, [server version](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#server-version)), and the packagers refuse a build that
 reports another tag. A run that will not publish builds `untagged` binaries.
 
 1. Compile release products with `NINFER_SHARED_RUNTIME=ON`. Six small command executables load
@@ -83,8 +83,9 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    Linux includes the CUDA runtime libraries and their EULA, records the required system packages,
    and includes a Dockerfile that installs those packages and copies the prebuilt binaries.
 4. Use `tar.zst` (`zstd -9 -T4`) on Linux and 7-Zip on Windows. Test the archives and split
-   them into volumes no larger than 1900 MiB. Keep Actions artifacts
-   for seven days. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
+   them into volumes no larger than 1900 MiB. Actions keeps all six package artifacts for
+   one day after an automatic build and seven days after a manual build. Retry jobs that download
+   these artifacts within that period. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
    `BUILD-INFO.json` records the version, which is not part of the name.
 5. Assemble one universal package per OS from the two verified single-CUDA archives. Require matching
    source revisions, command sets, metadata and checksums. No compilation occurs in these jobs.
@@ -102,12 +103,11 @@ reports another tag. A run that will not publish builds `untagged` binaries.
 7. Publish and mark latest only while `master` contains the built revision and has the same release inputs. Superseded builds
    retain their Actions artifacts or the draft created before a newer commit arrived.
 
-Published assets are never overwritten. A retry repairs the same commit's unfinished draft, or
-verifies an already published latest snapshot and retries its cleanup without uploading or editing assets.
-After asset verification and publication as latest, the publisher removes older published native
-releases from ancestor revisions. It retains Git tags, drafts, prereleases and unrelated release tags.
-Cleanup checks latest and its verified asset inventory again before each deletion. A failure before
-publication retains the previous release. A cleanup failure does not undo the verified new release.
+The publisher keeps all published releases, tags and assets. A retry can repair an unfinished
+draft for the same commit. It never replaces a published asset. The initial local checksum pass
+records the sizes and digests for comparison with the uploaded files. After publication the
+publisher verifies the latest release ID, tag, revision, publication state and complete asset
+inventory against the verified draft. An older published release stays available on its own tag.
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
@@ -118,7 +118,7 @@ against the merged PRs that GitHub associates with it. A branch rewrite checks t
 when its stage has a new content tag.
 
 A push that changes product sources, compiler inputs or shipped files starts Native release.
-This includes launch configs, archive READMEs and scripts shipped with the binaries. A guide,
+This includes the model catalog, chat presets and launchers, launch configs and archive READMEs. A guide,
 test or CI control change alone leaves the running release and publishers alone. After admission,
 the diff from the published release selects the object jobs, including any earlier unpublished
 code. Package-only changes use the aggregate object cache for the package jobs. A newer admitted
@@ -208,11 +208,11 @@ Every bucket call of these scripts (`hf_client.py`) retries a transport error or
 429 or 5xx answer five times, after 5, 10, 20, 40 and 60 seconds; each call has its own budget,
 so a success restores five retries for the next one. A missing file or another 4xx answer fails at
 once. On 13 November 2026 one `RemoteProtocolError` during a Windows shard's restore failed the
-master release of #340. Progress output is throttled: huggingface_hub's transfer bars appear at
-most once per 30 seconds and once at the end, and `quiet-upload-progress.cjs`, preloaded into
-`actions/upload-artifact` through `NODE_OPTIONS`, keeps one of its per-8-MiB `Uploaded bytes` lines
-per 30 seconds and the last one (for the 6.2 GB universal Linux package of Native release
-43396928446 the artifact upload logged 744 such lines and the step of its HF backup 1,605 lines).
+master release of #340. The noninteractive Hub client disables progress bars before it loads
+the SDK. Each successful cache save, restore or verified Linux backup prints one summary.
+`quiet-upload-progress.cjs` removes per-chunk updates from GitHub artifact and cache transfers.
+It combines the artifact size, ID, SHA-256 and download link into one line. Transfer retries
+and failures remain visible.
 
 CI uses Debian 13, the same official Toolkit installation, pinned ccache, Release flags, shared-runtime/PIC
 settings, architecture sets and `build-release` directory as the Linux artifact build. The shared
@@ -251,8 +251,21 @@ snapshot. CI reads the corresponding
 `native-linux-cuda-<toolkit>-shared-v1` family. It takes the latest available verified snapshot without waiting
 for an artifact build to finish. It tries its branch, then master; a PR starts from its target branch
 and adds its own branch's snapshot when a Native release dispatch on that branch saved one.
-Source commits are not cache-family boundaries. Missing credentials, unavailable storage or rejected
-snapshots produce a warning and allow a cold CI build. Fork PRs receive no repository secret.
+CI checks the selected aggregate's eight shard manifests in a batch. It overlays verified, nonempty
+snapshots from newer runs before recording the baseline. This includes work saved on cancellation.
+An unavailable shard leaves the other objects usable. Ccache checks each compiler input as usual.
+
+After a successful Linux package build on master, the job adds the available master CI objects
+for tests and saves only ccache results and manifests in the GitHub Actions cache. The key covers
+the Toolkit, build environment, CUDA sources, headers and CMake inputs. A fork reads this cache
+without contacting the private bucket. CI also tries this cache if it cannot restore a native
+snapshot. If no cache matches the inputs, CI tries the most recent cache for that Toolkit. These entries
+share the repository cache budget with pip and vcpkg and can expire or be evicted. If both
+sources miss, CI warns and still compiles and tests both variants.
+
+For Linux compiler entries and Windows vcpkg archives, the job first checks for a completed
+upload with matching inputs. Each new upload adds the run ID and attempt number to the key.
+If a cancelled upload leaves its key reserved, the next attempt can save under its own key.
 A renamed family reads its predecessor through `--fallback-family` until it has a snapshot of its
 own; retention then removes the predecessor, which no longer receives writes.
 
@@ -263,8 +276,8 @@ database of `ninfer`, `ninfer-serve` and `ninfer_bench` (`build-object-shard.py`
 `.github/scripts/object-weights.json` lists for the platform, those whose cold compile took at least
 two minutes, go first, longest first, each to the shard with the least listed time; every other
 object goes to the shard of its path hash, so a new source or archive needs no change there. After a
-change adds or reshapes heavy units, download the `*-logs-*-objects-*` artifacts of a build that
-compiled them without cache hits and run
+change adds or reshapes heavy units, download the `*-logs-*-objects-*` artifacts of a manual build
+that compiled them without cache hits and run
 `python3.11 .github/scripts/object-weights.py .github/scripts/object-weights.json <directory>`. An
 object the new list moves is in the aggregate that every shard restores first. A shard compiles no
 object of another shard: after its build the script reads the Ninja log and fails when it finds
@@ -280,9 +293,14 @@ files as a baseline too, and a shard's copy replaces every file that still has i
 a hit in another build renews the aggregate's manifest without adding the current headers' entry.
 Where shard snapshots hold the same file, the newer copy stays, and an old ccache manifest cannot
 hide the entry its owner shard added.
-Only Windows shard zero and the subsequent final job write the shared vcpkg family. Linux and
-Windows object jobs run eight at a time each, so they and CI's two CUDA jobs stay within GitHub's
-20 concurrent jobs.
+Only Windows shard zero and the final job write the shared vcpkg family in HF. They always
+merge its packages before a save. GitHub Actions also caches vcpkg binary archives by Windows
+image version, MSVC toolset, CUDA Toolkit and dependency manifest. Any successful configure on
+master can populate that cache. Other shards skip the HF download on a hit. Vcpkg still checks
+each package ABI. Linux and Windows each run up to eight object jobs at once.
+
+Automatic builds upload object job diagnostics on failure. Manual builds keep every shard log.
+The final jobs and CI keep diagnostics for seven days. Docker skips the extra Buildx record.
 
 Master's build of a merge also unpacks, after master's own snapshot of each family, the snapshot of
 the branch it merged (`--merged-branch`, read from the subject
@@ -308,7 +326,12 @@ Ccache checks compiler content, source, headers and compilation flags before reu
 Depend mode hashes raw source and compiler-reported header dependencies, without falling back to
 device-only preprocessing. The pre-build probe checks unchanged C++ and multiarch CUDA objects,
 then verifies that changing host-only CUDA code or a host-only header causes a cache miss.
-Compilation reports cache counters, available RAM and disk space every minute.
+During compilation `run-cached-build.py` prints one status line per minute with elapsed
+time and cache hits and misses. It records full counters, available RAM and free disk space
+in `build-release/cache-progress.jsonl`. Compiler warnings and include traces stay in the log
+files. The supervisor prints a short result on success and a bounded diagnostic on failure.
+The diagnostics artifacts include `build-release/*.log` for the cache probes, configuration,
+build, packaging and CTest steps that ran. Universal jobs keep `universal-package.log`.
 
 Successful compiler invocations commit their entries to local disk. During native artifact builds, the
 supervisor uploads a snapshot every ten minutes after the previous upload completes. Windows
@@ -347,7 +370,7 @@ compiler process itself cannot resume. Periodic checkpoint failures produce a wa
 final-save failures fail the step. Retention, transfer duration and useful reuse must be measured
 on the complete CUDA working set before claiming that every matrix job will finish.
 
-Existing single-architecture Ubuntu pod caches (`ccache/`, [pods](../../scripts/pods/README.md))
+Existing single-architecture Ubuntu pod caches (`ccache/`, [pods](https://iamwavecut.github.io/ninfer-all/scripts/pods/))
 are not assumed compatible with Debian multiarch builds.
 
 ### Retention
@@ -370,124 +393,6 @@ While master receives no builds, its families stay. Squash-merged branches stay 
 deleted or idle for three days. Manual dispatch accepts `dry_run` to print the plan. Outside
 GitHub Actions a maintainer can run the same command with a local token; inside it, only this
 workflow on master may delete. Pod caches, model files and other prefixes are not managed.
-
-## Verification status
-
-The four-variant native run on 20 October reached the 300-minute compilation limit on every runner:
-Windows CUDA 12.9 completed 531/789 Ninja steps, Windows CUDA 13.4 completed 559/816,
-Linux CUDA 12.9 completed 542/793, and Linux CUDA 13.4 completed 564/820. No compiler failures
-were recorded in the final sccache counters; no release archive was produced.
-Each variant reported 4,304–4,594 successful cache writes, with 12, 12, 96 and 70 write errors respectively.
-On 21 October, the repository cache limit was 10 GiB and only 2,242 entries for the test branch remained.
-These counts show that successful writes alone do not establish retention or useful reuse on the next run.
-The new telemetry must establish useful reuse before claiming that the full matrix can finish.
-The retired compiler-cache recovery workflow tested transport with a single C++ object on fresh
-Windows and Linux runners. It was removed when Native release became the only shared-cache writer;
-its stored snapshots and historical runs remain. These probes test recovery, not retention of the
-full CUDA working set. Before the HF migration on 21 October 2026, both timeout and cancellation
-modes saved their Actions caches on Windows 2022 and Ubuntu 24.04.
-Separate restore runs on fresh runners each recorded one compiler cache hit and zero misses:
-[after timeout](https://github.com/iamwavecut/ninfer-all/actions/runs/39569140529) and
-[after cancellation](https://github.com/iamwavecut/ninfer-all/actions/runs/39569242802).
-The producers were [39568919978](https://github.com/iamwavecut/ninfer-all/actions/runs/39568919978)
-and [39568972360](https://github.com/iamwavecut/ninfer-all/actions/runs/39568972360).
-The HF migration preserved 13 snapshots (4,084,951,040 archive bytes), including the final caches
-from all four cancelled native variants and all three CUDA CI architectures. Every migration
-uploaded and downloaded its archive on the runner and verified SHA-256 before publishing metadata.
-The first native-Linux restore missed because its Debian archive compression differed from the
-Ubuntu runner; restoring in the original Debian environment resolved it. The Actions source
-caches were retained. The migration records and the temporary migration workflow were removed
-after master saved snapshots of its own.
-
-The HF [timeout producer](https://github.com/iamwavecut/ninfer-all/actions/runs/39584240411)
-saved both periodic and final snapshots. Its [fresh-runner restore](https://github.com/iamwavecut/ninfer-all/actions/runs/39584567971)
-recorded one hit and zero misses on Windows and Linux. A second
-[restore](https://github.com/iamwavecut/ninfer-all/actions/runs/39584614325) recorded the same result
-while its [producer](https://github.com/iamwavecut/ninfer-all/actions/runs/39584404425) was still
-running, demonstrating that recovery does not depend on the job reaching cleanup. These probes
-use a ten-second checkpoint interval; production uses ten minutes. They do not measure multi-GiB
-upload times or full CUDA working-set retention. Both final saves also succeeded after ordinary
-cancellation; the [subsequent restore](https://github.com/iamwavecut/ninfer-all/actions/runs/39585023434)
-again recorded one hit and zero misses on each OS.
-
-In the first [native HF run](https://github.com/iamwavecut/ninfer-all/actions/runs/39584883032),
-Windows CUDA 13.4 restored its objects in six seconds and its vcpkg archives in seven seconds.
-Configuration took 30 seconds; the first production-build sample after one minute recorded 244
-hits and zero misses, reusing every object retained from the cancelled Windows build. The earlier
-migration of the 1,082,204,160-byte Linux CUDA 12.9 archive took 8.7 seconds for upload, download
-and SHA-256 verification; the 548,229,120-byte Windows CUDA 12.9 archive took 19.4 seconds.
-These transfer measurements exclude archive creation and do not predict a full cache's duration.
-
-The former single-architecture CI run
-[39584887267](https://github.com/iamwavecut/ninfer-all/actions/runs/39584887267) compiled all three
-CUDA variants but failed its final HF saves with `PermissionError`; CTest was consequently skipped.
-Periodic snapshots had succeeded. Removing CI writers removes that final-save path. In the replacement
-[CI run](https://github.com/iamwavecut/ninfer-all/actions/runs/39608375823), CUDA 13.4 restored the
-native snapshot in 16 seconds. Its first minute recorded 564 direct cache hits and zero completed
-misses, while the native producer was still running. Compilers still in flight are not included in
-those counters.
-
-The complete dual-CUDA [CI run](https://github.com/iamwavecut/ninfer-all/actions/runs/39689626725)
-restored the corrected `host-v2` snapshots on fresh GitHub-hosted Debian containers, compiled every
-target and completed CTest. Each variant passed
-90 tests and skipped 247 GPU tests, with no failures. This required recognizing
-`cudaErrorStubLibrary` as a no-GPU condition; the preceding run failed four tests per variant on
-that message. Final ccache counters were 768 hits and 344 misses for CUDA 12.9, and 794 hits and
-344 misses for CUDA 13.4, including cache probes. CI does not save its test-only cache entries.
-
-[Native run 39664338995](https://github.com/iamwavecut/ninfer-all/actions/runs/39664338995)
-produced both Linux archives, verified their HF backups by downloading and hashing them, and
-uploaded both GitHub artifacts. The dependent Docker jobs verified those archives and built and
-loaded both images without compilation. Registry cache imports found no existing CUDA tags, so
-these image builds used no registry layer cache. This test run did not publish images or a release.
-
-All 16 Windows object shards succeeded and saved their HF snapshots. Both final jobs restored
-all eight required snapshots but stopped at the cache probe: its run-wide source identity reused
-an earlier job's modified probe object and mistook that valid cache hit for failed invalidation.
-The probe now generates fresh source content for each invocation. In the
-[package-only retry](https://github.com/iamwavecut/ninfer-all/actions/runs/39728471200), both variants
-passed the probe twice, restored their compiled objects and reached linking in under 90 seconds
-of build time. Both failed with `LNK1248`: their images exceeded the 2 GiB linker limit. Both final
-aggregate caches were saved. The [PTX-pruning retry](https://github.com/iamwavecut/ninfer-all/actions/runs/39729876288)
-retained all configured machine-code images and linked all three CUDA 12.9 executables. Packaging
-then stopped because the component installer omitted the Toolkit's root `EULA.txt`. The workflow
-now extracts the licence from the exact Toolkit release's official CUDA runtime archive, after
-checking its SHA-256 against NVIDIA's redistribution manifest. In the
-[complete-link retry](https://github.com/iamwavecut/ninfer-all/actions/runs/39731382003), CUDA 13.4
-exceeded the limit in all three executables: benchmark `80D58000`, CLI `80DCC000`, server `80F92000`
-(hexadecimal image sizes, limit `80000000`). The workflow now links GGML kernels as a separate
-DLL, retaining all GPU targets.
-The [first object-library DLL retry](https://github.com/iamwavecut/ninfer-all/actions/runs/39736621855)
-compiled CUDA 13.4 objects but failed DLL linking with an unresolved `current_device_tier()` call
-from GGML FlashAttention. Its final cache was saved. The device-tier probe and cache now belong
-to that DLL in Windows DLL builds, with both GGML and static Ops using the exported functions.
-The earlier complete-link retry's CUDA 12.9 job found all configured device images in `ninfer.exe`,
-but Windows refused to start it with "not a valid application for this OS platform". The DLL build
-no longer reproduces that failure. Packaging records module sizes and PE headers when `dumpbin`
-is available.
-
-In [run 39741764110](https://github.com/iamwavecut/ninfer-all/actions/runs/39741764110), both variants
-linked all three executables and the kernel DLL. CUDA 13.4 took 96 seconds for the build step,
-with 789 direct cache hits and four misses; CUDA 12.9 took 105 seconds with 763 hits and four
-misses. These timings exclude
-Toolkit installation, cache transfers and packaging. Fixing the compile PDB path preserved
-GGML's cache identity when moving from a static archive to the object library used by the DLL.
-Both variants verified all five configured device images in each module, passed all three
-`--help` checks with only Windows on `PATH`, verified their four-volume archives and uploaded
-them: CUDA 12.9 is 6.29 GB and CUDA 13.4 is 6.37 GB. The uploaded artifact directories and SHA-256
-manifests were read back; no full local download was used. CI is the authority for subsequent
-artifact checks; do not repeat archive downloads or validation outside CI without a concrete
-failure or a user request. GPU inference and performance remain untested by these jobs; no
-release or image was published. The large archive size remains a limitation: all three
-executables statically include the main CUDA code, so only the GGML portion is shared through
-the DLL.
-
-The preceding cancelled CUDA 12.9 job stopped compiler work and then saved its 6.69 GB final
-snapshot in 87 seconds. The replacement run restored that exact snapshot. Completed object
-entries survive cancellation; an unfinished translation unit must compile again. Packaging now
-uses the process monitor with cache writes disabled, reports hashing and startup stages, and
-enables 7-Zip progress output. These diagnostics were added after the validated build's source
-revision and passed the Windows workflow checks.
 
 ## Local packaging
 
@@ -548,7 +453,7 @@ exceeded the linker limit after PTX pruning; see the kernel DLL change and valid
 **Smoke-test the launcher default on the real card.** A desktop holding 2-3 GiB of a 24 GB card
 refuses the default DFlash2 profile, both on the engine's runtime reservation and, on Windows, on
 pinned host state. `run.{sh,bat}` step down by themselves when startup is refused for lack of GPU
-memory ([launcher profiles](launcher-profiles.md)). Start the launcher with nothing overridden and
+memory ([launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html)). Start the launcher with nothing overridden and
 confirm it serves a request.
 
 ## Checks before publishing
@@ -561,6 +466,8 @@ confirm it serves a request.
 
 ## Documentation
 
+[Published guides](https://iamwavecut.github.io/ninfer-all/docs/) · [Navigation](../../site/.vitepress/navigation.mjs)
+
 The [Documentation workflow](../../.github/workflows/docs.yml) checks the generated diagrams,
 builds the site and checks internal links on every pull request, including drafts and code-only
 changes. Each successful build keeps the site as an artifact for seven days.
@@ -568,26 +475,31 @@ changes. Each successful build keeps the site as an artifact for seven days.
 On `master`, changes to Markdown, `CHANGELOG`, `docs/`, the site, its workflow or the inputs to
 the diagrams trigger a build and publication to GitHub Pages. A manual run builds any selected
 ref. Only `master` can publish. Site updates run independently of native releases.
-See [local checks](../../CONTRIBUTING.md#documentation-describes-the-current-state).
+See [local checks](https://iamwavecut.github.io/ninfer-all/CONTRIBUTING.html#documentation-describes-the-current-state).
 
 ## CI change scopes
 
 `.github/scripts/build-inputs.sh` and `change_scopes.py` select individual CI jobs. Empty PRs and ordinary
 documentation PRs run the short change detector and skip the check/build jobs. Python tooling,
 shell syntax, launcher behavior, calculator tests and release tools have separate scopes. C++/CUDA
-test changes run CI compilation without repackaging native binaries. Runtime/package input changes
+test changes run CI compilation without repackaging native binaries. When only test translation
+units changed, both Windows Toolkits check the test sources with one job each. A product, header
+or build system change, a PR stack or a manual run uses all three parts per Toolkit.
+Runtime/package input changes
 can rebuild native packages without repeating the independent CI CUDA build. Missing comparison
 metadata fails the decision job without admitting builds. Manual dispatch explicitly enables every
 scope and supports an initial build before a published comparison revision exists.
 
 The native release compares the checkout with the published release. `object_shards` in
-`change_scopes.py` follows includes to estimate host work in compiler-seconds. It uses Linux
-Ninja timings from `host-weights.json` for both platforms and the median for unmeasured units.
+`change_scopes.py` follows includes to estimate compiler-seconds. It uses Linux Ninja timings
+from `host-weights.json` for host sources and their median for unmeasured units. Each affected
+CUDA unit costs the larger platform estimate in `object-weights.json`, or 120 seconds if unlisted.
 Regenerate the estimates with `--host-output .github/scripts/host-weights.json` on the
 `object-weights.py` command above. These thresholds guide scheduling, not cache validity.
 Up to 480 seconds the package jobs compile the changes over the required aggregate. Through
-960 seconds each Toolkit uses two shards, through 1920 four, and above that eight. Changes that
-reach CUDA, build definitions or third-party sources use eight, as do manual full builds.
+960 seconds each Toolkit uses two shards, through 1920 four, and above that eight. Unresolved
+CUDA headers, CUDA templates, build definitions, third-party changes and manual full builds use
+eight. The final package jobs always build every release target.
 
 CI still has a separate CUDA compilation/CTest matrix when its compiled inputs change. Moving CTest
 into the native build tree to compile once is a separate, unimplemented change.

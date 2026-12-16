@@ -4,7 +4,7 @@
 # gib|key|profile|ram
 #
 # gib: the memory, in GiB, of the smallest card the launch configuration was measured on
-#   (docs/gpus.md, "What fits by memory"; docs/recipes.md).
+#   (https://iamwavecut.github.io/ninfer-all/docs/gpus.html, "What fits by memory"; https://iamwavecut.github.io/ninfer-all/docs/recipes.html).
 # key: a model of model-catalog.txt.
 # profile: the second argument of run.bat, or - for the model's own configuration.
 # ram: the free host memory, in GiB, the configuration pins for experts, or 0.

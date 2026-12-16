@@ -14,6 +14,7 @@
 #include "core/stage_plan.h"
 #include "core/startup.h"
 #include "core/tensor.h"
+#include "models/expert_pinning.h"
 #include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
@@ -75,6 +76,11 @@ struct LatentWeights {
     std::optional<WeightId> expert_scales, column_scale;
     std::uint32_t group_begin = 0, group_end = 0;
 };
+
+// The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
+// latent MoE's (Edge0), whose experts route as they were trained for it.
+inline constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
+inline constexpr std::string_view kLatentProfileFamily = "edge0";
 
 struct MoeWeights {
     WeightId router, shared_score;
@@ -232,8 +238,9 @@ struct LoadOptions {
     std::vector<std::uint32_t> stage_layers;
     ExpertResidency experts = ExpertResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
-    // (--expert-host-mib); unset, as many as the host can pin.
+    // (--expert-host-mib), chosen by `expert_pinning`; unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    ExpertPinning expert_pinning;
     // The token embedding in pinned host memory mapped into the device (--embedding-residency
     // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
     // cache and the experts. One device: tensor parallelism keeps a replica on each.

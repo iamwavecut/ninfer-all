@@ -266,6 +266,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
          .experts_per_token = hybrid.experts_per_token,
          .experts  = options.expert_residency,
          .expert_host_bytes = options.hybrid_experts.host_bytes,
+         .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
          .dspark   = dspark,
          .draft_experts = speculative.draft_experts,
          .vision   = vision,

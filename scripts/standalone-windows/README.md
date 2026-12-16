@@ -11,7 +11,7 @@ Windows 10/11) and PowerShell 7.
   the script offers to install it with winget
 - `curl.exe` (ships with Windows 10 1803 and newer)
 - an NVIDIA driver and the Microsoft Visual C++ x64 runtime, as described in
-  [release-archive-windows.md](../../docs/release-archive-windows.md)
+  [release-archive-windows.md](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html)
 
 ## install.ps1
 

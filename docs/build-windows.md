@@ -1,10 +1,13 @@
-# Build NInfer on Windows
+# Build NInfer-all on Windows
+
+For a ready-to-run build, [install the Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html).
+Check the [GPU targets](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) before selecting a toolchain.
 
 Native Windows builds run the same engine as Linux: one model per server with concurrent
 requests, the context cache, speculative decoding, Vision, and the OpenAI, Anthropic and llama.cpp
 APIs, and pipeline stages over several GPUs (`--devices`), which exchange their boundary rows
-through pinned host memory under WDDM ([pipeline stages](maintainer/pipeline-stages.md)). The
-README inside a release archive is [`release-archive-windows.md`](release-archive-windows.md);
+through pinned host memory under WDDM ([pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)). The
+README inside a release archive is [`release-archive-windows.md`](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html);
 this guide is for a checkout.
 
 **Status.** The last full native build and test run was in October 2026: every target of a `75`
@@ -26,17 +29,17 @@ GPU execution still requires a compatible driver and device.
 
 Users run `120a` builds from `scripts\build-native.bat` with Visual Studio 2026 Build Tools and
 CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
-([field reports](performance/field-reports.md)).
+([field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html)).
 
 ## Requirements
 
 - Windows 11 x64 and a recent NVIDIA driver;
 - Visual Studio 2022 with MSVC 19.44 (toolset 14.44, Visual Studio 17.14) and CUDA 12.8 or newer
   for `75`, `80`, `86` and `89` (and CUDA 12.8 or 12.9 for `60`, `61` and `70`), or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
-  ([CUDA toolkits](build-linux.md#cuda-toolkits));
+  ([CUDA toolkits](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#cuda-toolkits));
 - CMake, Ninja and [vcpkg](https://github.com/microsoft/vcpkg), which provides FFmpeg through
   `vcpkg.json`; the build compiles Mbed TLS, the TLS library of
-  [HTTPS media URLs](serving.md#trusted-certificates), from the release archive that
+  [HTTPS media URLs](https://iamwavecut.github.io/ninfer-all/docs/media.html#trusted-certificates), from the release archive that
   `scripts\build-native.bat configure` and `scripts\build.ps1` fetch into
   `third_party\media-sources`;
 - the Microsoft Visual C++ runtime to run the executables, and a `.ninfer` artifact.
@@ -118,7 +121,7 @@ later takes memory makes WDDM page some of this process's memory out, which slow
 it comes back. WDDM may queue a device's copies behind one another whatever their streams. The
 exchange of Flash-Next native host experts, which put a host-to-device copy behind a device-side
 wait for the host, hung under WSL2 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
-([native host banks](qwen3-8-flash-next.md#the-expert-cache)). GGUF host experts with staged
+([native host banks](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). GGUF host experts with staged
 misses, whose service copies the missing experts while a replayed layer waits for them on the
 device, hung while the warm-up prepared the CUDA Graphs on Windows, and so did a copy kernel the
 service launched beside that wait on some drivers (591.59 on an RTX 3060). On Windows and under
@@ -160,12 +163,12 @@ now run on 16 blocks there. This repository has no Windows or WSL2 host:
 `ninfer_qwen4_exp_expert_misses_test` and `ninfer_expert_delivery_test` run both forms on Linux and
 only the kernel under WDDM, where a contributor ran the second on an RTX 4090 D, and Edge0-145B
 with host experts served there with CUDA Graphs. Inkling 2 ran under Windows 11 in a
-[field report](performance/field-reports.md#rtx-3070-ti-windows-11) with eager passes, before its
+[field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-3070-ti-windows-11) with eager passes, before its
 delivery copied with the kernel. With the kernel's copies, Windows 11 users reported Inkling 2
 with host experts serving with CUDA Graphs on two RTX 5060 Ti, and the stall watch ending the
 first graph replays of Inkling 2 (`ninfer_bench`, host experts, an RTX 5070) and the CUDA Graphs'
 warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357), which is why
-those placements decode eagerly there by default. The [stall message](cli.md#device-stall-watch)
+those placements decode eagerly there by default. The [stall message](https://iamwavecut.github.io/ninfer-all/docs/memory.html#device-stall-watch)
 names the step of each delivery's request and how it copies, and the Engine-ready log the driver
 model and Windows' hardware-accelerated GPU scheduling.
 A process started
@@ -184,17 +187,17 @@ build option, untested:
 |---|---|
 | `NINFER_DIRECTSTORAGE=ON` | fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
 
-The other build options are in the [Linux guide](build-linux.md#build-options).
+The other build options are in the [Linux guide](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#build-options).
 
 ## Run
 
 `scripts\download-model.bat qwen38-27b` fetches the pinned official Qwen3.8-27B artifact and checks
 its size and SHA-256, and `scripts\run.bat qwen38-27b` serves it with the measured profile; the
-profiles and their overrides are in [launcher profiles](maintainer/launcher-profiles.md). Every key
+profiles and their overrides are in [launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html). Every key
 of `scripts\model-catalog.txt` (`download-model.bat --list`) downloads the same way with what it
 needs, and `run.bat` serves any of its models with its file in `configs\`, options after `--`
 going to the server. Any other artifact starts with
-`ninfer-serve.exe` and the flags the [launch recipes](recipes.md) give for it, on the command line
+`ninfer-serve.exe` and the flags the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) give for it, on the command line
 or from their file in `configs\`, for example:
 
 ```powershell
@@ -206,7 +209,7 @@ or from their file in `configs\`, for example:
 
 `--kv-capacity auto` sizes the KV pool from the memory left after startup but keeps 1 GiB free;
 on a 24 GB card that serves a desktop, an explicit capacity is easier to predict. The
-[HTTP serving guide](serving.md) and `ninfer-serve.exe --help` cover every option.
+[HTTP serving guide](https://iamwavecut.github.io/ninfer-all/docs/serving.html) and `ninfer-serve.exe --help` cover every option.
 
 ## Release archive
 
@@ -227,7 +230,7 @@ a bound on compilation time for the largest individual source files.
 
 Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
 run on the cards their launchers list. Local builds embed PTX by default
-([build system](maintainer/build-system.md#builds-of-several-architectures)).
+([build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#builds-of-several-architectures)).
 
 The workflow also sets `NINFER_WINDOWS_KERNEL_DLL=ON`: the GGML kernels and the INT8-family
 small-T attention units reside in `ninfer_kernels.dll` inside the selected backend directory.
@@ -240,13 +243,13 @@ instantiations, and is staged for apps, the product benchmark and tests. Local b
 the static libraries. The packager checks device images in the kernel DLL and the shared runtime
 DLL.
 
-Every push to `master` cancels the running build, which saves the objects it completed for the
-next run. Feature branches build
+A push to `master` that starts a release cancels the previous release build. That build saves its
+completed objects for the next run. Feature branches build
 only through a manual run, which builds the packages without publication by default. Select
 `publish` on `master` to publish. Both final Windows and both final Linux jobs must pass before
-publication. The workflow creates an source-identified `YYYY-MM-DD.N` release,
-then marks it **latest** after checking every uploaded asset. It leaves an older latest release
-available if compilation, packaging or upload fails. See [release process](maintainer/release-process.md).
+publication. The workflow creates a `YYYY-MM-DD.N` release for the source revision,
+then marks it **latest** after checking every uploaded asset. Earlier releases remain available
+with their original assets. See [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).
 
 For a local build, `scripts\package-release.ps1` (or `.\scripts\build.ps1 -Package`) derives the
 Toolkit and device images from `CMakeCache.txt`. It requires `cuobjdump` in that Toolkit and `7z`
@@ -266,6 +269,6 @@ validation. The packager reads each device module's `SizeOfImage` and rejects on
 
 The universal name is `ninfer-windows-x64-cuda12.9-13.4-<commit12>`. Each small EXE chooses one backend
 from `backends/cuda12/` and `backends/cuda13/`. Use `--cuda-backend auto|12|13` to override selection.
-`--help` and `--version` need no driver. See the [release process](maintainer/release-process.md)
+`--help` and `--version` need no driver. See the [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html)
 for selection, cache and verification details. A successful startup check does not establish GPU
 correctness or throughput.

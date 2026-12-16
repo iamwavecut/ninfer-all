@@ -428,6 +428,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.expert_pinning    = {options.hybrid_experts.routing_profile, options.expert_cache_bytes};
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
@@ -613,6 +614,19 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
     };
     build_executor();
+    // A cache size the device cannot hold is the automatic one, which takes what startup leaves and
+    // borrows the prompts' buffers between them; cut to what is free now, it would do neither.
+    if (instance->executor->expert_cache_cut()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "%s: --expert-cache-mib %llu does not fit the device; the cache takes "
+                           "the memory that is free (auto)",
+                           family.c_str(),
+                           static_cast<unsigned long long>(executor.expert_cache_bytes >> 20U));
+        instance->executor.reset();
+        device.synchronize();
+        executor.expert_cache_bytes = models::qwen4_exp::ExecutorOptions::kAutoExpertCache;
+        build_executor();
+    }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.
@@ -755,7 +769,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
         // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
         // slots; an explicit size is the cache's size.
-        if (!options.expert_cache_bytes) { instance->executor->grow_expert_cache(kGrowthMargin); }
+        if (executor.expert_cache_bytes ==
+            models::qwen4_exp::ExecutorOptions::kAutoExpertCache) {
+            instance->executor->grow_expert_cache(kGrowthMargin);
+        }
         instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
     }
@@ -775,8 +792,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                           ? "hot rows in RAM (" + resident + "), the rest read from " + file + io
                           : "read from " + file + io + ", row cache capacity " + resident;
     }
-    // Host experts the pinned block could not all hold run as disk experts, each copied from its
-    // pinned bytes where the block holds it.
+    // Host experts the pinned block could not all hold: the others are read from the files.
     std::string expert_place = options.expert_residency == ExpertResidency::Host ? "host memory"
                              : options.expert_residency == ExpertResidency::Disk
                                  ? "the artifact's files"
@@ -785,7 +801,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         expert_place = "pinned host memory (" + std::to_string(stored.pinned_bytes >> 20) +
                        " MiB) and the artifact's files (" +
                        std::to_string(stored.files_bytes >> 20) + " MiB)" +
-                       pinned_block_end_note(stored) + ", read as disk experts";
+                       pinned_block_end_note(stored);
     }
     const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
     // A prompt span (layer-major chunks): its tokens and planes, in the workspace.
