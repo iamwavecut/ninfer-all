@@ -176,10 +176,11 @@ jobs:
         with:
           path: ~/AppData/Local/vcpkg/archives/**/*.zip
           key: ${{ steps.vcpkg.outputs.key }}
+          restore-keys: ${{ steps.vcpkg.outputs.key }}-
       - name: Restore vcpkg packages from HF
         id: dependency-cache
         # The writer always merges the existing snapshot before publishing it.
-        if: inputs.shard == 0 || steps.image-cache.outputs.cache-hit != 'true'
+        if: inputs.shard == 0 || !steps.image-cache.outputs.cache-matched-key
         run: >-
           python .github/scripts/hf-build-cache.py restore
           --directory ~/AppData/Local/vcpkg/archives
@@ -235,7 +236,7 @@ jobs:
             Start-Sleep -Seconds $delay
           }
       - name: Keep the first successful vcpkg install on this Windows image
-        if: github.ref == 'refs/heads/master' && steps.image-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/master' && !steps.image-cache.outputs.cache-matched-key
         uses: actions/cache/save@v6
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
@@ -243,7 +244,8 @@ jobs:
         timeout-minutes: 2
         with:
           path: ~/AppData/Local/vcpkg/archives/**/*.zip
-          key: ${{ steps.vcpkg.outputs.key }}
+          # All shards for this image share one reservation per run attempt.
+          key: ${{ steps.vcpkg.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
       # Keep completed vcpkg packages even if configuration or NInfer compilation fails.
       - name: Save completed vcpkg packages to HF
         if: always() && inputs.shard == 0 && steps.configure.outcome != 'skipped' && steps.dependency-cache.outcome == 'success'

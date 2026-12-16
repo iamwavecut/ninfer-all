@@ -228,8 +228,9 @@ jobs:
           lookup-only: true
           path: .cache/public-objects
           key: ${{ steps.public-key.outputs.key }}
+          restore-keys: ${{ steps.public-key.outputs.key }}-
       - name: Add master's CI objects for test targets
-        if: steps.public-key.outputs.key && steps.public-cache.outputs.cache-hit != 'true'
+        if: steps.public-key.outputs.key && !steps.public-cache.outputs.cache-matched-key
         continue-on-error: true
         timeout-minutes: 2
         run: >-
@@ -237,7 +238,7 @@ jobs:
           --family "ci-linux-cuda-$CUDA_VERSION-v1" --source-ref refs/heads/master --optional
       - name: Select shareable compiler entries
         id: stage-objects
-        if: steps.public-key.outputs.key && steps.public-cache.outputs.cache-hit != 'true'
+        if: steps.public-key.outputs.key && !steps.public-cache.outputs.cache-matched-key
         continue-on-error: true
         run: python3.11 .github/scripts/stage-compiler-cache.py
       - name: Share master ccache results and manifests with fork builds
@@ -249,7 +250,8 @@ jobs:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         with:
           path: .cache/public-objects
-          key: ${{ steps.public-key.outputs.key }}
+          # A cancelled upload can leave its key reserved.
+          key: ${{ steps.public-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve build diagnostics
         # Manual builds keep every Ninja log for object-weights.py. Always keep failures.
         if: always() && (failure() || inputs.phase != 'objects' || github.event_name == 'workflow_dispatch')
