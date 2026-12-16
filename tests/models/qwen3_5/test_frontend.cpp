@@ -5928,6 +5928,64 @@ int test_qwen4_reasoning_close() {
     return failures;
 }
 
+// Loads of the same tokenizer assets share one build, keyed by their bytes rather than where they
+// sit; other assets build their own, the last two stay kept, and a tokenizer a model still holds
+// outlives its eviction.
+int test_shared_tokenizer() {
+    const RunTokenizer fixture = run_tokenizer(false);
+    const auto with_eos        = [&](int eos) {
+        return std::string(R"({"eos_token_id":)") + std::to_string(eos) + "}";
+    };
+    const auto shared = [&](const std::string& generation) {
+        return fi::shared_tokenizer(fi::TokenizerResources{
+            fixture.tokenizer_json, fixture.tokenizer_config_json, generation});
+    };
+    const std::string first = with_eos(101), copy = with_eos(101);
+    const auto kept = shared(first);
+    int failures    = check(kept && shared(copy) == kept,
+                            "the same assets at another address built a second tokenizer");
+    const fi::Tokenizer fresh(
+        fi::TokenizerResources{fixture.tokenizer_json, fixture.tokenizer_config_json, first});
+    failures +=
+        check(kept->encode("shared tokenizer text") == fresh.encode("shared tokenizer text") &&
+                  kept->default_stop_token_ids() == fresh.default_stop_token_ids(),
+              "a shared tokenizer differs from one built from the same assets");
+    const auto other = shared(with_eos(102));
+    failures +=
+        check(other != kept && other->default_stop_token_ids() != kept->default_stop_token_ids(),
+              "other assets returned the kept tokenizer");
+    failures += check(shared(first) == kept, "the last two tokenizers were not both kept");
+    (void)shared(with_eos(103));
+    (void)shared(with_eos(104));
+    // Encode before the next lookup, which could build a new entry on the freed block.
+    failures +=
+        check(kept->encode("still usable") == fresh.encode("still usable") && shared(first) != kept,
+              "an evicted tokenizer was returned again or no longer worked");
+    // A SentencePiece tokenizer (Gemma 4's kind) also keeps working after its entry is evicted.
+    const RunTokenizer pieces = run_tokenizer(true);
+    const fi::TokenizerResources piece_assets{pieces.tokenizer_json, pieces.tokenizer_config_json,
+                                              first};
+    const auto piece_kept = fi::shared_tokenizer(piece_assets);
+    const fi::Tokenizer piece_fresh(piece_assets);
+    (void)shared(with_eos(106));
+    (void)shared(with_eos(107));
+    failures +=
+        check(piece_kept->encode("the north. 1's") == piece_fresh.encode("the north. 1's") &&
+                  fi::shared_tokenizer(piece_assets) != piece_kept,
+              "an evicted SentencePiece tokenizer was returned again or no longer worked");
+    // Concurrent loads of new assets wait for one build.
+    const std::string concurrent = with_eos(105);
+    std::vector<std::future<std::shared_ptr<const fi::Tokenizer>>> loads;
+    for (int i = 0; i < 8; ++i) {
+        loads.push_back(std::async(std::launch::async, [&] { return shared(concurrent); }));
+    }
+    const auto built = loads.front().get();
+    bool same        = built != nullptr;
+    for (std::size_t i = 1; i < loads.size(); ++i) { same = same && loads[i].get() == built; }
+    failures += check(same, "concurrent loads of the same assets built separate tokenizers");
+    return failures;
+}
+
 int main() {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
@@ -5943,6 +6001,7 @@ int main() {
     failures += test_added_token_scan();
     failures += test_tokenizer_run_reuse();
     failures += test_tokenizer_run_memo();
+    failures += test_shared_tokenizer();
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
     failures += test_repeated_special_tokens_scan_linearly();

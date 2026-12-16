@@ -207,4 +207,11 @@ private:
     std::shared_ptr<OrdinaryRunCache> run_cache_;
 };
 
+// The tokenizer of these assets. Building one parses its JSON (about 0.3 s for Qwen4's), and a
+// router loads models one after another, often with the same assets. The cache keeps the two most
+// recently inserted entries, keyed by the exact bytes of all three assets. Concurrent loads that
+// find the same entry share its build, and loaded models keep their tokenizers after eviction. A
+// tokenizer keeps no view of the bytes.
+std::shared_ptr<const Tokenizer> shared_tokenizer(TokenizerResources resources);
+
 } // namespace ninfer::models::qwen3_5::frontend

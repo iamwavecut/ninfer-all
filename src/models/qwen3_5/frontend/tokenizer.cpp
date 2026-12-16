@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <cctype>
@@ -2159,6 +2160,55 @@ bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
     return valid_token_ids_.size() == size &&
            std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
                valid_token_ids_.end();
+}
+
+namespace {
+
+struct KeptTokenizer {
+    std::string tokenizer_json, tokenizer_config_json, generation_config_json;
+    std::once_flag once;
+    std::shared_ptr<const Tokenizer> tokenizer;
+
+    explicit KeptTokenizer(const TokenizerResources& resources)
+        : tokenizer_json(resources.tokenizer_json),
+          tokenizer_config_json(resources.tokenizer_config_json),
+          generation_config_json(resources.generation_config_json) {}
+
+    [[nodiscard]] bool holds(const TokenizerResources& resources) const {
+        return tokenizer_json == resources.tokenizer_json &&
+               tokenizer_config_json == resources.tokenizer_config_json &&
+               generation_config_json == resources.generation_config_json;
+    }
+};
+
+std::shared_ptr<KeptTokenizer> kept_tokenizer(const TokenizerResources& resources) {
+    static std::mutex mutex;
+    static std::array<std::shared_ptr<KeptTokenizer>, 2> entries;
+    static std::size_t next = 0;
+
+    // Release the evicted assets and tokenizer after unlocking. An outstanding build keeps its own
+    // reference, and loaded models retain only the tokenizer.
+    std::shared_ptr<KeptTokenizer> retired;
+    const std::lock_guard lock(mutex);
+    for (const auto& entry : entries) {
+        if (entry && entry->holds(resources)) { return entry; }
+    }
+    auto entry = std::make_shared<KeptTokenizer>(resources);
+    retired    = std::exchange(entries[next], entry);
+    next       = (next + 1) % entries.size();
+    return entry;
+}
+
+} // namespace
+
+std::shared_ptr<const Tokenizer> shared_tokenizer(TokenizerResources resources) {
+    const auto entry = kept_tokenizer(resources);
+    // Concurrent loads that find this entry wait for its build. Other assets can build in parallel.
+    std::call_once(entry->once, [&] {
+        entry->tokenizer = std::make_shared<const Tokenizer>(TokenizerResources{
+            entry->tokenizer_json, entry->tokenizer_config_json, entry->generation_config_json});
+    });
+    return entry->tokenizer;
 }
 
 } // namespace ninfer::models::qwen3_5::frontend

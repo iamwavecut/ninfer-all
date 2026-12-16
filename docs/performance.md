@@ -117,6 +117,14 @@ Two host workers reduced the 970 EVO switch to 14.68 s (14.78 s including five s
 under CPU contention), but increased median pinned RAM load time by 14.2% on the 990 PRO
 and 28.6% on the S501Q in separate paired tests.
 
+**Tokenizers.** The process keeps the two most recently inserted tokenizer entries, keyed by the
+exact bytes of all three tokenizer assets. Concurrent loads that find the same entry share its
+build, and loaded models keep their tokenizers after eviction. With the model-switch setup above
+on master b87bdbe, the time from engine start to the weight load fell from a median of 0.42 s to
+0.09 s over 16 clean switches each, and the weight phase took 7.60 s instead of 7.28 s. The
+switch itself did not change measurably on this workload: per target model, its median moved by
+0.02 s and 0.03 s. Greedy output matched.
+
 **Read-ahead.** With 64 MiB buffers on a Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
 35.8 GiB for Qwen4-35B-A3B Q8_0 with an external IQ4_NL table. With sequential
 reads, the weight phase took 8.1–9.3 s. With read-ahead it took 5.8–6.1 s.

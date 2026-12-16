@@ -37,9 +37,8 @@ FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& con
     out.chat_template_jinja    = resource("text", "chat_template.jinja");
     out.generation_config_json = resource("text", "generation_config.json");
     if (vision) { out.processor_config_json = resource("vision", "processor_config.json"); }
-    out.tokenizer =
-        std::make_shared<const qwen3_5::frontend::Tokenizer>(qwen3_5::frontend::TokenizerResources{
-            out.tokenizer_json, out.tokenizer_config_json, out.generation_config_json});
+    out.tokenizer    = qwen3_5::frontend::shared_tokenizer(qwen3_5::frontend::TokenizerResources{
+        out.tokenizer_json, out.tokenizer_config_json, out.generation_config_json});
     const auto count = out.tokenizer->vocab_size();
     if (!count || count > config.vocab_size || !out.tokenizer->has_exact_token_domain(count)) {
         throw artifact::ArtifactError(
