@@ -18,7 +18,7 @@ Up to three layers answer, per route key:
 1. **Your profile file.** `$NINFER_DEVICE_PROFILES`, else `$XDG_CACHE_HOME/ninfer/device-profiles.json`,
    else `~/.cache/ninfer/device-profiles.json` (`%LOCALAPPDATA%\ninfer\device-profiles.json` on
    Windows). `--device-profile-path` names another file.
-2. **The built-in table.** Profiles measured on 69 GPU models ship inside the binary
+2. **The built-in table.** Profiles measured on 70 GPU models ship inside the binary
    (`src/runtime/engine/device_profiles.json`); the Profile column of the [card
    tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) shows which. Each desktop, workstation and data-center entry was measured
    at the card's default power limit. Two Pascal entries (GTX 1080 Ti at 250 W and Tesla P40 at
@@ -30,7 +30,8 @@ Up to three layers answer, per route key:
    6e1937e (`cuda12.9` for the Tesla V100s): the RTX 4070, 4070 Ti, 4070 Ti Super and 4080, RTX 3090
    Ti, RTX A2000 12GB, RTX 2070, 2070 Super and TITAN RTX, Tesla V100-SXM2-16GB and V100-FHHL-16GB.
    The RTX 4080 Laptop GPU's entry is a full calibration by release 2026-12-06.7 (its CUDA 12.8
-   backend) on one laptop on December 9, 2026, whose power limit is not recorded. The other 7 keep
+   backend) on one laptop on December 9, 2026, whose power limit is not recorded. The RTX 5090 D's is one
+   by a CUDA 13.4 build at 575 W on December 16, 2026. The other 7 keep
    the measurements of earlier builds, because Vast.ai and RunPod had none of these cards at its
    default power limit on either day, or the rented host did not start: the RTX 5090 D v2, RTX PRO
    4500 Blackwell Server Edition, RTX 3050, RTX A4500, RTX 2060, Tesla T4 and Tesla
@@ -47,12 +48,14 @@ Up to three layers answer, per route key:
    entries also took the other keys they lacked from that run and kept the bands they had.
    The RTX PRO 5000 entry adds nine GGUF projections, two BF16 routers and the Q6 head
    with 2,048 inputs, measured on December 14, 2026 at 300 W with CUDA 13.4. It keeps
-   the 169 earlier keys and their bands. The grouped Q5_K columns
-   (`gguf_grouped_columns/q5_k`) of the RTX 3090, 4090 and 5090 entries were measured on December
-   15, 2026 at each card's default power limit with CUDA 13.4. A measured entry keeps the built-in bands of the keys
+   the 169 earlier keys and their bands. The [six RTX cards in the GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#hardware)
+   have grouped Q5_K column measurements (`gguf_grouped_columns/q5_k`) at their default power limits with CUDA 13.4.
+   The RTX 3090 Ti and RTX PRO 6000 Blackwell Server Edition also have measurements for the nine GGUF projections,
+   two BF16 routers, Q6 head with 2,048 inputs, PTQ1_0 matrix tiles and BF16 and MXFP8 expert rows.
+   The Server Edition adds six hyper-connection reads. A measured entry keeps the built-in bands of the keys
    calibration does not measure (below), and the
-   RTX 3090 entry also keeps its `gguf_vector/*` bands, which whole-model decode chose. Variants
-   that report different names have their own entries, such as the PRO 6000's Workstation (600 W),
+   RTX 3090 entry keeps the `gguf_vector/q4_k` and `gguf_vector/q6_k` bands chosen by whole-model
+   decode. Variants that report different names have their own entries, such as the PRO 6000's Workstation (600 W),
    Max-Q (300 W) and Server editions. The Turing entries come from the `75` code, the only code that
    runs on them; its route catalog lacks the keys a Turing build never selects.
 3. **The compiled route** of each operation, for a key neither names.
@@ -97,7 +100,8 @@ digest is not applied: the engine logs a warning naming both digests and the bui
 the entry, and the built-in profile (or, for a GPU without one, a fresh calibration at start)
 takes its place. `--device-profile calibrate` or `ninfer-calibrate` measures it again. An entry in
 the file without a `calibration` block is ignored the same way. The built-in table is compiled with
-the binary and is not checked.
+the binary and is not checked. A Blackwell card running Ampere code skips the Q8_0 vector
+probe and excludes it from the digest, just as in a native Blackwell build.
 
 The file's format is `ninfer.device-route-profiles` with `schema_version` 2. A file of another
 version is not read: the engine logs that it was written by another build and asks for a
@@ -139,6 +143,7 @@ survives a second interleaved measurement, and its output matches the compiled r
 | `attn_parallel_tiles` | single-row chunked small-T attention over an INT8-family cache as parallel query tiles (one batched append, one split-KV launch over every tile, one reduce) instead of serial fused chunks; widths without an exact 2-8 column tile divisor stay serial; `NINFER_ATTN_PARALLEL_TILES=0\|1` overrides | 16 and 32 verify columns at 32K and 131K |
 | `q4_linear_add/5120x<k>` | the small-T Q4 residual projections (`small_t_c8`, `small_t_c16`, `small_t_c32`) for the attention or GDN output (k = 6144) and the MLP down (k = 17408) of a Q4-output artifact | widths 1 to 32 |
 | `gguf_shared_middle/q8_0/2048` | `prepared` quantizes a 512-wide shared expert's BF16 SwiGLU output for its Q8_0 down rows | two to eight columns on RTX 3090 and 4090, measured with [Qwen4-35B-A3B DFlash2](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dflash2-drafting) |
+| `gguf_vector/q8_0` | Single unfused Q8_0 projections with 1–8 columns below `sm_90`. `w1` uses one warp per block. `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Shape-specific schedules take precedence. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 1792×5120, 4608×5120, 5120×8192, 14336×5120, 12288×2048 and 129280×4096 together. A candidate must beat the configured margin (default 3%), match FP32 bits and win the interleaved per-shape sum by half the margin without losing more than 3% on any shape. |
 | `gguf_vector/q4_k`, `gguf_vector/q6_k` | scalar or cooperative vector loads in the public GGUF Linear Op and SwiGLU, measured on both 17,408x5,120 and 5,120x17,408 plain projections and the 34,816x5,120 gate/up projection | widths 1 to 8; calibration requires both plain and fused sweeps to win. The RTX 3090 profile takes cooperative Q6_K at widths 1 to 8, and Q4_K at width 1, where the fused form alone does not win but whole-model decode does |
 | `gguf_projection/<format>/<rows>x<k>` | `static_k` specializes the row width. For Q8_0, `aligned_r2` and `aligned_r4` read packed weight bytes in groups of two or four output rows per warp. All three use the vector projection's integer products, scales and reduction order. | Three to eight columns. The RTX 3090, 4090, 5090, RTX PRO 5000 Blackwell, A40, GTX 1080 Ti and Tesla P40 entries cover the Q5_K 12,288 × 2,048 projection and eight Q8_0 target and DFlash2 projections. |
 | `gguf_matrix/<format>` for `q4_0`, `q5_0`, `q8_0`, `iq4_nl`, `q4_k`, `q5_k`, `q2_0`, `iq4_xs`, `nvfp4`, `ptq1_0` | `async`: the format's integer matrix kernel staging both tiles through `cp.async` at each column tile (16, 32, 64 and 128 columns) (three barriers an iteration instead of four) against the compiled loop, over the 17,408x5,120 and 5,120x17,408 projections in BF16. The formats whose 256-value step is a whole number of 16-byte words copy 16 bytes at a time, Q2_0, IQ4_XS and PTQ1_0 8 bytes; rows whose bytes or start are multiples of 4 bytes only (the 704- and 2,112-wide rows of the 32-value formats) copy 4 bytes. Listed on sm_80, 86, 89 and 120a builds; taken only where the row count is a whole number of 128-row tiles, the row bytes and the weight pointer are multiples of 4 bytes and the shared memory fits (Q4_K takes 92.5 KiB at 128 columns; Q8_0 fits an RTX 3090's 99 KiB only at 64 columns and narrower). The values are those of the compiled loop | widths 9 to 4,096 (9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 512, 768, 1,024, 1,280, 1,536, 2,048, 3,072, 4,096); calibration keeps `async` on a 3% win that holds at 1.5% on a recheck. Past the last band the compiled route runs. Of the 53 built-in sm_80 and newer classes, the 51 whose entries measured these keys all take `async` at some width for Q4_0, Q5_0, Q4_K, Q5_K, IQ4_NL and Q2_0, 20 for Q8_0 and 20 for IQ4_XS; the RTX 5090 D v2 and RTX PRO 4500 Blackwell Server Edition entries predate them. NVFP4 is measured on 49 classes, which all take it at some width and 21 at every width. PTQ1_0 (dense products only, run by the matrix kernel past the vector kernels' 20 columns) is measured on thirteen classes, four on November 24, 2026 and eight on December 7 at their default power limits and the RTX 4080 Laptop GPU on December 9: the RTX 5060, 5060 Ti, 5070, 5070 Ti, 5080 and 5090 and the RTX PRO 4000, 5000 and 6000 Blackwell (Workstation Edition) take `async` from 33 columns, the RTX 3090 from 33 to 1,536 columns, the RTX 4080 Laptop GPU from 33 to 2,048, the RTX 4090 at 33 to 64, 66 to 128 and 513 to 4,096 columns and the A40 at 33 to 64, 66 to 128 and 130 to 4,096; the other classes run the compiled loop |
@@ -163,6 +168,33 @@ survives a second interleaved measurement, and its output matches the compiled r
 `NINFER_GDN_TWO_STAGE` (`0` or `1`) override the profile for their route; `NINFER_PROMPT_SPLITS=0`
 turns the prompt key splits off and `N` forces N splits wherever a call may split; `NINFER_LINEAR_ROUTES`
 (`legacy` or `unified`) takes one table for every Linear shape and every `unified/*` switch. `--fast-prefill-kernel` turns the fast prompt kernel on regardless.
+
+## Q8_0 vector projections
+
+Dense and MoE models use the same schedule for individual Q8_0 projections. Fused SwiGLU,
+grouped products and routed experts use separate kernels. The schedule changes which warp
+owns each row. It preserves the order of arithmetic within the row and the output format.
+
+The RTX 3090 profile selects `aligned_w1` for 1–6 columns and `w1` for 7–8. Other built-in
+profiles keep four warps for this key. On an RTX 3090 at 350 W (Linux, CUDA 12.8, `sm_86`),
+the public BF16 Linear Op used synthetic Q8_0 weights and a cold L2 cache. Each case compared
+four warps, `w1` and `aligned_w1` in that order and then in reverse, with 30 timed launches
+per position. Each time is the mean of the two medians. Negative changes mean less time.
+
+| Cases | Faster / equal / slower vs. four warps | Median time change | Best | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Six calibration shapes, 1–8 columns | 47 / 1 / 0 | −8.05% | −27.36% | 0% |
+| Eight [shape-specific projections](#what-is-calibrated), 1–2 columns | 13 / 3 / 0 | −2.31% | −12.50% | 0% |
+
+Across all 64 cases the median change was −6.79%. At 4608×5120 with eight columns the time
+fell from 54.272 to 39.424 µs. A fixed `w1` was slower in 11 cases (up to 8.63%) and a fixed
+`aligned_w1` in one (4.53%). These figures cover the projection alone.
+
+The probe reuses one packed weight buffer across all six shapes. It needs about 541 MiB of
+device memory in addition to the calibration timer and about 537 MiB of temporary host memory.
+Use `--device-profile calibrate` to refresh a complete profile. To measure this key alone,
+run `ninfer-calibrate --only gguf_vector/q8_0 --out q8.json` with a separate output file
+so that a partial run cannot replace a profile from an older catalog.
 
 ## Batch composition
 

@@ -339,7 +339,8 @@ tensor cores or >48 KiB shared memory:
   `rk4v4-e8`, `rk2v4-e8`, `fp8`, `nvfp4`, `k8v4`; `bf16p` is rejected) run on <=48 KiB FP32 SIMT
   prompt (26.1 KiB SMEM) and split-KV small-T (17.4–26.4 KiB SMEM) kernels under
   `src/ops/softmax_attention/dense/causal_cache/sm60/`, including `Partial=true` for
-  `--tensor-attention positions`.
+  `--tensor-attention positions`. The sealed formats (`sk4v4`, `sk4v2`, `sk2v2`) run the kernels of
+  every other target.
 - **Multi-GPU & heterogeneous rigs**: homogeneous multi-Pascal setups (`--devices`,
   `--tensor-parallel`, `--tensor-attention positions`) and heterogeneous Pascal +
   Volta/Turing/Ampere/Ada rigs share the `cuda12.9` multiarch build (`60;61;70;75;80;86;89`).

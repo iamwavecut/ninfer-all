@@ -70,8 +70,13 @@ For D = 256, one token in one head uses the following storage.
 | NVFP4-G16 | 128 B + 16 B | 128 B + 16 B | 288 B |
 | K8V4 | 256 B + 2 B | 128 B + 16 B | 402 B |
 | BF16P | 384 B + 8 B | 384 B + 8 B | 784 B |
+| SealedK4V4 | 139 B | 139 B | 278 B |
+| SealedK4V2 | 139 B | 75 B | 214 B |
+| SealedK2V2 | 75 B | 75 B | 150 B |
 
-Count data and scales separately. K8V4 uses different key and value sizes.
+Count data and scales separately. K8V4 uses different key and value sizes. A
+[sealed](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html) page is coded as a
+whole, its scales and block means included, in one plane a role.
 [Append](../../include/ninfer/ops/kv_cache_append.h) owns the persistent codec.
 [Attention](../../include/ninfer/ops/softmax_attention.h) owns consumer arithmetic.
 

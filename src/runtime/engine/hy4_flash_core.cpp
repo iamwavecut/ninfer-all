@@ -35,6 +35,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -177,7 +178,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     const auto text_cfg =
         models::hy4_flash::parse_text_config(reader.directory().component("text").config);
     std::optional<models::hy4_flash::EngramTableSource> engram_src;
@@ -257,16 +258,16 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (engram_src) {
         executor.engram_table  = engram_src->layout;
         executor.engram_format = engram_src->row_format;
-        executor.engram_read   = {.residency    = table.residency,
-                                  .io           = table.io,
-                                  .budget_bytes = table.ram_budget_bytes.value_or(
-                                      table.residency == NgramResidency::RamHot
-                                          ? std::uint64_t{4} << 30U
-                                          : 0),
-                                  .hot_rows     = std::move(hot_rows),
-                                  .lock         = table.lock,
-                                  .depth        = table.io_depth,
-                                  .dedupe       = table.dedupe};
+        executor.engram_read   = {
+              .residency    = table.residency,
+              .io           = table.io,
+              .budget_bytes = table.ram_budget_bytes.value_or(
+                table.residency == NgramResidency::RamHot ? std::uint64_t{4} << 30U : 0),
+              .hot_rows  = std::move(hot_rows),
+              .lock      = table.lock,
+              .depth     = table.io_depth,
+              .dedupe    = table.dedupe,
+              .zero_rows = options.memory_plan};
     }
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
         throw std::invalid_argument("Hy4-Flash takes no runtime rotation scaling");

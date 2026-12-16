@@ -692,9 +692,17 @@ int main() {
     const ServeOptions k8v4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    for (const auto& [name, storage] : {std::pair{"sk4v4", ninfer::KvCacheStorage::SealedK4V4},
+                                        std::pair{"sk4v2", ninfer::KvCacheStorage::SealedK4V2},
+                                        std::pair{"sk2v2", ninfer::KvCacheStorage::SealedK2V2}}) {
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--kv-dtype", name}).kv_cache == storage,
+                  "--kv-dtype sk4v4, sk4v2 or sk2v2 did not select its sealed KV storage");
+    }
     const std::string kv_help = serve_usage_text("ninfer-serve");
     failures += check(kv_help.find("nvfp4") != std::string::npos &&
-                          kv_help.find("k8v4") != std::string::npos,
+                          kv_help.find("k8v4") != std::string::npos &&
+                          kv_help.find("sk4v4, sk4v2 or sk2v2") != std::string::npos,
                       "serve help omits a production KV storage mode");
 
     // Every one of these parses without error whether or not the service carries it to the Engine,
@@ -1763,6 +1771,20 @@ int main() {
                           "--tensor-parallel-prompt-partials without --tensor-parallel was accepted");
     }
 
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--memory-plan"}).memory_plan &&
+                          !parse({"ninfer-serve", "model.ninfer"}).memory_plan,
+                      "--memory-plan did not reach serving options");
+    for (const auto& several : {std::vector<std::string>{"--models-dir", "models"},
+                                std::vector<std::string>{"model.ninfer", "--copies", "0;1"}}) {
+        std::vector<std::string> args{"ninfer-serve", "--memory-plan"};
+        args.insert(args.end(), several.begin(), several.end());
+        bool rejected = false;
+        try {
+            (void)parse(args);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--memory-plan was accepted with several models or copies");
+    }
+
     bool exclusive_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--device", "0", "--devices", "0,1"});
@@ -1851,6 +1873,7 @@ int main() {
                                         "--media-preprocess-threads",
                                         "--media-urls",
                                         "--min-p",
+                                        "--memory-plan",
                                         "--mlp-a8-decode",
                                         "--mtp-attention-window",
                                         "--model-id",

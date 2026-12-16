@@ -132,6 +132,17 @@ ninfer::ops::DeviceTier compiled_entry_tier(const std::string& hardware_class) {
 // the entry's card: a schedule the catalog dropped or renamed would silently keep the compiled
 // route.
 void test_compiled_table_names_catalog_schedules() {
+    using ninfer::ops::DeviceTier;
+    for (const auto tier :
+         {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing, DeviceTier::Ampere}) {
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
+                   std::vector<std::string>{"w1", "aligned_w1"},
+               "Q8_0 single-warp schedules are available below sm_90");
+    }
+    const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
+    expect(std::none_of(blackwell.begin(), blackwell.end(),
+                        [](const auto& entry) { return entry.key == "gguf_vector/q8_0"; }),
+           "Blackwell keeps the compiled four-warp Q8_0 vector route");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {
@@ -153,7 +164,6 @@ void test_compiled_table_names_catalog_schedules() {
             }
         }
     }
-    using ninfer::ops::DeviceTier;
     for (const DeviceTier tier : {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing,
                                   DeviceTier::Ampere, DeviceTier::Blackwell}) {
         const auto& dense =
@@ -170,9 +180,13 @@ void test_compiled_table_names_catalog_schedules() {
     }
     // A 12.0 card runs Blackwell's code from a build with 120a and Ampere's from one without; a
     // profile it calibrated under either applies under the other.
-    expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Ampere) ==
-               ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Blackwell),
+    using ninfer::calibration::calibration_route_catalog_digest;
+    expect(calibration_route_catalog_digest(DeviceTier::Ampere, 120) ==
+               calibration_route_catalog_digest(DeviceTier::Blackwell, 120),
            "a 12.0 card has one route catalog whichever tier runs it");
+    expect(calibration_route_catalog_digest(DeviceTier::Ampere, 89) !=
+               calibration_route_catalog_digest(DeviceTier::Ampere, 90),
+           "only pre-sm_90 profiles include the Q8_0 vector schedules");
     expect(ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Pascal) !=
                    ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Volta) &&
                ninfer::calibration::calibration_route_catalog_digest(DeviceTier::Turing) !=

@@ -26,6 +26,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/weight_values.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -658,8 +659,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog =
-        calibration::calibration_route_catalog_digest(ops::device_tier(device));
+    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
+        ops::device_tier(device), props.major * 10 + props.minor);
     std::optional<ops::DeviceRouteProfile> profile;
     if (!calibrate) {
         try {
@@ -838,7 +839,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it

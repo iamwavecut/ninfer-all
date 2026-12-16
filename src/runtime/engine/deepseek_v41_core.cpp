@@ -37,6 +37,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -227,7 +228,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays);
+    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
     const auto text = models::deepseek_v41::parse_text_config(reader.directory(), options.loop_depth);
     if (dspark && !models::deepseek_v41::has_dspark(reader)) {
         throw std::invalid_argument("DeepSeek-V4.1: --spec dspark needs an artifact converted with "
@@ -346,16 +347,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     if (options.tensor_parallel) { executor.expert_split = options.tensor_split; }
     executor.engram_table       = std::move(engram);
     // ram-hot holds the profile's leading rows in 4 GiB unless --ngram-ram-mib says otherwise.
-    executor.engram_read        = {.residency    = table.residency,
-                                   .io           = table.io,
-                                   .budget_bytes = table.ram_budget_bytes.value_or(
-                                       table.residency == NgramResidency::RamHot
-                                           ? std::uint64_t{4} << 30U
-                                           : 0),
-                                   .hot_rows     = std::move(hot_rows),
-                                   .lock         = table.lock,
-                                   .depth        = table.io_depth,
-                                   .dedupe       = table.dedupe};
+    executor.engram_read = {
+        .residency    = table.residency,
+        .io           = table.io,
+        .budget_bytes = table.ram_budget_bytes.value_or(
+            table.residency == NgramResidency::RamHot ? std::uint64_t{4} << 30U : 0),
+        .hot_rows  = std::move(hot_rows),
+        .lock      = table.lock,
+        .depth     = table.io_depth,
+        .dedupe    = table.dedupe,
+        .zero_rows = options.memory_plan};
     executor.engram_read_ahead  = table.read_ahead;
     executor.prefill_tail       = options.prefill_tail;
     executor.prefill_tail_rows  = options.prefill_tail_rows;

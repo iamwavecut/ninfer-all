@@ -108,7 +108,8 @@ output capacity for the inserted suffix and the answer:
 
 ## Startup memory profile
 
-GPU residency is frozen when the Engine starts:
+GPU residency is frozen when the Engine starts
+(`ninfer-serve MODEL --memory-plan` [prints it](https://iamwavecut.github.io/ninfer-all/docs/memory.html#memory-plan) without reading the weights):
 
 - no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head, except
   where the Engine chooses a drafter (Qwen3.8-Flash-Next and Gemma 4 with host experts,
