@@ -195,20 +195,36 @@ A request that is cancelled during a span ends with it.
 
 ## Host experts that do not all fit
 
-The page-locked block of GGUF host experts holds them in the artifact's order while they fit the
-host's available memory and, on Windows and WSL2, what the GPU's shared memory segment can still
-lock, less 4 GiB for what startup pins after them: WDDM charges page-locked memory there, about half
-of Windows' memory however much WSL2 is given, so 48 GB of experts on a 64 GB Windows machine do not
-pin whole ([#358](https://github.com/iamwavecut/ninfer-all/issues/358)). `--expert-host-mib N` pins
-at most `N` MiB and replaces the segment estimate; the available memory and the host's first refusal
-still end the block. The block registers in parts of about 1 GiB, and a part the host refuses ends
-it and gives up to 4 GiB of the parts before it back for what startup pins later. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
-experts do, through the device expert cache: each is copied from its pinned bytes where the block
-holds it and read from the artifact's files where it does not, and the startup line names both
-amounts and what ended the block. The results equal the host and disk runs; host-only options
-(`--expert-misses mapped`, `--expert-tail-skip`, `--expert-prefill-buffers`, `--expert-profile`,
-`--expert-profile-out`) are refused then. Native (non-GGUF) host banks register per layer and are
-not divided this way.
+The page-locked block of GGUF host experts holds them all while they fit the host's available memory
+and, on Windows and WSL2, what the GPU's shared memory segment can still lock, less 4 GiB for what
+startup pins after them: WDDM charges page-locked memory there, about half of Windows' memory
+however much WSL2 is given, so 48 GB of experts on a 64 GB Windows machine do not pin whole
+([#358](https://github.com/iamwavecut/ninfer-all/issues/358)). `--expert-host-mib N` pins at most
+`N` MiB and replaces the segment estimate; the available memory and the host's first refusal still
+end the block. The block registers in parts of about 1 GiB, and a part the host refuses ends it and
+gives up to 4 GiB of the parts before it back for what startup pins later. The startup line names
+the pinned and the unpinned amount and what ended the block.
+
+Experts outside the block are still host experts: the expert cache, its misses, the CPU share and
+the prompt buffers work as above. One of them is read from the artifact's files, through the OS
+page cache, when a call needs it and no cache slot holds it. The expert profile
+(`--expert-profile`, or the built-in counts) keeps such reads rare: the block takes first the most
+routed experts past those the device cache will hold, since a miss falls on them, then the cached
+ones, and the rarest stay in the files. Without a profile the block holds the first experts in the
+artifact's order. The results equal a run with every expert pinned and a disk run. Qwen3.8-Flash-Next
+UD-IQ3_XXS with its IQ4_NL table on an RTX 3090 (350 W, PCIe 4.0 x16, 24 GB, automatic cache, MTP
+with three drafts, one run each, equal tokens):
+
+| Experts | 14,839-token prompt, then 256 tokens | 3,208-token prompt, then 384 tokens |
+|---|---|---|
+| all pinned, 47,963 MiB | 2,837 tok/s, 90.4 tok/s | 1,606 tok/s, 91.1 tok/s |
+| 27,000 MiB pinned, the rest in the files | 2,815 tok/s, 60.2 tok/s | 1,284 tok/s, 62.9 tok/s |
+| `--expert-residency disk` | 1,444 tok/s, 32.2 tok/s | 713 tok/s, 35.4 tok/s |
+
+The host held the files in its page cache; a file read from the drive takes longer.
+
+`--expert-misses mapped` and `--expert-cache-mib 0` are refused, as the GPU cannot read an expert
+in a file. Native (non-GGUF) host banks register per layer and are not divided this way.
 
 Native host banks copy every miss to the GPU by default (`--expert-dma-share 1`). Values below one
 let the CPU compute a share of the missing experts; this mode is experimental: on one RTX 3090 with
@@ -238,9 +254,7 @@ submitted there never finished. Latent experts read nothing ahead there and keep
 ## The CPU share
 
 With `--expert-residency disk`, the GPU computes every expert. This also applies to Qwen4-35B-A3B
-and Edge0. If the loader cannot pin all GGUF host experts, it switches to the disk path for all
-layers. A cache miss then reads the weights from pinned memory where available or from the file.
-The disk path does not split the arithmetic with the CPU or apply a routing bias. Changing
+and Edge0. The disk path does not split the arithmetic with the CPU or apply a routing bias. Changing
 `--expert-dma-share` or `--expert-cpu-threads` has no effect on that split.
 
 With GGUF host experts, CPU threads compute part of a call's missing experts from their stored

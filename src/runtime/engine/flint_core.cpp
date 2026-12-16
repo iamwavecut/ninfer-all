@@ -162,7 +162,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     models::flint::LoadOptions load{.artifact          = options.artifact_path,
                                     .experts_per_token = hybrid.experts_per_token,
                                     .experts           = options.expert_residency,
-                                    .expert_host_bytes = options.hybrid_experts.host_bytes};
+                                    .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                    .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes}};
     if (dspine) { load.dspine = speculative.draft_model; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
     // first. Without --tensor-split each device takes a share of its speed that fits beside what

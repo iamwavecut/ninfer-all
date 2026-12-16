@@ -22,6 +22,11 @@
 // the experts they held in colder slots of the cache's own, and the next decode pass returns them
 // empty (give_back), to fill as decode routes.
 //
+// Experts that the pinned block could not hold (ExpertBank::located) are read from the artifact's
+// files instead (ExpertFiles): a round's and a refill's on a loader thread, so no pass waits for
+// them. Such an expert has no host bytes and a null table entry while no slot holds it, which no
+// kernel may read.
+//
 // An elastic cache (make_elastic) takes its further slots from a growable region: the device memory
 // that the sequences' context has not reached holds experts (expand) and goes back to the context
 // as it grows (shrink).
@@ -29,11 +34,15 @@
 #include "core/device.h"
 #include "core/expert_tier.h"
 #include "core/growable_region.h"
+#include "core/host_worker_pool.h"
 #include "core/pinned_memory.h"
 #include "core/weight.h"
+#include "models/qwen4_exp/expert_files.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -44,9 +53,11 @@ namespace ninfer::models::qwen4_exp {
 
 struct ExpertBank {
     std::int64_t expert_bytes = 0; // one expert's rows
-    std::vector<const void*> host; // each expert's rows in the pinned host block
+    std::vector<const void*> host; // each expert's rows in the pinned host block, else null
     void* table = nullptr;         // the device table the kernels read
     std::vector<const void*> device; // device aliases for host entries, if distinct
+    // Where the experts with a null `host` lie in the files; empty when the block holds them all.
+    std::span<const ExpertLocation> located;
 };
 
 struct ExpertCacheLayer {
@@ -70,11 +81,12 @@ public:
     // `bytes_by_rank` is the device memory each rank lends its layers' slots. `profile` (optional,
     // [layer][expert] route counts of the same layers) ranks every (layer, expert) pair: each text
     // layer's slots are its pairs among the top of that ranking, the last layer (the MTP block's,
-    // when `last_is_mtp`) keeps an even share.
+    // when `last_is_mtp`) keeps an even share. `files` reads the banks' located experts.
     ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> layers,
                 std::span<const std::uint64_t> bytes_by_rank,
                 const std::vector<std::vector<std::uint64_t>>* profile = nullptr,
-                bool last_is_mtp = false, ExpertTierOptions tier = {});
+                bool last_is_mtp = false, ExpertTierOptions tier = {},
+                ExpertFiles* files = nullptr);
     ~ExpertCache();
     ExpertCache(const ExpertCache&)            = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
@@ -168,6 +180,10 @@ public:
     // pool copies the uncached experts it routes this way first, while a handed-over layer's slots
     // are not all taken.
     bool admit_free(std::size_t layer, std::int32_t expert, Admitted& out);
+    // Takes back admissions whose copies could not be made (a failed read) and whose table entries
+    // the caller did not patch: their slots are free, the experts out of the cache, and the
+    // layer's tables go up again on its compute stream.
+    void revoke(std::size_t layer, std::span<const std::int32_t> experts);
     // The device tables (gate, up, down) of `layer`.
     [[nodiscard]] std::array<void*, 3> tables(std::size_t layer) const;
 
@@ -198,12 +214,35 @@ private:
     std::vector<cudaEvent_t> evicted_;
     // By rank: the side stream has put the text layers' tables up; the compute stream waits on it.
     std::vector<cudaEvent_t> uploaded_;
+
+    // Copies that the loader thread queues once it has read their experts: until then their event
+    // is not recorded.
+    struct Load {
+        enum class State { Reading, Queued, Failed };
+        std::atomic<State> state{State::Reading};
+    };
+
     struct Copy {
         std::size_t layer  = 0;
         std::int32_t expert = -1;
         std::int32_t slot   = -1;
         cudaEvent_t done    = nullptr;
+        std::shared_ptr<Load> load; // null for a pinned expert's copy
     };
+
+    // Queues the copies of a pinned expert into its slot on `stream`, or appends a located one's to
+    // `items`; whether it is pinned.
+    bool copy_in(const Layer& layer, std::int32_t expert, std::int32_t slot, cudaStream_t stream,
+                 std::vector<ExpertFiles::Item>& items);
+    // Has the loader read `items` and queue their copies behind `rank`'s side stream, then record
+    // `done`.
+    std::shared_ptr<Load> load(std::size_t rank, std::vector<ExpertFiles::Item> items,
+                               cudaEvent_t done);
+    // Waits until `rank`'s side stream has run every copy, the loader's included.
+    void wait_side(std::size_t rank);
+    // The slot of `expert` is free again and the expert out of the cache.
+    void drop(Layer& layer, std::size_t index, std::int32_t expert);
+
     std::vector<Copy> copies_;          // a round's copies in flight
     // The last round's swaps that no pass has started yet, best gain first.
     std::vector<ExpertTier::Swap> queued_;
@@ -228,6 +267,10 @@ private:
 
     std::vector<Elastic> elastic_;
     ExpertCacheStats stats_;
+    ExpertFiles* files_ = nullptr;
+    // Reads located experts in the order their copies were asked for; the last one asked for.
+    std::unique_ptr<HostWorkerPool> loader_;
+    std::future<void> loading_;
     // Guards the bookkeeping, which the misses' service thread changes through admit.
     mutable std::mutex mutex_;
 };
