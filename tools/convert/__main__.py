@@ -1,4 +1,4 @@
-"""Convert explicitly selected local weights into a NInfer v3 artifact."""
+"""Convert explicitly selected local weights into a NInfer artifact."""
 
 from __future__ import annotations
 
@@ -286,6 +286,8 @@ def main(argv=None):
         help="split the artifact into an entry and .part-NNNN files of at most this many bytes "
         "(default: one file)",
     )
+    parser.add_argument("--artifact-version", type=int, choices=(3, 4), default=4,
+                        help="write a v4 package (default) or a v3 artifact for older engines")
     args = parser.parse_args(argv)
     if args.compat_bf16 and args.recipe != "qwen3_8_flash_next_gguf_preserve":
         raise ValueError("--compat-bf16 requires qwen3_8_flash_next_gguf_preserve")
@@ -318,11 +320,12 @@ def main(argv=None):
                 _function(args.override)(model, recipe, sources)
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": {"base": {"path": str(args.model)}} |
                             {name: {"path": str(path)} for name, path in paths.items()}},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -362,10 +365,11 @@ def main(argv=None):
                     _function(args.override)(model, recipe, {"base": base})
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": {"base": {"path": str(args.model)}}},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -395,11 +399,12 @@ def main(argv=None):
                 _function(args.recipe)(model, recipe, {"base": base})
                 report = convert(
                     model, recipe, args.out, name=args.name,
-                    provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                    provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                                 "sources": {"base": {"path": str(args.model)},
                                             "loop": {"path": str(paths["loop"])}}},
                     device=args.device, rows_per_chunk=args.rows_per_chunk,
                     max_file_bytes=args.max_file_bytes,
+                    artifact_version=args.artifact_version,
                     progress=lambda index, total, job: print(
                         f"[{index+1}/{total}] {job.parameters[0]}: {job.spec.format} "
                         f"{job.spec.shape}", flush=True))
@@ -458,10 +463,11 @@ def main(argv=None):
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": source_paths},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -493,10 +499,11 @@ def main(argv=None):
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": source_paths},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -536,10 +543,11 @@ def main(argv=None):
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": source_paths},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -558,11 +566,12 @@ def main(argv=None):
                 _function(args.override)(model, recipe, flint_sources)
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": {"base": {"path": str(args.model)},
                                         "gguf": {"path": str(paths["gguf"])}}},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -602,10 +611,11 @@ def main(argv=None):
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
                 model, recipe, args.out, name=args.name,
-                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": source_paths, "resource_edits": model.resource_edits},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
                 progress=lambda index, total, job: print(
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
@@ -709,7 +719,7 @@ def main(argv=None):
             )
 
         provenance = {
-            "converter": "ninfer-v3",
+            "converter": f"ninfer-v{args.artifact_version}",
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
@@ -733,6 +743,7 @@ def main(argv=None):
             device=args.device,
             rows_per_chunk=args.rows_per_chunk,
             max_file_bytes=args.max_file_bytes,
+            artifact_version=args.artifact_version,
             progress=progress,
             check=None if adapter is None else adapter.require_read,
         )

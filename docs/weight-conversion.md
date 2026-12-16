@@ -13,6 +13,49 @@ logical bindings and frontend resources.
 
 Run the commands below from the repository root.
 
+## Write and repack v4
+
+`python3.11 -m tools.convert` writes v4 by default. Pass `--artifact-version 3` for an older
+engine. Current engines read both versions. Existing v3 models need no conversion.
+Use the following CPU-only commands with distinct input and output paths. Allow space for
+a second copy. The repacker streams the stored encodings and verifies input v4 object hashes.
+
+```bash
+python3.11 -m tools.artifact.pack repack model.ninfer model-v4.ninfer
+python3.11 -m tools.artifact.inspect model-v4.ninfer --json
+python3.11 -m tools.artifact.pack verify model-v4.ninfer
+python3.11 -m tools.artifact.pack repack model-v4.ninfer dense-v3.ninfer --version 3
+```
+
+By default the output has linear storage. `--max-file-bytes` limits each output file.
+Downgrade restores the logical objects and bindings. It refuses to discard embedded expert
+counts. An older engine still needs to support the model and its numeric formats.
+
+- Use `--group-experts` for individually bound GGUF or row-scaled FP8 gate, up and down projections.
+  Each expert starts on a 4 KiB boundary. Each projection starts on a 256-byte boundary.
+  The logical banks, scales and expert numbers stay intact. Other bank formats require their
+  original storage.
+- Use `--page-rows` on an artifact containing a fixed-width `ngram/table` or `engram/table`.
+  Run it on the separate table when the model only names the table. Padding keeps each row
+  on one 4 KiB page. It increases disk use and can increase the working set.
+- Record counts with `--expert-profile-out counts.json` on the source artifact. Add
+  `--profile counts.json` to the repack command. Each profile must identify its source.
+  To change the embedded counts, write a new package. The runtime never edits the file.
+- To test physical order, use a trace with one JSON object per line. Each record supplies
+  `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
+  `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot
+  describe pairs. Use a separate workload to evaluate the order.
+
+```bash
+python3.11 -m tools.artifact.order model.ninfer trace.jsonl --phase decode --strategy misses > order.json
+python3.11 -m tools.artifact.pack repack model.ninfer ordered.ninfer --order order.json
+```
+
+The planner accepts `popularity`, `affinity` (co-activation) and `misses` (joint cache misses).
+It emits a permutation per layer. Supplying an order enables grouping.
+See the [container format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html)
+for section records and logical addressing.
+
 ## Upgrade an existing v2 artifact
 
 The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,

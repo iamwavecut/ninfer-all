@@ -1845,6 +1845,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     std::vector<std::filesystem::path> files;
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
@@ -1912,7 +1913,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto materialization = std::move(binder).finish();
     const auto blocks    = moe_blocks(weights, mtp_weights);
     const auto pieces    = host_expert_pieces(blocks, reader, pending);
-    order_pinned_experts(materialization, device, reader.artifact_id(),
+    order_pinned_experts(materialization, device, reader,
                          config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, pieces,
                          options.expert_pinning);
     auto backing = artifact::materialize(

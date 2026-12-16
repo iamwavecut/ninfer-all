@@ -51,6 +51,13 @@ public:
 
     [[nodiscard]] std::vector<ReadSegment> segments(std::uint64_t offset,
                                                     std::uint64_t bytes) const;
+    // Reuse storage across the many slices of an upload plan.
+    [[nodiscard]] std::span<const ReadSegment> segments(std::uint64_t offset, std::uint64_t bytes,
+                                                        std::vector<ReadSegment>& scratch) const;
+    // Expose full pages to random row consumers. Ordinary ranges skip storage padding.
+    [[nodiscard]] std::vector<ReadSegment> row_segments(std::uint64_t offset, std::uint64_t bytes,
+                                                        std::uint32_t row_bytes,
+                                                        std::uint32_t& page_bytes) const;
     void read_into(std::uint64_t offset, std::span<std::byte> destination) const;
     [[nodiscard]] std::vector<std::byte> read_range(std::uint64_t offset,
                                                     std::uint64_t bytes) const;
@@ -59,6 +66,9 @@ public:
                                           std::span<std::byte> destination) const;
 
 private:
+    const StorageExtent* extent(std::uint64_t offset) const;
+    void physical_segments(std::uint64_t offset, std::uint64_t bytes, std::uint64_t destination,
+                           std::vector<ReadSegment>& result) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

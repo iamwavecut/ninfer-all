@@ -192,7 +192,7 @@ local workflow. Do not derive requirements from a different deployment or trust 
 
 Keep these ownership boundaries visible when selecting a design:
 
-- v3 `.ninfer` is the only C++ product artifact; CLI, serving, and inference benchmarks use the public
+- The C++ product reads v3 and v4 `.ninfer` artifacts and preserves v3 compatibility; CLI, serving, and inference benchmarks use the public
   Engine. NInfer has no Python model-inference route or installed/exported C++ SDK.
 - Core owns physical primitives and raw transfers; artifact owns generic framing and
   materialization; Ops own closed mathematical and state-transition implementations.

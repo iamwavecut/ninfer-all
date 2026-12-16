@@ -76,7 +76,7 @@ move to their slots once the copies have landed. A miss the GPU copies anyway ta
 when one is free, or under the same rule against the coldest cached expert its call does not route
 (a prompt chunk of more than 64 tokens, which copies into a slot pool, only a free one); a miss the
 CPU computes moves no expert bytes and enters only through a round. Prompt chunks feed the
-statistics only. A routing profile (`--expert-profile`, else the built-in one of the model family)
+statistics only. A routing profile (`--expert-profile`, then embedded v4 counts, then the built-in profile for the family)
 fills the slots at startup and, ranking its counts over every layer, gives each text layer the slots
 its most routed experts take; the MTP block keeps an even share. A run without the MTP block (no
 drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it. The slow
@@ -238,7 +238,7 @@ set `--expert-prefill-buffers 2`. A numeric cache limit also keeps per-layer sta
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
 the prompt buffers work as above. One of them is read from the artifact's files, through the OS
 page cache, when a call needs it and no cache slot holds it. The expert profile
-(`--expert-profile`, or the built-in counts) keeps such reads rare: the block takes first the most
+(`--expert-profile`, embedded v4 counts or the built-in counts) keeps such reads rare: the block takes first the most
 routed experts past those the device cache will hold, since a miss falls on them, then the cached
 ones, and the rarest stay in the files. Without a profile the block holds the first experts in the
 artifact's order. The results equal a run with every expert pinned and a disk run. Qwen3.8-Flash-Next
@@ -373,3 +373,25 @@ on one and eight threads of a Core i7-13700, +7.1% (+4.6% to +10.0%) and +0.1% (
 Ryzen 7 9700X's. Inkling 2 Mini UD-IQ4_XS with its experts in host memory and a 2 GiB device cache
 (RTX 4080 and the 9950X) decoded 62.5 tok/s with AVX2's dots and 62.9 with AVX-VNNI's at the
 measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, the same text each time.
+
+## Physical expert order in v4
+
+The [repacker](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#write-and-repack-v4)
+can place the three projections of a routed expert together. The engine keeps parallel
+reads. A single larger read reduced system calls but increased decode time in a paired test.
+
+On a Linux RTX 3090 with CUDA 12.8, Qwen4-35B-A3B UD-IQ4_XS, IQ4_NL table, 1024 MiB pinned,
+4096 MiB device cache, DMA share 0.5 and 12 CPU threads, a 28-token prompt with 64 generated
+tokens gave the following results. Each pair shows two runs in opposite layout order, with
+warm files and prefix reuse off. Different prompts were used in the two runs.
+
+| Storage and read policy | Decode, tokens/s | Process read calls | CPU seconds |
+|---|---:|---:|---:|
+| Linear, parallel | 79.43 / 77.98 | 29804 / 30412 | 13.84 / 14.14 |
+| Grouped, parallel | 79.20 / 79.58 | 29804 / 30412 | 14.35 / 13.94 |
+| Grouped, adjacent transfers combined up to 2 MiB | 59.35 / 57.72 | 6174 / 6282 | 16.94 / 17.87 |
+
+With a 5419-token prompt the same three cases decoded at 64.67 / 71.47, 64.45 / 73.00 and
+50.26 / 51.60 tokens/s. The combined-read series ran before the parallel series. The
+grouped file took 1,008,896 extra bytes. The two parallel layouts traded places across runs,
+so linear storage remains the default. Measure on the target storage and cache budget.

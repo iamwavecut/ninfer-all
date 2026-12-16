@@ -900,6 +900,28 @@ int main(int argc, char** argv) {
         }
         CUDA_CHECK(result);
         DeviceContext device;
+        if (argc == 4 && std::string_view(argv[1]) == "--overlay-fixture") {
+            const std::filesystem::path overlay(argv[3]);
+            Reader reader(argv[2], {&overlay, 1});
+            const auto& d     = reader.directory();
+            const auto matrix = reader.read_object(d.bindings.at("text/w").parts.front().object);
+            require(matrix.size() == 33800, "wrong base size");
+            for (std::size_t i = 0; i < matrix.size(); ++i) {
+                require(matrix[i] == std::byte((i * 37 + 11) % 251), "incorrect mapped base bytes");
+            }
+            const auto layer = reader.read_object(d.bindings.at("loop/w").parts.front().object);
+            const auto hot   = reader.read_object(d.component("text").resources.at("hot_profile"));
+            require(layer.size() == 4 && std::memcmp(layer.data(), "loop", 4) == 0 &&
+                        hot.size() == 8 && std::memcmp(hot.data(), "NFNGHOT1", 8) == 0 &&
+                        d.uses.at({"text/w", "a"}).activation_policy == ActivationPolicy::AllowA8,
+                    "overlay changed the base or lost the profile");
+            if (!d.extents.empty()) {
+                require(d.expert_counts.size() == 1 &&
+                            d.expert_counts[0] == std::vector<std::uint64_t>{3, 8},
+                        "incorrect binary expert counts");
+            }
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--selected-stress") {
             for (int round = 0; round < 256; ++round) {
                 selected_upload(device);

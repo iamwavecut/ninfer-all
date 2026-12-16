@@ -228,8 +228,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             const auto config = models::gemma4::parse_text_config(
                 reader.directory().component("text").config);
             const std::vector<std::size_t> widths(config.num_hidden_layers, std::size_t(config.num_experts));
-            load.expert_counts = models::placement_profile(hybrid.routing_profile,
-                                                           reader.artifact_id(), "gemma4", widths);
+            load.expert_counts =
+                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "gemma4",
+                                          widths, reader.directory().expert_counts);
         }
     }
     auto model = models::gemma4::load_model(reader, load, device, &options.startup_observer);
@@ -288,12 +289,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     if (options.expert_residency != ExpertResidency::Device) {
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
-        if (!hybrid.routing_profile.empty()) {
-            executor.expert_profile = models::read_expert_profile(hybrid.routing_profile,
-                                                                  model->info().artifact_id, widths);
-        } else {
-            executor.expert_profile = models::builtin_expert_profile("gemma4", widths);
-        }
+        executor.expert_profile =
+            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "gemma4",
+                                   widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests.
     executor.checkpoints   = options.context_cache.enabled &&
@@ -368,12 +366,14 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
             double(memory.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576,
             double(model->expert_file_bytes()) / 1048576, pinned_end.c_str());
         const auto cpu = instance->executor->expert_cpu_description();
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
             "Gemma 4: missing experts %s; cache seeded %s",
             cpu.empty() ? "copied to the GPU"
-                        : ("split between copies and " + cpu + (hybrid.dma_share
-                               ? " (fixed share)" : " (by measured speeds)")).c_str(),
-            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the built-in profile"
+                        : ("split between copies and " + cpu +
+                           (hybrid.dma_share ? " (fixed share)" : " (by measured speeds)"))
+                              .c_str(),
+            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the model profile"
                                                                       : "from --expert-profile")
                                     : "by the first requests");
     }
