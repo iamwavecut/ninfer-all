@@ -100,7 +100,7 @@ means the card calibrates once at its first start.
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
 | ✅ | RTX 5090 | 32 GB | GeForce | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, 35B-A3B NVFP4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk), Edge0 (three-layer slices; the 145B NVFP4 under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-d-and-rtx-5090-edge0-under-windows)), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency) |
-| ⬜ | RTX 5090 D | 32 GB | GeForce | | |
+| ✅ | RTX 5090 D | 32 GB | GeForce | ✓ | [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-q4_k_s) in GSQ-RCO Q4_K_S, UD-IQ4_XS and NVIDIA's NVFP4 |
 | ⬜ | RTX 5090 D V2 | 24 GB | GeForce | ✓ | |
 | ✅ | RTX 5080 | 16 GB | GeForce | ✓ | IQ3_S under WSL2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5080-wsl2)), Inkling 2 Mini (experts in host memory, also under WSL2 in that report) |
 | ✅ | RTX 5070 Ti | 16 GB | GeForce | ✓ | IQ3_S, Swift 1.5 IQ3_S ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-ti-windows-11)), Bonsai 2.5 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-ti-ternary-bonsai-25)) |
