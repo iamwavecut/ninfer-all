@@ -93,12 +93,9 @@ kernel's measurements and rejected variants are in the header of
 
 ## Ada FP8 activations (sm_89)
 
-An `89` build can compile the plain-E4M3 tensor-core A8 prefill route for
-`FP8_E4M3FN_ROW_BF16` weights (the `NINFER_SM89_FP8` option, off by default; `ON` compiles the
-units, a standard build keeps the A16-only behavior). At run time `--ada-fp8` admits them per
-rank: a non-Blackwell rank keeps a stored A8 permission only where the build carries the unit and
-the card is sm_89 (cc 89), and a load with the flag set refuses a build without the unit or a
-rank that is neither Blackwell nor sm_89. Each of the five registered shapes gates
+Every build with `89` includes the E4M3 tensor-core A8 route for `FP8_E4M3FN_ROW_BF16`
+weights. Ada uses A16 activations by default. At run time, `--ada-fp8` permits A8
+activations on Ada where the artifact allows them. Each of the five registered shapes gates
 by measured token width, and the TMA A8 route
 stays `120a`-only. The numerics are the 120a path with its `ue8m0` scaling: per-token activation
 scale (amax/448) times the stored row scale, applied in the epilogue in FP32.

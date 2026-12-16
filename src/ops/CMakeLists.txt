@@ -44,7 +44,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sparse_moe/sources.cmake")
 
 set(_ninfer_fp8_archs "")
-if(NINFER_ARCH_ADA AND NINFER_SM89_FP8)
+if(NINFER_ARCH_ADA)
   list(APPEND _ninfer_fp8_archs 89-real)
 endif()
 if(NINFER_ARCH_BLACKWELL)
@@ -67,7 +67,7 @@ endif()
 if(NINFER_ARCH_BLACKWELL)
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
 endif()
-if(NINFER_ARCH_ADA AND NINFER_SM89_FP8)
+if(NINFER_ARCH_ADA)
   target_compile_definitions(ninfer_ops PUBLIC NINFER_SM89_FP8=1)
 endif()
 
@@ -164,7 +164,7 @@ ninfer_cuda_fp8_units(ninfer_ops
 ninfer_cuda_fp8_units(ninfer_ops
   "/kv_cache/(row128_rotate|append/((k8v4|nvfp4)_)?launch)\\.cu$|/sparse_attention/sparse_attention\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops
-  "/moe_experts/(dense_rows|moe_experts_gguf|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
+  "/moe_experts/(dense_rows|moe_experts_gguf|moe_experts_native|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops "/(launcher/embed_gather|ple_inject/ngram_rows)\\.cu$")
 
 # Windows release builds divide the device code between the shared runtime and this kernel DLL:

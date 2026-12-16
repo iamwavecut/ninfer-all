@@ -5,12 +5,12 @@
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/common/blackwell_routes.h"
+#include "ops/common/fp8_device.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 
 #include <cstdint>
 #include <stdexcept>

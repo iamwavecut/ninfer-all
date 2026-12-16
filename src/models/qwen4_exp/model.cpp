@@ -1868,7 +1868,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // fallback.
     if (options.ada_fp8 && !kFp8A8Sm89Built) {
         throw std::invalid_argument(
-            "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
+            "--ada-fp8 requires a build that includes CUDA architecture 89");
     }
     for (qwen3_5::loading::PendingWeight& weight : b.weights) {
         if (weight.rank >= options.ranks) {
