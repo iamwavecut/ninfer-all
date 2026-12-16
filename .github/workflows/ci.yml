@@ -50,6 +50,11 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: Upload detailed build logs for seven days
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       scopes:
@@ -597,7 +602,7 @@ jobs:
           --family "$CI_CACHE_FAMILY" --exclude-baseline build-cache-baseline.tsv
           --completed-head "${{ steps.tests.outcome == 'success' && github.event.pull_request.head.sha || '' }}"
       - name: Preserve build diagnostics
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs

@@ -31,4 +31,5 @@ jobs:
       archs: ${{ matrix.archs }}
       runner: ninfer-native-debian13
       jobs: 32
+      upload_package: false
     secrets: inherit

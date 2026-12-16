@@ -83,9 +83,8 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    Linux includes the CUDA runtime libraries and their EULA, records the required system packages,
    and includes a Dockerfile that installs those packages and copies the prebuilt binaries.
 4. Use `tar.zst` (`zstd -9 -T4`) on Linux and 7-Zip on Windows. Test the archives and split
-   them into volumes no larger than 1900 MiB. Actions keeps all six package artifacts for
-   one day after an automatic build and seven days after a manual build. Retry jobs that download
-   these artifacts within that period. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
+   them into volumes no larger than 1900 MiB. Actions transfers the packages between runners.
+   Manual builds without publication keep the requested packages for seven days. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
    `BUILD-INFO.json` records the version, which is not part of the name.
 5. Assemble one universal package per OS from the two verified single-CUDA archives. Require matching
    source revisions, command sets, metadata and checksums. No compilation occurs in these jobs.
@@ -100,8 +99,14 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    A retry finds its draft by the full source revision and keeps its original date/number. Numbers are
    reserved by both drafts and existing Git tags. Creation returns the draft ID directly, without a
    read-after-write lookup through the release list.
-7. Publish and mark latest only while `master` contains the built revision and has the same release inputs. Superseded builds
-   retain their Actions artifacts or the draft created before a newer commit arrived.
+7. Publish and mark latest only while `master` contains the built revision and has the same release inputs.
+   A superseded build can leave an unpublished draft.
+
+After an automatic run succeeds or is cancelled, Build cache retention removes the six temporary
+packages from that run once all consumers have stopped, including Docker. It also removes them
+after a successful manual publication. If a job fails, retry it within one day of the upload.
+After that, rerun the full build to recreate its inputs. Cleanup checks the run attempt and
+leaves releases, compiler caches and HF backups intact.
 
 The publisher keeps all published releases, tags and assets. A retry can repair an unfinished
 draft for the same commit. It never replaces a published asset. The initial local checksum pass
@@ -176,7 +181,8 @@ compilers each; the 12.9.2 Toolkit stays installed and patched between jobs. Del
 before removing the runner, or the jobs that name its label wait for a runner that no longer exists.
 
 The bootstrap writes the aggregate `native-linux-cuda-<toolkit>-shared-v1` family, as the final
-Linux job of Native release does; the next hosted shards start from it. Both artifact workflows
+Linux job of Native release does. The next hosted shards start from it. The bootstrap keeps the
+verified Linux backup in HF and skips the Actions package upload. Both artifact workflows
 serialize writes per branch, Toolkit and family. This bootstrap does not cancel Windows jobs.
 
 Linux native builds and CUDA CI set `LANG`, `LC_ALL` and `LC_CTYPE` to `C.UTF-8`.
@@ -277,7 +283,7 @@ database of `ninfer`, `ninfer-serve` and `ninfer_bench` (`build-object-shard.py`
 two minutes, go first, longest first, each to the shard with the least listed time; every other
 object goes to the shard of its path hash, so a new source or archive needs no change there. After a
 change adds or reshapes heavy units, download the `*-logs-*-objects-*` artifacts of a manual build
-that compiled them without cache hits and run
+with `diagnostics` enabled that compiled them without cache hits and run
 `python3.11 .github/scripts/object-weights.py .github/scripts/object-weights.json <directory>`. An
 object the new list moves is in the aggregate that every shard restores first. A shard compiles no
 object of another shard: after its build the script reads the Ninja log and fails when it finds
@@ -299,8 +305,8 @@ image version, MSVC toolset, CUDA Toolkit and dependency manifest. Any successfu
 master can populate that cache. Other shards skip the HF download on a hit. Vcpkg still checks
 each package ABI. Linux and Windows each run up to eight object jobs at once.
 
-Automatic builds upload object job diagnostics on failure. Manual builds keep every shard log.
-The final jobs and CI keep diagnostics for seven days. Docker skips the extra Buildx record.
+CI and Native release print a short failure report in the job log. To keep detailed logs for
+seven days, run the workflow manually with `diagnostics` enabled. Docker skips the extra Buildx record.
 
 Master's build of a merge also unpacks, after master's own snapshot of each family, the snapshot of
 the branch it merged (`--merged-branch`, read from the subject
@@ -330,8 +336,8 @@ During compilation `run-cached-build.py` prints one status line per minute with 
 time and cache hits and misses. It records full counters, available RAM and free disk space
 in `build-release/cache-progress.jsonl`. Compiler warnings and include traces stay in the log
 files. The supervisor prints a short result on success and a bounded diagnostic on failure.
-The diagnostics artifacts include `build-release/*.log` for the cache probes, configuration,
-build, packaging and CTest steps that ran. Universal jobs keep `universal-package.log`.
+The optional diagnostics artifacts include `build-release/*.log` for the cache probes, configuration,
+build, packaging and CTest steps that ran. With diagnostics enabled, universal jobs keep `universal-package.log`.
 
 Successful compiler invocations commit their entries to local disk. During native artifact builds, the
 supervisor uploads a snapshot every ten minutes after the previous upload completes. Windows
@@ -470,7 +476,8 @@ confirm it serves a request.
 
 The [Documentation workflow](../../.github/workflows/docs.yml) checks the generated diagrams,
 builds the site and checks internal links on every pull request, including drafts and code-only
-changes. Each successful build keeps the site as an artifact for seven days.
+changes. Only a deployment from master uploads the site. Build cache retention removes the
+Pages artifact after success or cancellation. A failed deployment can retry it for one day.
 
 On `master`, changes to Markdown, `CHANGELOG`, `docs/`, the site, its workflow or the inputs to
 the diagrams trigger a build and publication to GitHub Pages. A manual run builds any selected
