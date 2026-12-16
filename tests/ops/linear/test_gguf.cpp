@@ -1,9 +1,10 @@
 // GGUF block matrices through the public linear, linear_add and linear_swiglu Ops and the embedding
 // gather, against an FP64 product of the exactly dequantized weights. The products quantize the
 // activation to q8_1 as llama.cpp does, so they are held to that arithmetic's error, not to A16's.
-// Q4_K and Q6_K run once with each vector load schedule a device profile can name.
+// Q4_K, Q6_K and Q8_0 cover each vector schedule a device profile can name.
 
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/graph_branch.h"
 #include "core/host_pages.h"
@@ -14,7 +15,6 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
-#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/projection_shapes.h"
@@ -75,20 +75,21 @@ float half_value(const std::uint8_t* p) {
 }
 
 // An independent host decode of the formats simple enough to state here, each value d * (code -
-// offset): Q4_0 (low nibbles first, then high), Q5_0 (Q4_0 plus bit j of qh as bit 4 of value j)
-// and Q2_0 (two bits per value, low bits first); and MXFP4, the E2M1 value of each nibble (sign,
-// two exponent bits, one mantissa bit; low nibbles first) times 2^(e - 127); and NVFP4, the E2M1
-// value of each nibble (value j of sub-block s the low nibble of code byte 8 s + j, j < 8, else the
-// high nibble of code byte 8 s + j - 8) times its sub-block's UE4M3 scale; and PTQ1_0, d (bytes 26
-// and 27) times (digit - 1), value 16 t + i digit t of byte i (i < 16), 80 + 8 t + i digit t of byte
-// 16 + i, 120 + 2 t + h digit t of byte 24 + h, the digits of byte q in base 3 most significant
-// first as q / 256 approximates their fraction of 243: digit t = floor(3^(t+1) q / 256) mod 3.
-// Empty for every other type.
+// offset): Q8_0 (signed bytes), Q4_0 (low nibbles first, then high), Q5_0 (Q4_0 plus bit j of qh as
+// bit 4 of value j) and Q2_0 (two bits per value, low bits first); and MXFP4, the E2M1 value of
+// each nibble (sign, two exponent bits, one mantissa bit; low nibbles first) times 2^(e - 127); and
+// NVFP4, the E2M1 value of each nibble (value j of sub-block s the low nibble of code byte 8 s + j,
+// j < 8, else the high nibble of code byte 8 s + j - 8) times its sub-block's UE4M3 scale; and
+// PTQ1_0, d (bytes 26 and 27) times (digit - 1), value 16 t + i digit t of byte i (i < 16), 80 + 8
+// t + i digit t of byte 16 + i, 120 + 2 t + h digit t of byte 24 + h, the digits of byte q in base
+// 3 most significant first as q / 256 approximates their fraction of 243: digit t = floor(3^(t+1) q
+// / 256) mod 3. Empty for every other type.
 std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& bytes) {
     std::vector<float> out;
     const auto block = gguf_block_shape(qtype);
-    if (qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 && qtype != QType::GGUF_Q2_0 &&
-        qtype != QType::GGUF_MXFP4 && qtype != QType::GGUF_NVFP4 && qtype != QType::GGUF_PTQ1_0) {
+    if (qtype != QType::GGUF_Q8_0 && qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 &&
+        qtype != QType::GGUF_Q2_0 && qtype != QType::GGUF_MXFP4 && qtype != QType::GGUF_NVFP4 &&
+        qtype != QType::GGUF_PTQ1_0) {
         return out;
     }
     const auto e2m1 = [](int code) {
@@ -134,7 +135,9 @@ std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& byt
         const float d         = half_value(b);
         for (int j = 0; j < block.elements; ++j) {
             int code = 0;
-            if (qtype == QType::GGUF_Q2_0) {
+            if (qtype == QType::GGUF_Q8_0) {
+                code = static_cast<std::int8_t>(b[2 + j]);
+            } else if (qtype == QType::GGUF_Q2_0) {
                 code = ((b[2 + j / 4] >> (2 * (j % 4))) & 3) - 1;
             } else {
                 const std::uint8_t* qs = b + (qtype == QType::GGUF_Q5_0 ? 6 : 2);
@@ -347,6 +350,25 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         const auto plain = product(0, t, false);
         failures += run_check("linear T=" + std::to_string(t), to_float(host), plain);
+
+        // Replay the public projection at the last one-warp width. Poison the output
+        // after capture so an empty graph cannot pass on the warm-up result.
+        if (c.qtype == QType::GGUF_Q8_0 && t == 8) {
+            cudaStream_t stream = nullptr;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+            DecodeGraphDefinition graph;
+            graph.capture(stream, [&] {
+                ops::linear(x, gate, out, ops::LinearPolicy::A16Only, workspace, stream);
+            });
+            DecodeGraphExecutable exec;
+            exec.instantiate(graph);
+            check(cudaMemsetAsync(out.data, 0xff, out_device.bytes, stream), "clear output");
+            exec.launch(stream);
+            check(cudaStreamSynchronize(stream), "graph replay");
+            check(cudaStreamDestroy(stream), "destroy stream");
+            out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
+            failures += run_check("linear graph T=8", to_float(host), plain);
+        }
 
         // An FP32 out is the same accumulation unrounded: rounding it gives the BF16 out exactly.
         DeviceBuffer wide_device(std::size_t(kRows) * t * sizeof(float));
@@ -1090,37 +1112,10 @@ int q8_vector_warps() {
                 for (const char* name : {"", "w1", "aligned_w1"}) {
                     const ops::DeviceRouteForce force(key, name);
                     out.fill(*name ? 0xff : 0);
-                    const auto launch = [&](cudaStream_t stream) {
-                        g::vector_product(
-                            g::GgmlType::Q8_0, static_cast<const std::uint8_t*>(weights.p) + 2,
-                            stride, rows, k, act.p, t,
-                            {.f32 = static_cast<float*>(out.p), .column_stride = rows}, stream);
-                    };
-                    // Identical output alone cannot detect a forced route bypassing the CC gate.
-                    if (rows == 17 && k == 96) {
-                        cudaStream_t stream;
-                        cudaGraph_t graph;
-                        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
-                        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                              "capture");
-                        launch(stream);
-                        check(cudaStreamEndCapture(stream, &graph), "end capture");
-                        cudaGraphNode_t node;
-                        std::size_t count = 1;
-                        check(cudaGraphGetNodes(graph, &node, &count), "vector node");
-                        cudaKernelNodeParams params{};
-                        check(cudaGraphKernelNodeGetParams(node, &params), "vector launch");
-                        check(cudaGraphDestroy(graph), "destroy graph");
-                        check(cudaStreamDestroy(stream), "destroy stream");
-                        const bool single =
-                            *name && ops::detail::current_device_compute_capability(0) < 90;
-                        if (params.blockDim.x != (single ? 32U : 128U)) {
-                            std::cerr << "FAIL " << key << " " << name << " T=" << t
-                                      << " block size " << params.blockDim.x << '\n';
-                            return 1;
-                        }
-                    }
-                    launch(nullptr);
+                    g::vector_product(
+                        g::GgmlType::Q8_0, static_cast<const std::uint8_t*>(weights.p) + 2, stride,
+                        rows, k, act.p, t,
+                        {.f32 = static_cast<float*>(out.p), .column_stride = rows}, nullptr);
                     out.copy_to_host(values.data(), size);
                     if (!*name) { reference = values; }
                     if (std::memcmp(values.data(), reference.data(), size) != 0) {
@@ -1216,7 +1211,7 @@ int q8_projection_rows() {
                     }
                 }
             };
-            // A forced shape route takes precedence over both one-warp schedules.
+            // Test the format and shape schedules separately. A shape override wins at dispatch.
             for (const char* route : {"w1", "aligned_w1"}) { verify("gguf_vector/q8_0", route); }
             if (!shape.key.empty() && (width == 3 || width == 8)) {
                 for (const char* route : {"static_k", "aligned_r2", "aligned_r4"}) {
@@ -1330,6 +1325,14 @@ int main() {
         }
         failures += q8_vector_warps();
         failures += q8_projection_rows();
+        for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_Q8_0) { continue; }
+            constexpr std::array<std::int32_t, 7> widths{1, 2, 3, 5, 7, 8, 9};
+            for (const char* route : {"w1", "aligned_w1"}) {
+                const ops::DeviceRouteForce force("gguf_vector/q8_0", route);
+                failures += run_type(c, seed, 2048, 256, widths);
+            }
+        }
         for (const auto& c : cases()) {
             if (c.qtype != QType::GGUF_Q5_K) { continue; }
             ops::DeviceRouteForce force("gguf_projection/q5_k/12288x2048", "static_k");

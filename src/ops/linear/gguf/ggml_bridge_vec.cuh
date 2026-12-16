@@ -1266,7 +1266,7 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
     }
     // The format schedule covers single, unfused products of up to eight columns only.
     if constexpr (type == GGML_TYPE_Q8_0 && !Fused && !Wide) {
-        if (ops::detail::current_device_compute_capability(0) < 90) {
+        if (device_facts().cc < 900) {
             const auto schedule = device_route_schedule("gguf_vector/q8_0", T);
             if (schedule == "w1") {
                 return launch<type, T, false, 0, Cooperative, 2, D, false, 1>(args, stream);

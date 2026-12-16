@@ -25,7 +25,6 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
-#include "ops/common/device_multiprocessors.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/linear/common/route_table.h"
@@ -600,12 +599,9 @@ void calibrate_q8_vector(ops::DeviceRouteProfile& profile, Timer& timer,
     constexpr int kVocab = 129280;
     const auto weight    = gguf_vector_weight(QType::GGUF_Q8_0, kVocab, 4096);
     std::vector<Probe> probes;
-    for (auto [rows, k] : {std::pair{1792, 5120},
-                           {4608, 5120},
-                           {5120, 8192},
-                           {14336, 5120},
-                           {12288, 2048},
-                           {kVocab, 4096}}) {
+    constexpr std::pair<int, int> shapes[] = {{1792, 5120},  {4608, 5120},  {5120, 8192},
+                                              {14336, 5120}, {12288, 2048}, {kVocab, 4096}};
+    for (const auto& [rows, k] : shapes) {
         probes.push_back({rows, k, DeviceBuffer(g::vector_activation_bytes(k, 8))});
     }
     auto input = bf16_buffer(8192 * 8);
@@ -2674,8 +2670,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q8_0, shape.rows,
                                       shape.k);
         }
-        if (ops::current_device_tier() != ops::DeviceTier::Blackwell &&
-            ops::detail::current_device_compute_capability(0) < 90) {
+        if (properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell) {
             calibrate_q8_vector(profile, timer, options);
         }
         calibrate_gguf_vector(profile, timer, options);
