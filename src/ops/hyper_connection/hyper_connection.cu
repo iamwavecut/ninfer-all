@@ -26,6 +26,7 @@
 #include "ops/common/direct_weight.cuh"
 #include "ops/hyper_connection/coded_read.h"
 #include "ops/hyper_connection/prompt_read.h"
+#include "ops/linear/sm70/sm70_gemm.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
@@ -36,6 +37,7 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -1255,9 +1257,11 @@ cublasHandle_t blas_handle() {
 }
 
 // C FP32 (m x n, column-major, ldc = m) = A^T B for A BF16 stored k-contiguous per output row
-// (k x m column-major) and B BF16 k-contiguous per token (k x n column-major).
+// (k x m column-major) and B BF16 k-contiguous per token (k x n column-major). `fp16` is the room
+// of sm70::bf16_product on a device whose products take it, else null.
 void gemm_bf16(cudaStream_t stream, int m, int n, int k, const __nv_bfloat16* a,
-               const __nv_bfloat16* b, float* c) {
+               const __nv_bfloat16* b, float* c, void* fp16 = nullptr) {
+    if (fp16 != nullptr) { return detail::sm70::bf16_product(a, m, k, b, n, c, m, fp16, stream); }
     if (detail::bf16_lt::try_projection(b, a, c, n, m, k, m, CUDA_R_32F, stream)) { return; }
     const cublasHandle_t handle = blas_handle();
     check_blas(cublasSetStream(handle, stream), "set stream");
@@ -1436,6 +1440,13 @@ std::size_t prompt_workspace_bytes(std::int32_t tokens) {
                     prompt_workspace_bytes<G>(detail::prompt_down_tokens(G::kHidden)));
 }
 
+// The room of the wide path's two products, one after the other, where they run in FP16.
+template <class G>
+std::size_t fp16_product_bytes(std::int32_t tokens) {
+    return std::max(detail::sm70::bf16_product_bytes(G::kLowrank, G::kWidth, tokens),
+                    detail::sm70::bf16_product_bytes(G::kWidth, G::kLowrank, tokens));
+}
+
 template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
     if (tokens > kColumnChunk && detail::runs_prompt_read(G::kHidden, tokens)) {
         return std::max(prompt_workspace_bytes<G>(tokens), read_workspace_bytes<G>(kColumnChunk));
@@ -1452,6 +1463,9 @@ template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
         // Q8_0 or 12-bit matrices' BF16 operands of the tensor-core products: down and up.
         (void)layout.alloc(DType::BF16, {G::kWidth, G::kLowrank});
         (void)layout.alloc(DType::BF16, {G::kLowrank, G::kWidth});
+        if (detail::sm70::takes_bf16_product()) {
+            (void)layout.alloc_bytes(fp16_product_bytes<G>(tokens));
+        }
     }
     return layout.peak_bytes(1);
 }
@@ -1570,6 +1584,9 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
             bf16_operand<G>(weights.down, G::kWidth, G::kLowrank, workspace, stream);
         const __nv_bfloat16* up_w =
             bf16_operand<G>(weights.up, G::kLowrank, G::kWidth, workspace, stream);
+        void* const fp16 = detail::sm70::takes_bf16_product()
+                               ? workspace.alloc_bytes(fp16_product_bytes<G>(tokens)).data
+                               : nullptr;
         normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
                      normalized_p, xn16, true, stream);
         if (has_inject && q8(weights.inject)) {
@@ -1586,12 +1603,12 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         }
         // v [tokens][lowrank] = down . xn, then low = silu(v / n); the gate logits
         // [tokens][streams * hidden] = up . low reuse the same plane.
-        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p);
+        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth, down_w, xn16, products_p, fp16);
         const std::int64_t low_count = std::int64_t(G::kLowrank) * tokens;
         hc_low_kernel<<<static_cast<unsigned>(div_up(low_count, std::int64_t{256})), 256, 0,
                         stream>>>(products_p, low16, low_count);
         CUDA_CHECK(cudaGetLastError());
-        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p);
+        gemm_bf16(stream, G::kWidth, tokens, G::kLowrank, up_w, low16, products_p, fp16);
         const std::int64_t mixed_count = std::int64_t(G::kHidden) * tokens;
         hc_mix_kernel<G><<<static_cast<unsigned>(div_up(mixed_count, std::int64_t{256})), 256, 0,
                            stream>>>(normalized_p, products_p,

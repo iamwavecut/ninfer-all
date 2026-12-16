@@ -197,7 +197,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | RTX 2060 | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 2060 Super | 8 GB | GeForce | ✓ | |
 | ✅ | Quadro RTX 8000 | 48 GB | Workstation | ✓ | Bonsai 2, Gemma 4, Flash-Next |
-| ✅ | Quadro RTX 6000 | 24 GB | Workstation | ✓ | Bonsai 2.5, Inkling 2 Mini |
+| ✅ | Quadro RTX 6000 | 24 GB | Workstation | ✓ | Bonsai 2.5, Inkling 2 Mini, Qwen4-35B-A3B ([speed](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)) |
 | ⬜ | Quadro RTX 5000 | 16 GB | Workstation | | |
 | ⬜ | Quadro RTX 4000 | 8 GB | Workstation | ✓ | |
 | ⬜ | T1000 | 8 GB | Workstation | | no tensor cores; whether the `75` build runs on it is unknown |
@@ -212,7 +212,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | TITAN V | 12 GB | GeForce | | |
 | ⬜ | Quadro GV100 | 32 GB | Workstation | | |
 | ✅ | Tesla V100-SXM2 | 16 GB | Data center | ✓ | Bonsai 2, IQ3_S, Qwen3.8-27B (Q4 embedding and head), Flash-Next (experts in host memory, on disk), Gemma 4 |
-| ✅ | Tesla V100-SXM2 | 32 GB | Data center | ✓ | DeepSeek-V4.1-Flash (experts in host memory, on disk; 16 GB of the card), Edge0 (three-layer slices), Inkling 2 Mini |
+| ✅ | Tesla V100-SXM2 | 32 GB | Data center | ✓ | DeepSeek-V4.1-Flash (experts in host memory, on disk; 16 GB of the card), Edge0 (three-layer slices), Inkling 2 Mini, Qwen4-35B-A3B ([speed](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)) |
 | ⬜ | Tesla V100 PCIe | 32 GB | Data center | ✓ | |
 | ✅ | Tesla V100-FHHL | 16 GB | Data center | ✓ | Bonsai 2.5 |
 | ⬜ | Tesla V100 PCIe | 16 GB | Data center | | |

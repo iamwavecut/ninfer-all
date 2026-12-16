@@ -182,7 +182,8 @@ forms of those instructions and Turing shapes of the kernels that do not fit
 - BF16 products run on FP16 tensor cores for every output whose operands are FP16 values, and in
   FP32 for the others; no value is narrowed. BF16-cache attention multiplies Q, K and V as their
   FP16 roundings, and every attention PV product with BF16 values rounds the probabilities to
-  FP16.
+  FP16. The hyper-connection and router products of Qwen4 and Flash-Next over prompt chunks run in
+  FP16 as on Volta ([below](#tesla-v100-sm_70)).
 - Every model, KV format and drafter runs. The Linear routes come from the legacy table only, and
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
@@ -278,14 +279,18 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   as the other targets. Prompt attention gives a CTA 64 query rows of one KV head and decodes each
   32-key tile of the visible pages into shared memory once for all of them; it reads the pages
   where they are and needs no workspace.
+- **Hyper-connections and routers** of Qwen4 and Flash-Next over prompt chunks: the BF16 matrices
+  and activations are converted to FP16 in the call's workspace and multiplied by cuBLAS with FP32
+  accumulation. cuBLAS runs BF16 operands on this card without its tensor cores.
 - **BF16 values beyond FP16's range.** Volta's tensor cores take FP16 operands, which saturate at
-  +-65504. Where a BF16 activation of a dense projection, or a query, key or value of attention
-  over a BF16 cache, is beyond that (magnitude 2^16 or more), the conversion flags its 64-value
-  chunk, column or key tile, and the product adds in FP32 what the saturation took: a projection
-  adds the weights times the excess, and attention forms the tile's scores again from the BF16
-  values and adds the probabilities times the values' excess. Data within FP16's range takes the
-  tensor-core paths unchanged. Values below FP16's normal range keep FP16's absolute precision
-  (2^-25), and the queries of a quantized cache, which are rotated in FP16, still saturate.
+  +-65504. Where a BF16 activation of a dense projection, hyper-connection or router, or a query,
+  key or value of attention over a BF16 cache, is beyond that (magnitude 2^16 or more), the
+  conversion flags its 64-value chunk, column or key tile, and the product adds in FP32 what the
+  saturation took: a projection adds the weights times the excess, and attention forms the tile's
+  scores again from the BF16 values and adds the probabilities times the values' excess. Data
+  within FP16's range takes the tensor-core paths unchanged. Values below FP16's normal range keep
+  FP16's absolute precision (2^-25), and the queries of a quantized cache, which are rotated in
+  FP16, still saturate.
 - FP8 A8 and NVFP4 W4A4 activations are not available, as on `sm_86`; those weights run their A16
   routes.
 

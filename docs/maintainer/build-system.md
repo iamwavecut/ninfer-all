@@ -86,6 +86,9 @@ are the same on every tier:
   Turing image, as the INT8-family kernels do on every architecture: BF16-cache causal attention,
   the packed attention of the vision towers, and the context and sliding-window attention of the
   drafters (`pack_attention_p`).
+- The wide hyper-connection reads and the routers' prompt calls multiply BF16 matrices and
+  activations as their FP16 values, as on Volta (`sm70::bf16_product`): a value below 2^-14 changes
+  by at most 2^-25, and what saturation takes from an activation of 2^16 or more is added in FP32.
 - An FP16-accumulated product (`mma_f16_f16acc`) rounds its partial sum to FP16 once more per
   16-value step, because it runs as two 8-value steps.
 

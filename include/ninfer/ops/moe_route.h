@@ -30,7 +30,8 @@ namespace ninfer::ops {
  * inputs; ids must match it up to experts whose FP64 logits tie the K-th within 1e-5, weights and
  * shared are compared as FP32. The logits pass through FP32 workspace.
  */
-[[nodiscard]] std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts);
+[[nodiscard]] std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts,
+                                                    std::int32_t hidden);
 
 /**
  * `done`, when given, is a device counter that is zero before the call and that no other call
