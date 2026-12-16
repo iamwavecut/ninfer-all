@@ -33,8 +33,12 @@
 namespace ninfer::artifact {
 namespace {
 
-constexpr std::size_t kSlotBytes        = 64ULL * 1024 * 1024;
+// Device weights stream through up to four 8 MiB slots with two direct reads in flight. A
+// Samsung 970 EVO (PCIe 3.0) read 0.6-1.0 GiB/s with 64 MiB slots and four or two reads in flight,
+// and 3.2 GiB/s, its rated sequential read, with this shape.
+constexpr std::size_t kSlotBytes        = 8ULL * 1024 * 1024;
 constexpr std::size_t kMaximumSlotCount = 4;
+constexpr std::size_t kReadsInFlight    = 2;
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -603,7 +607,8 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             auto ahead = span.begin;
             std::size_t issue = next_slot;
             for (auto source = span.begin; source < span.end; source += slot_bytes) {
-                while (parallel && ahead < span.end && issue - next_slot < slot_count) {
+                while (parallel && ahead < span.end &&
+                       issue - next_slot < std::min(slot_count, kReadsInFlight)) {
                     const auto index = issue++ % slot_count;
                     auto& slot       = *slots[index];
                     slot.wait();

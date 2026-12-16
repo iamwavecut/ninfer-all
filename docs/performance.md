@@ -79,16 +79,50 @@ The table below also lists configurations from other reports.
 
 ## Weight loading
 
-For a contiguous run of device weights larger than 64 MiB, the loader can read ahead
-into up to four existing pinned buffers. It still uploads in file order. The benefit
-depends on how many reads the storage can serve at once.
+The loader uploads device weights in file order. For contiguous spans over 8 MiB it uses
+up to four pinned 8 MiB buffers with at most two reads in flight. Host weights use up to
+eight workers with 16 MiB blocks. Model probes share [parsed directories](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html)
+within a process. The cache holds up to four entries. With the Qwen4-35B-A3B QUASAR IQ2_S
+directory under four file names, process RSS rose from 7 MiB before the first open to
+79 MiB after one entry and 158 MiB after four. These figures include memory the allocator
+retained after the readers closed.
 
-On one Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
+**Model switches.** On Linux with an RTX 3090, a Samsung 970 EVO (PCIe 3.0) and CUDA 13.4,
+`serve --models-max 1` switched between two Qwen4-35B-A3B artifacts of 20.2 and 19.0 GiB.
+Each switch measured a four-token request to the unloaded model after evicting both files
+from the page cache. Each row covers eight switches in two passes in opposite orders.
+Greedy output matched for three 96-token prompts per model. The two changes were measured
+separately.
+
+| Configuration | Median | Range |
+|---|---:|---:|
+| Four 64 MiB buffers, four reads, separate parses | 42.28 s | 41.28–43.34 s |
+| Shared directory only | 37.62 s | 36.78–38.60 s |
+| Four 8 MiB buffers and two reads only | 15.88 s | 15.64–16.10 s |
+
+**Direct reads.** Two Linux hosts with an RTX 3090 at 300 W and CUDA 12.8 loaded one
+contiguous 2 GiB BF16 tensor into each destination. Each pair of configurations used
+the same file and build settings, with eight host workers and shared directories.
+Times cover materialization through device synchronization, with four runs per configuration
+in ABBA then BAAB order. Every byte matched the input. Values are medians and ranges in ms.
+
+| Drive and destination | 64 MiB, four reads | 8 MiB, two reads |
+|---|---:|---:|
+| Samsung 990 PRO, GPU | 411 (410–415) | 325 (324–325) |
+| Samsung 990 PRO, pinned RAM | 569 (565–571) | 568 (566–572) |
+| Fanxiang S501Q, GPU | 1,249 (1,192–1,252) | 1,000 (999–1,047) |
+| Fanxiang S501Q, pinned RAM | 1,234 (1,230–1,240) | 1,238 (1,225–1,266) |
+
+Two host workers reduced the 970 EVO switch to 14.68 s (14.78 s including five switches
+under CPU contention), but increased median pinned RAM load time by 14.2% on the 990 PRO
+and 28.6% on the S501Q in separate paired tests.
+
+**Read-ahead.** With 64 MiB buffers on a Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
 35.8 GiB for Qwen4-35B-A3B Q8_0 with an external IQ4_NL table. With sequential
 reads, the weight phase took 8.1–9.3 s. With read-ahead it took 5.8–6.1 s.
 Time from launch to server readiness averaged 15.64 → 12.88 s over four pairs
 in opposite orders (ABBA then BAAB, 10.2–20.3% less time per pair). The first two
-pairs used a prototype. The other two used the current loader (15.45 → 13.07 s).
+pairs used a prototype. The other two used four 64 MiB buffers (15.45 → 13.07 s).
 
 All 72 paired greedy responses matched with two MTP drafts, INT8 KV and one
 client. Device memory after each run was 38,742 MiB. Output rates including
