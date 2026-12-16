@@ -31,7 +31,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
-#include <memory>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <span>
@@ -1142,7 +1142,12 @@ int q8_projection_rows() {
     namespace g            = ops::gguf;
     constexpr int patterns = 7;
     int failures           = 0;
-    for (const auto& shape : g::kQ8Projections) {
+    std::vector<g::ProjectionShape> shapes(std::begin(g::kQ8Projections),
+                                           std::end(g::kQ8Projections));
+    // Include the remaining K loops of the format-wide calibration, outside the shape table.
+    shapes.push_back({1792, 5120, {}});
+    shapes.push_back({5120, 8192, {}});
+    for (const auto& shape : shapes) {
         const int rows = shape.rows, k = shape.k, blocks = k / 32;
         const std::int64_t row_bytes = std::int64_t(blocks) * 34;
         std::vector<std::uint8_t> weights(row_bytes * rows);
@@ -1170,7 +1175,7 @@ int q8_projection_rows() {
         }
         DeviceBuffer weight(weights.size());
         weight.copy_from_host(weights.data(), weights.size());
-        for (const int width : {3, 8}) {
+        for (int width = 1; width <= 8; ++width) {
             std::vector<std::uint8_t> activation(g::vector_activation_bytes(k, width));
             const auto offset = g::vector_activation_scales_offset(k, width);
             std::vector<double> reference(width * patterns);
@@ -1194,8 +1199,9 @@ int q8_projection_rows() {
             DeviceBuffer input(activation.size()),
                 output(std::size_t(rows) * width * sizeof(float));
             input.copy_from_host(activation.data(), activation.size());
-            for (const char* route : {"static_k", "aligned_r2", "aligned_r4"}) {
-                ops::DeviceRouteForce force(std::string(shape.key), route);
+            const auto verify = [&](std::string_view key, const char* route) {
+                const ops::DeviceRouteForce force(std::string(key), route);
+                output.fill(0xff);
                 g::vector_product(g::GgmlType::Q8_0, weight.p, row_bytes, rows, k, input.p, width,
                                   {.f32 = static_cast<float*>(output.p), .column_stride = rows},
                                   nullptr);
@@ -1203,11 +1209,18 @@ int q8_projection_rows() {
                 output.copy_to_host(actual.data(), actual.size() * sizeof(float));
                 for (int i = 0; i < rows * width; ++i) {
                     if (actual[i] != reference[(i / rows) * patterns + (i % rows) % patterns]) {
-                        std::cerr << "FAIL " << shape.key << " T=" << width << " " << route
-                                  << " output " << i << '\n';
+                        std::cerr << "FAIL " << key << " " << route << " " << rows << "x" << k
+                                  << " T=" << width << " output " << i << '\n';
                         ++failures;
                         break;
                     }
+                }
+            };
+            // A forced shape route takes precedence over both one-warp schedules.
+            for (const char* route : {"w1", "aligned_w1"}) { verify("gguf_vector/q8_0", route); }
+            if (!shape.key.empty() && (width == 3 || width == 8)) {
+                for (const char* route : {"static_k", "aligned_r2", "aligned_r4"}) {
+                    verify(shape.key, route);
                 }
             }
         }
@@ -1316,12 +1329,7 @@ int main() {
             }
         }
         failures += q8_vector_warps();
-        const auto previous                 = ops::installed_device_route_profile();
-        auto profile                        = std::make_shared<ops::DeviceRouteProfile>();
-        profile->routes["gguf_vector/q8_0"] = {{8, "aligned_w1"}};
-        ops::install_device_route_profile(profile);
         failures += q8_projection_rows();
-        ops::install_device_route_profile(previous);
         for (const auto& c : cases()) {
             if (c.qtype != QType::GGUF_Q5_K) { continue; }
             ops::DeviceRouteForce force("gguf_projection/q5_k/12288x2048", "static_k");
