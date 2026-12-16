@@ -13,9 +13,28 @@ Options on the command line override the file's: another window, port or draft c
 artifact path, or `--spec none` without drafts.
 
 ```bash
-ninfer-serve --config configs/bonsai2-27b-dflash2.ini --max-context 131072 --port 9000
-ninfer-serve /data/bonsai.ninfer --config configs/bonsai2-27b-dflash2.ini
+ninfer-serve --config configs/bonsai2.5-27b-mtp.ini --max-context 131072 --port 9000
+ninfer-serve /data/Ternary-Bonsai-2.5-27B-PQ2_0-ninfer-v3.ninfer --config configs/bonsai2.5-27b-mtp.ini
 ```
+
+## Where to keep MoE experts
+
+On a smaller GPU, move the routed experts to system RAM or disk. Leave room on the GPU for the
+other weights, the context, temporary buffers and the expert cache. A shorter context frees GPU
+memory. Choose one [placement](cli.md#common-options) for each launch.
+
+| Option | Where the routed experts stay | When to use it |
+|---|---|---|
+| `--expert-residency device` | GPU | All weights and the working memory fit on the card. |
+| `--expert-residency host` | Pinned system RAM | The card is small and the host has RAM to spare. |
+| `--expert-residency disk` | Model file | RAM is limited. Reading uncached experts can slow generation. |
+
+These options apply to [Qwen4-35B-A3B](#qwen4-35b-a3b), [Flash-Next](qwen3-8-flash-next.md#run),
+[Edge0](edge0.md#run), [Gemma 4 26B-A4B](gemma4.md#expert-residency), [Flint](flint.md#expert-residency),
+[Inkling 2 Mini](inkling2.md#expert-residency), [Hy4-Flash](hy4-flash.md#serving-and-placements)
+and [native Qwen MoE](maintainer/qwen3_5-model.md#routed-expert-residency).
+For [DeepSeek-V4.1-Flash](#deepseek-v41-flash), use the host or disk recipe on one card.
+Dense models such as Ternary Bonsai 2.5 and Gemma 4 31B have no routed experts.
 
 ## Container or build
 
@@ -25,7 +44,7 @@ makes a file's `models/` paths reach the mounted `/models`:
 ```bash
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve --config /opt/ninfer/configs/bonsai2-27b-dflash2.ini
+  ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve --config /opt/ninfer/configs/bonsai2.5-27b-mtp.ini
 ```
 
 A build listens on 127.0.0.1:8080 unless `--host` and `--port` (or `host` and `port` in a file) say
@@ -43,13 +62,13 @@ is `true`):
 | `--kv-dtype` | KV-cache storage: ten formats from `bf16` to `rk2v4-e8` and the lossless `bf16p`; `rk8v4` is the all-round choice, `rk4v4` the longest windows ([context and memory](cli.md#context-and-memory)) |
 | `--gdn-state-fp16` | keep the Gated DeltaNet recurrent state in FP16 |
 | `--rope-yarn` | past the native window, YaRN instead of plain RoPE |
-| `--spec`, `--draft-tokens`, `--draft-model` | the speculative backend (`mtp`, `dflash`, `dflash2`, `dspine` with its drafter artifact) and the drafts of a round (1 to 15; 1 to 7 for Gemma 4, whose 31B also takes `dflash` and `dspark` from an artifact carrying that drafter) |
+| `--spec`, `--draft-tokens`, `--draft-model` | Drafting method, number of proposals per round and companion artifact for DMTP or DSpine. See [the options for each drafter](cli.md#common-options) for supported widths. |
 | `--adaptive-mtp` | pick each round's width from the drafts' measured survival: MTP, and on Qwen3.5-core models DFlash, DFlash2 and DSpine (`--draft-tokens` or half) |
 | `--vision`, `--vision-residency`, `--vision-max-merged` | image and video input, where the tower lives (by default on the GPU, in host memory with host or disk experts or where the context needs its device memory), and the merged-token budget of one item |
-| `--max-concurrency` | requests admitted at once, 1 to 8 |
-| `--devices` | one pipeline stage per listed GPU (Linux) |
-| `--expert-residency`, `--expert-cache-mib` | native Qwen MoE, Gemma 4, Qwen3.8-Flash-Next, Flint, DeepSeek-V4.1-Flash and Inkling 2: where the routed experts live and their persistent device cache budget ([expert residency](cli.md#common-options)) |
-| `--ngram-table`, `--ngram-residency` | Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash: the n-gram (Engram) table's file ([which table to use](qwen3-8-flash-next.md#which-table-to-use)) and where its rows live |
+| `--max-concurrency` | Up to 64 active requests with `--spec none` or `--spec mtp`, up to 8 with a block drafter. See [server options](serving.md#server-options) for `auto` and limits on drafting. |
+| `--devices` | Two to eight CUDA devices for [pipeline stages](maintainer/pipeline-stages.md) on Linux or Windows, or for [tensor parallelism](maintainer/pipeline-stages.md#tensor-parallelism) with `--tensor-parallel`. Check the model guide for support. |
+| `--expert-residency`, `--expert-cache-mib` | [Where to keep MoE experts](#where-to-keep-moe-experts) and how much GPU memory to use for their cache |
+| `--ngram-table`, `--ngram-residency` | Table file and row storage. Match the table to [Flash-Next](qwen3-8-flash-next.md#which-table-to-use), [Qwen4-35B-A3B](qwen4-35b-a3b.md#the-n-gram-tables), [Edge0](edge0.md), [DeepSeek-V4.1-Flash](deepseek-v41.md#the-engram-table) or [Hy4-Flash](hy4-flash.md#serving-and-placements). |
 | `--disk-kv-path`, `--disk-kv-gib`, `--disk-kv-restore` | the disk tier of the context cache |
 
 ## Ternary Bonsai 2 27B
@@ -88,8 +107,19 @@ PQ2_0 with MTP, and the largest context a 24 GB card holds with PTQ1_0.
 # The fastest single stream: PQ2_0 with MTP and three drafts over 262,144 tokens of rk8v4.
 ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 
-# The largest context a 24 GB card holds: PTQ1_0, 1,019,904 tokens of rk4v4 with --rope-yarn.
+# Long context on 24 GB. PTQ1_0 uses rk4v4 and YaRN for 1,019,904 tokens.
 ninfer-serve --config configs/bonsai2.5-27b-max-context.ini
+```
+
+On a [16 GB Tesla V100](performance/bonsai-2-5-2026-11.md#older-cards), use 32,768 tokens
+with `rk8v4`. For one chat, start with PTQ1_0 without drafting.
+
+```bash
+ninfer-serve models/Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer \
+  --max-context 32768 --kv-capacity 32768 --kv-dtype rk8v4 --gdn-state-fp16 --spec none
+
+# If you have PQ2_0, keep MTP and shorten the context.
+ninfer-serve --config configs/bonsai2.5-27b-mtp.ini --max-context 32768 --kv-capacity 32768
 ```
 
 - **Which artifact.** PTQ1_0 decodes one request faster without a drafter on every measured card
@@ -204,37 +234,59 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 
 ## Qwen4-35B-A3B
 
-Every expert on one 24 GB GPU, or in pinned host memory.
+The [IQ3_XXS Uncensored](qwen4-35b-a3b.md#gsq-rco-iq3_xxs-uncensored) artifact uses
+ISTA-DASLab’s GSQ-RCO quantization. It is the only IQ3_XXS variant in the catalog.
+From the repository root, [download](maintainer/launcher-profiles.md) the model and its
+recommended BF16 table. Choose **one** launch command.
 
 ```bash
-hf download WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all \
-  Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer --local-dir models
-hf download WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all \
-  Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer --local-dir models
+model=qwen4-35b-a3b-iq3_xxs-uncensored
+./scripts/download-model.sh "$model"
 
-# Every expert on one 24 GB GPU: 262,144 tokens of INT8 KV, the sparse-attention KV that does not
-# fit streaming from pinned host memory; one request at a time drafts with the MTP block.
-ninfer-serve --config configs/qwen4-35b-a3b.ini
+# Keep all experts on a 24 GB GPU. The server can stream part of the KV cache from RAM.
+./scripts/run.sh "$model"
 
-# One 24 GB GPU, Q8_0: the experts in pinned host memory, the most used of them cached on the GPU.
-hf download WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-all \
-  Qwen4-35B-A3B-Q8_0-ninfer-v3.ninfer --local-dir models
-ninfer-serve --config configs/qwen4-35b-a3b-host.ini
+# Smaller GPU with room for the experts in system RAM.
+./scripts/run.sh "$model" -- --expert-residency host --expert-cache-mib 512 \
+  --max-context 8192 --max-concurrency 1 --spec none
+
+# Smaller GPU with limited system RAM. Read the experts from the model file.
+./scripts/run.sh "$model" -- --expert-residency disk --expert-cache-mib 512 \
+  --max-context 8192 --max-concurrency 1 --spec none
 ```
 
-- **Other releases.** The other conversions take the same files with their own artifact on the
-  command line (`ninfer-serve models/<file>.ninfer --config ...`) and the same table: the first for
-  UD-IQ1_S, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_XXS Uncensored, IQ3_S and Q3_K, and for the NVFP4 builds
-  on a 32 GB RTX 50 series card; the second for UD-Q4_K_M.
-  [Published artifacts](qwen4-35b-a3b.md#published-artifacts) lists them, and the
-  [measurements](qwen4-35b-a3b.md#long-contexts-with-device-experts) show an RTX 3090 decoding
-  UD-IQ4_XS at 135.9 tok/s without drafts and 179.6 with MTP after a 261,666-token prompt.
+**8 GB is an estimate** for the last two commands. Both use INT8 KV for one text request
+and read the BF16 table from disk. A desktop or another GPU process reduces the available memory.
+
+- The [published layer formats](qwen4-35b-a3b.md#published-artifacts) and
+  [block sizes](../src/core/qtype.h) give 11,548 MiB (11.28 GiB) for the routed experts.
+  The host needs that much free RAM to pin all of them. Disk mode reads them as needed.
+- The [RTX 3090 check](qwen4-35b-a3b.md#gsq-rco-iq3_xxs-uncensored) measured 14.1 GiB of
+  device weights without drafts. Offloading leaves about 2.8 GiB of weights on the GPU.
+  With a 512 MiB expert cache, a 7,800 MiB budget leaves about 4.3 GiB for context, buffers
+  and runtime allocations.
+- The [7,800 MiB runs](qwen3-8-flash-next.md#experts-in-unused-context-memory) used UD-IQ4_XS
+  with host and disk experts on larger cards with limited free memory. The
+  [12 GB RTX 5070 run](performance/field-reports.md#rtx-5070-qwen4-35b-a3b-with-host-experts)
+  used IQ3_S. Neither run tested IQ3_XXS on an 8 GB card.
+
+For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
+
+```bash
+./scripts/download-model.sh qwen4-35b-a3b-q8_0
+./scripts/run.sh qwen4-35b-a3b-q8_0
+```
+
+- **Other releases.** To use `ninfer-serve` directly, pass the model path before
+  `--config configs/qwen4-35b-a3b.ini`. The path overrides the file’s UD-IQ4_XS model.
+  The same configuration works for UD-IQ1_S, QUASAR IQ2_S, GSQ-RCO IQ2_S, IQ3_S,
+  IQ3_XXS Uncensored and Q3_K, and for NVFP4 on a 32 GB RTX 50 series card.
+  Use `configs/qwen4-35b-a3b-host.ini` for UD-Q4_K_M or Q8_0.
 - **Memory.** Host experts pin 34 GB of RAM for Q8_0. The GPU expert cache takes what is free after
   startup, or `--expert-cache-mib`.
-- **The n-gram table.** These files name the BF16 table (41.0 GB); the Q8_0 (21.8 GB) and IQ4_NL
-  (11.5 GB) tables of the same repository fit the same models
-  ([the n-gram tables](qwen4-35b-a3b.md#the-n-gram-tables)). The rows are read from the file unless
-  `--ngram-residency ram` loads them.
+- **The n-gram table.** Use BF16 (41.0 GB). If disk space is short, use Q8_0 (21.8 GB).
+  Avoid IQ4_NL with GSQ-RCO models. The server reads [table rows](qwen4-35b-a3b.md#the-n-gram-tables)
+  from the file unless `--ngram-residency ram` loads them.
 - **The launchers.** `run.sh <key>` and `run.bat <key>` start these files with the model and table
   that `download-model.sh <key>` and `download-model.bat <key>` fetch: `--list` shows the keys.
 
@@ -473,7 +525,9 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s-12gb.ini
 - **Qwen3.8-Flash-Next** runs on 8 and 12 GB with `configs/qwen3.8-flash-next-host.ini` or
   `qwen3.8-flash-next-disk.ini` (32,768 tokens of context, no other change). It keeps 2.83 GiB of dense weights on
   the GPU and fills the rest of the card with an expert cache.
-- **Gemma 4** needs 16 GB: its 13.4 GiB of weights do not fit 12 GB.
+- **Qwen4-35B-A3B** can [move experts to RAM or disk](#qwen4-35b-a3b).
+- **Gemma 4 26B-A4B** runs on 12 GB with [experts in RAM or on disk](gemma4.md#expert-residency).
+  The 16 GB recipe keeps all experts on the GPU.
 - **Output heads.** `--lm-head-q4` and `--embedding-q4` do not apply to Ternary Bonsai 2, whose
   head is not stored as row-split Q8_G32.
 

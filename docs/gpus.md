@@ -10,7 +10,7 @@ A build targets one architecture (`CMAKE_CUDA_ARCHITECTURES`), or several for a 
 cards of different architectures ([several architectures](build-linux.md#cards-of-several-architectures-in-one-pipeline));
 configure refuses any other target.
 The Docker pipeline packages two multiarch images: `cuda12.9` contains `60;61;70;75;80;86;89`, and
-`cuda13.4` contains `75;80;86;89;120a`. Each uses one executable for all included architectures,
+`cuda13.4` contains `75;80;86;89;120a`. Each uses one shared backend for all included architectures,
 including a pipeline across different GPU families. See [Docker](../README.md#docker) for tags
 and verification status.
 
@@ -45,21 +45,24 @@ and verification status.
 
 ## What fits by memory
 
-Measured, one request; context in tokens is the largest `--max-context` the server starts with
-(details on the [performance](performance.md#largest-context) page).
+These examples show what ran on particular cards. For MoE models, a smaller card can
+[keep experts in RAM or on disk](recipes.md#where-to-keep-moe-experts).
+Context figures give the largest `--max-context` at startup for one request in the
+[measurements](performance.md#largest-context).
 
 | GPU memory | Runs | Measured on |
 |---|---|---|
 | 8 GB | Ternary Bonsai 2 27B (24,576 tokens with `rk4v4`, no MTP); Qwen3.8-Flash-Next and Inkling 2 Mini with their experts in host memory or on disk | RTX 3060 Ti; for Inkling 2 Mini the RTX 5060 and the RTX 3070 Ti ([field report](performance/field-reports.md#rtx-3070-ti-windows-11)) |
 | 11 GB | Ternary Bonsai 2 27B (196,608 tokens with `rk4v4`; 139,264 with MTP) | RTX 2080 Ti |
-| 12 GB | Ternary Bonsai 2 27B (266,240 tokens); Qwen3.8-27B GSQ-RCO IQ3_S (8,192 tokens, no MTP); Inkling 2 Mini with its experts in host memory | RTX 3060; for Inkling 2 Mini also the RTX 5070 |
+| 12 GB | Ternary Bonsai 2 27B (266,240 tokens); Qwen3.8-27B GSQ-RCO IQ3_S (8,192 tokens, no MTP); Inkling 2 Mini and Qwen4-35B-A3B with experts in host memory | RTX 3060 and RTX 5070 for Inkling 2 Mini; for Qwen4, [RTX 3060 with UD-IQ4_XS](performance/field-reports.md#rtx-3060-qwen4-35b-a3b-under-windows) and [RTX 5070 with GSQ-RCO IQ3_S](performance/field-reports.md#rtx-5070-qwen4-35b-a3b-with-host-experts); RTX 3060 for the other models |
 | 16 GB | Gemma 4 26B-A4B Q4_0 (61,440 tokens); Qwen3.8-27B IQ3_S (241,664 tokens; 122,880 with `rk4v4-e8` and 98,304 with MTP on a card that also drives a desktop); the official Qwen3.8-27B with `--embedding-q4 --lm-head-q4`; DeepSeek-V4.1-Flash with its experts in host memory or on disk ([16 GB](deepseek-v41.md#16-gb)); Inkling 2 Mini with its experts in host memory | Tesla V100-SXM2-16GB, RTX 5070 Ti ([field report](performance/field-reports.md#rtx-5070-ti-windows-11)), RTX 5080 ([field report](performance/field-reports.md#rtx-5080-wsl2)); for DeepSeek-V4.1-Flash an RTX 4090 and a Tesla V100-SXM2-32GB held to 16 GB free; for Inkling 2 Mini the RTX 5080, RTX 5060 Ti, RTX 4080 Super, RTX 4060 Ti and RTX A4000 |
 | 24 GB | Ternary Bonsai 2.5 27B PTQ1_0 (1,032,192 tokens with `rk4v4`); Gemma 4 31B Q4_0 (101,376 tokens; 87,040 with MTP); the official Qwen3.8-27B (20 GiB) and its MXFP8 tune (17 GiB); Qwen3.6-35B-A3B `groupwise-int` (19.6 GiB of weights) on an RTX 3090, over two cards on the TITAN RTX; Flash-Next with every expert on the GPU over two cards; DeepSeek-V4.1-Flash (6.0 GiB of dense weights) with its 106.7 GiB of experts (61.5 GiB in the Coder build) in host memory or on disk | RTX 3090, RTX 4090, TITAN RTX |
 | 32 GB | Qwen3.6-35B-A3B NVFP4 (Blackwell only) | RTX 5090 |
 | 48 GB | Flash-Next Q2_0 with every expert on one card | L40S, RTX PRO 6000 |
 
-Gemma 4 26B-A4B does not fit 12 GB, the 31B does not fit 16 GB, and IQ3_S does not fit 11 GB: their
-weights alone are larger.
+On 12 GB, [Gemma 4 26B-A4B](gemma4.md#expert-residency) runs with experts in RAM or on disk.
+Keeping all its weights on the GPU takes more than 12 GB. The dense Gemma 4 31B weights exceed
+16 GB, and Qwen3.8-27B IQ3_S exceeds 11 GB.
 
 ## GeForce memory clocks
 
@@ -200,7 +203,7 @@ The [FP8 A8 measurements](performance/rtx-4090-fp8-a8-2026-11.md) use a modified
 | ⬜ | Tesla T4 | 16 GB | Data center | ✓ | no model; the grouped BF16 GEMV of #602 ([field report](performance/field-reports.md#tesla-t4-grouped-bf16-gemv)) |
 | ✅ | Tesla T10 | 16 GB | Data center | | Inkling 2 Mini over two cards without peer access ([field report](performance/field-reports.md#tesla-t10-two-cards)) |
 
-### Volta (7.0, build `70` with CUDA 12.8 or 12.9, built from source)
+### Volta (7.0, build `70` with CUDA 12.8 or 12.9)
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
