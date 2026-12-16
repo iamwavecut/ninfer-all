@@ -8,15 +8,11 @@ rem   download-model.bat <key>     the artifact and what it needs (a model's n-g
 rem                                adapter's base model)
 rem   download-model.bat --list    every key
 rem
-rem The keys, their pins and what each needs are in model-catalog.txt beside this file: every model
-rem of the README's Supported Models and the official upstream artifacts. qwen38-27b is the
-rem recommended 27B and the one every benchmark in this repository and
-rem docs\config-calculator.html's "27b" rows are measured against: the official v3 artifact with the
-rem DFlash2 bundle, carrying the MTP weights too, so one file serves both --spec mtp and
-rem --spec dflash2. qwen36-27b is a different model family from it, which is why having qwen38-27b
-rem does not satisfy the four Qwen3.6-27B real-model tests. To repin, edit the catalog line (its
-rem header says where the size and sha256 come from); a changed pin makes the staging hazard below
-rem live rather than hypothetical.
+rem The file model-catalog.txt lists the pinned revisions, sizes, digests and dependencies.
+rem See https://iamwavecut.github.io/ninfer-all/docs/models.html
+rem The qwen38-27b file includes MTP and DFlash2. It also supplies the reference 27B weights
+rem for the calculator at https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html
+rem Tests that require qwen36-27b need that exact artifact.
 rem
 rem Run with no argument (for instance by double-clicking it) it lists the keys and asks for one; an
 rem unknown key prints the usage and exits 2.
@@ -177,7 +173,7 @@ where /q aria2c
 if not errorlevel 1 (
   rem 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
   rem downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
-  rem stalled at 11 of 21 GiB) single-stream curl -- see scripts\multi-gpu-testing\README.md. -c
+  rem stalled at 11 of 21 GiB) single-stream curl -- see https://iamwavecut.github.io/ninfer-all/scripts/multi-gpu-testing/. -c
   rem resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
   aria2c -x16 -s16 -c --file-allocation=none -d "!MODEL_DIR!" -o "!PART_NAME!" "!URL!"
 ) else (

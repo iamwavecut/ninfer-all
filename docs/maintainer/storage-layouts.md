@@ -2,8 +2,8 @@
 
 This reference records the persistent tensor layouts and resource encoding used by current
 `.ninfer` artifacts, including alignment, byte order, padding, encoded-size rules, and logical
-decode. Numeric semantics come from [`tensor-formats.md`](tensor-formats.md); framing and object
-ranges come from [`artifact-container.md`](artifact-container.md).
+decode. Numeric semantics come from [`tensor-formats.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html); framing and object
+ranges come from [`artifact-container.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html).
 
 ## 1. Registered identities
 
@@ -341,7 +341,7 @@ at code-plane offset `n * K + k`. Zero bytes fill the interval from `code_plane_
 The scale plane contains one little-endian BF16 word per logical row in increasing `n` order. Scale
 word `n` begins at `scale_plane_offset + 2 * n`. The layout neither converts the BF16 multiplier nor
 combines it with its E4M3FN row. Code and scale validity and represented-weight reconstruction are
-defined by `fp8_e4m3fn_row_bf16` in [`tensor-formats.md`](tensor-formats.md).
+defined by `fp8_e4m3fn_row_bf16` in [`tensor-formats.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html).
 
 A logical row view consists of its `K` consecutive code bytes and its one BF16 scale word; those two
 spans are not one assumed-contiguous payload range. A standalone consecutive slice or row gather is
@@ -390,7 +390,7 @@ row_bytes     = (K / G) * (3 * G / 2 + 16)
 payload_bytes = N * row_bytes
 ```
 
-[`bf16_c12_*`](tensor-formats.md#37-coded-bf16) defines what the codes, the base and the exceptions
+[`bf16_c12_*`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#37-coded-bf16) defines what the codes, the base and the exceptions
 mean. A row, a consecutive slice or a row gather is a copy of whole `row_bytes` spans.
 
 ## 8. `raw_bytes_v1`

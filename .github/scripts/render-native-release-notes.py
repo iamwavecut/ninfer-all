@@ -46,7 +46,7 @@ def load_packages(dist, revision, remote_assets=None):
 
 
 def render_notes(repository, revision, packages, tag):
-    source = f'https://github.com/{repository}/blob/{revision}'
+    guides = 'https://iamwavecut.github.io/ninfer-all/docs'
     base = f'https://github.com/{repository}/releases/download/{tag}'
 
     def link(filename):
@@ -54,6 +54,7 @@ def render_notes(repository, revision, packages, tag):
 
     lines = [
         f'Native builds from [{revision}](https://github.com/{repository}/commit/{revision}).',
+        f'[Choose a model]({guides}/choose.html) · [Launch recipes]({guides}/recipes.html) · [Troubleshooting]({guides}/troubleshooting.html)',
         '', '## What to download', '',
         '- Choose **one package for your operating system**. Download every numbered part of that package and its SHA-256 manifest.',
         '- **Default choice: Dual CUDA for your operating system.** It includes both backends and selects CUDA 12 for Pascal/Volta or CUDA 13 for Blackwell. On overlapping GPU targets, it prefers CUDA 13 when the driver supports it. Use `--cuda-backend 12` or `--cuda-backend 13` to require a backend.',
@@ -88,8 +89,8 @@ def render_notes(repository, revision, packages, tag):
         lines += ['', '</details>', '']
     lines += [
         '## Requirements and package contents', '',
-        f'- **Windows x64:** install the Microsoft Visual C++ x64 runtime and a compatible NVIDIA driver. Runtime DLLs are included. [Windows instructions]({source}/docs/build-windows.md).',
-        f'- **Linux x64:** extract with GNU tar and zstd. Built on Debian 13 with glibc 2.41. Install the system packages listed in `packages/multi.txt` after extraction. Other distributions also need the recorded library SONAMEs; newer glibc alone is insufficient. [Linux instructions]({source}/docs/release-archive-linux.md).',
+        f'- **Windows x64:** install the Microsoft Visual C++ x64 runtime and a compatible NVIDIA driver. Runtime DLLs are included. [Windows instructions]({guides}/release-archive-windows.html).',
+        f'- **Linux x64:** extract with GNU tar and zstd. Built on Debian 13 with glibc 2.41. Install the system packages listed in `packages/multi.txt` after extraction. Other distributions also need the recorded library SONAMEs; newer glibc alone is insufficient. [Linux instructions]({guides}/release-archive-linux.html).',
         '- Each package includes six command launchers, its CUDA backend libraries, saved help, launch scripts, licences, `BUILD-INFO.json` and internal `SHA256SUMS.txt`. Keep `backends/` and `help/` beside the launchers.',
         '- Single-CUDA Linux packages include a Dockerfile that packages these binaries without compilation. The dual Linux package has no Dockerfile.',
         '', '| Backend | CUDA Toolkit used to build | GPU device images |',

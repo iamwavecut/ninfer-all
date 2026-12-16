@@ -149,7 +149,7 @@ and takes up to 1.6 ms more.
 `ninfer_dexter_kernels_test` compares each kernel with FP64, `ninfer_dexter_host_test` the layout,
 the cursor history and the JPEG reader with the release's values, `ninfer_dexter_protocol_test` the
 messages. `ninfer_dexter_real_test` runs an artifact on recorded steps against the release's PyTorch
-model in FP32, with the release's own BF16 run beside it ([variables](../tests/README.md)).
+model in FP32, with the release's own BF16 run beside it ([variables](https://iamwavecut.github.io/ninfer-all/tests/)).
 
 Distance from the release's model in FP32, beside the release's own BF16 run, the precision its
 server uses. The 51 steps are the release's three parity fixtures and 48 steps on 16 drawn screens,

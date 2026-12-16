@@ -176,6 +176,8 @@ class NativePublicationTest(unittest.TestCase):
         self.run_publish()
         notes = self.notes.read_text()
         self.assertIn('Windows x64', notes)
+        for platform in ('linux', 'windows'):
+            self.assertIn(f'https://iamwavecut.github.io/ninfer-all/docs/release-archive-{platform}.html', notes)
         self.assertIn('Debian 13 x64', notes)
         tag = Path(str(self.notes) + '.created').read_text()
         self.assertEqual(tag, '2026-10-23.1')

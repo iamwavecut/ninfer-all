@@ -1,8 +1,10 @@
-# NInfer for Windows — release archive
+# Windows package for NInfer-all
+
+[Download a release](https://github.com/iamwavecut/ninfer-all/releases/latest) · [Supported GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpus.html) · [Troubleshooting](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
 This is the README that ships **inside** the Windows release archive, with command executables at its root and CUDA libraries in backend subdirectories. If you are reading it in a checkout instead, the launchers and downloaders it names live
 under `scripts/`, and
-[docs/build-windows.md](https://github.com/iamwavecut/ninfer-all/blob/master/docs/build-windows.md)
+[Windows build guide](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html)
 is the fuller guide. Links here are absolute on purpose: the archive ships no `docs/` directory.
 
 Check `BUILD-INFO.json` for the version (the release tag), exact source commit, CUDA version and
@@ -88,7 +90,7 @@ For the Qwen3.6-35B-A3B MoE instead, which serves more lanes:
 .\run.bat qwen36-35b-a3b               # two lanes sharing 262,144 tokens, MTP3 + draft head, vision
 ```
 
-Every model of the README works the same way. `.\download-model.bat --list` prints the keys, a key
+Use the same steps for other [catalog entries](https://iamwavecut.github.io/ninfer-all/docs/models.html). `.\download-model.bat --list` prints the keys, a key
 brings what it needs (a model its n-gram table, an adapter its base model), and `run.bat` serves the
 model with its file in `configs\`. A second argument names another file there, for example
 `run.bat bonsai2-27b bonsai2-27b-8gb`; options after `--` go to the server:
@@ -118,7 +120,7 @@ API key blank.
 | `chat.bat` | `run.bat` that also opens the chat page in the browser |
 | `chat-models.txt` | what `setup-chat.ps1` offers for each GPU memory size |
 | `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter at a pinned revision, with its size, SHA-256 and launch configuration |
-| `configs\*.ini` | [launch configuration files](cli.md#launch-configuration-files) of the [launch recipes](recipes.md): `ninfer-serve.exe --config configs\<file>.ini` |
+| `configs\*.ini` | [launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files) of the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html): `ninfer-serve.exe --config configs\<file>.ini` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
 | `SHA256SUMS.txt` | checksums for the package files, including subdirectories |
@@ -169,10 +171,9 @@ rungs are listed in the `run.bat` header, measured on this card — for
 Drop vision last: in overlay residency it costs almost nothing resident.
 
 To size a profile before running it, open
-[docs/config-calculator.html](https://github.com/iamwavecut/ninfer-all/blob/master/docs/config-calculator.html)
-from the repository — one self-contained file, no network needed, every constant in it measured on
-an RTX 3090. It is not in this archive.
+[RTX 3090 calculator](https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html)
+in a browser. Save a copy for offline use. The measurements apply to the RTX 3090.
 
 ## Full documentation
 
-<https://github.com/iamwavecut/ninfer-all>
+[NInfer-all guides](https://iamwavecut.github.io/ninfer-all/docs/) · [Source repository](https://github.com/iamwavecut/ninfer-all)

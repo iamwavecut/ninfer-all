@@ -3,10 +3,12 @@ import { posix } from 'node:path'
 import { renderMermaidSVG } from 'beautiful-mermaid'
 import { slug } from 'github-slugger'
 import { defineConfig } from 'vitepress'
+import { sidebar } from './navigation.mjs'
 import { checkLinks } from '../check.mjs'
 
 const repository = 'https://github.com/iamwavecut/ninfer-all'
 const base = '/ninfer-all/'
+const published = 'https://iamwavecut.github.io' + base
 
 // Let VitePress handle page links, including its normal dead-link check.
 // Source files outside the book must exist in the checkout before we link to GitHub.
@@ -14,7 +16,15 @@ function repositoryLinks(md) {
   const render = md.renderer.rules.link_open
   md.renderer.rules.link_open = (tokens, index, options, env, self) => {
     const link = tokens[index]
-    const href = link.attrGet('href')
+    let href = link.attrGet('href')
+    // GitHub, release archives and copied Markdown open Pages. The site uses its own router.
+    if (href?.startsWith(published)) {
+      const url = new URL(href)
+      const route = '/' + url.pathname.slice(base.length)
+      href = (route === '/docs/config-calculator.html' ? route
+        : route.endsWith('/') ? route + 'index.md' : route.replace(/\.html$/, '.md')) + url.search + url.hash
+      link.attrSet('href', href)
+    }
     if (href && !/^(?:#|[a-z][\w+.-]*:|\/\/)/i.test(href)) {
       const url = new URL(href, `https://docs.local/${env.relativePath}`)
       const path = decodeURIComponent(url.pathname.slice(1))
@@ -56,11 +66,12 @@ function diagrams(md) {
 
 export default defineConfig({
   title: 'NInfer-all',
+  lang: 'en-US',
   description: 'Run language models on NVIDIA GPUs with NInfer-all.',
   base,
   buildEnd: checkLinks,
   transformPageData(page) {
-    if (page.relativePath === 'index.md') page.frontmatter.outline = 2
+    if (['index.md', 'changelog.md'].includes(page.relativePath)) page.frontmatter.outline = 2
   },
   srcDir: '.content',
   head: [['link', { rel: 'icon', href: base + 'logo.svg' }]],
@@ -77,35 +88,12 @@ export default defineConfig({
     outline: [2, 3],
     nav: [
       { text: 'Guides', link: '/docs/' },
+      { text: 'Models', link: '/docs/models' },
+      { text: 'API', link: '/docs/serving' },
       { text: 'Changelog', link: '/changelog' },
       { text: 'Sponsor', link: 'https://github.com/sponsors/iamwavecut' }
     ],
     socialLinks: [{ icon: 'github', link: repository }],
-    sidebar: [
-      { text: 'Get started', items: [
-        { text: 'Overview', link: '/' },
-        { text: 'Supported GPUs', link: '/docs/gpus' },
-        { text: 'Launch recipes', link: '/docs/recipes' },
-        { text: 'Linux', link: '/docs/build-linux' },
-        { text: 'Windows', link: '/docs/build-windows' }
-      ] },
-      { text: 'Run models', items: [
-        { text: 'Command line', link: '/docs/cli' },
-        { text: 'HTTP server', link: '/docs/serving' },
-        { text: 'Expert storage', link: '/docs/expert-disk-reads' },
-        { text: 'Weight conversion', link: '/docs/weight-conversion' },
-        { text: 'Model guides', link: '/docs/#user-guides' }
-      ] },
-      { text: 'Measurements', items: [
-        { text: 'Performance', link: '/docs/performance' },
-        { text: 'Benchmarks', link: '/bench/' },
-        { text: 'Perplexity', link: '/docs/perplexity' }
-      ] },
-      { text: 'Development', items: [
-        { text: 'All guides', link: '/docs/' },
-        { text: 'Maintainer references', link: '/docs/#maintainer-references' },
-        { text: 'Contributing', link: '/CONTRIBUTING' }
-      ] }
-    ]
+    sidebar
   }
 })

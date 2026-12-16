@@ -5,7 +5,7 @@ rem Serve a model and open its chat in the browser once the server answers.
 rem
 rem   chat.bat [model] [profile] [-- server options]      the arguments of run.bat
 rem
-rem The page is the WebUI built into ninfer-serve (docs\serving.md, WebUI). Closing this window stops
+rem The page is the WebUI built into ninfer-serve (https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#webui, WebUI). Closing this window stops
 rem the server. NINFER_HOST and NINFER_PORT move the server as they do for run.bat; a --host or
 rem --port among the server options moves it too, but this script does not read them and would open
 rem the page at the old address. NINFER_BROWSER names a program to open the page with instead of the
