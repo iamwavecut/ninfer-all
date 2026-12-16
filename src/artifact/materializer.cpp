@@ -205,9 +205,7 @@ std::vector<RepeatedRange> take_repeated_ranges(std::vector<CopyRange>& ranges) 
 // Host-kept objects are read in pieces of this size on this many threads: enough reads in flight
 // to keep an NVMe drive busy, and the copies out of staging keep pace on the same threads.
 constexpr std::uint64_t kHostPieceBytes = 16ULL << 20U;
-// Two threads, like the two device reads in flight above: more concurrent direct reads slowed
-// the 970 EVO (four in flight: 0.7 GiB/s).
-constexpr std::size_t kHostReadThreads  = 2;
+constexpr std::size_t kHostReadThreads  = 8;
 
 // An object's stored bytes and where the load keeps them on the host.
 struct HostReadTarget {
