@@ -659,8 +659,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog =
-        calibration::calibration_route_catalog_digest(ops::device_tier(device));
+    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
+        ops::device_tier(device), props.major * 10 + props.minor);
     std::optional<ops::DeviceRouteProfile> profile;
     if (!calibrate) {
         try {

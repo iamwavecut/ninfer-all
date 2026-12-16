@@ -25,6 +25,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/linear/common/route_table.h"
@@ -579,6 +580,115 @@ void calibrate_gguf_projection(ops::DeviceRouteProfile& profile, Timer& timer,
         {}};
     auto bands = sweep(family, timer, options);
     if (!bands.empty()) { profile.routes[key] = std::move(bands); }
+}
+
+// A format route has to work across shapes. Time the sum, but veto a schedule that
+// loses more than 3% on any individual projection in the interleaved recheck.
+void calibrate_q8_vector(ops::DeviceRouteProfile& profile, Timer& timer,
+                         const CalibrationOptions& options) {
+    namespace g           = ops::gguf;
+    const std::string key = "gguf_vector/q8_0";
+    if (!key.starts_with(options.only)) { return; }
+
+    struct Probe {
+        int rows, k;
+        DeviceBuffer activation;
+    };
+
+    // Q8_0 blocks are independent of row length. Reuse the largest projection's
+    // packed blocks for every shape, keeping only the activations separate.
+    constexpr int kVocab = 129280;
+    const auto weight    = gguf_vector_weight(QType::GGUF_Q8_0, kVocab, 4096);
+    std::vector<Probe> probes;
+    for (auto [rows, k] : {std::pair{1792, 5120},
+                           {4608, 5120},
+                           {5120, 8192},
+                           {14336, 5120},
+                           {12288, 2048},
+                           {kVocab, 4096}}) {
+        probes.push_back({rows, k, DeviceBuffer(g::vector_activation_bytes(k, 8))});
+    }
+    auto input = bf16_buffer(8192 * 8);
+    DeviceBuffer output(kVocab * 8 * sizeof(float));
+    auto& bands = profile.routes[key];
+    for (int t = 1; t <= 8; ++t) {
+        for (auto& p : probes) {
+            g::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p), p.k, t,
+                                          nullptr, p.activation.p, nullptr);
+        }
+        const auto run = [&](const Probe& p, cudaStream_t stream) {
+            g::vector_product(
+                g::GgmlType::Q8_0, weight.weight.qdata, p.k / 32 * 34, p.rows, p.k, p.activation.p,
+                t, {.f32 = static_cast<float*>(output.p), .column_stride = p.rows}, stream);
+        };
+        const auto measure = [&](const std::string& name, const auto& launch) {
+            const ops::DeviceRouteForce force(key, name);
+            return timer.median_us(launch);
+        };
+        const auto all = [&](cudaStream_t stream) {
+            for (const auto& p : probes) { run(p, stream); }
+        };
+        const double base = measure("", all);
+        std::string best;
+        double fastest = base;
+        for (const auto& candidate : calibration_candidates(key, ops::current_device_tier())) {
+            const double us = measure(candidate, all);
+            if (options.detail) {
+                char line[160];
+                std::snprintf(line, sizeof(line), "%s w=%d %s %.2f us (compiled %.2f us)",
+                              key.c_str(), t, candidate.c_str(), us, base);
+                report(options, line);
+            }
+            if (!std::isfinite(base) || !(us < base * (1.0 - options.margin) && us < fastest)) {
+                continue;
+            }
+            double compiled = 0, trial = 0;
+            bool valid = true;
+            for (const auto& p : probes) {
+                const auto single = [&](cudaStream_t stream) { run(p, stream); };
+                const auto result = [&](const std::string& name) {
+                    const ops::DeviceRouteForce force(key, name);
+                    single(nullptr);
+                    std::vector<float> values(t * p.rows);
+                    CUDA_CHECK(ninfer::copy_and_wait(values.data(), output.p,
+                                                     values.size() * sizeof(float),
+                                                     cudaMemcpyDeviceToHost));
+                    return values;
+                };
+                const auto reference = result("");
+                const auto actual    = result(candidate);
+                if (std::memcmp(reference.data(), actual.data(),
+                                reference.size() * sizeof(float)) != 0) {
+                    report(options, key + " " + candidate + " rejected on FP32 mismatch");
+                    valid = false;
+                    break;
+                }
+                const double a0 = measure("", single);
+                const double b0 = measure(candidate, single);
+                const double b1 = measure(candidate, single);
+                const double a1 = measure("", single);
+                if (!std::isfinite(a0 + a1 + b0 + b1) || b0 + b1 > (a0 + a1) * 1.03) {
+                    valid = false;
+                    break;
+                }
+                compiled += a0 + a1;
+                trial += b0 + b1;
+            }
+            if (valid && trial < compiled * (1.0 - options.margin / 2)) {
+                best    = candidate;
+                fastest = us;
+            }
+        }
+        char line[160];
+        std::snprintf(line, sizeof(line), "%s w=%d compiled %.2f us -> %s %.2f us", key.c_str(), t,
+                      base, best.empty() ? "compiled" : best.c_str(), fastest);
+        report(options, line);
+        if (!bands.empty() && bands.back().schedule == best) {
+            bands.back().last = t;
+        } else {
+            bands.push_back({t, best});
+        }
+    }
 }
 
 void calibrate_gguf_vector(ops::DeviceRouteProfile& profile, Timer& timer,
@@ -2563,6 +2673,10 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         for (const auto& shape : ops::gguf::kQ8Projections) {
             calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q8_0, shape.rows,
                                       shape.k);
+        }
+        if (ops::current_device_tier() != ops::DeviceTier::Blackwell &&
+            ops::detail::current_device_compute_capability(0) < 90) {
+            calibrate_q8_vector(profile, timer, options);
         }
         calibrate_gguf_vector(profile, timer, options);
         calibrate_gguf_moe_vector(profile, timer, options);

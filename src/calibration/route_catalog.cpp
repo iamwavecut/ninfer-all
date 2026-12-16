@@ -37,6 +37,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     for (const auto& shape : ops::gguf::kQ8Projections) {
         add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
     }
+    if (tier != ops::DeviceTier::Blackwell) { add("gguf_vector/q8_0", {"w1", "aligned_w1"}); }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
@@ -239,7 +240,7 @@ const std::vector<std::string>& calibration_candidates(std::string_view key, ops
 
 namespace {
 
-std::string catalog_digest(ops::DeviceTier tier) {
+std::string catalog_digest(ops::DeviceTier tier, std::string_view skip = {}) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     const auto feed    = [&](std::string_view text, char terminator) {
         for (const char c : text) {
@@ -250,6 +251,7 @@ std::string catalog_digest(ops::DeviceTier tier) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
+        if (entry.key == skip) { continue; }
         feed(entry.key, '\n');
         for (const std::string& candidate : entry.candidates) { feed(candidate, '\0'); }
     }
@@ -260,7 +262,13 @@ std::string catalog_digest(ops::DeviceTier tier) {
 
 } // namespace
 
-const std::string& calibration_route_catalog_digest(ops::DeviceTier tier) {
+const std::string& calibration_route_catalog_digest(ops::DeviceTier tier, int compute_capability) {
+    // A Blackwell card running Ampere code skips the Q8_0 probe too. Hash only
+    // what it measures, so switching builds does not invalidate its profile.
+    if (tier == ops::DeviceTier::Ampere && compute_capability >= 90) {
+        static const auto compatible = catalog_digest(ops::DeviceTier::Ampere, "gguf_vector/q8_0");
+        return compatible;
+    }
     static const std::array<std::string, 5> digests = {
         catalog_digest(ops::DeviceTier::Pascal), catalog_digest(ops::DeviceTier::Volta),
         catalog_digest(ops::DeviceTier::Turing), catalog_digest(ops::DeviceTier::Ampere),

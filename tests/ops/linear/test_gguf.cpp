@@ -14,6 +14,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/projection_shapes.h"
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <random>
 #include <span>
@@ -1063,6 +1065,76 @@ int run_mapped_table(const TypeCase& c, std::uint32_t seed, std::int32_t vocabul
     return failures;
 }
 
+int q8_vector_warps() {
+    namespace g        = ops::gguf;
+    constexpr auto key = "gguf_vector/q8_0";
+    for (const int k : {32, 96, 288, 1056, 2304}) {
+        const int stride = (k / 32) * 34;
+        std::vector<std::uint8_t> bytes(255 * stride + 2);
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = i % 34 == 3 ? 0x34 : static_cast<std::uint8_t>(i * 73 + i / 37);
+        }
+        DeviceBuffer weights(bytes.size());
+        weights.copy_from_host(bytes.data(), bytes.size());
+        std::vector<__nv_bfloat16> x(k * 8);
+        for (int i = 0; i < k * 8; ++i) { x[i] = __float2bfloat16((i % 59 - 29) * 0.125f); }
+        DeviceBuffer input(x.size() * 2), act(g::vector_activation_bytes(k, 8));
+        input.copy_from_host(x.data(), x.size() * 2);
+        for (int t = 1; t <= 8; ++t) {
+            g::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p), k, t, nullptr,
+                                          act.p, nullptr);
+            for (const int rows : {1, 3, 7, 17, 255}) {
+                const std::size_t size = rows * t * sizeof(float);
+                DeviceBuffer out(size);
+                std::vector<float> reference(rows * t), values(rows * t);
+                for (const char* name : {"", "w1", "aligned_w1"}) {
+                    const ops::DeviceRouteForce force(key, name);
+                    out.fill(*name ? 0xff : 0);
+                    const auto launch = [&](cudaStream_t stream) {
+                        g::vector_product(
+                            g::GgmlType::Q8_0, static_cast<const std::uint8_t*>(weights.p) + 2,
+                            stride, rows, k, act.p, t,
+                            {.f32 = static_cast<float*>(out.p), .column_stride = rows}, stream);
+                    };
+                    // Identical output alone cannot detect a forced route bypassing the CC gate.
+                    if (rows == 17 && k == 96) {
+                        cudaStream_t stream;
+                        cudaGraph_t graph;
+                        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+                        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                              "capture");
+                        launch(stream);
+                        check(cudaStreamEndCapture(stream, &graph), "end capture");
+                        cudaGraphNode_t node;
+                        std::size_t count = 1;
+                        check(cudaGraphGetNodes(graph, &node, &count), "vector node");
+                        cudaKernelNodeParams params{};
+                        check(cudaGraphKernelNodeGetParams(node, &params), "vector launch");
+                        check(cudaGraphDestroy(graph), "destroy graph");
+                        check(cudaStreamDestroy(stream), "destroy stream");
+                        const bool single =
+                            *name && ops::detail::current_device_compute_capability(0) < 90;
+                        if (params.blockDim.x != (single ? 32U : 128U)) {
+                            std::cerr << "FAIL " << key << " " << name << " T=" << t
+                                      << " block size " << params.blockDim.x << '\n';
+                            return 1;
+                        }
+                    }
+                    launch(nullptr);
+                    out.copy_to_host(values.data(), size);
+                    if (!*name) { reference = values; }
+                    if (std::memcmp(values.data(), reference.data(), size) != 0) {
+                        std::cerr << "FAIL " << key << " " << name << " " << rows << "x" << k
+                                  << " T=" << t << '\n';
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 // Exercise the actual Q8_0 row strides and K loops of the target and the drafter. Vary the
 // block scales and signed codes on both sides. Power-of-two scales keep these sums exact in
 // FP32; compute the independent references in FP64 for the seven distinct weight rows.
@@ -1243,7 +1315,13 @@ int main() {
                 }
             }
         }
+        failures += q8_vector_warps();
+        const auto previous                 = ops::installed_device_route_profile();
+        auto profile                        = std::make_shared<ops::DeviceRouteProfile>();
+        profile->routes["gguf_vector/q8_0"] = {{8, "aligned_w1"}};
+        ops::install_device_route_profile(profile);
         failures += q8_projection_rows();
+        ops::install_device_route_profile(previous);
         for (const auto& c : cases()) {
             if (c.qtype != QType::GGUF_Q5_K) { continue; }
             ops::DeviceRouteForce force("gguf_projection/q5_k/12288x2048", "static_k");
