@@ -658,8 +658,10 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   shared expert), adds the parts as integers and hands the sum to the block's combine: the
   exchange's round trip to the other ranks and their experts take place behind that work. The
   exchange is a pair of StageLinks
-  per peer (peer copies or mapped pinned host memory), legal eagerly and inside the decode graphs,
-  whose capture the peers' streams join.
+  per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
+  legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more
+  ranks on other cards than rank 0's read one pinned copy of the input (`share_expert_input`); the
+  replies keep their links.
 - **Numerics.** Each pair's contribution is computed and rounded exactly as on one device and integer
   addition commutes, so the sum does not depend on the split or the placement. Where one device
   also sums in this fixed point the result is one device's bit for bit: the decode and verification calls of up to
@@ -756,6 +758,24 @@ pair the exchange costs more decode time than the divided experts save:
   and 2.4% to 7.3%. Every configuration of a model wrote the same text, Inkling 2's reasoning
   included. `hot` pays where the split gives the first card fewer experts than its share of the
   work, so `contiguous` stays the default.
+- **One download of the input** (2026-12-16, CUDA 13.4.3 builds, greedy, an 8,712-token prompt, two
+  or three runs each; both hosts have two CPU sockets with two of the cards on each, and the
+  process ran on the first card's socket | on the other one). Prefill tok/s with a link per peer
+  and with one download for the three peers:
+
+  | Host | Model | A link per peer | One download |
+  |---|---|---:|---:|
+  | 4x RTX 3060, PCIe 3.0 x16, no peer access | Gemma 4 26B-A4B QAT | 2,240-2,250 \| 2,100-2,120 | 2,380-2,390 \| 2,180-2,190 |
+  | | Flint UD-Q4_K_XL | 2,020-2,030 \| 1,890-1,920 | 2,130-2,140 \| 1,960-1,980 |
+  | | Inkling 2 UD-IQ1_M | 1,260 \| 1,180-1,190 | 1,260-1,270 \| 1,190-1,200 |
+  | | DeepSeek-V4.1 Coder IQ2_XXS, host experts | 411 \| 398-399 | 411-412 \| 402-403 |
+  | 4x RTX A40, PCIe 4.0 x16, peer access | Gemma 4 26B-A4B QAT | 4,970 \| 4,640 | 5,300-5,310 \| 4,770-4,780 |
+  | | Inkling 2 UD-IQ1_M | 2,800 \| 2,630-2,660 | 2,840 \| 2,660 |
+
+  On three RTX 3060s Inkling 2 read the prompt at 1,360 | 1,280-1,290 tok/s both ways. The four
+  RTX 3060s decoded 256 tokens, two runs left to the kernel's choice of socket, at 110.8-111.1 tok/s
+  against 109.9-110.0 with Gemma 4, 100.5-100.9 against 99.9-100.3 with Flint, 96.4-96.5 against
+  95.8-95.9 with Inkling 2 and 28.9-29.4 against 28.7-29.5 with DeepSeek. Every answer was the same.
 
 What the transport costs was measured before this was built:
 

@@ -173,7 +173,8 @@ above.
 - `ninfer_multi_gpu_test`, three suites in one executable (ranks share device 0, the staged protocol
   forced): the stage link (byte integrity across sizes and ring reuse, a two-hop chain, payload
   halves through separate graphs, the slot-reuse dependency read off the graph, eager use of a slot
-  before and after a capture), the multi-rank KV pool and block-table copies against the single-rank
+  before and after a capture, and the expert exchange with a link per peer and with the shared
+  download), the multi-rank KV pool and block-table copies against the single-rank
   pool as the oracle in both plane orders, and the stage solver against a brute-force partition
   enumeration.
 - `ninfer_kv_capacity_test`: the per-device curve, including a device without KV and errors that
