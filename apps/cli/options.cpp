@@ -354,16 +354,10 @@ std::string usage_text(const char* argv0) {
            "                                a whole request\n"
            "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
            "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
-           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
-           "                                cards where their shape is registered; a load with\n"
-           "                                it set refuses a build without the sm_89 A8 unit\n"
-           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
-           "                                neither Blackwell nor sm_89\n"
-           "  --ada-fp8-fallback int8|a16  Qwen4Exp FP8 expert fallback when the FP8 A8\n"
-           "                                route is not live: a16 (default) runs the A16\n"
-           "                                expert route on the stored E4M3 codes -- exact\n"
-           "                                widening, FP32 row scale, slots stay FP8-sized;\n"
-           "                                int8 re-quantizes to Q8 group-32 (lossy, small slots)\n"
+           "  --ada-fp8                     allow FP8 A8 on Ada for Qwen3.5 and Qwen4Exp\n"
+           "                                (requires a build with sm_89). Qwen3.5 requires\n"
+           "                                Ada or Blackwell on every rank. Qwen4Exp uses\n"
+           "                                A16 on older ranks. Off by default.\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8): the\n"
            "                                stored E2M1 codes feed an s8 MMA mainloop, prefill\n"
            "                                and decode alike; the route band picks MMQ (own)\n"
@@ -665,15 +659,6 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
         } else if (product::switch_option(arg, "ada-fp8",
                                           [&](bool on) { options.ada_fp8 = on; })) {
-        } else if (arg == "--ada-fp8-fallback") {
-            const std::string mode = value(arg);
-            if (mode == "int8") {
-                options.ada_fp8_fallback = ninfer::AdaFp8Fallback::Int8;
-            } else if (mode == "a16") {
-                options.ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
-            } else {
-                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
-            }
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",

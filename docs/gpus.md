@@ -37,11 +37,9 @@ and verification status.
   their shared memory ([Pascal](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61),
   [Turing](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#turing-sm_75),
   [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)).
-- **Ada's FP8 A8 route.** An `89` build (but not an `86` build running on the same card, whose image
-  has no e4m3 tensor-core instructions) can compile and route the plain-E4M3 tensor-core A8 prefill route
-  for `FP8_E4M3FN_ROW_BF16` weights, behind the `NINFER_SM89_FP8` option (off by default;
-  `-DNINFER_SM89_FP8=ON` compiles the units) and the runtime flag `--ada-fp8`, which an sm_89 rank
-  needs to keep a stored A8 permission. Token widths below each shape's measured
+- **Ada's FP8 A8 route.** Every build that lists `89` includes the E4M3 tensor-core kernels.
+  Ada uses A16 activations by default. Set `--ada-fp8` to use stored A8 permissions.
+  An `86`-only build lacks the Ada instructions. Token widths below each shape's measured
   boundary still run the dequantizing A16 route, and the TMA A8 route stays `120a`-only.
 
 ## What fits by memory

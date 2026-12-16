@@ -514,13 +514,7 @@ Return full prefill tiles to their A16 routes, which is how the integer routes a
 
 **Default** off
 
-Allow stored A8 permissions for registered Qwen3.5-family FP8 projections and Qwen4-35B-A3B's routed FP8 experts on Ada. Requires `NINFER_SM89_FP8=ON` and an sm_89 or Blackwell GPU on each rank. Other shapes use A16 on Ada. See [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html) and [quality](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#ada-fp8-activations-sm_89).
-
-#### `--ada-fp8-fallback`
-
-`--ada-fp8-fallback a16|int8` · **Default** `a16`
-
-What Qwen4-35B-A3B's routed FP8 experts run where their A8 route is not live: no `--ada-fp8`, or a card without the route. `a16` widens the stored codes exactly and applies the row scale in FP32. `int8` requantizes each expert to groups of 32 and changes the output.
+Enable FP8 activations on Ada for eligible Qwen3.5 and Qwen4Exp projections and Qwen4-35B-A3B experts. The build must include `89`, as both native release variants do. Qwen3.5 requires Ada or Blackwell on every rank. Qwen4Exp uses A16 on older ranks. Blackwell keeps its native routes with either setting. See [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html) and [quality](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#ada-fp8-activations-sm_89).
 
 #### `--fp8-fuse-rmsnorm`
 

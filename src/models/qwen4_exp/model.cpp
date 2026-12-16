@@ -1566,7 +1566,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     // Host FP8 experts go through the stream on every card: its slots serve all layers, where the
     // native host banks' cache gives each layer the same number and admits one expert a call. The
-    // slots hold the stored codes or, under the int8 fallback, requantized misses.
+    // slots retain the stored E4M3 codes and BF16 scales on both A16 and A8 routes.
     const bool stream_fp8 = options.experts == ExpertResidency::Host && fp8_text_experts(reader);
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {
@@ -1868,7 +1868,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // fallback.
     if (options.ada_fp8 && !kFp8A8Sm89Built) {
         throw std::invalid_argument(
-            "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
+            "--ada-fp8 requires a build that includes CUDA architecture 89");
     }
     for (qwen3_5::loading::PendingWeight& weight : b.weights) {
         if (weight.rank >= options.ranks) {

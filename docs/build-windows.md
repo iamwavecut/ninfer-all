@@ -58,6 +58,10 @@ imports the compiler together with `INCLUDE` and `LIB`; adding only the compiler
 
 ## Build
 
+Both release variants include `89` for the Ada FP8 kernels. For a local RTX 40 series
+build, use `-Arch 89`. FP8 activations on Ada require
+[`--ada-fp8`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--ada-fp8) at run time.
+
 `scripts\build.ps1` imports the VS 2022 BuildTools environment itself, forces CUDA 12.8 and the
 Ninja generator, and builds into `build-ninja`:
 
