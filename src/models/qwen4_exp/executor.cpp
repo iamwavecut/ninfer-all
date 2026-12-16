@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/executor.h"
 #include "models/qwen4_exp/verification.h"
+#include "models/qwen4_exp/expert_budget.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
 
 #include "core/arena.h"
@@ -13,6 +14,7 @@
 #include "core/image_blocks.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
+#include "core/mapped_host_copy.h"
 #include "core/paged_kv_view.h"
 #include "core/pdl_scope.h"
 #include "core/paged_kv_storage.h"
@@ -1723,7 +1725,7 @@ struct Executor::Impl {
     };
 
     std::vector<SlotPool> slot_pools; // by rank; empty unless the experts are host resident
-    // With the automatic expert cache the pool buffers and a span's stack (span_stack, which
+    // With a device expert cache the pool buffers and a span's stack (span_stack, which
     // only run_span writes) are cache slots between prompts (ExpertCache::lend): a wide pass takes
     // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer. An
     // expert stream borrows the stack alone, from the last span to the next (ExpertStream::lend).
@@ -4040,7 +4042,7 @@ struct Executor::Impl {
 
     // ---- Context memory that grows -------------------------------------------------------------
 
-    // Beside GGUF host or disk experts with an automatic cache, the device memory of the positions
+    // Beside GGUF host or disk experts with a cache, the device memory of the positions
     // that no sequence has reached holds experts: the indexer's pooled keys, the KV the device
     // keeps whole and a streamed layer's staging copy lie in growable regions. Startup backs them
     // whole and plans everything beside them, so the cache's fixed slots and every buffer have the
@@ -4049,7 +4051,7 @@ struct Executor::Impl {
     // once they were reset (settle_reach).
     [[nodiscard]] bool context_grows() const {
         if (model.options().experts == ExpertResidency::Device || config.dense() ||
-            options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) {
+            options.expert_cache_bytes == 0) {
             return false;
         }
         const bool native = std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
@@ -4261,17 +4263,28 @@ struct Executor::Impl {
         }
     }
 
+    std::vector<ExpertBudget> cache_budgets;
+    std::uint64_t cache_grown = 0, cache_released = 0;
+
+    // The rank must be bound. Sample at allocation or a change of reach only.
+    ExpertMemoryRoom cache_room(std::size_t rank) const {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return {free, serialized_copy_queue()
+                          ? local_video_memory_bytes(device.rank(rank).props.luid)
+                          : std::nullopt};
+    }
+
     // Frees `bytes` of the bound rank's memory from the expert cache, a few granules at least when
     // asked for more than the device has (~0). Whether the cache gave any.
     bool make_room(std::size_t rank, std::uint64_t bytes) {
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t lacking = bytes == ~std::uint64_t{0} ? std::uint64_t(64) << 20
-                                      : bytes > free             ? bytes - free
-                                                                 : 0;
+        const std::uint64_t lacking =
+            bytes == ~std::uint64_t{0} ? std::uint64_t(64) << 20 : cache_room(rank).deficit(bytes);
         if (lacking == 0) { return true; }
         CUDA_CHECK(ninfer::wait_for_device());
-        return (cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking)) != 0;
+        const auto freed = cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking);
+        cache_released += freed;
+        return freed != 0;
     }
 
     // Before a pass over the positions below `end` of sequence `s`, between passes.
@@ -4402,14 +4415,18 @@ struct Executor::Impl {
                     kept->buffer.region().unmap(0, kept->buffer.region().bytes());
                 }
             }
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free <= growth_margin) { continue; }
-            if (cache) {
-                (void)cache->expand(r, free - growth_margin, !startup);
-            } else {
-                (void)stream->expand(r, free - growth_margin);
+            const auto mapped = cache ? cache->elastic_bytes(r) : stream->elastic_bytes(r);
+            const auto room   = cache_room(r);
+            const auto bytes  = cache_budgets[r].growth(room, growth_margin, mapped);
+            if (bytes != 0) {
+                if (cache) {
+                    cache_grown += cache->expand(r, bytes, !startup);
+                } else {
+                    cache_grown += stream->expand(r, bytes);
+                }
             }
+            // WDDM can change the budget or charge more than the mapped bytes.
+            if (!startup && room.local) { (void)make_room(r, growth_margin); }
         }
         // A device that kept its pages keeps more than `reached` says.
         for (std::size_t s = 0; s < sequences.size(); ++s) {
@@ -5411,32 +5428,21 @@ struct Executor::Impl {
             (residency == ExpertResidency::Host && options.expert_cache_bytes == 0)) {
             return;
         }
-        // What each rank lends: the request split evenly, or what is free less a margin for the
-        // allocations later startup makes (sampling, CUDA context growth).
+        // Reserve startup allocations and staging outside the slot ceiling. The
+        // final size is decided after graph capture, snapshots and warm-up.
         constexpr std::uint64_t kMargin = 1536ULL << 20;
-        std::vector<std::uint64_t> bytes(device.size(), 0);
+        const bool staged =
+            residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+        const auto limit = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache
+                               ? ExecutorOptions::kAutoExpertCache
+                               : options.expert_cache_bytes / device.size();
+        cache_budgets.assign(device.size(), ExpertBudget{limit});
+        std::vector<std::uint64_t> bytes(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
-            std::size_t free_bytes = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            const std::uint64_t available = free_bytes > kMargin ? free_bytes - kMargin : 0;
-            bytes[r] = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache
-                           ? available
-                           : std::min<std::uint64_t>(available,
-                                                     options.expert_cache_bytes / device.size());
-            cache_cut =
-                cache_cut || (options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache &&
-                              available < options.expert_cache_bytes / device.size());
+            bytes[r] =
+                cache_budgets[r].growth(cache_room(r), kMargin + (staged ? kStagingBytes : 0));
         }
-        // Disk experts keep their per-layer residency until staged experts can enter its slots.
-        const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
-        if (staged) {
-            for (auto& b : bytes) { b = b > kStagingBytes ? b - kStagingBytes : 0; }
-        }
-        // The automatic cache starts at half (the disk stream's pools at least at their widest
-        // call): grow_expert_cache completes it once the warm-up and the rest of startup have
-        // allocated what requests use, and can only add.
-        const bool grows = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache;
         if (residency == ExpertResidency::Disk) {
             if (options.expert_cache_bytes == 0) {
                 throw std::invalid_argument("disk-resident experts need a device expert cache");
@@ -5460,16 +5466,14 @@ struct Executor::Impl {
                     .requantize  = plan->moe.requantize_fp8});
             }
             stream = std::make_unique<ExpertStream>(
-                device, model.files(), std::move(stream_layers), bytes, grows,
+                device, model.files(), std::move(stream_layers), bytes, true,
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct});
             for (std::size_t r = 0; r < bytes.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
             }
             return;
         }
-        if (grows) {
-            for (auto& b : bytes) { b /= 2; }
-        }
+        for (auto& b : bytes) { b /= 2; }
         std::vector<ExpertCacheLayer> cache_layers;
         for (const auto& [plan, moe] : expert) {
             const auto bank = [](const ExpertTable& table,
@@ -5498,7 +5502,7 @@ struct Executor::Impl {
                                               expert.size() > text_experts(), ExpertTierOptions{},
                                               expert_files.get());
         for (std::size_t r = 0; r < bytes.size(); ++r) {
-            memory.ranks[r].expert_cache_bytes += bytes[r];
+            memory.ranks[r].expert_cache_bytes += cache->base_bytes(r);
         }
         if (profile) { cache->seed(*profile); }
         if (staged) { allocate_misses(); }
@@ -5520,7 +5524,7 @@ struct Executor::Impl {
         }
     }
 
-    // Device staging of the missing experts, taken from the expert cache's share of each device.
+    // Device staging of the missing experts is workspace, outside the cache ceiling.
     static constexpr std::uint64_t kStagingBytes = 128ULL << 20;
 
     void allocate_misses() {
@@ -5752,9 +5756,11 @@ struct Executor::Impl {
                         a = b;
                         continue;
                     }
-                    while (b < end && static_cast<const std::byte*>(tables[k]->pointers[b - 1]) +
-                                              bytes[k] ==
-                                          tables[k]->pointers[b]) {
+                    const auto& pointers = tables[k]->pointers;
+                    while (b < end &&
+                           static_cast<const std::byte*>(pointers[b - 1]) + bytes[k] ==
+                               pointers[b] &&
+                           model.same_pinned_registration(pointers[a], pointers[b])) {
                         ++b;
                     }
                     CUDA_CHECK(cudaMemcpyAsync(bank + a * bytes[k], tables[k]->pointers[a],
@@ -11154,28 +11160,60 @@ struct Executor::Impl {
         }
     }
 
-    // A device lacked the room for the cache size that was asked for.
-    bool cache_cut = false;
-
     void grow_expert_cache(std::uint64_t keep) {
         if (!cache && !stream && !hybrid) { return; }
+        if (hybrid && options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) { return; }
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
-            std::size_t free_bytes = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
+            if (!hybrid) { cache_budgets[r].fixed = memory.ranks[r].expert_cache_bytes; }
+            if (growing.empty()) {
+                const auto room = cache_room(r);
+                bytes[r] = hybrid
+                               ? ExpertBudget{ExecutorOptions::kAutoExpertCache}.growth(room, keep)
+                               : cache_budgets[r].growth(room, keep);
+            }
         }
         if (stream && span_stack.p != nullptr) {
             // Of a stack that follows the prompts (extend_span), the part that stays backed.
             const std::uint64_t kept = span_kept != 0 ? span_kept : span_tokens;
-            const std::uint64_t lent =
-                stream->lend(0, span_stack.p, span_stack.bytes / span_tokens * kept);
+            const std::uint64_t lent = stream->lend(
+                0, span_stack.p,
+                std::min(cache_budgets[0].remaining(), span_stack.bytes / span_tokens * kept));
+            cache_budgets[0].fixed += lent;
+            bytes[0] = std::min(bytes[0], cache_budgets[0].remaining());
+            memory.ranks[0].lent_bytes += lent;
             memory.ranks[0].expert_cache_bytes += lent;
             memory.ranks[0].workspace_bytes -= lent;
             memory.expert_cache_bytes += lent;
             memory.workspace_bytes -= lent;
+        }
+        // A cap must leave physical memory free. Count already allocated workspace
+        // before allocating any extra pages. lend() rounds down to whole slots.
+        std::vector<ExpertCache::Loan> loans;
+        if (cache) {
+            for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+                for (const auto& buffer : slot_pools[r].buffers) {
+                    loans.push_back(
+                        {.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
+                }
+            }
+            if (span_stack.p != nullptr) {
+                loans.push_back({.rank = 0, .base = span_stack.p, .bytes = span_stack.bytes});
+            }
+            if (workspace_lend_from > 0) {
+                loans.push_back({.rank  = 0,
+                                 .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
+                                          workspace_lend_from,
+                                 .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
+            }
+            for (auto& loan : loans) {
+                auto& budget     = cache_budgets[loan.rank];
+                loan.bytes       = budget.reserve_loan(loan.bytes);
+                bytes[loan.rank] = std::min(bytes[loan.rank], budget.remaining());
+            }
+            std::erase_if(loans, [](const auto& loan) { return loan.bytes == 0; });
         }
         std::vector<std::uint64_t> added;
         if (!growing.empty()) {
@@ -11220,33 +11258,40 @@ struct Executor::Impl {
             // The new slots take the next most routed experts of the profile, as construction's
             // did.
             if (cache_profile) { cache->seed(*cache_profile); }
-            std::vector<ExpertCache::Loan> loans;
-            for (std::size_t r = 0; r < slot_pools.size(); ++r) {
-                for (const auto& buffer : slot_pools[r].buffers) {
-                    loans.push_back(
-                        {.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
-                }
-            }
-            if (span_stack.p != nullptr) {
-                loans.push_back({.rank = 0, .base = span_stack.p, .bytes = span_stack.bytes});
-            }
-            if (workspace_lend_from > 0) {
-                loans.push_back({.rank  = 0,
-                                 .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
-                                          workspace_lend_from,
-                                 .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
-            }
             if (!loans.empty()) {
                 lent_ranks.assign(device.size(), 0);
                 for (const auto& loan : loans) { lent_ranks[loan.rank] = 1; }
                 const auto lent = cache->lend(loans);
                 for (std::size_t r = 0; r < lent.size(); ++r) {
+                    cache_budgets[r].fixed =
+                        memory.ranks[r].expert_cache_bytes - added[r] + lent[r];
+                    memory.ranks[r].lent_bytes += lent[r];
                     memory.ranks[r].expert_cache_bytes += lent[r];
                     memory.ranks[r].workspace_bytes -= lent[r];
                     memory.expert_cache_bytes += lent[r];
                     memory.workspace_bytes -= lent[r];
                 }
                 pools_lent = true;
+            }
+        }
+        if (!hybrid) {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                RankBinding bind(device, r);
+                auto room  = cache_room(r);
+                auto& rank = memory.ranks[r];
+                // Seeding the slots can change residency. Check after their first use.
+                if (room.local && !growing.empty() && room.deficit(keep) != 0) {
+                    (void)make_room(r, keep);
+                    const auto mapped = cache ? cache->elastic_bytes(r) : stream->elastic_bytes(r);
+                    rank.expert_cache_bytes -= added[r] - mapped;
+                    memory.expert_cache_bytes -= added[r] - mapped;
+                    added[r] = mapped;
+                    room     = cache_room(r);
+                }
+                rank.cache_planned = true;
+                rank.free_bytes    = room.available();
+                rank.local_budget  = room.local.has_value();
+                rank.elastic_bytes = growing.empty() ? 0 : added[r];
             }
         }
         // The kernels that split a call's routes read the new blocks as cached.
@@ -13780,8 +13825,6 @@ void Executor::release_snapshot(SequenceSnapshot& out) { impl_->release_snapshot
 
 bool Executor::context_grows() const noexcept { return impl_->growth_started; }
 
-bool Executor::expert_cache_cut() const noexcept { return impl_->cache_cut; }
-
 std::vector<std::uint64_t> Executor::snapshot_bytes() const { return impl_->snapshot_bytes(); }
 
 std::vector<std::uint64_t> Executor::chunk_growth_bytes(std::uint32_t tokens) const {
@@ -13899,18 +13942,27 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
     if (impl_->hybrid) { return impl_->hybrid->stats(); }
     if (impl_->stream) {
         const auto stream = impl_->stream->stats();
-        return ExpertCacheStats{.routes       = stream.routes,
-                                .hits         = stream.hits,
-                                .admitted     = stream.routes - stream.hits,
-                                .copied_bytes = stream.read_bytes,
-                                .slots        = stream.slots};
+        return ExpertCacheStats{.routes               = stream.routes,
+                                .hits                 = stream.hits,
+                                .admitted             = stream.routes - stream.hits,
+                                .copied_bytes         = stream.read_bytes,
+                                .slots                = stream.slots,
+                                .cache_grown_bytes    = impl_->cache_grown,
+                                .cache_released_bytes = impl_->cache_released};
     }
     ExpertCacheStats out = impl_->cache ? impl_->cache->stats() : ExpertCacheStats{};
     if (impl_->misses) {
         const auto staged = impl_->misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
+        out.miss_requests   = staged.requests;
+        out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
+        out.miss_read_bytes = staged.buffered_bytes;
+        out.miss_read_ns    = staged.buffered_read_ns;
     }
+    out.cache_grown_bytes    = impl_->cache_grown;
+    out.cache_released_bytes = impl_->cache_released;
+    if (impl_->expert_files) { out.cache_read_bytes = impl_->expert_files->read_bytes(); }
     return out;
 }
 

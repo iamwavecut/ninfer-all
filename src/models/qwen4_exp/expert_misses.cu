@@ -286,9 +286,10 @@ struct ExpertMisses::Impl {
         std::uint64_t bytes = 0;
     };
 
-    std::unique_ptr<ExpertFiles> reader;
+    std::unique_ptr<ExpertReader> own_reader;
+    const ExpertReader* reader = nullptr;
     std::unique_ptr<ReadPool> read_pool; // wide calls' reads, and all without CPU workers
-    std::vector<ExpertFiles::Read> file_reads;
+    std::vector<ExpertReader::Read> file_reads;
     std::vector<FileCopy> file_copies;
     // The layer's experts the request put into cache slots whose bytes are still to be read.
     std::vector<std::int32_t> file_admissions;
@@ -399,7 +400,13 @@ struct ExpertMisses::Impl {
             ranges.emplace_back(2 * kRanges * sizeof(std::uintptr_t));
             write_ranges(ranges.back(), layer.resident);
         }
-        if (disk) { reader = std::make_unique<ExpertFiles>(device, paths, options.disk.mirror); }
+        if (disk) {
+            reader = cache ? cache->reader() : nullptr;
+            if (!reader) {
+                own_reader = std::make_unique<ExpertReader>(paths, options.disk.mirror);
+                reader     = own_reader.get();
+            }
+        }
         originals = paths.size();
         std::vector<std::filesystem::path> window_files = paths;
         for (const auto& path : expert_mirror_files(paths, options.disk.mirror)) {
@@ -526,7 +533,7 @@ struct ExpertMisses::Impl {
                 options.cpu_threads != 0 ? options.cpu_threads : pool_cpu_count();
             pool        = std::make_unique<CpuSpinPool>(threads, true);
             backend     = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
-            cpu_threads = threads;
+            cpu_threads = pool->threads();
         }
         if (disk && (!cpu || max_rounds > 0)) {
             read_pool = std::make_unique<ReadPool>(kReadThreads, "expert misses");
@@ -614,6 +621,7 @@ struct ExpertMisses::Impl {
     // read leaves the request's admissions out of the cache.
     void read_files(std::uint32_t layer, Rank& rank, bool wide = false) {
         if (file_reads.empty()) { return; }
+        const auto started = now_ns();
         auto read = [this](std::size_t i) { reader->run(file_reads[i]); };
         try {
             if (pool && !wide) {
@@ -629,6 +637,14 @@ struct ExpertMisses::Impl {
             }
             forget_files();
             throw;
+        }
+        const auto elapsed  = now_ns() - started;
+        std::uint64_t bytes = 0;
+        for (const auto& piece : file_reads) { bytes += piece.bytes; }
+        {
+            std::lock_guard lock(stats_mutex);
+            counters.buffered_bytes += bytes;
+            counters.buffered_read_ns += std::uint64_t(elapsed);
         }
         file_reads.clear();
         file_admissions.clear();

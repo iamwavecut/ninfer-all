@@ -147,6 +147,7 @@ struct MissStats {
     std::uint64_t admitted    = 0; // of the staged, copied straight into cache slots
     std::uint64_t cpu_pairs   = 0;
     std::uint64_t staged_bytes = 0;
+    std::uint64_t buffered_bytes = 0, buffered_read_ns = 0;
     double service_seconds     = 0; // host time from a request to its readiness, summed
 };
 

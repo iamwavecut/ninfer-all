@@ -600,6 +600,11 @@ void wide_call(DeviceContext& device, cudaStream_t stream, double cpu_share, boo
                                                 std::to_string(rounds) + " rounds");
     const MissStats after = f.misses->stats();
     expect(after.requests == before.requests + 1, label + ": the call counts as a request");
+    if (disk.disk && !disk.direct) {
+        expect(after.buffered_bytes > before.buffered_bytes, label + ": buffered expert reads");
+    } else if (!disk.disk) {
+        expect(after.buffered_bytes == before.buffered_bytes, label + ": all projections pinned");
+    }
     expect(after.staged == before.staged + std::uint64_t(gpu_experts),
            label + ": the GPU's missing experts were staged");
     expect(after.mapped == before.mapped, label + ": nothing read across the bus");

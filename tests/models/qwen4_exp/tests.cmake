@@ -43,6 +43,10 @@ ninfer_add_test(ninfer_qwen4_exp_long_context_real
   LIBRARIES ninfer_engine ninfer::json)
 set_tests_properties(ninfer_qwen4_exp_long_context_real PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_qwen4_exp_expert_budget_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_budget.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_expert_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
   LIBRARIES ninfer_model_runtime)

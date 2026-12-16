@@ -224,6 +224,11 @@ release's, and the engine does not implement them.
 
 ## Running
 
+With host or disk GGUF experts, `--expert-cache-mib N` limits the
+[expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)
+including the slots it borrows between prompts. On Windows a process affinity mask also limits the
+CPU worker count. Set the mask before startup.
+
 To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 

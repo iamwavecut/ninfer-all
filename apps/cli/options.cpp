@@ -240,12 +240,13 @@ std::string usage_text(const char* argv0) {
            "                                mapped pinned host memory, read in place\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
-           "                                Flash-Next disk requires a nonzero cache\n" +
+           "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
+           "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs\n"
-           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
-           "                                Windows and WSL2, which decode eagerly by default\n"
+           "  --cuda-graph                  enable graphs for host or disk experts on\n"
+           "                                Windows and WSL2 (already on for Flash-Next)\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"

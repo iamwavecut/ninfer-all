@@ -211,6 +211,8 @@ struct ExecutorMemory {
         std::uint64_t state_bytes        = 0; // the sequences' state of the rank's layers
         std::uint64_t workspace_bytes    = 0;
         std::uint64_t expert_cache_bytes = 0;
+        std::uint64_t elastic_bytes = 0, lent_bytes = 0, free_bytes = 0;
+        bool cache_planned = false, local_budget = false;
     };
     // Over every device.
     std::uint64_t state_bytes        = 0;
@@ -224,8 +226,8 @@ struct ExecutorMemory {
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
     bool kv_pool_shared             = false; // one pool that the sequences share
-    // Device memory of the positions that no sequence had reached when startup ended, which the
-    // host experts' cache holds until one does: in neither state_bytes nor workspace_bytes.
+    // Device memory of the positions that no sequence had reached when startup ended, available to
+    // the expert cache until one does: in neither state_bytes nor workspace_bytes.
     std::uint64_t growing_bytes = 0;
     // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
     // 0 without one.
@@ -363,7 +365,7 @@ public:
     // sequence a decode step of each batch size and, with drafts, a round of all of them.
     void warm_up();
     // After warm_up and every other allocation of startup (snapshot buffers among them): gives
-    // the automatic expert cache (host, disk or native host experts) what each device still has
+    // the GGUF cache up to its limit or the automatic native cache what each device has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
     void grow_expert_cache(std::uint64_t keep_free_bytes);
     // After warm_up and every other allocation of startup: with device experts and streamed KV,
@@ -381,8 +383,6 @@ public:
     // Whether the sequences' device memory holds experts until they reach it (grow_expert_cache),
     // so that a sequence reset while it is idle gives its own to the others.
     [[nodiscard]] bool context_grows() const noexcept;
-    // Whether a device lacked the room for the explicit expert_cache_bytes.
-    [[nodiscard]] bool expert_cache_cut() const noexcept;
     // The device bytes those buffers take, by device rank (none with host_snapshots).
     [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
     // The device memory each rank's planes and workspace would take beyond the present, with prompt

@@ -42,6 +42,27 @@ The first step after a long prompt can take longer: 413 ms instead of 189 after 
 
 ## The expert cache
 
+For Flash-Next, Qwen4-35B-A3B and Edge0 GGUF host or disk experts, `--expert-cache-mib N`
+sets a ceiling. Each device gets an equal share. The ceiling includes whole slots, the mapped
+pages that back extra slots and the slots borrowed from workspace. Staging buffers count as
+workspace. Disk mode needs enough slots for the widest layer call. Use `0` only with all
+experts pinned in host memory.
+
+Startup reserves space for warm-up, then sizes the cache again after CUDA Graph capture and
+snapshot allocation. Both `auto` and a numeric limit aim to leave 384 MiB free on each device.
+The cache can use less than the ceiling. With WDDM the smaller of CUDA free memory and the
+remaining local adapter budget limits growth when both are available. The OS can change its
+budget. The startup line gives each device's cache size, elastic pages, workspace loans,
+available bytes and budget source. A zero reading alone cannot identify paging.
+
+To check a slowdown, compare the same requests with `auto` and a smaller limit. Keep the CPU
+share, prompt buffers, context, model and route profile the same. Set
+`--expert-prefill-buffers 2` for both runs with staged host experts. This also keeps
+partially pinned Qwen4-35B-A3B on the same path with a GPU share of one. Check the
+[expert counters](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html) and the adapter budget.
+A smaller cache can increase file traffic. To isolate CPU computation, set
+`--expert-dma-share 1`. The host still reads any missing weights from the files.
+
 With host experts the device cache's slots follow the expert tier that every MoE family with host or
 disk experts shares (`core/expert_tier.h`), one pool of slots per layer. Each decode or verification
 call adds one to the count of every (token, expert) pair it routes; every four decode passes a round
@@ -72,7 +93,7 @@ decode call after it swaps in every expert those counts call for, past a round's
 profile seeds the counts at that sum, so the experts it placed keep their slots until the
 conversation's own routes beat them.
 
-With the automatic cache and host experts, the device buffers that prompt chunks copy a layer's
+With host experts and space under the cache limit, the device buffers that prompt chunks copy a layer's
 uncached experts into (`--expert-prefill-buffers`), the stack of a prompt span (40 KiB a span
 token: 0.63 GiB for sixteen 1,024-token chunks) and the workspace that only the span's expert calls
 reach (1.6 GiB of the 2.3 GiB a 16,384-token call takes) are cache slots between prompts: every layer
@@ -88,7 +109,7 @@ without the refill (geomean over the nine `--kv-dtype` formats, 0.992-1.118); af
 the ratio stayed within the run-to-run spread (code 0.993, prose 1.011).
 
 The expert stream (disk experts, and FP8 experts under both placements) borrows a span's stack with
-the automatic cache as well. A span takes it back, and the experts in it leave; the next pass
+the same limit. A span takes it back, and the experts in it leave; the next pass
 returns it zeroed, and misses take its slots before any other expert's. With UD-IQ3_XXS from disk
 the loan raised decoding by 3-6%: 32.5 to 33.7 and 34.7 to 36.7 tokens/s on an RTX 3090, 51.9 to
 53.5 and 57.5 to 60.2 on an RTX PRO 4500 Blackwell (256 tokens after prompts of 14,839 and 3,208,
@@ -105,7 +126,7 @@ cache forgets what it held, the Engine counts an `engine_recoveries` and serves 
 
 ## Experts in unused context memory
 
-With the automatic cache and GGUF host or disk experts, the cache also holds the context memory that
+With GGUF host or disk experts and CUDA virtual memory, the cache can also use context memory that
 no conversation has reached: the indexer's pooled keys, the KV that stays on the device, the
 streamed layers' pools and staging copy, and the recurrent states and snapshots of sequences that
 hold nothing. Startup allocates everything at the full `--max-context` first, so a context that
@@ -118,9 +139,8 @@ slots with the most routed experts the cache lacks. Disk experts neither move no
 slots the cache returns are emptied, and later calls read what they route to into the slots it gets.
 With several sequences, one that has been idle for ten seconds while another decodes moves to the
 [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) in host memory, and the next prompt
-that continues it copies it back. The startup log reports the memory that the cache holds this way.
-A cache of a fixed size (`--expert-cache-mib N`) and native MoE experts keep the context's memory
-allocated.
+that continues it copies it back. The startup log reports how much context memory was released.
+The part that exceeds the cache limit stays free. Native MoE experts keep context memory allocated.
 
 Qwen4-35B-A3B UD-IQ4_XS on an RTX 3090 (390 W, EPYC 7K62, PCIe 4.0 x16), with another allocation
 leaving the card the free memory of the first column: host experts, `int8` KV, MTP of four drafts,
@@ -168,7 +188,7 @@ Prompts took between 5% more and 22% less time.
 ## Long prompts with disk experts
 
 Each layer of a prompt span reads the experts its cache lacks from the files once, so a longer span
-reads them for more tokens. At `--max-concurrency 1` with disk experts and the automatic cache, a
+reads them for more tokens. At `--max-concurrency 1` with disk experts and a growing context, a
 prompt runs in spans of up to 65,536 tokens, or 32,768, where the memory of the planes that hold
 such a span's tokens (37 KiB a token of Qwen4-35B-A3B with the features of its drafter) is at most a
 third of what is left for the cache. The planes past a span of sixteen chunks belong to the cache: a
@@ -205,7 +225,15 @@ end the block. The block registers in parts of about 1 GiB, and a part the host 
 gives up to 4 GiB of the parts before it back for what startup pins later. The startup line names
 the pinned and the unpinned amount and what ended the block.
 
-Experts outside the block are still host experts: the expert cache, its misses, the CPU share and
+For Qwen4-35B-A3B GGUF with only some experts pinned, an explicit `--expert-dma-share 1`
+can use the same shared slots as disk residency. The pinned projections still copy from RAM.
+This path requires one GPU, concurrency one, automatic cache size and no forced graph,
+explicit routing profile or recording, mapped misses, tail skip, route bias or prefill buffer
+count. Look for `shared stream slots` at startup. It avoids per-layer staging and CUDA Graphs.
+This can speed up decode and slow down long prompts. To keep per-layer staging for this case,
+set `--expert-prefill-buffers 2`. A numeric cache limit also keeps per-layer staging.
+
+With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
 the prompt buffers work as above. One of them is read from the artifact's files, through the OS
 page cache, when a call needs it and no cache slot holds it. The expert profile
 (`--expert-profile`, or the built-in counts) keeps such reads rare: the block takes first the most

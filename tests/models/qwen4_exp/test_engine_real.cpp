@@ -1134,9 +1134,9 @@ void layer_slice_test(const char* artifact) {
     std::cout << "LAYER_SLICE_DONE failures=" << failures << '\n';
 }
 
-// Host and disk experts with an automatic cache: the memory of the positions no request has reached
-// holds experts and goes back as requests grow. Short, long and short again, then both at once,
-// give the tokens of a cache of fixed size, whatever either holds.
+// Host and disk caches can borrow context pages under either limit. Compare short,
+// long and short again, then both at once. The single-request host case also
+// compares shared slots on partially pinned A3B with its capped per-layer cache.
 void elastic_test(const char* artifact) {
     const auto run = [&](ninfer::ExpertResidency experts, bool automatic, std::uint32_t concurrency,
                          bool shared) {
@@ -1149,11 +1149,19 @@ void elastic_test(const char* artifact) {
                    : ninfer::KvCapacityPolicy::explicit_capacity(o.max_context * concurrency);
         o.context_cache.enabled = true;
         o.expert_residency      = experts;
+        if (experts == ninfer::ExpertResidency::Host && concurrency == 1) {
+            o.hybrid_experts.host_bytes = std::uint64_t{1} << 30;
+            o.hybrid_experts.dma_share  = 1.0F;
+        }
         if (!automatic) { o.expert_cache_bytes = std::uint64_t{2} << 30; }
         o.diagnostic_observer.callback = [](const ninfer::Diagnostic& event) {
             std::cerr << event.message << '\n';
         };
         ninfer::Engine engine(o);
+        if (!automatic) {
+            check(engine.memory_summary().expert_cache_bytes <= *o.expert_cache_bytes,
+                  "elastic cache including loans stays within its limit");
+        }
         const bool disk = experts == ninfer::ExpertResidency::Disk;
         std::cout << "ELASTIC experts=" << (disk ? "disk" : "host") << " automatic=" << automatic
                   << " concurrency=" << concurrency << " shared=" << shared
@@ -1188,7 +1196,7 @@ void elastic_test(const char* artifact) {
                 check(fixed[i] == elastic[i] && !fixed[i].empty(),
                       "elastic context: concurrency " + std::to_string(concurrency) + " shared " +
                           std::to_string(shared) + " request " + std::to_string(i) +
-                          " matches the fixed cache");
+                          " matches the capped cache");
             }
         }
     }
