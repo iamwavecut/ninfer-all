@@ -3064,6 +3064,11 @@ std::uint32_t Hy4FlashCore::erase_slot(std::uint32_t slot, const std::string& ex
     });
 }
 
+void Hy4FlashCore::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
+}
+
 std::vector<SlotState> Hy4FlashCore::slot_states() const {
     std::lock_guard lock(impl_->stats_mutex);
     std::vector<SlotState> states = impl_->session.published;

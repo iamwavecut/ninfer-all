@@ -694,6 +694,10 @@ std::optional<PhysicalUsageSnapshot> Program::fail_all_cleanup() noexcept {
     return impl_->fail_all_cleanup(detail::ProgramCleanup::Failure);
 }
 
+void Program::clear_disk_tier() {
+    if (impl_->disk_kv) { impl_->disk_kv->clear(); }
+}
+
 std::optional<PhysicalUsageSnapshot> Program::shutdown_cleanup() noexcept {
     return impl_->fail_all_cleanup(detail::ProgramCleanup::Shutdown);
 }

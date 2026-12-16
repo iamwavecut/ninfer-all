@@ -4728,6 +4728,11 @@ std::uint32_t Qwen4ExpCore::erase_slot(std::uint32_t slot, const std::string& ex
     });
 }
 
+void Qwen4ExpCore::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
+}
+
 std::vector<SlotState> Qwen4ExpCore::slot_states() const {
     std::lock_guard lock(impl_->stats_mutex);
     std::vector<SlotState> states = impl_->session.published;

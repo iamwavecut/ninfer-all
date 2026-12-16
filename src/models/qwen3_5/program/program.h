@@ -1234,6 +1234,8 @@ public:
     // Host KV extent outlives its owner; the usage that survived the ordinary cleanup is returned
     // then, for diagnostics.
     [[nodiscard]] std::optional<PhysicalUsageSnapshot> fail_all_cleanup() noexcept;
+    // Drops every page of the disk tier, when there is one.
+    void clear_disk_tier();
     // fail_all_cleanup for the Engine's orderly stop. With a hybrid cache file attached, the Host
     // tier is saved once every lane has written its blocks through and before the cleanup drops
     // it; hybrid_shutdown_save() reports the result.

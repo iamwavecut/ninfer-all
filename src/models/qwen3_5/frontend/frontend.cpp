@@ -1886,6 +1886,10 @@ runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept
     return impl_ ? impl_->media_cache.get() : nullptr;
 }
 
+void Frontend::clear_media_cache() const noexcept {
+    if (impl_ && impl_->media_cache) { impl_->media_cache->clear(); }
+}
+
 MediaCacheSummary Frontend::media_cache_summary() const {
     if (impl_ == nullptr || !impl_->media_cache) { return {}; }
     const fi::MediaCacheStats stats = impl_->media_cache->stats();

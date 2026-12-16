@@ -14,6 +14,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `GET /stats` | the `/v1/load` snapshot plus the ingress peak and every Engine counter since startup (see [Stats](#stats)) |
 | `GET /slots` | per-cell occupancy of the private context cache (see [Slots](#slots)) |
 | `POST /slots/{id}?action=save\|restore\|erase` | save a retained session to a file, restore one, or evict one (see [Slots](#slots)) |
+| `POST /v1/cache/clear` | forget every earlier prompt (see [Clear the cache](#clear-the-cache)) |
 | `POST /shutdown` | the graceful stop with the Ctrl+Break semantics; registered only when `--admin-token` is set, on the main listener (see [Stop the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server)) |
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
 | `GET /lora-adapters` | the loaded LoRA adapters with their ids and startup scales (see [LoRA adapters and control vectors](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors)) |
@@ -196,7 +197,8 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   of `max_context` positions, so its `kv_capacity_tokens` is `max_context` times `max_concurrency`.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
-  Anthropic endpoints) when it would exceed `max_admitted_requests`. `running` counts occupied execution lanes (at most
+  Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed
+  `max_admitted_requests`. `running` counts occupied execution lanes (at most
   `max_concurrency`), of which `prefilling` are the lanes that own a staged prefill and
   `decode_ready` the lanes in the decode batch. `waiting` counts requests submitted to the Engine
   FIFO that have not been admitted to a lane, including those held back until their KV entitlement
@@ -349,6 +351,16 @@ reads, so it reads the newest state). The operational log reports each spill, sk
 image per checkpoint it retains (endpoint, rewrite checkpoint, long anchors), about 150 MB each on
 the 27B, so even a short session is a few hundred MB: a 39-token Qwen3.8-27B session saved as
 295 MiB, with save and restore at about 0.3 s each on an RTX 3090.
+
+### Clear the cache
+
+`POST /v1/cache/clear` makes the model forget every earlier prompt: retained sessions, checkpoints
+and cached prefixes on the GPUs, in host memory and in the disk tier (`--disk-kv-path`), prepared
+images, and the answers kept for repeated reads. The next request reads its whole prompt, as after a
+start. Saved session files, stored Responses and the weights stay, and so does the startup's reserved
+memory. The body is empty or `{}`, and `?model=` names one of several models. The answer is
+`{"model": ID, "cleared": true}`, or `409 cache_busy` while a request runs; requests that wait in
+the queue start afterwards.
 
 ### Metrics
 

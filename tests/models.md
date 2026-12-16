@@ -292,14 +292,15 @@ NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_STOP_CONTEXT_CACHE=hybri
 `ninfer_engine_session_digest_real_test` checks, for any model family, that the session a
 finished reply reports is the one its context-cache cell keeps: replies that output limits of
 `NINFER_DIGEST_TOKENS` (24) to 35 tokens end, in every position of a speculative round, report the
-digest of the prompt and of every generated token but the last, `slot_states()` lists that session
-under the reply's slot at that depth, and a save guarded by the reply's digest writes it; a reply
-that a stop string ends reports what its cell keeps as well. `NINFER_DIGEST_ARTIFACT` names the
-artifact, and the test is skipped without it; `NINFER_DIGEST_NGRAM_TABLE` names a table artifact
-(`off` runs the model without its table), `NINFER_DIGEST_SPECULATIVE=mtp`, `dflash`, `dflash2`,
-`dspark` or `lookup` decodes in speculative rounds (`NINFER_DIGEST_DRAFTS` tokens, 3 by default),
-and `NINFER_DIGEST_DEVICES=0,1` with `NINFER_DIGEST_TENSOR_PARALLEL=1` divides the model over two
-devices:
+digest of the prompt and of every generated token (without the last on the families with a core of
+their own), `slot_states()` lists that session under the reply's slot at that depth, and a save
+guarded by the reply's digest writes it; a reply that a stop string ends reports what its cell keeps
+as well. After `Engine::clear_context_cache` no slot holds a session, and the same prompt is read
+whole and answered alike. `NINFER_DIGEST_ARTIFACT` names the artifact, and the test is skipped
+without it; `NINFER_DIGEST_NGRAM_TABLE` names a table artifact (`off` runs the model without its
+table), `NINFER_DIGEST_SPECULATIVE=mtp`, `dflash`, `dflash2`, `dspark` or `lookup` decodes in
+speculative rounds (`NINFER_DIGEST_DRAFTS` tokens, 3 by default), and `NINFER_DIGEST_DEVICES=0,1`
+with `NINFER_DIGEST_TENSOR_PARALLEL=1` divides the model over two devices:
 
 ```bash
 NINFER_DIGEST_ARTIFACT=$PWD/out/qwen4_35b_a3b.ninfer NINFER_DIGEST_NGRAM_TABLE=off \

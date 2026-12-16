@@ -561,6 +561,11 @@ bool MediaPreprocessCache::capture(const runtime::VisionEmbeddingKey& key, const
     return capture_vision_embedding(media, elements, write);
 }
 
+void MediaPreprocessCache::clear() noexcept {
+    const std::lock_guard lock(impl_->state->mutex);
+    while (impl_->state->evict_one_locked()) {}
+}
+
 MediaCacheStats MediaPreprocessCache::stats() const {
     MediaCacheStats out;
     {

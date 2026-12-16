@@ -31,6 +31,8 @@ struct ApiError {
     std::string message;
     std::string param; // optional
     std::string code;  // optional
+    // Retry-After: seconds until a retry may succeed; 0 sends no header.
+    std::uint32_t retry_after_seconds = 0;
 };
 
 class ApiException : public std::runtime_error {

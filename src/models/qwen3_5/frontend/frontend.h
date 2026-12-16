@@ -151,6 +151,7 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    void clear_media_cache() const noexcept;
     // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     [[nodiscard]] OutputSession

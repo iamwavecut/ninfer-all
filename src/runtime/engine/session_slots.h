@@ -283,4 +283,20 @@ std::uint32_t erase_slot_session(Impl& impl, std::uint32_t slot, std::string_vie
     return tokens;
 }
 
+// Forgets every earlier prompt: the sequences' sessions and the store's images, their files too; on
+// the worker.
+template <class Impl>
+void clear_context_cache(Impl& impl) {
+    const auto count = static_cast<std::uint32_t>(impl.slots.size());
+    for (std::uint32_t slot = 0; slot < count; ++slot) {
+        if (impl.slots[slot].request) {
+            throw RequestError(RequestErrorKind::Overloaded,
+                               "the context cache is in use by a running request");
+        }
+    }
+    for (std::uint32_t slot = 0; slot < count; ++slot) { impl.clear_session(slot); }
+    impl.store.drop_if([](const auto&) { return true; });
+    publish_slot_states(impl);
+}
+
 } // namespace ninfer::runtime

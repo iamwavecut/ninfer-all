@@ -3672,6 +3672,11 @@ std::uint32_t DeepSeekV41Core::erase_slot(std::uint32_t slot, const std::string&
     });
 }
 
+void DeepSeekV41Core::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
+}
+
 std::vector<SlotState> DeepSeekV41Core::slot_states() const {
     std::lock_guard lock(impl_->stats_mutex);
     std::vector<SlotState> states = impl_->session.published;
