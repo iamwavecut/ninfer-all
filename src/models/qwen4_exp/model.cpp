@@ -1566,7 +1566,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     // Host FP8 experts go through the stream on every card: its slots serve all layers, where the
     // native host banks' cache gives each layer the same number and admits one expert a call. The
-    // slots hold the stored codes or, under the int8 fallback, requantized misses.
+    // slots retain the stored E4M3 codes and BF16 scales on both A16 and A8 routes.
     const bool stream_fp8 = options.experts == ExpertResidency::Host && fp8_text_experts(reader);
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {

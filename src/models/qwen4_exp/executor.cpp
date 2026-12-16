@@ -597,23 +597,19 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
 
 // A layer's table for streamed row-scaled FP8 experts: the expert stream writes the native kernel's
 // Weight operands here as experts become resident in its slots; every other entry is a default
-// Weight. `requantize` (the int8 fallback) makes them Q8 group-32 operands.
-ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bool requantize) {
+// Weight. Both activation policies read the same codes and row scales.
+ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations) {
     ExpertTable out;
-    // The banks' shared stored format; `out.format` is the one the kernel runs.
-    QType stored_format = QType::GGUF_Q8_0;
     for (const auto& location : locations) {
         if (location.format != QType::FP8_E4M3FN_ROW_BF16 || location.scale_bytes == 0) {
             throw std::invalid_argument(
                 "a disk-resident FP8 bank must be row-scaled and carry its scale plane");
         }
         if (out.row_bytes == 0) {
-            stored_format = location.format;
-            out.format    = requantize ? QType::Q8_G32_FP16 : location.format;
+            out.format    = location.format;
             out.row_bytes = location.row_bytes;
             out.rows      = location.rows;
-        } else if (location.format != stored_format || location.row_bytes != out.row_bytes ||
-                   location.rows != out.rows) {
+        } else if (location.row_bytes != out.row_bytes || location.rows != out.rows) {
             throw std::invalid_argument("every expert of a bank must share its block type");
         }
     }
@@ -660,10 +656,6 @@ struct NativeExpertTable {
     bool e4m3_a16 = false;
     std::shared_ptr<DeviceBuffer> table; // shared by the layer's visits, as ExpertTable's
     std::vector<Weight> operands;
-    // The int8 fallback's re-quantized Q8 planes (one per FP8 projection operand), kept alive for
-    // the plan's lifetime; empty unless the int8 fallback ran. The a16 fallback binds the stored
-    // E4M3 planes as-is and owns nothing extra.
-    std::vector<std::shared_ptr<DeviceBuffer>> decoded;
     [[nodiscard]] ops::NativeExpertTable view() const {
         return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8,
                 e4m3_a16};
@@ -671,92 +663,30 @@ struct NativeExpertTable {
 };
 
 NativeExpertTable make_native_table(const Model& model, std::span<const WeightId> ids,
-                                  std::int32_t rows, std::int32_t columns, cudaStream_t stream) {
+                                    std::int32_t rows, std::int32_t columns) {
     NativeExpertTable out;
-    std::vector<Weight> operands;
+    auto& operands = out.operands;
+    operands.reserve(ids.size());
     for (const WeightId id : ids) {
-        const auto input  = model.input(id);
-        const auto source = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
-        const auto format = source.qtype;
-        // The fallback for a card without the FP8 A8 route (no --ada-fp8, or --ada-fp8 on a card
-        // that cannot run it): a16 runs the stored row-scaled E4M3 planes on the A16 expert route
-        // (exact widening, FP32 row scale); int8 re-quantizes them to Q8 group-32.
-        // prepare_native_expert still refuses FP8 under A16Only, so this intercepts before it.
-        if (format == QType::FP8_E4M3FN_ROW_BF16 &&
-            input.policy == ops::LinearPolicy::A16Only) {
-            if (source.layout != QuantLayout::RowScale || source.scales == nullptr) {
-                throw std::invalid_argument(model.weight(id).name +
-                                            ": FP8 expert fallback needs a row-scaled E4M3 plane");
-            }
-            Weight operand;
-            QType target;
-            if (model.options().ada_fp8_fallback == AdaFp8Fallback::A16) {
-                // --ada-fp8-fallback a16: the A16 expert route widens the stored E4M3 codes exactly
-                // to BF16 in the fragment load (the codec the scalar small-T and dense A16 routes
-                // use) and folds the row's BF16 scale into the FP32 accumulator -- grouped_a16's
-                // integer-format structure, on every target. The operand IS the stored plane: one
-                // byte a code, no BF16 copy, the expert cache holds as many FP8 experts as the A8
-                // route, and the weights are lossless (nothing is re-rounded to BF16).
-                operand = source;
-                out.e4m3_a16 = true;
-                target = QType::FP8_E4M3FN_ROW_BF16;
-            } else {
-                // --ada-fp8-fallback int8: re-quantize to Q8 group-32 (slots stay near the stored
-                // E4M3 size, so the expert cache holds nearly as many experts); a lossy second
-                // quantization. The decoded plane is owned by `out.decoded`.
-                const auto plane = std::make_shared<DeviceBuffer>(
-                    ops::q8_row_split_parent_bytes(source.n, source.k));
-                ops::dequant_e4m3_row_to_q8(source.qdata, source.scales, source.n, source.k,
-                                            plane->p, stream);
-                const std::size_t scale_off =
-                    (static_cast<std::size_t>(source.n) * static_cast<std::size_t>(source.k) +
-                     255) /
-                    256 * 256;
-                operand.qtype       = QType::Q8_G32_FP16;
-                operand.layout      = QuantLayout::RowSplit;
-                operand.qdata       = plane->p;
-                operand.scales      = static_cast<const std::byte*>(plane->p) + scale_off;
-                operand.group       = 32;
-                operand.group_size  = 32;
-                operand.scale_dtype = DType::FP16;
-                out.decoded.push_back(std::move(plane));
-                operand.ndim          = 2;
-                operand.n             = operand.shape[0] = operand.padded_shape[0] = source.n;
-                operand.k             = operand.shape[1] = operand.padded_shape[1] = source.k;
-                operand.payload       = operand.qdata;
-                operand.payload_bytes = out.decoded.back()->bytes;
-                target = QType::Q8_G32_FP16;
-            }
-            if (operands.empty()) {
-                out.format     = target;
-                out.integer_a8 = false;
-            } else if (out.format != target || out.integer_a8) {
-                throw std::invalid_argument(model.weight(id).name +
-                                            ": native expert bank has mixed formats or policies");
-            }
-            operands.push_back(operand);
-            continue;
-        }
-        // integer_a8 marks the int8 tensor-core route. The FP8 E4M3 route is selected by the format
-        // (moe_experts_native reads FP8_E4M3FN_ROW_BF16 and quantizes the activation to E4M3
-        // itself, ignoring integer_a8), so an FP8 bank is not an "integer A8" bank; keeping the
-        // flag false also makes the executor's binding match the op test's verified
-        // integer_a8=false path.
-        const bool a8 = format != QType::BF16 && format != QType::FP8_E4M3FN_ROW_BF16 &&
-                        input.policy != ops::LinearPolicy::A16Only;
-        Weight operand = ops::prepare_native_expert(input, rows, columns, a8);
+        const auto input = model.input(id);
+        const auto format = native_weight(input.weight, 0.0F, /*expert_bank=*/true).qtype;
+        const bool fp8    = format == QType::FP8_E4M3FN_ROW_BF16;
+        const bool a8     = format != QType::BF16 && input.policy != ops::LinearPolicy::A16Only;
+        const bool integer_a8 = a8 && !fp8;
+        const bool e4m3_a16   = fp8 && !a8;
         if (operands.empty()) {
-            out.format = operand.qtype;
-            out.integer_a8 = a8;
-        } else if (operand.qtype != out.format || a8 != out.integer_a8) {
+            out.format     = format;
+            out.integer_a8 = integer_a8;
+            out.e4m3_a16   = e4m3_a16;
+        } else if (format != out.format || integer_a8 != out.integer_a8 ||
+                   e4m3_a16 != out.e4m3_a16) {
             throw std::invalid_argument(model.weight(id).name +
                                         ": native expert bank has mixed formats or policies");
         }
-        operands.push_back(operand);
+        operands.push_back(ops::prepare_native_expert(input, rows, columns, a8));
     }
     out.table = std::make_shared<DeviceBuffer>(operands.size() * sizeof(Weight));
     out.table->copy_from_host(operands.data(), operands.size() * sizeof(Weight));
-    out.operands = std::move(operands);
     return out;
 }
 
@@ -786,9 +716,6 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
-    // Streamed row-scaled FP8 experts under the int8 fallback: the stream requantizes each one to
-    // Q8 group-32, and the located tables hold those operands.
-    bool requantize_fp8 = false;
     // Tensor parallelism: the routed experts [expert_begin, expert_end) the rank holds, the only
     // entries of its tables that are set; the shared expert's tables hold the rank's run of it. A
     // latent MoE's rank holds the layer's groups [group_begin, group_end) and the experts they
@@ -807,7 +734,7 @@ struct MoePlan {
     // Row-scaled FP8 experts in the artifact's files or in pinned memory: the expert stream fills
     // the located tables with the native kernel's operands.
     [[nodiscard]] bool streamed_fp8() const noexcept {
-        return native && (gate.format == QType::FP8_E4M3FN_ROW_BF16 || requantize_fp8);
+        return native && gate.format == QType::FP8_E4M3FN_ROW_BF16;
     }
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
@@ -2096,13 +2023,11 @@ struct Executor::Impl {
                                         "host or disk experts");
         }
         // A CPU product with BF16 activations differs from the E4M3 GPU product.
-        // Streamed conversions also keep their operands on the GPU.
         if (residency != ExpertResidency::Device &&
             options.hybrid_experts.dma_share.value_or(1.0F) < 1.0F &&
             std::any_of(layers.begin(), layers.end(), [](const LayerPlan& layer) {
                 const auto& m = layer.moe;
-                return m.requantize_fp8 ||
-                       (m.native && m.native->gate.format == QType::FP8_E4M3FN_ROW_BF16);
+                return m.native && m.native->gate.format == QType::FP8_E4M3FN_ROW_BF16;
             })) {
             throw std::invalid_argument(
                 "--expert-dma-share: FP8 experts run on the GPU only. "
@@ -3043,15 +2968,15 @@ struct Executor::Impl {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             NativeMoePlan native;
-            native.gate = make_native_table(model, lw.moe.gate, width, h, device.rank(rank).stream);
-            native.up = make_native_table(model, lw.moe.up, width, h, device.rank(rank).stream);
-            native.down = make_native_table(model, lw.moe.down, h, width, device.rank(rank).stream);
+            native.gate = make_native_table(model, lw.moe.gate, width, h);
+            native.up = make_native_table(model, lw.moe.up, width, h);
+            native.down = make_native_table(model, lw.moe.down, h, width);
             native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h,
-                                                   shared_width, device.rank(rank).stream);
+                                                   shared_width);
             native.experts = static_cast<std::int32_t>(lw.moe.gate.size());
             plan.moe.native = std::move(native);
             return plan;
@@ -3064,29 +2989,25 @@ struct Executor::Impl {
             lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
             const auto shared_width =
                 static_cast<std::int32_t>(config.shared_expert_intermediate_size);
-            // Where the FP8 A8 route is not live, a16 runs the stored codes on the A16 route, as
-            // the device banks do (make_native_table), and int8 runs the stream's Q8 operands.
+            // The streamed tables retain the same FP8 operands as the device banks.
             const auto& d       = device.rank(rank);
             const bool fallback = ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
                                   !(model.options().ada_fp8 &&
                                     d.compute_capability() == ops::kSm89ComputeCapability);
-            const bool requantize =
-                fallback && model.options().ada_fp8_fallback == AdaFp8Fallback::Int8;
-            plan.moe.gate           = make_located_fp8_table(lw.moe.located_gate, requantize);
-            plan.moe.up             = make_located_fp8_table(lw.moe.located_up, requantize);
-            plan.moe.down           = make_located_fp8_table(lw.moe.located_down, requantize);
-            plan.moe.requantize_fp8 = requantize;
+            plan.moe.gate = make_located_fp8_table(lw.moe.located_gate);
+            plan.moe.up   = make_located_fp8_table(lw.moe.located_up);
+            plan.moe.down = make_located_fp8_table(lw.moe.located_down);
             NativeMoePlan native;
             for (NativeExpertTable* bank : {&native.gate, &native.up, &native.down}) {
                 bank->format   = plan.moe.gate.format;
-                bank->e4m3_a16 = fallback && !requantize;
+                bank->e4m3_a16 = fallback;
             }
             native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h,
-                                                   shared_width, device.rank(rank).stream);
+                                                   shared_width);
             native.experts     = static_cast<std::int32_t>(lw.moe.located_gate.size());
             plan.moe.native    = std::move(native);
             return plan;
@@ -5462,8 +5383,7 @@ struct Executor::Impl {
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts(),
-                    .requantize  = plan->moe.requantize_fp8});
+                    .own_pool    = i >= text_experts()});
             }
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, true,

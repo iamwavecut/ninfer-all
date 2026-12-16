@@ -41,10 +41,6 @@ struct ExpertStreamLayer {
     // The MTP block, whose experts may be stored wider than the text layers': with slots of their
     // own, the text layers' slots are not sized for them.
     bool own_pool = false;
-    // The int8 fallback of row-scaled FP8 experts: requantize each one to Q8 group-32 as it streams
-    // in, and hold that operand in the layer's tables. The a16 fallback runs the stored codes and
-    // converts nothing.
-    bool requantize = false;
 };
 
 // Where a call of prepare() stands: outside the prompt spans, or one of its layer's calls in a

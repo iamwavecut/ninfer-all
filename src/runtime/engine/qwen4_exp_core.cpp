@@ -453,7 +453,6 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     load.ada_fp8      = options.ada_fp8;
-    load.ada_fp8_fallback = options.ada_fp8_fallback;
     if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:

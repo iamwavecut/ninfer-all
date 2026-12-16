@@ -280,8 +280,6 @@ struct LoadOptions {
     LoopDepthOptions loop_depth;
     // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
     bool ada_fp8 = false;
-    // Which fallback the FP8 experts run when their FP8 A8 route is not live; see AdaFp8Fallback.
-    AdaFp8Fallback ada_fp8_fallback = AdaFp8Fallback::A16;
 };
 
 class Model {

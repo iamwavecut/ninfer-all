@@ -856,8 +856,6 @@ std::string format_server_start_json(
         {"fp8_fuse_rmsnorm", engine_options.fp8_fuse_rmsnorm},
         {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
         {"ada_fp8", engine_options.ada_fp8},
-        {"ada_fp8_fallback",
-         engine_options.ada_fp8_fallback == ninfer::AdaFp8Fallback::A16 ? "a16" : "int8"},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
         {"prefix_reuse", options.allow_prefix_reuse},
