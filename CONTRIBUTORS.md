@@ -48,6 +48,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [JohnMikron](https://github.com/JohnMikron) | Windows builds against a standard vcpkg zlib, Hub paths with native separators, and tests that hold on Windows and cards before Blackwell | [#777](https://github.com/iamwavecut/ninfer-all/pull/777), [#793](https://github.com/iamwavecut/ninfer-all/pull/793), [#795](https://github.com/iamwavecut/ninfer-all/pull/795), [#797](https://github.com/iamwavecut/ninfer-all/pull/797), [#807](https://github.com/iamwavecut/ninfer-all/pull/807) |
 | [FutoTan](https://github.com/FutoTan) | DeepSeek-V4.1's fused vector SwiGLU, local expert-route sort and unrolled Sinkhorn step, its decode exchange through mapped host memory, grouped Q5_K attention outputs and calibrated single-warp Q8_0 projections | [#792](https://github.com/iamwavecut/ninfer-all/pull/792), [#816](https://github.com/iamwavecut/ninfer-all/pull/816), [#861](https://github.com/iamwavecut/ninfer-all/pull/861), [#926](https://github.com/iamwavecut/ninfer-all/pull/926) |
 | [Flo5k5](https://github.com/Flo5k5) | Strict tool calls that end open thinking | [#860](https://github.com/iamwavecut/ninfer-all/pull/860) |
+| [TVHACKS](https://github.com/TVHACKS) | Shared parsing of artifact directories | [#930](https://github.com/iamwavecut/ninfer-all/pull/930) |
 
 ## Work carried from other forks
 
