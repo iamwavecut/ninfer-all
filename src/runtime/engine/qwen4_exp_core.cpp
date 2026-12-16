@@ -16,6 +16,7 @@
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
 #include "models/qwen4_exp/ngram_profile.h"
@@ -1181,7 +1182,7 @@ struct Qwen4ExpCore::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
-    runtime::VisionEmbeddingCache* const vision_cache;
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     // Nonzero fixes the text prefill grid for this Engine, including requests that bypass reuse.
     const std::uint32_t stable_chunk;
@@ -1309,9 +1310,7 @@ struct Qwen4ExpCore::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
-          vision_cache(options.vision_embedding_cache && options.media_cache_bytes != 0
-                           ? i.frontend.vision_embedding_cache()
-                           : nullptr),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(options.context_cache.enabled),
           stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk
                                                             : 0),
@@ -2916,19 +2915,24 @@ struct Qwen4ExpCore::Impl {
             std::vector<models::qwen4_exp::MediaItem> items;
             items.reserve(control.items.size());
             for (std::size_t i = 0; i < control.items.size(); ++i) {
-                items.push_back({.patches = data.media_payloads.at(selection.begin + i)->span(),
-                                 .control = &control.items[i]});
+                const std::size_t item = selection.begin + i;
+                const auto& payload    = *data.media_payloads.at(item);
+                items.push_back({.patches = payload.span(),
+                                 .control = &control.items[i],
+                                 .key = encoded_media.key(data.vision_items.at(item), payload, 0,
+                                                          control.items[i].merged_count,
+                                                          instance.model->config().hidden_size)});
             }
             const auto vision_start = Clock::now();
-            const auto round =
-                executor.set_media(r.slot, items, data.positions, data.rope_delta, vision_cache);
+            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta,
+                                                  encoded_media.cache);
             const double elapsed = seconds(vision_start, Clock::now());
             if (round.encoded || round.cached) { r.vision_seconds += elapsed; }
             if (round.streamed_bytes > 0) {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);
                 r.streamed_bytes += round.streamed_bytes;
                 // With reuse enabled, a round may also hash, capture or restore embeddings.
-                r.streamed_seconds += vision_cache ? round.streamed_seconds : elapsed;
+                r.streamed_seconds += encoded_media.cache ? round.streamed_seconds : elapsed;
             }
             r.media_ready = std::min(round.ready, selection.ready);
         }

@@ -470,47 +470,42 @@ MediaPreprocessCache::find_vision_embedding(const MediaCacheKey& key, std::size_
     return found->second.media.payload;
 }
 
-bool MediaPreprocessCache::capture_vision_embedding(const MediaCacheKey& key, std::size_t elements,
-                                                    const Writer& write) {
+std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::capture_vision_embedding(const MediaCacheKey& key, std::size_t elements,
+                                               const Writer& write) {
     auto& state = *impl_->state;
     if (key.stage != MediaCacheStage::VisionEmbedding || !elements ||
         elements > state.capacity_bytes / sizeof(std::uint16_t)) {
-        return false;
+        return {};
     }
-    auto payload = impl_->try_allocate_payload(elements);
-    if (!payload) { return false; }
+    const std::shared_ptr<qwen3_5::PreparedMediaPayload> payload =
+        impl_->try_allocate_payload(elements);
+    if (!payload) { return {}; }
     // Do not wait for the device with the cache locked. Publish only after a
     // successful copy. Another request may have finished the same key meanwhile.
     write(payload->mutable_span());
-    const auto output = payload->span();
-    const auto bytes  = output.size_bytes();
+    const auto bytes = payload->span().size_bytes();
     std::lock_guard lock(state.mutex);
     if (auto found = state.ready.find(key); found != state.ready.end()) {
-        const auto& prior = found->second.media.payload;
-        if (!prior || prior->patch_elements != elements ||
-            !std::equal(output.begin(), output.end(), prior->span().begin())) {
-            return false;
-        }
         state.lru.splice(state.lru.begin(), state.lru, found->second.lru);
-        return true;
+        return payload;
     }
     try {
         // The same LRU and the same retained budget cover patches and outputs.
         while (state.retained_bytes > state.capacity_bytes - bytes) {
-            if (!state.evict_one_locked()) { return false; }
+            if (!state.evict_one_locked()) { return payload; }
         }
         state.lru.push_front(key);
         try {
-            state.ready.emplace(
-                key, Impl::Ready{PreparedMedia{.item = {}, .payload = std::move(payload)}, bytes,
-                                 state.lru.begin()});
+            state.ready.emplace(key, Impl::Ready{PreparedMedia{.item = {}, .payload = payload},
+                                                 bytes, state.lru.begin()});
         } catch (...) {
             state.lru.pop_front();
             throw;
         }
         state.retained_bytes += bytes;
-        return true;
-    } catch (const std::bad_alloc&) { return false; }
+    } catch (const std::bad_alloc&) {}
+    return payload;
 }
 
 namespace {
@@ -539,26 +534,35 @@ MediaCacheKey embedding_media_key(const runtime::VisionEmbeddingKey& key) {
 
 } // namespace
 
+namespace {
+
+runtime::VisionEmbeddingLease
+lease_of(std::shared_ptr<const qwen3_5::PreparedMediaPayload> payload) noexcept {
+    if (!payload) { return {}; }
+    const auto values = payload->span();
+    return {std::shared_ptr<const std::uint16_t>(std::move(payload), values.data()), values.size()};
+}
+
+} // namespace
+
 runtime::VisionEmbeddingLease
 MediaPreprocessCache::lookup(const runtime::VisionEmbeddingKey& key) noexcept {
     const auto elements = key.elements();
     if (!elements) { return {}; }
     try {
-        auto payload = find_vision_embedding(embedding_media_key(key), elements);
-        if (!payload) { return {}; }
-        const auto* data = payload->span().data();
-        return {std::shared_ptr<const std::uint16_t>(std::move(payload), data), elements};
+        return lease_of(find_vision_embedding(embedding_media_key(key), elements));
     } catch (...) { return {}; }
 }
 
-bool MediaPreprocessCache::capture(const runtime::VisionEmbeddingKey& key, const Writer& write) {
+runtime::VisionEmbeddingLease MediaPreprocessCache::capture(const runtime::VisionEmbeddingKey& key,
+                                                            const Writer& write) {
     const auto elements = key.elements();
-    if (!elements) { return false; }
+    if (!elements) { return {}; }
     MediaCacheKey media;
     try {
         media = embedding_media_key(key);
-    } catch (const std::bad_alloc&) { return false; }
-    return capture_vision_embedding(media, elements, write);
+    } catch (const std::bad_alloc&) { return {}; }
+    return lease_of(capture_vision_embedding(media, elements, write));
 }
 
 void MediaPreprocessCache::clear() noexcept {

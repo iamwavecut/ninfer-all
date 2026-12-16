@@ -2311,7 +2311,8 @@ struct Executor::Impl {
 
     // The soft tokens of a chunk's media into its FP32 embeddings h, item by item; the device
     // tower encodes as many of an item's units at once as its capacity holds.
-    void place_media(std::span<const ChunkMedia> media, float* h) {
+    void place_media(std::span<const ChunkMedia> media, float* h,
+                     runtime::VisionEmbeddingCache* cache) {
         const VisionConfig& vc = *model.vision_config();
         const int pooling      = int(vc.pooling_kernel_size);
         std::size_t unit_row   = 0; // this item's first entry of d_unit_rows
@@ -2356,6 +2357,18 @@ struct Executor::Impl {
                 auto* soft = static_cast<__nv_bfloat16*>(
                     workspace->alloc_bytes(std::size_t(n) * tokens * hidden * 2).data);
                 vision->encode(patches, n, item.grid_w, item.grid_h, soft, *workspace, stream);
+                const std::size_t each = std::size_t(tokens) * hidden;
+                for (int k = 0; cache != nullptr && k < n; ++k) {
+                    if (std::size_t(u + k) >= item.keys.size() ||
+                        item.keys[u + k].elements() != each) {
+                        continue;
+                    }
+                    cache->capture(item.keys[u + k], [&](std::span<std::uint16_t> unit) {
+                        CUDA_CHECK(cudaMemcpyAsync(unit.data(), soft + k * each, unit.size_bytes(),
+                                                   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    });
+                }
                 vision_kernels::scatter_rows(soft, n * tokens, tokens, hidden, rows + u, h,
                                              stream);
             }
@@ -2380,7 +2393,8 @@ struct Executor::Impl {
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
-                 std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0) {
+                 std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0,
+                 runtime::VisionEmbeddingCache* media_cache = nullptr) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && media.empty() && branches.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -2406,7 +2420,7 @@ struct Executor::Impl {
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
-        pass(pieces, tokens, media, branches);
+        pass(pieces, tokens, media, branches, media_cache);
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2824,7 +2838,8 @@ struct Executor::Impl {
     // the products, norms, routers and experts run over all its rows at once, the keys, values and
     // attention of each piece over its own sequence. Media and branches come with one piece.
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
-              std::span<const ChunkMedia> media, std::span<const std::uint32_t> branches) {
+              std::span<const ChunkMedia> media, std::span<const std::uint32_t> branches,
+              runtime::VisionEmbeddingCache* media_cache = nullptr) {
         const int t          = int(tokens.size());
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
@@ -2894,7 +2909,7 @@ struct Executor::Impl {
         media_timed = !media.empty();
         if (media_timed) {
             CUDA_CHECK(cudaEventRecord(media_begin, stream));
-            place_media(media, h);
+            place_media(media, h, media_cache);
             CUDA_CHECK(cudaEventRecord(media_end, stream));
         }
         // Masks: each piece's sliding ring (its rows of mask_ring) and full-attention prefix (its
@@ -4057,8 +4072,8 @@ std::string Executor::expert_cpu_description() const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ChunkMedia> media,
-                       std::uint32_t state_at) {
-    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at);
+                       std::uint32_t state_at, runtime::VisionEmbeddingCache* media_cache) {
+    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at, media_cache);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,

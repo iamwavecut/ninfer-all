@@ -263,10 +263,6 @@ EngineOptions with_family_attention(EngineOptions options) {
             "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
             "Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
     }
-    if (options.vision_embedding_cache &&
-        (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
-        throw std::invalid_argument("--vision-embedding-cache requires Qwen4 or Flash-Next Vision");
-    }
     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
         own_family_artifact(options.artifact_path) &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path)) {

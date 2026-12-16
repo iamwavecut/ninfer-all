@@ -12,6 +12,7 @@
 #include "models/expert_profile.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -646,6 +647,7 @@ struct Gemma4Core::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // the drafter's drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -741,6 +743,7 @@ struct Gemma4Core::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
@@ -750,8 +753,7 @@ struct Gemma4Core::Impl {
                  options.speculative.backend == SpeculativeBackend::DSpark),
           backend(options.speculative.backend),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1663,33 +1665,45 @@ struct Gemma4Core::Impl {
     }
 
     // The media units of prompt tokens [begin, end), item by item, consecutive units of an item
-    // together; each lies whole in the range. With the CPU tower their soft tokens are computed
-    // here, into `host`, which must outlive the forward pass.
-    std::vector<models::gemma4::ChunkMedia> chunk_media(Request& r, std::uint32_t begin,
-                                                        std::uint32_t end,
-                                                        std::vector<std::vector<std::uint16_t>>& host) {
+    // together; each lies whole in the range. A unit whose soft tokens the cache holds carries
+    // them; the CPU tower computes the others' here. `host` keeps both and must outlive the forward
+    // pass.
+    std::vector<models::gemma4::ChunkMedia>
+    chunk_media(Request& r, std::uint32_t begin, std::uint32_t end,
+                std::vector<runtime::VisionEmbeddingLease>& host) {
         std::vector<models::gemma4::ChunkMedia> out;
         if (r.media.empty()) { return out; }
         const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
         const auto& vc   = *instance.model->vision_config();
         const std::size_t features = vc.patch_features();
+        const std::size_t hidden   = instance.model->config().hidden_size;
         for (std::size_t i = 0; i < data.vision_items.size(); ++i) {
             const auto& item  = data.vision_items[i];
             const int gw = item.grid.width, gh = item.grid.height;
-            const std::size_t per_unit = std::size_t(gw) * gh;
-            const auto patches         = data.media_payloads.at(i)->span();
+            const std::size_t unit_values = std::size_t(gw) * gh * features;
+            const auto& payload           = *data.media_payloads.at(i);
             std::optional<models::gemma4::ChunkMedia> run;
             std::size_t first_unit = 0;
             const auto flush = [&] {
                 if (!run) { return; }
                 const std::size_t units = run->rows.size();
-                run->patches = patches.subspan(first_unit * per_unit * features,
-                                               units * per_unit * features);
+                run->patches =
+                    payload.span().subspan(first_unit * unit_values, units * unit_values);
                 if (instance.cpu_vision) {
-                    const auto start = Clock::now();
-                    host.push_back(instance.cpu_vision->encode(run->patches, int(units), gw, gh));
+                    const auto start  = Clock::now();
+                    const auto tokens = std::make_shared<const std::vector<std::uint16_t>>(
+                        instance.cpu_vision->encode(run->patches, int(units), gw, gh));
                     r.vision_seconds += seconds(start, Clock::now());
-                    run->embeddings = host.back();
+                    const std::size_t each = tokens->size() / units;
+                    for (std::size_t u = 0; encoded_media.cache && u < units; ++u) {
+                        if (run->keys[u].elements() != each) { continue; }
+                        encoded_media.cache->capture(
+                            run->keys[u], [&](std::span<std::uint16_t> unit) {
+                                std::copy_n(tokens->data() + u * each, each, unit.data());
+                            });
+                    }
+                    host.push_back({{tokens, tokens->data()}, tokens->size()});
+                    run->embeddings = host.back().span();
                     run->patches    = {};
                 }
                 out.push_back(std::move(*run));
@@ -1705,13 +1719,26 @@ struct Gemma4Core::Impl {
                     flush();
                     continue;
                 }
+                const auto row = static_cast<std::uint32_t>(span.begin - begin);
+                const runtime::VisionEmbeddingKey key =
+                    encoded_media.key(item, payload, unit * unit_values, span.count, hidden);
+                if (key.elements() != 0) {
+                    if (auto kept = encoded_media.cache->lookup(key)) {
+                        flush();
+                        out.push_back(
+                            {.grid_w = gw, .grid_h = gh, .embeddings = kept.span(), .rows = {row}});
+                        host.push_back(std::move(kept));
+                        continue;
+                    }
+                }
                 if (!run) {
                     run.emplace();
                     run->grid_w = gw;
                     run->grid_h = gh;
                     first_unit  = unit;
                 }
-                run->rows.push_back(static_cast<std::uint32_t>(span.begin - begin));
+                run->rows.push_back(row);
+                run->keys.push_back(key);
             }
             flush();
         }
@@ -2065,13 +2092,14 @@ struct Gemma4Core::Impl {
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
-        std::vector<std::vector<std::uint16_t>> host_embeddings;
+        std::vector<runtime::VisionEmbeddingLease> host_embeddings;
         const auto media = chunk_media(r, r.prefilled, r.prefilled + n, host_embeddings);
         // A chunk before the prompt's end leaves no logits: its last block only writes its keys
         // and values.
         executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, media,
-                         prefill_state_at(r));
-        if (!media.empty() && !instance.cpu_vision) {
+                         prefill_state_at(r), encoded_media.cache);
+        if (std::any_of(media.begin(), media.end(),
+                        [](const auto& item) { return item.embeddings.empty(); })) {
             r.vision_seconds += executor.last_media_seconds();
         }
         end_prefill(request, n, 0, 1);

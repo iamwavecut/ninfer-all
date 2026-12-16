@@ -167,10 +167,12 @@ struct ExecutorOptions {
     TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
 };
 
-// One media item of a prompt for the Vision tower: its patches and the frontend's control.
+// One media item of a prompt for the Vision tower: its patches, the frontend's control and the name
+// of its embeddings in the cache set_media() takes.
 struct MediaItem {
     std::span<const std::uint16_t> patches;
     const qwen3_5::VisionItemControl* control = nullptr;
+    runtime::VisionEmbeddingKey key;
 };
 
 // One media round covers both encoded and cached items. Only an encoder miss

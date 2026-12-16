@@ -12,6 +12,7 @@
 #include "runtime/contract/resources.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "runtime/prefix_cache/cost.h"
 
 #include <cstddef>
@@ -1328,7 +1329,7 @@ private:
     friend std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                    DeviceContext&, const StartupObserver&,
                                                    std::unique_ptr<execution::NativeExpertRuntime>,
-                                                   const Steering*);
+                                                   const Steering*, const VisionEmbeddings&);
 };
 
 namespace detail {
@@ -1500,11 +1501,12 @@ struct RuntimeContractAccess {
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                                       SequencePlan&& plan, DeviceContext& device,
                                                       const StartupObserver& startup_observer);
-// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for.
-[[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
-                                                      SequencePlan&& plan, DeviceContext& device,
-                                                      const StartupObserver& startup_observer,
-                                                      std::unique_ptr<execution::NativeExpertRuntime> experts,
-                                                      const Steering* steering);
+// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for;
+// `embeddings` is the cache of encoded media.
+[[nodiscard]] std::unique_ptr<Program>
+create_program(const execution::Parameters& parameters, SequencePlan&& plan, DeviceContext& device,
+               const StartupObserver& startup_observer,
+               std::unique_ptr<execution::NativeExpertRuntime> experts, const Steering* steering,
+               const VisionEmbeddings& embeddings);
 
 } // namespace ninfer::models::qwen3_5

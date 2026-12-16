@@ -33,7 +33,6 @@
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/qwen3_5/execution/vision.h"
-#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/cast.h"
@@ -1817,12 +1816,6 @@ struct Executor::Impl {
     // prompts (workspace_lend_from).
     std::optional<qwen3_5::execution::VisionParameters> vision_parameters;
     std::unique_ptr<qwen3_5::execution::VisionContext> vision_context;
-    // RAM-only: scope keys to this immutable executor instance, including
-    // its actual weights and device path. Never reuse across executor lifetimes.
-    const std::uint64_t vision_cache_instance = [] {
-        static std::atomic<std::uint64_t> next{1};
-        return next.fetch_add(1, std::memory_order_relaxed);
-    }();
     qwen3_5::execution::VisionWorkspacePlan vision_plan;
     std::size_t vision_window = 0;
     DeviceBuffer vision_backing, vision_embeddings;
@@ -3785,16 +3778,6 @@ struct Executor::Impl {
         const std::size_t h = config.hidden_size;
         std::size_t column  = 0;
         MediaRound round{.ready = static_cast<std::uint32_t>(tokens)};
-        runtime::VisionDigest encoder{};
-        if (cache) {
-            try {
-                const std::string identity =
-                    std::string(vision_context ? "qwen4-resident-serial-bf16-v1:"
-                                               : "qwen4-overlay-serial-bf16-v1:") +
-                    std::to_string(vision_cache_instance);
-                encoder = qwen3_5::frontend::sha256(identity);
-            } catch (...) { cache = nullptr; }
-        }
         for (const MediaItem& item : items) {
             const auto& control = *item.control;
             // An item wholly inside the prefix the sequence holds is in its state already.
@@ -3811,10 +3794,10 @@ struct Executor::Impl {
                 break;
             }
             void* const into = static_cast<std::byte*>(vision_embeddings.p) + column * h * 2;
-            const auto key = cache ? qwen3_5::vision_embedding_key(
-                encoder, item.patches, control, h) : runtime::VisionEmbeddingKey{};
-            const auto hit = cache && key.elements() ? cache->lookup(key)
-                : runtime::VisionEmbeddingLease{};
+            const runtime::VisionEmbeddingKey& key = item.key;
+            const auto hit        = cache && key.elements() == control.merged_count * h
+                                        ? cache->lookup(key)
+                                        : runtime::VisionEmbeddingLease{};
             const bool usable_hit = hit && hit.elements == key.elements();
             if (usable_hit) {
                 CUDA_CHECK(cudaMemcpyAsync(into, hit.span().data(), hit.span().size_bytes(),
@@ -3834,7 +3817,7 @@ struct Executor::Impl {
                 round.streamed_seconds +=
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             }
-            if (!usable_hit && cache && key.elements()) {
+            if (!usable_hit && cache && key.elements() == control.merged_count * h) {
                 (void)cache->capture(key, [&](std::span<std::uint16_t> output) {
                     CUDA_CHECK(cudaMemcpyAsync(output.data(), into, output.size_bytes(),
                                                cudaMemcpyDeviceToHost, ranks[0].stream));

@@ -843,14 +843,15 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer) {
-    return create_program(parameters, std::move(plan), device, startup_observer, {}, nullptr);
+    return create_program(parameters, std::move(plan), device, startup_observer, {}, nullptr, {});
 }
 
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer,
                                         std::unique_ptr<execution::NativeExpertRuntime> experts,
-                                        const Steering* steering) {
+                                        const Steering* steering,
+                                        const VisionEmbeddings& embeddings) {
     if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
     if (plan.impl_->parameters != &parameters) {
         throw std::invalid_argument("sequence plan belongs to another model instance");
@@ -865,6 +866,7 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
     auto impl = std::make_unique<detail::ProgramImpl>(parameters, *plan.impl_, device,
                                                       startup_observer, std::move(experts),
                                                       steering);
+    impl->vision_embeddings = embeddings;
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));
 }

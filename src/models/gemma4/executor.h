@@ -30,6 +30,7 @@
 #include "models/score_rows.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <cuda_runtime.h>
 
@@ -110,12 +111,14 @@ struct ExecutorOptions {
 // (grid_w / pooling) x (grid_h / pooling) soft tokens fill the rows from there. The units come as
 // their patches, BF16 [units][grid_h * grid_w][patch features] in host memory, which the device
 // tower encodes, or as soft-token embeddings already computed (the CPU tower), BF16
-// [units][tokens][hidden] in host memory.
+// [units][tokens][hidden] in host memory. `keys` names each unit's soft tokens in the cache
+// forward() takes, which gets those it encodes.
 struct ChunkMedia {
     std::int32_t grid_w = 0, grid_h = 0;
     std::span<const std::uint16_t> patches;
     std::span<const std::uint16_t> embeddings;
     std::vector<std::uint32_t> rows;
+    std::vector<runtime::VisionEmbeddingKey> keys;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
@@ -197,7 +200,7 @@ public:
     // bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, runtime::VisionEmbeddingCache* media_cache = nullptr);
     // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
     // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
     // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its

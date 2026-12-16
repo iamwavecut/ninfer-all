@@ -1107,6 +1107,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 // The first item starts encoding on CPU threads while other lanes decode.
                 request.prefill->vision->submit_next_item();
             } else if (vision_broker) {
@@ -1117,6 +1118,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 request.prefill->vision->submit_next_item();
             } else {
                 request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
@@ -1124,6 +1126,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
                     *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
                     vision_handoff_peak_bytes);
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
             }
         }
 

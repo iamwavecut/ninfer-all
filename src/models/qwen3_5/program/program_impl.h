@@ -1082,6 +1082,7 @@ public:
     // Declared before `requests`, whose Vision sessions borrow both.
     std::optional<execution::VisionResidencyBroker> vision_broker;
     std::optional<execution::PinnedResultPool> vision_results;
+    VisionEmbeddings vision_embeddings;
     std::array<RequestControl, kMaximumConcurrency> requests;
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
 
