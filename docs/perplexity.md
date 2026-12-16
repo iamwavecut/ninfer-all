@@ -26,10 +26,11 @@ artifact (`--config FILE`); the command line overrides it.
 
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. The available Main
-KV representations are the server's ten: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`,
-`rk2v4-e8`, `nvfp4`, `k8v4`, and `bf16p`, which scores as `bf16` does. Inkling 2 scores its MXFP8
+KV representations are the server's: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`,
+`rk2v4-e8`, `nvfp4`, `k8v4`, the [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) `sk4v4`, `sk4v2` and `sk2v2`, and `bf16p`, which scores as
+`bf16` does. Inkling 2 scores its MXFP8
 default without `--kv-dtype` (`mxfp8`) and quantizes the same eight full-attention visits under
-`int8`, `rk8v4` or `rk4v4`; the windowed rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Its
+`int8`, `rk8v4`, `rk4v4` or a sealed format; the windowed rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Its
 `--loop-kv last-full` or `last-all` scores the [shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv) in calls of
 up to 256 tokens; `report.json` records the mode as `loop_kv`. A model with a
 [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running), its own or an overlay that `--loop-adapter` attaches, scores the
@@ -39,7 +40,7 @@ otherwise, as Inkling 2 scores [LoopCD-Hidden](https://iamwavecut.github.io/ninf
 `report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega` and
 `loop_cd_ref`. Flint
 scores its F16 cache without `--kv-dtype` (or with `bf16`) and quantizes its 14 full-attention
-blocks under `int8`, `rk8v4` or `rk4v4` ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); DeepSeek-V4.1 keeps BF16 and
+blocks under `int8`, `rk8v4`, `rk4v4` or a sealed format ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); DeepSeek-V4.1 keeps BF16 and
 scores it without `--kv-dtype` or with `--kv-dtype bf16`. DeepSeek-V4.1 reads every window from
 `<｜begin▁of▁sentence｜>`, which it puts in front of a window that lacks it; the scored tokens stay
 the window's own.

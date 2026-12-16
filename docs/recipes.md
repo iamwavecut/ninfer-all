@@ -56,7 +56,7 @@ is `true`):
 |---|---|
 | `--model-id` | the public model name in the API |
 | `--max-context`, `--kv-capacity` | each sequence's context ceiling, and the shared KV capacity (`auto` takes what is free after the weights; omitted means `auto` with the default hybrid prefix cache and `--max-context` with the checkpoint catalog) |
-| `--kv-dtype` | KV-cache storage: ten formats from `bf16` to `rk2v4-e8` and the lossless `bf16p`; `rk8v4` is the all-round choice, `rk4v4` the longest windows ([context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)) |
+| `--kv-dtype` | KV-cache storage: ten formats from `bf16` to `rk2v4-e8`, the lossless `bf16p` among them, and the trellis-coded `sk4v4`, `sk4v2` and `sk2v2`; `rk8v4` is the all-round choice, `rk4v4` the longest windows ([context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)) |
 | `--gdn-state-fp16` | keep the Gated DeltaNet recurrent state in FP16 |
 | `--rope-yarn` | past the native window, YaRN instead of plain RoPE |
 | `--spec`, `--draft-tokens`, `--draft-model` | Drafting method, number of proposals per round and companion artifact for DMTP or DSpine. See [the options for each drafter](https://iamwavecut.github.io/ninfer-all/docs/options.html#common-options) for supported widths. |

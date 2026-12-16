@@ -87,7 +87,8 @@ its model configuration and weight representations;
 `--kv-dtype` independently selects runtime KV storage, BF16 by default. Nine formats — `bf16`,
 `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `k8v4`, `nvfp4` — are accepted on every
 build target, and the tenth, `bf16p`, from sm_75 on: the Blackwell-only `mma.sync...kind::f8f6f4` restriction applies to FP8/NVFP4
-*weights and activations*, not to KV storage. Measured size, decode speed and perplexity of seven of
+*weights and activations*, not to KV storage. The three [sealed formats](#sealed-kv), `sk4v4`, `sk4v2`
+and `sk2v2`, run on every target too. Measured size, decode speed and perplexity of seven of
 them on an RTX 3090 are in [performance](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#kv-formats-on-qwen38-27b) and the
 [configuration calculator](https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html).
 
@@ -187,6 +188,55 @@ work, which the plan repeats. A start from storage also waits for the weights, a
 Every model that `ninfer-serve` loads takes the option, also through `--config`. The router
 (`--models-dir`) and `--copies` refuse it: plan each model or copy by itself. `ninfer`, `ninfer-perplexity`
 and Dexter-1 do not have it.
+
+### Sealed KV
+
+`--kv-dtype sk4v4`, `sk4v2` and `sk2v2` code the KV cache a page of 64 tokens at a time, four or two
+bits a key and a value. The method is SealKV's ([arXiv 2612.02036](https://arxiv.org/abs/2612.02036)):
+each block of 16 rows gives up its mean, and the rest goes into a trellis code, whose steps are
+closer together than those of a plain 4-bit or 2-bit grid. A request's first page and its last 64 to 127 tokens
+before the current one stay INT8, so what the model reads most loses least.
+
+| Format | Bits a key / value | Bytes a token and KV head (D = 256) | Against `rk4v4` |
+|---|---|---:|---:|
+| `sk4v4` | 4 / 4 | 278 | -1% |
+| `sk4v2` | 4 / 2 | 214 | -24% |
+| `sk2v2` | 2 / 2 | 150 | -46% |
+
+Each sequence state also holds its INT8 rows: 129 KiB a layer and KV head, 8.3 MiB in all on
+Qwen3.8-27B (16 layers of 4 KV heads).
+
+Measured with Qwen3.8-27B GSQ-RCO IQ3_S on an RTX 3090, one run each (2026-12-16). The perplexities
+are over 57,337 tokens of a book and of C++ code in windows of 8,192. The look-ups ask for 150 of 576
+seven-digit codes that stand in three prompts of about 100,000 characters, under station names one
+letter apart. The speeds are of a 33,934-token prompt:
+
+| Format | Perplexity, book | Perplexity, code | Look-ups right | Prefill | Decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` | 6.8767 | 1.7369 | 124 of 150 | 1.52K tok/s | 49.2 tok/s |
+| `sk4v4` | 6.8767 | 1.7373 | 123 | 1.66K tok/s | 56.7 tok/s |
+| `rk4v4` | 6.8856 | 1.7404 | 125 | 1.66K tok/s | 56.5 tok/s |
+| `sk4v2` | 6.8836 | 1.7404 | 128 | 1.66K tok/s | 56.7 tok/s |
+| `sk2v2` | 6.9071 | 1.7482 | 127 | 1.65K tok/s | 57.3 tok/s |
+
+`sk4v4` scores as `bf16` does, `sk4v2` as `rk4v4` does in 24% less memory, and `sk2v2` 0.4-0.7%
+worse than `bf16`. The look-ups tell none of the formats apart: a few answers more or less are chance.
+
+Two bits a value can change what a model decides to do. The look-ups call the numbers "vault codes",
+and Qwen4-35B-A3B UD-IQ1_S declined to give them in 8 of 80 sampled answers with `sk4v2` and in 8 of
+80 with `sk2v2`, but in none of 80 with `int8`, `rk4v4` or `sk4v4`. Called "catalogue numbers", it
+found 117 of 150 with `sk2v2` and 103 with `int8`. Qwen3.8-27B declined in none of 80 with any of the
+five formats. Prefer `sk4v4` where the answers must stay those of a larger cache, and try the 2-bit
+formats on your own prompts first.
+
+On Qwen4-35B-A3B UD-IQ1_S (RTX 3090, device experts, 6,000-token prompts, no drafts) one request
+decodes at 179 tok/s with `sk4v4` or `sk2v2` and 185 with `int8`, and four at 399, 398 and 389 in all.
+
+Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the three formats, with one
+or many requests, speculation, the context cache, pipeline stages and tensor parallelism by heads. An
+MTP block or drafter beside them keeps its own cache in `rk4v4`. Gemma 4, DeepSeek-V4.1 and Hy4-Flash
+refuse them, and so do `--kv-resident` with a number, `--graft` and `--tensor-attention positions`. The layout and the kernels are in
+[Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html).
 
 ### KV host tier
 
