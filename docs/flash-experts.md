@@ -291,6 +291,15 @@ cache](#the-expert-cache)). The CPU threads are pinned one to a physical core an
 requests decode, so a call's products start without a wake-up; the thread that drives the GPU is
 left unpinned.
 
+The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
+have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
+device cache, one request without drafting, on an RTX 5090 D and a Core Ultra 7 270K Plus (24 cores
+without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs):
+
+| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 (default) | 22 | 24 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| decode, tok/s | 154.6 | 163.8 | 158.1 | 164.8 | 170.3 | 176.5 | 168.1 | 59.7 |
+
 The CPU computes the GPU's decode products bit for bit, so outputs, log probabilities and context
 images do not depend on the share, on `auto`'s choices or on the thread count. The activations are
 quantized as the GPU quantizes them (q8_1: per 32 values `d = amax / 127`, codes `round(v / d)`,

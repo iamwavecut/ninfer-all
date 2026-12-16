@@ -485,8 +485,8 @@ own:
 - **The split.** `--expert-dma-share auto` (the default) gives each call the split whose copies and
   CPU products end soonest by the copy and CPU times of earlier calls; a fixed `F` copies that
   fraction of the misses and leaves the CPU the experts with the fewest pairs; `1` copies every
-  miss. `--expert-cpu-threads N` sets the pool, by default one thread per physical core and at
-  most half the usable CPUs, pinned and spinning while requests decode.
+  miss. `--expert-cpu-threads N` sets the pool, by default one thread per physical core, one
+  usable CPU in eight staying free, pinned and spinning while requests decode.
 - **Arithmetic.** For each pair the CPU computes the expert's gate and up rows over the call's q8_1
   activation (the guarded input the GPU quantized, copied to host memory with the route weights and
   guard factors), the clamped SwiGLU with the guard factor taken back, rounded to BF16 and

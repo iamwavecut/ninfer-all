@@ -167,8 +167,19 @@ std::vector<int> physical_core_cpus() {
 }
 
 std::uint32_t pool_cpu_count() {
-    const auto cores = std::uint32_t(physical_core_cpus().size());
-    return std::max(1U, std::min(cores, usable_cpus() / 2));
+#ifdef __linux__
+    const auto logical = std::uint32_t(allowed_cpus().size());
+#else
+    const auto logical = std::uint32_t(usable_cpus());
+#endif
+    return pool_cpu_count(std::uint32_t(physical_core_cpus().size()), logical, usable_cpus());
+}
+
+std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical, std::uint32_t usable) {
+    const auto share =
+        std::uint32_t(std::uint64_t{usable} * cores / std::max({1U, cores, logical}));
+    const auto spare = (usable + 7) / 8;
+    return std::max(1U, std::min(share, usable - spare));
 }
 
 std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum) {
