@@ -240,13 +240,13 @@ instantiations, and is staged for apps, the product benchmark and tests. Local b
 the static libraries. The packager checks device images in the kernel DLL and the shared runtime
 DLL.
 
-Every push to `master` cancels the running build, which saves the objects it completed for the
-next run. Feature branches build
+A push to `master` that starts a release cancels the previous release build. That build saves its
+completed objects for the next run. Feature branches build
 only through a manual run, which builds the packages without publication by default. Select
 `publish` on `master` to publish. Both final Windows and both final Linux jobs must pass before
-publication. The workflow creates an source-identified `YYYY-MM-DD.N` release,
-then marks it **latest** after checking every uploaded asset. It leaves an older latest release
-available if compilation, packaging or upload fails. See [release process](maintainer/release-process.md).
+publication. The workflow creates a `YYYY-MM-DD.N` release for the source revision,
+then marks it **latest** after checking every uploaded asset. Earlier releases remain available
+with their original assets. See [release process](maintainer/release-process.md).
 
 For a local build, `scripts\package-release.ps1` (or `.\scripts\build.ps1 -Package`) derives the
 Toolkit and device images from `CMakeCache.txt`. It requires `cuobjdump` in that Toolkit and `7z`

@@ -42,6 +42,8 @@ if args[0] == 'api':
     elif '/releases?per_page=100' in route:
         rows = ([dict(id=1, tag_name=tag, draft=mode != 'published', target_commitish=os.environ['GITHUB_SHA'])]
                 if mode in ('draft', 'published') or created_path.exists() else [])
+        rows.append(dict(id=9, tag_name='2026-10-22.1', target_commitish='f'*40, draft=False,
+                         prerelease=False, published_at='2026-10-22T01:00:00Z'))
         print(json.dumps([rows] if '--slurp' in args else rows))
     elif '/releases/tags/' in route:
         # A draft for a tag that does not exist yet is available only by release ID.
@@ -56,6 +58,8 @@ if args[0] == 'api':
                 digest = hashlib.sha256(p.read_bytes()).hexdigest()
                 assets.append(dict(name=p.name, size=p.stat().st_size,
                                    digest='sha256:' + ('0'*64 if mode == 'bad-remote' else digest)))
+        if mode == 'changed-latest' and route.endswith('/releases/latest'):
+            assets.pop()
         print(json.dumps(dict(id=1, tag_name=tag, target_commitish=os.environ['GITHUB_SHA'], draft=False, prerelease=False, published_at='2026-10-23T12:00:00Z', assets=assets)))
     else:
         raise SystemExit('Unexpected API call: ' + route)
@@ -103,6 +107,11 @@ class NativePublicationTest(unittest.TestCase):
         self.assertLess(verification, edit)
         self.assertIn('--latest', calls[edit])
         self.assertTrue(any('--method' in c and 'POST' in c and any(a.endswith('/releases') for a in c) for c in calls))
+        self.assertFalse(any('DELETE' in c or 'delete' in c for c in calls))
+
+    def test_published_inventory_must_match_the_verified_draft(self):
+        calls = self.run_publish('changed-latest', success=False)
+        self.assertTrue(any(c[:2] == ['release', 'edit'] for c in calls))
 
     def test_corrupt_archive_never_contacts_github(self):
         next(self.dist.glob('*.7z.001')).write_bytes(b'corrupt')

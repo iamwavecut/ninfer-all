@@ -57,8 +57,8 @@ Toolkit on master when the inputs change. Its tag includes a hash of the Dockerf
 patches, media versions and build options. Hosted CI and native jobs use the matching image with
 the Toolkit, build tools, ccache and static FFmpeg, dav1d and Mbed TLS libraries. The image retains
 the pinned source archives for licensing and packaging. Publication runs independently of the
-release. Forks, temporary runners and jobs without a matching image use the Debian installer and
-build the libraries from the archives that `cmake/MediaSources.cmake` pins. Windows builds only
+release. Forks look up the public images anonymously. Temporary runners and jobs without a
+matching image use the Debian installer and build the libraries from the archives that `cmake/MediaSources.cmake` pins. Windows builds only
 Mbed TLS from these archives. CUDA 12.9 also needs matching
 `noexcept(true)` declarations for `sinpi`, `cospi`, `sinpif` and `cospif` with glibc 2.41.
 A version-guarded script patches those declarations and inline helper signatures, without changing
@@ -83,8 +83,9 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    Linux includes the CUDA runtime libraries and their EULA, records the required system packages,
    and includes a Dockerfile that installs those packages and copies the prebuilt binaries.
 4. Use `tar.zst` (`zstd -9 -T4`) on Linux and 7-Zip on Windows. Test the archives and split
-   them into volumes no larger than 1900 MiB. Keep Actions artifacts
-   for seven days. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
+   them into volumes no larger than 1900 MiB. Actions keeps all six package artifacts for
+   one day after an automatic build and seven days after a manual build. Retry jobs that download
+   these artifacts within that period. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
    `BUILD-INFO.json` records the version, which is not part of the name.
 5. Assemble one universal package per OS from the two verified single-CUDA archives. Require matching
    source revisions, command sets, metadata and checksums. No compilation occurs in these jobs.
@@ -102,12 +103,11 @@ reports another tag. A run that will not publish builds `untagged` binaries.
 7. Publish and mark latest only while `master` contains the built revision and has the same release inputs. Superseded builds
    retain their Actions artifacts or the draft created before a newer commit arrived.
 
-Published assets are never overwritten. A retry repairs the same commit's unfinished draft, or
-verifies an already published latest snapshot and retries its cleanup without uploading or editing assets.
-After asset verification and publication as latest, the publisher removes older published native
-releases from ancestor revisions. It retains Git tags, drafts, prereleases and unrelated release tags.
-Cleanup checks latest and its verified asset inventory again before each deletion. A failure before
-publication retains the previous release. A cleanup failure does not undo the verified new release.
+The publisher keeps all published releases, tags and assets. A retry can repair an unfinished
+draft for the same commit. It never replaces a published asset. The initial local checksum pass
+records the sizes and digests for comparison with the uploaded files. After publication the
+publisher verifies the latest release ID, tag, revision, publication state and complete asset
+inventory against the verified draft. An older published release stays available on its own tag.
 Legacy `native-<commit12>` releases remain valid retry targets; new releases use `YYYY-MM-DD.N`.
 Archive filenames still identify their full source through `<commit12>` and `BUILD-INFO.json`.
 
@@ -118,7 +118,7 @@ against the merged PRs that GitHub associates with it. A branch rewrite checks t
 when its stage has a new content tag.
 
 A push that changes product sources, compiler inputs or shipped files starts Native release.
-This includes launch configs, archive READMEs and scripts shipped with the binaries. A guide,
+This includes the model catalog, chat presets and launchers, launch configs and archive READMEs. A guide,
 test or CI control change alone leaves the running release and publishers alone. After admission,
 the diff from the published release selects the object jobs, including any earlier unpublished
 code. Package-only changes use the aggregate object cache for the package jobs. A newer admitted
@@ -208,11 +208,11 @@ Every bucket call of these scripts (`hf_client.py`) retries a transport error or
 429 or 5xx answer five times, after 5, 10, 20, 40 and 60 seconds; each call has its own budget,
 so a success restores five retries for the next one. A missing file or another 4xx answer fails at
 once. On 13 November 2026 one `RemoteProtocolError` during a Windows shard's restore failed the
-master release of #340. Progress output is throttled: huggingface_hub's transfer bars appear at
-most once per 30 seconds and once at the end, and `quiet-upload-progress.cjs`, preloaded into
-`actions/upload-artifact` through `NODE_OPTIONS`, keeps one of its per-8-MiB `Uploaded bytes` lines
-per 30 seconds and the last one (for the 6.2 GB universal Linux package of Native release
-43396928446 the artifact upload logged 744 such lines and the step of its HF backup 1,605 lines).
+master release of #340. The noninteractive Hub client disables progress bars before it loads
+the SDK. Each successful cache save, restore or verified Linux backup prints one summary.
+`quiet-upload-progress.cjs` removes per-chunk updates from GitHub artifact and cache transfers.
+It combines the artifact size, ID, SHA-256 and download link into one line. Transfer retries
+and failures remain visible.
 
 CI uses Debian 13, the same official Toolkit installation, pinned ccache, Release flags, shared-runtime/PIC
 settings, architecture sets and `build-release` directory as the Linux artifact build. The shared
@@ -251,8 +251,17 @@ snapshot. CI reads the corresponding
 `native-linux-cuda-<toolkit>-shared-v1` family. It takes the latest available verified snapshot without waiting
 for an artifact build to finish. It tries its branch, then master; a PR starts from its target branch
 and adds its own branch's snapshot when a Native release dispatch on that branch saved one.
-Source commits are not cache-family boundaries. Missing credentials, unavailable storage or rejected
-snapshots produce a warning and allow a cold CI build. Fork PRs receive no repository secret.
+CI checks the selected aggregate's eight shard manifests in a batch. It overlays verified, nonempty
+snapshots from newer runs before recording the baseline. This includes work saved on cancellation.
+An unavailable shard leaves the other objects usable. Ccache checks each compiler input as usual.
+
+After a successful Linux package build on master, the job adds the available master CI objects
+for tests and saves only ccache results and manifests in the GitHub Actions cache. The key covers
+the Toolkit, build environment, CUDA sources, headers and CMake inputs. A fork reads this cache
+without contacting the private bucket. CI also tries this cache if it cannot restore a native
+snapshot. A missing exact key permits the most recent cache for that Toolkit. These entries
+share the repository cache budget with pip and vcpkg and can expire or be evicted. If both
+sources miss, CI warns and still compiles and tests both variants.
 A renamed family reads its predecessor through `--fallback-family` until it has a snapshot of its
 own; retention then removes the predecessor, which no longer receives writes.
 
@@ -263,8 +272,8 @@ database of `ninfer`, `ninfer-serve` and `ninfer_bench` (`build-object-shard.py`
 `.github/scripts/object-weights.json` lists for the platform, those whose cold compile took at least
 two minutes, go first, longest first, each to the shard with the least listed time; every other
 object goes to the shard of its path hash, so a new source or archive needs no change there. After a
-change adds or reshapes heavy units, download the `*-logs-*-objects-*` artifacts of a build that
-compiled them without cache hits and run
+change adds or reshapes heavy units, download the `*-logs-*-objects-*` artifacts of a manual build
+that compiled them without cache hits and run
 `python3.11 .github/scripts/object-weights.py .github/scripts/object-weights.json <directory>`. An
 object the new list moves is in the aggregate that every shard restores first. A shard compiles no
 object of another shard: after its build the script reads the Ninja log and fails when it finds
@@ -280,9 +289,14 @@ files as a baseline too, and a shard's copy replaces every file that still has i
 a hit in another build renews the aggregate's manifest without adding the current headers' entry.
 Where shard snapshots hold the same file, the newer copy stays, and an old ccache manifest cannot
 hide the entry its owner shard added.
-Only Windows shard zero and the subsequent final job write the shared vcpkg family. Linux and
-Windows object jobs run eight at a time each, so they and CI's two CUDA jobs stay within GitHub's
-20 concurrent jobs.
+Only Windows shard zero and the final job write the shared vcpkg family in HF. They always
+merge its packages before a save. GitHub Actions also caches vcpkg binary archives by Windows
+image version, MSVC toolset, CUDA Toolkit and dependency manifest. Any successful configure on
+master can populate that cache. Other shards skip the HF download on a hit. Vcpkg still checks
+each package ABI. Linux and Windows each run up to eight object jobs at once.
+
+Automatic builds upload object job diagnostics on failure. Manual builds keep every shard log.
+The final jobs and CI keep diagnostics for seven days. Docker skips the extra Buildx record.
 
 Master's build of a merge also unpacks, after master's own snapshot of each family, the snapshot of
 the branch it merged (`--merged-branch`, read from the subject
@@ -308,7 +322,12 @@ Ccache checks compiler content, source, headers and compilation flags before reu
 Depend mode hashes raw source and compiler-reported header dependencies, without falling back to
 device-only preprocessing. The pre-build probe checks unchanged C++ and multiarch CUDA objects,
 then verifies that changing host-only CUDA code or a host-only header causes a cache miss.
-Compilation reports cache counters, available RAM and disk space every minute.
+During compilation `run-cached-build.py` prints one status line per minute with elapsed
+time and cache hits and misses. It records full counters, available RAM and free disk space
+in `build-release/cache-progress.jsonl`. Compiler warnings and include traces stay in the log
+files. The supervisor prints a short result on success and a bounded diagnostic on failure.
+The diagnostics artifacts include `build-release/*.log` for the cache probes, configuration,
+build, packaging and CTest steps that ran. Universal jobs keep `universal-package.log`.
 
 Successful compiler invocations commit their entries to local disk. During native artifact builds, the
 supervisor uploads a snapshot every ten minutes after the previous upload completes. Windows
@@ -575,19 +594,24 @@ See [local checks](../../CONTRIBUTING.md#documentation-describes-the-current-sta
 `.github/scripts/build-inputs.sh` and `change_scopes.py` select individual CI jobs. Empty PRs and ordinary
 documentation PRs run the short change detector and skip the check/build jobs. Python tooling,
 shell syntax, launcher behavior, calculator tests and release tools have separate scopes. C++/CUDA
-test changes run CI compilation without repackaging native binaries. Runtime/package input changes
+test changes run CI compilation without repackaging native binaries. When only test translation
+units changed, both Windows Toolkits check the test sources with one job each. A product, header
+or build system change, a PR stack or a manual run uses all three parts per Toolkit.
+Runtime/package input changes
 can rebuild native packages without repeating the independent CI CUDA build. Missing comparison
 metadata fails the decision job without admitting builds. Manual dispatch explicitly enables every
 scope and supports an initial build before a published comparison revision exists.
 
 The native release compares the checkout with the published release. `object_shards` in
-`change_scopes.py` follows includes to estimate host work in compiler-seconds. It uses Linux
-Ninja timings from `host-weights.json` for both platforms and the median for unmeasured units.
+`change_scopes.py` follows includes to estimate compiler-seconds. It uses Linux Ninja timings
+from `host-weights.json` for host sources and their median for unmeasured units. Each affected
+CUDA unit costs the larger platform estimate in `object-weights.json`, or 120 seconds if unlisted.
 Regenerate the estimates with `--host-output .github/scripts/host-weights.json` on the
 `object-weights.py` command above. These thresholds guide scheduling, not cache validity.
 Up to 480 seconds the package jobs compile the changes over the required aggregate. Through
-960 seconds each Toolkit uses two shards, through 1920 four, and above that eight. Changes that
-reach CUDA, build definitions or third-party sources use eight, as do manual full builds.
+960 seconds each Toolkit uses two shards, through 1920 four, and above that eight. Unresolved
+CUDA headers, CUDA templates, build definitions, third-party changes and manual full builds use
+eight. The final package jobs always build every release target.
 
 CI still has a separate CUDA compilation/CTest matrix when its compiled inputs change. Moving CTest
 into the native build tree to compile once is a separate, unimplemented change.
