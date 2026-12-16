@@ -27,6 +27,7 @@ if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [qual
 
 ## What's New
 
+- **2026-12-17** · Faster [CPU tokenization](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#tokenization) for Gemma 4 and Qwen on long prompts.
 - **2026-12-16** · [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/models.html#qwen4-35b-a3b) is available in NVIDIA’s NVFP4 and ISTA-DASLab’s GSQ-RCO Q3_K and Q4_K_S; the [KV cache](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) can take 2 bits a value.
 - **2026-12-15** · [Chat setup](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) suggests models that fit your GPU.
 - **2026-12-14** · [DeepSeek-V4.1-Flash-1214](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#deepseek-v41-flash-1214) is available with its own Engram table.
@@ -36,7 +37,6 @@ if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [qual
 - **2026-12-08** · [Pascal GPUs](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61) can run NInfer-all with CUDA 12.
 - **2026-12-07** · Qwen4 now ships with the [updated MTP block](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts).
 - **2026-12-06** · [Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts) adds GSQ-RCO IQ2_S and IQ3_S downloads.
-- **2026-12-05** · [Looped Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b) can run multiple passes per token.
 - [Full changelog](./CHANGELOG)
 
 > [!IMPORTANT]

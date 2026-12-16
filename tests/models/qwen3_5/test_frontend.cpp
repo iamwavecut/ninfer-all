@@ -706,6 +706,104 @@ int test_sentencepiece_symbols() {
                  "SentencePiece changed a supplementary letter, space or byte fallback");
 }
 
+int test_independent_pieces() {
+    int failures = 0;
+    for (const bool sentencepiece : {false, true}) {
+        auto fixture = run_tokenizer(sentencepiece);
+        auto root    = nlohmann::json::parse(fixture.tokenizer_json);
+        auto& vocab  = root["model"]["vocab"];
+        auto& rules  = root["model"]["merges"];
+        vocab["aa"]  = 1001;
+        rules.push_back({"a", "a"});
+        const int a   = vocab.at("a").get<int>();
+        const int one = vocab.at("1").get<int>();
+        if (sentencepiece) {
+            // The first operand is a fallback byte. The other only exists after
+            // two merges, and starts with a space in its vocabulary spelling.
+            vocab["<0x78>\u2581an"] = 1002;
+            rules.push_back({"<0x78>", "\u2581an"});
+            vocab["\u03bb"]       = 1003;
+            vocab["\u03bb\u03bb"] = 1004;
+            rules.push_back({"\u03bb", "\u03bb"});
+        }
+        fixture.tokenizer_json = root.dump();
+        const fi::Tokenizer tokenizer(fixture.resources());
+        // The two leftmost letters merge. The third must survive a cache hit
+        // and a limit that stops before the following digit.
+        std::string text;
+        std::vector<int> expected;
+        for (int i = 0; i < 1400; ++i) {
+            text += "aaa1";
+            expected.insert(expected.end(), {1001, a, one});
+        }
+        const auto cut = text.size() - 4;
+        const std::array<std::size_t, 4> cuts{cut + 1, cut + 2, cut + 3, cut + 4};
+        const auto full = tokenizer.encode_with_boundaries(text, cuts);
+        failures += check(full.input_ids == expected && !full.boundaries[0].exact_frontier &&
+                              full.boundaries[0].stable_frontier ==
+                                  (sentencepiece ? 0 : expected.size() - 3) &&
+                              full.boundaries[1].exact_frontier == expected.size() - 2 &&
+                              full.boundaries[2].exact_frontier == expected.size() - 1 &&
+                              full.boundaries[3].exact_frontier == expected.size(),
+                          "repeated pieces lost the original run or word frontiers");
+        expected.resize(expected.size() - 2);
+        failures += check(tokenizer.encode(text, {.max_tokens = expected.size()}) == expected,
+                          "a limit inside a repeated piece returned the wrong prefix");
+
+        if (!sentencepiece) { continue; }
+        text.clear();
+        expected.clear();
+        for (int i = 0; i < 600; ++i) {
+            text += "x anx\u2581an\u03bb\u03bb\u03bb";
+            expected.insert(expected.end(), {1002, 1002, 1004, 1003});
+        }
+        const auto end = text.size();
+        const std::array<std::size_t, 5> markers{end - 12, end - 11, end - 6, end - 2, end};
+        const auto mixed = tokenizer.encode_with_boundaries(text, markers);
+        failures += check(mixed.input_ids == expected &&
+                              mixed.boundaries[0].exact_frontier == expected.size() - 3 &&
+                              !mixed.boundaries[1].exact_frontier &&
+                              mixed.boundaries[2].exact_frontier == expected.size() - 2 &&
+                              mixed.boundaries[3].exact_frontier == expected.size() - 1 &&
+                              mixed.boundaries[4].exact_frontier == expected.size(),
+                          "a cross-space merge or multibyte piece changed byte offsets");
+        for (const int count : {16, 17, 18}) {
+            std::vector<int> wanted(count / 2, 1001);
+            if (count % 2) { wanted.push_back(a); }
+            wanted.insert(wanted.end(), {one, 1001});
+            failures +=
+                check(tokenizer.encode(std::string(count, 'a') + "1aa") == wanted,
+                      "a long dependent piece changed merge order or swallowed its neighbor");
+        }
+        bool rejected = false;
+        try {
+            (void)tokenizer.encode("1aa1\xff", {.max_tokens = 1});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "a token limit hid malformed UTF-8 later in the run");
+    }
+    // More distinct words than fit in the memo. No pair in these words has
+    // a merge rule. A replacement must still check the full key on reuse.
+    const auto fixture = run_tokenizer(false);
+    const fi::Tokenizer bytes(fixture.resources());
+    std::string words;
+    constexpr std::string_view alphabet = "bcdfgijklmnpquvwyz";
+    for (const char x : alphabet) {
+        for (const char y : alphabet) {
+            for (const char z : alphabet) {
+                words += x;
+                words += y;
+                words += z;
+                words += '1';
+            }
+        }
+    }
+    words += words;
+    const auto encoded = bytes.encode(words);
+    failures += check(std::equal(words.begin(), words.end(), encoded.begin(), encoded.end()),
+                      "replacing a repeated word changed its byte tokens");
+    return failures;
+}
+
 int test_added_token_scan() {
     int failures = 0;
     for (const bool sentencepiece : {false, true}) {
@@ -5810,6 +5908,7 @@ int main() {
     failures += test_bpe_merge_order();
     failures += test_boundary_aware_tokenization();
     failures += test_sentencepiece_symbols();
+    failures += test_independent_pieces();
     failures += test_added_token_scan();
     failures += test_tokenizer_run_reuse();
     failures += test_tokenizer_run_memo();

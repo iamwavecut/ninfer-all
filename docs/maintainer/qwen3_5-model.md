@@ -605,18 +605,38 @@ The frontend skips to the next possible added token when all markers start with 
 It checks the second byte before comparing candidates and keeps their match order and literal
 span exclusions. A one-byte marker can precede any byte.
 
-Byte-level BPE looks up a whole word by its normalized bytes when the model sets
-`ignore_merges`. For other words up to 16 bytes, it keeps the symbols in byte order and
-updates the two adjacent pairs after each merge. The lowest rank wins, with ties going to the
-leftmost pair. Longer words and Gemma 4's SentencePiece runs use the same ranked heap.
-SentencePiece looks up the initial code points in pages of 256 entries. A space uses U+2581.
-A missing symbol falls back to the original bytes. Cached byte-level word boundaries store token
+Byte-level BPE first looks up a whole word by its normalized bytes if the model sets
+`ignore_merges`. For words up to 16 bytes, a 128 KiB table supplies the initial ASCII pair
+ranks and results. Other pairs use the general merge table. Both tables supply candidates.
+The lowest rank wins, with ties going to the leftmost pair. Cached word boundaries store token
 counts relative to their run, so a different preceding message can reuse them directly.
 
-On an Apple M2 Max with Apple Clang 21 (`-O3`), encoding 958,404 bytes of C++ source took
-11.58 ms with the Qwen4-35B-A3B tokenizer and 20.22 ms with Qwen3.5-4B. An exact repeat took
-0.15 and 0.23 ms respectively. These medians cover four calls per case on the CPU and exclude
-template rendering, model execution and tokenizer construction.
+Gemma 4's SentencePiece encoder maps a space to U+2581 and looks up code points in pages of
+256 entries. A missing symbol falls back to the original bytes. At load time an 8 KiB bitmap
+records the last byte of each merge's left operand paired with the first byte of its right
+operand, using vocabulary spellings. Until a merge crosses a boundary, neither edge byte can
+change. An absent pair therefore proves that the two sides can merge independently. The encoder
+keeps all fallback bytes of a code point together and uses the edges of `<0xXX>` at its sides.
+These internal cuts never change the request's byte frontiers.
+
+Both encoders merge up to 16 initial symbols on the stack, updating only the adjacent pairs.
+Longer pieces use a ranked heap. For runs or uncached byte-level suffixes of at least 4,096
+bytes, each call can reuse pieces up to 16 bytes long within that run. Its 4,096 slots borrow
+the input bytes and hold up to four IDs and their relative byte ends each (128 KiB on a
+64-bit host). Hits require equal lengths and bytes. Repeating the most recent long run skips
+hashing when a direct comparison succeeds.
+
+The table gives median CPU milliseconds per new input on an Apple M2 Max with Apple Clang 21
+(`-O3`). It covers the user text from the 8K and 64K independent TTFT fixtures, the 32-tool
+JSON fixture and 93,649 bytes of C++ source. A distinct numeric prefix prevents whole-run
+reuse. Each case has 16 calls for larger inputs or 32 below 40,000 bytes, after two warm-ups.
+The timings exclude tokenizer construction, template rendering and inference.
+
+| Tokenizer | 8K prose | 64K prose | Tool JSON | C++ |
+|---|---:|---:|---:|---:|
+| Gemma 4 26B-A4B IT | 0.494 | 4.296 | 0.232 | 1.608 |
+| Qwen3.5-4B | 0.470 | 3.331 | 0.301 | 1.449 |
+| Qwen4-35B-A3B | 0.252 | 2.305 | 0.312 | 1.040 |
 
 ## State and numerical boundaries
 

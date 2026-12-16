@@ -61,10 +61,10 @@ struct BpeMergeEntry {
 
 // Merge table of the BPE encoder, open addressed with linear probing.
 //
-// Every adjacent symbol pair of every word is looked up here, and the lookup dominates
-// Tokenizer::encode, so the table is stored flat: one power-of-two array of 16-byte entries
-// instead of a bucket array plus one heap node per rule. A hit reads a single cache line
-// rather than following a pointer chase, and the whole structure is smaller than the
+// Pairs outside the initial ASCII index use the general merge table. It stores
+// one power-of-two array of 16-byte entries instead of a bucket array plus one heap node
+// per rule. A hit reads a single cache line rather than following a pointer chase.
+// The whole structure is smaller than the
 // equivalent std::unordered_map even at a load factor below one half.
 //
 // The invariant that makes an empty slot recognisable is result < 0. Token ids come from
@@ -77,6 +77,7 @@ public:
         std::size_t capacity = 1;
         while (capacity < rule_count * 2U) { capacity <<= 1U; }
         slots_.assign(capacity, BpeMergeEntry{});
+        ascii_pairs_.clear();
         mask_ = capacity - 1U;
     }
 
@@ -102,6 +103,15 @@ public:
         }
     }
 
+    // First-round pairs of ASCII bytes are dense enough to index directly.
+    // Entries describe candidates only. Their rank still competes with all
+    // other pairs, including those created by earlier merges.
+    void index_ascii(const std::array<int, 256>& byte_ids);
+
+    [[nodiscard]] const BpeMergeRule& ascii_pair(unsigned char left, unsigned char right) const {
+        return ascii_pairs_[left * 128 + right];
+    }
+
 private:
     // splitmix64 finalizer. A key is two token ids packed into one word, so its low bits
     // alone would cluster badly across a power-of-two slot count.
@@ -112,6 +122,7 @@ private:
         return key ^ (key >> 31U);
     }
 
+    std::vector<BpeMergeRule> ascii_pairs_;
     // One empty slot by default, so find() on a default-constructed table terminates.
     std::vector<BpeMergeEntry> slots_ = std::vector<BpeMergeEntry>(1);
     std::uint64_t mask_               = 0;
