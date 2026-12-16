@@ -147,8 +147,8 @@ native context of 1,048,576 positions, one MTP layer and a vocabulary of 248,320
 has 27 blocks of 1152 and patches of 16, merged into 2048-wide tokens. The weights are BF16; the
 n-gram table alone holds 20.5 billion values (40.96 GB).
 
-For repeated images and videos, `ninfer-serve --vision --vision-embedding-cache` can reuse
-[projected embeddings in RAM](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) across prompts.
+Repeated images and videos reuse the tower's
+[output from RAM](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) across prompts.
 
 The tokenizer at the release's root is a tiktoken vocabulary that a remote-code `Qwen4Tokenizer`
 renders in Python. The release's `tokenizer-compat` folder holds a regular tokenizer and its chat

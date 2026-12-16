@@ -815,7 +815,9 @@ struct EngineOptions {
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video             = false;
-    bool vision_embedding_cache            = false;
+    // The tower's rows of an image or a video unit stay in the prepared-media cache
+    // (media_cache_bytes) for later requests, under any prompt.
+    bool vision_embedding_cache            = true;
     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.

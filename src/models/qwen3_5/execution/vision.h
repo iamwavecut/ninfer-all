@@ -9,6 +9,7 @@
 #include "models/qwen3_5/execution/vision_cpu.h"
 #include "models/qwen3_5/execution/vision_overlay.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/vision_prefill.h"
 
@@ -98,6 +99,10 @@ public:
                          DeviceSpan bridge_staging);
     ~VisionPrefillSession();
 
+    // Takes the embeddings of items the cache holds from there and gives it those the session
+    // encodes. Before the first item is submitted or prepared.
+    void reuse_embeddings(const VisionEmbeddings& embeddings) { embeddings_ = embeddings; }
+
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
     // One visual column of an encoded chunk on the device, for an MTP bridge.
     [[nodiscard]] Tensor bridge_column(const VisionChunk& chunk, std::int32_t column);
@@ -119,6 +124,9 @@ public:
 private:
     void validate_plan() const;
     void submit_cpu_item(std::size_t use_index);
+    [[nodiscard]] runtime::VisionEmbeddingKey embedding_key(const VisionUseSpan& use) const;
+    [[nodiscard]] runtime::VisionEmbeddingLease kept_embeddings(const VisionUseSpan& use) const;
+    void keep_embeddings(const VisionUseSpan& use, std::span<const std::byte> encoded);
 
     DeviceContext& device_;
     const execution::Parameters& parameters_;
@@ -132,6 +140,9 @@ private:
     std::unique_ptr<CpuVisionSession> cpu_;
     DeviceSpan bridge_staging_;
     std::span<const std::byte> host_result_;
+    VisionEmbeddings embeddings_;
+    // The cached embeddings of the active item and of the submitted one, empty for encoded ones.
+    runtime::VisionEmbeddingLease active_lease_, submitted_lease_;
     std::size_t next_use_ = 0;
     std::optional<std::uint32_t> active_item_;
     std::optional<std::uint32_t> submitted_item_;

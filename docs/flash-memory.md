@@ -385,9 +385,8 @@ there, so a prompt's media are bounded by the context, not by that limit. The MT
 requests draft: the cell before a media token takes that token's merged embedding, and the cells
 rotate at the target's positions, on the three axes over media.
 
-With `ninfer-serve --vision --vision-embedding-cache`, repeated media can reuse the tower's
-[projected BF16 embeddings](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) even after a different text prefix.
-The resident and overlay paths share the prepared-media RAM limits. The option defaults to off.
+Repeated media reuse the tower's
+[output from RAM](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) even after a different text prefix.
 
 The optional `--vision-adaptive-video` mode uses resource-bounded video geometry and native temporal
 execution items; see [media preprocessing](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls). Checkpoint geometry remains the default.

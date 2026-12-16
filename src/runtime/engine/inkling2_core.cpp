@@ -15,6 +15,7 @@
 #include "models/kv_storage_name.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -598,7 +599,7 @@ struct Inkling2Core::Request {
     // vision item), encoded once when a prompt chunk first reaches the image and dropped once a
     // chunk begins past it.
     std::vector<MediaMark> media;
-    std::vector<std::vector<std::uint16_t>> image_rows;
+    std::vector<runtime::VisionEmbeddingLease> image_rows;
     double vision_seconds = 0.0;
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
@@ -719,6 +720,7 @@ struct Inkling2Core::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     // The most drafts a round verifies per row, a drafter's or a context lookup's; 0 without
     // speculation.
@@ -823,19 +825,19 @@ struct Inkling2Core::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           spine_drafts(i.executor->options().dspine ? i.executor->draft_tokens() : 0U),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           backend(options.speculative.backend),
-          block_drafts(i.executor->block_drafts() == 0      ? 0U
+          block_drafts(i.executor->block_drafts() == 0         ? 0U
                        : options.speculative.draft_tokens != 0 ? options.speculative.draft_tokens
                                                                : i.executor->block_drafts()),
           block_width(i.executor->block_drafts() + 1),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -2341,23 +2343,30 @@ struct Inkling2Core::Impl {
             const auto& span        = item.token_spans.front();
             const std::size_t first = std::max<std::size_t>(span.begin, begin);
             const std::size_t last  = std::min<std::size_t>(span.begin + span.count, end);
-            std::vector<std::uint16_t>& rows = r.image_rows[i];
+            runtime::VisionEmbeddingLease& rows = r.image_rows[i];
             // The rows of an image the prompt has passed are not read again.
-            if (span.begin + span.count <= begin) { std::vector<std::uint16_t>().swap(rows); }
+            if (span.begin + span.count <= begin) { rows = {}; }
             if (first >= last) { continue; }
-            if (rows.empty()) {
-                const auto start = Clock::now();
-                rows.resize(span.count * hidden);
-                const std::uint32_t written = instance.executor->encode_image(
-                    data.media_payloads.at(i)->span(), item.grid.width, item.grid.height, rows);
-                if (written != span.count) {
-                    throw std::logic_error("inkling2: an image's rows differ from its span");
-                }
-                r.vision_seconds += seconds(start, Clock::now());
+            if (!rows) {
+                const auto start    = Clock::now();
+                const auto& payload = *data.media_payloads.at(i);
+                bool encoded        = false;
+                rows                = runtime::cached_embeddings(
+                    encoded_media.cache, encoded_media.key(item, payload, 0, span.count, hidden),
+                    span.count * hidden,
+                    [&](std::span<std::uint16_t> out) {
+                        if (instance.executor->encode_image(payload.span(), item.grid.width,
+                                                                           item.grid.height, out) != span.count) {
+                            throw std::logic_error(
+                                "inkling2: an image's rows differ from its span");
+                        }
+                    },
+                    encoded);
+                if (encoded) { r.vision_seconds += seconds(start, Clock::now()); }
             }
             out.push_back({.row        = static_cast<std::uint32_t>(first - begin),
-                           .embeddings = std::span<const std::uint16_t>(rows).subspan(
-                               (first - span.begin) * hidden, (last - first) * hidden)});
+                           .embeddings = rows.span().subspan((first - span.begin) * hidden,
+                                                             (last - first) * hidden)});
         }
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.row < b.row; });
         return out;

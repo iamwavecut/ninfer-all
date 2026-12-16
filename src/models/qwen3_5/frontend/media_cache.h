@@ -135,12 +135,13 @@ public:
     [[nodiscard]] std::shared_ptr<const qwen3_5::PreparedMediaPayload>
     find_vision_embedding(const MediaCacheKey& key, std::size_t elements);
 
-    [[nodiscard]] bool capture_vision_embedding(const MediaCacheKey& key, std::size_t elements,
-                                                const Writer& write);
+    // The written allocation, retained or not; null when it did not fit the live budget.
+    [[nodiscard]] std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+    capture_vision_embedding(const MediaCacheKey& key, std::size_t elements, const Writer& write);
     [[nodiscard]] runtime::VisionEmbeddingLease
     lookup(const runtime::VisionEmbeddingKey& key) noexcept override;
-    [[nodiscard]] bool capture(const runtime::VisionEmbeddingKey& key,
-                               const Writer& write) override;
+    runtime::VisionEmbeddingLease capture(const runtime::VisionEmbeddingKey& key,
+                                          const Writer& write) override;
 
     // Drops every retained entry; what a request holds lives until the request ends.
     void clear() noexcept;

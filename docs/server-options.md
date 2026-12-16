@@ -888,9 +888,9 @@ Merged-token budget of one media item, `[64, 16384]`; larger images and video fr
 
 #### `--vision-embedding-cache`
 
-**Default** off
+**Default** on with `--vision`
 
-Reuse projected BF16 image and video embeddings in the Qwen4 and Flash-Next media cache. Requires `--vision`.
+Keep the tower's output for images and videos in the [media cache](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) and reuse it in later requests; `--no-vision-embedding-cache` encodes them again.
 
 #### `--vision-adaptive-video`
 
