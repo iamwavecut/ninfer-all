@@ -1,12 +1,24 @@
 # Performance
 
 Start with the [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html) to check compatibility.
-Compare rates only for the same workload, hardware, context length, concurrency, weights and KV precision.
-Use the [measurement reports](#measurement-pages) for full test conditions.
-For Qwen4, see [per-card results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) and [release checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html).
+Choose a metric for your workload in the [eight-GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html).
+
+- **Time to first token.** On the 32,768-token Qwen3.8 test, the RTX PRO 6000 Server Edition
+  started the answer sooner than the RTX 5090. The [decode ranking](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts)
+  reversed once generation began. For Qwen4, check the [file cache and run order](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#file-cache-and-run-order-on-the-rtx-3090-ti) before comparing first-token times.
+- **Decode speed.** For one request on RTX 4090 and 5090, compare the [best median and peak](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks)
+  at each prompt length. The fastest single answer can use a different drafter or n-gram table.
+- **Qwen4 quality.** Prefer [BF16 in RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if it fits.
+  Otherwise, use BF16 on disk. The [perplexity comparison](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality) uses the same
+  two weight formats as the GeForce test and holds the GPU and table residency fixed.
+- **Memory.** The RTX 5080 kept [Qwen4](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) and [Inkling](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini)
+  experts in host RAM. The GPU-only tables exclude these placements.
+
+The [measurement reports](#measurement-pages) cover other builds, power limits, formats and concurrency levels.
 
 | Reference | Use this page to |
 |---|---|
+| [Qwen4 results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare expert placement, context length and drafting. See also the [release checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html). |
 | [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5 by card, context and drafter. |
 | [Qwen results](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html) | Compare Qwen3.8 dense weights, loop adapters and Qwen3.6 MoE. |
 | [Flash-Next and Edge0 results](https://iamwavecut.github.io/ninfer-all/docs/performance-flash.html) | Compare expert placements and prompt lengths. |
@@ -15,7 +27,11 @@ For Qwen4, see [per-card results](https://iamwavecut.github.io/ninfer-all/docs/q
 
 ## Measurement methods
 
-Check the method before comparing two rates.
+In the [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison), 512 and 32,768 count **input** tokens
+after chat formatting. Each request generates 129 tokens. The first ends prefill, and the next
+128 determine the decode rate. The tables give medians across three tasks.
+
+The other reports use these methods.
 
 - **Server**: `ninfer-serve` with one request at a time and
   [`tools/bench/refbench.py`](https://iamwavecut.github.io/ninfer-all/tools/bench/#reference-measurements-refbenchpy), greedy,
@@ -32,19 +48,24 @@ drafts with the tokens committed per verify round in brackets.
 
 ## Cards
 
+See [hosts and power limits](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#hardware) for the single-GPU comparison, from the Pascal P40 and Volta V100 to Blackwell.
+The table below also lists configurations from other reports.
+
 | Card | Memory | Build | Power limit | Measured on |
 |---|---:|---|---|---|
 | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | `120a` | 600 W | [reference](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements), [DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#measurements), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#prompt-length) |
-| RTX PRO 6000 Blackwell Server Edition | 96 GB | `120a` | 600 W | [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html) |
-| RTX 5090 | 32 GB | `120a` | 575 W; 450 W for IQ3_S; 600 W boards for Flash-Next | [reference](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements), [GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#measurements), [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#measurements), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#prompt-length) |
+| RTX PRO 6000 Blackwell Server Edition | 96 GB | `120a` | 600 W | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html) |
+| RTX 5090 | 32 GB | `120a` | 575 W; 450 W for the earlier IQ3_S test; 600 W boards for Flash-Next and Qwen4 | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), [reference](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements), [GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#measurements), [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#measurements), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#prompt-length) |
+| RTX 5080 | 16 GB | `120a` | 360 W | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), [WSL2](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5080-wsl2) |
 | RTX 5070 Ti | 16 GB | `120a` | 300 W | [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-ti-windows-11), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-ti-ternary-bonsai-25) |
 | RTX 5060 Ti, one, two and four | 16 GB each | `120a` | 180 W | [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-two-and-four-cards), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html) |
-| RTX 4090 | 24 GB | `89` | 450 W; 500 W boards for Flint | [reference](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements), [GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#measurements), [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#measurements), [Looped DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#deepseek-v41-measurements), [field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#prompt-length) |
+| RTX 4090 | 24 GB | `89` | 450 W; 500 W boards for Flint | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), [reference](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements), [GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#measurements), [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#measurements), [Looped DeepSeek](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#deepseek-v41-measurements), [field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#prompt-length) |
 | L40S | 48 GB | `89` | 350 W | [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements), [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html) |
 | A100-SXM4-80GB, A100-SXM4-40GB | 80 GB, 40 GB | `80` | 400 W | [GGUF across cards](https://iamwavecut.github.io/ninfer-all/docs/performance/gguf-cards-2026-11.html), [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html) |
+| RTX 3090 Ti | 24 GB | `86` | 450 W | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html) |
 | RTX 3090 Ti, two | 24 GB each | `86` | | [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#measurements) |
 | A40 | 48 GB | `86` | 300 W | [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#measurements), [Looped Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#flash-next-measurements) |
-| RTX 3090 | 24 GB | `86` | 300 to 420 W by campaign | every page |
+| RTX 3090 | 24 GB | `86` | 350 W baseline, 300 to 420 W across reports | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), [Reference tests](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html) and the model reports above |
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | TITAN RTX | 24 GB | `75` | 280 W | [TITAN RTX](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html) |
@@ -52,7 +73,8 @@ drafts with the tokens committed per verify round in brackets.
 | RTX 2080 Ti | 11 GB | `75`, the image | 250 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | Tesla T10, two | 16 GB each | `75` | | [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#tesla-t10-two-cards) |
 | Tesla V100-SXM2-16GB | 16 GB | `70` | 300 W | [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html) |
-| Tesla V100-SXM2-32GB | 32 GB | `70` | 300 W | [32 GB follow-up](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#follow-up-on-the-32-gb-and-16-gb-cards-15-16-october) |
+| Tesla V100-SXM2-32GB | 32 GB | `70` | 300 W default, 250 W in one Qwen4 test | [Four models at 300 W](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), [Qwen4 at 250 W](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100), [32 GB follow-up](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#follow-up-on-the-32-gb-and-16-gb-cards-15-16-october) |
+| Tesla P40 | 24 GB | `61` | 250 W | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html) |
 | Tesla V100-FHHL-16GB | 16 GB | `70` | 150 W | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html) |
 
 ## Weight loading
@@ -163,6 +185,7 @@ At 1,048,576 tokens Ternary Bonsai 2 and Qwen3.8-27B miss the code at 90% on bot
 
 | Page | What it measures | Hardware |
 |---|---|---|
+| [GPU comparison, December 2026](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html) | Time to first token, prefill, decode and draft acceptance on three tasks at two prompt lengths | Tesla P40 and V100, RTX 3090, 3090 Ti, 4090, 5080, 5090 and PRO 6000 Server Edition |
 | [Reference measurements, September 2026](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html) | Ternary Bonsai 2 27B and Qwen3.8-27B at full context: decode and prompt time by depth, drafters, largest context per card, needles, several requests at once, what the device profiles change, and the October re-check | RTX 3090, 4090, 5090, PRO 6000 |
 | [Tesla V100, October 2026](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html) | a `70` build on 16 GB: what fits, engine and server rates of Ternary Bonsai 2, the Qwen3.8-27B releases, Flash-Next and Gemma 4, perplexity against other cards, llama.cpp on the same card | Tesla V100-SXM2-16GB |
 | [TITAN RTX, October 2026](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html) | a `75` build on one and two 24 GB cards: every model's prompt and decode rates against an RTX 3090, drafters, KV formats, depth, Flash-Next and the 35B-A3B over two stages, the device profile, where the time goes, perplexity | TITAN RTX, RTX 3090 |
@@ -187,7 +210,11 @@ An Op benchmark establishes an Op result, not an end-to-end one; a whole request
 
 ## Determinism
 
-Every configuration reproduces its own output exactly. Configurations do not reproduce each other:
+The [three-task test](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#drafting-and-first-token-latency) compares each drafted answer
+with plain greedy decoding on the same host. Some text hashes differed. That test used one
+run per task and setting, so it cannot establish repeatability.
+
+In the RTX 4090 tests below, each configuration reproduced its own output. Across configurations,
 a verification evaluates K+1 columns in one pass where plain decode evaluates one, a batch
 evaluates several requests together, and the different reduction orders can flip a near-tied
 argmax. MTP and DFlash2 outputs differ from each other and from plain greedy decoding, and DFlash2's

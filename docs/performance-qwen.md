@@ -107,7 +107,7 @@ window.
 
 ### Best draft count
 
-The same sweep as for Bonsai 2; 262,144-token window on the RTX 5090, 139,264 on the 24 GB cards:
+This sweep uses the official weights and the Bonsai 2 method, with a 262,144-token window on the RTX 5090 and 139,264 on the 24 GB cards. For IQ3_S, see the [separate results](#qwen38-27b-gsq-rco-iq3_s).
 
 | Card | No drafter: short chat / 32,768 / 131,072 | Drafter | Short chat | 32,768 | 131,072 |
 |---|---|---|---|---|---|
@@ -350,20 +350,26 @@ CUDA 13.1; decode tok/s, prompt time in seconds, acceptance in brackets:
 | Qwen3.8, `rk8v4`, DFlash2 7, short chat | 237 | 238.5 | 233.5 |
 | Qwen3.8, `rk8v4`, MTP 3, eight requests at once | 739.3 | 749.5 | 709.9 |
 
-One request decodes no faster on the PRO 6000 than on the RTX 5090: that decode is bound by memory
-bandwidth, 1.79 TB/s of GDDR7 on both. Its 188 SMs against 170 show where compute decides: it
-prefills the 261K prompt 2% faster and runs eight requests at once 6 to 7% faster.
+The single-request ranking in October varied by KV format and draft acceptance. Both cards
+have 1.79 TB/s of memory bandwidth. The PRO 6000 led on the 261K prompt and at eight requests.
+The [December tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts) use the Server Edition, INT8 KV and one request.
 
 ## Qwen3.8-27B GSQ-RCO IQ3_S
+
+[Compare IQ3_S with INT8 KV at each GPU’s default power limit](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b) at 512 and 32,768 prompt tokens.
+In the [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), the fastest setting for an individual
+Python answer was DFlash2 7 in all four cases. It led the three-task median only on the RTX 5090
+at 512 tokens.
 
 The [3.5-bit GGUF release](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all),
 10.9 GiB of weights.
 
 ### Server
 
-`rk8v4`, one request; IQ3_S / the official artifact on the same card in the same sitting (RTX 3090
-at 420 W and RTX 4090 with a 176,128-token window, RTX 5090 at 450 W with 262,144); the Tesla V100
-runs IQ3_S alone with a 65,536-token window (16,384 for DFlash2):
+The earlier test used `rk8v4` and one request. Each pair shows IQ3_S / the official artifact on the same card in the same sitting (RTX 3090
+at 420 W and RTX 4090 at 450 W with a 176,128-token window, RTX 5090 at 450 W with 262,144).
+The official DFlash2 run on the RTX 4090 used 167,936 tokens.
+The Tesla V100 ran IQ3_S alone with a 65,536-token window (16,384 for DFlash2).
 
 | Measure | RTX 5090 | RTX 4090 | RTX 3090 | Tesla V100 |
 |---|---:|---:|---:|---:|

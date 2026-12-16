@@ -123,6 +123,9 @@ reuse:
 
 ## RTX 5080, WSL2
 
+The project also measured the RTX 5080 on Linux with [IQ3_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b)
+and [Inkling with host experts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini). This WSL2 report uses a different host and workload.
+
 Reported by @dzaurov in [iamwavecut/ninfer-all#270](https://github.com/iamwavecut/ninfer-all/issues/270),
 7 November 2026. The server runs daily as a Claude Code backend (`ANTHROPIC_BASE_URL`).
 
