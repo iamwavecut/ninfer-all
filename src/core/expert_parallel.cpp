@@ -1,6 +1,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/gpu_socket.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -48,6 +49,8 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
     std::vector<int> devices(context.size());
     for (std::size_t r = 0; r < devices.size(); ++r) { devices[r] = context.rank(r).device; }
     shared_ = force_staged ? devices.size() > 2 : share_expert_input(devices);
+    // Rank 0 writes every input and reads every part, so the staging buffers sit beside it.
+    const GpuSocketScope beside_root(root_device_);
     peers_.resize(context.size());
     for (std::size_t r = 1; r < context.size(); ++r) {
         Peer& peer  = peers_[r];
