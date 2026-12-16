@@ -25,14 +25,16 @@
 // saturates: an SMT sibling shares its core's loads. The workers are pinned one to a physical core
 // of the process's CPUs (its affinity mask), the calling thread pins itself to the first of them
 // when it first runs (unless run() is told not to: a thread that drives the GPU and computes a
-// call's share itself stays where it runs), and pool_cpu_count() bounds the default by half the
-// CPUs the process may use, the rest left to the threads that drive the GPU and serve requests:
-// on two EPYC 7742 sockets with a 61-CPU quota, a pool spinning on every CPU of the quota
-// throttled the process in 208 of 211 scheduling periods while it decoded, and 59 threads decoded
-// Flash-Next 1.7-4.2% slower than 8, 16, 24 or 32. A thread that drives the GPU pinned to the
-// first core shares it with the spinning service thread: Flash-Next's wide calls pinned the
-// executor's thread that way, and eight requests on host experts decoded 8 instead of 95 tokens
-// per second on an RTX A6000.
+// call's share itself stays where it runs), and pool_cpu_count() leaves the rest of the CPUs the
+// process may use to the threads that drive the GPU and serve requests: the siblings where cores
+// have them, else one CPU in eight. On two EPYC 7742 sockets with a 61-CPU quota, a pool spinning
+// on every CPU of the quota throttled the process in 208 of 211 scheduling periods while it
+// decoded, and 59 threads decoded Flash-Next 1.7-4.2% slower than 8, 16, 24 or 32. On a Core Ultra
+// 7 270K Plus (24 cores without siblings, a 23-CPU quota) 11 threads decoded Qwen4-35B-A3B at 165
+// tokens per second, 20 at 176 and 24 at 60. A thread that drives the GPU pinned to the first core
+// shares it with the spinning service thread: Flash-Next's wide calls pinned the executor's thread
+// that way, and eight requests on host experts decoded 8 instead of 95 tokens per second on an RTX
+// A6000.
 
 #include <atomic>
 #include <chrono>
@@ -62,9 +64,15 @@ namespace ninfer {
 // The CPU numbers of a kernel list, as in "0-7,16".
 [[nodiscard]] std::vector<int> parse_cpu_list(const std::string& list);
 
-// The default thread count of a CPU expert pool, the calling thread included: one per physical
-// core, at most half of usable_cpus(), at least one.
+// The default thread count of a CPU expert pool, the calling thread included, at least one: one per
+// physical core, as many of them as the process's share of the CPUs it is allowed covers under a
+// quota, and no more than seven eighths of usable_cpus().
 [[nodiscard]] std::uint32_t pool_cpu_count();
+
+// The same for `cores` physical cores of `logical` allowed CPUs, of which the process may keep
+// `usable` busy.
+[[nodiscard]] std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical,
+                                           std::uint32_t usable);
 
 // One turn of a spin wait: the processor's pause hint where it has one, a yield elsewhere.
 void spin_hint() noexcept;

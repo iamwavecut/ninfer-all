@@ -472,8 +472,17 @@ void pool() {
         } catch (const std::runtime_error&) { thrown = true; }
         require(thrown && late.load() == 32, "a failing side waits for every job");
     }
-    require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1U, usable_cpus() / 2),
-            "the default pool leaves half the CPUs to the rest of the process");
+    require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1U, usable_cpus() - 1),
+            "the default pool leaves a CPU to the rest of the process");
+    require(pool_cpu_count(16, 32, 32) == 16 && pool_cpu_count(128, 256, 61) == 30 &&
+                pool_cpu_count(64, 128, 30) == 15,
+            "cores with siblings get a thread each, as many as a quota's share of them");
+    require(pool_cpu_count(24, 24, 23) == 20 && pool_cpu_count(8, 8, 8) == 7 &&
+                pool_cpu_count(24, 32, 32) == 24,
+            "cores without siblings leave one CPU in eight");
+    require(pool_cpu_count(1, 1, 1) == 1 && pool_cpu_count(1, 2, 2) == 1 &&
+                pool_cpu_count(2, 2, 2) == 1,
+            "the smallest machines keep one thread");
     require(!physical_core_cpus().empty(), "every machine has a core");
     require(parse_cpu_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11} &&
                 parse_cpu_list("5") == std::vector<int>{5} && parse_cpu_list("").empty(),
