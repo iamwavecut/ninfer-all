@@ -1,0 +1,46 @@
+:root {
+  --vp-c-brand-1: #2059d7;
+  --vp-c-brand-2: #1745ab;
+  --vp-c-brand-3: #2059d7;
+  --vp-c-text-1: #102443;
+  --vp-c-text-2: #465d76;
+  --vp-c-bg-alt: #f6f8fc;
+  --vp-c-important-1: #007d72;
+  --vp-c-important-soft: rgb(0 125 114 / 8%);
+}
+
+.dark {
+  --vp-c-brand-1: #99bcff;
+  --vp-c-brand-2: #749ef8;
+  --vp-c-important-1: #69d7c6;
+  --vp-c-important-soft: rgb(105 215 198 / 10%);
+}
+
+.VPNavBarTitle .logo {
+  width: 35px;
+}
+
+.vp-doc summary {
+  cursor: pointer;
+  color: var(--vp-c-brand-1);
+}
+
+.vp-doc details img {
+  background: white;
+  border-radius: 8px;
+}
+
+.vp-doc th {
+  white-space: nowrap;
+}
+
+.vp-doc .diagram {
+  overflow-x: auto;
+  background: white;
+  border-radius: 8px;
+}
+
+.vp-doc .diagram img {
+  max-width: none;
+  margin: auto;
+}

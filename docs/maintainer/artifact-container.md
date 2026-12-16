@@ -185,10 +185,10 @@ Writer 将 `[32,4096)` 写零。Reader 打开续卷时核对 magic、part_index�
 | 字段 | 类型 / 必需性 | 含义 |
 |---|---|---|
 | components | 非空 Object，必需 | 实际提供的模型组件及精简配置 |
-| objects | 非空 Array<ObjectDescriptor>，必需 | 按逻辑 payload offset 排列的物理对象 |
+| objects | 非空 `Array<ObjectDescriptor>`，必需 | 按逻辑 payload offset 排列的物理对象 |
 | bindings | Object，必需 | 完整逻辑参数名到 Binding 的映射 |
-| uses | Array<Use>，必需 | 按数学使用位置展开的计算许可与辅助输入 |
-| files | 非空 Array<File>，必需 | 第 3.3 节文件目录 |
+| uses | `Array<Use>`，必需 | 按数学使用位置展开的计算许可与辅助输入 |
+| files | 非空 `Array<File>`，必需 | 第 3.3 节文件目录 |
 | metadata | Object，可选 | 公开名称等第 10 节资料 |
 | provenance | Object，可选 | 来源、训练配对与转换说明 |
 

@@ -285,9 +285,9 @@ Windows object jobs run eight at a time each, so they and CI's two CUDA jobs sta
 20 concurrent jobs.
 
 Master's build of a merge also unpacks, after master's own snapshot of each family, the snapshot of
-the branch it merged (`--merged-branch`, read from the subject `Merge pull request #N from
-<owner>/<branch>`). A Native release dispatch that validated the branch therefore leaves master
-warm, and a change that recompiles most units is compiled once. Retention keeps a merged or
+the branch it merged (`--merged-branch`, read from the subject
+`Merge pull request #N from <owner>/<branch>`). A Native release dispatch that validated the branch
+therefore leaves master warm, and a change that recompiles most units is compiled once. Retention keeps a merged or
 deleted branch's compiler caches for a day after their last write.
 
 Python dependency caches remain in Actions Cache, within the repository's free 10 GiB limit.
@@ -558,6 +558,17 @@ confirm it serves a request.
 - Windows: all six command executables start with only Windows on `PATH`.
 - Linux: a fresh unpack runs `./ninfer-serve --help` and `./run.sh --help`.
 - The default launcher profile starts and serves a chat completion on a real 24 GB card.
+
+## Documentation
+
+The [Documentation workflow](../../.github/workflows/docs.yml) checks the generated diagrams,
+builds the site and checks internal links on every pull request, including drafts and code-only
+changes. Each successful build keeps the site as an artifact for seven days.
+
+On `master`, changes to Markdown, `CHANGELOG`, `docs/`, the site, its workflow or the inputs to
+the diagrams trigger a build and publication to GitHub Pages. A manual run builds any selected
+ref. Only `master` can publish. Site updates run independently of native releases.
+See [local checks](../../CONTRIBUTING.md#documentation-describes-the-current-state).
 
 ## CI change scopes
 

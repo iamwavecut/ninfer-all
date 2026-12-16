@@ -1,14 +1,15 @@
 # Build NInfer on Linux
 
 This guide runs NInfer on Linux from the published container image, or builds it natively.
-`CMAKE_CUDA_ARCHITECTURES` selects one target per build directory:
+Set `CMAKE_CUDA_ARCHITECTURES` to one target or a
+[semicolon-separated list of compatible targets](#cards-of-several-architectures-in-one-pipeline).
 
 | value | GPUs | toolkit |
 |---|---|---|
 | `86` (the default) | RTX 30 series; an `86` build also runs on the RTX 40 series | CUDA 12.8 or newer |
 | `89` | RTX 40 series only | CUDA 12.8 or newer |
 | `120a` | RTX 50 series and RTX PRO 6000 Blackwell | CUDA 13.1 or newer except 13.2.0 and 13.2.1 ([CUDA toolkits](#cuda-toolkits)) |
-| `80` | A100 class (GA100), an unmeasured compatibility target | CUDA 12.8 or newer |
+| `80` | A100 class (GA100) | CUDA 12.8 or newer |
 | `70` | Tesla V100 (Volta) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_70`) |
 | `60`, `61` | Tesla P100 (`60`), GTX 10 series / TITAN X / Tesla P40 / Quadro P-series (`61`) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_60`/`sm_61`) |
 | `75` | TITAN RTX and RTX 20 series (Turing), through the [Turing tier](maintainer/build-system.md#turing-tier-75) | CUDA 12.8 or newer |
@@ -67,10 +68,10 @@ release that this section does not list, run CTest on the cards you build for;
 
 The release pipeline packages Debian 13 images from prebuilt Linux binaries:
 
-- `ghcr.io/iamwavecut/ninfer-all:cuda12.9`: CUDA 12.9.2 with `70;75;80;86;89`, including Volta.
+- `ghcr.io/iamwavecut/ninfer-all:cuda12.9`: CUDA 12.9.2 with `60;61;70;75;80;86;89`, including Pascal and Volta.
 - `ghcr.io/iamwavecut/ninfer-all:cuda13.4`: CUDA 13.4.3 with `75;80;86;89;120a`, including Blackwell.
 
-Each image carries all listed architectures in one executable. Both support mixed-GPU pipelines
+Each image carries all listed architectures in one shared CUDA backend. Both support mixed-GPU pipelines
 within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver. The
 images carry the driver application profile that runs NInfer on a GeForce card at its P0 memory
 clock ([GeForce memory clocks](gpus.md#geforce-memory-clocks)); a native build installs it from

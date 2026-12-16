@@ -1,4 +1,4 @@
-# NInfer documentation
+# NInfer-all documentation
 
 Start with the [project README](../README.md) to download an artifact and run the HTTP server from
 the Docker image or from a build. The executables' `--help` output is the exact source for option
@@ -8,7 +8,7 @@ spelling and defaults.
 
 | Document | Purpose |
 |---|---|
-| [Linux build](build-linux.md) | the container image, native Ubuntu builds for every target (`70`, `75`, `80`, `86`, `89`, `120a`), build options and the Bash launchers |
+| [Linux build](build-linux.md) | the container image, native Ubuntu builds from Pascal to consumer Blackwell, build options and the Bash launchers |
 | [Windows build](build-windows.md) | native Windows builds, their toolchain constraints and the launcher scripts |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, speculative decoding, the runtime options, and launch configuration files (`--config`) |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, llama.cpp endpoints, rerank and typed decisions, the router, model suspend, state, streaming, token counting, authentication, tool calls, and the server options |
@@ -26,23 +26,24 @@ spelling and defaults.
 | [Dense Qwen4](qwen4-dense.md) | `Qwen4ForCausalLM`, the Flash-Next blocks with a SwiGLU MLP: the geometry it accepts, converting a safetensors checkpoint, one GPU, pipeline stages and tensor parallelism, and the checks on a synthetic checkpoint (no release is public) |
 | [Gemma 4 26B-A4B and 31B](gemma4.md) | converting Google's QAT GGUF releases with their MTP assistants and vision tower, what runs, speculative decoding, images and video, the defaults, measurements against llama.cpp and the numerical checks |
 | [Flint](flint.md) | converting a GGUF of Recursive's Flint, what runs, reasoning and GLM-4.7 tool calls, expert residency, measurements against llama.cpp and the numerical checks |
-| [DeepSeek-V4.1-Flash](deepseek-v41.md) | converting the GSQ-RCO IQ1_M and Coder GGUFs and their Engram table, what runs, reasoning and DSML tool calls, host and disk experts, the Engram table's residency, measurements and the numerical checks |
+| [DeepSeek-V4.1-Flash](deepseek-v41.md) | original, Coder and [1214](deepseek-v41.md#deepseek-v41-flash-1214) releases, Engram tables, host and disk experts, DSpark, DSML tool calls and measurements |
 | [Tencent Hy4-Flash](hy4-flash.md) | converting community GGUFs (kaitchup Q2_K_M, Xylolabs Q4M-E4) and their Engram shard, 4-stream iHC, hybrid gated MLA with cached k-pool indexer, latent MoE, host/disk experts and Hy4 tool-call markup |
-| [Inkling 2 Mini](inkling2.md) | converting a GGUF of Thinking Machines' looped Inkling 2 Mini with its vision tower and DSpark drafter, what runs, the looped state's kernels, tool-call blocks, expert residency, measurements against llama.cpp and the numerical checks |
+| [Inkling 2 Mini](inkling2.md) | GGUF conversion, Vision, DSpark and DFlash2, looped states, tool calls, expert placement and measurements |
 | [Dexter-1](dexter.md) | Steelman Labs' 0.8B mouse-control model behind the release's own client protocol: the two artifacts, step latency, one step per request, what runs, the checks and converting |
 | [Disk expert reads](expert-disk-reads.md) | disk experts striped over a second drive (`--expert-mirror`) and written by the drive straight into device memory (`--expert-direct`, NInfer's kernel modules) |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
-| [Device profiles](device-profiles.md) | per-GPU route profiles: the built-in RTX 3090/4090/5090/PRO 6000/TITAN RTX/Tesla V100 table, calibration at first start, `ninfer-calibrate` |
+| [Device profiles](device-profiles.md) | built-in profiles by [GPU](gpus.md#cards), calibration at first start and `ninfer-calibrate` |
 | [Configuration calculator](config-calculator.html) | which context, KV format and speculation fit an RTX 3090 with Qwen3.8-27B or Qwen3.6-35B-A3B, from measurements |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
 | [Release archives](release-archive-linux.md) ([Windows](release-archive-windows.md)) | the README that `scripts/package-release.sh` and `.ps1` put in a release archive |
 
 ## Model artifacts
 
-The artifacts converted for this engine (Ternary Bonsai 2 and 2.5, the Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B and DeepSeek-V4.1 loop adapters, the GSQ-RCO and Flash-Next conversions,
-the Qwen3.8-27B fine-tunes, Qwen3.6-35B-A3B NVFP4 and the Qwen3.8-27B DSpine drafter) are in the
-README's [Supported Models](../README.md#supported-models); their cards live on Hugging Face. The official NInfer
-artifacts load as well; their cards on Hugging Face give upstream's requirements and its
+See [Supported Models](../README.md#supported-models) for downloads, components and file sizes.
+The [model catalog](../scripts/model-catalog.txt) lists the exact artifacts and their dependencies.
+Use [launch recipes](recipes.md) to choose settings for your hardware.
+
+NInfer-all also loads the upstream artifacts below. Their Hugging Face cards list upstream's requirements and
 measurements on one RTX 5090. The `groupwise-int` artifacts run on every supported card. The
 `nvfp4` ones run on the FP4 tensor cores of a `120a` build and, on cards without them, through
 W4A16 routes or, with `--nvfp4-w4a8-int`, the int8 tensor cores.

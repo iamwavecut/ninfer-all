@@ -191,20 +191,27 @@ measured on the affected families, card classes and KV formats.
   [CONTRIBUTORS.md](CONTRIBUTORS.md); git history keeps the rest.
 - A user-visible change updates, in the same pull request, the family guide,
   [docs/cli.md](docs/cli.md) and [docs/serving.md](docs/serving.md) where they apply, the
-  executable's `--help`, the README Artifacts table for a new artifact, and What's New when the
-  change is a novelty.
-- README's What's New lists novelties only. A novelty gives users something they did not have
-  before: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured
-  speedup of a path that worked. A fix gets no item, whatever its size. A fix repairs a crash, wrong
-  output, a failed start, a missed case or a regression; a speedup that wins back a slowdown and an
-  option or default that a fix brings along are part of the fix. Guards, refusals, diagnostics,
-  internal changes, CI, build, tests, tooling and documentation get no item either. What's New is
-  not a chronicle of the day's work: a date without a novelty gets no line.
-- Each date with a novelty gets one short line. Each item names the novelty in a few words and
-  links inline to the document with its details. The item explains nothing: descriptions,
-  mechanisms, conditions, option values, lists of models or formats, measurements and hardware
-  belong in the linked documents, not in What's New. Speedups of one date share one "faster ..."
-  item. A later novelty of the same date adds an item to that line or extends an existing item.
+  executable's `--help`, the README model catalog for a new artifact, and the news for a novelty.
+- Keep the full history of novelties in [CHANGELOG](./CHANGELOG), newest first. Add one line
+  per date. Link each new capability or measured speedup to its guide. Group speedups for the day.
+  Skip fixes, recovery of lost speed, diagnostics, internal work, CI, tests, tooling and docs.
+- After the README introduction, keep one short, linked highlight for each of the ten latest
+  dates with news. Follow these lines with `[Full changelog](./CHANGELOG)`. Keep the sponsorship
+  appeal visible before Quick start. Keep procedures and measurements in the linked guides.
+- Use **NInfer-all** on every slide. Use a white background, direct labels and descriptive alt text.
+  Explain units, colors and dashes in the diagram. In the README, put diagrams and detailed tables
+  in closed `<details>` sections.
+- Distinguish example configurations from minimum requirements. Show MoE placements on GPU, in RAM
+  and on disk separately. Label estimates and identify the exact model, quantization and card for tests.
+- Generate diagrams from the release matrix, model catalog and launch profiles. Edit the inputs or
+  [renderer](docs/assets/render.py), never the SVGs. Before each commit, run
+  `python3.11 docs/assets/render.py` from the repository root. Include the updated SVGs with their
+  inputs. The [Documentation workflow](.github/workflows/docs.yml) runs the same command with
+  `--check` on every pull request.
+- Edit the repository Markdown and [CHANGELOG](./CHANGELOG) directly. VitePress builds the site
+  from those files. With Node.js 22, run `npm --prefix site ci --ignore-scripts` and
+  `npm --prefix site run build` to check the pages, links and anchors. Run
+  `npm --prefix site run preview` to view the result.
 
 ### Tests and tooling
 
