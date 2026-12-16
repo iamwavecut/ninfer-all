@@ -341,6 +341,24 @@ void invalid_directories() {
 
 // An overlay's components replace the base's of the same names with their bindings and uses, its
 // objects read from its own file after the base's payload, and the identity covers both files.
+// Readers of the same directory bytes share one parse, and edited bytes are parsed again.
+void parsed_directory_reuse() {
+    Fixture fixture;
+    fixture.write(true);
+    const Reader first(fixture.entry);
+    const Reader second(fixture.entry);
+    require(&first.directory() == &second.directory(), "same directory bytes parsed twice");
+    Json root = fixture.root;
+    root["components"]["vision"]["config"]["model_type"] = "edited";
+    fixture.write(true, root.dump());
+    const Reader edited(fixture.entry);
+    require(&edited.directory() != &first.directory() &&
+                edited.directory().component("vision").config.at("model_type") == "edited",
+            "edited directory served from the kept parse");
+    require(first.directory().component("vision").config.at("model_type") == "unused",
+            "an open Reader's directory changed");
+}
+
 void overlays() {
     Fixture base;
     base.root["components"]["mtp"]      = {{"config", {{"source", "base"}}}, {"target", "text"}};
@@ -396,6 +414,9 @@ void overlays() {
                 merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
             "overlay identity is not distinct and deterministic");
     require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
+    require(!Reader(base.entry).directory().components.contains("loop") &&
+                !plain.directory().components.contains("loop"),
+            "an overlay merged into the shared base directory");
 
     rejects([&] { Reader alone(overlay.entry); }, "overlay opened as an artifact");
     const std::vector<std::filesystem::path> artifact{base.entry};
@@ -430,6 +451,7 @@ int main(int argc, char** argv) {
         concurrent_direct_reads();
         direct_reads_without_o_direct();
         invalid_directories();
+        parsed_directory_reuse();
         overlays();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {

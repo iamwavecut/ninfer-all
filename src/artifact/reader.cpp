@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <variant>
@@ -18,10 +20,44 @@ namespace {
 
 struct EntryFile {
     std::unique_ptr<InputFile> file;
-    Directory directory;
+    std::shared_ptr<const Directory> directory;
     ArtifactId id{};
     std::uint64_t payload_start = 0;
 };
+
+// Engine startup asks one family check after another about the same artifact, and each opens a
+// Reader of its own: parsing a 7 MB directory each time cost seconds per load. A parsed directory
+// is kept for the next Reader whose directory bytes, role and file name (the parser's inputs) are
+// the same, so an edited directory is always parsed again; comparing the bytes costs about 1 ms.
+struct ParsedDirectory {
+    DirectoryRole role;
+    std::string name;
+    std::string text;
+    std::shared_ptr<const Directory> directory;
+};
+
+std::mutex parsed_directories_mutex;
+std::deque<ParsedDirectory> parsed_directories; // newest first, at most kParsedDirectories
+
+constexpr std::size_t kParsedDirectories = 4;
+
+std::shared_ptr<const Directory> parsed_directory(DirectoryRole role, const std::string& name,
+                                                  const std::string& text) {
+    const std::lock_guard lock(parsed_directories_mutex);
+    for (const auto& entry : parsed_directories) {
+        if (entry.role == role && entry.name == name && entry.text == text) {
+            return entry.directory;
+        }
+    }
+    return nullptr;
+}
+
+void keep_parsed_directory(DirectoryRole role, std::string name, std::string text,
+                           std::shared_ptr<const Directory> directory) {
+    const std::lock_guard lock(parsed_directories_mutex);
+    parsed_directories.push_front({role, std::move(name), std::move(text), std::move(directory)});
+    if (parsed_directories.size() > kParsedDirectories) { parsed_directories.pop_back(); }
+}
 
 EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
     EntryFile out;
@@ -46,12 +82,19 @@ EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
     std::copy_n(header.begin() + 16, out.id.size(), out.id.begin());
     std::string text(static_cast<std::size_t>(json_bytes), '\0');
     out.file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
-    out.directory =
-        parse_directory(parse_json(text, "artifact directory"), path.filename().string(), role);
+    std::string name = path.filename().string();
+    // Readers share one parsed directory; a family check opened ~15 Readers a load, and copying
+    // its 1,190 objects each time cost more than comparing the bytes.
+    out.directory = parsed_directory(role, name, text);
+    if (!out.directory) {
+        out.directory = std::make_shared<const Directory>(
+            parse_directory(parse_json(text, "artifact directory"), name, role));
+        keep_parsed_directory(role, std::move(name), std::move(text), out.directory);
+    }
     out.payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
                                  kPayloadAlignment, "entry payload start");
     const auto expected =
-        checked_add(out.payload_start, out.directory.files[0].payload_bytes, "entry length");
+        checked_add(out.payload_start, out.directory->files[0].payload_bytes, "entry length");
     if (expected != out.file->bytes()) {
         throw ArtifactError(path.string() + ": entry length differs from directory");
     }
@@ -149,7 +192,7 @@ void merge_overlay(Directory& base, Directory overlay, const std::filesystem::pa
 
 struct Reader::Impl {
     std::filesystem::path entry;
-    Directory directory;
+    std::shared_ptr<const Directory> directory; // shared with other Readers of the same bytes
     // The artifact's identity: the entry's own, or with overlays their combination.
     ArtifactId id{};
     // The entry's id, which its continuation parts repeat in their headers.
@@ -167,33 +210,37 @@ struct Reader::Impl {
         EntryFile base = open_entry(entry, DirectoryRole::Artifact);
         directory      = std::move(base.directory);
         entry_id       = base.id;
-        file_bytes     = checked_add(base.payload_start, directory.payload_bytes, "file bytes");
+        file_bytes     = checked_add(base.payload_start, directory->payload_bytes, "file bytes");
         file_bytes     = checked_add(
             file_bytes,
-            checked_mul(directory.files.size() - 1, kPayloadAlignment, "continuation headers"),
+            checked_mul(directory->files.size() - 1, kPayloadAlignment, "continuation headers"),
             "file bytes");
-        files.resize(directory.files.size());
+        files.resize(directory->files.size());
         files[0] = std::move(base.file);
-        payload_starts.assign(directory.files.size(), kPayloadAlignment);
+        payload_starts.assign(directory->files.size(), kPayloadAlignment);
         payload_starts[0] = base.payload_start;
         std::vector<ArtifactId> overlay_ids;
+        // Overlays merge into a copy of this Reader's own, never into the shared directory.
+        std::shared_ptr<Directory> merged;
+        if (!overlays.empty()) { merged = std::make_shared<Directory>(*directory); }
         for (std::size_t i = 0; i < overlays.size(); ++i) {
             EntryFile layer = open_entry(overlays[i], DirectoryRole::Overlay);
             file_bytes      = checked_add(file_bytes, layer.file->bytes(), "file bytes");
-            merge_overlay(directory, std::move(layer.directory), overlays[i], i);
+            merge_overlay(*merged, Directory(*layer.directory), overlays[i], i);
             files.push_back(std::move(layer.file));
             payload_starts.push_back(layer.payload_start);
             overlay_ids.push_back(layer.id);
         }
+        if (merged) { directory = std::move(merged); }
         id = overlays.empty() ? entry_id : combined_id(entry_id, overlay_ids);
-        geometries.resize(directory.objects.size());
+        geometries.resize(directory->objects.size());
     }
 
     InputFile& file(std::size_t index) const {
         if (index >= files.size()) { throw ArtifactError("invalid continuation index"); }
         const std::lock_guard lock(files_mutex);
         if (!files[index]) {
-            const auto& record = directory.files[index];
+            const auto& record = directory->files[index];
             auto input         = std::make_unique<InputFile>(entry.parent_path() / *record.path);
             std::array<std::byte, kHeaderBytes> header{};
             input->read_exact(0, header);
@@ -220,7 +267,7 @@ Reader::~Reader()                            = default;
 Reader::Reader(Reader&&) noexcept            = default;
 Reader& Reader::operator=(Reader&&) noexcept = default;
 
-const Directory& Reader::directory() const noexcept { return impl_->directory; }
+const Directory& Reader::directory() const noexcept { return *impl_->directory; }
 
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
 
