@@ -6,11 +6,11 @@
 
 #include <algorithm>
 #include <array>
-#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -25,38 +25,49 @@ struct EntryFile {
     std::uint64_t payload_start = 0;
 };
 
-// Engine startup asks one family check after another about the same artifact, and each opens a
-// Reader of its own: parsing a 7 MB directory each time cost seconds per load. A parsed directory
-// is kept for the next Reader whose directory bytes, role and file name (the parser's inputs) are
-// the same, so an edited directory is always parsed again; comparing the bytes costs about 1 ms.
+// Family probes open separate Readers. Share the parse only when all parser inputs
+// match. File handles, header IDs and length checks always belong to the current open.
 struct ParsedDirectory {
     DirectoryRole role;
     std::string name;
     std::string text;
+    std::once_flag once;
     std::shared_ptr<const Directory> directory;
+
+    ParsedDirectory(DirectoryRole role, std::string name, std::string text)
+        : role(role), name(std::move(name)), text(std::move(text)) {}
 };
 
-std::mutex parsed_directories_mutex;
-std::deque<ParsedDirectory> parsed_directories; // newest first, at most kParsedDirectories
+std::shared_ptr<ParsedDirectory> directory_entry(DirectoryRole role, std::string name,
+                                                 std::string text) {
+    static std::mutex mutex;
+    static std::array<std::shared_ptr<ParsedDirectory>, 4> entries;
+    static std::size_t next = 0;
 
-constexpr std::size_t kParsedDirectories = 4;
-
-std::shared_ptr<const Directory> parsed_directory(DirectoryRole role, const std::string& name,
-                                                  const std::string& text) {
-    const std::lock_guard lock(parsed_directories_mutex);
-    for (const auto& entry : parsed_directories) {
-        if (entry.role == role && entry.name == name && entry.text == text) {
-            return entry.directory;
+    // Release the evicted JSON and directory after unlocking. An outstanding parse
+    // keeps its own reference, and open Readers retain only the parsed directory.
+    std::shared_ptr<ParsedDirectory> retired;
+    const std::lock_guard lock(mutex);
+    for (const auto& entry : entries) {
+        if (entry && entry->role == role && entry->name == name && entry->text == text) {
+            return entry;
         }
     }
-    return nullptr;
+    auto entry = std::make_shared<ParsedDirectory>(role, std::move(name), std::move(text));
+    retired    = std::exchange(entries[next], entry);
+    next       = (next + 1) % entries.size();
+    return entry;
 }
 
-void keep_parsed_directory(DirectoryRole role, std::string name, std::string text,
-                           std::shared_ptr<const Directory> directory) {
-    const std::lock_guard lock(parsed_directories_mutex);
-    parsed_directories.push_front({role, std::move(name), std::move(text), std::move(directory)});
-    if (parsed_directories.size() > kParsedDirectories) { parsed_directories.pop_back(); }
+std::shared_ptr<const Directory> parsed_directory(DirectoryRole role, std::string name,
+                                                  std::string text) {
+    const auto entry = directory_entry(role, std::move(name), std::move(text));
+    // Concurrent opens of this entry wait for its parse. Other entries can parse in parallel.
+    std::call_once(entry->once, [&] {
+        entry->directory = std::make_shared<const Directory>(parse_directory(
+            parse_json(entry->text, "artifact directory"), entry->name, entry->role));
+    });
+    return entry->directory;
 }
 
 EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
@@ -82,15 +93,7 @@ EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
     std::copy_n(header.begin() + 16, out.id.size(), out.id.begin());
     std::string text(static_cast<std::size_t>(json_bytes), '\0');
     out.file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
-    std::string name = path.filename().string();
-    // Readers share one parsed directory; a family check opened ~15 Readers a load, and copying
-    // its 1,190 objects each time cost more than comparing the bytes.
-    out.directory = parsed_directory(role, name, text);
-    if (!out.directory) {
-        out.directory = std::make_shared<const Directory>(
-            parse_directory(parse_json(text, "artifact directory"), name, role));
-        keep_parsed_directory(role, std::move(name), std::move(text), out.directory);
-    }
+    out.directory = parsed_directory(role, path.filename().string(), std::move(text));
     out.payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
                                  kPayloadAlignment, "entry payload start");
     const auto expected =

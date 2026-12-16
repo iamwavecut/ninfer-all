@@ -285,7 +285,9 @@ Use `proposal/head` and `proposal/token_ids` in the binding map. The target reta
 4. Verify coverage and exact sizes. Publish parts before the entry. On failure, remove temporary files and preserve existing destinations.
 
 The generic reader checks framing and structure. It can inspect unknown formats until an object needs decoding.
-Readers whose directory bytes, role and file name match share one parsed directory; the last four parses are kept, and an overlay merges into a copy.
+The process caches up to four entries keyed by the exact directory bytes, role and file name.
+Concurrent readers of a cached entry share its parse. Each open checks the current header and
+file length. Readers retain their immutable directory after eviction. Overlays merge into a private copy.
 The binder checks parameter coverage and component dependencies. The Op checks actual format, layout, shape and execution support.
 The converter and codec tests establish code, scale and padding correctness. A valid directory alone cannot establish kernel support.
 

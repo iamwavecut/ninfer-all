@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -339,16 +340,40 @@ void invalid_directories() {
 #endif
 }
 
-// An overlay's components replace the base's of the same names with their bindings and uses, its
-// objects read from its own file after the base's payload, and the identity covers both files.
 // Readers of the same directory bytes share one parse, and edited bytes are parsed again.
 void parsed_directory_reuse() {
     Fixture fixture;
+    fixture.root["metadata"]["name"] = "concurrent first open";
     fixture.write(true);
-    const Reader first(fixture.entry);
-    const Reader second(fixture.entry);
-    require(&first.directory() == &second.directory(), "same directory bytes parsed twice");
-    Json root = fixture.root;
+    std::array<std::future<Reader>, 4> opens;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    for (auto& open : opens) {
+        open = std::async(std::launch::async, [&, ready] {
+            ready.get();
+            return Reader(fixture.entry);
+        });
+    }
+    start.set_value();
+    const Reader first = opens.front().get();
+    for (std::size_t i = 1; i < opens.size(); ++i) {
+        const Reader other = opens[i].get();
+        require(&other.directory() == &first.directory(),
+                "simultaneous opens parsed separate directories");
+    }
+
+    // Only the header ID changes. A hit must still read and validate the current file.
+    {
+        std::fstream file(fixture.entry, std::ios::binary | std::ios::in | std::ios::out);
+        file.exceptions(std::ios::badbit | std::ios::failbit);
+        file.seekp(16);
+        file.put('Z');
+    }
+    const Reader changed_id(fixture.entry);
+    require(changed_id.artifact_id() != first.artifact_id() &&
+                &changed_id.directory() == &first.directory(),
+            "a directory hit reused the file identity");
+    Json root                                            = fixture.root;
     root["components"]["vision"]["config"]["model_type"] = "edited";
     fixture.write(true, root.dump());
     const Reader edited(fixture.entry);
@@ -359,6 +384,8 @@ void parsed_directory_reuse() {
             "an open Reader's directory changed");
 }
 
+// An overlay's components replace the base's of the same names with their bindings and uses, its
+// objects read from its own file after the base's payload, and the identity covers both files.
 void overlays() {
     Fixture base;
     base.root["components"]["mtp"]      = {{"config", {{"source", "base"}}}, {"target", "text"}};
