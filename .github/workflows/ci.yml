@@ -532,9 +532,15 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         with:
-          path: .cache/objects/[0-9a-f]/**/*[MR]
+          path: .cache/public-objects
           key: ${{ steps.public-key.outputs.key }}
           restore-keys: ninfer-linux-v1-${{ matrix.cuda }}-
+      - name: Add public entries without replacing any restored branch objects
+        if: steps.public-cache.outputs.cache-matched-key
+        continue-on-error: true
+        run: |
+          mkdir -p .cache/objects
+          cp -aln .cache/public-objects/. .cache/objects/
       - name: Report a cold CUDA build
         if: steps.object-cache.outputs.native != 'true' && !steps.public-cache.outputs.cache-matched-key
         run: echo "::warning::No shared objects for CUDA $CUDA_VERSION. This build can take several hours."
