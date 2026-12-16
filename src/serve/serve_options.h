@@ -218,8 +218,8 @@ struct ServeOptions {
     // --prefill-tail and --iq1m-experts.
     product::PromptRouteFlags prompt_routes;
     std::optional<std::uint32_t> default_thinking_budget;
-    // --thinking-answer-reserve: the output tokens a thinking request without a budget keeps for
-    // its answer (ThinkingControlOptions::answer_reserve).
+    // --thinking-answer-reserve: the output tokens a thinking request keeps for its answer
+    // (ThinkingControlOptions::answer_reserve).
     std::uint32_t thinking_answer_reserve = ninfer::ThinkingControlOptions::kDefaultAnswerReserve;
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for every thinking request,
     // constrained ones included (off by default).

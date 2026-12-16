@@ -83,8 +83,8 @@ The inserted suffix is never truncated, and a request is never rejected for lack
 When the output capacity left after the budget cannot hold the complete tokenizer-derived control
 suffix plus one post-close model token, Engine lowers the effective budget so both fit. When the
 whole capacity is no larger than that, the budget cannot be enforced, so thinking runs to the
-`--max-new` limit and may end inside the reasoning. Without a budget the Engine keeps the last
-`--thinking-answer-reserve` tokens of `--max-new` for the answer
+`--max-new` limit and may end inside the reasoning. With a budget or without, the Engine keeps the
+last `--thinking-answer-reserve` tokens of `--max-new` for the answer
 ([serving](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)). The run summary prints `effective thinking
 budget` when it differs from the requested one, and nothing extra when the budget is unenforced; the
 exact rule is in [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions).
