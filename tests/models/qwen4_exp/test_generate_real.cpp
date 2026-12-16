@@ -38,16 +38,19 @@
 //                                   executor's prompt_step(), as the Engine feeds it: with host
 //                                   or disk experts on one device, spans of up to eight chunks,
 //                                   sixteen in an executor of one sequence
+//   NINFER_TEST_KV             the KV format, a --kv-dtype name (default bf16)
 //   NINFER_QWEN4_EXP_EXPERT_CACHE_MIB  host or disk experts: the device expert cache (default: what
 //                                      the devices have free)
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/sealed_kv.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen4_exp/executor.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_profile.h"
+#include "../real_test_env.h"
 #include "runtime/engine/model_instance.h"
 
 #include <cuda_bf16.h>
@@ -1246,6 +1249,7 @@ int run(const char* artifact_path) {
 
     ExecutorOptions options;
     options.max_context   = 8192;
+    options.kv_cache      = test::kv_from_env();
     const char* chunk     = std::getenv("NINFER_QWEN4_EXP_PREFILL_CHUNK");
     options.prefill_chunk = chunk != nullptr ? static_cast<std::uint32_t>(std::stoul(chunk)) : 512;
     if (const char* cache = std::getenv("NINFER_QWEN4_EXP_EXPERT_CACHE_MIB")) {
@@ -1367,10 +1371,6 @@ int run(const char* artifact_path) {
         // device pool a streamed layer, one store of the context of fewer sequences, and both. The
         // tokens are those of their own state, three sequences decoding in turn and batched, and
         // a restore.
-        ExecutorOptions own = options;
-        own.sequences       = 3;
-        own.kv_resident     = 2048;
-        const auto alone    = generate(*model, device, own, prompts, failures);
         const auto check    = [&](ExecutorOptions shared, const char* what,
                                const std::vector<std::vector<int>>& expected) {
             std::cout << what << ":\n";
@@ -1383,14 +1383,21 @@ int run(const char* artifact_path) {
             }
             failures += check_batch_and_snapshot(*model, device, shared);
         };
-        ExecutorOptions pool    = own;
-        pool.kv_resident_shared = true;
-        check(pool, "streamed KV, one shared pool", alone);
-        ExecutorOptions store  = own;
-        store.context_capacity = own.max_context;
-        check(store, "streamed KV, one shared context store", alone);
-        store.kv_resident_shared = true;
-        check(store, "streamed KV, one shared pool and context store", alone);
+        // A sealed KV cache does not stream.
+        if (!kv_storage_sealed(options.kv_cache)) {
+            ExecutorOptions own     = options;
+            own.sequences           = 3;
+            own.kv_resident         = 2048;
+            const auto alone        = generate(*model, device, own, prompts, failures);
+            ExecutorOptions pool    = own;
+            pool.kv_resident_shared = true;
+            check(pool, "streamed KV, one shared pool", alone);
+            ExecutorOptions store  = own;
+            store.context_capacity = own.max_context;
+            check(store, "streamed KV, one shared context store", alone);
+            store.kv_resident_shared = true;
+            check(store, "streamed KV, one shared pool and context store", alone);
+        }
         ExecutorOptions resident  = options;
         resident.sequences        = 3;
         const auto device_kv      = generate(*model, device, resident, prompts, failures);

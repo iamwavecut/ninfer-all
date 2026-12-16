@@ -129,6 +129,8 @@ struct PrefillSegment {
     // Negative for a branch block: its GDN state goes to a transient buffer per layer and is not
     // kept, and its K/V rows past the prompt frontier are scratch the next block overwrites.
     std::int32_t state_destination_slot = 0;
+    // The lane's write slot, which holds a sealed cache's edge rows (PagedKVBatchLayerView::edges).
+    std::int32_t state_edge_slot        = 0;
     SegmentOutput output                = SegmentOutput::Sample;
     // The device sampling record; Read takes its logprob adjustments from it, None ignores it.
     const ops::SamplingConfig* sampling = nullptr;
@@ -308,11 +310,13 @@ public:
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
+                             const Tensor& linear_state_destination_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
+                             const Tensor& linear_state_destination_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink);
     // `draft_hidden`: `hidden` is the MTP head's own output of the step before (a draft chain),
@@ -459,6 +463,7 @@ private:
                                   const Tensor& rope_positions, const Tensor& valid_columns,
                                   const Tensor& kv_table_rows,
                                   const Tensor& linear_state_source_slots,
+                                  const Tensor& linear_state_destination_slots,
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                   Tensor& logits, Tensor& target_tokens, Tap& tap);
 
@@ -531,6 +536,7 @@ private:
         ops::CausalAttentionExecutionEnvelope envelope;
         std::int32_t state_source_slot      = 0;
         std::int32_t state_destination_slot = 0;
+        std::int32_t state_edge_slot        = 0;
     };
 
     DeviceContext& ctx_;

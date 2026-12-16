@@ -734,7 +734,7 @@
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
         "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]]
      }},
-    {"hardware_class": "nvidia-rtx-pro-6000-blackwell-server-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Server Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28",
+    {"hardware_class": "nvidia-rtx-pro-6000-blackwell-server-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Server Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28; gguf_grouped_columns, gguf_matrix, gguf_projection, hyper_connection, moe_dense_rows, moe_route, q6_head at 600 W, 2026-12-16",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[65536, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, "16x1x32"], [1048576, ""]],
@@ -895,7 +895,29 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[2, "one"], [4, ""], [8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[8, ""]]
+        "gguf_moe_columns/q8_0/whole": [[8, ""]],
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
+        "gguf_matrix/ptq1_0": [[32, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[4, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[3, ""], [4, "static_k"], [5, "aligned_r4"], [7, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x2048": [[3, "aligned_r2"], [4, "aligned_r4"], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[4, "aligned_r2"], [5, "static_k"], [6, "aligned_r4"], [7, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x6144": [[3, ""], [4, "static_k"], [5, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/256x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[3, ""], [5, "static_k"], [7, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[3, "static_k"], [4, "aligned_r4"], [5, "aligned_r2"], [6, "aligned_r4"], [8, "static_k"]],
+        "hyper_connection/bf16/2048": [[8, ""]],
+        "hyper_connection/bf16/2560": [[8, ""]],
+        "hyper_connection/bf16/5120": [[8, ""]],
+        "hyper_connection/q8_0/2048": [[8, ""]],
+        "hyper_connection/q8_0/2560": [[1, "narrow"], [8, ""]],
+        "hyper_connection/q8_0/5120": [[8, ""]],
+        "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_route/bf16/2048": [[4, "two_columns"], [8, ""]],
+        "moe_route/bf16/2560": [[8, ""]],
+        "q6_head/248320x2048": [[2, ""], [3, "small_t"], [8, ""]]
      }},
     {"hardware_class": "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Workstation Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; PTQ1_0 matrix async tiles at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28",
      "routes": {
@@ -1817,7 +1839,7 @@
         "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
         "moe_dense_rows/mxfp8": [[16384, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5080-sm120", "multiprocessors": 84, "origin": "built in: RTX 5080 at 360 W, 2026-11-23; MoE vector columns at 360 W, 2026-11-24; ternary small-T 33-64 columns at 360 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 360 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 360 W, 2026-12-13",
+    {"hardware_class": "nvidia-geforce-rtx-5080-sm120", "multiprocessors": 84, "origin": "built in: RTX 5080 at 360 W, 2026-11-23; MoE vector columns at 360 W, 2026-11-24; ternary small-T 33-64 columns at 360 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 360 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 360 W, 2026-12-13; gguf_grouped_columns at 360 W, 2026-12-16",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -1999,7 +2021,8 @@
         "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "aligned_r2"], [5, "aligned_r4"], [8, "static_k"]],
         "moe_route/bf16/2048": [[3, ""], [4, "two_columns"], [8, ""]],
         "moe_route/bf16/2560": [[4, "two_columns"], [7, ""], [8, "two_columns"]],
-        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]]
+        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]],
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5090-d-v2-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 D v2 at 575 W, 2026-10-16",
      "routes": {
@@ -8197,7 +8220,7 @@
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
         "gguf_moe_columns/q8_0/whole": [[8, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-3090-ti-sm86", "multiprocessors": 84, "origin": "built in: RTX 3090 Ti at 480 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28",
+    {"hardware_class": "nvidia-geforce-rtx-3090-ti-sm86", "multiprocessors": 84, "origin": "built in: RTX 3090 Ti at 480 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; gguf_grouped_columns, gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head at 450 W, 2026-12-16",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, ""], [65536, "4x2x32"], [1048576, "4x2x32e"]],
@@ -8358,7 +8381,23 @@
         "gguf_moe_columns/q6_k/whole": [[8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
         "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]],
-        "gguf_moe_matrix/nvfp4": [[1024, "async"]]
+        "gguf_moe_matrix/nvfp4": [[1024, "async"]],
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
+        "gguf_matrix/ptq1_0": [[32, ""], [64, "async"], [65, ""], [4096, "async"]],
+        "gguf_projection/q5_k/12288x2048": [[3, "static_k"], [4, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[5, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[3, "aligned_r2"], [4, "static_k"], [5, "aligned_r4"], [6, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x2048": [[6, "static_k"], [7, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[6, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "static_k"], [4, "aligned_r2"], [5, "aligned_r4"], [6, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[3, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[3, "static_k"], [6, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/6144x2048": [[6, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "moe_dense_rows/bf16": [[16384, ""]],
+        "moe_dense_rows/mxfp8": [[16384, ""]],
+        "moe_route/bf16/2048": [[8, "two_columns"]],
+        "moe_route/bf16/2560": [[4, ""], [6, "two_columns"], [7, ""], [8, "two_columns"]],
+        "q6_head/248320x2048": [[8, "small_t"]]
      }},
     {"hardware_class": "nvidia-rtx-a2000-12gb-sm86", "multiprocessors": 26, "origin": "built in: RTX A2000 12GB at 70 W, 2026-11-24; ternary small-T 33-64 columns at 70 W, 2026-11-28",
      "routes": {

@@ -107,6 +107,17 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * (ops/kv_cache/bf16p_codec.cuh). Decoding yields the appended BF16 bits. A row whose exponents
  * need more escapes is stored as the poison row, which decodes to BF16 NaN everywhere.
  *
+ * KvCacheStorage::SealedK4V4, SealedK4V2 and SealedK2V2 (sk4v4, sk4v2, sk2v2;
+ * docs/maintainer/sealed-kv.md) are written here for sparse_softmax_attention, in a single-sequence
+ * cache with `edges`. Every rotated K and V row x enters slot `edges.slot` of the edge store as
+ * INT8 with one scale a row, s = BF16_RNE(max_i abs(x[i]) / 127), code = clamp(RNE(x / s), -127,
+ * 127); a page's row bytes are in SealedKVReader::SelectedBlocks order. A call of at most
+ * kSealedKVStoreColumns rows writes no other byte, and its caller seals the pages it completes
+ * (kv_cache_seal) before a call reads two pages past them. A longer call also writes
+ * `edges.key_window` and `edges.value_window`, sealed_kv_window_bytes each, and seals the pages its
+ * rows complete into the pool itself. `edges.taps` copies what a sequence stopped at a frontier
+ * inside the call would hold into other slots.
+ *
  * Except for Float16's FP32 source, V starts from represented BF16 source values. Values remain
  * unrotated except under NVFP4 and K8V4, which apply the same fixed orthogonal preparation as K
  * and its inverse to the attention output. For every quantized profile, K is a paired physical

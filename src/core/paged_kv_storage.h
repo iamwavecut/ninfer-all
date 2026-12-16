@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/dtype.h"
+#include "core/sealed_kv.h"
 #include "ninfer/kv_cache_storage.h"
 
 #include <cstddef>
@@ -127,6 +128,20 @@ struct PagedKVStorageLayout {
         break;
     case KvCacheStorage::Mxfp8:
         // Inkling 2's own planes (models/inkling2/kv_format.h); no paged form.
+        break;
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
+        // A page of one role and head is one block of bytes (ops/kv_cache/sealed/format.h): codes,
+        // block means and scales, `sealed_kv_row_bytes` a row.
+        if (head_dim == kD256KVCacheHeadDim || head_dim == 128) {
+            const int key_bits   = storage == KvCacheStorage::SealedK2V2 ? 2 : 4;
+            const int value_bits = storage == KvCacheStorage::SealedK4V4 ? 4 : 2;
+            return {storage,
+                    head_dim,
+                    {DType::U8, sealed_kv_row_bytes(key_bits, head_dim), DType::U8, 0},
+                    {DType::U8, sealed_kv_row_bytes(value_bits, head_dim), DType::U8, 0}};
+        }
         break;
     }
     throw std::invalid_argument("unsupported paged KV-cache storage geometry");
