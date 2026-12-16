@@ -297,6 +297,23 @@ int exercise(const ninfer::DeviceContext& context, ninfer::PagedKVPlaneOrder ord
     if (order == ninfer::PagedKVPlaneOrder::PageMajor) {
         failures += expect(reference.plane_page_range(0, 0, 1).bytes != 0,
                            label + ": a single-rank pool still serves page ranges");
+        bool same_base = true, same_offset = true;
+        for (std::size_t plane = 0; plane < reference.plane_count(); ++plane) {
+            for (std::size_t page = 0; page < rk_handles.size(); ++page) {
+                const auto offset = [&](const ninfer::DeviceKVPagePool& pool, const auto& pages) {
+                    return static_cast<const std::byte*>(pool.plane_page(plane, pages[page])) -
+                           static_cast<const std::byte*>(pool.plane(plane).data);
+                };
+                same_base &= reference.plane_page(plane, ref_handles[page]) ==
+                             reference.plane_page_range(plane, ref_handles[page]).base;
+                same_offset &= offset(ranked, rk_handles) == offset(reference, ref_handles);
+            }
+        }
+        failures += expect(same_base, label + ": a plane's page is the base of its page range");
+        failures += expect(same_offset, label + ": a ranked pool gives each plane's own page");
+    } else {
+        failures += expect_throws([&] { (void)ranked.plane_page(0, rk_handles[0]); },
+                                  label + ": a head-major plane has no page of its own");
     }
     return failures;
 }

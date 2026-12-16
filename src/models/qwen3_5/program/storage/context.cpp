@@ -1798,8 +1798,7 @@ void ProgramImpl::seal_text_page(KVAddressSpaceHandle address, std::int32_t stat
     const std::int64_t edge_offset = std::int64_t{sealed_kv_edge_index(static_cast<int>(page))} *
                                      sealed_kv_edge_page_bytes(head_dim);
     const auto page_bytes = [&](std::size_t plane) {
-        return static_cast<std::uint8_t*>(
-            const_cast<void*>(pool.plane_page_range(plane, physical).base));
+        return static_cast<std::uint8_t*>(pool.plane_page(plane, physical));
     };
     std::vector<std::vector<ops::SealedKVPage>> pages(device.size());
     std::vector<std::int32_t> kv_heads(device.size(), 0);
