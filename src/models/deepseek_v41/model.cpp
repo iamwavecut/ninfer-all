@@ -461,7 +461,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     return model;
 }

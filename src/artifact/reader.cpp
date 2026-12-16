@@ -157,13 +157,15 @@ struct Reader::Impl {
     // Where each file's payload begins in that file.
     std::vector<std::uint64_t> payload_starts;
     std::uint64_t file_bytes = 0;
+    WeightValues weights     = WeightValues::Stored;
     // Continuation files open on first use, which may come from several reading threads at once.
     mutable std::mutex files_mutex;
     mutable std::vector<std::unique_ptr<InputFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
 
-    Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays)
-        : entry(path) {
+    Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
+         WeightValues values)
+        : entry(path), weights(values) {
         EntryFile base = open_entry(entry, DirectoryRole::Artifact);
         directory      = std::move(base.directory);
         entry_id       = base.id;
@@ -213,8 +215,9 @@ struct Reader::Impl {
     }
 };
 
-Reader::Reader(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays)
-    : impl_(std::make_unique<Impl>(path, overlays)) {}
+Reader::Reader(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
+               WeightValues weights)
+    : impl_(std::make_unique<Impl>(path, overlays, weights)) {}
 
 Reader::~Reader()                            = default;
 Reader::Reader(Reader&&) noexcept            = default;
@@ -225,6 +228,8 @@ const Directory& Reader::directory() const noexcept { return impl_->directory; }
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
+
+WeightValues Reader::weights() const noexcept { return impl_->weights; }
 
 ObjectHandle Reader::find(std::string_view id) const {
     const auto found = directory().object_index.find(id);

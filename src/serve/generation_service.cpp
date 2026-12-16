@@ -316,6 +316,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.vision_adaptive_video         = options.vision_adaptive_video;
     engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
+    engine_options.memory_plan              = options.memory_plan;
     engine_options.lm_head_q4               = options.lm_head_q4;
     engine_options.lm_head_q6               = options.lm_head_q6;
     engine_options.embedding_q4             = options.embedding_q4;

@@ -84,6 +84,42 @@ void materialization(DeviceContext& device) {
     require(code[0] == std::byte{0x52}, "native row pointer addressed a different row");
 }
 
+// WeightValues::Zero: the same arenas and pinned block as a stored load, without the weights'
+// bytes. Host objects and resources keep theirs.
+void zero_weights(DeviceContext& device) {
+    Fixture fixture;
+    fixture.write(true);
+    const auto load = [&](WeightValues weights) {
+        Reader reader(fixture.entry, {}, weights);
+        Binder binder(reader);
+        (void)binder.parameter("matrix", {2, 130});
+        binder.require_pinned(reader.find("divisors"), false);
+        (void)binder.resource("text", "tokenizer.json");
+        return materialize(reader, std::move(binder).finish(), device);
+    };
+    Reader reader(fixture.entry);
+    const auto matrix   = reader.find("q5");
+    const auto divisors = reader.find("divisors");
+    const auto stored   = load(WeightValues::Stored);
+    const auto zero     = load(WeightValues::Zero);
+    require(zero.stats().device_capacity_bytes == stored.stats().device_capacity_bytes &&
+                zero.stats().device_object_count == stored.stats().device_object_count &&
+                zero.stats().pinned_bytes == stored.stats().pinned_bytes &&
+                zero.stats().retained_host_bytes == stored.stats().retained_host_bytes,
+            "zero weights took other memory than stored ones");
+    require(zero.stats().h2d_bytes == 0 && stored.stats().h2d_bytes != 0,
+            "zero weights were uploaded");
+    std::vector<std::byte> actual(528, std::byte{1});
+    CUDA_CHECK(cudaMemcpy(actual.data(), zero.device_parent(matrix).data, actual.size(),
+                          cudaMemcpyDeviceToHost));
+    require(
+        std::all_of(actual.begin(), actual.end(), [](std::byte b) { return b == std::byte{0}; }),
+        "a zero device weight holds other bytes");
+    const std::byte* pinned = zero.pinned_parent(divisors).data;
+    require(std::all_of(pinned, pinned + 8, [](std::byte b) { return b == std::byte{0}; }),
+            "a zero pinned weight holds other bytes");
+}
+
 // Residency::PinnedOrFiles: objects that may stay in the artifact's files follow the required
 // ones, the block ends where MaterializeOptions::files_after_bytes does, and an object it does not
 // hold has no pinned parent and an empty view. HostPages pins a prefix in parts and gives the rest
@@ -884,6 +920,7 @@ int main(int argc, char** argv) {
         failure_and_host_only(device);
         overlay_placement(device);
         pinned_or_files(device);
+        zero_weights(device);
         selected_upload(device);
         selected_nvfp4(device);
         selected_panel(device);

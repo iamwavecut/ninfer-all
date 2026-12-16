@@ -4,6 +4,7 @@
 #include "artifact/schema.h"
 #include "core/weight_view.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -17,6 +18,11 @@ struct ReadSegment {
     std::uint64_t bytes              = 0;
 };
 
+// What materialize() puts where an artifact's weights go: the files' bytes, or zeros in the same
+// places, for a startup that only measures memory (EngineOptions::memory_plan). Resources, values
+// the binder reads and NVFP4 divisors are the files' either way.
+enum class WeightValues : std::uint8_t { Stored, Zero };
+
 // Owns the cold directory and lazily opened files. Runtime views borrow materialized storage,
 // never this Reader. Encodings are interpreted only for requested objects.
 //
@@ -27,7 +33,8 @@ struct ReadSegment {
 class Reader {
 public:
     explicit Reader(const std::filesystem::path& path,
-                    std::span<const std::filesystem::path> overlays = {});
+                    std::span<const std::filesystem::path> overlays = {},
+                    WeightValues weights                            = WeightValues::Stored);
     ~Reader();
     Reader(Reader&&) noexcept;
     Reader& operator=(Reader&&) noexcept;
@@ -37,6 +44,7 @@ public:
     [[nodiscard]] const Directory& directory() const noexcept;
     [[nodiscard]] const ArtifactId& artifact_id() const noexcept;
     [[nodiscard]] std::uint64_t file_bytes() const noexcept;
+    [[nodiscard]] WeightValues weights() const noexcept;
     [[nodiscard]] ObjectHandle find(std::string_view id) const;
     [[nodiscard]] const WeightGeometry& geometry(ObjectHandle handle) const;
     void validate_object(ObjectHandle handle) const;
