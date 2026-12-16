@@ -210,22 +210,23 @@ in thinking mode. Non-thinking requests receive no cap. It may coexist with `--n
 because requests can explicitly enable thinking. A request overrides this default with a positive
 integer: `thinking_budget` on Chat Completions and Responses (a NInfer extension, accepted at top
 level), or `thinking:{"type":"enabled","budget_tokens":N}` on Anthropic Messages (a value of at
-least 1024 and below `max_tokens`, per that protocol). A request that does not think receives no
-cap, whatever it sends. The models of Inkling 2, Flint and Gemma 4 open their reasoning themselves:
-an Inkling 2 chat request always takes the cap, a Flint one unless it turns thinking off, and a
-Gemma 4 one when it turns thinking on.
+least 1024, per that protocol). A request that does not think receives no cap, whatever it sends.
+The models of Inkling 2, Flint and Gemma 4 open their reasoning themselves: an Inkling 2 chat
+request always takes the cap, a Flint one unless it turns thinking off, and a Gemma 4 one when it
+turns thinking on.
 
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
 
-A thinking request without a budget keeps output for its answer: when only
+A thinking request keeps output for its answer, with a budget or without: when only
 `--thinking-answer-reserve` tokens (512 by default) of its output limit and the close below are left
 and the reasoning is still open, the reasoning closes as at a budget, so the reply ends with an
-answer and not inside its thinking. The reserve is at most a third of the output limit, or 64 tokens
-where a third is less; a limit of 91 tokens or less keeps none. `--thinking-answer-reserve 0` turns
-it off. Qwen4-35B-A3B UD-IQ4_XS answered truetok's core questions that think (MATH-500, GPQA
-Diamond, IFEval, MMLU-Pro; output limits of 2,560 and 1,536 tokens) with no empty reply instead of
-18 of 93 and solved 63 instead of 56; none that it had solved without the reserve was lost.
+answer and not inside its thinking. A budget near or above the output limit is lowered to that
+point. The reserve is at most a third of the output limit, or 64 tokens where a third is less; a
+limit of 91 tokens or less keeps none. `--thinking-answer-reserve 0` turns it off. Qwen4-35B-A3B
+UD-IQ4_XS answered truetok's core questions that think (MATH-500, GPQA Diamond, IFEval, MMLU-Pro;
+output limits of 2,560 and 1,536 tokens) with no empty reply instead of 18 of 93 and solved 63
+instead of 56; none that it had solved without the reserve was lost.
 
 Generated reasoning closes at a `</think>` followed by a line break (the model writes
 `\n</think>\n\n`) or by the end of the turn. A `</think>` the model quotes while reasoning,

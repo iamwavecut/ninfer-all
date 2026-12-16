@@ -614,7 +614,7 @@ Positive model-origin thinking-token cap; omitted means unlimited.
 
 `--thinking-answer-reserve N` · **Default** `512`
 
-Without a budget, output tokens kept for the answer, at most a third of `--max-new`: thinking still open there closes as at a budget; `0` keeps none.
+Output tokens kept for the answer, with a thinking budget or without, at most a third of `--max-new`: thinking still open there closes as at a budget; `0` keeps none.
 
 #### `--reasoning-loop`
 

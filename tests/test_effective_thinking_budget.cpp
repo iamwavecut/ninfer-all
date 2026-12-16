@@ -254,9 +254,22 @@ int test_answer_reserve() {
     failures += check(!options.budget && options.effective_budget == 8192 - 512 - 27 &&
                           options.early_close_available,
                       "the reserve did not cap a request without a budget");
-    ThinkingControlOptions budgeted{.budget = 8000, .answer_reserve = kAnswer};
-    apply_effective_thinking_budget(budgeted, 8192, control);
-    failures += check(budgeted.effective_budget == 8000, "the reserve lowered a request's budget");
+    const auto budgeted = [](std::uint32_t budget, std::uint32_t capacity,
+                             std::uint32_t reserve = kAnswer) {
+        ThinkingControlOptions value{.budget = budget, .answer_reserve = reserve};
+        apply_effective_thinking_budget(value, capacity, control);
+        return value.budget == budget && value.early_close_available ? value.effective_budget
+                                                                      : std::nullopt;
+    };
+    failures += check(budgeted(4096, 8192) == 4096, "the reserve lowered a budget with room");
+    failures += check(budgeted(4096, 4096) == 4096 - 512 - 27 &&
+                          budgeted(16384, 4096) == 4096 - 512 - 27 &&
+                          budgeted(4095, 4096) == 4096 - 512 - 27,
+                      "a budget near or past the output limit left no answer");
+    failures += check(budgeted(4096 - 512 - 27, 4096) == 4096 - 512 - 27,
+                      "a budget that leaves exactly the reserve changed");
+    failures += check(budgeted(4096, 4096, 0) == 4096, "a cap without a reserve");
+    failures += check(budgeted(2048, 91) == 2048, "a reply too short for an answer took a cap");
     return failures;
 }
 

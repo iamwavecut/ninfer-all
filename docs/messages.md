@@ -45,9 +45,10 @@ lowest setting of Claude models that refuse `disabled`, turns off up-front think
 optional progress notes between tool calls; the served templates write no such notes, so it runs as
 `disabled`. Enabled Thinking requires
 `budget_tokens >= 1024`, and that budget is passed to Engine. Unlike the Anthropic API, a budget at
-or above `max_tokens` is accepted: the output limit ends thinking before the budget can, so the
-budget takes no effect. Clients such as Qwen Code send a fixed budget while shrinking `max_tokens`
-to the context left. Visible
+or above `max_tokens` is accepted: thinking closes where the
+[answer reserve](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)
+begins. Clients such as Qwen Code send a fixed budget while shrinking `max_tokens` to the context
+left. Visible
 Thinking is returned with an opaque compatibility signature; SSE emits its `signature_delta`
 before closing the block. Request lowering reconstructs the local prompt from the visible
 `thinking` text and treats `signature` as non-semantic transport metadata, so retained history

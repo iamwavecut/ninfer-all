@@ -776,7 +776,7 @@ Positive thinking cap inherited by thinking-enabled requests.
 
 `--thinking-answer-reserve N` · **Default** `512`
 
-Output tokens a thinking request without a budget keeps for its answer ([answer reserve](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)); `0` keeps none.
+Output tokens a thinking request keeps for its answer, with a thinking budget or without ([answer reserve](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)); `0` keeps none.
 
 ### Web interface
 
