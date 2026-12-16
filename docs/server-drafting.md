@@ -6,6 +6,10 @@ Tune MTP drafts, attention windows and vision placement at startup.
 
 ## Adaptive MTP
 
+The [single-request tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#drafting-and-first-token-latency) select the drafter and
+draft limit explicitly. They compare decode speed and time to first token with drafting off.
+Use the [automatic settings](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--spec) to test the server defaults.
+
 With `--adaptive-mtp`, `--draft-tokens K` is the most drafts an MTP round verifies; every round
 still proposes `K` for the next one. Each request tracks how far its drafts survive, position by
 position, with a fast and a slow moving average; the Engine prices each verification width from

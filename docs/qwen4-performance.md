@@ -1,6 +1,14 @@
 # Qwen4 performance
 
-Compare RTX 3090, RTX 5090 and Tesla V100 results at a given context depth.
+For 512 and 32,768 input tokens, use the [UD-IQ4_XS comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b)
+with INT8 KV. On the RTX 3090, three MTP drafts raised median decode speed by 66.7% and 51.1%
+with IQ4_NL in RAM, but the first token took 23.9% and 4.7% longer.
+With [BF16 on disk](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#bf16-on-disk), the decode gains were 69.1% and 63.9%.
+The first token took 1.4% and 1.5% longer. [Use BF16 for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
+The [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) includes GSQ-RCO IQ2_S with DFlash2.
+
+The RTX 3090 table below uses BF16 **KV** and an IQ4_NL **n-gram table**.
+It measures automatic drafting on shorter prompts.
 
 [Return to Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)
 
@@ -199,6 +207,9 @@ drafts. Two earlier passes with the measured share, while other tenants loaded t
 
 #### MTP with a confidence floor on one GPU
 
+To choose between floors of 0.65 and 0.9 at six drafts, see the [UD-IQ4_XS sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings).
+The experiment below isolates a change to the graph.
+
 With device experts, a captured MTP chain can stop on the GPU after the first draft at or below
 `--draft-min-p`. On the 14-prompt, 400-token workload above, UD-IQ4_XS, INT8 KV and a 65,536-token
 context, the following are rates before and after the conditional graph nodes, in tokens per
@@ -379,6 +390,9 @@ several requests at once, over several devices or with disk experts (which run w
 default) is not measured, so the default adds none there.
 
 ### Prompt length
+
+For code review, Python tests and a guide with no repeated 32-token spans, see
+[the paired prompts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison). This section varies WikiText length.
 
 The same card and artifact, 256 greedy tokens without thinking after the code prompt and after the
 first 4, 17, 69, 138 and 276 KB of `eval/corpora/perplexity-1m/data/wikitext/00.txt` and `01.txt`
@@ -712,6 +726,9 @@ tokens of the run without drafts.
 
 ## Speed on an RTX 5090
 
+For a 575 W card with thinking off, see the [GeForce results](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks).
+The following test measures a two-turn conversation with thinking on.
+
 One RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0 x16,
 CUDA 13.4.3, the build for `75;80;86;89;120a`, 2026-12-06), `ninfer-serve --max-context 16384`, a
 two-turn coding chat over streamed `/v1/chat/completions`: a C function that reverses a singly
@@ -807,6 +824,12 @@ side-stream chains on an RTX 40 series card; tensor parallelism and pipeline sta
 defaults.
 
 ## Speed on a Tesla V100
+
+At the default 300 W limit, the [V100-SXM2 comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b)
+used INT8 KV and either plain decoding or three MTP drafts. At 32,768 tokens, MTP raised
+median decode speed by 73.2% with IQ4_NL in RAM and 55.6% with BF16 on disk.
+The following test changes the power limit, KV format and drafting policy.
+It cannot isolate the effect of the power limit.
 
 One Tesla V100-SXM2 (32 GB, limited to 250 W of its default 300 W, ECC on, 877 MHz memory; driver
 580.159.03, Xeon Gold 6130, PCIe 3.0 x16), the CUDA 12.9 package, every expert on the GPU, BF16 KV,

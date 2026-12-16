@@ -15,7 +15,8 @@ attaches Jason Titus's loop adapter, which runs layers 12-27 three times a token
 |---|---|
 | [Qwen4 conversion](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html) | Convert GGUF or safetensors weights and attach the correct table. |
 | [Qwen4 validation](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html) | Check release artifacts and compare them with synthetic checkpoints. |
-| [Qwen4 performance](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare RTX 3090 and RTX 5090 results at a given context depth. |
+| [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) | Compare short and long prompts with and without MTP. |
+| [Qwen4 performance](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare context depths on the RTX 3090, RTX 5090 and Tesla V100. |
 | [Qwen4 execution](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html) | Trace weight transfers, attention kernels and streamed KV across GPUs. |
 | [Qwen4 drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html) | Compare MTP, DMTP and DFlash2 at the same workload. |
 
@@ -81,12 +82,23 @@ acceptance rates in this document were measured with the old block.
 
 ### The n-gram tables
 
-Use the BF16 table. A token reads 16 rows from the table's file (4 KB of BF16 rows), so a larger table
-takes disk space, not GPU memory. The smaller tables are not recommended: Q8_0 is for machines short of
-disk space, and IQ4_NL for those where Q8_0 does not fit either. Do not use IQ4_NL with the GSQ-RCO
-builds: ISTA-DASLab quantized them against the BF16 table,
+**Use the BF16 table.** Choose where to keep its rows based on available system RAM.
+Both modes use the same BF16 values. Each token reads 16 rows (4 KiB).
+
+- **RAM.** Prefer `--ngram-residency ram` if you can spare 38.15 GiB after allowing for the OS,
+  the server and any experts in host memory. The server loads the full table before it accepts requests.
+  This avoids waiting for [cold file reads](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows) during the first prompt.
+- **Disk.** Otherwise, keep the default `--ngram-residency disk`. The OS caches pages as memory permits.
+  You can use BF16 even when the file is larger than available RAM.
+
+If disk space is short, use Q8_0. Consider IQ4_NL only if Q8_0 does not fit either.
+Do not use IQ4_NL with GSQ-RCO builds. ISTA-DASLab quantized them against the BF16 table. It
 [warns](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/discussions/14) that
 Q8_0 may degrade the output and does not recommend 4-bit tables under any circumstances.
+
+The [GeForce speed tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) include IQ4_NL in RAM for comparison only.
+For the same UD-IQ4_XS and GSQ-RCO IQ2_S weights, see the [four-domain quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality)
+with INT8 KV. The following test uses different weights, BF16 KV and the full corpus.
 
 GSQ-RCO IQ3_S on one RTX 3090 (335 W), release 2026-12-07.2, BF16 KV, every expert on the GPU, the
 table read from its file, 2026-12-07:
@@ -99,14 +111,17 @@ table read from its file, 2026-12-07:
 | The same with the pages cached | 173.7, 173.7 | 173.1, 173.1 | 173.2, 173.0 |
 | Peak GPU memory, MiB | 18,029 | 18,013 | 18,003 |
 
-Perplexity does not tell the three tables apart here, and the larger ones cost no speed. Perplexity
+On this IQ3_S test the intervals overlap zero, and BF16 kept pace with both smaller tables. Perplexity
 averages single-token predictions over plain text and says little about long coding or agentic runs, so
 the recommendation rests on how the authors quantized the models.
 [Unsloth measured](https://unsloth.ai/docs/models/qwen4#engram-table-swaps) a mean KL divergence of
 0.0352 with BF16 and with Q8_0 and 0.0375 with IQ4_NL on UD-Q4_K_XL, and 33% more with IQ4_NL on
 UD-Q8_K_XL.
 
-Read from its file through the page cache, the BF16 table runs within 1.7% of the table in RAM.
+With the file already in the OS page cache, file reads came within 1.7% of RAM in this RTX 3090 test.
+The [multi-card measurements](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 rows read on demand. The latter has no
+requirement that the full file stay in memory. On the [RTX 3090 Ti](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#file-cache-and-run-order-on-the-rtx-3090-ti),
+launch order changed storage reads and the time to first token even after warmup.
 UD-IQ4_XS on an RTX 3090 (350 W, driver 595.112.13, EPYC 7763, 2026-12-12), every expert on the GPU,
 INT8 KV, a context of 32,768, the automatic drafting, greedy, one run each: a five-sentence summary
 of 7,767 tokens of WikiText, then a code prompt and a short Russian story (384 tokens). Tok/s:
@@ -243,7 +258,8 @@ to seven tokens, and drafts as with device experts, also where the artifact carr
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dflash2-drafting)). The drafts
 go through the artifact's proposal head when it stores one, beside the rare tokens of the text
 itself ([Drafted rounds](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
-`--spec none` decodes without drafts. [Speed on an RTX 3090](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-an-rtx-3090) compares them.
+`--spec none` decodes without drafts. Compare [explicit MTP and DFlash2 settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings)
+on GSQ-RCO IQ2_S. The [RTX 3090 test](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-an-rtx-3090) measures automatic drafting.
 Where the MTP block and its rounds' buffers leave the requests' state, KV and workspace too little
 device memory, the engine warns and loads again without drafts: two requests of 524,288 positions
 with INT8 KV, the IQ4_NL table in RAM and Vision in overlay on an RTX 3090 started that way (the

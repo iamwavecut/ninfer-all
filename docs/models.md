@@ -42,7 +42,7 @@ the smaller ones are for machines short of disk space.
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
 | [PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all) | 6.17 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head; the longest windows |
-| [PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all) | 7.37 | ternary, 2.125 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head; the faster prompts |
+| [PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all) | 7.37 | ternary, 2.125 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head, [faster prefill in the two-format test](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#prompt-time-by-depth-1) |
 
 ## Qwen3.8-27B
 
@@ -206,7 +206,12 @@ Perplexity: the first 40 KB of WikiText, INT8 KV, one A40.
 | [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all), only when disk space is short | 26.92 | IQ4_NL blocks, 90 bytes a row: the GSQ-RCO and Unsloth releases' table byte for byte | ✓ | Flash-Next builds, Coder | 2.542153 · 5.017691 |
 
 Qwen4-35B-A3B models read any of its three tables, 128 values a row; Flash-Next's and Edge0's
-tables do not fit them. Perplexity: GSQ-RCO IQ3_S over the `perplexity-1m` corpus (1,044,551 tokens),
+tables do not fit them. The [Qwen4 speed tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 on disk.
+Use BF16 for quality. [Load it into RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if you can spare 38.15 GiB.
+Otherwise, let the OS cache pages from the BF16 file.
+See [perplexity by domain](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality) for UD-IQ4_XS and GSQ-RCO IQ2_S with INT8 KV.
+
+The perplexity column uses GSQ-RCO IQ3_S over the `perplexity-1m` corpus (1,044,551 tokens),
 BF16 KV, one RTX 3090; the differences are within its ±0.05% uncertainty
 ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)).
 

@@ -4,6 +4,66 @@ Check release artifacts and compare them with synthetic checkpoints.
 
 [Return to Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)
 
+## N-gram table quality
+
+**Use BF16 for Qwen4.** The [GeForce charts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks)
+include IQ4_NL for speed tests. GSQ-RCO used BF16 during quantization, and its authors
+[advise against 4-bit tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables).
+[Load BF16 into RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if you can spare 38.15 GiB.
+Otherwise, keep the same BF16 file on disk.
+
+We scored the same UD-IQ4_XS and GSQ-RCO IQ2_S artifacts used for the speed tests.
+One RTX 5090 (32 GB, 575 W, driver 620.73.04) ran the
+[Linux CUDA 13.4 release](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-15.2) on 16 December 2026.
+Both tables used file residency. All experts stayed on the GPU. Each pair changed only the table format.
+
+Lower perplexity is better. A positive change means IQ4_NL had higher perplexity.
+Each run scored the same 261,161 targets in 124 windows from the four-stream
+[quick corpus](https://iamwavecut.github.io/ninfer-all/docs/perplexity.html#run-the-fixed-corpus).
+The total uses mean negative log likelihood over all targets.
+
+**UD-IQ4_XS**
+
+| Stream | BF16 | IQ4_NL | Change vs BF16 |
+|---|---:|---:|---:|
+| WikiText | 6.563702 | 6.551992 | -0.178% |
+| PG-19 | 7.837293 | 7.829055 | -0.105% |
+| Chinese Wikipedia | 5.741331 | 5.743667 | +0.041% |
+| NInfer C++ and CUDA | 1.656863 | 1.656801 | -0.004% |
+| All tokens | 4.713055 | 4.710146 | -0.062% |
+
+**GSQ-RCO IQ2_S**
+
+| Stream | BF16 | IQ4_NL | Change vs BF16 |
+|---|---:|---:|---:|
+| WikiText | 6.779203 | 6.780154 | +0.014% |
+| PG-19 | 7.924685 | 7.928313 | +0.046% |
+| Chinese Wikipedia | 5.828561 | 5.835747 | +0.123% |
+| NInfer C++ and CUDA | 1.684393 | 1.684999 | +0.036% |
+| All tokens | 4.802183 | 4.804816 | +0.055% |
+
+On GSQ-RCO IQ2_S, BF16 scored lower on all four streams and in 63 of 124 windows.
+On UD-IQ4_XS, IQ4_NL scored lower on three streams and in 67 windows. The direction reversed
+on Chinese Wikipedia. The largest change on any stream was −0.178% on WikiText with UD-IQ4_XS.
+
+These streams measure next-token prediction. They cannot establish how often generated code passes
+tests or whether a long conversation stays on track. The evaluator runs the main model without drafts.
+
+<details>
+<summary>Reproduce the four scores</summary>
+
+Set `WEIGHTS` to each [artifact](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) in turn.
+Run the command once per [table](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b).
+Set `TABLE` to its path and `OUT` to a separate empty directory for each run.
+
+```bash
+ninfer-perplexity "$WEIGHTS" --ngram-table "$TABLE" --ngram-residency disk \
+  --kv-dtype int8 --corpus eval/corpora/perplexity-1m/manifest.json \
+  --quick --context 4096 --stride 2048 --output "$OUT"
+```
+
+</details>
+
 ## Checks on the release
 
 Image observations below give the meaning of the Chinese responses in English.
@@ -40,6 +100,10 @@ other than BF16 and INT8 (the [synthetic checks](#checks-on-a-synthetic-checkpoi
 speed with disk experts and on cards other than the RTX A6000 and the RTX 3090.
 
 ### The GSQ-RCO builds
+
+For the current [IQ2_S draft settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings) and
+[table quality](#n-gram-table-quality) with INT8 KV, use the matched tests.
+The release checks below used Q8_0 and different prompts.
 
 Release 2026-12-06.2 (its CUDA 13.4 package), the Q8_0 table, every expert on the GPU, 2026-12-06,
 one run per cell. The quality checks ran on an RTX 3090 that its host capped at 310 W of its 350 W

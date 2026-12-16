@@ -138,7 +138,7 @@ short.
 |---|---|---|
 | Qwen3.8-Flash-Next | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB, the table ISTA-DASLab evaluated its builds with: 0.27% ± 0.39% higher perplexity with GSQ-RCO Q2_0 |
 | [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) | FP8, 48.38 GiB | IQ4_NL, 26.92 GiB: 0.60% to 1.15% higher perplexity |
-| [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) | BF16, 38.15 GiB | Q8_0, 20.27 GiB; IQ4_NL, 10.73 GiB, as the last resort and never with the GSQ-RCO builds |
+| [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) | BF16, 38.15 GiB | Q8_0, 20.27 GiB; IQ4_NL, 10.73 GiB, as a last resort. [Use BF16 with GSQ-RCO](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality). |
 | [DeepSeek-V4.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-engram-table) | IQ4_NL, 103.32 GiB | none: the engine reads no other row format for it |
 | [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html) | Q8_0 rows | IQ4_NL or Q4_0 rows |
 

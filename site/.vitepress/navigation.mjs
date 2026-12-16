@@ -97,6 +97,7 @@ export const sidebar = [
     ['Basalt packs', 'basalt-conversion']
   ]),
   group('Performance', [
+    ['GPU comparison', 'gpu-comparison'],
     ['How to compare results', 'performance'],
     ['Ternary Bonsai', 'performance-bonsai'],
     ['Qwen3.6 and Qwen3.8', 'performance-qwen'],
