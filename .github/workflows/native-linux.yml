@@ -226,7 +226,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           lookup-only: true
-          path: .cache/objects/[0-9a-f]/**/*[MR]
+          path: .cache/public-objects
           key: ${{ steps.public-key.outputs.key }}
       - name: Add master's CI objects for test targets
         if: steps.public-key.outputs.key && steps.public-cache.outputs.cache-hit != 'true'
@@ -235,15 +235,20 @@ jobs:
         run: >-
           python3.11 .github/scripts/hf-build-cache.py restore --directory .cache/objects
           --family "ci-linux-cuda-$CUDA_VERSION-v1" --source-ref refs/heads/master --optional
-      - name: Share master ccache results and manifests with fork builds
+      - name: Select shareable compiler entries
+        id: stage-objects
         if: steps.public-key.outputs.key && steps.public-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: python3.11 .github/scripts/stage-compiler-cache.py
+      - name: Share master ccache results and manifests with fork builds
+        if: steps.stage-objects.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 3
         uses: actions/cache/save@v6
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         with:
-          path: .cache/objects/[0-9a-f]/**/*[MR]
+          path: .cache/public-objects
           key: ${{ steps.public-key.outputs.key }}
       - name: Preserve build diagnostics
         # Manual builds keep every Ninja log for object-weights.py. Always keep failures.
