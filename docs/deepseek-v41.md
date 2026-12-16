@@ -117,7 +117,8 @@ Several GPUs divide the routed experts instead (`--devices 0,1
 --tensor-parallel` with host or disk experts: each device its own banks, cache and copies, no CPU
 share, prompts in [spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) as on one device; without `--tensor-split` the first
 device, which also holds the model, serves fewer experts, so that every device's misses take the
-same time over its bus; [expert
+same time over its bus; a device whose cache holds its whole share loads it at startup; with
+`--tensor-split 0,1` the first device holds no routed experts; [expert
 parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
 ### Decode exchange between cards

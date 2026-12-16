@@ -682,6 +682,11 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   of experts in all each rank takes `(room_r + t * bus_r) / B` with
   `t = (B - sum room) / sum bus`. Rank 0, which also holds the model, takes fewer experts; when the
   caches together hold every expert the shares follow the cards' copy bandwidth within that room.
+  A first weight of 0 (`split_experts`, DeepSeek only) leaves rank 0 without routed experts, a
+  delivery and layer banks: it routes, exchanges and runs the shared expert. A rank whose cache has a
+  fixed size and holds every expert of its share reads them all at startup
+  (`ExpertDelivery::preload_all`), and its MoE calls skip the delivery's host handshake, so the
+  reported expert hits leave its routes out; `--expert-profile-out` keeps the handshake.
   DeepSeek runs a prompt in spans as on one device
   ([prompt spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)): the span's buffers stay on rank 0, every MoE
   call keeps a chunk's width, and each rank's delivery fills a block's bank once for all of the
