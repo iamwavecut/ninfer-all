@@ -235,8 +235,7 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
             out.bytes = impl.store.record(anchor, anchor_media);
         }
     }
-    const std::vector<std::uint8_t> end = impl.store.record(held.fed, media);
-    out.bytes.insert(out.bytes.end(), end.begin(), end.end());
+    out.bytes.append(impl.store.record(held.fed, media));
     out.tokens         = static_cast<std::uint32_t>(held.fed.size());
     out.session_digest = session_digest(held.fed);
     return out;

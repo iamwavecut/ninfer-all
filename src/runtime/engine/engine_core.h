@@ -613,7 +613,7 @@ public:
             (void)instance_.program->release_continuation(std::move(evicted));
         }
         clear_slot_session(slot);
-        auto restored = instance_.program->restore_continuation(snapshot, model_binding);
+        auto restored              = restore_continuation_with_room(snapshot, model_binding);
         const std::uint32_t tokens = instance_.program->continuation_depth(restored);
         std::string digest         = instance_.program->continuation_digest(restored);
         try {
@@ -1067,6 +1067,33 @@ private:
         } catch (...) {}
         // The binding stays: a planned eviction whose transaction aborts leaves the session in the
         // cell, still bound. The release observer clears it when the entry really goes.
+    }
+
+    // Restores a saved session, idle retained sessions and prefixes giving up their room, least
+    // recently used first, until it fits: an admission would take it from them too.
+    [[nodiscard]] typename ModelContract::ContinuationHandle
+    restore_continuation_with_room(std::span<const std::uint8_t> snapshot,
+                                   std::string_view model_binding) {
+        std::uint32_t released = 0;
+        for (;;) {
+            try {
+                auto restored = instance_.program->restore_continuation(snapshot, model_binding);
+                if (released != 0) {
+                    publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
+                                       "session restore: released %u retained cache owner(s)",
+                                       released);
+                }
+                return restored;
+            } catch (const SessionCapacityShortfall& shortfall) {
+                const std::uint32_t freed =
+                    shortfall.main_pages != 0 || shortfall.backend_pages != 0
+                        ? resources_.reclaim_device_kv_for_lease(
+                              *instance_.program, shortfall.main_pages, shortfall.backend_pages)
+                        : resources_.reclaim_oldest_owner(*instance_.program);
+                if (freed == 0) { throw; }
+                released += freed;
+            }
+        }
     }
 
     void clear_slot_session(std::uint32_t slot) noexcept {

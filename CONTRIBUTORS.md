@@ -73,7 +73,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [ahostbr](https://github.com/ahostbr) | the DeepSeek-V4.1 prefill proposals behind the decoder blocks' prompt tail, the IQ1_M matrix route of routed experts and the Engram rows read once and ahead ([#238](https://github.com/iamwavecut/ninfer-all/issues/238), [#239](https://github.com/iamwavecut/ninfer-all/issues/239), [#240](https://github.com/iamwavecut/ninfer-all/issues/240)) |
 | [uos1231234](https://github.com/uos1231234) | the Inkling 2 Mini field report on two Tesla T10s without peer access, with its retrieval benchmark runner ([#436](https://github.com/iamwavecut/ninfer-all/issues/436)); the grouped BF16 GEMV's product selection without a stack frame ([#565](https://github.com/iamwavecut/ninfer-all/issues/565)) |
 | [CommanderTurtle/decisive-ninfer](https://github.com/CommanderTurtle/decisive-ninfer) (CommanderTurtle) | the first `/v1/decision` and `/v1/systemone` adapters for NInfer, proposed upstream as [Neroued/ninfer#387](https://github.com/Neroued/ninfer/pull/387), which inspired the typed decisions here |
-| [LuckyKo/ninfer-all](https://github.com/LuckyKo/ninfer-all) (LuckyKo) | prompt chunks that overlap the pipeline stages, adapted to every family with stages, to any number of cards and to drafters and images |
+| [LuckyKo/ninfer-all](https://github.com/LuckyKo/ninfer-all) (LuckyKo) | prompt chunks that overlap the pipeline stages, adapted to every family with stages, to any number of cards and to drafters and images; page-locked staging of session saves and the restore into a full pool |
 
 ## Pull requests to Neroued/ninfer ported here
 

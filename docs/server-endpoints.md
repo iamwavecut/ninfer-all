@@ -316,12 +316,19 @@ still holding that session, checked atomically with the operation. Restore repla
 slot held and makes the restored session an ordinary cache entry that any request with a matching
 prefix reuses, including from its checkpoints. A snapshot restores only on a server with the same
 model artifact, weight formats, KV dtype, speculative backend, draft tokens and draft head; DFlash
-servers do not support persistence. Files are written to a temporary name and renamed, and end
-with a checksum that restore verifies before it allocates anything. Slots belong to the
-checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid prefix cache, and
-the slot options are refused with `--use-alt-prefix-caching` and `--no-prefix-reuse`. They are
-independent of the disk tier
-(`--disk-kv-path`), which spills evicted conversations on its own, keyed by prompt digest.
+servers do not support persistence.
+
+A restore that finds the device's pages or state images held releases the least recently used
+retained sessions and prefixes until its own fits, as a new request would, also while other requests
+run; it is refused only when the running requests leave too little. Files are written to a temporary
+name and renamed, and end with their length and a checksum, which restore verifies before it
+allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
+once the operating system has the file in its page cache, before the drive does.
+
+Slots belong to the checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid
+prefix cache, and the slot options are refused with `--use-alt-prefix-caching` and
+`--no-prefix-reuse`. They are independent of the disk tier (`--disk-kv-path`), which spills evicted
+conversations on its own, keyed by prompt digest.
 
 On Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next a slot is one of the
 Engine's `--max-concurrency` sequences, and its session what the sequence holds once no request runs
@@ -331,10 +338,19 @@ writes its images to the file: its checkpoint (where a next turn that renders th
 resumes) and its end. A restore reads them back into the cache and the end into the sequence, so
 the next turn resumes as it would have on the live server. A file restores only on a server of the
 same artifact, KV format and drafter, and ends with a checksum that restore verifies first; the
-host cache (`--host-cache-mib`) must hold its images. These families refuse `--auto-save-evicted`
-at startup. Inkling 2 on an RTX 3090, a 4,073-token session: two images in 587 MiB, saved in 1.8 s
-and restored in 0.76 s; after a restart and a restore, the next turn reused the same 4,026 tokens
-as on the live server, with the same tokens and log probabilities.
+host cache (`--host-cache-mib`) must hold its images, and keeps them while the file is written.
+These families refuse `--auto-save-evicted` at startup.
+
+Saves and restores of a session of about 61,000 tokens on one RTX 3090, three of each in two server
+runs, the file in a page cache with room for it (EPYC 7543, PCIe 4.0 x8, CUDA 13.4):
+
+| Session | File | Save | Restore |
+|---|---|---|---|
+| Qwen3.8-27B, BF16 KV | 4.31 GiB | 1.1-1.7 s | 1.0-1.1 s |
+| Qwen4-35B-A3B UD-IQ4_XS, BF16 KV | 2.85 GiB | 0.5-1.1 s | 0.8-1.0 s |
+
+The next turn after a restore reuses the saved tokens and returns the same text as on the server
+that saved them.
 
 Errors: `409 slot_busy` while the slot or any context-cache transaction is in use (retry),
 `409 slot_session_mismatch` for a failed `if_digest`, `400 invalid_slot`, `invalid_action`,
@@ -342,15 +358,17 @@ Errors: `409 slot_busy` while the slot or any context-cache transaction is in us
 incompatible file or a slot with nothing to save. A failed restore leaves the slot empty.
 
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
-file, on a background thread, before an involuntary eviction destroys it. Continuing the
-conversation keeps the binding, so the file tracks its newest turn. An explicit erase never writes.
+file, on a background thread, before an involuntary eviction destroys it, whether a request or
+another session's restore takes its room. Continuing the conversation keeps the binding, so the file
+tracks its newest turn. An explicit erase never writes.
 A spill never replaces a file with a shallower copy of the session than the last save or restore
 recorded, and at most two spills wait for the writer. An explicit save, restore or erase of a file
 supersedes every spill of it still waiting (a restore first writes the waiting spills of the file it
-reads, so it reads the newest state). The operational log reports each spill, skip or failure. Snapshots are uncompressed. Besides its KV pages, a session stores one recurrent-state
-image per checkpoint it retains (endpoint, rewrite checkpoint, long anchors), about 150 MB each on
-the 27B, so even a short session is a few hundred MB: a 39-token Qwen3.8-27B session saved as
-295 MiB, with save and restore at about 0.3 s each on an RTX 3090.
+reads, so it reads the newest state). The operational log reports each spill, skip or failure.
+
+Snapshots are uncompressed. Besides its KV pages, a session stores one recurrent-state image per
+checkpoint it retains (endpoint, rewrite checkpoint, long anchors), about 150 MB each on the 27B, so
+even a short session is a few hundred MB: a 39-token Qwen3.8-27B session takes 295 MiB.
 
 ### Clear the cache
 

@@ -415,6 +415,14 @@ void check_disk_tier(const std::filesystem::path& root) {
     }
 }
 
+std::vector<std::uint8_t> flat(const ninfer::SnapshotBytes& bytes) {
+    std::vector<std::uint8_t> out;
+    for (const auto& piece : bytes.pieces()) {
+        out.insert(out.end(), piece.data.get(), piece.data.get() + piece.bytes);
+    }
+    return out;
+}
+
 void check_records(const std::filesystem::path& root) {
     const auto a = prompt(150, 7);
     const std::vector<ContextMediaMark> media{{.begin = 10, .count = 20, .key = 0x1234}};
@@ -423,7 +431,7 @@ void check_records(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, {}, false);
         (void)store.put(a, media, PrefixReusePath::PrivateEndpoint, 150, own(), save(150, 5));
-        record = store.record(a, media);
+        record     = flat(store.record(a, media));
         bool threw = false;
         try {
             (void)store.record(prompt(10), {});
@@ -456,7 +464,7 @@ void check_records(const std::filesystem::path& root) {
             configure(store, 8, {}, false);
             (void)store.put(shorter, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
                             save(100, 6));
-            both = store.record(shorter, {});
+            both = flat(store.record(shorter, {}));
         }
         both.insert(both.end(), record.begin(), record.end());
         Store store;
@@ -465,6 +473,27 @@ void check_records(const std::filesystem::path& root) {
         check(store.images().size() == 2 && store.images()[at].tokens == a,
               "a two-record slot file adopts both, the last returned");
         check(loads(store, shorter, 100, 6), "the checkpoint's record reads back");
+    }
+    {
+        // A record's bytes stay in the pages of its image, which nobody else gets while it lives,
+        // also once the image is gone.
+        Store store;
+        configure(store, 8, {}, false); // two images of four pages
+        (void)store.put(a, media, PrefixReusePath::PrivateEndpoint, 150, own(), save(150, 5));
+        const auto b = prompt(160, 900), c = prompt(170, 2000);
+        {
+            const ninfer::SnapshotBytes held = store.record(a, media);
+            for (const auto* other : {&b, &c, &b}) {
+                (void)store.put(*other, {}, PrefixReusePath::PrivateEndpoint,
+                                static_cast<std::uint32_t>(other->size()), own(),
+                                save(static_cast<std::uint32_t>(other->size()), 8));
+            }
+            check(flat(held) == record, "a record keeps its bytes while other images come");
+        }
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 160, own(), save(160, 8));
+        (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 170, own(), save(170, 9));
+        check(loads(store, b, 160, 8) && loads(store, c, 170, 9),
+              "the pages of a record that is gone hold images again");
     }
     for (const auto& [name, refused] :
          {std::pair<std::string, std::vector<std::uint8_t>>{

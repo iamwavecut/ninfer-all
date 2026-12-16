@@ -25,6 +25,7 @@
 
 #include "core/host_memory.h"
 #include "core/host_pages.h"
+#include "core/snapshot_file.h"
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
@@ -33,6 +34,7 @@
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -618,40 +620,11 @@ public:
 
     // ---- Records: session slot files and the prefix cache file ---------------------------------
 
-    // One record from `in` into host pages as the most recently used image, replacing an image
-    // of the same prefix; returns its index. A record of another profile, or not a record, throws
-    // std::invalid_argument.
-    std::size_t read_record(std::istream& in) {
-        Image image;
-        ContextImageRecordHeader head;
-        if (!read_record_head(in, image, head) || head.shared_pages != 0) {
-            throw std::invalid_argument(
-                "session snapshot file was not written for this model and configuration");
-        }
-        drop_if([&](const Image& held) {
-            return held.tokens == image.tokens && held.media == image.media;
-        });
-        if (!make_room(page_rounded(image.bytes))) {
-            throw std::invalid_argument("session snapshot does not fit the host cache budget");
-        }
-        image.pages = take_pages(image.bytes);
-        if (image.pages.empty()) {
-            throw std::runtime_error("context image: cannot pin host pages for the session");
-        }
-        if (sync_) { sync_(); }
-        if (!read_bytes(in, image)) {
-            give_back(image);
-            throw std::invalid_argument("session snapshot file is truncated");
-        }
-        image.last_used = ++clock_;
-        images_.push_back(std::move(image));
-        ++publication_;
-        return images_.size() - 1;
-    }
-
-    // The image of `tokens` and `media` as one record in memory (a session slot's file).
-    std::vector<std::uint8_t> record(std::span<const TokenId> tokens,
-                                     std::span<const ContextMediaMark> media) {
+    // The image of `tokens` and `media` as one record (a session slot's file), its bytes in the
+    // host pages that hold them. The pages stay the record's until it is gone; a later make_room
+    // or take_pages on the worker takes them back (collect_lent), so the record may go on any
+    // thread.
+    SnapshotBytes record(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media) {
         auto at = index(tokens, media);
         if (!at) { throw std::invalid_argument("the host cache cannot hold the session"); }
         const auto guard = protect(*at);
@@ -662,22 +635,28 @@ public:
         }
         if (sync_) { sync_(); }
         const Image& image = images_[*at];
-        std::vector<std::uint8_t> out(record_bytes(image));
-        std::size_t used = 0;
-        const auto put   = [&](const void* data, std::size_t bytes) {
-            std::memcpy(out.data() + used, data, bytes);
-            used += bytes;
-        };
         std::vector<std::byte> extra;
         const ContextImageRecordHeader head = record_head(image, extra);
+        std::vector<std::uint8_t> fields;
+        fields.reserve(static_cast<std::size_t>(record_bytes(image) - image.bytes));
+        const auto put = [&](const void* data, std::size_t bytes) {
+            const auto* begin = static_cast<const std::uint8_t*>(data);
+            fields.insert(fields.end(), begin, begin + bytes);
+        };
         put(&head, sizeof(head));
         put(profile_.data(), profile_.size());
         put(extra.data(), extra.size());
         put(image.tokens.data(), 4 * image.tokens.size());
         put(image.media.data(), sizeof(ContextMediaMark) * image.media.size());
+        SnapshotBytes out;
+        out.append(std::move(fields));
+        const auto& held =
+            lent_.emplace_back(std::make_shared<const std::vector<Page>>(image.pages));
         for (std::uint64_t at_byte = 0; at_byte < image.bytes; at_byte += kPageBytes) {
-            const std::uint64_t part = std::min<std::uint64_t>(kPageBytes, image.bytes - at_byte);
-            put(image.pages[at_byte / kPageBytes].get(), static_cast<std::size_t>(part));
+            const std::byte* page = (*held)[at_byte / kPageBytes].get();
+            out.append({held, reinterpret_cast<const std::uint8_t*>(page)},
+                       static_cast<std::size_t>(
+                           std::min<std::uint64_t>(kPageBytes, image.bytes - at_byte)));
         }
         return out;
     }
@@ -686,15 +665,20 @@ public:
     // image as it comes, replacing an image of the same prefix; returns the last one's index. A
     // record of another profile, or not a record, throws std::invalid_argument.
     std::size_t adopt(std::span<const std::uint8_t> records) {
-        struct View : std::streambuf {
-            explicit View(std::span<const std::uint8_t> bytes) {
-                auto* begin = reinterpret_cast<char*>(const_cast<std::uint8_t*>(bytes.data()));
-                setg(begin, begin, begin + bytes.size());
-            }
-        } view(records);
+        RecordView view(records);
         std::istream in(&view);
-        std::size_t last = read_record(in);
-        while (in.peek() != std::char_traits<char>::eof()) { last = read_record(in); }
+        const auto fill = [&](Image& image) {
+            const std::span<const std::uint8_t> bytes = view.take(image.bytes);
+            if (bytes.size() != image.bytes) { return false; }
+            for_each_block(image.pages.size(), host_copy_threads(bytes.size()), [&](std::size_t k) {
+                const std::size_t at = k * kPageBytes;
+                std::memcpy(image.pages[k].get(), bytes.data() + at,
+                            std::min(kPageBytes, bytes.size() - at));
+            });
+            return true;
+        };
+        std::size_t last = 0;
+        do { last = adopt_record(in, fill); } while (view.left() != 0);
         return last;
     }
 
@@ -1009,6 +993,7 @@ private:
     std::vector<Page> take_pages(std::uint64_t bytes, std::vector<Page> pages = {}) {
         const auto count       = static_cast<std::size_t>(page_rounded(bytes) / kPageBytes);
         const std::size_t more = count - pages.size();
+        collect_lent();
         adopt_behind();
         if (free_pages_.size() < more) { drain_behind(); }
         if (free_pages_.size() < more && !pin_within_room(more - free_pages_.size())) {
@@ -1035,6 +1020,70 @@ private:
         std::ranges::transform(image.pages, out.begin(),
                                [](const Page& page) { return page.get(); });
         return out;
+    }
+
+    // One record of `in` into host pages as the most recently used image, replacing an image of
+    // the same prefix; `fill(image)` puts the record's bytes into its pages, false when they are
+    // not all there. Returns the image's index. A record of another profile, or not a record,
+    // throws std::invalid_argument.
+    template <class Fill>
+    std::size_t adopt_record(std::istream& in, Fill&& fill) {
+        Image image;
+        ContextImageRecordHeader head;
+        if (!read_record_head(in, image, head) || head.shared_pages != 0) {
+            throw std::invalid_argument(
+                "session snapshot file was not written for this model and configuration");
+        }
+        drop_if([&](const Image& held) {
+            return held.tokens == image.tokens && held.media == image.media;
+        });
+        if (!make_room(page_rounded(image.bytes))) {
+            throw std::invalid_argument("session snapshot does not fit the host cache budget");
+        }
+        image.pages = take_pages(image.bytes);
+        if (image.pages.empty()) {
+            throw std::runtime_error("context image: cannot pin host pages for the session");
+        }
+        if (sync_) { sync_(); }
+        if (!fill(image)) {
+            give_back(image);
+            throw std::invalid_argument("session snapshot file is truncated");
+        }
+        image.last_used = ++clock_;
+        images_.push_back(std::move(image));
+        ++publication_;
+        return images_.size() - 1;
+    }
+
+    // Records in memory, read as a stream up to each one's bytes, which are taken as they lie.
+    class RecordView : public std::streambuf {
+    public:
+        explicit RecordView(std::span<const std::uint8_t> bytes) {
+            auto* begin = reinterpret_cast<char*>(const_cast<std::uint8_t*>(bytes.data()));
+            setg(begin, begin, begin + bytes.size());
+        }
+
+        [[nodiscard]] std::size_t left() const noexcept {
+            return static_cast<std::size_t>(egptr() - gptr());
+        }
+
+        // The next `bytes`, or what is left of them.
+        std::span<const std::uint8_t> take(std::uint64_t bytes) noexcept {
+            const std::size_t count = std::min<std::uint64_t>(bytes, left());
+            char* const at          = gptr();
+            setg(eback(), at + count, egptr());
+            return {reinterpret_cast<const std::uint8_t*>(at), count};
+        }
+    };
+
+    // Takes back the pages of records that are gone (record()).
+    void collect_lent() {
+        std::erase_if(lent_, [](const auto& held) {
+            if (held.use_count() != 1) { return false; }
+            // After the last reader of the pages, whose release of the record the count shows.
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        });
     }
 
     // The whole pages of an image's stable bytes at `position`.
@@ -1091,6 +1140,7 @@ private:
     // A restore already has a reader and may displace a hot image when necessary.
     bool make_room(std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required) {
         if (bytes > host_budget_) { return false; }
+        collect_lent();
         if (host_used_ + bytes <= host_budget_) { return true; }
         std::vector<std::size_t> order;
         for (std::size_t i = 0; i < images_.size(); ++i) {
@@ -1328,7 +1378,10 @@ private:
     std::unique_ptr<Behind> behind_; // joined in the destructor, before any page goes
     std::vector<std::unique_ptr<HostPages>> chunks_;
     std::vector<std::byte*> free_pages_;
-    std::vector<Image> images_; // last: its pages go back to the free ones
+    // Last, since their pages go back to the free ones: the pages of records not yet written
+    // (record()), and the images.
+    std::vector<std::shared_ptr<const std::vector<Page>>> lent_;
+    std::vector<Image> images_;
 };
 
 // The prefix cache file (--prefix-cache-file) of a family's store: read at startup and written at
