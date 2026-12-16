@@ -28,6 +28,15 @@ memory available beside the table, and not with disk experts, whose reads need t
 pages stay the OS's to reclaim. DeepSeek-V4.1 and Hy4-Flash warm their Engram tables the same way.
 On Qwen4-35B-A3B a cold page cache cost 6-7% of the decode speed.
 
+Until that read ends, prompts run at the drive's speed for small random reads. On an RTX 5090 D (575
+W, 62 GB of RAM, NVMe at about 22,000 reads a second), Qwen4-35B-A3B UD-IQ4_XS with the table's
+10.7 GiB dropped from the page cache had 17% of it back when the server became ready and all of it 30
+seconds later. Its first prompt of 23,000 tokens ran at 1,479 tok/s, the second at 15,711 and the
+later ones at 18,000 to 18,230. With `--ngram-io direct`, which never fills the page cache, the first
+ran at 1,398 and the later ones at about 10,000. Loading the weights on a host with little free
+memory can evict a table that was cached before the start. `--ngram-residency ram` reads the table
+before the server becomes ready.
+
 `disk` keeps recently read rows in a four-way CLOCK cache. `--ngram-ram-mib` bounds its
 allocation including row tags and CLOCK state, independent of the table's size. The cache is off
 by default. For example, `--ngram-ram-mib 4096` enables a 4 GiB budget. For tables with up to
