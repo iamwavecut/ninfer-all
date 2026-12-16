@@ -42,6 +42,7 @@
 #include <exception>
 #include <mutex>
 #include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -53,9 +54,13 @@ namespace ninfer {
 // mask and by a container's CPU quota (cgroup v2 cpu.max, v1 cpu.cfs_quota_us).
 [[nodiscard]] unsigned usable_cpus();
 
-// One logical CPU of each physical core this process may run on, in CPU order (Linux sysfs
-// topology, Windows processor information; every allowed CPU where neither is readable).
+// One logical CPU of each physical core this process may run on (Linux sysfs topology, Windows
+// processor information; every allowed CPU where neither is readable), in CPU order: on a hybrid
+// processor the performance cores first, then the efficiency cores.
 [[nodiscard]] std::vector<int> physical_core_cpus();
+
+// The CPU numbers of a kernel list, as in "0-7,16".
+[[nodiscard]] std::vector<int> parse_cpu_list(const std::string& list);
 
 // The default thread count of a CPU expert pool, the calling thread included: one per physical
 // core, at most half of usable_cpus(), at least one.
