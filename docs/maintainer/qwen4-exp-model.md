@@ -5,7 +5,7 @@
   `de4b8e4d43b917e7706784d8bb445c9af86a3540`.
 - **Implementation:** `src/models/qwen4_exp/` and the Engine core `src/runtime/engine/qwen4_exp_core.*`;
   the FP64 reference forward of the text path is `tools/reference/qwen4_exp.py`. Commands, options and
-  measurements are in [the product guide](../qwen3-8-flash-next.md).
+  measurements are in [the product guide](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html).
 - **Authority order for the mathematics** (highest first):
   1. transformers `models/qwen4_exp` (PR #48337), the modular file and the generated modeling file -
      the only executable reference written by the model's owners' partners;
@@ -32,13 +32,13 @@ runs the same text path, MTP block, Vision tower, context cache, pipeline stages
 parallelism with a SwiGLU MLP, no PLE and device weights only. No checkpoint is public, so its
 qualification is on a synthetic checkpoint of the 27B geometry: the FP64 reference over a 4-block
 slice, and the generation, Engine, perplexity and serving checks over the 64-layer model
-([checks](../qwen4-dense.md#checks-on-a-synthetic-checkpoint)). The FP64 reference matches
+([checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html#checks-on-a-synthetic-checkpoint)). The FP64 reference matches
 transformers' Qwen4 and Qwen4 MoE (pull request 51678) on tiny checkpoints that transformers writes
-([checks](../qwen4-dense.md#checks-against-transformers)).
+([checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html#checks-against-transformers)).
 
 Qwen4-35B-A3B runs the MoE text path at `H` = 2048, `LR` = 256, 16 query heads, 32 Gated DeltaNet
 value heads, `K` = 8 of 256 experts, `I` = 512 and a PLE embedding of 2048, 16 n-gram heads of 128
-([guide](../qwen4-35b-a3b.md)); `ngram_embed_rows` takes the row width from the embedding. The Ops
+([guide](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)); `ngram_embed_rows` takes the row width from the embedding. The Ops
 that hold Flash-Next's widths as compile-time geometry (the router, the native and GGUF experts, the
 CPU expert, the hyper-connections, PLE injection, the sparse attention's groups, the GGUF
 experts' decode form) carry a second geometry selected by the hidden width; Edge0's latent experts
@@ -46,7 +46,7 @@ stay at 2560. Its Gated DeltaNet a and b projections have 32 rows, so their GGUF
 vector kernel or a BF16 dequantization instead of the 128-row matrix kernel. The Ops were qualified
 on a synthetic checkpoint of the geometry before the release; the release's GGUF conversions are
 checked against llama.cpp's perplexity on the same files
-([checks](../qwen4-35b-a3b.md#checks-on-the-release)).
+([checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#checks-on-the-release)).
 
 The qualification contract: every Op against an independent FP64 oracle; exact repetition with the
 execution configuration fixed; exact restore of a context image for the same computation history
@@ -64,13 +64,13 @@ Built and kept experimental, not published:
 - the HF-source Q4/Q5 recipe (`qwen3_8_flash_next`), whose full-model quality is unmeasured, and the
   FP8 n-gram table, rejected for its 80% larger rows.
 
-DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](dflash.md#qwen38-flash-next)).
+DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#qwen38-flash-next)).
 The MTP block drafts through the text component's indexed `proposal` (`proposal/head`, rows by
 hidden, on the head's rank, and `proposal/token_ids`) when the load takes it
 (`LoadOptions::proposal`): the block's mixed state projects into those rows, the arg-max (or the
 sampled draw over the rows expanded to the public vocabulary, -inf elsewhere) maps back to a public
 token id, and the draft's probability is taken over the rows
-([MTP](../qwen3-8-flash-next.md#mtp-speculative-decoding)).
+([MTP](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding)).
 A loop adapter, the `loop` component or an overlay that `--loop-adapter` attaches, runs the core
 layers again ([§1.12](#112-loop-adapter-loop-looped-qwen38-flash-next)).
 Not supported: DFlash (PixelML's NVFP4 DFlash drafter is a research artifact for vLLM), n-gram copy
@@ -410,7 +410,7 @@ measured that a BF16-rounded activation flips top-10 selections (logit error 8.1
 
 ### 1.7a Edge0's latent MoE (`text_config.latent_moe`)
 
-Edge0-145B and Edge0-120B ([the guide](../edge0.md)) keep this skeleton, router, shared expert and
+Edge0-145B and Edge0-120B ([the guide](https://iamwavecut.github.io/ninfer-all/docs/edge0.html)) keep this skeleton, router, shared expert and
 MTP block, and replace each text layer's routed experts by latent ones: every expert belongs to one
 of `G` = 8 groups (`labels[e]`), reads its group's encoding of `m` in a latent width `L` (1792 for
 145B, 1280 for 120B), and writes into it; the group's decoder brings the sum back to `H`. The text
@@ -475,7 +475,7 @@ text model's. Everything else is section 1 unchanged, at the geometry the config
 (groups of 12 or 6); no PLE (transformers' `Qwen4TextDecoderLayer` deletes it). No dense checkpoint
 is public: the names of the MLP are transformers' Qwen4 ones (pull request 51678), the MTP layout is
 the Qwen3.5 dense layer's, and the 27B geometry (H 5120, LR 640, KV 4, I 14,336) comes from
-third-party code ([the product guide](../qwen4-dense.md)). The FP64 reference (`tools/reference/qwen4_exp.py`, `dense_mlp`) runs
+third-party code ([the product guide](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)). The FP64 reference (`tools/reference/qwen4_exp.py`, `dense_mlp`) runs
 the same expression.
 
 The Ops take the geometry as template parameters: the hyper-connection kernels
@@ -539,7 +539,7 @@ code, `out_hidden_size` 2560.
 
 ### 1.12 Loop adapter (`loop`, Looped Qwen3.8-Flash-Next)
 
-The mathematics and the product are in [loop adapters](../looped-qwen.md#looped-qwen38-flash-next);
+The mathematics and the product are in [loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#looped-qwen38-flash-next);
 the FP64 reference is `tools/reference/qwen4_exp_loop.py`, the canonical config
 `LoopedQwen4ExpAdapter` (`tools/convert/loop_adapter.py`). `TextConfig::loop` lists the visits in
 run order; the stored layers stay the model's.
@@ -558,7 +558,7 @@ run order; the stored layers stay the model's.
   expert out of the routed call and adds its own run of it, gate and up with their updates in FP32,
   times the expert's sigmoid score (`ops::moe_experts_add_scaled`).
 - **Delta scale.** `delta_scale: rms_match` in the loop config
-  ([Looped Qwen4-35B-A3B](../looped-qwen.md#looped-qwen4-35b-a3b); without the key the scale is
+  ([Looped Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b); without the key the scale is
   `raw`) makes the entry and the mixers add `tanh(g) d rms(v) / rms(d)` for each stream, `d` the
   low-rank delta and `v` the anchor or the mixer's stack, where the raw form adds `g d`
   (`ops::LoopDeltaScale`). The matched form takes two launches: the product `d` in the summation

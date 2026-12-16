@@ -25,9 +25,9 @@
 # default), and eight lanes at 8K -- with every serving flag fixed.
 #
 # Every measurement behind these defaults, the memory model, and the reasoning for each flag are
-# in docs/maintainer/launcher-profiles.md. What follows is what you need to run it.
+# in https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html. What follows is what you need to run it.
 #
-# QWEN3.8-27B, `tuned`: two flag sets, each measured (docs/maintainer/launcher-profiles.md),
+# QWEN3.8-27B, `tuned`: two flag sets, each measured (https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html),
 # chosen with NINFER_SPEC. The default is the fast one.
 #
 #   NINFER_SPEC=dflash2 (default): fastest at one stream, the full 262,144-token context headless
@@ -45,7 +45,7 @@
 #     --vision --vision-residency overlay
 #
 #   MTP accepts NINFER_DRAFT_TOKENS up to 15. Three suits chat and prose; for coding work that
-#   returns edited files, 11-15 decodes up to 1.85x faster (docs/performance.md has the table).
+#   returns edited files, 11-15 decodes up to 1.85x faster (https://iamwavecut.github.io/ninfer-all/docs/performance.html has the table).
 #
 # rk4v4 KV (Lloyd-Max 4-bit keys) is 31% smaller than rk8v4 at the same decode speed, for +0.10%
 # perplexity over it. Measured beside a desktop on an RTX 3090 (2026-09-24), the DFlash2 set starts
@@ -78,7 +78,7 @@
 #
 # PROMPT GRAFTS are optional and never shipped: nothing here needs one to start. Every NAME.bin with
 # its NAME.json sidecar in grafts/<model>/ (beside models/, or NINFER_GRAFT_DIR) is loaded as
-# --graft NAME=<file>, and a request selects it with "graft": "NAME" (docs/serving.md). No
+# --graft NAME=<file>, and a request selects it with "graft": "NAME" (https://iamwavecut.github.io/ninfer-all/docs/adapters.html#prompt-grafts). No
 # directory or an empty one serves without grafts. NINFER_GRAFTS=off skips them;
 # NINFER_DEFAULT_GRAFT=NAME applies one to every request that names none.
 # ------------------------------------------------------------------------------------------------
@@ -414,7 +414,7 @@ fi
 # --host-kv-mib 8192 is honoured in full here: on Linux this really does pin 8 GiB of host RAM, and
 # it is host RAM, not device memory. run.bat passes the same number and gets far less -- WDDM
 # charges a pinned host allocation against the card, so the runtime clamps to
-# (free VRAM - 1 GiB) / 2. See docs/maintainer/launcher-profiles.md.
+# (free VRAM - 1 GiB) / 2. See https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html.
 if (( ! ladder )); then
   exec "$server" "$MODEL" --host "$HOST" --port "$PORT" ${profile_args[@]+"${profile_args[@]}"}
 fi

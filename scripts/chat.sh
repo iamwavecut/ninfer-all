@@ -5,7 +5,7 @@ set -euo pipefail
 #
 #   chat.sh <model> [profile] [-- server options]      the arguments of run.sh
 #
-# The page is the WebUI built into ninfer-serve (docs/serving.md, WebUI). NINFER_HOST and NINFER_PORT
+# The page is the WebUI built into ninfer-serve (https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#webui, WebUI). NINFER_HOST and NINFER_PORT
 # move the server as they do for run.sh; a --host or --port among the server options moves it too,
 # but this script does not read them and would open the page at the old address. NINFER_BROWSER names
 # a program to open the page with instead of xdg-open; without either the address is printed.

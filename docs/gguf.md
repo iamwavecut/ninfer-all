@@ -4,10 +4,10 @@ NInfer serves GGUF releases that give every tensor its own ggml quantization typ
 ISTA-DASLab's [GSQ-RCO models](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF),
 without converting their weights to another format. The converter recipe `qwen3_8_27b_gguf` copies
 each quantized tensor's blocks of a Qwen3.8-27B release into the artifact unchanged (see
-[weight conversion](weight-conversion.md#a-mixed-precision-qwen38-27b-gguf)), and the runtime
+[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), and the runtime
 multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way with
 `qwen3_8_flash_next_gguf`, their routed experts kept as expert-major banks
-([Qwen3.8-Flash-Next](qwen3-8-flash-next.md)).
+([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)).
 
 ## Formats
 
@@ -15,12 +15,12 @@ Twenty-one block types: the fifteen llama.cpp writes for dense models, `Q8_0`, `
 `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
 `IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`, which the Flash-Next releases use; `MXFP4`, the
 routed experts of DeepSeek-V4.1's DSpark GGUF drafter; and `NVFP4` (64 values in four groups of
-16 E2M1 codes with a UE4M3 scale each), the routed experts of the [Edge0](edge0.md) NVFP4 releases;
+16 E2M1 codes with a UE4M3 scale each), the routed experts of the [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) NVFP4 releases;
 and PrismML's `PTQ1_0` (128 ternary values in 28 bytes, five base-3 digits a byte and one binary16
-scale), the [Ternary Bonsai 2.5](weight-conversion.md#ternary-bonsai-2-and-25-27b) PTQ1_0 release,
+scale), the [Ternary Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-and-25-27b) PTQ1_0 release,
 dense products only; stored as the `gguf_*` formats of the `gguf_blocks_v1` layout
-([tensor formats](maintainer/tensor-formats.md#36-gguf-block-formats),
-[storage layouts](maintainer/storage-layouts.md#6-gguf_blocks_v1)). A projection may mix types:
+([tensor formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats),
+[storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#6-gguf_blocks_v1)). A projection may mix types:
 the parts of a fused projection that share a type are multiplied together, the others one by one
 against the same activation. A dense release's untied BF16 output head is stored and multiplied as
 BF16.
@@ -34,7 +34,7 @@ the types whose products read the sum (Q4_K, Q5_K and IQ1_S among them): a 32-va
 largest magnitude passes 127 × 65,504 (about 8.3 million) overflows such a scale, and one whose sum
 passes 65,504 overflows the sum. Flint's routed SwiGLU
 products reach the second limit, so its executor scales them ([F16 activation
-sums](flint.md#f16-activation-sums)).
+sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)).
 
 - **Up to eight columns** (decode, speculative verification, small batches; `PTQ1_0` up to 20 on
   sm_80 and newer), the vector kernel
@@ -107,7 +107,7 @@ sums](flint.md#f16-activation-sums)).
   leave the words of a lane unaligned for wide loads in place. Its down products of one token take
   this form too, where the ring fits the block's shared memory. Qwen4-35B-A3B's, Qwen3.8-Flash-Next's and, in calls of 2 to 8 tokens, Gemma 4
   26B-A4B's and Flint's device experts take grouped kernels that also quantize their middles once
-  ([expert kernels by width](qwen4-35b-a3b.md#expert-kernels-by-width)). One token's other products
+  ([expert kernels by width](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#expert-kernels-by-width)). One token's other products
   keep a block per expert: even shares decoded Gemma 4 26B-A4B at 451.6 tok/s against 457.9 and
   Flint at 444.7 against 451.6 on an RTX 5090, and Gemma 4 26B-A4B at 207.7 against 210.1 on an RTX
   3090 with its rows through the ring. The sums keep their bits in every form. Inkling 2's down
@@ -136,7 +136,7 @@ sums](flint.md#f16-activation-sums)).
   take that kernel with NInfer's tile loader for the format once a call routes more than 16 rows to
   each expert on average for gate and up products and 6 for down products, the vector kernel in
   groups of eight columns below that (`--iq1m-experts`,
-  [DeepSeek-V4.1](deepseek-v41.md#iq1_m-experts-in-prompt-chunks)).
+  [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)).
 - **NVFP4 activations on Blackwell.** On a card that runs the 120a code (the RTX 50 series and the
   RTX PRO Blackwell cards), the matrix kernel of NVFP4 routed experts (Inkling 2's UD builds,
   Edge0's NVFP4 latent experts) takes NVFP4 activations and multiplies on the FP4 tensor cores
@@ -151,10 +151,10 @@ sums](flint.md#f16-activation-sums)).
   and `q8_1`'s 6.461859 over the first 40,960 bytes of WikiText's `00.txt` on an RTX 5090.
   `--nvfp4-w4a16` and `--nvfp4-w4a8-int` keep `q8_1`. On an RTX 5090 it prefilled a 12K-token
   prompt of Inkling 2 UD-IQ4_XS at 11.3k instead of 9.96-9.97k tokens/s
-  ([Inkling 2](inkling2.md#what-runs), [Edge0](edge0.md#perplexity)).
+  ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs), [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#perplexity)).
 - **NVFP4 device banks in decode calls.** A decode or verification call of up to eight tokens over
   device banks whose gate, up and down are NVFP4 (Qwen4-35B-A3B's
-  [NVFP4 conversions](qwen4-35b-a3b.md#from-a-modelopt-nvfp4-checkpoint)) multiplies on the BF16
+  [NVFP4 conversions](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-a-modelopt-nvfp4-checkpoint)) multiplies on the BF16
   tensor cores of sm_80 and newer cards (`src/ops/moe_experts/moe_experts_nvfp4_tc.cu`). An NVFP4
   weight, its E2M1 code times its block's E4M3 scale, is a BF16 value exactly, so the kernels form
   the stored weights as BF16 operands and multiply them by the BF16 inputs and middles as they
@@ -166,7 +166,7 @@ sums](flint.md#f16-activation-sums)).
   into both values. CPU threads do not reproduce these sums, so host and disk
   banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
   This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
-  ones keep their vector kernels ([measurements](qwen4-35b-a3b.md#an-nvfp4-checkpoint)).
+  ones keep their vector kernels ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint)).
 - **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and
   Gemma 4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving
   more than eight requests or verifying more than eight draft rows) take the vector kernel in groups
@@ -188,7 +188,7 @@ sums](flint.md#f16-activation-sums)).
   With a 4 GiB cache on an A40, 64 requests decode Gemma 4 26B at 528.9 tok/s, Flint at 238.6 and
   Inkling 2 at 211.5, against 167.8-181.5 and 79.4-81.5 on either kernel and 78.7 on the vector
   kernels before wide calls had the CPU share ([host experts at up to 64
-  requests](performance.md#gemma-4-flint-and-inkling-2-with-host-experts-at-up-to-64-requests)).
+  requests](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#gemma-4-flint-and-inkling-2-with-host-experts-at-up-to-64-requests)).
 - **Activations from their producers.** In a Qwen3.5-core call of up to eight columns, the kernel
   that produces a GGUF product's input (the RMSNorm, the fused Hadamard rotations of Bonsai's
   rotated rows, the SiLU and sigmoid gates, the GDN gating) writes its `q8_1` form, and the product
@@ -214,7 +214,7 @@ arithmetic, and `IQ1_M` experts NInfer's tile loader.
 ## Serving
 
 A converted artifact starts like any other; MTP, DFlash2 and Vision work as with the official
-artifact. A Qwen3.8-27B GGUF with a [condensed vocabulary](weight-conversion.md#a-condensed-vocabulary)
+artifact. A Qwen3.8-27B GGUF with a [condensed vocabulary](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-condensed-vocabulary)
 converts with zero rows up to whole 128-row tiles and drafts with MTP or context lookup only. The GSQ-RCO IQ3_S conversion is published as
 [WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all):
 
@@ -238,7 +238,7 @@ blank lines, disjoint 2,048-token windows, `ninfer-perplexity --disjoint`, BF16 
 | BF16 base model, model card | 7.05 |
 | Official Qwen3.8-27B NInfer artifact | 7.286 |
 
-The reasoning benchmarks of the [capability evaluation](../eval/README.md), with the protocol the
+The reasoning benchmarks of the [capability evaluation](https://iamwavecut.github.io/ninfer-all/eval/), with the protocol the
 official artifact was scored with (EvalScope, temperature 1.0, one sampled run each, an RTX 5090):
 
 | Benchmark | GSQ-RCO IQ3_S in NInfer | Official Qwen3.8-27B NInfer artifact |

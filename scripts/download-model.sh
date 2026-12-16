@@ -8,14 +8,11 @@ set -euo pipefail
 #                               adapter's base model)
 #   download-model.sh --list    every key with its size
 #
-# The keys, their pins and what each needs are in model-catalog.txt beside this script: every
-# model of the README's Supported Models and the official upstream artifacts. qwen38-27b is the
-# recommended 27B and the one every benchmark in this repository and docs/config-calculator.html's
-# "27b" rows are measured against: the official v3 artifact with the DFlash2 bundle, carrying the
-# MTP weights too, so one file serves both --spec mtp and --spec dflash2. qwen36-27b is a different
-# model family from it, which is why having qwen38-27b does not satisfy the four Qwen3.6-27B
-# real-model tests. To repin, edit the catalog line (its header says where the size and sha256 come
-# from); a changed pin makes the staging hazard below live rather than hypothetical.
+# The file model-catalog.txt lists the pinned revisions, sizes, digests and dependencies.
+# See https://iamwavecut.github.io/ninfer-all/docs/models.html
+# The qwen38-27b file includes MTP and DFlash2. It also supplies the reference 27B weights
+# for the calculator at https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html
+# Tests that require qwen36-27b need that exact artifact.
 #
 # Environment: NINFER_MODEL_DIR (default: models/ beside this script), NINFER_SKIP_SHA256=1 to accept
 # a file on size alone.
@@ -133,7 +130,7 @@ fetch() {
   if command -v aria2c >/dev/null 2>&1; then
     # 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
     # downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
-    # stalled at 11 of 21 GiB) single-stream curl -- see scripts/multi-gpu-testing/README.md. -c
+    # stalled at 11 of 21 GiB) single-stream curl -- see https://iamwavecut.github.io/ninfer-all/scripts/multi-gpu-testing/. -c
     # resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
     aria2c -x16 -s16 -c --file-allocation=none -d "$model_dir" -o "$(basename -- "$part")" "$url" || status=$?
   else

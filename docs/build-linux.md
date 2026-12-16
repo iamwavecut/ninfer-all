@@ -1,4 +1,7 @@
-# Build NInfer on Linux
+# Build NInfer-all on Linux
+
+For a ready-to-run build, [install the Linux package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-linux.html).
+Check the [GPU targets](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) before selecting a toolchain.
 
 This guide runs NInfer on Linux from the published container image, or builds it natively.
 Set `CMAKE_CUDA_ARCHITECTURES` to one target or a
@@ -12,7 +15,7 @@ Set `CMAKE_CUDA_ARCHITECTURES` to one target or a
 | `80` | A100 class (GA100) | CUDA 12.8 or newer |
 | `70` | Tesla V100 (Volta) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_70`) |
 | `60`, `61` | Tesla P100 (`60`), GTX 10 series / TITAN X / Tesla P40 / Quadro P-series (`61`) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_60`/`sm_61`) |
-| `75` | TITAN RTX and RTX 20 series (Turing), through the [Turing tier](maintainer/build-system.md#turing-tier-75) | CUDA 12.8 or newer |
+| `75` | TITAN RTX and RTX 20 series (Turing), through the [Turing tier](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75) | CUDA 12.8 or newer |
 
 An `89` or `120a` build does not run on an RTX 3090, only a `60`/`61` build runs on Pascal, only a
 `70` build runs on a V100, and only a `75` build on a Turing card. See
@@ -52,7 +55,7 @@ the CUDA 13.4.3 build; the rest of that build stays as it is.
 | 13.3.0, 13.3.1, 13.4.1, 13.4.3, 13.5.0 | 13.3.33 to 13.5.37 | 7.16141 | 7.16141 | 7.16141 | 7.16141 |
 | 13.2.0 `cicc`, 13.4.3 `ptxas` | — | 415,444 | 7.28361 | 7.16141 | 397,931 |
 
-A whole `120a` build with 13.2.0 scores 356,180 and answers the request `1+1等于几？只回答数字。`
+A whole `120a` build with 13.2.0 scores 356,180 and answers a Chinese prompt asking for the digits of 1 + 1
 with `hoto` and tabs until the token limit; the 13.4.3 build scores 7.16141 and answers `2`.
 Whole `120a` builds with 13.1.2, 13.2.2, 13.3.1 and 13.5.0 score 7.16141 and answer `2`. The
 13.4.3 build with the other 447 CUDA objects of the 13.2.0 build linked in also scores 7.16141, and
@@ -74,7 +77,7 @@ The release pipeline packages Debian 13 images from prebuilt Linux binaries:
 Each image carries all listed architectures in one shared CUDA backend. Both support mixed-GPU pipelines
 within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver. The
 images carry the driver application profile that runs NInfer on a GeForce card at its P0 memory
-clock ([GeForce memory clocks](gpus.md#geforce-memory-clocks)); a native build installs it from
+clock ([GeForce memory clocks](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#geforce-memory-clocks)); a native build installs it from
 `scripts/nvidia-application-profile.json`.
 The host also needs NVIDIA Container Toolkit. For a CUDA 13 host, first check GPU access:
 
@@ -91,8 +94,8 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
 ```
 
 The API is available at `http://127.0.0.1:8080/v1`. `docker build --build-arg ARCHS=86 -t ninfer .`
-builds a separate Ubuntu image from source with the `sm_86` build alone; the [README](../README.md#docker)
-covers the container's commands, volumes and compose file, and the [launch recipes](recipes.md)
+builds a separate Ubuntu image from source with the `sm_86` build alone; the [README](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
+covers the container's commands, volumes and compose file, and the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html)
 the command for each published artifact.
 
 ## Native Ubuntu 24.04 build
@@ -109,8 +112,8 @@ sudo apt-get install --yes \
 ```
 
 The build compiles FFmpeg and dav1d (its AV1 decoder) from their release archives and links them
-in, with only the decoders of the [media formats](serving.md#media-formats), and Mbed TLS, the TLS
-library of [HTTPS media URLs](serving.md#trusted-certificates). Download the archives once; the
+in, with only the decoders of the [media formats](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-formats), and Mbed TLS, the TLS
+library of [HTTPS media URLs](https://iamwavecut.github.io/ninfer-all/docs/media.html#trusted-certificates). Download the archives once; the
 script checks their SHA-256 digests and keeps them in `third_party/media-sources`:
 
 ```bash
@@ -172,7 +175,7 @@ cmake --build build-sm75 --parallel
 Turing's tensor cores multiply FP16 and INT8 but not BF16 or TF32, it has no `cp.async`, and a
 block has 64 KiB of shared memory. A `75` build runs the kernels of the other targets with Turing
 forms of those instructions and Turing shapes of the kernels that do not fit
-([Turing tier](maintainer/build-system.md#turing-tier-75)):
+([Turing tier](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75)):
 
 - Integer routes (the T2 ternary projections, A8 activations, INT8-family attention, GGUF `dp4a`
   and MMQ kernels) and FP16 routes run on the native tensor cores.
@@ -184,9 +187,9 @@ forms of those instructions and Turing shapes of the kernels that do not fit
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
 Device route profiles of the TITAN RTX and the other Turing cards the
-[card table](gpus.md#turing-75-build-75) marks are built in; another Turing part calibrates at first
-start (see [device profiles](device-profiles.md)). What runs and how fast is in the
-[TITAN RTX measurements](performance/titan-rtx-2026-10.md).
+[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; another Turing part calibrates at first
+start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
+[TITAN RTX measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html).
 
 ## Cards of several architectures in one pipeline
 
@@ -210,7 +213,7 @@ cmake --build build-cu128-multi --parallel
 - `70` needs CUDA 12.x and `120a` needs CUDA 13.1 or newer, so no build holds both.
 - Each card runs the code of the newest listed architecture it can run, with the kernels, routes,
   route catalog and built-in device profile of its own single-architecture build
-  ([code tiers](maintainer/build-system.md#code-tiers)). On one card the binary gives the same
+  ([code tiers](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#code-tiers)). On one card the binary gives the same
   tokens as that card's own build.
 - Each card computes its own layers with its own arithmetic (for example, Turing attention rounds
   BF16 values and probabilities to FP16), so greedy output across a mixed pipeline may diverge from
@@ -288,10 +291,10 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
 
 On a 16 GB card the official Qwen3.8-27B artifact loads with `--embedding-q4 --lm-head-q4` (its
 Q8 embedding and output head stored as Q4 while loading, 14.7 GiB of weights). What else fits is in
-the [measurements](performance/tesla-v100-2026-10.md#models-on-a-16-gb-card).
+the [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#models-on-a-16-gb-card).
 
 The V100-SXM2-16GB and V100-SXM2-32GB device route profiles are built in; another V100 part
-calibrates at first start, in about nine seconds (see [device profiles](device-profiles.md)).
+calibrates at first start, in about nine seconds (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ## Pascal (sm_60, sm_61)
 
@@ -339,7 +342,7 @@ tensor cores or >48 KiB shared memory:
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
 The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 routed keys
-each); other Pascal cards calibrate once at first start (see [device profiles](device-profiles.md)).
+each); other Pascal cards calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
@@ -369,7 +372,7 @@ CMake configure command as `-DNAME=VALUE`.
 `NINFER_SM89_FP8` follows the off-by-default rule: on a build carrying `89` it compiles the
 plain-E4M3 A8 prefill units, and a standard build is the dequantizing A16-only behavior (`OFF`,
 the default for Ada). Running the sm_89 A8 route takes the option plus
-the runtime flag `--ada-fp8` ([serving](serving.md)): a load with the flag set refuses a build
+the runtime flag `--ada-fp8` ([serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)): a load with the flag set refuses a build
 without the unit, or a pipeline rank that is neither Blackwell nor sm_89.
 
 The Windows option compiles against Windows headers but has not been run on this line.
@@ -381,11 +384,12 @@ At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchr
 
 `scripts/` holds the download script, the launcher and the packager, each with a Windows twin.
 The download script saves models under `scripts/models` by default and checks their size and
-SHA-256. Its keys are in `scripts/model-catalog.txt` (`--list` prints them): the README's models,
-their n-gram tables and the official artifacts, each at a pinned revision. A key brings what it
-needs: a model its n-gram table, an adapter its base model.
+SHA-256. Select a key from the [catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html). The script also downloads each required table or base model.
+In a checkout, the Bash downloader saves files in `scripts/models/` by default.
+Set `NINFER_MODEL_DIR` to use the same `models/` directory as direct launches with `--config`.
 
 ```bash
+export NINFER_MODEL_DIR="$PWD/models"
 ./scripts/download-model.sh --list
 ./scripts/download-model.sh qwen38-27b
 ./scripts/download-model.sh qwen4-35b-a3b-ud-iq4_xs
@@ -393,7 +397,7 @@ needs: a model its n-gram table, an adapter its base model.
 
 Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves `qwen38-27b` and
 `qwen36-35b-a3b` with their measured profiles, and any other model or adapter key with its
-[launch recipe](recipes.md) from `configs/`; options after `--` go to the server.
+[launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) from `configs/`; options after `--` go to the server.
 `NINFER_MODEL` points it at a model path anywhere:
 
 ```bash
@@ -405,14 +409,14 @@ NINFER_MODEL=/path/to/qwen3_8_27b.ninfer ./scripts/run.sh qwen38-27b int8
 
 The launcher uses `build-linux/apps/ninfer-serve` when the executable is not beside the script.
 Set `NINFER_SERVER` to select another executable. Profiles and the measurements behind them are in
-[launcher profiles](maintainer/launcher-profiles.md).
+[launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html).
 
 Install `zstd` to package a Linux build.
 `scripts/package-release.sh` creates split Linux `tar.zst` volumes. `scripts/package-release.ps1`
 creates Windows 7-Zip volumes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages
-with CUDA 12.9.2 and 13.4.3. See [cutting a release](maintainer/release-process.md).
+with CUDA 12.9.2 and 13.4.3. See [cutting a release](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).
 
 ## Validation
 
