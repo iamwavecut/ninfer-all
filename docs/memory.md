@@ -38,6 +38,11 @@ only when the process may run on every CPU of the GPU's socket and on others bes
 nothing where the kernel names no node for the GPU (a virtual machine, WSL2), where the devices of
 `--devices` sit on different sockets, or on Windows, whose scheduler places the threads.
 
+Where the devices of `--devices` sit on different sockets, the buffers through which a divided model
+exchanges its experts' inputs and parts still come from the first device's socket: that device
+writes every input and reads every part. With the buffers on the socket where the process happened
+to start, the same prompt ran at one of two speeds from one start to the next ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
+
 Qwen4-35B-A3B UD-IQ4_XS with INT8 KV, the n-gram table read from its file and the automatic drafts on
 two two-socket hosts, one request after another, 2026-12-15. "Other socket" pins the server there
 with `taskset`; "left to the kernel" lets it run on all CPUs but one, so the Engine moves nothing:

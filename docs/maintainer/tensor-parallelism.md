@@ -661,7 +661,8 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
   legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more
   ranks on other cards than rank 0's read one pinned copy of the input (`share_expert_input`); the
-  replies keep their links.
+  replies keep their links. The pinned buffers come from the socket of rank 0's card
+  (`GpuSocketScope`), also where the cards sit on different sockets and the threads stay free.
 - **Numerics.** Each pair's contribution is computed and rounded exactly as on one device and integer
   addition commutes, so the sum does not depend on the split or the placement. Where one device
   also sums in this fixed point the result is one device's bit for bit: the decode and verification calls of up to
@@ -776,6 +777,13 @@ pair the exchange costs more decode time than the divided experts save:
   RTX 3060s decoded 256 tokens, two runs left to the kernel's choice of socket, at 110.8-111.1 tok/s
   against 109.9-110.0 with Gemma 4, 100.5-100.9 against 99.9-100.3 with Flint, 96.4-96.5 against
   95.8-95.9 with Inkling 2 and 28.9-29.4 against 28.7-29.5 with DeepSeek. Every answer was the same.
+- **The buffers' socket** (2026-12-16, the 4x RTX 3060 host and prompt of the previous item, the
+  process free to run on both sockets, five starts each). With the buffers wherever the thread ran,
+  Gemma 4 read the prompt at 2,190-2,240 tok/s in three starts and 2,390 in two, Flint at
+  1,960-1,970 in three and 2,130-2,140 in two, Inkling 2 at 1,200 in one and 1,260-1,270 in four.
+  With the buffers on the first card's socket every start took the faster rate: 2,380-2,390,
+  2,140-2,150 and 1,260-1,270. DeepSeek Coder with host experts, three starts each, read it at
+  423-425 and 424-426 tok/s and decoded 64 tokens at 24.3-24.6 and 24.0-24.7.
 
 What the transport costs was measured before this was built:
 
