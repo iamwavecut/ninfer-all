@@ -44,8 +44,7 @@ Python interpreter; a benchmark-only configuration does not require one.
 ## DeepSeek V4.1 exchange
 
 With benchmarks enabled, build `cmake --build build --target ninfer_v41_exchange_bench`.
-Expose exactly two or four idle GPUs with host-staged links to rank zero. The benchmark
-refuses peer links rather than overriding topology detection. No model file is needed.
+Expose exactly two or four idle GPUs, with or without peer access. No model file is needed.
 
 ```bash
 build/bench/ninfer_v41_exchange_bench 32
