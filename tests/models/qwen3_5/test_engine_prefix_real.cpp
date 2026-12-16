@@ -49,6 +49,13 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     return options;
 }
 
+// The Vision scenario observes when the tower runs, so no embedding outlives its request.
+ninfer::EngineOptions vision_engine_options(const char* artifact) {
+    ninfer::EngineOptions options  = engine_options(artifact);
+    options.vision_embedding_cache = false;
+    return options;
+}
+
 ninfer::EngineOptions host_restore_engine_options(const char* artifact) {
     ninfer::EngineOptions options;
     options.artifact_path                        = artifact;
@@ -3193,6 +3200,47 @@ int exercise_rewrite_branch(const char* artifact) {
     return 0;
 }
 
+// A second prefill of an image without prefix reuse takes the tower's rows from the prepared-media
+// cache and continues with the same tokens.
+int exercise_vision_embedding_cache(const char* artifact) {
+    ninfer::Engine engine(engine_options(artifact));
+    const auto generate = [&engine] {
+        ninfer::MessagePart image;
+        image.kind              = ninfer::MessagePartKind::Media;
+        image.media.kind        = ninfer::MediaKind::Image;
+        image.media.bytes       = gradient_ppm();
+        image.media.media_type  = "image/x-portable-pixmap";
+        image.media.source_name = "inline.ppm";
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        message.parts.push_back(std::move(image));
+        message.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = "What is visible?", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(message));
+        input.options.enable_thinking = false;
+        ninfer::RequestOptions options;
+        options.execution.requested_output_tokens = 8;
+        options.execution.sampling.temperature    = 0.0F;
+        options.execution.allow_prefix_reuse      = false;
+        options.stop.include_model_defaults       = false;
+        return engine.generate(engine.prepare(std::move(input)), options);
+    };
+    const ninfer::GenerationResult encoded = generate();
+    const ninfer::GenerationResult cached  = generate();
+    if (!(encoded.timings.vision_seconds > 0.0) || cached.timings.vision_seconds != 0.0 ||
+        encoded.reused_prompt_tokens != 0 || cached.reused_prompt_tokens != 0 ||
+        encoded.generated_token_ids.size() != 8 ||
+        cached.generated_token_ids != encoded.generated_token_ids) {
+        std::cerr << "a repeated image did not take its rows from the embedding cache: vision="
+                  << encoded.timings.vision_seconds << ',' << cached.timings.vision_seconds
+                  << " reused=" << encoded.reused_prompt_tokens << ','
+                  << cached.reused_prompt_tokens << '\n';
+        return 1;
+    }
+    return 0;
+}
+
 int exercise_vision(ninfer::Engine& engine) {
     const auto image_bytes = gradient_ppm();
     auto image_part        = [](const std::vector<std::uint8_t>& bytes, std::string name) {
@@ -3927,8 +3975,11 @@ int exercise_artifact(const char* artifact) {
     }
     if (const int result = exercise_rewrite_branch(artifact); result != 0) { return result; }
     {
-        ninfer::Engine engine(engine_options(artifact));
+        ninfer::Engine engine(vision_engine_options(artifact));
         if (const int result = exercise_vision(engine); result != 0) { return result; }
+    }
+    if (const int result = exercise_vision_embedding_cache(artifact); result != 0) {
+        return result;
     }
     if (const int result = exercise_host_restore(artifact); result != 0) { return result; }
     if (const int result = exercise_disk_kv_shutdown_restore(artifact); result != 0) {
@@ -4813,8 +4864,10 @@ int run() {
     int result                      = 0;
     try {
         if (scenario == "vision") {
-            ninfer::Engine engine(engine_options(artifact));
+            ninfer::Engine engine(vision_engine_options(artifact));
             result = exercise_vision(engine);
+        } else if (scenario == "vision-embedding-cache") {
+            result = exercise_vision_embedding_cache(artifact);
         } else if (scenario == "all") {
             result = exercise_artifact(artifact);
         } else if (scenario == "host-restore") {
