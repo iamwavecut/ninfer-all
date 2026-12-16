@@ -34,7 +34,8 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 } // namespace
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
-                                               std::size_t input_bytes, std::size_t part_bytes)
+                                               std::size_t input_bytes, std::size_t part_bytes,
+                                               bool force_staged)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
       part_bytes_(part_bytes) {
     if (context.size() < 2) {
@@ -44,19 +45,22 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         throw std::invalid_argument(
             "an expert-parallel exchange carries a positive input and part");
     }
-    const bool share = share_expert_input(context.size(), [&](std::size_t from, std::size_t to) {
-        return context.peer_access(from, to);
-    });
+    std::vector<int> devices(context.size());
+    for (std::size_t r = 0; r < devices.size(); ++r) { devices[r] = context.rank(r).device; }
+    shared_ = force_staged ? devices.size() > 2 : share_expert_input(devices);
     peers_.resize(context.size());
     for (std::size_t r = 1; r < context.size(); ++r) {
         Peer& peer  = peers_[r];
-        peer.device = context.rank(r).device;
-        if (!share) {
-            peer.down = std::make_unique<StageLink>(
-                context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2});
+        peer.device = devices[r];
+        if (!shared_ || (devices[r] == root_device_ && !force_staged)) {
+            peer.down = std::make_unique<StageLink>(context, 0, r,
+                                                    StageLinkOptions{.slot_bytes   = input_bytes,
+                                                                     .slots        = 2,
+                                                                     .force_staged = force_staged});
         }
         peer.up = std::make_unique<StageLink>(
-            context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2});
+            context, r, 0,
+            StageLinkOptions{.slot_bytes = part_bytes, .slots = 2, .force_staged = force_staged});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);
@@ -65,7 +69,7 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         RankBinding bind(context, 0);
         peer.received = DeviceBuffer(part_bytes);
     }
-    if (!share) { return; }
+    if (!shared_) { return; }
     try {
         DeviceBinding root(root_device_);
         for (DownSlot& slot : down_slots_) {
@@ -77,6 +81,7 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
             for (auto& event : slot.filled) { create_fence(event); }
         }
         for (std::size_t r = 1; r < peers_.size(); ++r) {
+            if (peers_[r].down) { continue; }
             DeviceBinding bind(peers_[r].device);
             for (auto& slot : peers_[r].drained) {
                 for (auto& event : slot) { create_fence(event); }
@@ -89,7 +94,7 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
 }
 
 ExpertParallelExchange::~ExpertParallelExchange() {
-    if (!peers_[1].down) { release_download(); }
+    if (shared_) { release_download(); }
 }
 
 void ExpertParallelExchange::release_download() noexcept {
@@ -118,16 +123,15 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
     }
     const std::size_t slot = next_slot_;
     next_slot_             = (next_slot_ + 1) % 2;
-    if (peers_[1].down) {
-        for (std::size_t r = 1; r < peers_.size(); ++r) {
-            peers_[r].down->send(source, bytes, slot, stream);
-        }
-        return slot;
+    for (std::size_t r = 1; r < peers_.size(); ++r) {
+        if (peers_[r].down) { peers_[r].down->send(source, bytes, slot, stream); }
     }
+    if (!shared_) { return slot; }
     DownSlot& target = down_slots_[slot];
     DeviceBinding bind(root_device_);
     const unsigned long long capture = stream_capture_id(stream);
     for (std::size_t r = 1; r < peers_.size(); ++r) {
+        if (peers_[r].down) { continue; }
         for (std::size_t piece = 0; piece < target.pieces; ++piece) {
             if (peers_[r].drained_capture[slot][piece] != capture) { continue; }
             CUDA_CHECK(cudaStreamWaitEvent(stream, peers_[r].drained[slot][piece], 0));
