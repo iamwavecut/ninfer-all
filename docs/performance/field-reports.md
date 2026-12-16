@@ -1,13 +1,14 @@
 # Field reports
 
-Measurements that users took on their own machines and sent as GitHub issues. Each report keeps
-its reporter's setup, method and caveats. The methods differ from the
+Measurements that users took on their own machines and sent as GitHub issues or in a model's
+Hugging Face discussions. Each report keeps its reporter's setup, method and caveats. The methods differ from the
 [project's methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html), so these numbers are not read against the project's tables
 or against each other as a benchmark. [Send a report](#send-a-report) to add a card or a workload.
 
 | Card | OS | Model | Workload | Report |
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
+| RTX 5070 Ti, 16 GB | Windows | Ternary Bonsai 2.5 27B PQ2_0 | a 9,329-token prompt and a 9,962-token answer with MTP 3 in a 200,000-token window | [RTX 5070 Ti: Bonsai 2.5](#rtx-5070-ti-ternary-bonsai-25) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
 | RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
 | RTX 4090, 24 GB | Windows | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | Qwen Code sessions with DFlash2 5 and 7 | [RTX 4090: DFlash2](#rtx-4090-qwen-code-with-dflash2) |
@@ -83,6 +84,42 @@ for the stock model (completion tokens over wall time).
 
 **Conversion without CUDA.** A PyTorch without CUDA converts with `--device cpu`; the converter's
 error message names the option.
+
+## RTX 5070 Ti: Ternary Bonsai 2.5
+
+Reported by Mecki77 in the
+[artifact's Hugging Face discussion](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all/discussions/2),
+6 December 2026.
+
+- RTX 5070 Ti 16 GB under Windows. The report does not name the NInfer release, the driver, the
+  power limit or what else used the card.
+- [WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all),
+  with the Vision tower resident.
+
+The settings that decide memory and speed, from the reporter's configuration file:
+
+```ini
+max-context          = 200000
+kv-capacity          = 200000
+kv-dtype             = rk8v4
+max-concurrency      = 1
+gdn-state-fp16       = true
+host-cache-mib       = 0
+prefill-chunk        = 2048
+spec                 = mtp
+draft-tokens         = 3
+mtp-attention-window = 60000
+vision               = true
+vision-residency     = resident
+vision-max-merged    = 4096
+```
+
+One run of an IT forensics task with temperature 1.0, top-k 20 and top-p 0.95, without prefix
+reuse:
+
+| Prompt tokens | Output tokens | Prompt | Decode | Accepted drafts | VRAM in Task Manager |
+|---:|---:|---:|---:|---:|---:|
+| 9,329 | 9,962 | 3,780.13 tok/s (2.47 s) | 169.72 tok/s (58.69 s) | 5,906 of 12,168 (48.54%) | 14.8 GB |
 
 ## RTX 5080, WSL2
 
