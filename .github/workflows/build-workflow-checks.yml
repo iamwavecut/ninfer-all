@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - run: sudo apt-get update -qq && sudo apt-get install -y patchelf ccache zstd > /dev/null
+      - run: .github/scripts/install-ubuntu-packages.sh patchelf ccache zstd
       - run: python -m unittest discover -b -q -s tests/release
   windows-lifecycle:
     runs-on: windows-2022

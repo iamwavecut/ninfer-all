@@ -184,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install libc++
-        run: sudo apt-get update -qq && sudo apt-get install -y clang libc++-dev libc++abi-dev > /dev/null
+        run: .github/scripts/install-ubuntu-packages.sh clang libc++-dev libc++abi-dev
       - name: Compile text sources and test copy-on-write state
         run: |
           clang++ -std=c++20 -stdlib=libc++ -fsyntax-only -DUTF8PROC_STATIC \
