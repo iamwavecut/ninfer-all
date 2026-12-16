@@ -1039,6 +1039,21 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
         ++hits;
     }
     if (cache_lock.owns_lock()) { cache_lock.unlock(); }
+#ifndef _WIN32
+    // A mapped read past a shortened file can return zeros in the last page or raise SIGBUS.
+    // Check once per segment before dispatch. The files must stay immutable during the batch.
+    if (options_.io == NgramIo::Mapped && !misses_.empty()) {
+        for (std::size_t i = 0; i < files_.size(); ++i) {
+            const auto& file = *files_[i];
+            const auto& part = layout_.segments[i];
+            struct stat status{};
+            if (::fstat(file.descriptor, &status) != 0) { file.fail_read(); }
+            if (static_cast<std::uint64_t>(status.st_size) < part.file_offset + part.bytes) {
+                throw FileReadError("n-gram table: " + file.path.string() + " ends early");
+            }
+        }
+    }
+#endif
     if (options_.dedupe && misses_.size() > 1) {
         // Each row the files serve once, in file order; its repeats copy it in wait().
         order_.clear();

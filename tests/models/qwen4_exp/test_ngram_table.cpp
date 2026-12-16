@@ -348,7 +348,7 @@ int run() {
 #ifndef _WIN32
     // A failed multi-row batch must not admit even the rows that happened to finish first.
     // Windows opens immutable artifacts without write sharing; mapped truncation is not valid.
-    for (const auto io : {NgramIo::Buffered, NgramIo::Direct}) {
+    for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped}) {
         if (io == NgramIo::Direct && direct_skipped) { continue; }
         NgramTableReader reader(layout, {.io = io, .budget_bytes = 8192, .depth = 2});
         std::filesystem::resize_file(path, kOffset + 2 * kRowBytes);
@@ -371,6 +371,16 @@ int run() {
             require(std::equal(out.begin() + i * kRowBytes, out.begin() + (i + 1) * kRowBytes,
                                payload.begin() + rows[i] * kRowBytes), "retry row bytes");
         }
+    }
+    // The second file ends inside a page. A mapped copy can silently supply a zero for
+    // the missing byte instead of failing the batch.
+    {
+        NgramTableReader reader(split_layout, {.io = NgramIo::Mapped, .budget_bytes = 8192});
+        std::filesystem::resize_file(second, std::filesystem::file_size(second) - 1);
+        const std::vector<std::uint64_t> rows{0, 2500, kRows - 1};
+        std::vector<std::uint8_t> out(rows.size() * kRowBytes);
+        refused<FileReadError>([&] { reader.read_rows(rows, out); }, "short mapped second file");
+        require(reader.resident_rows() == 0, "short mapped file admitted partial data");
     }
 #endif
 
