@@ -251,21 +251,12 @@ official artifact was scored with (EvalScope, temperature 1.0, one sampled run e
 The GSQ-RCO card reports 100 on AIME 2025 and 89.39 on GPQA-Diamond with its own protocol (BF16:
 100 and 89.90). One run of GPQA-Diamond's 198 questions varies by about two points.
 
-Speed against the official artifact on the same card in the same sitting, `rk8v4` KV, one request,
-greedy, thinking off, with the reference client (`tools/bench/refbench.py`): an RTX 3090 at 420 W
-and an RTX 4090 at 450 W with a 176,128-token window (the official DFlash2 row on the RTX 4090 at
-167,936), an RTX 5090 at 450 W with 262,144. Short chat is the mean decode rate over five
-512-token answers; GSQ-RCO IQ3_S / official:
+For GSQ-RCO IQ3_S, compare [eight GPUs with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b)
+or [draft settings on GeForce](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings).
+The [paired IQ3_S and official weights test](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen38-27b-gsq-rco-iq3_s)
+uses `rk8v4`, one request and the reference client.
 
-| | RTX 3090 | RTX 4090 | RTX 5090 |
-|---|---:|---:|---:|
-| short chat, no speculation, tok/s | 59.9 / 40.3 | 70.6 / 55.0 | 107.5 / 88.1 |
-| short chat, MTP, 3 drafts, tok/s | 108.7 / 82.7 | 146.4 / 109.3 | 221.4 / 178.1 |
-| short chat, DFlash2, 5 drafts, tok/s | 115.6 / 109.2 | 169.4 / 141.3 | 226.5 / 222.5 |
-| decode after 32K tokens, no speculation, tok/s | 50.4 / 38.4 | 66.0 / 52.2 | 100.3 / 83.2 |
-| time to first token, 32K prompt, s | 20.5 / 22.2 | 9.3 / 12.8 | 8.6 / 9.3 |
-
-The lead comes from reading 31% fewer weight bytes per token. Verification of several drafts gains
+The IQ3_S lead in plain decoding comes from reading 31% fewer weight bytes per token. Verification of several drafts gains
 less than plain decode because the i-quants cost more arithmetic per byte than the official Q4/Q5
 groups, and every extra column adds its own dot products; DFlash2's six-token verification is
 where the two meet.
