@@ -61,6 +61,10 @@ integer reference. Timings include generation and verification, not model infere
 
 ## Product benchmark
 
+For a running server, use [compare_contexts.py](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+It uses the model tokenizer on fixed documentation and code excerpts at two prompt lengths.
+The Engine benchmark below uses a corpus of token IDs.
+
 The benchmark slices exact token counts from `bench/fixtures/bench_corpus.ids`, calls
 `Engine::prepare_tokens()`, then calls `Engine::generate()` once for each repetition. It does not
 have a private prefill/decode loop and does not call model implementation interfaces.

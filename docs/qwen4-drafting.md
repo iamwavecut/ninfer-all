@@ -1,6 +1,11 @@
 # Qwen4 drafting
 
-Compare MTP, DMTP and DFlash2 at the same workload.
+For one request on RTX 4090 and 5090, compare [MTP on UD-IQ4_XS](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings)
+and [MTP and DFlash2 on GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings).
+Each sweep lists the draft limit and confidence floor for IQ4_NL in RAM and BF16 on disk.
+With either table, six DFlash2 drafts led the IQ2_S median at 512 tokens and six MTP drafts
+led at 32,768. Use [BF16 for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
+The tests below also cover DMTP and automatic drafting.
 
 [Return to Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)
 

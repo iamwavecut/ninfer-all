@@ -97,6 +97,7 @@ export const sidebar = [
     ['Basalt packs', 'basalt-conversion']
   ]),
   group('Performance', [
+    ['GPU comparison', 'gpu-comparison'],
     ['How to compare results', 'performance'],
     ['Ternary Bonsai', 'performance-bonsai'],
     ['Qwen3.6 and Qwen3.8', 'performance-qwen'],
@@ -138,6 +139,7 @@ export const sidebar = [
   group('Cache architecture', [
     ['Resource scheduling', 'maintainer/resource-scheduling-and-context-cache'],
     ['Paged KV store', 'maintainer/paged-kv-cache'],
+    ['Sealed KV cache', 'maintainer/sealed-kv'],
     ['Hybrid prefix cache', 'maintainer/hybrid-prefix-cache-spec'],
     ['Admission and taps', 'maintainer/hybrid-admission'],
     ['Eviction', 'maintainer/hybrid-eviction'],

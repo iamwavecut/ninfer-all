@@ -117,6 +117,9 @@ libraries (`ninfer_ops_sm60`, `ninfer_causal_cache_sm60`, `ninfer_small_t_i8_sm6
 - Causal-cache prompt and split-KV small-T attention (`ops/softmax_attention/dense/causal_cache/sm60/`)
   across all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`,
   `fp8`, `nvfp4`, `k8v4`; rejects `bf16p`), including `Partial=true` for `--tensor-attention positions`.
+  The sealed formats' kernels
+  ([Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html)) are one
+  source for every target.
 - GGUF FlashAttention (`ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head widths
   (`64..512`), while `sm_61` GGUF dense/MoE products stay on NInfer's `dp4a` MMQ/MMVQ routes.
 - Out-of-place `<=16 MiB` chunked scratch fallback in `src/artifact/permute_row_split.cu` when a

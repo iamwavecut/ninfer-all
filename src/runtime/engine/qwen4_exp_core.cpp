@@ -44,6 +44,7 @@
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -114,7 +115,8 @@ std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const Eng
     }
     const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
     const std::uint32_t resident = models::qwen4_exp::resident_positions(
-        options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
+        options.kv_cache);
     const std::uint64_t positions =
         resident != 0 ? std::min(resident, options.max_context) : options.max_context;
     const std::uint64_t keys = std::uint64_t(text.indexer_head_dim) * sizeof(float) *
@@ -224,7 +226,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays);
+    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
@@ -387,9 +389,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         .io           = table.io,
         .budget_bytes = table.ram_budget_bytes.value_or(
             table.residency == NgramResidency::RamHot ? std::uint64_t{4} << 30U : 0),
-        .lock         = table.lock,
-        .depth        = table.io_depth,
-        .dedupe       = table.dedupe};
+        .lock      = table.lock,
+        .depth     = table.io_depth,
+        .dedupe    = table.dedupe,
+        .zero_rows = options.memory_plan};
     if (!table.disabled && has_ple) {
         ngram = models::qwen4_exp::ngram_table_source(
             reader, options.artifact_path, text, table.path,
@@ -551,8 +554,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = models::qwen4_exp::resident_positions(
-        options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
-    executor.kv_resident_when_short = !options.tensor_parallel &&
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
+        options.kv_cache);
+    executor.kv_resident_when_short =
+        !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;

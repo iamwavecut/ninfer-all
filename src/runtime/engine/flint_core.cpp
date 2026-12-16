@@ -37,6 +37,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -155,7 +156,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     "several with --tensor-parallel");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -281,8 +282,9 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                        "Flint: %u sequence(s), prompt chunks of %u tokens%s, %s KV %.0f MiB%s, "
                        "workspace %.0f MiB",
                        executor.sequences, executor.prefill_chunk, spans.c_str(),
-                       flint_kv.quantized() ? models::kv_storage_name(options.kv_cache)
-                                             : "F16",
+                       flint_kv.quantized() || flint_kv.sealed()
+                           ? models::kv_storage_name(options.kv_cache)
+                           : "F16",
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
                        instance->executor->memory().kv_grows
                            ? " at most, growing with the sequences beside an elastic expert cache"

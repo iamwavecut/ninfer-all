@@ -141,6 +141,10 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     // bf16p: BF16 rows packed losslessly into 392 bytes (bf16p_codec.cuh). Opt-in.
     if (value == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    // sk4v4, sk4v2, sk2v2: pages sealed with a trellis code, N bits a key and M a value. Opt-in.
+    if (value == "sk4v4") { return KvCacheStorage::SealedK4V4; }
+    if (value == "sk4v2") { return KvCacheStorage::SealedK4V2; }
+    if (value == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
     if (value == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
@@ -292,6 +296,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
+           "  --memory-plan                 report the memory this start takes, on every device\n"
+           "                                and the host, without reading the weights, and exit\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -412,7 +418,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
-           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
+           "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
+           "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
@@ -1713,6 +1720,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.gpu_clock_floor_mhz = static_cast<std::uint32_t>(mhz);
             continue;
         }
+        if (arg == "--memory-plan") {
+            options.memory_plan = true;
+            continue;
+        }
         if (arg == "--cuda-graph-allowance-mib") {
             const std::uint64_t mib =
                 parse_u64(require_value("--cuda-graph-allowance-mib"), "cuda-graph-allowance-mib");
@@ -2416,6 +2427,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "router mode takes its models from --models-dir / --models-preset, not an artifact "
             "path");
+    }
+    if (options.memory_plan && (options.router() || !options.copies.empty())) {
+        throw product::OptionConflict({"memory-plan", "models-dir", "models-preset", "copies"},
+                                      "--memory-plan measures one model on its devices: give an "
+                                      "artifact path without --copies");
     }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},

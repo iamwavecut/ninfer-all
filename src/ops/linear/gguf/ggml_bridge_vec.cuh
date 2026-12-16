@@ -969,7 +969,7 @@ inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_
 // column and store nothing), so every column keeps the bits of a call of up to T columns and the
 // weight rows come from memory once.
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps>
 __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks,
                                          const std::uint32_t* table) {
     constexpr int kPerBlock = D::kBlockElems / 32;
@@ -982,8 +982,7 @@ __device__ __forceinline__ void vec_rows(const VecArgs& p, int block, int blocks
     const std::int64_t lane_offset = std::int64_t(lane / kPerBlock) * D::kBlockBytes;
     const int sub                  = lane % kPerBlock;
 
-    for (int row0 = (block * kVecWarps + warp) * step; row0 < p.rows;
-         row0 += blocks * kVecWarps * step) {
+    for (int row0 = (block * Warps + warp) * step; row0 < p.rows; row0 += blocks * Warps * step) {
         const std::uint8_t* rowb[kRows];
         if constexpr (Fused) {
             rowb[0] = p.weight + std::int64_t(row0) * p.row_bytes;
@@ -1117,11 +1116,11 @@ inline bool prefetch_dependent(cudaStream_t stream) { return ninfer::pdl::arch_d
 
 // A dependent launch's weight lines before it waits (sm_90+): the rows the warp takes first, read
 // into L2 while the kernel before it finishes. The weight is immutable; the reads change nothing.
-template <bool Fused, int Rows>
+template <bool Fused, int Rows, int Warps = kVecWarps>
 __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (block * kVecWarps + warp) * (Fused ? 1 : Rows);
+    const int row0 = (block * Warps + warp) * (Fused ? 1 : Rows);
     if (row0 >= p.rows) { return; }
 #    pragma unroll
     for (int r = 0; r < (Fused ? 2 : Rows); ++r) {
@@ -1135,18 +1134,19 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false>
-__launch_bounds__(kVecWarps * 32) __global__ void kernel(VecArgs p) {
-    if (p.prefetch) { prefetch_first_rows<Fused, Rows>(p, int(blockIdx.x)); }
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps>
+__launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
+    if (p.prefetch) { prefetch_first_rows<Fused, Rows, Warps>(p, int(blockIdx.x)); }
     ninfer::pdl::arch_enter();
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
     __shared__ __align__(16) std::uint32_t table[kTable];
     if constexpr (D::kTableWords > 0) {
         const std::uint32_t* src = D::table();
-        for (int i = threadIdx.x; i < D::kTableWords; i += kVecWarps * 32) { table[i] = src[i]; }
+        for (int i = threadIdx.x; i < D::kTableWords; i += Warps * 32) { table[i] = src[i]; }
         __syncthreads();
     }
-    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide>(p, blockIdx.x, gridDim.x, table);
+    vec_rows<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps>(p, blockIdx.x, gridDim.x,
+                                                                    table);
 }
 
 // Up to kMaxVecJobs products of one K (KS, or the runtime K when KS is 0) in one launch: blocks
@@ -1184,23 +1184,23 @@ __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
 }
 
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
-          class D = Decoder<type>, bool Wide = false>
+          class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps>
 void launch(const VecArgs& args, cudaStream_t stream) {
     static const int resident = [] {
         int blocks = 0;
         check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide>, kVecWarps * 32,
-                  0),
+                  &blocks, kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps>,
+                  Warps * 32, 0),
               "vector occupancy");
         return std::max(blocks, 1);
     }();
-    const int per_block = kVecWarps * (Fused ? 1 : Rows);
+    const int per_block = Warps * (Fused ? 1 : Rows);
     const int groups    = (args.rows + per_block - 1) / per_block;
     const int blocks    = std::min(groups, resident * device_facts().sm_count);
     VecArgs a           = args;
     a.prefetch          = prefetch_dependent(stream);
-    ninfer::pdl::launch_arch(blocks, kVecWarps * 32, 0, stream,
-                             kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide>, a);
+    ninfer::pdl::launch_arch(blocks, Warps * 32, 0, stream,
+                             kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps>, a);
     check(cudaGetLastError(), "vector product launch");
 }
 
@@ -1262,6 +1262,20 @@ void launch_k(const VecArgs& args, cudaStream_t stream) {
                 break;
             }
             break;
+        }
+    }
+    // The format schedule covers single, unfused products of up to eight columns only.
+    if constexpr (type == GGML_TYPE_Q8_0 && !Fused && !Wide) {
+        if (device_facts().cc < 900) {
+            const auto schedule = device_route_schedule("gguf_vector/q8_0", T);
+            if (schedule == "w1") {
+                return launch<type, T, false, 0, Cooperative, 2, D, false, 1>(args, stream);
+            }
+            if (schedule == "aligned_w1" &&
+                (reinterpret_cast<std::uintptr_t>(args.weight) & 1) == 0 &&
+                (args.row_bytes & 1) == 0) {
+                return launch<type, T, false, 0, Cooperative, 2, AlignedQ8, false, 1>(args, stream);
+            }
         }
     }
     if constexpr (kVecStaticK<type>) {

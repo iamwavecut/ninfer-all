@@ -154,6 +154,12 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case ninfer::KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case ninfer::KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     }
     return "unknown";
 }
@@ -591,6 +597,43 @@ void OperationalLog::http_failure(std::string_view endpoint, const RequestFailur
     write({.severity = failure_severity(failure.classification), .message = out.str()});
 }
 
+namespace {
+
+std::string device_memory_line(const ninfer::DeviceMemorySummary& stage) {
+    std::string line = "device " + std::to_string(stage.device) + " | weights " +
+                       product::format_pretty_bytes(stage.weights.capacity_bytes) + " | state " +
+                       product::format_pretty_bytes(stage.sequence.capacity_bytes) +
+                       " | workspace " +
+                       product::format_pretty_bytes(stage.workspace.capacity_bytes);
+    if (stage.expert_cache_bytes != 0) {
+        line += " | expert cache " + product::format_pretty_bytes(stage.expert_cache_bytes);
+    }
+    return line;
+}
+
+} // namespace
+
+void OperationalLog::memory_plan(const GenerationService& service, double seconds) const {
+    const ninfer::MemorySummary memory = service.memory_summary();
+    const ninfer::LoadSummary load     = service.load_summary();
+    logger_->info("memory plan | {} | {} | the weights were left zero, not read",
+                  product::format_pretty_text(load.model_name),
+                  product::format_pretty_duration(seconds));
+    // Several devices have their lines in engine_capacity.
+    if (memory.devices.empty()) {
+        logger_->info("{}", device_memory_line({.device             = memory.device,
+                                                .weights            = memory.weights,
+                                                .sequence           = memory.sequence,
+                                                .workspace          = memory.workspace,
+                                                .expert_cache_bytes = memory.expert_cache_bytes}));
+    }
+    if (load.pinned_weight_bytes != 0) {
+        logger_->info("host | {} of pinned weights",
+                      product::format_pretty_bytes(load.pinned_weight_bytes));
+    }
+    engine_capacity(service);
+}
+
 void OperationalLog::engine_capacity(const GenerationService& service) const {
     const ninfer::MemorySummary memory            = service.memory_summary();
     const ninfer::EngineOptions& engine           = service.engine_options();
@@ -605,14 +648,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                   product::format_pretty_bytes(memory.runtime_reservation_bytes),
                   product::format_pretty_bytes(memory.available_after_startup_bytes));
     for (const ninfer::DeviceMemorySummary& stage : memory.devices) {
-        logger_->info("device {} | weights {} | state {} | workspace {}{}", stage.device,
-                      product::format_pretty_bytes(stage.weights.capacity_bytes),
-                      product::format_pretty_bytes(stage.sequence.capacity_bytes),
-                      product::format_pretty_bytes(stage.workspace.capacity_bytes),
-                      stage.expert_cache_bytes == 0
-                          ? std::string()
-                          : " | expert cache " +
-                                product::format_pretty_bytes(stage.expert_cache_bytes));
+        logger_->info("{}", device_memory_line(stage));
     }
     if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
         logger_->info("embedding | pinned host memory, read in place");

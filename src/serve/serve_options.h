@@ -137,6 +137,8 @@ struct ServeOptions {
     bool vision_embedding_cache                 = true;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
+    // --memory-plan: report what the start would take and exit (EngineOptions::memory_plan).
+    bool memory_plan = false;
     bool lm_head_q4         = false;
     bool lm_head_q6         = false;
     bool embedding_q4       = false;

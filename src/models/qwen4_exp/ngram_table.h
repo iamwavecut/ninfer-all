@@ -52,6 +52,8 @@ struct NgramReadOptions {
     // A batch's rows that the files serve are read once each however often the batch addresses
     // them (repeated n-grams, image positions); the others get copies.
     bool dedupe = true;
+    // Ram and RamHot take their memory and leave its rows zero (EngineOptions::memory_plan).
+    bool zero_rows = false;
 };
 
 class NgramTableReader {

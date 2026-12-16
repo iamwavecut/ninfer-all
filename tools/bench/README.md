@@ -4,6 +4,12 @@ Maintainer orchestration for the public `ninfer_bench` throughput tool, serving 
 runners, and the external Serve TTFT client. Correctness is owned by the affected suites under
 [`tests/`](https://iamwavecut.github.io/ninfer-all/tests/).
 
+Use `compare_contexts.py` for the [single-GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+From a checkout with the source revision, run `python3.11 tools/bench/compare_contexts.py`
+against a server on port 18431. Use `--url` for another address. Each JSON line records a request,
+including the server timings and hashes of the input IDs and output text. Exclude `rep=0` for both
+lengths. The client rejects duplicate 32-token spans and any prefix cache hit.
+
 ## Interleaved A/B between two builds
 
 `run_interleaved_ab.py` compares two executables by alternating them **inside** each repetition.
@@ -214,7 +220,8 @@ Qwen3.6-35B-A3B DFlash K=7 and `dflash2_7` for Qwen3.8-27B DFlash2 K=7, with com
 in the selected artifact. `--sampling greedy` selects exact argmax; the default is stochastic.
 Run commands with a selected Python 3.11 interpreter.
 Both serving runners accept every `ninfer-serve --kv-dtype` value (`bf16`, `int8`, `fp8`, `rk8v4`,
-`rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `nvfp4`, `k8v4`; default `int8`). Specify it explicitly when
+`rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `nvfp4`, `k8v4`, `bf16p`, `sk4v4`, `sk4v2`, `sk2v2`; default
+`int8`). Specify it explicitly when
 recording a run; the launcher profiles choose `rk4v4` or `int8`. The runner verifies the loaded KV representation and records the selection in
 its results. A serial run cannot resume records collected with a different KV dtype.
 

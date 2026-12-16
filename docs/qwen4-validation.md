@@ -4,6 +4,66 @@ Check release artifacts and compare them with synthetic checkpoints.
 
 [Return to Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)
 
+## N-gram table quality
+
+**Use BF16 for Qwen4.** The [GeForce charts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks)
+include IQ4_NL for speed tests. GSQ-RCO used BF16 during quantization, and its authors
+[advise against 4-bit tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables).
+[Load BF16 into RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if you can spare 38.15 GiB.
+Otherwise, keep the same BF16 file on disk.
+
+We scored the same UD-IQ4_XS and GSQ-RCO IQ2_S artifacts used for the speed tests.
+One RTX 5090 (32 GB, 575 W, driver 620.73.04) ran the
+[Linux CUDA 13.4 release](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-15.2) on 16 December 2026.
+Both tables used file residency. All experts stayed on the GPU. Each pair changed only the table format.
+
+Lower perplexity is better. A positive change means IQ4_NL had higher perplexity.
+Each run scored the same 261,161 targets in 124 windows from the four-stream
+[quick corpus](https://iamwavecut.github.io/ninfer-all/docs/perplexity.html#run-the-fixed-corpus).
+The total uses mean negative log likelihood over all targets.
+
+**UD-IQ4_XS**
+
+| Stream | BF16 | IQ4_NL | Change vs BF16 |
+|---|---:|---:|---:|
+| WikiText | 6.563702 | 6.551992 | -0.178% |
+| PG-19 | 7.837293 | 7.829055 | -0.105% |
+| Chinese Wikipedia | 5.741331 | 5.743667 | +0.041% |
+| NInfer C++ and CUDA | 1.656863 | 1.656801 | -0.004% |
+| All tokens | 4.713055 | 4.710146 | -0.062% |
+
+**GSQ-RCO IQ2_S**
+
+| Stream | BF16 | IQ4_NL | Change vs BF16 |
+|---|---:|---:|---:|
+| WikiText | 6.779203 | 6.780154 | +0.014% |
+| PG-19 | 7.924685 | 7.928313 | +0.046% |
+| Chinese Wikipedia | 5.828561 | 5.835747 | +0.123% |
+| NInfer C++ and CUDA | 1.684393 | 1.684999 | +0.036% |
+| All tokens | 4.802183 | 4.804816 | +0.055% |
+
+On GSQ-RCO IQ2_S, BF16 scored lower on all four streams and in 63 of 124 windows.
+On UD-IQ4_XS, IQ4_NL scored lower on three streams and in 67 windows. The direction reversed
+on Chinese Wikipedia. The largest change on any stream was −0.178% on WikiText with UD-IQ4_XS.
+
+These streams measure next-token prediction. They cannot establish how often generated code passes
+tests or whether a long conversation stays on track. The evaluator runs the main model without drafts.
+
+<details>
+<summary>Reproduce the four scores</summary>
+
+Set `WEIGHTS` to each [artifact](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) in turn.
+Run the command once per [table](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b).
+Set `TABLE` to its path and `OUT` to a separate empty directory for each run.
+
+```bash
+ninfer-perplexity "$WEIGHTS" --ngram-table "$TABLE" --ngram-residency disk \
+  --kv-dtype int8 --corpus eval/corpora/perplexity-1m/manifest.json \
+  --quick --context 4096 --stride 2048 --output "$OUT"
+```
+
+</details>
+
 ## Checks on the release
 
 Image observations below give the meaning of the Chinese responses in English.
@@ -40,6 +100,10 @@ other than BF16 and INT8 (the [synthetic checks](#checks-on-a-synthetic-checkpoi
 speed with disk experts and on cards other than the RTX A6000 and the RTX 3090.
 
 ### The GSQ-RCO builds
+
+For the current [IQ2_S draft settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings) and
+[table quality](#n-gram-table-quality) with INT8 KV, use the matched tests.
+The release checks below used Q8_0 and different prompts.
 
 Release 2026-12-06.2 (its CUDA 13.4 package), the Q8_0 table, every expert on the GPU, 2026-12-06,
 one run per cell. The quality checks ran on an RTX 3090 that its host capped at 310 W of its 350 W
@@ -208,6 +272,59 @@ RadixArk's DFlash2 and writes other texts, so the rows with drafts compare the f
 weights; the agent prompt lost the most, 278.5 against 438.3 tok/s with automatic drafts, greedy. With
 the GGUF's own MTP block the same artifact decoded at 326.9 (greedy) and 325.5 tok/s (sampled) with
 automatic drafts, against 337.1 and 332.3 with the tuned head.
+
+### GSQ-RCO Q4_K_S
+
+The largest GSQ-RCO build that is converted: 4.50 bits per weight, IQ4_XS and Q4_K in most expert
+banks, every covered attention and Gated DeltaNet projection Q8_0. It names the BF16 table and carries
+the MTP head and the DFlash2 drafter of [GSQ-RCO Q3_K](#gsq-rco-q3_k). ISTA-DASLab's scores for the GGUF (effort `xhigh`,
+the BF16 table, the standard errors as above): AIME25 95.67, GPQA-Diamond 87.54, LiveCodeBench v6 71.81
+and DeepSWE 1.1 64.6, an average of 79.91 against Q3_K's 79.26 and the original's 79.44. No quality
+benchmark was run in NInfer.
+
+Measured on one RTX 5090 D (32 GB, 575 W, its default limit; driver 595.91.07, Core Ultra 7 270K Plus,
+PCIe 5.0 x16, CUDA 13.4), every expert on the GPU, 2026-12-16. The weights take 19.0 GiB on the GPU,
+19.6 with the MTP block and 19.7 with the DFlash2 drafter.
+
+| Check | Result |
+|---|---|
+| The GGUF's rows in the artifact | byte for byte, the 40 layers and the output head |
+| Perplexity, the first 40,000 bytes of `wikitext/00.txt` (9,234 targets, context 4,096, stride 2,048, BF16 KV) | 6.545851 with the BF16 table, 6.548888 with IQ4_NL (UD-IQ4_XS with IQ4_NL: 6.518003) |
+| INT8 KV, the IQ4_NL table, experts on the GPU, in host memory, on disk | 6.557211 in all three, and the same 256 greedy tokens |
+| Chat at effort `low`, a train from 9:40 to 13:05 | "The trip lasts 3 hours and 25 minutes." |
+| Vision, `examples/cli/messages/image_chart.json`, with thinking and without | NIFER VISION 731 / 3 / left |
+| A 24 GB card's memory: 24,050 MiB of this card free, a context of 16,384 | starts with 1.85 GiB left without drafts, 1.06 GiB with automatic drafts, 1,020 MiB with DFlash2, 502 MiB with automatic drafts and the Vision tower |
+
+`ninfer-serve` with the 17 prompts of [QUASAR IQ2_S](#quasar-iq2_s), the IQ4_NL table in RAM, next
+to UD-IQ4_XS, a build of nearly the same size (20.15 GiB): harmonic mean, tok/s, with the tokens a
+round; greedy:
+
+| Artifact, drafts | All | Code | Script edit | Prose | Russian | Reasoning | Long prompts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GSQ-RCO Q4_K_S, no drafts | 371.2 | 374.9 | 360.4 | 374.6 | 375.2 | 377.1 | 348.1 |
+| GSQ-RCO Q4_K_S, automatic (MTP and context lookup) | 620.5 (2.74) | 664.1 (3.24) | 1530.8 (24.94) | 527.8 (2.04) | 562.1 (2.18) | 712.7 (3.33) | 490.7 (2.17) |
+| GSQ-RCO Q4_K_S, MTP, 3 drafts, floor 0.5 | 605.9 (2.68) | 687.2 (3.13) | 773.8 (3.95) | 527.8 (2.22) | 572.5 (2.37) | 682.9 (3.03) | 499.0 (2.26) |
+| GSQ-RCO Q4_K_S, DFlash2, 6 drafts, floor 0.6 | 590.6 (2.73) | 759.8 (3.75) | 801.8 (4.43) | 487.1 (2.08) | 422.7 (1.73) | 820.9 (3.97) | 439.1 (2.04) |
+| UD-IQ4_XS, no drafts | 396.1 | 400.1 | 384.5 | 399.3 | 400.0 | 402.6 | 371.7 |
+| UD-IQ4_XS, automatic (MTP and context lookup) | 643.5 (2.95) | 710.5 (3.64) | 1618.8 (26.60) | 536.9 (2.15) | 550.0 (2.17) | 741.1 (3.65) | 534.0 (2.46) |
+| UD-IQ4_XS, MTP, 3 drafts, floor 0.5 | 608.1 (2.74) | 699.2 (3.23) | 782.7 (3.99) | 512.8 (2.20) | 534.0 (2.21) | 714.1 (3.19) | 520.7 (2.51) |
+
+Sampled at temperature 1, top-p 0.95 and top-k 20:
+
+| Artifact, drafts | All | Code | Script edit | Prose | Russian | Reasoning | Long prompts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GSQ-RCO Q4_K_S, no drafts | 369.0 | 372.3 | 358.3 | 372.5 | 373.0 | 373.8 | 348.2 |
+| GSQ-RCO Q4_K_S, automatic (MTP and context lookup) | 599.2 (2.64) | 645.3 (3.18) | 1520.7 (24.94) | 511.0 (2.00) | 527.6 (2.02) | 674.1 (3.21) | 496.6 (2.06) |
+| GSQ-RCO Q4_K_S, MTP, 3 drafts, floor 0.5 | 575.0 (2.57) | 646.8 (3.03) | 767.8 (3.95) | 507.5 (2.15) | 520.4 (2.15) | 652.2 (2.95) | 472.1 (2.15) |
+| GSQ-RCO Q4_K_S, DFlash2, 6 drafts, floor 0.6 | 557.7 (2.61) | 699.0 (3.51) | 776.8 (4.38) | 469.4 (2.02) | 400.3 (1.64) | 760.4 (3.79) | 416.1 (1.90) |
+| UD-IQ4_XS, no drafts | 393.8 | 396.4 | 381.8 | 396.8 | 397.2 | 401.3 | 370.2 |
+| UD-IQ4_XS, automatic (MTP and context lookup) | 614.0 (2.75) | 629.7 (3.01) | 1597.5 (26.60) | 525.5 (2.12) | 480.7 (1.75) | 725.6 (3.52) | 550.5 (2.58) |
+| UD-IQ4_XS, MTP, 3 drafts, floor 0.5 | 575.4 (2.58) | 608.1 (2.83) | 774.1 (3.99) | 493.8 (2.14) | 475.1 (1.96) | 685.1 (3.00) | 539.1 (2.55) |
+
+Without drafts Q4_K_S decodes 6% slower than UD-IQ4_XS, with automatic drafts 4% slower greedy and 2% sampled.
+Every run with drafts wrote the text of the same run without them. UD-IQ4_XS drafts with Qwen's MTP
+block of 2026-12-07 and writes other texts, so the rows with drafts compare the files. The document prompts
+(3,531 and 24,525 tokens) were read at 16,473 and 18,880 tok/s, UD-IQ4_XS's at 16,516 and 18,823.
 
 ### QUASAR IQ2_S
 
@@ -563,8 +680,8 @@ Not checked: the refusal rate and the KL divergence that the checkpoint's card r
 borderline prompts with thinking off were answered where the stock UD-IQ4_XS refused all four,
 which shows that the edit survives the Q8 rounding of its seven matrices and measures no rate);
 perplexity or token agreement against the checkpoint in another engine; video; the BF16 conversion
-on several GPUs and on a 24 GB card, and the Vision tower on a 24 GB card; other ModelOpt NVFP4
-checkpoints of the model
+on several GPUs and on a 24 GB card, and the Vision tower on a 24 GB card; the unedited
+checkpoint
 ([Integral-Inference/Qwen4-35B-A3B-NVFP4](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4),
 which this one edits, has the same layout); these checks on cards other than these two.
 
@@ -573,6 +690,40 @@ HC8 ran later on an RTX 4090 and an RTX 3090 (24 GB) with every expert on the GP
 left free, and 20.6 GiB with the MTP block, with 984 MiB left free on the RTX 3090.
 [Weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead) has its speeds there, in pipeline stages and under tensor
 parallelism.
+
+### NVIDIA's NVFP4
+
+[nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) (revision `8e5a3e90`)
+is NVIDIA's ModelOpt quantization of the release: its routed experts are NVFP4, its n-gram table FP8, the rest BF16. The
+[recipes](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-a-modelopt-nvfp4-checkpoint) of the checkpoint above convert it unchanged, here against the stock BF16 table
+and with two replacements ([published](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-NInfer-all)): fussraider's tuned MTP head in place of the
+checkpoint's block, which is Qwen's first one, and OceanZ's DFlash2 drafter. One RTX 5090 D (32 GB, 575 W, its default limit;
+driver 595.91.07, Core Ultra 7 270K Plus, PCIe 5.0 x16, CUDA 13.4, 2026-12-16), every expert on the GPU:
+
+| Perplexity of `wikitext/00.txt` | BF16 matrices | HC8 | UD-IQ4_XS | GSQ-RCO Q4_K_S |
+|---|---:|---:|---:|---:|
+| 65,304 targets, INT8 KV, IQ4_NL table | 6.629401 | 6.637881 (+0.13%) | 6.551992 | not run |
+| 9,234 targets, BF16 KV, BF16 table | 6.613840 | 6.655980 (+0.64%) | not run | 6.545851 |
+
+With INT8 KV over the 9,234 targets the BF16 file scored 6.623398 with device, host and disk experts. Both files answered the
+train question of the table above, read the Vision chart and ran with the loop adapter.
+
+Decode speed over 17 prompts answered with 400-512 tokens (code, a script edit, prose in three languages, reasoning, an agent task,
+documents of 3,531 and 24,525 tokens), one request, BF16 KV, a context of 49,152, the IQ4_NL table in RAM, harmonic mean, tok/s,
+greedy / sampled (temperature 1, top-p 0.95, top-k 20):
+
+| Drafts | BF16 matrices | HC8 | UD-IQ4_XS | GSQ-RCO Q4_K_S |
+|---|---:|---:|---:|---:|
+| none | 403.6 / 400.9 | 445.8 / 439.7 | 396.1 / 393.8 | 371.2 / 369.0 |
+| automatic | 670.3 / 645.0 | 709.9 / 678.9 | 643.5 / 614.0 | 620.5 / 599.2 |
+| MTP, 3 drafts, floor 0.5 | 653.5 / 616.3 | 689.3 / 653.2 | 608.1 / 575.4 | 605.9 / 575.0 |
+| DFlash2, 6 drafts, floor 0.6 | 642.8 / 624.0 | 681.8 / 647.4 | — | 590.6 / 557.7 |
+
+The MTP block decides most of the drafted speed. With automatic drafts and the BF16 matrices the checkpoint's own block decoded at
+605.4 / 589.9 tok/s, Qwen's block of 2026-12-07 at 669.9 / 651.0 and fussraider's head at 670.3 / 645.0; with three drafts they decoded at
+573.1 / 550.6, 644.5 / 606.2 and 653.5 / 616.3. With 24,050 MiB left free on the card and a context of 16,384 the BF16 file
+started with 1.06 GiB free without drafts, 446 MiB with automatic drafts and 280 MiB with the Vision tower as well; no 24 GB card ran it.
+Not checked: the scores of NVIDIA's card, several GPUs, video.
 
 ## Checks on a synthetic checkpoint
 

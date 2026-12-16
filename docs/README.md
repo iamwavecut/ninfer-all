@@ -8,7 +8,8 @@ Run a model on an NVIDIA GPU. Use the same `.ninfer` artifact for a single comma
 2. Install a [Linux package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-linux.html) or a [Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html), or [run with Docker](https://iamwavecut.github.io/ninfer-all/docs/docker.html).
 3. [Download the weights](https://iamwavecut.github.io/ninfer-all/docs/models.html) and [select a launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html).
 4. [Send a chat request](https://iamwavecut.github.io/ninfer-all/#quick-start) or [run a prompt in the terminal](https://iamwavecut.github.io/ninfer-all/docs/cli.html).
-5. If the request fails, [check the symptoms](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html).
+5. [Compare eight GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), [choose a Qwen drafter on GeForce](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), [compare Qwen4 table quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality) or [find a model benchmark](https://iamwavecut.github.io/ninfer-all/docs/performance.html).
+6. If the request fails, [check the symptoms](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html).
 
 | Task | Guide |
 |---|---|

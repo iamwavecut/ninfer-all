@@ -755,7 +755,8 @@ private:
 
 bool NgramTableReader::warm(std::uint64_t reserve_bytes) {
 #ifdef __linux__
-    if (warmer_ || options_.residency == NgramResidency::Ram || options_.io != NgramIo::Buffered ||
+    if (warmer_ || options_.zero_rows || options_.residency == NgramResidency::Ram ||
+        options_.io != NgramIo::Buffered ||
         !Warmer::fits(layout_.rows * layout_.row_bytes, reserve_bytes)) {
         return false;
     }
@@ -871,6 +872,7 @@ void NgramTableReader::read(std::uint64_t offset, std::uint8_t* destination,
 
 void NgramTableReader::load(std::uint64_t first, std::uint64_t count,
                             std::uint8_t* destination) const {
+    if (options_.zero_rows) { return; }
     const std::uint64_t rb    = layout_.row_bytes;
     const std::uint64_t piece = std::max<std::uint64_t>(1, kLoadChunk / rb);
     pool_->run(static_cast<std::size_t>((count + piece - 1) / piece), [&](std::size_t i) {
@@ -942,6 +944,10 @@ void NgramTableReader::load_hot() {
     if (running == 0) { return; }
     require_host_memory(running * rb);
     resident_ = std::make_unique<Memory>(running * rb);
+    if (options_.zero_rows) {
+        if (options_.lock) { resident_->lock(); }
+        return;
+    }
     // The hot rows in row order, which is their order in RAM.
     std::vector<std::uint32_t> by_slot;
     by_slot.reserve(static_cast<std::size_t>(running));

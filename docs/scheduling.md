@@ -17,6 +17,21 @@ over each sampled token to keep its KV current. Drafting resumes when the batch 
 A request joins that batch only after its staged prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
 
+The default is one request at a time (`--max-concurrency 1`), the fastest setting for a single client.
+More lanes take prompt steps and a workspace sized for several requests, and bring nothing to a burst
+of requests that do not share a prefix. Qwen4-35B-A3B UD-IQ4_XS with MTP on an RTX 5090 D (575 W, CUDA
+13.4, the table in RAM), prompt and decode tok/s of one client and the seconds until every request of
+a burst (9,189 prompt tokens each) has its answer:
+
+| `--max-concurrency` | Prompt, 7,859 / 23,474 tokens | Decode, three prompts | Burst of 1 | 2 | 4 | 8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 17,620 / 18,020 | 455, 693, 579 | 0.64 | 0.69 | 1.39 | 2.68 |
+| 2 | 16,476 / 16,350 | 451, 639, 490 | 0.76 | 0.76 | 1.49 | 2.80 |
+| 4 | 16,703 / 16,405 | 448, 638, 559 | 0.71 | 0.79 | 1.45 | 2.69 |
+| 8 | 16,701 / 16,416 | 432, 641, 554 | 0.74 | 0.74 | 1.40 | 2.75 |
+
+Raise it when short answers must not wait behind a long one, or when many clients decode at once.
+
 On Qwen3.5-core models (including Qwen3.6 and Qwen3.8-27B), concurrent prefill is on by default.
 Waiting requests can enter free lanes while other prompts prefill. This can change the order of
 first tokens and when requests leave the queue. Use `--no-concurrent-prefill` to delay admission
