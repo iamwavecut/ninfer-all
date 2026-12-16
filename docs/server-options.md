@@ -196,7 +196,7 @@ CUDA device index.
 
 `--devices A,B,...` · **Default** none
 
-One pipeline stage per listed CUDA device (2 to 8; the cards may differ where the build runs on each; see [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)); on the Qwen3.5 family MTP, DFlash, DFlash2 and resident or CPU Vision run across the stages (the Vision tower stays on the first device; `--vision-residency overlay` is refused); overrides `--device`.
+One pipeline stage per listed CUDA device (2 to 8; the cards may differ where the build runs on each; see [pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)); on the Qwen3.5 family MTP, DFlash, DFlash2 and resident or CPU Vision run across the stages (the Vision tower stays on the first device; `--vision-residency overlay` is refused). Prompts longer than one `--prefill-chunk` [overlap the stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks); decode runs them in sequence. Overrides `--device`.
 
 #### `--copies`
 

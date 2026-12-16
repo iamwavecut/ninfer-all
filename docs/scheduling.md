@@ -26,7 +26,9 @@ Flash-Next have a separate scheduler that fills free slots regardless of this sw
 Whenever admission is open, every waiting request a free lane can take is admitted at
 once. Each prefill unit advances one chunk of the staged lane with the shortest remaining prompt,
 so a short or prefix-cached request is not held behind a long prompt for its whole prefill; a lane
-passed over eight times runs next, so a long prompt is not starved. On a Qwen3.5-core model, when
+passed over eight times runs next, so a long prompt is not starved. Over
+[pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks)
+a unit may run several chunks at once, one on each device. On a Qwen3.5-core model, when
 that chunk is the last of a text prompt, the last chunks of other staged lanes ride along in the
 same pass, up to `--prefill-chunk` tokens together: one pass over the model instead of one per
 request; a request under a grammar samples its row with its own first mask. A last chunk

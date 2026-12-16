@@ -1130,6 +1130,9 @@ struct Qwen4ExpCore::Request {
     // The prompt tokens and the prompt time the stats hold so far (count_prefill).
     std::uint32_t prefill_counted = 0;
     Clock::time_point prefill_counted_at;
+    // With observed progress, the prompt chunks under way: each one's mark on the head stream
+    // (Executor::mark_prompt) and the prompt tokens in once it is done.
+    std::deque<std::pair<std::uint64_t, std::uint32_t>> chunks_under_way;
     SpeculativeStats speculative; // MTP rounds, an Engine with drafts only
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
     runtime::DraftYield draft_yield;       // in rounds of several block-drafted requests
@@ -2996,8 +2999,15 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media = slot.media;
         }
         if (r.observation.prompt_progress) {
-            CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
-            observe_prompt(r);
+            r.chunks_under_way.push_back({executor.mark_prompt(), r.prefilled});
+            // Waiting for every chunk as it is queued would keep pipeline stages from overlapping.
+            const std::size_t ahead = r.prefilled < prompt_n ? executor.pipeline_stages() - 1 : 0;
+            while (r.chunks_under_way.size() > ahead) {
+                const auto [mark, tokens] = r.chunks_under_way.front();
+                r.chunks_under_way.pop_front();
+                executor.wait_prompt_mark(mark);
+                observe_prompt(r, tokens);
+            }
         }
         if (r.prefilled < prompt_n) { return; }
         if (r.branches) { return; } // the next steps run the branches
@@ -3241,14 +3251,14 @@ struct Qwen4ExpCore::Impl {
         finish_prompt(request);
     }
 
-    // Publishes how much of the prompt is in to a request that observes its progress.
-    void observe_prompt(Request& r) {
+    // Publishes that `tokens` of the prompt are in to a request that observes its progress.
+    void observe_prompt(Request& r, std::uint32_t tokens) {
         {
             std::lock_guard lock(r.mutex);
             r.stream_progress = PromptProgress{
                 .total_prompt_tokens     = static_cast<std::uint32_t>(r.prompt_tokens.size()),
                 .reused_prompt_tokens    = r.reused,
-                .processed_prompt_tokens = r.prefilled,
+                .processed_prompt_tokens = tokens,
                 .elapsed_ns              = elapsed_ns(r.admitted, Clock::now())};
         }
         r.cv.notify_all();
@@ -3309,7 +3319,10 @@ struct Qwen4ExpCore::Impl {
                         PrefixReusePath::SharedStablePrefix);
         }
         // The pass waited for its copies, so the prompt is in.
-        if (r.observation.prompt_progress) { observe_prompt(r); }
+        if (r.observation.prompt_progress) {
+            r.chunks_under_way.clear();
+            observe_prompt(r, r.prefilled);
+        }
         const std::vector<TokenId>& last = (*r.branches)[lengths.size() - 1].tokens;
         slot.fed.insert(slot.fed.end(), last.begin(), last.end());
         read_branches(request, lengths);
