@@ -87,7 +87,8 @@ its model configuration and weight representations;
 `--kv-dtype` independently selects runtime KV storage, BF16 by default. Nine formats — `bf16`,
 `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `k8v4`, `nvfp4` — are accepted on every
 build target, and the tenth, `bf16p`, from sm_75 on: the Blackwell-only `mma.sync...kind::f8f6f4` restriction applies to FP8/NVFP4
-*weights and activations*, not to KV storage. Measured size, decode speed and perplexity of seven of
+*weights and activations*, not to KV storage. The three [sealed formats](#sealed-kv), `sk4v4`, `sk4v2`
+and `sk2v2`, run on every target too. Measured size, decode speed and perplexity of seven of
 them on an RTX 3090 are in [performance](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#kv-formats-on-qwen38-27b) and the
 [configuration calculator](https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html).
 
@@ -187,6 +188,30 @@ work, which the plan repeats. A start from storage also waits for the weights, a
 Every model that `ninfer-serve` loads takes the option, also through `--config`. The router
 (`--models-dir`) and `--copies` refuse it: plan each model or copy by itself. `ninfer`, `ninfer-perplexity`
 and Dexter-1 do not have it.
+
+### Sealed KV
+
+`--kv-dtype sk4v4`, `sk4v2` and `sk2v2` code the KV cache a page of 64 tokens at a time, four or two
+bits a key and a value. The method is SealKV's ([arXiv 2612.02036](https://arxiv.org/abs/2612.02036)):
+each block of 16 rows gives up its mean, and the rest goes into a trellis code, whose steps are
+closer together than those of a plain 4-bit or 2-bit grid. A request's first page and its last 64 to 127 tokens
+before the current one stay INT8, so what the model reads most loses least.
+
+| Format | Bits a key / value | Bytes a token and KV head (D = 256) | Against `rk4v4` |
+|---|---|---:|---:|
+| `sk4v4` | 4 / 4 | 278 | -1% |
+| `sk4v2` | 4 / 2 | 214 | -24% |
+| `sk2v2` | 2 / 2 | 150 | -46% |
+
+Each sequence state also holds its INT8 rows: 129 KiB a layer and KV head, 8.3 MiB in all on
+Qwen3.8-27B (16 layers of 4 KV heads).
+
+Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the three formats, with one
+or many requests, speculation, the context cache, the KV host tier, pipeline stages and tensor
+parallelism by heads. An MTP block or drafter beside them keeps its own cache in `rk4v4`. Gemma 4,
+DeepSeek-V4.1 and Hy4-Flash refuse them, and so do `--kv-resident` with a number, `--graft` and
+`--tensor-attention positions`. The layout and the kernels are in
+[Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html).
 
 ### KV host tier
 

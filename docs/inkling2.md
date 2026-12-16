@@ -252,8 +252,8 @@ tokenization, the chat template, output parsing and the serving protocols.
 Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `--draft-confidence`,
 rotation scaling (the attention has no rotation), video, pipeline stages, and of
 the context cache the shared paged KV pool; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
-`--kv-dtype` formats, MXFP8 (the default), `int8`, `rk8v4`, `rk4v4` and F16 (`bf16` or `fp16`) are
-built ([KV cache](#kv-cache)); `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`, `rk2v4-e8` and `bf16p` are not,
+`--kv-dtype` formats, MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, F16 (`bf16` or `fp16`) and the
+[sealed](#sealed-pages) `sk4v4`, `sk4v2` and `sk2v2` are built ([KV cache](#kv-cache)); `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`, `rk2v4-e8` and `bf16p` are not,
 for the reasons [Flint's KV cache](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) lists. DSpark drafts for one request at a
 time; with several requests decoding, each decodes a token a step.
 
@@ -439,6 +439,15 @@ so each format is compared with the F16 run of the same build. Speed: one server
 tok/s in all five. On this text `rk8v4` raised the NLL less than MXFP8 in a smaller cache, and
 `int8` no more than MXFP8 in the same 16.5 KiB; MXFP8 stays the default because the release
 trained with it.
+
+### Sealed pages
+
+`--kv-dtype sk4v4`, `sk4v2` and `sk2v2` store the full-attention visits in trellis-coded pages of 64
+tokens ([Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)), with a
+request's first page and its last 64 to 127 tokens before the current one in INT8. The keys enter
+the trellis rotated, and the attention turns its queries and its result to match; the relative
+position bias is added to each key's score as in the other formats. A token's K and V take 8.9, 6.9
+and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 
 ### Shared KV page pool
 
