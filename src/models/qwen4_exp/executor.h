@@ -379,6 +379,8 @@ public:
     // Whether the sequences' device memory holds experts until they reach it (grow_expert_cache),
     // so that a sequence reset while it is idle gives its own to the others.
     [[nodiscard]] bool context_grows() const noexcept;
+    // Whether a device lacked the room for the explicit expert_cache_bytes.
+    [[nodiscard]] bool expert_cache_cut() const noexcept;
     // The device bytes those buffers take, by device rank (none with host_snapshots).
     [[nodiscard]] std::vector<std::uint64_t> snapshot_bytes() const;
     // The device memory each rank's planes and workspace would take beyond the present, with prompt

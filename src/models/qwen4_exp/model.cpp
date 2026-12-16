@@ -7,6 +7,7 @@
 #include "core/qtype.h"
 #include "core/tensor_split.h"
 #include "models/expert_parallel.h"
+#include "models/expert_pinning.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
@@ -1447,68 +1448,101 @@ const char* family_name(const TextConfig& config) noexcept {
     return config.hidden_size == 2048 ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
 }
 
-// Host GGUF experts (Residency::PinnedOrFiles): when the pinned block holds every one, they stay
-// host experts and their file places go. Otherwise every MoE block serves its experts as disk
-// experts do, through the device expert cache, each copied from its pinned bytes where the block
-// holds it (ExpertLocation::pinned) and read from the files where it does not; the residency
-// becomes Disk.
-void settle_host_experts(TextWeights& weights, std::optional<MtpWeights>& mtp,
-                         const std::vector<BoundWeight>& bound, LoadOptions& options,
-                         const artifact::MaterializedArtifact& backing) {
+// Every MoE block of the model, the text layers' and then the MTP block's.
+std::vector<MoeWeights*> moe_blocks(TextWeights& weights, std::optional<MtpWeights>& mtp) {
     std::vector<MoeWeights*> blocks;
     for (auto& layer : weights.layers) { blocks.push_back(&layer.moe); }
     if (mtp) { blocks.push_back(&mtp->layer.moe); }
-    bool held = true;
-    std::size_t located = 0;
-    // A block with file places and bound experts is one of host GGUF experts; disk experts have
-    // no bound ones.
-    const auto settles = [](const MoeWeights& moe) {
-        return !moe.located_gate.empty() && !moe.gate.empty();
-    };
-    for (const MoeWeights* moe : blocks) {
-        if (!settles(*moe)) { continue; }
-        ++located;
-        // Located FP8 banks need the stream even when every row is pinned.
-        if (moe->located_gate.front().scale_bytes != 0) { held = false; }
-        for (const auto* ids : {&moe->gate, &moe->up, &moe->down}) {
-            for (const WeightId id : *ids) { held = held && !bound.at(id.index).view.parts.empty(); }
-        }
-    }
-    if (located == 0) { return; }
-    for (MoeWeights* moe : blocks) {
-        if (!settles(*moe)) { continue; }
-        if (!held) {
-            const std::pair<std::vector<WeightId>*, std::vector<ExpertLocation>*> projections[] = {
-                {&moe->gate, &moe->located_gate},
-                {&moe->up, &moe->located_up},
-                {&moe->down, &moe->located_down}};
-            for (const auto& [ids, places] : projections) {
-                for (std::size_t e = 0; e < ids->size(); ++e) {
-                    const auto& view = bound.at((*ids)[e].index).view;
-                    if (!view.parts.empty()) {
-                        auto& location = (*places)[e];
-                        // A pinned FP8 expert is a row range of its layer's bank.
-                        const auto weight = native_weight(view, 0.0F, /*expert_bank=*/true);
-                        location.pinned = static_cast<const std::byte*>(weight.qdata);
-                        if (location.scale_bytes) {
-                            location.pinned_scales = static_cast<const std::byte*>(weight.scales);
-                        }
-                        location.pinned_device = static_cast<const std::byte*>(
-                            backing.pinned_device_alias(location.pinned, std::size_t(location.bytes)));
-                        if (!location.pinned_device) {
-                            throw artifact::ArtifactError("pinned expert is outside the pinned block");
-                        }
-                    }
+    return blocks;
+}
+
+// A block of host GGUF or row-scaled FP8 experts, which are bound and have their file places; disk
+// experts are not bound.
+bool host_experts(const MoeWeights& moe) {
+    return !moe.located_gate.empty() && !moe.gate.empty();
+}
+
+// The file places of an expert's projections.
+std::array<ExpertLocation*, 3> expert_places(MoeWeights& moe, std::size_t expert) {
+    return {&moe.located_gate.at(expert), &moe.located_up.at(expert), &moe.located_down.at(expert)};
+}
+
+// Where each block's host experts ([block][expert]) lie in their banks: per projection a row-scaled
+// FP8 expert's scales, then the codes, so an expert whose codes the pinned block holds has its
+// scales there too. A block without host experts has none.
+std::vector<std::vector<ExpertPieces>>
+host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reader& reader,
+                   const std::vector<qwen3_5::loading::PendingWeight>& pending) {
+    std::vector<std::vector<ExpertPieces>> out(blocks.size());
+    for (std::size_t block = 0; block < blocks.size(); ++block) {
+        MoeWeights& moe = *blocks[block];
+        if (!host_experts(moe)) { continue; }
+        out[block].resize(moe.gate.size());
+        for (std::size_t expert = 0; expert < moe.gate.size(); ++expert) {
+            const std::array ids{moe.gate[expert], moe.up[expert], moe.down[expert]};
+            const auto places = expert_places(moe, expert);
+            for (std::size_t k = 0; k < ids.size(); ++k) {
+                const ExpertLocation& place = *places[k];
+                const auto& part = pending.at(ids[k].index).reference.binding.parts.front();
+                const auto& shape           = reader.geometry(part.object).shape;
+                const std::uint64_t row     = part.begin / shape[1];
+                if (place.scale_bytes != 0) {
+                    const std::uint64_t codes = shape[0] * shape[1];
+                    out[block][expert].push_back(
+                        {part.object, (codes + 255) / 256 * 256 + row * 2, place.scale_bytes});
                 }
-                ids->clear();
+                out[block][expert].push_back(
+                    {part.object, row * std::uint64_t(place.row_bytes), place.bytes});
             }
-            continue;
         }
-        moe->located_gate.clear();
-        moe->located_up.clear();
-        moe->located_down.clear();
     }
-    if (!held) { options.experts = ExpertResidency::Disk; }
+    return out;
+}
+
+// Host experts (Residency::PinnedOrFiles): when the pinned block holds every one, their file places
+// go. Otherwise each block keeps the places of all its experts with the pinned bytes of those the
+// block holds (ExpertLocation::pinned): they stay host experts, and the expert cache, its misses
+// and the slot pools read the others from the files. Row-scaled FP8 experts run through the expert
+// stream whether the block holds them or not; their residency becomes Disk.
+void settle_host_experts(const std::vector<MoeWeights*>& blocks,
+                         const std::vector<std::vector<ExpertPieces>>& pieces,
+                         LoadOptions& options, const artifact::MaterializedArtifact& backing) {
+    bool held = true, streamed = false;
+    const auto pinned = [&](const artifact::PinnedPiece& piece) {
+        return backing.pinned_bytes(piece.object, piece.begin, piece.bytes);
+    };
+    for (std::size_t block = 0; block < blocks.size(); ++block) {
+        for (std::size_t expert = 0; expert < pieces[block].size(); ++expert) {
+            auto piece = pieces[block][expert].begin();
+            for (ExpertLocation* place : expert_places(*blocks[block], expert)) {
+                if (place->scale_bytes != 0) {
+                    place->pinned_scales = pinned(*piece++);
+                    streamed             = true;
+                }
+                place->pinned = pinned(*piece++);
+                held          = held && place->pinned;
+                if (!place->pinned) { continue; }
+                place->pinned_device = static_cast<const std::byte*>(
+                    backing.pinned_device_alias(place->pinned, std::size_t(place->bytes)));
+                if (!place->pinned_device) {
+                    throw artifact::ArtifactError("pinned expert is outside the pinned block");
+                }
+            }
+        }
+    }
+    for (MoeWeights* moe : blocks) {
+        if (!host_experts(*moe)) { continue; }
+        if (held && !streamed) {
+            moe->located_gate.clear();
+            moe->located_up.clear();
+            moe->located_down.clear();
+        } else {
+            moe->gate.clear();
+            moe->up.clear();
+            moe->down.clear();
+        }
+    }
+    if (streamed) { options.experts = ExpertResidency::Disk; }
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
@@ -1875,6 +1909,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
+    const auto blocks    = moe_blocks(weights, mtp_weights);
+    const auto pieces    = host_expert_pieces(blocks, reader, pending);
+    order_pinned_experts(materialization, device, reader.artifact_id(),
+                         config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, pieces,
+                         options.expert_pinning);
     auto backing = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
@@ -1887,7 +1926,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                                  backing.pinned_block());
     }
     LoadOptions settled = options;
-    settle_host_experts(weights, mtp_weights, bound, settled, backing);
+    settle_host_experts(blocks, pieces, settled, backing);
     auto model           = std::unique_ptr<Model>(
         new Model(std::move(config), std::move(settled), std::move(weights), std::move(stages),
                   std::move(bound), std::move(resources), std::move(info), std::move(backing)));

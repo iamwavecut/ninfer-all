@@ -259,7 +259,8 @@ reads may stripe over a drive mirror or land in device memory directly
 Shared experts and router weights remain resident and keep the same gated SwiGLU mathematics.
 Dense Qwen models reject host/disk expert residency. Host planes the pinned block cannot hold
 (`Residency::PinnedOrFiles`: `--expert-host-mib`, the available memory, or on Windows and WSL2 the
-GPU's shared memory segment) keep file extents, as disk planes do.
+GPU's shared memory segment) keep file extents, as disk planes do. A routing profile
+(`--expert-profile`) chooses which experts the block holds (`models/expert_pinning.h`).
 
 A Qwen slot has aliases for gate/up codes, high bits, scales and NVFP4 divisors, followed by the
 same down planes. RowSplit Q4/Q5/Q6 use group-64 FP16 scales; Q8 uses group-32 scales. Q5/Q6 high
