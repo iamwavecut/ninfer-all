@@ -2576,13 +2576,36 @@ can take other words.
 
 Steps stay at 1,024 tokens:
 
-- for several sequences, since a wider one holds the decoding ones back for longer;
+- for several sequences, since a wider one holds the decoding ones back for longer
+  ([below](#prompt-steps-beside-decoding-requests));
 - where the sparse-attention KV [streams](qwen3-8-flash-next.md#streamed-sparse-attention-kv) from
   host memory, whose device pools the wider step shrinks: at `--max-context 262144` on the RTX 4090,
   steps of 4,096 read the same prompts at 8,276-8,344, 9,864-9,890 and 9,898-9,914 tok/s against
   8,508-8,892, 10,322-10,325 and 10,196;
 - with experts in host memory: on the RTX 3090 with 11,600 MiB of device memory, steps of 2,048 ran
   prompts 3% faster and steps of 4,096 up to 12% slower.
+
+### Prompt steps beside decoding requests
+
+`--prefill-chunk` gives several sequences a wider step. An arriving prompt then gets its first token
+sooner, and the requests that decode wait longer for each step. On an RTX 4090 (450 W) with
+`--max-concurrency 4 --max-context 32768`, INT8 KV and the automatic drafts, three requests decoded
+while six prompts of 8,257 tokens arrived one after another; then four prompts of 7,450 tokens
+arrived together at an idle server. December 16, 2026, the lowest and highest of one to four runs:
+
+| Artifact | Chunk | First token of an arriving prompt | Gap between a decoding request's events, mean | 99th percentile | Four prompts together |
+|---|---:|---:|---:|---:|---:|
+| UD-IQ4_XS, no room for a [span](qwen3-8-flash-next.md#execution) | 1,024 | 1,594-1,662 ms | 17.6-18.4 ms | 105-106 ms | 3.72-3.98 s |
+| | 2,048 | 1,380-1,430 ms | 17.1-18.4 ms | 170-172 ms | 3.33-3.38 s |
+| | 4,096 | 1,103-1,113 ms | 18.8-18.9 ms | 309-310 ms | 3.14-3.73 s |
+| [MACaQ-R 3bit](https://huggingface.co/WaveCut/Qwen4-35B-A3B-MACaQ-R-3bit-NInfer-all), spans of eight chunks | 1,024 | 1,378-1,474 ms | 18.5-20.2 ms | 190-194 ms | 2.93-2.95 s |
+| | 2,048 | 1,080 ms | 19.5 ms | 328 ms | 2.88 s |
+| | 4,096 | 930 ms | 20.7 ms | 580 ms | 2.82 s |
+
+A span computes its chunks' experts together, so where one fits, prompts that arrive together gain
+at most 4% from a wider chunk, and the span takes more memory: 1.1, 2.2 and 4.4 GiB for MACaQ-R.
+At `--max-context 140032` UD-IQ4_XS with `--prefill-chunk 2048` had no memory left for the drafts'
+CUDA Graphs on this card, and the server started without drafts.
 
 ## Streamed KV with tensor parallelism
 
