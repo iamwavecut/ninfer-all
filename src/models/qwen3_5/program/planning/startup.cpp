@@ -363,13 +363,15 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                     .storage     = KvCacheStorage::BFloat16,
                 };
             }
+            dflash.prefill_buffers  = static_cast<std::int32_t>(prefill_overlap(parameters));
             dflash.prefill_features = add_tensor(
                 builder, DType::BF16,
                 {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
-                 effective_prefill_chunk},
+                 effective_prefill_chunk * dflash.prefill_buffers},
                 "DFlash prefill target features");
-            dflash.prefill_positions = add_tensor(builder, DType::I32, {effective_prefill_chunk},
-                                                  "DFlash prefill target positions");
+            dflash.prefill_positions =
+                add_tensor(builder, DType::I32, {effective_prefill_chunk * dflash.prefill_buffers},
+                           "DFlash prefill target positions");
             dflash.pending_features  = add_tensor(
                 builder, DType::BF16,
                 {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
@@ -1963,6 +1965,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 }
 
 } // namespace
+
+std::size_t prefill_overlap(const execution::Parameters& parameters) noexcept {
+    const auto& text = parameters.text;
+    return text.split_execution() && !text.tensor_parallel() &&
+                   parameters.model.expert_sources().layers.empty()
+               ? text.rank_count
+               : 1U;
+}
 
 std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;

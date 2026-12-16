@@ -1352,7 +1352,9 @@ private:
         request.tool_penalty_exempt = exempt;
     }
 
-    void publish_prompt_progress(const std::shared_ptr<Request>& request) {
+    // `running` counts the tokens finished in a step that still runs.
+    void publish_prompt_progress(const std::shared_ptr<Request>& request,
+                                 std::uint32_t running = 0) {
         // A request queued again after a banned-word rewind has reported its prompt already.
         if (!request->observation.prompt_progress ||
             (request->requeue && request->requeue->requeues != 0)) {
@@ -1361,15 +1363,16 @@ private:
         if (!request->admitted_begin || !request->admitted_at) {
             throw std::logic_error("prompt progress has no admitted request boundary");
         }
-        const BeginSummary& begin = *request->admitted_begin;
+        const BeginSummary& begin    = *request->admitted_begin;
+        const std::uint32_t computed = request->computed_prompt_tokens + running;
         if (begin.reused_prompt_tokens > begin.prompt_tokens ||
-            request->computed_prompt_tokens > begin.prompt_tokens - begin.reused_prompt_tokens) {
+            computed > begin.prompt_tokens - begin.reused_prompt_tokens) {
             throw std::logic_error("prompt progress exceeds the admitted prompt frontier");
         }
         const PromptProgress progress{
             .total_prompt_tokens     = begin.prompt_tokens,
             .reused_prompt_tokens    = begin.reused_prompt_tokens,
-            .processed_prompt_tokens = begin.reused_prompt_tokens + request->computed_prompt_tokens,
+            .processed_prompt_tokens = begin.reused_prompt_tokens + computed,
             .elapsed_ns              = elapsed_ns(*request->admitted_at, Clock::now()),
         };
         {
@@ -2434,8 +2437,12 @@ private:
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
         if (const std::uint64_t quanta =
-                prefill_step_quanta(paced, progress.processed_prompt_tokens, prefill_chunk_,
-                                    request->paced_prefill_tokens)) {
+                progress.chunks > 1
+                    ? prefill_run_quanta(progress.complete || progress.capture.has_value(),
+                                         progress.processed_prompt_tokens, prefill_chunk_,
+                                         request->paced_prefill_tokens)
+                    : prefill_step_quanta(paced, progress.processed_prompt_tokens, prefill_chunk_,
+                                          request->paced_prefill_tokens)) {
             Scheduling::consume_service_work(*request, quanta);
         }
         if (!request->admitted_begin) {
@@ -2579,6 +2586,34 @@ private:
             });
     }
 
+    // A prompt step across pipeline stages overlaps them by running chunk after chunk: K chunks
+    // over S stages take the time of K + S - 1 instead of K * S. The step goes on while its request
+    // is the only work. A request a free lane could take, or a cancellation, ends it at the next
+    // chunk; other prompts and a waiting queue let it run kOverlappedChunksPerStage chunks a stage,
+    // which keeps four fifths of the gain; and alone it returns to the boundary after
+    // kOverlappedStepTime.
+    static constexpr std::uint32_t kOverlappedChunksPerStage = 4;
+    static constexpr auto kOverlappedStepTime                = std::chrono::seconds(4);
+
+    [[nodiscard]] bool overlapped_prefill_goes_on(const Request& request, std::uint32_t lane,
+                                                  std::uint32_t chunks, std::uint32_t overlap,
+                                                  Clock::time_point started) {
+        if (request.cancelled.load(std::memory_order_acquire)) { return false; }
+        if (admission_check_pending_.load(std::memory_order_acquire) && !materializing_ &&
+            std::any_of(slots_.begin(), slots_.begin() + max_concurrency_,
+                        [](const auto& slot) { return slot == nullptr; })) {
+            return false;
+        }
+        bool waiting = (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (stopping_) { return false; }
+            waiting = waiting || !pending_.empty();
+        }
+        return chunks < kOverlappedChunksPerStage * overlap ||
+               (!waiting && Clock::now() - started < kOverlappedStepTime);
+    }
+
     void run_prefill_step(const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
         EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
@@ -2633,20 +2668,34 @@ private:
                               cancelled_at_unit_start, setup);
             return;
         }
-        scheduler_.record_prefill_unit(lane);
         // While another lane generates, a step the cost model predicts to outlast the stall budget
         // is cut to one that fits it (EngineOptions::prefill_stall_budget_ms).
         const std::uint64_t step_prefix = prompt_position(lane);
         const std::uint32_t planned     = std::min(prefill_chunk_, remaining_prompt(lane));
         const std::uint32_t step_cap    = paced_prefill_cap(lane);
+        const std::uint32_t overlap     = instance_.program->prefill_overlap();
+        PrefillProceed proceed;
+        // A step that overlaps the stages stays one chunk while another lane generates.
+        if (overlap > 1 && step_cap == 0 && !other_lane_streaming(lane)) {
+            proceed = [this, request, lane, overlap, started = Clock::now(),
+                       chunks = std::uint32_t{1}](std::uint32_t completed) mutable {
+                if (completed != 0) { publish_prompt_progress(request, completed); }
+                return overlapped_prefill_goes_on(*request, lane, chunks++, overlap, started);
+            };
+        }
         setup.finish();
         ProgramCallScope program_call(*this);
         auto progress = instance_.program->advance_prefill(
-            *request->sequence, &program_call.failed_timing(), step_cap);
+            *request->sequence, &program_call.failed_timing(), step_cap, proceed);
         program_call.finish(progress.timing);
+        // Each chunk counts as a unit that ran ahead of the other lanes' prompts.
+        for (std::uint32_t chunk = 0; chunk < std::max(progress.chunks, 1U); ++chunk) {
+            scheduler_.record_prefill_unit(lane);
+        }
         cumulative_stats_.prefill_seconds_total +=
             static_cast<double>(progress.timing.elapsed_ns()) * 1e-9;
-        if (progress.processed_prompt_tokens != 0) {
+        // The model predicts one chunk alone, which overlapped chunks do not time.
+        if (progress.processed_prompt_tokens != 0 && progress.chunks <= 1) {
             pacing_.step_done(step_prefix, progress.processed_prompt_tokens,
                               progress.timing.elapsed_ns());
         }

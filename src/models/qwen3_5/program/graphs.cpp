@@ -586,10 +586,12 @@ void ProgramImpl::prepare_graphs() {
     clear_stable_controls();
     state_images->zero_all(compute_streams);
     if (dflash) {
-        CUDA_CHECK(cudaMemsetAsync(dflash->prefill_features.data, 0,
-                                   dflash->prefill_features.bytes(), device.stream));
-        CUDA_CHECK(cudaMemsetAsync(dflash->prefill_positions.data, 0,
-                                   dflash->prefill_positions.bytes(), device.stream));
+        for (const std::vector<Tensor>* buffers :
+             {&dflash->prefill_features, &dflash->prefill_positions}) {
+            for (const Tensor& buffer : *buffers) {
+                CUDA_CHECK(cudaMemsetAsync(buffer.data, 0, buffer.bytes(), device.stream));
+            }
+        }
         CUDA_CHECK(cudaMemsetAsync(dflash->pending_features.data, 0,
                                    dflash->pending_features.bytes(), device.stream));
     }

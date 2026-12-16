@@ -640,6 +640,15 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output, {}};
 }
 
+bool VisionPrefillSession::touches_item(std::uint32_t begin,
+                                        std::uint32_t nominal_length) const noexcept {
+    const std::uint64_t end = static_cast<std::uint64_t>(begin) + nominal_length;
+    for (std::size_t use = next_use_; use < plan_.uses.size(); ++use) {
+        if (plan_.uses[use].end > begin) { return plan_.uses[use].begin < end; }
+    }
+    return false;
+}
+
 Tensor VisionPrefillSession::bridge_column(const VisionChunk& chunk, std::int32_t column) {
     if (chunk.control == nullptr || column < 0 ||
         static_cast<std::size_t>(column) >= chunk.control->merged_count) {
