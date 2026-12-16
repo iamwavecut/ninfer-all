@@ -41,8 +41,8 @@ struct DeviceContext;
 pinnable_host_memory_bytes(const DeviceContext& device) noexcept;
 
 // Dedicated VRAM usage and OS budget for this process on a WDDM adapter (Windows via DXGI,
-// WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, WDDM is paging dedicated GPU allocations
-// into shared system memory over PCIe. Empty on native Linux or when the driver gives no budget.
+// WSL2 via /dev/dxg). When `usage_bytes > budget_bytes`, the process is above its budget
+// and WDDM may evict allocations. Empty on native Linux or when the driver gives no budget.
 struct LocalVideoMemory {
     std::uint64_t usage_bytes  = 0;
     std::uint64_t budget_bytes = 0;

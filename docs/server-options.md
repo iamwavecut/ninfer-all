@@ -288,7 +288,7 @@ Qwen3.5 family, and with `host` Qwen3.8-Flash-Next's family on one device or pip
 
 `--expert-cache-mib N|auto` · **Default** `auto` (what is free after startup)
 
-With host or disk experts, device memory for the most used experts; native Qwen, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 allow `0` and then keep only their layer banks, and Flash-Next disk mode needs a cache. A size that does not fit the device is `auto` for Flash-Next and Qwen4-35B-A3B. With automatic KV, native Qwen gives the cache priority over KV beyond one request's context. With `auto` and GGUF host or disk experts, Flash-Next and Qwen4-35B-A3B also keep experts in [context memory that no conversation has reached](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#experts-in-unused-context-memory).
+With host or disk experts, device memory for the most used experts; native Qwen, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 allow `0` and then keep only their layer banks, and Flash-Next disk mode needs a cache. For Flash-Next, Qwen4-35B-A3B and Edge0 GGUF experts, `N` caps the sum of all device cache slots, including borrowed memory. The cache may use less. Disk slots must hold the widest layer call. With automatic KV, native Qwen gives the cache priority over KV beyond one request's context. With GGUF host or disk experts, Flash-Next and Qwen4-35B-A3B also keep experts in [context memory that no conversation has reached](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#experts-in-unused-context-memory).
 
 #### `--expert-host-mib`
 
@@ -307,6 +307,8 @@ Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the devi
 `--expert-dma-share F|auto` · **Default** `auto`
 
 Host or disk experts: the GPU's share of a call's cache misses, `0..1`; the CPU computes the rest (GGUF and Qwen3.5/3.6 MoE experts: the GPU's results bit for bit); `auto` splits each such call by the copy and CPU times measured on earlier calls and copies every miss of Flash-Next native experts. Flash-Next host experts' calls of 9 to 64 tokens give the CPU only missing experts with at most eight pairs, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 decode and verification calls of 9 to 64 tokens only when their experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); wider Flash-Next calls, other Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 calls of more than eight tokens, and Qwen3.5/3.6 prompt calls at or past the codec's prefill frontier and calls of more than 64 tokens always use the GPU ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)); DeepSeek-V4.1's `auto` copies every miss of disk experts ([its CPU share](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-cpu-share)).
+
+For partially pinned Qwen4-35B-A3B GGUF, an explicit `1` with automatic cache size can select [shared stream slots](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) for single-request decode. Long prompts can run more slowly.
 
 #### `--iq1m-experts`
 
@@ -330,13 +332,13 @@ Host or disk experts: `0..1` added to the routing score of each expert the GPU h
 
 `--expert-prefill-buffers 1|2` · **Default** `2` with the automatic expert cache, else `1`
 
-Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncached experts are copied into; `2` copies the next layer's while the current layer's experts run, when half the free memory holds both. With the automatic cache the buffers hold expert cache slots between prompts ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)).
+Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncached experts are copied into; `2` copies the next layer's while the current layer's experts run, when half the free memory holds both. Within the cache limit the buffers can hold expert cache slots between prompts ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)).
 
 #### `--expert-cpu-threads`
 
 `--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, under a container's CPU quota as many cores as the quota's share of the mask's CPUs covers, and one usable CPU in eight stays free. A 16-core/32-thread desktop gives 16 threads, a 30-CPU quota on such cores 15, a 24-core processor without hyper-threading 21
 
-Host or disk experts with a CPU share: `1..256` CPU threads, the calling one included, pinned one to a physical core.
+Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count.
 
 #### `--expert-cache-adaptive`
 
@@ -908,7 +910,7 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 #### `--no-cuda-graph`
 
-**Default** graphs on, except host or disk experts under WDDM
+**Default** graphs on, including Flash-Next host and disk experts under WDDM. See `--cuda-graph` for exceptions.
 
 Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 

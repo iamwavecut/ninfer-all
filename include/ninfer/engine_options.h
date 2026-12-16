@@ -484,7 +484,7 @@ struct HybridExpertOptions {
     // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
     // measured CPU and bus times; Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
-    std::uint32_t cpu_threads = 0; // automatic (one per physical core, half the CPUs), or 1..256
+    std::uint32_t cpu_threads = 0; // automatic (pool_cpu_count), or 1..256 within Windows affinity
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;
@@ -609,7 +609,8 @@ struct EngineOptions {
     // Host/disk experts: device memory lent to the persistent cache, split
     // evenly over the devices. Automatic sizing follows each family's KV/workspace reservations.
     // Zero disables the cache for native Qwen and Gemma, which retain bounded transient slots;
-    // Flash-Next disk residency requires a nonzero cache.
+    // With Flash-Next GGUF, the limit includes elastic slots and workspace loans.
+    // Disk residency there requires enough slots for the widest call.
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.

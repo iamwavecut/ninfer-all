@@ -52,9 +52,19 @@
 
 namespace ninfer {
 
-// Logical CPUs this process may keep busy: std::thread's count, bounded on Linux by the affinity
-// mask and by a container's CPU quota (cgroup v2 cpu.max, v1 cpu.cfs_quota_us).
+// Logical CPUs this process may keep busy: std::thread's count, bounded by the process affinity
+// mask and on Linux by a container's CPU quota (cgroup v2 cpu.max, v1 cpu.cfs_quota_us).
 [[nodiscard]] unsigned usable_cpus();
+
+// Group-local SMT siblings and Windows efficiency class (highest first).
+struct CpuCore {
+    unsigned group;
+    std::uint64_t mask;
+    unsigned efficiency;
+};
+
+[[nodiscard]] std::vector<int> select_core_cpus(std::span<const CpuCore> cores, unsigned group,
+                                                std::uint64_t allowed);
 
 // One logical CPU of each physical core this process may run on (Linux sysfs topology, Windows
 // processor information; every allowed CPU where neither is readable), in CPU order: on a hybrid
@@ -102,8 +112,13 @@ public:
     CpuSpinPool(const CpuSpinPool&)            = delete;
     CpuSpinPool& operator=(const CpuSpinPool&) = delete;
 
-    [[nodiscard]] std::uint32_t threads() const noexcept { return std::uint32_t(workers_.size()) + 1; }
-    [[nodiscard]] bool pinned() const noexcept { return pinned_; }
+    [[nodiscard]] std::uint32_t threads() const noexcept {
+        return std::uint32_t(workers_.size()) + 1;
+    }
+
+    [[nodiscard]] bool pinned() const noexcept {
+        return caller_pinned_ && pinned_workers_ == workers_.size();
+    }
 
     // When the latest run()'s last job ended (steady clock), on whichever thread ran it; stamped
     // before run() returns.
@@ -167,7 +182,8 @@ private:
 
     std::vector<std::thread> workers_;
     int caller_cpu_     = -1;
-    bool pinned_        = false;
+    std::atomic<bool> caller_pinned_{false};
+    std::atomic<unsigned> pinned_workers_{0};
     std::thread::id caller_;
     // What the waiting workers read: written once per run and by spin() and the destructor.
     struct alignas(64) WakeLine {

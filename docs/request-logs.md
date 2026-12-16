@@ -197,7 +197,16 @@ reports the interval's routed (token, expert) pairs as `routes`, those served fr
 `hits`, the pairs the CPU computed as `cpu_routes`, the experts copied into device slots as
 `admitted`, the expert bytes copied to the devices as `transferred_bytes`, and the current number
 of device `slots`. For native Qwen and Gemma, `admitted` and `slots` include the slots of layer
-banks lent to the cache between prompts.
+banks lent to the cache between prompts. Flash-Next's disk stream counts distinct expert visits
+per layer call, while its host cache counts routed pairs. Compare hit fractions within a placement.
+
+For the Flash-Next family, `cache_grown_bytes` and `cache_released_bytes` count elastic mappings
+and unmaps. With staged GGUF host experts, `miss_requests` counts calls to the miss service.
+`miss_service_ns` sums host service time, including the buffered reads measured by `miss_read_ns`.
+`miss_read_bytes` counts those reads. `cache_read_bytes` counts separate buffered reads into the
+cache and prompt transfer ring. The OS page cache can serve either. These byte counts exclude
+direct I/O. Host service can overlap GPU computation. Other paths report zero for counters they
+do not collect.
 
 The JSONL `throughput.host_work` object is the aggregation authority: the Engine worker counts each
 wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five

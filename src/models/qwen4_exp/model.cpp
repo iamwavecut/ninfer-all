@@ -1503,7 +1503,8 @@ host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reade
 // go. Otherwise each block keeps the places of all its experts with the pinned bytes of those the
 // block holds (ExpertLocation::pinned): they stay host experts, and the expert cache, its misses
 // and the slot pools read the others from the files. Row-scaled FP8 experts run through the expert
-// stream whether the block holds them or not; their residency becomes Disk.
+// stream whether the block holds them or not. A GPU-only partial placement can use
+// that same stream with pinned sources for the projections the block holds.
 void settle_host_experts(const std::vector<MoeWeights*>& blocks,
                          const std::vector<std::vector<ExpertPieces>>& pieces,
                          LoadOptions& options, const artifact::MaterializedArtifact& backing) {
@@ -1542,7 +1543,7 @@ void settle_host_experts(const std::vector<MoeWeights*>& blocks,
             moe->down.clear();
         }
     }
-    if (streamed) { options.experts = ExpertResidency::Disk; }
+    if (streamed || (!held && options.stream_partial)) { options.experts = ExpertResidency::Disk; }
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,

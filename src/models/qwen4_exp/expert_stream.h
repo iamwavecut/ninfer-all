@@ -61,7 +61,7 @@ struct ExpertStreamStats {
 
 class ExpertStream {
 public:
-    // With `grows` (the automatic cache) the pools are laid out as `bytes_by_rank` lays them, but
+    // With `grows` (the Engine) the pools are laid out as `bytes_by_rank` lays them, but
     // start at half of it, or at the widest call of their layers if that is more; grow() or
     // expand() adds to them once startup is done. A budget short of that call is
     // DeviceMemoryExhausted. `disk`: a drive mirror whose copies the reads of odd stripes go to,

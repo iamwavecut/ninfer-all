@@ -14,6 +14,7 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 
 | Reference | Use this page to |
 |---|---|
+| [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) | Limit expert slots on each GPU and interpret the startup memory report. |
 | [Model routing and replicas](https://iamwavecut.github.io/ninfer-all/docs/routing.html) | Route requests to different models or run several copies of one model. |
 | [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html) | Constrain JSON, match a schema or exclude words and scripts. |
 | [Server endpoints](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html) | Check readiness, inspect slots, monitor usage or suspend a model. |

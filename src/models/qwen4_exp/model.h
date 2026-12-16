@@ -241,6 +241,8 @@ struct LoadOptions {
     // (--expert-host-mib), chosen by `expert_pinning`; unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
     ExpertPinning expert_pinning;
+    // Use the shared stream slots when a GPU-only host placement spills to files.
+    bool stream_partial = false;
     // The token embedding in pinned host memory mapped into the device (--embedding-residency
     // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
     // cache and the experts. One device: tensor parallelism keeps a replica on each.
@@ -317,6 +319,13 @@ public:
 
     [[nodiscard]] const void* pinned_device_alias(const void* data, std::size_t bytes) const {
         return backing_.pinned_device_alias(data, bytes);
+    }
+
+    // A CUDA host-to-device copy cannot span two registrations, even when
+    // adjacent projections have contiguous host addresses.
+    [[nodiscard]] bool same_pinned_registration(const void* a, const void* b) const {
+        const auto* region = backing_.pinned_registration(a);
+        return region && region == backing_.pinned_registration(b);
     }
 
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
