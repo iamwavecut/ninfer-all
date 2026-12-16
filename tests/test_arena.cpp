@@ -192,5 +192,48 @@ int main() {
     failures += expect_size(pinned.size(), 128, "pinned.size");
     std::memset(pinned.data(), 0x5a, pinned.size());
 
+    {
+        // A large buffer pins through HostPages where every device reads registered memory at its
+        // host address, and through cudaHostAlloc elsewhere; either way it counts as pinned and a
+        // device reads it at its host address.
+        constexpr std::size_t kLarge = 64ULL << 20U;
+        ninfer::PinnedHostBuffer large(kLarge);
+        failures += expect_size(large.size(), kLarge, "large pinned size");
+        cudaPointerAttributes attributes{};
+        CUDA_CHECK(cudaPointerGetAttributes(&attributes, large.data()));
+        if (attributes.type != cudaMemoryTypeHost || attributes.devicePointer != large.data()) {
+            ++failures;
+            std::cerr << "large pinned buffer is not device-readable at its host address\n";
+        }
+        std::memset(large.data(), 0x3c, 4096);
+        void* device = nullptr;
+        CUDA_CHECK(cudaMalloc(&device, 4096));
+        CUDA_CHECK(cudaMemcpy(device, large.data(), 4096, cudaMemcpyDeviceToDevice));
+        std::array<unsigned char, 4096> back{};
+        CUDA_CHECK(cudaMemcpy(back.data(), device, back.size(), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(device));
+        if (back[0] != 0x3c || back[4095] != 0x3c) {
+            ++failures;
+            std::cerr << "a device copy from the large pinned buffer read other bytes\n";
+        }
+        void* const address = large.data();
+        ninfer::PinnedHostBuffer moved(std::move(large));
+        failures += expect_ptr(moved.data(), address, "moved large pinned data");
+        failures += expect_ptr(large.data(), nullptr, "moved-from large pinned data");
+        ninfer::PinnedHostBuffer target(kLarge);
+        target = std::move(moved);
+        failures += expect_ptr(target.data(), address, "move-assigned large pinned data");
+        // Move assignment between a small buffer and a large one releases each kind of block.
+        ninfer::PinnedHostBuffer small(128);
+        small = std::move(target);
+        failures +=
+            expect_ptr(small.data(), address, "large buffer move-assigned over a small one");
+        ninfer::PinnedHostBuffer other_small(128);
+        void* const other_address = other_small.data();
+        small                     = std::move(other_small);
+        failures +=
+            expect_ptr(small.data(), other_address, "small buffer move-assigned over a large one");
+    }
+
     return failures == 0 ? 0 : fail("arena test failed");
 }

@@ -100,6 +100,16 @@ separately.
 | Shared directory only | 37.62 s | 36.78–38.60 s |
 | Four 8 MiB buffers and two reads only | 15.88 s | 15.64–16.10 s |
 
+**Pinned host buffers.** A pinned host buffer of 64 MiB or more is first touched on several
+threads and then registered, as host experts and the host KV arena are, when every device reads
+registered memory at its host address. Other buffers, and hosts where a device cannot, use
+`cudaHostAlloc`, which zeroes and locks the block on one thread. A Qwen4-35B-A3B load on the RTX
+3090 pins 3,630 MiB of streamed sparse-attention KV. With the model-switch setup above on master
+b87bdbe, the median switch fell from 10.78 s (10.56–11.17 s, 16 switches) to 9.65 s
+(9.46–9.73 s, 16 switches), in two passes in opposite orders. Over the same switches, the time
+from weights ready to engine ready fell from a median of 2.57 s to 1.65 s. Greedy output
+matched.
+
 **Direct reads.** Two Linux hosts with an RTX 3090 at 300 W and CUDA 12.8 loaded one
 contiguous 2 GiB BF16 tensor into each destination. Each pair of configurations used
 the same file and build settings, with eight host workers and shared directories.
