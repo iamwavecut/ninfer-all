@@ -332,8 +332,12 @@ Ccache checks compiler content, source, headers and compilation flags before reu
 Depend mode hashes raw source and compiler-reported header dependencies, without falling back to
 device-only preprocessing. The pre-build probe checks unchanged C++ and multiarch CUDA objects,
 then verifies that changing host-only CUDA code or a host-only header causes a cache miss.
-During compilation `run-cached-build.py` prints one status line per minute with elapsed
-time and cache hits and misses. It records full counters, available RAM and free disk space
+During compilation `run-cached-build.py` prints one line per minute with elapsed time, completed
+objects, the last reported Ninja step and cache hits and misses. The object count includes
+cache hits. Its total comes from a Ninja dry run or the shard manifest and spans all batches
+in a shard. Ninja's `[done/total]` counts all steps in the current batch, including generation
+and linking. If the object plan is unavailable, the line still shows Ninja progress.
+The script records full counters, available RAM and free disk space
 in `build-release/cache-progress.jsonl`. Compiler warnings and include traces stay in the log
 files. The supervisor prints a short result on success and a bounded diagnostic on failure.
 The optional diagnostics artifacts include `build-release/*.log` for the cache probes, configuration,
