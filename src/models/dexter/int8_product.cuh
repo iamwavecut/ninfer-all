@@ -365,10 +365,29 @@ inline int multiprocessors() {
 template <int M, int K, class Tile, class Output>
 __global__ void __launch_bounds__(Tile::kThreads, Tile::kBlocks)
     int8_product_kernel(Int8Rows x, Int8Matrix weight, Output output, int tokens) {
-    // The last tokens first: their blocks may be the long ones.
+    // L2-friendly N-banded scheduling for large matrices on multi-tile steps; keep the original
+    // last-tokens-first order for small matrices/steps so fine blocks never trail plain blocks.
     constexpr int columns = M / Tile::kRows;
-    const int m0          = blockIdx.x % columns * Tile::kRows;
-    const int n0          = tokens - (int(blockIdx.x) / columns + 1) * Tile::kTokens;
+    constexpr bool kLarge = std::size_t(M) * std::size_t(K) > 2u * 1024u * 1024u;
+    const int bid         = int(blockIdx.x);
+    int m_tile            = bid % columns;
+    int n_tile            = bid / columns;
+    if constexpr (kLarge) {
+        const int n_tiles = tokens / Tile::kTokens;
+        if (n_tiles > 4) {
+            constexpr int raw_group = (1024 * 1024) / (Tile::kTokens * K);
+            constexpr int kGroupN   = raw_group > 16 ? 16 : (raw_group < 1 ? 1 : raw_group);
+            const int band_size     = columns * kGroupN;
+            const int band          = bid / band_size;
+            const int band_n0       = band * kGroupN;
+            const int band_width    = min(kGroupN, n_tiles - band_n0);
+            const int in_band       = bid - band * band_size;
+            m_tile                  = in_band / band_width;
+            n_tile                  = band_n0 + (in_band - m_tile * band_width);
+        }
+    }
+    const int m0 = m_tile * Tile::kRows;
+    const int n0 = tokens - (n_tile + 1) * Tile::kTokens;
     if constexpr (Tile::kFine) {
         if (n0 >= x.fine_from) {
             int8_product_block<M, K, Tile, typename Tile::FineRingType, true>(x, weight, output,
