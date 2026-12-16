@@ -47,9 +47,17 @@ if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [qual
 > [get in touch](https://selit.ski/#contact) and we'll work out individual terms.
 
 > [!NOTE]
-> **Chip in for compute.** Any amount helps: through [GitHub Sponsors](https://github.com/sponsors/iamwavecut),
-> in crypto, or as GPU cloud credits. For crypto and credits, [message me](https://selit.ski/#contact).
-> This is voluntary support without sponsor benefits.
+> **Like NInfer-all? Help it grow.**
+>
+> Help keep local AI open, accessible, and independent of proprietary platforms.
+>
+> - ⭐ Star this repository on GitHub.
+> - Recommend NInfer-all to friends and your local AI community.
+> - Share your setup or benchmarks on X, Reddit, or Discord.
+> - **Content creator?** Feature NInfer-all in your next video, article, or review.
+> - Help cover GPU costs through [GitHub Sponsors](https://github.com/sponsors/iamwavecut), crypto, or GPU cloud credits ([contact me](https://selit.ski/#contact)).
+>
+> Every star, mention, and recommendation helps. Thank you!
 
 ## Quick start
 
