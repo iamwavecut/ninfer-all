@@ -459,7 +459,7 @@ weights. Four cards hold 262,144 tokens with `--kv-capacity auto`, with 7.16, 4.
 
 Reported by @Vidub2001 in [iamwavecut/ninfer-all#829](https://github.com/iamwavecut/ninfer-all/issues/829),
 14 and 15 December 2026: two RTX 5060 Ti 16 GB without peer access, a Ryzen 9 9900X, 64 GB of RAM,
-Linux, driver 615.71.09, the `cuda13.4` images. The model is a conversion of Unsloth's UD-Q4_K_XL
+Linux, driver 620.73.04, the `cuda13.4` images. The model is a conversion of Unsloth's UD-Q4_K_XL
 with a Q8_0 n-gram table and RadixArk's DFlash2 drafter (Q8_0 projections).
 
 ```bash
@@ -471,10 +471,11 @@ ninfer-serve MODEL.ninfer --devices 0,1 --tensor-parallel --max-context 262144 -
 |---|---:|
 | 2026-12-08.1 (`758baa4`) | 195.7 and 195.8 tok/s |
 | 2026-12-13.5 (`beb43bf`) | 206 or 193.5 tok/s by start, the lower in 7 of 8 starts on 15 December |
-| 2026-12-14.3 (`8b736a7`) | 188.7 and 188.8 tok/s |
+| 2026-12-14.3 (`8b736a7`) | 188.7 and 188.8 tok/s, the exchange route not logged |
 | 2026-12-15.1 (`f657014`) | 204.8, 204.9 and 205.1 tok/s over three starts |
 
-Before `f657014` the startup measurement could keep either of two exchange routes;
+Before `f657014` the startup measurement could keep either of two exchange routes, so the rate on
+`8b736a7` may be the slower route's;
 [#845](https://github.com/iamwavecut/ninfer-all/pull/845) made the choice repeat. Prompts about
 things that do not exist got a made-up answer in 23 of 197 samples on `758baa4`, 29 of 198 on
 `8b736a7` and, on 15 December, 29 of 198 on `beb43bf` and 30 of 200 on `f657014`: no difference
