@@ -189,6 +189,7 @@ private:
                               std::string_view action);
     void handle_models_sse(const httplib::Request& req, httplib::Response& res);
     void handle_slot_action(const httplib::Request& req, httplib::Response& res);
+    void handle_cache_clear(const httplib::Request& req, httplib::Response& res);
     // llama.cpp's native endpoints: POST /tokenize, /detokenize, /apply-template and /completion;
     // and OpenAI's legacy POST /v1/completions, the same raw-prompt completion.
     void handle_tokenize(const httplib::Request& req, httplib::Response& res) const;

@@ -475,6 +475,9 @@ void pool() {
     require(pool_cpu_count() >= 1 && pool_cpu_count() <= std::max(1U, usable_cpus() / 2),
             "the default pool leaves half the CPUs to the rest of the process");
     require(!physical_core_cpus().empty(), "every machine has a core");
+    require(parse_cpu_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11} &&
+                parse_cpu_list("5") == std::vector<int>{5} && parse_cpu_list("").empty(),
+            "a kernel CPU list names each of its CPUs");
 }
 
 // Row tasks cover every row of every part once, stay in their part, start at a multiple of the

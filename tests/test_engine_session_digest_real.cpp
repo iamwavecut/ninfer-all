@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,11 +15,12 @@
 
 // The session a finished request reports is the one its context-cache cell keeps, on a real model
 // through the public Engine, for any model family: a reply that an output limit ends, in a
-// speculative round or not, names the prompt and every generated token but the last (which no
-// step reads), slot_states() lists that session under the reply's slot, and a save guarded by the
-// reply's digest takes it. A reply that a stop string ends names what its cell keeps as well.
-// Output limits from NINFER_DIGEST_TOKENS to twelve tokens past it end in every position of a
-// round.
+// speculative round or not, names the prompt and every generated token (the Qwen3.5 core's
+// sessions) or every one but the last, which no step reads (the other cores'), slot_states() lists
+// that session under the reply's slot, and a save guarded by the reply's digest takes it. A reply
+// that a stop string ends names what its cell keeps as well. Output limits from
+// NINFER_DIGEST_TOKENS to twelve tokens past it end in every position of a round. Then a cleared
+// context cache keeps no session, and the same prompt is read whole and answered alike.
 //   NINFER_DIGEST_ARTIFACT        the artifact (skipped without one)
 //   NINFER_DIGEST_NGRAM_TABLE     a Qwen3.8-Flash-Next table artifact, or off: without the table
 //   NINFER_DIGEST_SPECULATIVE     mtp | dflash | dflash2 | dspark | lookup: speculative rounds of
@@ -162,6 +164,7 @@ int run() {
                   << device.workspace.capacity_bytes << " bytes\n";
     }
     std::uint32_t rounds = 0, mismatches = 0;
+    std::optional<bool> keeps_last;
     std::string reply_text;
     for (std::uint32_t limit = from; limit < from + 12; ++limit) {
         auto prompt = engine.prepare(story());
@@ -175,12 +178,17 @@ int run() {
         if (reply.generated_token_ids.empty()) { continue; }
         ledger.insert(ledger.end(), reply.generated_token_ids.begin(),
                       reply.generated_token_ids.end() - 1);
+        // Every reply of one Engine keeps the same part: the first decides which.
+        std::vector<ninfer::TokenId> whole = ledger;
+        whole.push_back(reply.generated_token_ids.back());
+        if (!keeps_last) { keeps_last = reply.session_digest == digest(whole); }
+        if (*keeps_last) { ledger = std::move(whole); }
         const bool same = reply.session_digest == digest(ledger);
         mismatches += same ? 0U : 1U;
         std::cout << label << ": " << reply.speculative.rounds << " rounds, digest "
                   << reply.session_digest << (same ? " =" : " !=") << " ledger "
                   << digest(ledger) << " (" << ledger.size() << " tokens)\n";
-        check(same, label + ": the reply's digest is that of its prompt and its tokens but the last");
+        check(same, label + ": the reply's digest is that of its prompt and its tokens");
         check_retained(engine, reply, file, static_cast<std::uint32_t>(ledger.size()), label);
         reply_text = reply.content;
     }
@@ -199,6 +207,21 @@ int run() {
     if (!variable("NINFER_DIGEST_SPECULATIVE").empty()) {
         check(rounds > 0, "the replies decode in speculative rounds");
     }
+    const auto warm = engine.generate(engine.prepare(story()), request(from));
+    check(warm.reused_prompt_tokens > 0, "a repeated prompt resumes in the context cache");
+    engine.clear_context_cache();
+    for (const ninfer::SlotState& state : engine.slot_states()) {
+        check(!state.retained, "a cleared context cache keeps no session");
+    }
+    const auto cold = engine.generate(engine.prepare(story()), request(from));
+    check(cold.reused_prompt_tokens == 0, "a cleared context cache offers no prefix");
+    check(cold.generated_token_ids == warm.generated_token_ids,
+          "the reply after a clear is the one before it");
+    const auto again = engine.generate(engine.prepare(story()), request(from));
+    check(again.reused_prompt_tokens > 0, "the cache fills again after a clear");
+    std::cout << "clear: reused " << warm.reused_prompt_tokens << " before, "
+              << cold.reused_prompt_tokens << " after, " << again.reused_prompt_tokens
+              << " on the next request\n";
     std::cout << "SESSION_DIGEST rounds=" << rounds << " mismatches=" << mismatches
               << " failures=" << g_failures << '\n';
     return g_failures == 0 ? 0 : 1;

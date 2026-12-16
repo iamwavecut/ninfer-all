@@ -654,6 +654,44 @@ public:
         return tokens;
     }
 
+    // Forgets every earlier prompt: retained sessions, checkpoints, shared prefixes and cached
+    // blocks on the devices, in host memory and in the disk tier. The startup's grafts come back as
+    // startup installed them, and a file that a session was bound to stays as it is (`claim`, as in
+    // erase_slot). Refuses (Overloaded) while a request runs; one that waits starts afterwards.
+    void clear_context_cache(const std::function<void(const std::string&)>& claim) {
+        std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
+        device_.bind_to_current_thread();
+        ensure_resident_locked();
+        bool busy = materializing_.has_value() || instance_.program->has_context_transaction();
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            busy = busy || slots_[lane] != nullptr;
+        }
+        if (busy) {
+            throw RequestError(RequestErrorKind::Overloaded,
+                               "the context cache is in use by a running request");
+        }
+        for (std::string& path : slot_session_paths_) {
+            if (!path.empty()) { claim(path); }
+            path.clear();
+        }
+        cleanup_program_locked();
+        try {
+            instance_.program->clear_disk_tier();
+            if constexpr (kLegacyContextCache) {
+                instance_.inject_pinned_grafts();
+                device_.synchronize();
+                catalog_pinned_grafts();
+            }
+        } catch (...) {
+            // An Engine without its grafts does not serve what it was configured with.
+            fail_all_locked(std::current_exception());
+            throw;
+        }
+        request_admission_check();
+        publish_runtime_stats();
+    }
+
     // Served from the snapshot the worker publishes at unit boundaries: the execution mutex is
     // held for most of a running request, so a reader that waited on it would stall behind a
     // long prefill.

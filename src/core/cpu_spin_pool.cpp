@@ -39,6 +39,16 @@ std::vector<int> allowed_cpus() {
     return cpus;
 }
 
+// The efficiency cores' CPUs of a hybrid Intel processor, whose performance monitoring unit the
+// kernel lists apart; empty on any other.
+std::set<int> efficiency_cpus() {
+    std::ifstream in("/sys/devices/cpu_atom/cpus");
+    std::string list;
+    if (!(in >> list)) { return {}; }
+    const std::vector<int> cpus = parse_cpu_list(list);
+    return {cpus.begin(), cpus.end()};
+}
+
 long topology(int cpu, const char* field) {
     std::ifstream in("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + field);
     long value = -1;
@@ -90,6 +100,20 @@ unsigned usable_cpus() {
     return count;
 }
 
+std::vector<int> parse_cpu_list(const std::string& list) {
+    std::vector<int> cpus;
+    const char* at = list.c_str();
+    while (*at >= '0' && *at <= '9') {
+        char* end        = nullptr;
+        const long first = std::strtol(at, &end, 10);
+        long last        = first;
+        if (*end == '-') { last = std::strtol(end + 1, &end, 10); }
+        for (long cpu = first; cpu <= last; ++cpu) { cpus.push_back(int(cpu)); }
+        at = *end == ',' ? end + 1 : end;
+    }
+    return cpus;
+}
+
 std::vector<int> physical_core_cpus() {
     std::vector<int> out;
 #ifdef __linux__
@@ -103,7 +127,12 @@ std::vector<int> physical_core_cpus() {
         }
         if (seen.emplace(package, core).second) { out.push_back(cpu); }
     }
+    const std::set<int> efficiency = efficiency_cpus();
+    std::stable_partition(out.begin(), out.end(),
+                          [&](int cpu) { return !efficiency.contains(cpu); });
 #elif defined(_WIN32)
+    // The class of each core: the higher, the faster; all alike on a processor of one kind.
+    std::vector<std::pair<int, int>> cores;
     DWORD length = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
     std::vector<char> buffer(length);
@@ -117,13 +146,17 @@ std::vector<int> physical_core_cpus() {
             const GROUP_AFFINITY& group = entry->Processor.GroupMask[0];
             for (int bit = 0; bit < 64; ++bit) {
                 if (group.Mask & (KAFFINITY(1) << bit)) {
-                    out.push_back(int(group.Group) * 64 + bit);
+                    cores.emplace_back(int(entry->Processor.EfficiencyClass),
+                                       int(group.Group) * 64 + bit);
                     break;
                 }
             }
             at += entry->Size;
         }
     }
+    std::stable_sort(cores.begin(), cores.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& core : cores) { out.push_back(core.second); }
 #endif
     if (out.empty()) {
         for (unsigned cpu = 0; cpu < std::max(1U, std::thread::hardware_concurrency()); ++cpu) {

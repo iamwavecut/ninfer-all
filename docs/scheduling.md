@@ -63,17 +63,19 @@ a blocked head nothing moves. Gemma 4 and Flash-Next admit in arrival order.
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation
 request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in
 CPU/media preparation and completed model results whose response has not yet been released. A full
-capacity returns HTTP 429 with code `server_overloaded`. Token-count requests (Anthropic
-`count_tokens`, Responses `input_tokens`) run the same preparation without generating; a separate
-capacity of the same size bounds how many run at once, and beyond it they are rejected as
-overloaded, as generation requests are. The absolute
+capacity returns HTTP 429 with code `server_overloaded`, and a `Retry-After` header with the seconds
+in which the server expects to finish a request: the mean time that recent requests held their
+places, over the number of places, from 1 to 60. OpenAI's and Anthropic's client libraries wait that
+long before they retry. Token-count requests (Anthropic `count_tokens`, Responses `input_tokens`)
+run the same preparation without generating; a separate capacity of the same size bounds how many
+run at once, and beyond it they are rejected as overloaded, as generation requests are. The absolute
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
 waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
-There is no admission ETA or unbounded overflow queue. Because there is no preemption, a queued
-request waits out the generations ahead of it, so the deadline has to be scaled to the longest
-response the deployment allows rather than to a connection timeout: at C1 on an RTX 3090 a single
-6,500-token response occupies the engine for about 106 seconds. The 600,000 ms default admits a
-queued caller behind roughly ten such responses; lower it only to fail fast on purpose.
+There is no unbounded overflow queue. Because there is no preemption, a queued request waits out the
+generations ahead of it, so the deadline has to be scaled to the longest response the deployment
+allows rather than to a connection timeout: at C1 on an RTX 3090 a single 6,500-token response
+occupies the engine for about 106 seconds. The 600,000 ms default admits a queued caller behind
+roughly ten such responses; lower it only to fail fast on purpose.
 
 With `--no-concurrent-prefill` one request owns the staged prefill at a time (or several whose last
 chunks share a pass), and before each prefill chunk the executor runs

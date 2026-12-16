@@ -142,6 +142,9 @@ public:
     [[nodiscard]] bool capture(const runtime::VisionEmbeddingKey& key,
                                const Writer& write) override;
 
+    // Drops every retained entry; what a request holds lives until the request ends.
+    void clear() noexcept;
+
     [[nodiscard]] MediaCacheStats stats() const;
 
 private:

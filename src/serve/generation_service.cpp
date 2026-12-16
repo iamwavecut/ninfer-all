@@ -2,6 +2,7 @@
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
+#include "serve/request_capacity.h"
 #include "serve/structured_output.h"
 #include "serve/translate.h"
 
@@ -11,22 +12,12 @@
 #include <chrono>
 #include <cstddef>
 #include <iterator>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace ninfer::serve {
-
-struct RequestCapacity {
-    explicit RequestCapacity(std::size_t limit) : maximum(limit) {}
-
-    std::mutex mutex;
-    std::size_t active = 0;
-    std::size_t peak   = 0;
-    const std::size_t maximum;
-};
 
 struct RequestLifetime {
     RequestLifetime(std::shared_ptr<RequestCapacity> owner,
@@ -35,8 +26,8 @@ struct RequestLifetime {
         : capacity(std::move(owner)), started(begin), deadline(limit) {}
 
     ~RequestLifetime() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
+        capacity->release(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
 
     std::shared_ptr<RequestCapacity> capacity;
@@ -458,15 +449,9 @@ void GenerationService::refuse_family_options() const {
     }
 }
 
-std::size_t GenerationService::admitted_requests() const {
-    std::lock_guard lock(request_capacity_->mutex);
-    return request_capacity_->active;
-}
+std::size_t GenerationService::admitted_requests() const { return request_capacity_->active(); }
 
-std::size_t GenerationService::peak_admitted_requests() const {
-    std::lock_guard lock(request_capacity_->mutex);
-    return request_capacity_->peak;
-}
+std::size_t GenerationService::peak_admitted_requests() const { return request_capacity_->peak(); }
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) const {
@@ -478,23 +463,20 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
                                     DeadlinePolicy deadline_policy,
                                     const char* full_message) const {
     const auto started = Clock::now();
-    {
-        std::lock_guard lock(capacity->mutex);
-        if (capacity->active >= capacity->maximum) {
-            throw_request_error(ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
-        }
-        ++capacity->active;
-        capacity->peak = std::max(capacity->peak, capacity->active);
+    if (!capacity->acquire()) {
+        ApiError error = request_error_to_api_error(
+            ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
+        error.retry_after_seconds = capacity->retry_after_seconds();
+        throw ApiException(std::move(error));
     }
+    const Clock::time_point deadline =
+        deadline_policy == DeadlinePolicy::UnboundedStartup
+            ? Clock::time_point::max()
+            : started + std::chrono::milliseconds(options_.pending_timeout_ms);
     try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
         return std::make_shared<RequestLifetime>(capacity, started, deadline);
     } catch (...) {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
+        capacity->release(0);
         throw;
     }
 }

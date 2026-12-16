@@ -243,6 +243,11 @@ public:
                                            const std::string& expected_digest = {});
     [[nodiscard]] SlotRestoreResult restore_slot(std::uint32_t slot, const std::string& path);
     std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest = {});
+    // Forgets every earlier prompt: the sessions, checkpoints and cached prefixes of the context
+    // cache, on the devices, in host memory and in its disk tier, and the prepared images of the
+    // media cache. Session slot files stay. Raises RequestError(Overloaded) while a request runs;
+    // one that waits starts afterwards.
+    void clear_context_cache();
     // Per-cell occupancy as of the last Engine unit boundary.
     [[nodiscard]] std::vector<SlotState> slot_states() const;
 

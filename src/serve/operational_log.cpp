@@ -525,6 +525,11 @@ void OperationalLog::slot_erased(std::uint32_t slot, std::uint32_t tokens) const
                       std::to_string(tokens) + " tokens"});
 }
 
+void OperationalLog::cache_cleared(std::string_view model) const {
+    write({.severity = OperationalSeverity::Info,
+           .message  = "context cache cleared | " + product::format_pretty_text(model)});
+}
+
 void OperationalLog::slot_auto_save(const ninfer::SlotAutoSaveEvent& event) const {
     std::ostringstream out;
     out << "slot auto-save | " << product::format_pretty_text(event.path) << " | "

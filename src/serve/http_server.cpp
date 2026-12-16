@@ -199,6 +199,7 @@ const char* endpoint_name(std::string_view request_path) noexcept {
     if (path == "/v1/messages/count_tokens") { return "anthropic_count_tokens"; }
     if (path == "/v1/answer_now") { return "answer_now"; }
     if (path == "/v1/load") { return "load"; }
+    if (path == "/v1/cache/clear") { return "cache_clear"; }
     if (path == "/stats") { return "stats"; }
     if (path == "/slots" || path.starts_with("/slots/")) { return "slots"; }
     if (path == "/shutdown") { return "shutdown"; }
@@ -271,8 +272,19 @@ bool requires_api_key(const std::string& api_key, bool webui_enabled,
            !(webui_enabled && request.method == "GET" && !is_api_path(request.path));
 }
 
+namespace {
+
+void set_retry_after(httplib::Response& response, const ApiError& error) {
+    if (error.retry_after_seconds == 0) { return; }
+    response.headers.erase("Retry-After");
+    response.set_header("Retry-After", std::to_string(error.retry_after_seconds));
+}
+
+} // namespace
+
 void write_openai_error(httplib::Response& response, const ApiError& error) {
     response.status = error.status;
+    set_retry_after(response, error);
     response.set_content(make_error_body(error), "application/json");
 }
 
@@ -280,6 +292,7 @@ void write_anthropic_error(httplib::Response& response, const ApiError& api_erro
                            const std::string& request_id) {
     const ApiError error = normalize_anthropic_error(api_error);
     response.status      = error.status;
+    set_retry_after(response, error);
     response.headers.erase("request-id");
     response.set_header("request-id", request_id);
     response.set_content(make_anthropic_error_body(error, request_id), "application/json");
@@ -536,7 +549,7 @@ httplib::Server::HandlerResponse HttpServer::pre_route(const httplib::Request& r
         error.message = "The model is still loading. Retry shortly.";
         // Weight load plus warmup measured ~10s on the 27B and longer on the 35B. Two seconds
         // is a polite poll interval rather than a promise about when readiness arrives.
-        res.set_header("Retry-After", "2");
+        error.retry_after_seconds = 2;
         if (is_anthropic_path(req.path)) {
             write_anthropic_error(res, error, new_anthropic_request_id());
         } else {
@@ -593,7 +606,7 @@ void HttpServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id"},
+             {"Access-Control-Expose-Headers", "x-request-id, request-id, Retry-After"},
              {"Access-Control-Allow-Headers", std::string(kCorsAllowedHeaders)},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
@@ -680,6 +693,10 @@ void HttpServer::register_routes() {
     register_post(R"(/slots/(\d+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_slot_action(req, res);
     });
+    register_post(api_route_pattern("/cache/clear"),
+                  [this](const httplib::Request& req, httplib::Response& res) {
+                      handle_cache_clear(req, res);
+                  });
     // The supervisor's graceful stop: POST /shutdown runs the Ctrl+Break path, gated by its own
     // --admin-token (not the API key). Registered only when a token is set, so the route is
     // absent -- and the port answers 404 -- otherwise.
@@ -904,6 +921,44 @@ void HttpServer::handle_slots(const httplib::Request& req, httplib::Response& re
     }
     res.set_header("Cache-Control", "no-store");
     res.set_content(slots.dump(), "application/json");
+}
+
+// POST /v1/cache/clear: the model forgets every earlier prompt. The body is empty or {}; ?model=
+// names one of several models.
+void HttpServer::handle_cache_clear(const httplib::Request& req, httplib::Response& res) {
+    const auto fail = [&res](int status, std::string code, std::string message) {
+        ApiError error;
+        error.status  = status;
+        error.type    = status >= 500 ? "server_error" : "invalid_request_error";
+        error.code    = std::move(code);
+        error.message = std::move(message);
+        write_openai_error(res, error);
+    };
+    if (!req.body.empty()) {
+        const nlohmann::json body = nlohmann::json::parse(req.body, nullptr, false);
+        if (!body.is_object() || !body.empty()) {
+            fail(400, "invalid_request", "request body must be empty or {}");
+            return;
+        }
+    }
+    try {
+        ModelRegistry::Lease lease = lease_query_model(req);
+        lease.service().clear_cache();
+        registry_->forget_conversations(lease);
+        operational_log_.cache_cleared(lease.instance());
+        res.set_content(nlohmann::json{{"model", lease.instance()}, {"cleared", true}}.dump(),
+                        "application/json");
+    } catch (const ApiException& exception) {
+        write_openai_error(res, exception.error());
+    } catch (const ninfer::RequestError& error) {
+        if (error.kind() == ninfer::RequestErrorKind::Overloaded) {
+            fail(409, "cache_busy", error.what());
+        } else {
+            fail(503, "service_unavailable", error.what());
+        }
+    } catch (const std::invalid_argument& refused) {
+        fail(400, "cache_clear_failed", refused.what());
+    }
 }
 
 // llama.cpp-shaped session persistence: POST /slots/{id}?action=save|restore|erase with

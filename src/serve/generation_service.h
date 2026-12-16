@@ -23,7 +23,7 @@
 namespace ninfer::serve {
 
 struct RequestLifetime;
-struct RequestCapacity;
+class RequestCapacity;
 
 struct GenerationMetrics {
     double prepare_seconds = 0.0;
@@ -244,6 +244,12 @@ public:
     }
     std::uint32_t slot_erase(std::uint32_t slot, const std::string& expected_digest) {
         return engine_->erase_slot(slot, expected_digest);
+    }
+
+    // Forgets every earlier prompt: the Engine's context cache and the answers of repeated reads.
+    void clear_cache() {
+        engine_->clear_context_cache();
+        branch_memo_->clear();
     }
 
     // Requests currently holding ingress capacity (max_concurrency + max_pending_requests).
