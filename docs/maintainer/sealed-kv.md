@@ -124,7 +124,9 @@ emulated fragments.
 - `--tensor-attention positions` and `--graft`.
 - Gemma 4. A full-attention block of it stores its values alone and derives each key by position
   from them. A sealed cache has to store the keys too: `sk4v4` would take 5,560 bytes a token on the
-  26B and `sk2v2` 3,000, against 2,880 for `rk4v4`.
+  26B and `sk2v2` 3,000, against 2,880 for `rk4v4`. Sealing the values alone at two bits would be
+  smaller, but an emulation of it on the 26B (Google's QAT, eight windows of 8,192 code tokens)
+  scored a perplexity of 23.56 against 21.02 in F16 and 20.40 with `rk4v4`.
 - DeepSeek-V4.1-Flash and Hy4-Flash, which keep the caches of their releases.
 
 MTP blocks and drafters beside a sealed cache keep `rk4v4` rows (`unsealed_kv_storage`): their
