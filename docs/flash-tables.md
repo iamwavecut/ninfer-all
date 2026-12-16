@@ -71,7 +71,11 @@ the file system refuses that flag, as overlayfs does), and wakes only as many wo
 remain. On an RTX 4090 host in a container without io_uring, the 64 rows of a decode verification
 took 3.6 ms per round across 64 woken workers; read on the engine thread, the GPU's idle time
 before a verification fell from 2.4 ms to 0.8 ms a round.
-Bulk RAM/hot-set loading and mapped reads retain their existing paths.
+
+On Linux, the `mmap` reader checks all segment lengths before each batch that needs file data. A short segment
+fails the batch before any of its rows enter the cache. Keep the files unchanged while the
+engine runs. Truncation during a mapped copy or a storage fault can still terminate the process.
+Bulk RAM and hot-row loads use their own parallel reads.
 The Windows reader paths have not been run.
 
 On a serving workload with one RTX 3090, the table's pages evicted before the first request, the
