@@ -634,6 +634,44 @@ int check_store(const std::string& label, Cache& cache, const Sequence& sequence
     return failures;
 }
 
+// The public Op holds the head dimension 256. Flint's and Inkling 2's caches, 128 wide, reach the
+// sealed attention from their own Ops, so the calls at 128 enter it directly.
+std::size_t attention_bytes(ops::AttentionHeadGeometry heads, KvCacheStorage storage,
+                            ops::CausalAttentionExecutionEnvelope envelope, std::int32_t batch,
+                            std::int32_t width) {
+    return heads.head_dim == 256 ? ops::causal_softmax_attention_workspace_capacity_bytes(
+                                       heads, storage, envelope, batch, width, width)
+                                 : ops::sealed::attention_workspace_bytes(heads, storage, envelope,
+                                                                          batch, width, width);
+}
+
+void attend(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
+            const Tensor& valid, const Tensor& rows, ops::AttentionHeadGeometry heads,
+            const PagedKVBatchLayerView& cache, ops::CausalAttentionExecutionEnvelope envelope,
+            WorkspaceArena& workspace, Tensor& out, const Tensor* gate = nullptr) {
+    if (heads.head_dim == 256) {
+        ops::causal_softmax_attention(q, k, v, positions, valid, rows, heads, kScale, cache,
+                                      envelope, workspace, out, nullptr, gate);
+        return;
+    }
+    ops::sealed::AttentionTerms terms;
+    if (gate != nullptr) { terms.gate = {.data = gate->data, .type = ops::sealed::RowType::Bf16}; }
+    ops::sealed::attention(&q, k, v, positions, valid, rows, heads, kScale, cache, envelope,
+                           workspace, &out, terms, nullptr);
+}
+
+void append(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& rows,
+            ops::AttentionHeadGeometry heads, const PagedKVBatchLayerView& cache,
+            ops::CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace) {
+    if (heads.head_dim == 256) {
+        ops::causal_softmax_attention_append(k, v, positions, Tensor{}, rows, heads, cache,
+                                             envelope, workspace, nullptr);
+        return;
+    }
+    ops::sealed::attention(nullptr, k, v, positions, Tensor{}, rows, heads, kScale, cache, envelope,
+                           workspace, nullptr, {}, nullptr);
+}
+
 struct CallOptions {
     int width = 1;
     std::vector<int> valid;        // per row, empty: every column is live
@@ -730,8 +768,7 @@ CallResult attend(const std::string& what, Cache& cache, std::vector<Sequence*> 
     envelope.min_visible_keys       = std::max(1U, least);
     envelope.max_visible_keys       = std::max(1U, most);
     envelope.invariant_segment_keys = options.invariant_keys;
-    const std::size_t bytes         = ops::causal_softmax_attention_workspace_capacity_bytes(
-        heads, cache.storage(), envelope, batch, width, width);
+    const std::size_t bytes = attention_bytes(heads, cache.storage(), envelope, batch, width);
     GuardedDeviceBuffer workspace_memory(std::max<std::size_t>(bytes, 256));
     workspace_memory.fill(0xFF);
     WorkspaceArena workspace(DeviceSpan{workspace_memory.data(), workspace_memory.bytes()});
@@ -788,8 +825,8 @@ CallResult attend(const std::string& what, Cache& cache, std::vector<Sequence*> 
             heads, kScale, view, envelope, workspace, &tout, terms, nullptr);
         cuda_synchronize();
     } else {
-        ops::causal_softmax_attention(tq, tk, tv, tp, tvalid, trows, heads, kScale, view, envelope,
-                                      workspace, tout, nullptr, options.gated ? &tgate : nullptr);
+        attend(tq, tk, tv, tp, tvalid, trows, heads, view, envelope, workspace, tout,
+               options.gated ? &tgate : nullptr);
         cuda_synchronize();
     }
 
@@ -1011,14 +1048,12 @@ int append_case(Geometry geometry, KvCacheStorage storage, int start, int width,
             ops::CausalAttentionExecutionEnvelope envelope{};
             envelope.min_visible_keys = envelope.max_visible_keys =
                 static_cast<std::uint32_t>(rows);
-            GuardedDeviceBuffer memory(ops::causal_softmax_attention_workspace_capacity_bytes(
-                heads, storage, envelope, 1, width, width));
+            GuardedDeviceBuffer memory(attention_bytes(heads, storage, envelope, 1, width));
             WorkspaceArena workspace(DeviceSpan{memory.data(), memory.bytes()});
-            ops::causal_softmax_attention_append(
-                Tensor(dk.p, DType::BF16, {geometry.dim, geometry.kv_heads, width, 1}),
-                Tensor(dv.p, DType::BF16, {geometry.dim, geometry.kv_heads, width, 1}),
-                Tensor(dp.p, DType::I32, {width, 1}), Tensor{}, Tensor(drow.p, DType::I32, {1}),
-                heads, cache.view(), envelope, workspace, nullptr);
+            append(Tensor(dk.p, DType::BF16, {geometry.dim, geometry.kv_heads, width, 1}),
+                   Tensor(dv.p, DType::BF16, {geometry.dim, geometry.kv_heads, width, 1}),
+                   Tensor(dp.p, DType::I32, {width, 1}), Tensor(drow.p, DType::I32, {1}), heads,
+                   cache.view(), envelope, workspace);
             cuda_synchronize();
             failures += memory.verify_guards("append workspace");
             sequence.length = rows;
@@ -1091,19 +1126,19 @@ int invariant_case(Geometry geometry, KvCacheStorage storage, std::uint32_t seed
                 envelope.min_visible_keys = envelope.max_visible_keys =
                     static_cast<std::uint32_t>(kStart + kWidth);
                 envelope.invariant_segment_keys = options.invariant_keys;
-                GuardedDeviceBuffer memory(ops::causal_softmax_attention_workspace_capacity_bytes(
-                    heads, storage, envelope, 1, options.width, options.width));
+                GuardedDeviceBuffer memory(
+                    attention_bytes(heads, storage, envelope, 1, options.width));
                 WorkspaceArena workspace(DeviceSpan{memory.data(), memory.bytes()});
                 GuardedDeviceBuffer out(n * q_row * 2);
                 Tensor tout(out.data(), DType::BF16,
                             {geometry.dim, geometry.q_heads, options.width, 1});
-                ops::causal_softmax_attention(
+                attend(
                     Tensor(dq.p, DType::BF16, {geometry.dim, geometry.q_heads, options.width, 1}),
                     Tensor(dk.p, DType::BF16, {geometry.dim, geometry.kv_heads, options.width, 1}),
                     Tensor(dv.p, DType::BF16, {geometry.dim, geometry.kv_heads, options.width, 1}),
                     Tensor(dp.p, DType::I32, {options.width, 1}), Tensor{},
-                    Tensor(drow.p, DType::I32, {1}), heads, kScale, cache.view(), envelope,
-                    workspace, tout, nullptr);
+                    Tensor(drow.p, DType::I32, {1}), heads, cache.view(), envelope, workspace,
+                    tout);
                 cuda_synchronize();
                 const auto got = from_device<std::uint16_t>(out.data(), n * q_row);
                 if (!std::equal(got.begin(), got.end(),
