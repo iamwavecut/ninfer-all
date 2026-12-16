@@ -202,17 +202,18 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
 
     const std::uint64_t columns = stage_boundary_columns(plan);
     const std::size_t hidden = static_cast<std::size_t>(parameters.model.config().text.hidden_size);
+    // A pass may start while the passes before it still hold their slots, one for each stage.
+    const std::size_t slots = std::max<std::size_t>(2, prefill_overlap(parameters));
     // Tests run the staged boundary protocol between ranks on one card.
     const bool force_staged  = [] {
         const char* value = std::getenv("NINFER_FORCE_STAGED_LINKS");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     const StageLinkOptions residual{.slot_bytes   = columns * hidden * sizeof(std::uint16_t),
-                                    .slots        = 2,
+                                    .slots        = slots,
                                     .force_staged = force_staged};
-    const StageLinkOptions control{.slot_bytes   = stage_control_bytes(columns),
-                                   .slots        = 2,
-                                   .force_staged = force_staged};
+    const StageLinkOptions control{
+        .slot_bytes = stage_control_bytes(columns), .slots = slots, .force_staged = force_staged};
     for (std::size_t stage = 1; stage < stages; ++stage) {
         runtime->control.emplace_back(device, 0, stage, control);
     }
@@ -248,6 +249,11 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
         runtime->forward.emplace_back(device, stage, stage + 1, residual);
     }
     runtime->back.emplace(device, stages - 1, 0, residual);
+    if (prefill_overlap(parameters) > 1) {
+        for (std::size_t chunk = 0; chunk <= stages; ++chunk) {
+            runtime->chunk_done.emplace_back(device.rank(stages - 1));
+        }
+    }
     // A masked drafter reads target features from layers that may sit on later stages; such a stage
     // sends each tapped layer's output to rank 0 as soon as the layer has run, on a stream of its
     // own, so the transfer overlaps the stage's later layers.

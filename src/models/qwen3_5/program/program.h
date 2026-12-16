@@ -881,9 +881,13 @@ private:
     friend struct detail::RuntimeContractAccess;
 };
 
+using runtime::PrefillProceed;
+
 struct PrefillProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
+    // The prompt chunks the step ran; zero when a shared pass had computed them.
+    std::uint32_t chunks                  = 0;
     bool complete                         = false;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
@@ -1128,10 +1132,15 @@ public:
     // prefill steps in this unit.
     [[nodiscard]] std::uint32_t prefill_chunk() const noexcept;
     // Runs one prefill step. `max_tokens` (0: none) cuts a text step below the planned chunk, as a
-    // capture frontier cuts it; a step through a media item runs as planned.
-    [[nodiscard]] PrefillProgress
-    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
-                    std::uint32_t max_tokens = 0);
+    // capture frontier cuts it; a step through a media item runs as planned. Where
+    // prefill_overlap() is above one, an uncapped step goes on chunk after chunk, its stages
+    // overlapped, while `proceed` allows it.
+    [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
+                                                  runtime::ExecutionTiming* failed_timing = nullptr,
+                                                  std::uint32_t max_tokens                = 0,
+                                                  const PrefillProceed& proceed           = {});
+    // The prompt chunks one step may run at once: the pipeline stages, else one.
+    [[nodiscard]] std::uint32_t prefill_overlap() const noexcept;
     // The columns and segments a sequence's next prefill step adds to a pass shared with other
     // sequences' last chunks; empty when its step must run alone (a media prompt, a capture or tap
     // inside the rest of the prompt, drafter work, more than one chunk left, ...). A branched read

@@ -31,8 +31,16 @@ inline constexpr std::uint32_t kCausalScoreMaximumTile = 1024;
     return logits == DType::FP32 ? kCausalScoreMaximumTile / 2 : kCausalScoreMaximumTile;
 }
 
+// Prompt chunks one step may run at once: one per pipeline stage (TextContext::set_prompt_proceed).
+// One without stages, and with experts outside the devices' memory, whose copies the host drives
+// layer by layer.
+[[nodiscard]] std::size_t prefill_overlap(const execution::Parameters& parameters) noexcept;
+
 struct DFlashPersistentLayout {
     std::optional<qwen3_5::PagedKVCacheLayout> full;
+    // `prefill_buffers` chunks' features and positions side by side, one for each chunk in flight
+    // (prefill_overlap).
+    std::int32_t prefill_buffers = 1;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;

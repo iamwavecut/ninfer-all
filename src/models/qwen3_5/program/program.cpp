@@ -484,9 +484,9 @@ bool Program::wait_context_transfer() noexcept { return impl_->wait_context_tran
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence,
                                          runtime::ExecutionTiming* failed_timing,
-                                         std::uint32_t max_tokens) {
+                                         std::uint32_t max_tokens, const PrefillProceed& proceed) {
     if (impl_->experts) { impl_->experts->check(); }
-    auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens);
+    auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens, proceed);
     if (impl_->experts) { impl_->experts->check(); }
     return result;
 }
@@ -497,6 +497,10 @@ Program::prefill_batch_unit(SequenceHandle sequence) const noexcept {
 }
 
 std::uint32_t Program::prefill_chunk() const noexcept { return impl_->prefill_chunk; }
+
+std::uint32_t Program::prefill_overlap() const noexcept {
+    return static_cast<std::uint32_t>(detail::prefill_overlap(impl_->parameters));
+}
 
 std::uint32_t Program::prefill_batch_capacity() const noexcept { return impl_->prefill_chunk; }
 

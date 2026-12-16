@@ -2,8 +2,9 @@
 
 `--devices A,B,...` splits the model's layers into one pipeline stage per GPU. Each stage owns its
 layers whole: weights, the KV cache of its attention layers, the recurrent state of its GDN layers,
-and the scratch it runs in. The point is memory: a model that does not fit one card, or a context
-that does not, spreads across several with every card's memory usable for KV.
+and the scratch it runs in. It adds memory: a model that does not fit one card, or a context that
+does not, spreads across several with every card's memory usable for KV. It also reads long prompts
+faster, since the stages work on different chunks of a prompt at once.
 
 | Reference | Use this page to |
 |---|---|
@@ -11,7 +12,13 @@ that does not, spreads across several with every card's memory usable for KV.
 
 ## What it is and is not
 
-**It is a memory feature.** The stages run in sequence: while one computes, the others wait.
+**A long prompt overlaps the stages.** While the second stage runs a prompt's first chunk, the first
+stage runs its second chunk, so K chunks over S stages take the time of about K + S - 1 chunks
+instead of K x S. Two RTX 3090s read a 28,638-token prompt of Qwen3.8-27B 1.8 times as fast as one,
+and four 3.1 times ([measurements](#measured-prompts-over-one-to-four-rtx-3090)). A prompt of one
+chunk gains nothing.
+
+**Decode runs the stages in sequence.** While one computes, the others wait.
 Decode is weight-bandwidth-bound and each stage reads only its own weights, so a single stream is
 about as fast as one GPU, minus the boundary hops. Splitting the batch into micro-batches (two
 rounds in flight) would make each stage read its weights once per micro-batch, so a round of C
@@ -102,12 +109,41 @@ copies into it, and any wrong value disables peer access for that direction. Ref
   (`ScopedDeviceRank`, `ScopedArenaRank`), receives the residual and control block, runs the stage's
   layers and passes the residual on.
 
-## What is not covered yet
+### Overlapped prompt chunks
 
-- **Prefill does not overlap stages.** A prefill chunk runs through the stages in turn and the
-  engine synchronizes after each chunk, so at any moment one stage is busy. Overlapping stages needs
-  micro-chunks inside a chunk (later stages start on micro-chunk 0 while stage 0 runs micro-chunk 1);
-  that changes the chunk shapes the kernels see, and its benefit can only be measured on real cards.
+A prompt step may run chunk after chunk (`prefill_overlap` in `program/planning/startup.h` gives the
+number of chunks in flight, one for each stage). Every chunk keeps its size and its kernels, so the
+tokens and log probabilities are those of one chunk at a time, byte for byte.
+
+- **Issue and collect.** `TextContext::issue_stages` queues a chunk on every stage up to the last
+  stage's send, and `collect_stages` queues what rank 0 receives. The host queues the next chunk
+  while the later stages still run the ones before it, and waits for the oldest once as many are
+  under way as there are stages. Events on the stage links order the streams, so a stage starts a
+  chunk as soon as it has both finished the previous one and received the new one's residual. Only a
+  prompt's last chunk needs its residual back for the head; the drafter's MTP layer and the taps take
+  theirs from every chunk they read.
+- **What each chunk in flight owns.** The stage links hold one slot for each chunk under way. A
+  DFlash or DFlash2 drafter keeps one pair of feature and position buffers for each, beside the two
+  slots of every tap's link.
+- **When a step ends.** The Engine asks after each chunk whether the step goes on
+  (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
+  waiting request that a free lane can take, or a cancellation, ends it at the next chunk. Other
+  prompts and a full Engine's queue let it run four chunks a stage, which keeps about four fifths of
+  the gain. While another request generates, a step stays one chunk, so that the stream waits for
+  one chunk between its tokens as on one device. Where a checkpoint is captured, the stages drain.
+- **Qwen3.8-Flash-Next's family** (Edge0, dense Qwen4 and Qwen4-35B-A3B included) queues prompt
+  steps without waiting for them. Each stage has an input buffer for every chunk under way, the MTP
+  layer's embeddings wait on rank 0 for the head stage to reach their chunk, and a request that
+  reports its progress waits for chunks in their order instead of draining the stages after each.
+- **Where the stages take turns.** Routed experts in host memory or in the artifact's files are
+  copied layer by layer as the host sees each layer's routes, so a Qwen3.5-core model's step with
+  such experts stays one chunk. Scoring (`ninfer-perplexity`) reads a window at a time.
+
+Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Dexter-1 have no pipeline stages, so there is
+nothing to overlap.
+
+## Vision, drafters and the context cache
+
 - **Vision works** across stages with resident or CPU residency. The tower, the encode workspace
   and the scatter of the image's embeddings into the prompt stay on rank 0 with the embedding, before
   the layers run; the only thing later stages need is the multimodal RoPE positions, three rows per
@@ -186,11 +222,41 @@ above.
   artifact carries, each compared with the same backend on one device), Vision plain and with MTP
   (an image prompt spanning two prefill chunks, when the artifact has a tower), and a continuation
   that reuses the context cache. `NINFER_TEST_DEVICE_IDS=0,1` puts the stages on real cards.
+- Overlapped prompts: every row of that test reads a prompt of eight 512-token chunks, more than its
+  stages hold at once, and two more that enter together, whose first tokens and log probabilities
+  must also equal one device's. `ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_STAGES_ONLY=1`
+  does the same for Qwen3.8-Flash-Next's family, also with observed progress.
+  `ninfer_prefill_pacing_test` checks the service a step of several chunks is charged.
 - `ninfer_qwen3_5_loading_real_test`: the default split covers the model, gives the head stage
   fewer layers, and gives a device with twice the memory more.
 
 Ranks sharing a device cannot show a wrong-device pointer: a stale pointer into "another rank's"
 memory still works there. That class of bug needs a real second card.
+
+## Measured: prompts over one to four RTX 3090
+
+One host with four RTX 3090s (350 W, the default limit; PCIe 4.0 x8, x8, x4 and x8, no peer access;
+driver 595.99.02, EPYC 7543), CUDA 13.4, `ninfer-serve --max-context 40960 --max-concurrency 1` with
+BF16 KV and every expert on the GPUs, one request at a time, each prompt new to the server and run
+once. Prompt speed in tok/s:
+
+| Model | Prompt tokens | One card | Two | Three | Four |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.8-27B | 3,712 | 1,704 | 2,413 | 2,576 | 2,572 |
+| | 28,638 | 1,450 | 2,555 | 3,692 | 4,495 |
+| | 27,846 | 1,448 | 2,591 | 3,717 | 4,714 |
+| Qwen3.6-35B-A3B | 3,712 | 6,874 | 9,653 | 10,016 | 10,340 |
+| | 28,638 | 5,617 | 10,019 | 13,149 | 16,914 |
+| | 27,846 | 5,431 | 9,948 | 13,091 | 16,855 |
+| Qwen4-35B-A3B UD-IQ4_XS | 3,723 | 6,199 | 5,586 | 5,499 | 4,855 |
+| | 28,649 | 6,287 | 9,622 | 11,193 | 11,761 |
+| | 27,857 | 6,188 | 9,548 | 11,153 | 12,123 |
+
+Each split gives the tokens it gives one chunk at a time, and decode keeps its speed: 41.2 to 47.6
+tok/s for the 27B on one card and on every split. Qwen4-35B-A3B's chunk is 4,096 tokens, so its
+shortest prompt is one chunk, which only crosses more cards as their number grows. With three MTP
+drafts two cards read the two long prompts at 2,337 and 2,433 tok/s (27B), 9,645 and 9,568
+(35B-A3B), and 8,499 and 8,539 (Qwen4-35B-A3B).
 
 ## Measured on two real GPUs (2026-09-21)
 
@@ -203,7 +269,7 @@ int8 KV. Neither box has peer access, so every boundary transfer goes through pi
 | CLI, prefill chunk 1024, splits 20/44, 44/20, 32/32 and the default | output identical to one device | output identical across splits, and identical to the 3090 output |
 | Decode, plain | 46.9 tok/s on one card, 48.5 split | 24.1 tok/s |
 | Decode, MTP3 | 100.2 tok/s on one card, 105.3 split | 52.6 tok/s |
-| Prefill | 1.56k tok/s on one card and split | 825 tok/s |
+| Prefill, one chunk at a time | 1.56k tok/s on one card and split | 825 tok/s |
 | Weights per card (default split) | 15.3 GiB on one card, 8.35 GiB on the first split card | 7.71 GiB |
 | `--kv-capacity auto` at `--max-context 262144` | one card: refused (minimum reservation 9.2 GB, 8.76 GB free after weights); split: 262,144 tokens, 11.2 GiB free afterwards | 262,144 tokens, 3.9 GiB free afterwards |
 
@@ -214,9 +280,8 @@ itself the same way, because lane batching changes the arithmetic.
 
 What this says: the split costs nothing measurable at decode on PCIe 3.0 x16 (one 20 KB residual
 crossing per stage boundary per token is about 25 us against a ~21 ms step), and it is what makes the
-27B's full 262,144-token context fit at all. It does not speed anything up: prefill is the same and
-decode is within noise. The A4000 pair runs the 27B with its full context and its decode rate matches
-the plan's estimate for a pipeline on 448 GB/s cards.
+27B's full 262,144-token context fit at all. The A4000 pair runs the 27B with its full context and
+its decode rate matches the plan's estimate for a pipeline on 448 GB/s cards.
 
 On a card with fewer SMs than the tuned route tables assume (the A4000 has 48), a GDN gating
 schedule whose cooperative grid would not be resident falls through to the first later route that
@@ -249,11 +314,11 @@ two by the default split, mean of two or three runs. Every split run generated t
 | | 2x RTX 3090 | 2x RTX 4090 | 2x RTX 5090 | 2x A100 PCIe |
 |---|---|---|---|---|
 | 27B DFlash2, short, decode | 206.1 / 223.2 | 264.8 / 264.8 | 416.4 / 418.4 | 242.5 / 233.8 |
-| 27B DFlash2, long, prefill | 1,247 / 1,270 | 2,267 / 2,227 | 2,965 / 2,990 | 1,357 / 1,297 |
+| 27B DFlash2, long, prefill, one chunk at a time | 1,247 / 1,270 | 2,267 / 2,227 | 2,965 / 2,990 | 1,357 / 1,297 |
 | 27B DFlash2, long, decode | 106.5 / 114.6 | 135.6 / 135.6 | 213.6 / 214.3 | 125.7 / 130.9 |
 | 27B plain, short, decode | 47.9 / 48.9 | 55.8 / 55.5 | 91.7 / 91.0 | 52.3 / 54.7 |
 | 35B-A3B DFlash, short, decode | 482.8 / 490.7 | 837.0 / 818.2 | 1,260 / 1,225 | 475.0 / 365.9 |
-| 35B-A3B DFlash, long, prefill | 6,320 / 6,233 | 12,033 / 11,667 | 11,300 / 11,750 | 7,327 / 5,173 |
+| 35B-A3B DFlash, long, prefill, one chunk at a time | 6,320 / 6,233 | 12,033 / 11,667 | 11,300 / 11,750 | 7,327 / 5,173 |
 | 35B-A3B DFlash, long, decode | 195.8 / 205.5 | 343.0 / 337.3 | 471.7 / 462.2 | 199.2 / 197.2 |
 | 35B-A3B plain, short, decode | 206.1 / 207.9 | 274.0 / 268.7 | not run | 207.6 / 181.9 |
 

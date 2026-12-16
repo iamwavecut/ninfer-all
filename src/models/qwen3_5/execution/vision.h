@@ -104,6 +104,9 @@ public:
     void reuse_embeddings(const VisionEmbeddings& embeddings) { embeddings_ = embeddings; }
 
     [[nodiscard]] VisionChunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
+    // Whether prepare_chunk of these tokens holds a media item's columns, and so its encode.
+    [[nodiscard]] bool touches_item(std::uint32_t begin,
+                                    std::uint32_t nominal_length) const noexcept;
     // One visual column of an encoded chunk on the device, for an MTP bridge.
     [[nodiscard]] Tensor bridge_column(const VisionChunk& chunk, std::int32_t column);
     // Overlay residency: starts the encode of the next item ahead of its prefill unit so its window

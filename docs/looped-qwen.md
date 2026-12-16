@@ -462,7 +462,7 @@ Decode in tok/s with the code prompt at `T = 3`, one run each:
 | Qwen3.8-27B GSQ-RCO IQ3_S | 44.5 | 44.5 | 57.9 | 121.4 | 151.3 |
 | Ternary Bonsai 2.5 PTQ1_0 | 73.1 | 73.1 | 77.6 | 152.1 | 160.0 |
 
-Two stages run one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
+Two stages decode one request at one device's rate. Tensor parallelism decodes 6 to 41% faster.
 
 ### Context cache and serving
 

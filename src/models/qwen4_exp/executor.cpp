@@ -1104,6 +1104,21 @@ struct LoopPlanes {
     }
 };
 
+// Host inputs on their way to a rank, and the event after the last upload that reads them. A later
+// pipeline stage reads a prompt chunk's inputs only as it gets to the chunk, when the first stage
+// is already chunks ahead, so each takes turns with as many as the chunks under way.
+struct StagedInputs {
+    std::unique_ptr<PinnedHostBuffer> host;
+    cudaEvent_t read = nullptr;
+};
+
+// The cells of an MTP pass (stage_mtp), and over pipeline stages their token embeddings, which rank
+// 0 looks up as soon as its part of the chunk is done and the head rank takes when it gets to them.
+struct StagedCells : StagedInputs {
+    DeviceBuffer ids, scatter, rows; // rank 0
+    cudaEvent_t embedded = nullptr;  // rank 0
+};
+
 // What one device holds for the layers it runs: activation planes sized for a full chunk and a
 // scoped workspace.
 struct RankState {
@@ -1112,8 +1127,8 @@ struct RankState {
     DeviceBuffer activations;
     std::unique_ptr<DeviceArena> workspace;
     DeviceBuffer block_table, sequence_tables;
-    std::unique_ptr<PinnedHostBuffer> staging;
-    cudaEvent_t staged = nullptr;
+    std::vector<StagedInputs> inputs; // in turn, a pass's at `turn`
+    std::size_t turn   = 0;
     cudaEvent_t done   = nullptr;
     cudaEvent_t copied = nullptr; // its stack has been copied in from the previous rank
     cudaEvent_t routes = nullptr; // the last pass's routes reached the host
@@ -1367,6 +1382,9 @@ struct Executor::Impl {
     // The warm-up runs every draft step of a chain a probability floor would end early.
     bool every_step = false;
     std::array<StallEvents, 8> stall_events{};
+    // mark_prompt()'s events on the head stream, in turn, and the marks so far.
+    std::vector<cudaEvent_t> prompt_marks;
+    std::uint64_t prompt_marked = 0;
     std::size_t stall_next = 0;
     std::uint64_t stalls   = 0;
     double stall_seconds   = 0.0;
@@ -1442,11 +1460,11 @@ struct Executor::Impl {
     // that take a Vision embedding, staged from the host.
     DeviceBuffer mtp_ids, mtp_positions, mtp_rope, mtp_axes, mtp_scatter, ngram_prefetch_tokens;
     DeviceBuffer mtp_logprobs;
-    std::unique_ptr<PinnedHostBuffer> mtp_staging;
+    std::vector<StagedCells> mtp_staging; // in turn, the last stage_mtp()'s at mtp_turn
+    std::size_t mtp_turn = 0;
     // A sampled chain's samplers [sequences] and keys [draft_tokens][rows], and their staging.
     DeviceBuffer mtp_draft_configs, mtp_draft_keys;
     std::unique_ptr<PinnedHostBuffer> mtp_draft_staging;
-    cudaEvent_t mtp_staged = nullptr;
     // Plain decode steps of several sequences defer the MTP block's catch-up (decode): each
     // step's final stacks wait in deferred_stacks, in a block of `slots` steps for each column of
     // the run, until settle_mtp() runs one catch-up over all of the run's cells, before anything
@@ -2194,7 +2212,9 @@ struct Executor::Impl {
         }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
-            if (rank.staged != nullptr) { cudaEventDestroy(rank.staged); }
+            for (const StagedInputs& inputs : rank.inputs) {
+                if (inputs.read != nullptr) { cudaEventDestroy(inputs.read); }
+            }
             if (rank.done != nullptr) { cudaEventDestroy(rank.done); }
             if (rank.copied != nullptr) { cudaEventDestroy(rank.copied); }
             if (rank.routes != nullptr) { cudaEventDestroy(rank.routes); }
@@ -2212,9 +2232,19 @@ struct Executor::Impl {
                 if (lane != nullptr) { cudaStreamDestroy(lane); }
             }
         }
-        if (mtp_staged != nullptr) {
+        for (const StagedCells& cells : mtp_staging) {
+            if (cells.read != nullptr) {
+                RankBinding bind(device, model.head_rank());
+                cudaEventDestroy(cells.read);
+            }
+            if (cells.embedded != nullptr) {
+                RankBinding bind(device, 0);
+                cudaEventDestroy(cells.embedded);
+            }
+        }
+        for (const cudaEvent_t mark : prompt_marks) {
             RankBinding bind(device, model.head_rank());
-            cudaEventDestroy(mtp_staged);
+            cudaEventDestroy(mark);
         }
         if (follow_done != nullptr) {
             RankBinding bind(device, model.head_rank());
@@ -3571,10 +3601,13 @@ struct Executor::Impl {
             rank.route_done.fill(0);
             // ids, positions, RoPE positions, scatter columns, three-axis RoPE positions, LoopCD
             // lanes, rows.
-            rank.staging = std::make_unique<PinnedHostBuffer>(
-                round_up(t * kStagedWords * 4) +
-                round_up(std::uint64_t(config.ngram_heads()) * t * row_b));
-            CUDA_CHECK(cudaEventCreateWithFlags(&rank.staged, cudaEventDisableTiming));
+            rank.inputs.resize(model.stages().stages());
+            for (StagedInputs& inputs : rank.inputs) {
+                inputs.host = std::make_unique<PinnedHostBuffer>(
+                    round_up(t * kStagedWords * 4) +
+                    round_up(std::uint64_t(config.ngram_heads()) * t * row_b));
+                CUDA_CHECK(cudaEventCreateWithFlags(&inputs.read, cudaEventDisableTiming));
+            }
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.done, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.copied, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&rank.routes, cudaEventDisableTiming));
@@ -4892,7 +4925,20 @@ struct Executor::Impl {
             mtp_rope      = DeviceBuffer(cells * 4);
             mtp_axes      = DeviceBuffer(cells * 3 * 4);
             mtp_scatter   = DeviceBuffer(cells * 4);
-            mtp_staging   = std::make_unique<PinnedHostBuffer>(cells * 7 * 4);
+            const std::size_t stages = model.stages().stages();
+            mtp_staging.resize(stages > 1 ? stages + 1 : 1);
+            for (StagedCells& staged : mtp_staging) {
+                staged.host = std::make_unique<PinnedHostBuffer>(cells * 7 * 4);
+                CUDA_CHECK(cudaEventCreateWithFlags(&staged.read, cudaEventDisableTiming));
+                if (stages == 1) { continue; }
+                RankBinding first(device, 0);
+                staged.ids     = DeviceBuffer(cells * 4);
+                staged.scatter = DeviceBuffer(cells * 4);
+                staged.rows    = DeviceBuffer(cells * config.hidden_size * 2);
+                CUDA_CHECK(cudaEventCreateWithFlags(&staged.embedded, cudaEventDisableTiming));
+                memory.ranks[0].workspace_bytes +=
+                    staged.ids.bytes + staged.scatter.bytes + staged.rows.bytes;
+            }
             // Sixteen plain steps of up to eight sequences, more steps of fewer.
             deferred_cells = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 options.prefill_chunk, 16 * std::min<std::uint64_t>(options.sequences, 8)));
@@ -4911,7 +4957,6 @@ struct Executor::Impl {
                 mtp_draft_keys    = DeviceBuffer(key_bytes);
                 mtp_draft_staging = std::make_unique<PinnedHostBuffer>(config_bytes + key_bytes);
             }
-            CUDA_CHECK(cudaEventCreateWithFlags(&mtp_staged, cudaEventDisableTiming));
             if (follows()) {
                 const std::uint64_t follow_cells = options.draft_tokens + 2;
                 const std::uint64_t rows =
@@ -6019,9 +6064,11 @@ struct Executor::Impl {
         }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
-            // The staging buffer is rewritten only once the previous upload has left it.
-            CUDA_CHECK(ninfer::wait_for_event(rank.staged));
-            auto* base = static_cast<std::byte*>(rank.staging->data());
+            // The turn's buffer is rewritten only once its previous uploads have left it.
+            rank.turn            = (rank.turn + 1) % rank.inputs.size();
+            StagedInputs& inputs = rank.inputs[rank.turn];
+            CUDA_CHECK(ninfer::wait_for_event(inputs.read));
+            auto* base        = static_cast<std::byte*>(inputs.host->data());
             const auto upload = [&](void* target, std::size_t at,
                                     const std::vector<std::int32_t>& values) {
                 std::memcpy(base + at, values.data(), values.size() * 4);
@@ -6042,19 +6089,19 @@ struct Executor::Impl {
                 CUDA_CHECK(cudaEventRecord(rank.rows_fork, rank.stream));
             } else if (table && read_rows && rank.rank == rows_rank) {
                 // The rows are read while the layers before the PLE layer run; stage_rows()
-                // uploads them and marks the staging buffer free.
+                // uploads them and marks the turn's buffer free.
                 table->submit(row_ids, staged_rows(rank, row_ids.size() * row_b));
                 rows_waited = false;
             }
             if (!ple_on(rank.rank) || !read_rows) {
-                CUDA_CHECK(cudaEventRecord(rank.staged, rank.stream));
+                CUDA_CHECK(cudaEventRecord(inputs.read, rank.stream));
             }
         }
     }
 
     // The n-gram rows' place in a rank's staging buffer.
     std::span<std::uint8_t> staged_rows(RankState& rank, std::size_t bytes) const {
-        auto* base = static_cast<std::byte*>(rank.staging->data());
+        auto* base = static_cast<std::byte*>(rank.inputs[rank.turn].host->data());
         return {reinterpret_cast<std::uint8_t*>(
                     base + round_up(kStagedWords * 4 * std::uint64_t(options.prefill_chunk))),
                 bytes};
@@ -6075,7 +6122,7 @@ struct Executor::Impl {
         }
         const cudaStream_t s = rank.projected != nullptr ? rank.side.stream : rank.stream;
         CUDA_CHECK(cudaMemcpyAsync(rank.rows, rows.data(), bytes, cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaEventRecord(rank.staged, s));
+        CUDA_CHECK(cudaEventRecord(rank.inputs[rank.turn].read, s));
     }
 
     // Whether a pass of `t` tokens projects its n-gram rows beside the layers before the PLE layer
@@ -11284,9 +11331,11 @@ struct Executor::Impl {
     void stage_mtp(std::span<const std::int32_t> ids, std::span<const std::int32_t> positions,
                    std::span<const std::int32_t> rope, std::span<const std::int32_t> axes = {},
                    std::span<const std::int32_t> scatter = {}) {
-        RankState& rank = ranks[model.head_rank()];
-        CUDA_CHECK(ninfer::wait_for_event(mtp_staged));
-        auto* host                 = static_cast<std::int32_t*>(mtp_staging->data());
+        RankState& rank           = ranks[model.head_rank()];
+        mtp_turn                  = (mtp_turn + 1) % mtp_staging.size();
+        const StagedCells& staged = mtp_staging[mtp_turn];
+        CUDA_CHECK(ninfer::wait_for_event(staged.read));
+        auto* host                 = static_cast<std::int32_t*>(staged.host->data());
         const std::size_t capacity = mtp_ids.bytes / 4;
         const auto upload = [&](const DeviceBuffer& target, std::size_t at,
                                 std::span<const std::int32_t> values) {
@@ -11300,7 +11349,7 @@ struct Executor::Impl {
         upload(mtp_rope, 2 * capacity, rope);
         upload(mtp_axes, 3 * capacity, axes);
         upload(mtp_scatter, 6 * capacity, scatter);
-        CUDA_CHECK(cudaEventRecord(mtp_staged, rank.stream));
+        CUDA_CHECK(cudaEventRecord(staged.read, rank.stream));
     }
 
     // Puts `count` FP32 stacks into an MTP pass's input plane (BF16, plane a of the head rank) from
@@ -11316,9 +11365,11 @@ struct Executor::Impl {
     // The token embeddings of `n` cells into `out` (BF16 [hidden, n] on the head rank) from their
     // ids at `ids` (device I32 [n], head rank); a catch-up's `media` runs take the prompt's Vision
     // embeddings into the cells mtp_scatter names. The table and the embeddings live on rank 0, so
-    // a split model looks the rows up there and copies them over.
+    // a split model looks the rows up there and copies them over: those of `staged` cells, whose
+    // ids are the host's, right after rank 0's part of the chunk, without waiting for the head
+    // rank.
     void embed_cells(const std::int32_t* ids, std::int32_t n, void* out,
-                     std::span<const MediaRun> media) {
+                     std::span<const MediaRun> media, const StagedCells* staged) {
         const std::size_t head = model.head_rank();
         const auto h           = static_cast<std::int32_t>(config.hidden_size);
         RankState& last        = ranks[head];
@@ -11340,6 +11391,32 @@ struct Executor::Impl {
             return;
         }
         RankState& first = ranks[0];
+        if (staged != nullptr) {
+            const auto* host = static_cast<const std::int32_t*>(staged->host->data());
+            {
+                RankBinding bind(device, 0);
+                CUDA_CHECK(cudaMemcpyAsync(staged->ids.p, host, std::size_t(n) * 4,
+                                           cudaMemcpyHostToDevice, first.stream));
+                if (!media.empty()) {
+                    const auto cells = std::size_t(media.back().offset + media.back().count);
+                    CUDA_CHECK(cudaMemcpyAsync(staged->scatter.p, host + 6 * (mtp_ids.bytes / 4),
+                                               cells * 4, cudaMemcpyHostToDevice, first.stream));
+                }
+                Tensor rows(staged->rows.p, DType::BF16, {h, n});
+                ops::embedding(Tensor(staged->ids.p, DType::I32, {n}), embedding_table, rows,
+                               first.stream);
+                take_media(staged->rows.p, static_cast<std::int32_t*>(staged->scatter.p),
+                           first.stream);
+                CUDA_CHECK(cudaEventRecord(staged->embedded, first.stream));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(last.stream, staged->embedded, 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(out, device.rank(head).device, staged->rows.p,
+                                           device.rank(0).device, std::size_t(h) * n * 2,
+                                           last.stream));
+            // The turn's buffers, rank 0's included, are free once the rows are over.
+            CUDA_CHECK(cudaEventRecord(staged->read, last.stream));
+            return;
+        }
         CUDA_CHECK(cudaEventRecord(last.done, last.stream));
         {
             RankBinding bind(device, 0);
@@ -11377,7 +11454,7 @@ struct Executor::Impl {
     // the rank's stack plane, the layer's attention input in its mixed plane. A catch-up (not
     // `drafting`) over a media prompt's images or video takes their Vision embeddings (`media`).
     void mtp_enter(const std::int32_t* ids, std::int32_t n, bool drafting,
-                   std::span<const MediaRun> media = {}) {
+                   std::span<const MediaRun> media = {}, const StagedCells* staged = nullptr) {
         RankState& rank      = ranks[model.head_rank()];
         // MTP can overwrite the head rank's staging between target passes.
         if (tensor() && stream_slots != 0) {
@@ -11389,7 +11466,7 @@ struct Executor::Impl {
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto hc        = static_cast<std::int32_t>(config.hc_count);
         const float eps      = config.rms_norm_eps;
-        embed_cells(ids, n, rank.mixed, media);
+        embed_cells(ids, n, rank.mixed, media, staged);
         Tensor embedded(rank.mixed, DType::BF16, {h, n});
         Tensor embedded_norm(rank.d, DType::BF16, {h, n});
         Tensor token(rank.e, DType::BF16, {h, n});
@@ -11460,14 +11537,16 @@ struct Executor::Impl {
     // expert; else neither.
     // A catch-up over a media prompt's images or video takes their Vision embeddings (`media`)
     // and rotates its cells at the three-axis positions in mtp_axes (`axes`); the cells' 1-D RoPE
-    // positions are at `rope`.
+    // positions are at `rope`. `staged`: where the host still holds the cells, over pipeline
+    // stages.
     void mtp_pass(std::span<const MtpPart> parts, std::int32_t n, const std::int32_t* ids,
                   const std::int32_t* positions, const std::int32_t* rope, bool drafting,
-                  std::span<const MediaRun> media = {}, bool axes = false) {
+                  std::span<const MediaRun> media = {}, bool axes = false,
+                  const StagedCells* staged = nullptr) {
         RankState& rank       = ranks[model.head_rank()];
         const LayerPlan& plan = mtp->layer;
         const bool kv_only    = !drafting && !(cache && mtp_expert_layer());
-        mtp_enter(ids, n, drafting, media);
+        mtp_enter(ids, n, drafting, media, staged);
         // The target pass's rotation state, which the cells' replaces until their attention ends.
         const bool target_axes          = std::exchange(mrope, axes);
         std::int32_t* const target_rope = rank.mrope;
@@ -11900,7 +11979,8 @@ struct Executor::Impl {
         stage_mtp(ids, positions, rope, three, scatter);
         mtp_pass(parts, n, static_cast<const std::int32_t*>(mtp_ids.p),
                  static_cast<const std::int32_t*>(mtp_positions.p),
-                 static_cast<const std::int32_t*>(mtp_rope.p), false, media, axes);
+                 static_cast<const std::int32_t*>(mtp_rope.p), false, media, axes,
+                 model.head_rank() != 0 ? &mtp_staging[mtp_turn] : nullptr);
     }
 
     // Runs an MTP chain of one sequence, `body`, on the head rank's stream from its shape's graph
@@ -12476,7 +12556,7 @@ struct Executor::Impl {
             replay_chain(shape, drafting.front(), graph, body);
         };
         if (misses) { misses->keep_alive(); }
-        auto* host     = static_cast<std::int32_t*>(mtp_staging->data());
+        auto* host     = static_cast<std::int32_t*>(mtp_staging[mtp_turn].host->data());
         auto* logprobs = reinterpret_cast<float*>(host + mtp_ids.bytes / 4);
         std::vector<std::uint32_t> lengths(b, static_cast<std::uint32_t>(k));
         std::size_t ran = k;
@@ -13679,6 +13759,28 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
 
 cudaStream_t Executor::head_stream() const noexcept {
     return impl_->ranks[impl_->model.head_rank()].stream;
+}
+
+std::uint32_t Executor::pipeline_stages() const noexcept {
+    return static_cast<std::uint32_t>(impl_->model.stages().stages());
+}
+
+std::uint64_t Executor::mark_prompt() {
+    RankBinding bind(impl_->device, impl_->model.head_rank());
+    if (impl_->prompt_marks.empty()) {
+        impl_->prompt_marks.resize(pipeline_stages());
+        for (cudaEvent_t& mark : impl_->prompt_marks) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&mark, cudaEventDisableTiming));
+        }
+    }
+    const std::uint64_t mark = impl_->prompt_marked++;
+    CUDA_CHECK(
+        cudaEventRecord(impl_->prompt_marks[mark % impl_->prompt_marks.size()], head_stream()));
+    return mark;
+}
+
+void Executor::wait_prompt_mark(std::uint64_t mark) {
+    CUDA_CHECK(ninfer::wait_for_event(impl_->prompt_marks[mark % impl_->prompt_marks.size()]));
 }
 
 std::string Executor::expert_execution_profile() const {

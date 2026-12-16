@@ -610,6 +610,13 @@ public:
     // clears the borrow. No consumer thread mutates Program state through this method.
     void bind_cancellation(const std::atomic<bool>* cancelled) noexcept;
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
+    // The pipeline stages the layers run in, whose prompt chunks overlap: forward() queues a chunk
+    // while the later stages still run the ones before it.
+    [[nodiscard]] std::uint32_t pipeline_stages() const noexcept;
+    // Marks head_stream() behind the work queued so far; wait_prompt_mark() returns once the stream
+    // is past the mark.
+    [[nodiscard]] std::uint64_t mark_prompt();
+    void wait_prompt_mark(std::uint64_t mark);
 
 private:
     struct Impl;

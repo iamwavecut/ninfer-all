@@ -1614,6 +1614,65 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
     return true;
 }
 
+// Pipeline stages run prompt chunks overlapped: the first stage takes the next chunk while the
+// later stages still run the ones before it, with or without the MTP block's catch-up, whose token
+// embeddings cross from the first device to the last. Over two stages and over every listed device
+// a prompt of eight chunks, two such prompts at once and a prompt whose progress is observed give
+// the tokens and log probabilities of one device.
+void overlapped_stages_test(const char* artifact) {
+    auto o = options(artifact);
+    if (o.devices.size() < 2) {
+        check(false, "overlapped stages need two devices in NINFER_FLASH_NEXT_DEVICES");
+        return;
+    }
+    const std::vector<int> devices = o.devices;
+    o.max_context                  = 4608;
+    o.max_concurrency              = 2;
+    o.kv_capacity                  = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4608);
+    auto r                         = request(24);
+    r.execution.logprobs           = true;
+    const bool drafts              = std::getenv("NINFER_FLASH_NEXT_STAGES_PLAIN") == nullptr;
+    for (const std::uint32_t k : {0U, 3U}) {
+        if (k != 0 && !drafts) { break; }
+        if (k != 0) {
+            o.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
+            o.speculative.draft_tokens = k;
+        }
+        std::vector<ninfer::GenerationResult> alone;
+        std::vector<std::size_t> widths{1, 2};
+        if (devices.size() > 2) { widths.push_back(devices.size()); }
+        for (const std::size_t stages : widths) {
+            o.devices.assign(devices.begin(), devices.begin() + std::ptrdiff_t(stages));
+            ninfer::Engine engine(o);
+            std::vector<ninfer::GenerationResult> results;
+            results.push_back(engine.generate(engine.prepare_tokens(tokens(4000, 21)), r));
+            PromptSteps seen;
+            results.push_back(engine
+                                  .submit(engine.prepare_tokens(tokens(3900, 22)), r,
+                                          ninfer::OutputConsumerMode::Streaming,
+                                          {.prompt_progress = true})
+                                  .wait(&seen));
+            check(!seen.processed.empty() && seen.processed.back() == 3900 &&
+                      std::is_sorted(seen.processed.begin(), seen.processed.end()),
+                  "a prompt over " + std::to_string(stages) + " stages reports its progress");
+            auto first  = engine.submit(engine.prepare_tokens(tokens(3000, 23)), request(1));
+            auto second = engine.submit(engine.prepare_tokens(tokens(2600, 24)), request(1));
+            results.push_back(first.wait());
+            results.push_back(second.wait());
+            if (stages == 1) {
+                alone = std::move(results);
+                continue;
+            }
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                check(same_logprobs(results[i], alone[i]),
+                      "prompt " + std::to_string(i) + " over " + std::to_string(stages) +
+                          " stages with " + std::to_string(k) + " drafts is one device's");
+            }
+        }
+    }
+    std::cout << "OVERLAPPED_STAGES failures=" << failures << '\n';
+}
+
 // The peers fork inside a chunk. A marker at the fork, a cached shorter prompt and a
 // concurrent reader must all leave the same products as a serial pass without reuse.
 void stable_prefill_test(const char* artifact) {
@@ -2038,6 +2097,11 @@ int run_test() {
     if (const char* vision_only = std::getenv("NINFER_FLASH_NEXT_VISION_ONLY");
         vision_only && std::string_view(vision_only) == "1") {
         vision_residency_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* stages = std::getenv("NINFER_FLASH_NEXT_STAGES_ONLY");
+        stages && std::string_view(stages) == "1") {
+        overlapped_stages_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* stable = std::getenv("NINFER_FLASH_NEXT_STABLE_ONLY");

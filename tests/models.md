@@ -182,6 +182,10 @@ run ends with it when `NINFER_FLASH_NEXT_DEVICES` lists two or more devices): a 
 of three chunks prefills with `--tensor-parallel` over those devices and decodes 8 tokens, whose
 first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
 experts refuse tensor parallelism; the test then reports the refusal.
+`NINFER_FLASH_NEXT_STAGES_ONLY=1` compares one device with the first two and with all the listed
+devices as pipeline stages (an artifact that fits one device, MTP drafts included;
+`NINFER_FLASH_NEXT_STAGES_PLAIN=1` leaves them out): prompts of up to eight chunks, alone, two at
+once and with observed progress, give the same tokens and log probabilities.
 `NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
 on GPU 0 with host experts (with Qwen4-35B-A3B also one with device experts, which must take their
 own automatic width and floor and draft); `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests

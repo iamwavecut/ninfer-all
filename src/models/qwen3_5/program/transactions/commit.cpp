@@ -52,6 +52,7 @@ PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillSt
     PrefillProgress out;
     out.summary                 = step.summary;
     out.processed_prompt_tokens = step.processed_prompt_tokens;
+    out.chunks                  = step.chunks;
     out.complete                = step.complete;
     out.timing                  = step.timing;
     if (step.complete) {
