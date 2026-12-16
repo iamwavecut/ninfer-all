@@ -1,6 +1,6 @@
 # Qwen4 performance
 
-Compare RTX 3090 and RTX 5090 results at a given context depth.
+Compare RTX 3090, RTX 5090 and Tesla V100 results at a given context depth.
 
 [Return to Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)
 
@@ -793,3 +793,34 @@ Not measured: the eight-row Q8 blocks on shapes other than this model's; an `Arc
 DeepSeek-V4.1 and Hy4-Flash; the tensor-core form for the NVFP4 experts of Inkling 2 and Edge0;
 side-stream chains on an RTX 40 series card; tensor parallelism and pipeline stages with these
 defaults.
+
+## Speed on a Tesla V100
+
+One Tesla V100-SXM2 (32 GB, limited to 250 W of its default 300 W, ECC on, 877 MHz memory; driver
+580.159.03, Xeon Gold 6130, PCIe 3.0 x16), the CUDA 12.9 package, every expert on the GPU, BF16 KV,
+the IQ4_NL table, greedy, 128 tokens (256 after the shortest prompt) through `ninfer-serve`, one
+request at a time, 2026-12-16. Prompt and decode, tok/s; two runs where a range is given:
+
+| Artifact, drafts | 137 tokens | 1,259 tokens | 8,633 tokens | 32,211 tokens |
+|---|---:|---:|---:|---:|
+| UD-IQ4_XS, none | 738-739; 104 | 2,563-2,576; 103-104 | 3,270-3,278; 100-101 | 3,223-3,233; 97 |
+| UD-IQ4_XS, automatic (MTP and context lookup) | 724; 166 | 2,526; 191 | 3,104; 164 | 3,061; 157 |
+| NVFP4 Abliterated, none | 953; 71 | 2,687; 71 | 3,222; 69 | 3,154; 67 |
+
+UD-IQ4_XS takes 29,084 MiB at a context of 131,072 without drafts and 30,336 MiB with them. The
+NVFP4 experts decode slower because Volta has no tensor cores for their integer products. The
+engine's default prompt step of 4,096 tokens is the fastest here: steps of 1,024 and 2,048 tokens
+ran the 8,633-token prompt at 91% and 97% of its speed.
+
+The [hyper-connections and routers](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70) of a prompt chunk multiply
+on this card's tensor cores in FP16. In BF16, which cuBLAS computes without them here, the four
+UD-IQ4_XS prompts ran at 444, 1,792-1,799, 2,685-2,703 and 2,659-2,678 tok/s. The rounding changes the
+text of a run; perplexity over `wikitext/00.txt` (65,304 targets, context 4,096, stride 2,048) is
+6.5486, and 6.5542 with BF16 products.
+
+Turing's tensor cores have no BF16 mode either. On one Quadro RTX 6000 (24 GB, limited to 200 W of
+its default 260 W, ECC on; driver 595.99.02, Ryzen 9 7900X, PCIe 3.0 x16) GSQ-RCO IQ2_S ran the
+same prompts without drafts at 913-932, 1,829-1,859, 2,368-2,415 and 2,354-2,395 tok/s, against
+584-594, 1,449-1,489, 1,999-2,062 and 1,995-2,056 with BF16 products, and decoded at 106-113; with
+automatic drafts it decoded at 176-215. Its perplexity over the same text is 6.7856, and 6.7844 with
+BF16 products.

@@ -826,7 +826,7 @@ void calibrate_router(ops::DeviceRouteProfile& profile, Timer& timer,
     DeviceBuffer output((2 * top + 1) * width * sizeof(std::uint32_t));
     DeviceBuffer counter(sizeof(std::uint32_t));
     CUDA_CHECK(cudaMemset(counter.p, 0, counter.bytes));
-    WorkspaceArena work(ops::moe_route_workspace_bytes(width, experts));
+    WorkspaceArena work(ops::moe_route_workspace_bytes(width, experts, hidden));
     const auto run = [&](int t, cudaStream_t stream) {
         const Tensor x(input.p, DType::BF16, {hidden, t});
         auto* base = static_cast<std::uint32_t*>(output.p);

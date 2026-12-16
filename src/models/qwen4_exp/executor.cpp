@@ -3217,9 +3217,9 @@ struct Executor::Impl {
         const auto top       = static_cast<std::int32_t>(config.num_experts_per_tok);
         if (!config.dense()) {
             bytes = std::max({bytes,
-                              ops::moe_experts_gguf_workspace_bytes(hidden, experts, t,
-                                                                    config.expert_output_scales, top),
-                              ops::moe_route_workspace_bytes(t, experts)});
+                              ops::moe_experts_gguf_workspace_bytes(
+                                  hidden, experts, t, config.expert_output_scales, top),
+                              ops::moe_route_workspace_bytes(t, experts, hidden)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
@@ -3242,7 +3242,7 @@ struct Executor::Impl {
             if (!config.dense()) {
                 const auto drafted = static_cast<std::int32_t>(model.mtp_config()->num_experts);
                 bytes = std::max(
-                    {bytes, ops::moe_route_workspace_bytes(t, drafted),
+                    {bytes, ops::moe_route_workspace_bytes(t, drafted, hidden),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
                      ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t, false, top) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
@@ -3436,8 +3436,9 @@ struct Executor::Impl {
         const VisitPlan& visit = *plan.loop;
         const auto streams     = static_cast<std::int32_t>(config.hc_count);
         const std::uint64_t u  = round_up(std::uint64_t(128) * t * 4);
-        std::size_t bytes      = u + ops::moe_route_workspace_bytes(
-                                    t, static_cast<std::int32_t>(config.num_experts));
+        std::size_t bytes =
+            u + ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts),
+                                               static_cast<std::int32_t>(config.hidden_size));
         if (visit.entry) {
             bytes = std::max<std::size_t>(
                 bytes, ops::loop_stack_entry_workspace_bytes(
