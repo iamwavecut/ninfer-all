@@ -534,7 +534,9 @@ jobs:
         with:
           path: .cache/public-objects
           key: ${{ steps.public-key.outputs.key }}
-          restore-keys: ninfer-linux-v1-${{ matrix.cuda }}-
+          restore-keys: |
+            ${{ steps.public-key.outputs.key }}-
+            ninfer-linux-v1-${{ matrix.cuda }}-
       - name: Add public entries without replacing any restored branch objects
         if: steps.public-cache.outputs.cache-matched-key
         continue-on-error: true

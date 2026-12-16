@@ -259,9 +259,13 @@ After a successful Linux package build on master, the job adds the available mas
 for tests and saves only ccache results and manifests in the GitHub Actions cache. The key covers
 the Toolkit, build environment, CUDA sources, headers and CMake inputs. A fork reads this cache
 without contacting the private bucket. CI also tries this cache if it cannot restore a native
-snapshot. A missing exact key permits the most recent cache for that Toolkit. These entries
+snapshot. If no cache matches the inputs, CI tries the most recent cache for that Toolkit. These entries
 share the repository cache budget with pip and vcpkg and can expire or be evicted. If both
 sources miss, CI warns and still compiles and tests both variants.
+
+For Linux compiler entries and Windows vcpkg archives, the job first checks for a completed
+upload with matching inputs. Each new upload adds the run ID and attempt number to the key.
+If a cancelled upload leaves its key reserved, the next attempt can save under its own key.
 A renamed family reads its predecessor through `--fallback-family` until it has a snapshot of its
 own; retention then removes the predecessor, which no longer receives writes.
 
