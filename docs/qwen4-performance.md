@@ -128,7 +128,8 @@ instead of 672, and every token reads most of them. The form is an option of NVF
 python3.11 scripts/pods/requantize_hc.py INPUT.ninfer OUTPUT.ninfer --format bf16_c12
 ```
 
-The published artifacts do not use it; those converted from a GGUF hold Q8_0 matrices already.
+The published artifacts do not use it: those converted from a GGUF hold Q8_0 matrices already, and on an RTX 5090 D the
+form is slower than BF16 (below).
 The NVFP4 Abliterated model on an RTX PRO 4500 Blackwell (200 W), every expert on the card, INT8 KV,
 a context of 65,536, one request without drafts, two runs each, 2026-12-15:
 
@@ -143,6 +144,17 @@ The narrow calls of decode steps add a row's FP32 products in another order than
 so all four texts differ from theirs. Drafted speed follows the text: with automatic
 drafts of two tokens the four requests decoded at 324.2, 264.9, 322.7 and 334.9 tok/s in BF16 and
 at 341.5, 256.3, 269.2 and 316.0 in 12 bits, each with its own text.
+
+The gain does not hold on a card with more memory bandwidth. NVIDIA's NVFP4 with the tuned MTP head on an RTX 5090 D (575 W),
+the 17 prompts and settings of [NVIDIA's NVFP4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#nvidias-nvfp4), harmonic mean of decode tok/s, greedy / sampled; the
+perplexity over 65,304 targets is 6.629401 in both forms:
+
+| Drafts | BF16 | BF16 in 12 bits | HC8 |
+|---|---:|---:|---:|
+| none | 403.6 / 400.9 | 391.5 / 391.9 | 445.8 / 439.7 |
+| automatic | 670.3 / 645.0 | 594.8 / 581.1 | 709.9 / 678.9 |
+| MTP, 3 drafts, floor 0.5 | 653.5 / 616.3 | 565.9 / 553.9 | 689.3 / 653.2 |
+| DFlash2, 6 drafts, floor 0.6 | 642.8 / 624.0 | 561.9 / 538.1 | 681.8 / 647.4 |
 
 ### Expert kernels by width
 
