@@ -9,7 +9,7 @@ on:
     branches: [master]
   # Either the merge or completion of CI can happen first.
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Master changes, Native release, Documentation]
     types: [completed]
   delete:
   schedule:
@@ -25,10 +25,37 @@ permissions:
   contents: read
 
 jobs:
+  cleanup:
+    name: Remove intermediate Actions artifacts
+    # The source workflow has stopped, including any Docker jobs and cancellation handlers.
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.name != 'CI' &&
+      github.event.workflow_run.head_branch == 'master' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python3.11 .github/scripts/cleanup-artifacts.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   promote:
     if: >-
       github.event_name == 'push' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+      (github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI' &&
+       github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04

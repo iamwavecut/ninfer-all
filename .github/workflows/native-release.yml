@@ -4,6 +4,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      diagnostics:
+        description: Upload detailed build logs for seven days
+        type: boolean
+        default: false
       publish:
         description: Publish native release assets and both Docker images (master only)
         type: boolean
@@ -285,11 +289,11 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: ${{ github.event_name == 'push' && 1 || 7 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         with:
           name: universal-linux-logs
           path: universal-package.log
@@ -336,11 +340,11 @@ jobs:
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: ${{ github.event_name == 'push' && 1 || 7 }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         with:
           name: universal-windows-logs
           path: universal-package.log
