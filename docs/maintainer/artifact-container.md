@@ -1,11 +1,60 @@
-# The v3 artifact format
+# The .ninfer artifact format
 
 A `.ninfer` file describes one model instance. The [converter](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html) chooses the encoded operands.
 The [reader](../../src/artifact/reader.cpp) locates the bytes. Each model binder interprets its own configuration and parameter names.
 Use the [schema](../../src/artifact/schema.h) for record types, [numeric formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html) for decoding
 and [storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html) for plane geometry.
 
-## File set and framing
+## Binary directory in v4
+
+The engine reads v3 and v4 entry files, parts and component overlays. A reader selects a decoder
+once per entry. Both decoders build the same directory. Model binding, selection, placement and
+materialization use logical offsets. The reader owns the backing files and opens each part on
+first use. No version check or tensor repacking occurs in the inference loop.
+
+Use the framing below with the last magic byte set to `04` in every file. The entry length
+at offset 8 gives the exact binary directory size, excluding alignment padding. All integers
+are unsigned little-endian. Records have no implicit padding. The first four u32 fields give
+the section count, required features (zero), CRC-32 (IEEE) of the directory after these 16
+bytes, and a reserved zero. Each section descriptor has a u32 tag, u32 flags, u64 offset
+from the directory start and u64 byte length. Sections follow the descriptor array in order,
+without gaps or duplicate tags. Tags 1 through 11 must occur with flags 1. Optional sections
+have flags 0. Skip unknown optional tags. Reject unsupported features, flags and required tags.
+
+| Tag | Contents in record order |
+|---:|---|
+| 1 | NUL-prefixed pool of NUL-terminated UTF-8 strings. References are u32 byte offsets. Zero means absent. |
+| 2 | File path reference and u64 physical payload bytes. |
+| 3 | Object ID, format or encoding, and layout references. Then u32 shape index, rank and reserved zero. Then u64 logical offset, encoded bytes and divisor count. A resource has layout zero and rank zero. |
+| 4 | u64 dimensions. |
+| 5 | Bindings. Each has a name reference and u32 first part index and count. Zero count selects one whole object. |
+| 6 | Parts. Each has a u32 object index and two u64 element bounds. Whole objects use two zeros. |
+| 7 | Uses. Parameter and input references, u32 activation policy (absent, A16Only, AllowA8, AllowA4 in order starting at zero), u32 auxiliary index and count. |
+| 8 | Auxiliary bindings in the tag 5 format. |
+| 9 | UTF-8 JSON with components, metadata and provenance. |
+| 10 | Extents. Each has u64 logical start, physical start and logical length, then u32 block and stride. |
+| 11 | SHA-256 digests of the model, layout and each logical object in order, 32 bytes each. |
+| 12 | Expert counts. A u32 bank count followed by a u32 width and that many u64 counts per bank. |
+| 13 | Hot-row profiles. A component name reference and u32 object index per profile. The profile bytes stay in the payload for lazy reads. |
+
+Indices start at zero. An empty extent map means identity. Otherwise positive extents partition
+the logical stream through the last object. Their physical ranges must be disjoint and end
+within the file set. The largest end equals the physical payload length. With zero block and
+stride, add the displacement to the physical start. For paged data, divide the displacement
+by block. Multiply the quotient by stride and add the remainder and physical start.
+Stride is a power of two, at least block, and divides the physical start. Reserve the entire
+last page. A table uses one extent with `block = floor(4096 / row_bytes) * row_bytes` and
+stride 4096. Split physical ranges at file boundaries as below.
+
+The [writer](../../tools/artifact/v4.py) hashes compact sorted-key UTF-8 JSON of the logical
+directory without offsets, files, metadata, provenance or empty auxiliary maps, followed by
+the concatenated object digests. The layout hash covers JSON of the pair of object offsets
+and file records followed by the raw extent records. A repack assigns a fresh file-set ID.
+The C++ loader checks the directory CRC and structural bounds. The Python reader also checks
+the two identities. Run `tools.artifact.pack verify` for full payload integrity. Padding is
+outside the object hashes. These checks detect corruption and do not authenticate a publisher.
+
+## File set and v3 framing
 
 Open the entry file. By default it contains the entire payload. With `--max-file-bytes` the writer can add
 `example.ninfer.part-0001`, `example.ninfer.part-0002` and subsequent files. The suffix is the one-based decimal part index,
@@ -36,6 +85,8 @@ Reject `.`, `..`, path separators and embedded nulls. Each `payload_bytes` is po
 All sizes, products, aligned offsets and sums must fit unsigned 64-bit integers. Each I/O and memory consumer also checks its address range.
 
 ## Map a logical range
+
+For v4, first translate each logical range through tag 10. Use the resulting physical offsets in the file set.
 
 Concatenate just the payloads in directory order. Let `P[i]` be the sum of all earlier payload lengths.
 For a read of `[offset, offset + length)`, intersect it with each file's logical interval.

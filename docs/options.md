@@ -120,7 +120,7 @@ With `--tensor-parallel` on a Qwen3.5-core model, how attention divides: `heads`
 
 `--expert-placement contiguous|hot` · **Default** `contiguous`
 
-With `--tensor-parallel` over Gemma 4, Flint or Inkling 2 device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change; `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
+With `--tensor-parallel` over Gemma 4, Flint or Inkling 2 device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts, embedded v4 counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change; `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
 #### `--tensor-parallel-transport`
 
@@ -176,7 +176,7 @@ With host or disk experts, device memory for the most used experts; native Qwen,
 
 `--expert-host-mib N` · **Default** as many as fit
 
-Host experts: pin at most `N` MiB of them; the rest are read from the artifact's files, with the same results. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) chooses the pinned ones where the family has one (`--expert-profile` or the built-in counts); without it they are the first in the artifact's order. By default the pinned block holds as many as fit the host's available memory and, on Windows and WSL2, what every GPU's shared memory segment can still lock (WDDM's budget, about half of Windows' memory however much WSL2 is given) less 4 GiB for what startup pins later. `N` replaces that segment estimate: the block then ends at `N` MiB, the available memory or the first part the host refuses, and a block that takes the whole segment can make a later startup pin fail. A part the host refuses ends the block and gives up to 4 GiB of the parts before it back for what startup pins later; the startup line names what ended it. Needs `--expert-residency host`.
+Host experts: pin at most `N` MiB of them; the rest are read from the artifact's files, with the same results. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) chooses the pinned ones where the family has one (`--expert-profile`, embedded v4 counts or the built-in counts); without it they are the first in the artifact's order. By default the pinned block holds as many as fit the host's available memory and, on Windows and WSL2, what every GPU's shared memory segment can still lock (WDDM's budget, about half of Windows' memory however much WSL2 is given) less 4 GiB for what startup pins later. `N` replaces that segment estimate: the block then ends at `N` MiB, the available memory or the first part the host refuses, and a block that takes the whole segment can make a later startup pin fail. A part the host refuses ends the block and gives up to 4 GiB of the parts before it back for what startup pins later; the startup line names what ended it. Needs `--expert-residency host`.
 
 #### `--expert-misses`
 
@@ -230,7 +230,7 @@ Qwen3.8-Flash-Next only: replace cold cached experts between calls; changes the 
 
 #### `--expert-profile`
 
-`--expert-profile PATH` · **Default** the model family's built-in profile, where the build has one
+`--expert-profile PATH` · **Default** embedded v4 counts, then the family profile if available
 
 Host or disk experts: fill the expert cache from counts recorded for the same artifact and bank geometry; with `--expert-placement hot`, the counts that rank each layer's experts.
 

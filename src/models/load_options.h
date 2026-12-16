@@ -16,7 +16,7 @@ namespace ninfer::models {
 // What decides which host experts are pinned when the host cannot pin every one
 // (models::order_pinned_experts).
 struct ExpertPinning {
-    // --expert-profile; empty: the family's built-in routing profile.
+    // An empty --expert-profile path selects embedded counts, then the family profile.
     std::filesystem::path profile;
     // --expert-cache-mib, the device memory asked for the expert cache; unset: automatic.
     std::optional<std::uint64_t> cache_bytes;

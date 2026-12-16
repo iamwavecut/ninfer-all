@@ -638,7 +638,7 @@ Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 keep every layer on rank 0 and
 routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint and Inkling 2) each block's experts
-ranked by a routing profile's counts (`--expert-profile`, else the family's built-in profile; the
+ranked by a routing profile's counts (`--expert-profile`, then embedded v4 counts, then the family's built-in profile; the
 lower id first on a tie) are dealt in rank order, so rank 0 holds the block's most routed
 (`models::place_experts`); the startup line then gives each rank's count and its share of the
 profile's routes. Rank 0 runs attention, the

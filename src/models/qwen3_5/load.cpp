@@ -225,6 +225,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    out->info.expert_counts   = reader.directory().expert_counts;
     return LoadPlan(std::move(out));
 }
 
@@ -874,8 +875,8 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
     if (data->options.expert_residency == ExpertResidency::Host) {
         const auto pieces = loading::host_expert_pieces(reader, data->pending, data->weights);
-        order_pinned_experts(data->materialization, device, data->info.artifact_id,
-                             "qwen3.5-moe", pieces, data->options.expert_pinning);
+        order_pinned_experts(data->materialization, device, reader, "qwen3.5-moe", pieces,
+                             data->options.expert_pinning);
     }
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
