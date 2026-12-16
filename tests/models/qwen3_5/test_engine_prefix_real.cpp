@@ -2048,6 +2048,26 @@ int exercise_slot_persistence(const char* artifact) {
         std::cerr << "restore accepted a corrupt snapshot\n";
         return 1;
     }
+    {
+        // One bit of the saved session is wrong.
+        const std::string damaged = (directory / "damaged.bin").string();
+        std::filesystem::copy_file(first_file, damaged);
+        std::fstream file(damaged, std::ios::binary | std::ios::in | std::ios::out);
+        const auto middle = static_cast<std::streamoff>(std::filesystem::file_size(damaged) / 2);
+        file.seekg(middle);
+        const char byte = static_cast<char>(file.get() ^ 1);
+        file.seekp(middle);
+        file.put(byte);
+        file.close();
+        bool damage_refused = false;
+        try {
+            (void)engine.restore_slot(0, damaged);
+        } catch (const std::invalid_argument&) { damage_refused = true; }
+        if (!damage_refused) {
+            std::cerr << "restore accepted a damaged snapshot\n";
+            return 1;
+        }
+    }
     const ninfer::SlotRestoreResult restored = engine.restore_slot(0, first_file);
     if (restored.session_digest != saved_digest || restored.tokens != saved_tokens) {
         std::cerr << "restore did not reproduce the saved session\n";
@@ -2068,6 +2088,59 @@ int exercise_slot_persistence(const char* artifact) {
     const std::uint32_t erased = engine.erase_slot(0, next.session_digest);
     if (!erase_refused || erased == 0 || engine.slot_states()[0].retained) {
         std::cerr << "erase did not honor its digest precondition or leave the slot vacant\n";
+        return 1;
+    }
+    std::filesystem::remove_all(directory);
+    return 0;
+}
+
+// A saved session returns into a pool that idle sessions and prefixes fill: the least recently used
+// give up their room, and one that a file holds is written back first.
+int exercise_slot_restore_pressure(const char* artifact) {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "ninfer-slot-pressure-test";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+
+    ninfer::EngineOptions options;
+    options.artifact_path                        = artifact;
+    options.max_context                          = 512;
+    options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
+    options.prefill_chunk                        = 256;
+    options.context_cache.device_state_slots     = 4;
+    options.context_cache.host_state_slots       = 4;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{64} << 20U;
+    options.context_cache.max_private_continuations         = 4;
+    options.context_cache.max_shared_prefixes               = 2;
+    options.context_cache.max_long_anchors_per_continuation = 0;
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 4;
+    request.execution.sampling.temperature    = 0.0F;
+    request.stop.include_model_defaults       = false;
+    const auto conversation                   = [](const std::string& word) {
+        std::string text = "Analyze:";
+        for (int index = 0; index < 380; ++index) { text += ' ' + word; }
+        return slot_conversation({text});
+    };
+
+    ninfer::Engine engine(std::move(options));
+    const auto first       = engine.generate(engine.prepare(conversation("alpha")), request);
+    const std::string file = (directory / "first.bin").string();
+    if (first.slot < 0) {
+        std::cerr << "slot pressure: the first session was not retained\n";
+        return 1;
+    }
+    const auto saved = engine.save_slot(static_cast<std::uint32_t>(first.slot), file);
+    for (const char* word : {"beta", "gamma", "delta"}) {
+        (void)engine.generate(engine.prepare(conversation(word)), request);
+    }
+    const auto before   = engine.runtime_stats();
+    const auto restored = engine.restore_slot(0, file);
+    const auto after    = engine.runtime_stats();
+    if (restored.session_digest != saved.session_digest || restored.tokens != saved.tokens ||
+        after.pressure_private_owners_evicted + after.pressure_shared_owners_evicted <=
+            before.pressure_private_owners_evicted + before.pressure_shared_owners_evicted) {
+        std::cerr << "slot pressure: the session did not return in place of idle ones\n";
         return 1;
     }
     std::filesystem::remove_all(directory);
@@ -4821,6 +4894,8 @@ int run() {
             result = exercise_endpoint_adopts_unaliased_anchor(artifact);
         } else if (scenario == "slot-persistence") {
             result = exercise_slot_persistence(artifact);
+        } else if (scenario == "slot-restore-pressure") {
+            result = exercise_slot_restore_pressure(artifact);
         } else if (scenario == "worker-failure-recovery") {
             result = exercise_worker_failure_recovery(artifact);
         } else {

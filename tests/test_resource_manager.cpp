@@ -5171,6 +5171,10 @@ void test_lease_reclaim_releases_least_recent_idle_owners() {
         (void)finish_active(manager, program, request);
     }
     program.retained_kv_pages[82] = {};
+    std::vector<std::uint32_t> observed;
+    manager.set_eviction_observer([&](std::uint32_t, const FakeContinuationHandle& evicted) {
+        observed.push_back(evicted.content_key);
+    });
 
     require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 1 &&
                 program.released_continuation_keys == std::vector<std::uint32_t>{81},
@@ -5180,6 +5184,12 @@ void test_lease_reclaim_releases_least_recent_idle_owners() {
             "lease reclaim released an owner that frees no Device page");
     require(manager.reclaim_device_kv_for_lease(program, 1, 0) == 0,
             "lease reclaim released an owner with no Device page to give back");
+    require(manager.reclaim_oldest_owner(program) == 1 &&
+                program.released_continuation_keys == std::vector<std::uint32_t>{81, 83, 82} &&
+                manager.reclaim_oldest_owner(program) == 0,
+            "an owner with no Device page did not make room for a State image");
+    require(observed == program.released_continuation_keys,
+            "an owner was released before its slot file could be written");
     auto inspection = manager.inspect(program, FakePreparedPrompt{81}, make_base(81), 90);
     require(inspection.choice.has_value() &&
                 inspection.choice->summary().reusable_prompt_tokens == 0,

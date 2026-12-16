@@ -56,6 +56,8 @@ add_library(ninfer_core STATIC
   host_kv_arena.cpp
   disk_kv_store.cpp
   disk_kv_bridge.cpp
+  device_readback.cpp
+  snapshot_file.cpp
   direct_storage_reader.cpp
   file_read_queue.cpp
   expert_mirror.cpp

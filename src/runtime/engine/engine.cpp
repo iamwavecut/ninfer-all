@@ -29,19 +29,16 @@
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
-#include "core/snapshot_checksum.h"
+#include "core/snapshot_file.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
-#include <sstream>
 #include <thread>
 #include <limits>
 #include <span>
@@ -681,31 +678,6 @@ std::string slot_model_binding(const EngineOptions& options, const LoadSummary& 
         binding += "\ncontrol=" + load.control_vectors_digest;
     }
     return binding;
-}
-
-// Write-then-rename, so a torn write never shadows a good snapshot at `path`. The staging name
-// embeds the thread id so concurrent writers of one path never share a temporary file.
-void write_snapshot_file(const std::string& path, const std::vector<std::uint8_t>& bytes) {
-    std::ostringstream staging_name;
-    staging_name << path << ".tmp." << std::this_thread::get_id();
-    const std::string staging = staging_name.str();
-    {
-        std::ofstream file(staging, std::ios::binary | std::ios::trunc);
-        file.write(reinterpret_cast<const char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
-        if (!file.good()) {
-            file.close();
-            (void)std::remove(staging.c_str());
-            throw std::invalid_argument("failed to write session snapshot file");
-        }
-    }
-    std::error_code rename_error;
-    std::filesystem::rename(staging, path, rename_error);
-    if (rename_error) {
-        (void)std::remove(staging.c_str());
-        throw std::invalid_argument("failed to publish session snapshot file: " +
-                                    rename_error.message());
-    }
 }
 
 // Auto-save spills queue at most this many snapshots. Each holds a whole session, several GB for
@@ -1801,13 +1773,8 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     SlotSaveResult result;
     if (impl_->with_own_core([&](auto& core) {
             runtime::SessionSlotRecord record = core.save_slot(slot, expected_digest);
-            // The file ends with the records' checksum, which a restore checks first.
-            const std::uint64_t checksum = snapshot_checksum(record.bytes);
-            const auto* tail             = reinterpret_cast<const std::uint8_t*>(&checksum);
-            record.bytes.insert(record.bytes.end(), tail, tail + sizeof(checksum));
-            write_snapshot_file(path, record.bytes);
-            result.tokens         = record.tokens;
-            result.bytes          = record.bytes.size();
+            result.bytes                      = write_snapshot_file(path, record.bytes);
+            result.tokens                     = record.tokens;
             result.session_digest = std::move(record.session_digest);
         })) {
         result.seconds =
@@ -1817,11 +1784,10 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     auto snapshot = impl_->generation_core().save_slot(
         slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
         [&] { impl_->spill_guard.claim(path); });
-    write_snapshot_file(path, snapshot.bytes);
+    result.bytes = write_snapshot_file(path, snapshot.bytes);
     impl_->spill_guard.note_authoritative(path, snapshot.tokens);
 
     result.tokens         = snapshot.tokens;
-    result.bytes          = snapshot.bytes.size();
     result.session_digest = std::move(snapshot.session_digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1833,27 +1799,13 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
     impl_->flush_pending_for_path(path);
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) { throw std::invalid_argument("session snapshot file is unavailable"); }
-    const std::streamsize size = file.tellg();
-    if (size <= 0) { throw std::invalid_argument("session snapshot file is empty"); }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    file.seekg(0);
-    file.read(reinterpret_cast<char*>(bytes.data()), size);
-    if (!file.good()) { throw std::invalid_argument("failed to read session snapshot file"); }
-    file.close();
+    // Checked against its checksum before anything is allocated or uploaded.
+    const HostBytes snapshot = read_snapshot_file(path);
 
     SlotRestoreResult result;
-    result.bytes = bytes.size();
+    result.bytes = snapshot_file_bytes(snapshot.size());
     if (impl_->with_own_core([&](auto& core) {
-            std::uint64_t checksum = 0;
-            const std::size_t body = bytes.size() - std::min(bytes.size(), sizeof(checksum));
-            if (body != 0) { std::memcpy(&checksum, bytes.data() + body, sizeof(checksum)); }
-            const std::span<const std::uint8_t> records(bytes.data(), body);
-            if (body == 0 || snapshot_checksum(records) != checksum) {
-                throw std::invalid_argument("session snapshot file is corrupt");
-            }
-            auto [tokens, digest] = core.restore_slot(slot, records);
+            auto [tokens, digest] = core.restore_slot(slot, snapshot.span());
             result.tokens         = tokens;
             result.session_digest = std::move(digest);
         })) {
@@ -1862,8 +1814,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
         return result;
     }
     auto [tokens, digest] = impl_->generation_core().restore_slot(
-        slot, std::span<const std::uint8_t>(bytes.data(), bytes.size()),
-        slot_model_binding(impl_->options, impl_->load), path,
+        slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
         [&] { impl_->spill_guard.claim(path); });
     impl_->spill_guard.note_authoritative(path, tokens);
 

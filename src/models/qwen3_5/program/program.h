@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device_snapshot.h"
+#include "core/snapshot_file.h"
 #include "ninfer/base.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/observability/resources.h"
@@ -141,7 +142,7 @@ struct ContinuationSummary {
 // A retained continuation serialized for disk: the session snapshot bytes, the resident depth
 // and the session digest (FNV-1a 64 of the token ledger, 16 hex characters).
 struct SessionSnapshot {
-    std::vector<std::uint8_t> bytes;
+    SnapshotBytes bytes;
     std::uint32_t tokens = 0;
     std::string session_digest;
 };
