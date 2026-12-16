@@ -853,8 +853,9 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
 ```
 
 [compose.yaml](compose.yaml) wires the GPU, the port and the volumes for the same:
-`docker compose run --rm ninfer download qwen38-27b`, then `docker compose up -d`.
-`NINFER_CUDA_TAG=cuda12.9 docker compose up -d` selects the Pascal/Volta-capable image; Compose defaults
+`docker compose run --rm ninfer download qwen38-27b`, then `docker compose up -d --wait`.
+Compose waits for `GET /health` to succeed after model warmup.
+`NINFER_CUDA_TAG=cuda12.9 docker compose up -d --wait` selects the Pascal/Volta-capable image. Compose defaults
 to `cuda13.4`. The published images use their multiarch binary automatically.
 `docker build -t ninfer .` builds a separate Ubuntu image from source (`--build-arg ARCHS=86` for one architecture,
 `--build-arg 'ARCHS=75;86;120a'` for the multi-architecture build).
