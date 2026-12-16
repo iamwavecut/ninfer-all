@@ -18,7 +18,7 @@ Up to three layers answer, per route key:
 1. **Your profile file.** `$NINFER_DEVICE_PROFILES`, else `$XDG_CACHE_HOME/ninfer/device-profiles.json`,
    else `~/.cache/ninfer/device-profiles.json` (`%LOCALAPPDATA%\ninfer\device-profiles.json` on
    Windows). `--device-profile-path` names another file.
-2. **The built-in table.** Profiles measured on 69 GPU models ship inside the binary
+2. **The built-in table.** Profiles measured on 70 GPU models ship inside the binary
    (`src/runtime/engine/device_profiles.json`); the Profile column of the [card
    tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) shows which. Each desktop, workstation and data-center entry was measured
    at the card's default power limit. Two Pascal entries (GTX 1080 Ti at 250 W and Tesla P40 at
@@ -30,7 +30,8 @@ Up to three layers answer, per route key:
    6e1937e (`cuda12.9` for the Tesla V100s): the RTX 4070, 4070 Ti, 4070 Ti Super and 4080, RTX 3090
    Ti, RTX A2000 12GB, RTX 2070, 2070 Super and TITAN RTX, Tesla V100-SXM2-16GB and V100-FHHL-16GB.
    The RTX 4080 Laptop GPU's entry is a full calibration by release 2026-12-06.7 (its CUDA 12.8
-   backend) on one laptop on December 9, 2026, whose power limit is not recorded. The other 7 keep
+   backend) on one laptop on December 9, 2026, whose power limit is not recorded. The RTX 5090 D's is one
+   by a CUDA 13.4 build at 575 W on December 16, 2026. The other 7 keep
    the measurements of earlier builds, because Vast.ai and RunPod had none of these cards at its
    default power limit on either day, or the rented host did not start: the RTX 5090 D v2, RTX PRO
    4500 Blackwell Server Edition, RTX 3050, RTX A4500, RTX 2060, Tesla T4 and Tesla
