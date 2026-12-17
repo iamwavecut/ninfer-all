@@ -514,9 +514,10 @@ bool wide_selection() {
 template <int Capacity>
 void select(Attention a, const int* position, int first, int keys_end, int stride, int n,
             cudaStream_t stream) {
+    // Only the dynamic part: the static arrays (4,160 bytes) count apart. With 5376 candidates both
+    // fit the 48 KiB of a Pascal block.
     constexpr int kBytes = Capacity * 2 * sizeof(unsigned);
-    raise_dynamic_shared_memory(select_kernel<Capacity>,
-                                kBytes + 64 + kLive * int(sizeof(unsigned short)));
+    raise_dynamic_shared_memory(select_kernel<Capacity>, kBytes);
     select_kernel<Capacity><<<n, 256, kBytes, stream>>>(a, position, first, keys_end, stride);
 }
 
