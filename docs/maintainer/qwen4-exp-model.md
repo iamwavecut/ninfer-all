@@ -357,7 +357,7 @@ Consequences:
 - Prefill: every query row has its own selection (the per-row block-causal mask `4b+3 ≤ p` and its own tail).
 
 **1.6.3 KV and indexer cache per QSA layer:** K, V: 2 heads x 256 x 2 (K,V) = 1024 values/token (2 KiB in BF16,
-24 KiB/token over 12 layers); pooled indexer keys 128 FP32 per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
+24 KiB/token over 12 layers); pooled indexer keys default to 128 FP32 values per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
 
 **Snapshots in host memory:** where a device lacks the room for the sequences' snapshots and holds beside their
 state, the Engine calls `Executor::keep_snapshots_in_host()` before it sizes them (`ExecutorOptions::host_snapshots`).
@@ -404,7 +404,7 @@ scalar kernel and the SIMT tiles; the A100 tensor tile reads FP32 keys only) wid
 it, so scores and the selection follow the stored keys. sm_89 and newer widen E4M3 pairs in one instruction; older
 cards move a code's bits into an FP16 and scale it by 2^8, which gives the same values with a few integer operations a
 key, where the vendor's conversion is a software routine. A3B's keys at 524,288 positions take 704 MiB in FP32, 352 MiB
-in BF16, 182 MiB in INT8 and 176 MiB in E4M3, and a decode step's scoring reads that share of the bytes. Context images
+in BF16, 181.5 MiB in INT8 and 176 MiB in E4M3, and a decode step's scoring reads that share of the bytes. Context images
 carry the rows as they are, so their profile name marks the format (`-indexer-bf16`, `-indexer-int8`,
 `-indexer-fp8_e4m3`).
 
@@ -635,7 +635,7 @@ sweep (once per window) and the expert reads (grow with T).
 | item | size |
 |---|---|
 | QSA K+V | 24 KiB/token BF16; ~12.4 KiB int8 g64; 9.6 KiB rk8v4-class (K int8 + V int4) - 12 layers |
-| pooled indexer keys | 1.5 KiB/token (FP32, 12 layers) + 3 raw tail keys per layer |
+| pooled indexer keys | 1.5 KiB/token (default FP32, 12 layers) + 3 raw tail keys per layer |
 | MTP layer KV + indexer | +1/12 of the above if the MTP keeps full history (or a 32K window as Strata) |
 | GDN recurrent | 36 x 48 x 128 x 128 x 4 B = 108 MiB (FP32) |
 | GDN conv | 36 x 10240 x 3 x 4 B = 4.2 MiB |

@@ -334,6 +334,24 @@ int main() {
     failures += check(!parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host"})
                                .hybrid_experts.dma_share.has_value(),
                       "server must default the expert DMA share to automatic");
+    {
+        using Format = ninfer::QsaIndexerDtype;
+        failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer"}))
+                                  .qsa_indexer_dtype == Format::Fp32,
+                          "the QSA index must default to FP32");
+        for (const auto& [name, format] :
+             {std::pair{"fp32", Format::Fp32}, std::pair{"bf16", Format::Bf16},
+              std::pair{"int8", Format::Int8}, std::pair{"fp8_e4m3", Format::Fp8E4m3}}) {
+            const auto options = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "int8",
+                                        "--qsa-indexer-dtype", name});
+            failures += check(make_engine_options(options).qsa_indexer_dtype == format,
+                              "the selected QSA key format did not reach the engine");
+        }
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--qsa-indexer-dtype", "fp8"}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "the server accepted an ambiguous QSA key format");
+    }
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).kv_resident_positions &&
                           parse({"ninfer-serve", "model.ninfer", "--kv-resident", "8192"})
                                   .kv_resident_positions == 8192U &&

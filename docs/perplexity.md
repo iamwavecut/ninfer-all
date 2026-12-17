@@ -65,7 +65,8 @@ scored chunk, where the CLI and server bias only decode and verification calls:
 [route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)), its Qwen3.8-Flash-Next n-gram options (`--ngram-table`,
 `--ngram-residency`, `--ngram-io`, `--ngram-io-depth`, `--ngram-hot-profile`, `--ngram-ram-mib`,
 `--ngram-lock`, `--ngram-dedupe`, `--no-ngram-table`; DeepSeek-V4.1's Engram table takes them
-too) and `--kv-resident` (streamed sparse-attention KV), and its
+too), `--kv-resident` (streamed sparse-attention KV), the [Qwen4 and Flash-Next
+pooled key format](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) (`--qsa-indexer-dtype`), and its
 precision options (`--prefill-cublas`, `--lm-head-q4/q6`, `--embedding-q4/q6`, `--gdn-state-fp16`,
 `--mlp-a8-decode`, `--no-prefill-a8`, `--ada-fp8`, `--iq1m-experts`), and the
 [adapter and control vector options](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) of a Qwen3.5-core

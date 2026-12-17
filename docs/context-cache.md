@@ -161,7 +161,7 @@ different GPU kernels, model builds or speculative decoders numerically identica
 With `--host-cache-sharing` (the default), concurrent Qwen4 and Flash-Next text requests can
 share a prefix even inside an unmarked message. The first request saves the state at the fork.
 While those pages are live, other sequences that restore the image refer to the same complete
-64-token KV pages, their scales and the target indexer's 16 pooled FP32 keys per page. This
+64-token KV pages, their scales and the target indexer's 16 [pooled keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page. This
 works with resident and streamed KV. A rewind into a shared page copies the page and its pooled
 keys before the sequence writes to it. The incomplete index block, the MTP index, any page that
 MTP can still update, recurrent state and streamed device replicas stay private.
