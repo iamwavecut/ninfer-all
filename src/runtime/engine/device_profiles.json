@@ -187,7 +187,7 @@
         "moe_dense_rows/mxfp8": [[16384, ""]],
         "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-4090-sm89", "multiprocessors": 128, "origin": "built in: RTX 4090 at 450 W, 2026-09-25; unified routes and two-stage GDN at 300 to 450 W, 2026-09-27; Q4_K matrix and MoE async tiles at 450 W, 2026-11-06; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 450 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 450 W, 2026-11-23; calibrated route catalog at 450 W, 2026-11-23; MoE vector columns at 450 W, 2026-11-24; PTQ1_0 matrix async tiles at 450 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; moe_dense_rows, t2_i8_small keys at 450 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; Q8_0 HC injection and plain decode graphs at 450 W, 2026-12-13; grouped INT8 attention at 450 W, 2026-12-14; gguf_grouped_columns keys at 450 W, 2026-12-15",
+    {"hardware_class": "nvidia-geforce-rtx-4090-sm89", "multiprocessors": 128, "origin": "built in: RTX 4090 at 450 W, 2026-09-25; unified routes and two-stage GDN at 300 to 450 W, 2026-09-27; Q4_K matrix and MoE async tiles at 450 W, 2026-11-06; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 450 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 450 W, 2026-11-23; calibrated route catalog at 450 W, 2026-11-23; MoE vector columns at 450 W, 2026-11-24; PTQ1_0 matrix async tiles at 450 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; moe_dense_rows, t2_i8_small keys at 450 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; Q8_0 HC injection and plain decode graphs at 450 W, 2026-12-13; grouped INT8 attention at 450 W, 2026-12-14; gguf_grouped_columns keys at 450 W, 2026-12-15; gguf_vector keys at 450 W, 2026-12-17",
      "routes": {
         "qwen4_sparse_rows/int8/h2048": [[3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
         "qwen4_plain_graphs/int8/h2048": [[1, ""], [2, "on"], [3, ""], [4, "on"], [7, ""], [8, "on"], [15, ""], [16, "on"]],
@@ -375,7 +375,8 @@
         "moe_dense_rows/bf16": [[512, ""], [2048, "simt"], [16384, ""]],
         "moe_dense_rows/mxfp8": [[512, ""], [2048, "simt"], [16384, ""]],
         "t2_i8_small/248320x5120": [[16, ""]],
-        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]]
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
+        "gguf_vector/q8_0": [[7, ""], [8, "aligned_w1"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; calibrated route catalog at 575 W, 2026-11-23; MoE vector columns at 575 W, 2026-11-24; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15",
      "routes": {

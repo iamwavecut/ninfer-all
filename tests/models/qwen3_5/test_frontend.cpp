@@ -5928,6 +5928,72 @@ int test_qwen4_reasoning_close() {
     return failures;
 }
 
+int test_shared_vocabulary() {
+    // The stop list belongs to the immutable vocabulary. Prompt runs belong to each load.
+    const auto same_vocabulary = [](const auto& left, const auto& right) {
+        return left != right && &left->default_stop_token_ids() == &right->default_stop_token_ids();
+    };
+    const RunTokenizer fixture = run_tokenizer(false);
+    const auto with_eos        = [&](int eos) {
+        return std::string(R"({"eos_token_id":)") + std::to_string(eos) + "}";
+    };
+    const auto shared = [&](const std::string& generation) {
+        return std::make_shared<const fi::Tokenizer>(fi::TokenizerResources{
+            fixture.tokenizer_json, fixture.tokenizer_config_json, generation});
+    };
+    const std::string first = with_eos(101), copy = with_eos(101);
+    const auto kept = shared(first);
+    int failures    = check(same_vocabulary(shared(copy), kept),
+                            "the same assets at another address built a second vocabulary");
+    (void)shared(with_eos(102));
+    (void)shared(with_eos(103));
+    const fi::Tokenizer fresh(
+        fi::TokenizerResources{fixture.tokenizer_json, fixture.tokenizer_config_json, first});
+    failures +=
+        check(kept->encode("shared tokenizer text") == fresh.encode("shared tokenizer text") &&
+                  kept->default_stop_token_ids() == fresh.default_stop_token_ids(),
+              "a shared tokenizer differs from one built from the same assets");
+    const auto reloaded = shared(first);
+    failures += check(!same_vocabulary(kept, reloaded), "an evicted vocabulary was retained");
+    const auto other = shared(with_eos(102));
+    failures += check(!same_vocabulary(other, kept) &&
+                          other->default_stop_token_ids() != kept->default_stop_token_ids(),
+                      "other assets returned the kept tokenizer");
+    failures += check(same_vocabulary(shared(first), reloaded),
+                      "the last two vocabularies were not both kept");
+    (void)shared(with_eos(103));
+    (void)shared(with_eos(104));
+    // Encode before the next lookup, which could build a new entry on the freed block.
+    failures += check(kept->encode("still usable") == fresh.encode("still usable") &&
+                          !same_vocabulary(shared(first), reloaded),
+                      "an evicted tokenizer was returned again or no longer worked");
+    // A SentencePiece tokenizer (Gemma 4's kind) also keeps working after its entry is evicted.
+    const RunTokenizer pieces = run_tokenizer(true);
+    const fi::TokenizerResources piece_assets{pieces.tokenizer_json, pieces.tokenizer_config_json,
+                                              first};
+    const auto piece_kept = std::make_shared<const fi::Tokenizer>(piece_assets);
+    (void)shared(with_eos(106));
+    (void)shared(with_eos(107));
+    const auto piece_fresh = std::make_shared<const fi::Tokenizer>(piece_assets);
+    failures +=
+        check(piece_kept->encode("the north. 1's") == piece_fresh->encode("the north. 1's") &&
+                  !same_vocabulary(piece_fresh, piece_kept),
+              "an evicted SentencePiece tokenizer was returned again or no longer worked");
+    // Concurrent loads of new assets wait for one build.
+    const std::string concurrent = with_eos(105);
+    std::vector<std::future<std::shared_ptr<const fi::Tokenizer>>> loads;
+    for (int i = 0; i < 8; ++i) {
+        loads.push_back(std::async(std::launch::async, [&] { return shared(concurrent); }));
+    }
+    const auto built = loads.front().get();
+    bool same        = built != nullptr;
+    for (std::size_t i = 1; i < loads.size(); ++i) {
+        same = same && same_vocabulary(loads[i].get(), built);
+    }
+    failures += check(same, "concurrent loads of the same assets built separate vocabularies");
+    return failures;
+}
+
 int main() {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
@@ -5943,6 +6009,7 @@ int main() {
     failures += test_added_token_scan();
     failures += test_tokenizer_run_reuse();
     failures += test_tokenizer_run_memo();
+    failures += test_shared_vocabulary();
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
     failures += test_repeated_special_tokens_scan_linearly();

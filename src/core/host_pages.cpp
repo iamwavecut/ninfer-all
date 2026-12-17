@@ -2,6 +2,7 @@
 
 #include "core/host_memory.h"
 #include "core/pinned_memory.h"
+#include "core/zero_pages.h"
 
 #include <cuda_runtime.h>
 
@@ -51,11 +52,12 @@ std::size_t page_bytes() noexcept {
 #endif
 }
 
-// Rewrites a byte of every page in [first, last) on several threads, one per 8 MiB up to 16, which
-// faults in the pages nobody wrote; a page a writer filled keeps its bytes. Registration would
-// fault them in on its one thread. An 80 MiB block faults in in 8 ms on ten threads and 51 ms on
-// one (RTX 3090 host).
-void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
+// Touch one byte per page on up to 16 threads. Reading a fresh page first can map
+// the shared zero page and force a second fault on write. Preserve bytes only
+// where a caller may already have written them.
+enum class Contents { Fresh, Preserve };
+
+void touch_pages(std::byte* data, std::size_t first, std::size_t last, Contents contents) {
     const std::size_t page  = page_bytes();
     const std::size_t begin = first / page, pages = (last + page - 1) / page - begin;
     const std::size_t count = std::clamp<std::size_t>(
@@ -63,7 +65,7 @@ void touch_pages(std::byte* data, std::size_t first, std::size_t last) {
     const auto touch = [&](std::size_t from, std::size_t to) {
         for (std::size_t index = begin + from; index < begin + to; ++index) {
             auto* const byte = reinterpret_cast<volatile unsigned char*>(data + index * page);
-            *byte            = *byte;
+            *byte            = contents == Contents::Fresh ? 0 : *byte;
         }
     };
     std::vector<std::thread> threads;
@@ -119,9 +121,21 @@ HostPages::~HostPages() {
 #endif
 }
 
+std::unique_ptr<HostPages> HostPages::allocate_mapped(std::size_t bytes) {
+    auto pages = std::make_unique<HostPages>(bytes);
+    advise_huge_pages(pages->data_, bytes);
+    touch_pages(pages->data_, 0, bytes, Contents::Fresh);
+    pages->register_block(true);
+    return pages;
+}
+
 void HostPages::pin(bool device_mapped) {
     if (!registrations_.empty()) { return; }
-    touch_pages(data_, 0, bytes_);
+    touch_pages(data_, 0, bytes_, Contents::Preserve);
+    register_block(device_mapped);
+}
+
+void HostPages::register_block(bool device_mapped) {
     ranges_.reserve(1);
     try {
         registrations_.push_back(
@@ -152,7 +166,7 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
         if (end > limit) { break; }
         const std::size_t through = std::min((end + page - 1) / page * page, bytes_);
         if (through > registered) {
-            touch_pages(data_, registered, through);
+            touch_pages(data_, registered, through, Contents::Preserve);
             try {
                 registrations_.push_back(std::make_unique<HostMemoryRegistration>(
                     data_ + registered, through - registered, device_mapped));

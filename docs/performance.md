@@ -100,6 +100,40 @@ separately.
 | Shared directory only | 37.62 s | 36.78–38.60 s |
 | Four 8 MiB buffers and two reads only | 15.88 s | 15.64–16.10 s |
 
+**Pinned host buffers.** For blocks of at least 64 MiB the allocator checks that every
+visible device can read registered memory at its host address. It requests huge pages where
+available, touches the new pages in parallel and registers the block for all devices.
+It uses `cudaHostAlloc` for smaller blocks and when the mapping, registration or address
+check fails. A late refusal incurs the first touch before the retry.
+
+On the RTX 3090 above, Qwen4-35B-A3B pins 3,630 MiB of streamed sparse-attention KV.
+The contributor measured parallel first touch and registration without the huge-page hint
+against b87bdbe. The median switch fell from 10.78 s (10.56–11.17 s) to 9.65 s
+(9.46–9.73 s), with 16 switches per build in opposite orders. The median time from
+weights ready to engine ready fell from 2.57 s to 1.65 s. Greedy output matched.
+
+On a Ryzen 9 9950X3D with an RTX 4090, Debian 13 and CUDA 12.9.2, the initial
+read-then-write first touch increased the median interval from weights ready to engine
+ready from 2.05 to 2.18 s. A huge-page hint alone left it at 2.18 s. New mappings now
+take a direct zero write on each page. Previously filled pages retain their bytes.
+
+The router switched between Qwen4-35B-A3B UD-IQ4_XS and Swift IQ4_XS (20.2 GiB each),
+with an external IQ4_NL table, context 163,840, two sequences, INT8 KV, vision on
+and one model loaded. Times include a greedy chat request capped at four tokens.
+Both builds used the same RTX 4090 profile. Each row covers four switches in opposite
+orders, two per destination. Every response matched.
+
+| Files | Allocation | Median s (range) | To Qwen4 s | To Swift s |
+|---|---|---:|---:|---:|
+| Cold files | `cudaHostAlloc` | 5.20 (4.94–5.46) | 4.97 | 5.42 |
+| Cold files | First write and registration | 4.74 (4.52–4.98) | 4.52 | 4.96 |
+| tmpfs | `cudaHostAlloc` | 4.58 (4.47–4.67) | 4.51 | 4.64 |
+| tmpfs | First write and registration | 4.20 (4.06–4.85) | 4.14 | 4.52 |
+
+Registration with a direct first write was faster for all four cold switches and three
+of four on tmpfs. The other tmpfs switch to Swift took 0.24 s longer. In the cold run
+the median interval from weights ready to engine ready fell from 2.05 to 1.74 s.
+
 **Direct reads.** Two Linux hosts with an RTX 3090 at 300 W and CUDA 12.8 loaded one
 contiguous 2 GiB BF16 tensor into each destination. Each pair of configurations used
 the same file and build settings, with eight host workers and shared directories.
@@ -116,6 +150,38 @@ in ABBA then BAAB order. Every byte matched the input. Values are medians and ra
 Two host workers reduced the 970 EVO switch to 14.68 s (14.78 s including five switches
 under CPU contention), but increased median pinned RAM load time by 14.2% on the 990 PRO
 and 28.6% on the S501Q in separate paired tests.
+
+**Tokenizer vocabularies.** The shared frontend keeps the last two inserted vocabularies
+and copies of the three JSON assets used as their keys. Reusing an entry avoids parsing
+and indexing the vocabulary. The [prompt runs](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#tokenization)
+stay with each loaded tokenizer. They leave memory with its last copy.
+
+On Debian 13 with a Ryzen 9 9950X3D, one RTX 4090 and CUDA 12.9.2, the router switched
+between Qwen4-35B-A3B UD-IQ4_XS and Swift IQ4_XS. Their three tokenizer assets were
+identical. The router kept one model loaded with context 163,840, two sequences, INT8 KV,
+vision on and an external IQ4_NL table.
+
+With cold files, reusing the vocabulary reduced median time before weight loading from
+334 to 65 ms. Weight loading went from 2.17 to 2.46 s. Median request time increased
+from 5.03 to 5.17 s over eight switches per build. On a separate RTX 3090 the contributor
+also found no clear gain for the full switch. The benefit depends on the storage path.
+
+With both files on tmpfs, all their pages were resident before each switch. The table
+compares builds with the same RTX 4090 profile and four switches each in opposite orders.
+Times include the full greedy request with a four-token cap. Every response matched.
+
+| Files | Vocabulary | Median s (range) | To Qwen4 s | To Swift s |
+|---|---|---:|---:|---:|
+| tmpfs | Rebuild | 4.58 (4.47–4.67) | 4.51 | 4.64 |
+| tmpfs | Reuse | 4.53 (4.52–4.55) | 4.54 | 4.53 |
+
+With parallel pinning and direct first writes on the same host, adding vocabulary reuse
+reduced the median from 4.74 to 4.67 s with cold files and from 4.20 to 4.08 s on tmpfs.
+Seven of eight paired switches were faster. The other tmpfs switch took 14 ms longer.
+The process retained two entries at most. With these identical assets it retained one.
+After the last model unloaded on tmpfs, process RSS was 1,190–1,222 MiB with both
+changes and 1,258–1,266 MiB with parallel pinning alone. These readings include memory
+the allocator kept.
 
 **Read-ahead.** With 64 MiB buffers on a Linux host with an RTX PRO 5000 at 300 W and CUDA 13.1, the server loaded
 35.8 GiB for Qwen4-35B-A3B Q8_0 with an external IQ4_NL table. With sequential
