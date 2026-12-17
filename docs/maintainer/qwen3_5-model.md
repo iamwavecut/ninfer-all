@@ -601,12 +601,18 @@ reuses the work of earlier requests:
 
 #### Tokenization
 
-The shared loader reserves the token-to-ID index and reads the BPE vocabulary once.
+The process keeps the two most recently inserted vocabularies. A load reuses the parsed
+tables only if every byte of `tokenizer.json`, `tokenizer_config.json` and
+`generation_config.json` matches. Concurrent loads of an entry wait for one build.
+Eviction leaves loaded models with their tables. Each load owns its own prompt runs, so
+the vocabulary cache retains no request text.
+
+On a miss the shared loader reserves the token-to-ID index and reads the BPE vocabulary once.
 It checks for duplicate IDs with a temporary table of pointers to JSON keys.
 It then copies the spellings in ID order and records occupied IDs in a bitmap.
 Added tokens can fill gaps without becoming ordinary BPE entries.
 
-On an Apple M2 Max with Apple Clang 21 (`-O3`), median tokenizer construction took
+On an Apple M2 Max with Apple Clang 21 (`-O3`), median construction on a cache miss took
 465 ms for Gemma 4 26B-A4B IT, 297 ms for Qwen3.5-4B and 277 ms for Qwen4-35B-A3B.
 Each measurement used nine timed loads after one warm-up, including JSON parsing and
 excluding file reads. The fixtures used an empty added-token decoder and EOS ID 1.
