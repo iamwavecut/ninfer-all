@@ -672,7 +672,7 @@ int admission_boundaries(DeviceContext& device) {
         options.cache_bytes = 0;
         bool rejected = false;
         try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
-        catch (const std::invalid_argument& error) {
+        catch (const DeviceMemoryExhausted& error) {
             rejected = std::string(error.what()).find("expert delivery: a layer bank needs ") == 0;
         }
         if (!rejected) { throw std::runtime_error("a layer bank consumed the reserved budget"); }

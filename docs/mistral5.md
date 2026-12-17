@@ -35,8 +35,8 @@ copy, bit for bit as the GPU would. The cache starts with the experts that a rec
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Tensor
 parallelism and pipeline stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
-before the next, so each layer's 1.6 GiB of experts cross the bus once per span while the previous
-layer computes. The start log names the span. Free memory bounds it, because the span's residual
+before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
+their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
 streams take 36 KB a token.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
@@ -77,20 +77,36 @@ round that rejects drafts continues from the last accepted one without another p
 
 ## Measurements
 
-Each row is one greedy `ninfer` request with a document of the given length, 128 new tokens and
-a 40,960-token context, on the published MXFP4 file. The CLI summary gives both rates. The time to
-the first token is the prompt's.
+Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
+the published MXFP4 file. The context is 65,536 tokens, and 1,048,576 for the million-token
+document. The CLI summary gives both rates. Every card ran at its default power limit.
 
-| Card | Experts | Prompt tokens | Prompt tok/s | First token | Decode tok/s | Two MTP drafts, tok/s |
+| Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 32,768 | 10,800 | 3.0 s | 168.5 | 240.0 |
-| | RAM, 16 GiB GPU cache | 32,768 | 8,410 | 3.9 s | 125.9 | — |
-| RTX 5090, 575 W, PCIe 4.0 | RAM | 32,768 | 6,040 | 5.4 s | 107.2 | 122.3 |
-| RTX 4090, 450 W | RAM | 32,768 | 4,150 | 7.9 s | 75.6 | 84.9 |
-| | Disk | 32,768 | 2,790 | 11.8 s | 28.8 | — |
-| RTX 3090, 320 W | RAM | 32,768 | 2,470 | 13.3 s | 62.2 | 71.8 |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.43 s | 9,490 | 178.9 | 257.4 |
+| | | 64,000 | 5.9 s | 10,800 | 173.3 | 232.5 |
+| | | 1,000,000 | 118.5 s | 8,440 | 110.0 | 147.7 |
+| | RAM, 16 GiB GPU cache | 4,096 | 0.84 s | 4,850 | 144.6 | 147.6 |
+| | | 64,000 | 7.7 s | 8,270 | 150.7 | 152.4 |
+| RTX 5090, 575 W | RAM | 4,096 | 1.1 s | 3,600 | 105.1 | 119.5 |
+| | | 64,000 | 7.7 s | 8,270 | 103.0 | 108.8 |
+| | Disk | 4,096 | 9.8 s | 418 | 25.8 | — |
+| | | 64,000 | 17.4 s | 3,690 | 27.8 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.5 s | 2,820 | 71.8 | 88.7 |
+| | | 64,000 | 11.0 s | 5,810 | 70.7 | 65.0 |
+| | Disk | 4,096 | 4.7 s | 868 | 13.7 | — |
+| | | 64,000 | 20.9 s | 3,060 | 14.8 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.7 s | 2,410 | 57.4 | 65.8 |
+| | | 64,000 | 21.8 s | 2,930 | 56.8 | 62.1 |
+| | Disk | 4,096 | 5.1 s | 802 | 13.7 | — |
+| | | 64,000 | 23.9 s | 2,680 | 13.4 | — |
 
-The PRO 6000 drafted through the artifact's Q4_0 head, the other cards through the BF16 output matrix.
+The time to the first token and the prompt rate are from the request without drafts. With RAM
+experts they depend on the bus, with disk experts on the drive and the system's file cache. The
+million-token context takes 10.1 GiB of GPU memory, 11.4 GiB with MTP. A longer answer decodes
+faster with RAM experts, because the GPU cache follows its routes: 256 tokens after the 64,000-token
+prompt on the RTX 5090 run at 107.7 tok/s, and at 141.3 tok/s with two drafts.
+
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
 | Draft head | Prompt tokens | No drafts | One | Two | Three |
@@ -125,7 +141,8 @@ sublayers. A gated delta product with three Householder updates per head retains
 matrix and three samples of each causal convolution. A NoPE attention layer has 16 query
 heads and one shared key/value head. It reads all keys through position 2048, then uses
 a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
-in groups of 128, with the rounded values held in BF16. The checkpoint specifies up to
+in groups of 128, with the rounded values held in BF16. The selection skips every 32 keys whose
+largest score is below its bound. The checkpoint specifies up to
 1,048,576 positions. Each sequence reserves its configured capacity at startup.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
@@ -138,7 +155,8 @@ It retains the source quantization scales and uses the stored BF16 matrices dire
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. The recurrence runs in spans of 64
 tokens as one affine update. Tensor cores also score a chunk's index queries and run its
-attention. Pascal, Volta and Turing use FP32 kernels for these steps.
+attention. Pascal, Volta and Turing use FP32 kernels for these steps and multiply the BF16 matrices
+as FP32 ones in cuBLAS.
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into

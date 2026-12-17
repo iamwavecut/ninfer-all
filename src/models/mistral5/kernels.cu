@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <stdexcept>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -100,22 +101,20 @@ __global__ void write_kernel(float* r, Weight write, Weight retain, const B* upd
     }
 }
 
-__global__ void linear_kernel(Weight weights, const B* x, void* y, int rows, int cols, bool fp32) {
-    int r = blockIdx.x * 4 + threadIdx.x / 32;
-    if (r >= rows) { return; }
-    float z = 0;
-    for (int i = threadIdx.x & 31; i < cols; i += 32) {
-        z += get(weights, r * cols + i) * get(x, blockIdx.y * cols + i);
+__global__ void widen_kernel(const B* from, float* to, int count) {
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        const int i = (blockIdx.x * kTurns + j) * 256 + threadIdx.x;
+        if (i < count) { to[i] = get(from, i); }
     }
-    z = warp_sum(z);
-    if (!(threadIdx.x & 31)) {
-        int out = blockIdx.y * rows + r;
-        if (fp32) {
-            static_cast<float*>(y)[out] = z;
-        } else {
-            static_cast<B*>(y)[out] = __float2bfloat16_rn(z);
-        }
-    }
+}
+
+// One token a block row: a tile's values of its output of `rows`, which `to` starts at.
+__global__ void round_kernel(const float* from, B* to, int tile, int rows) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= tile) { return; }
+    const std::int64_t t = blockIdx.y;
+    to[t * rows + i]     = __float2bfloat16_rn(from[t * tile + i]);
 }
 
 __global__ void activate_kernel(B* x, int count) {
@@ -408,9 +407,36 @@ void write(float* streams, const Connection& c, const B* update, const B* extra,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void linear_simt(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
-                 cudaStream_t stream) {
-    linear_kernel<<<dim3((rows + 3) / 4, n), 128, 0, stream>>>(weights, x, y, rows, cols, fp32);
+void linear_fp32(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
+                 float* space, cublasHandle_t blas, cudaStream_t stream) {
+    const auto widen = [&](const B* from, float* to, int count) {
+        constexpr int block = kTurns * 256;
+        widen_kernel<<<(count + block - 1) / block, 256, 0, stream>>>(from, to, count);
+    };
+    const int tokens = std::min(n, product_input / cols);
+    const int tile   = std::min({rows, product_weights / cols, product_output / tokens});
+    float* inputs    = space + product_weights;
+    float* outputs   = inputs + product_input;
+    for (int t = 0; t < n; t += tokens) {
+        const int m = std::min(tokens, n - t);
+        widen(x + std::int64_t(t) * cols, inputs, m * cols);
+        for (int r = 0; r < rows; r += tile) {
+            const int count = std::min(tile, rows - r);
+            widen(static_cast<const B*>(weights) + std::int64_t(r) * cols, space, count * cols);
+            const std::int64_t at = std::int64_t(t) * rows + r;
+            float* out            = fp32 ? static_cast<float*>(y) + at : outputs;
+            const float one = 1.f, zero = 0.f;
+            if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, count, m, cols, &one, space, cols,
+                            inputs, cols, &zero, out, fp32 ? rows : count) !=
+                CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("Mistral 5 Nano: cublasSgemm failed");
+            }
+            if (!fp32) {
+                round_kernel<<<dim3((count + 255) / 256, m), 256, 0, stream>>>(
+                    outputs, static_cast<B*>(y) + at, count, rows);
+            }
+        }
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
