@@ -12,6 +12,15 @@ inline constexpr char pattern[] =
 
 using Weight = const void*;
 
+// A matrix in BF16 words, or in the same words in 12 bits each (QType::BF16_C12_G256).
+struct Matrix {
+    Weight data{};
+    bool coded          = false;
+    std::int64_t values = 0; // rows times columns
+
+    explicit operator bool() const { return data; }
+};
+
 struct Connection {
     Weight read{}, write{}, retention{}, norm{};
 };
@@ -20,11 +29,14 @@ struct Layer {
     char kind{};
     int state = -1, bank = -1;
     Connection mixer, ffn;
-    Weight q{}, k{}, v{}, out{};
-    Weight q_conv{}, k_conv{}, v_conv{}, decay{}, beta{}, gate{}, a_log{}, dt{}, o_norm{};
-    Weight idx_q{}, idx_k{}, idx_w{}, idx_norm{}, idx_bias{}, idx_k_norm{}, idx_k_bias{};
-    Weight up{}, down{};
-    Weight shortcut{}, pre_norm{}, router{}, bias{}, compress{}, latent_norm{}, expand{};
+    Matrix q{}, k{}, v{}, out{};
+    Matrix decay{}, beta{}, gate{};
+    Weight q_conv{}, k_conv{}, v_conv{}, a_log{}, dt{}, o_norm{};
+    Matrix idx_q{}, idx_k{}, idx_w{};
+    Weight idx_norm{}, idx_bias{}, idx_k_norm{}, idx_k_bias{};
+    Matrix up{}, down{};
+    Matrix router{}, compress{}, expand{};
+    Weight shortcut{}, pre_norm{}, bias{}, latent_norm{};
     Weight w1{}, w2{};
 };
 

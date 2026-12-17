@@ -30,11 +30,12 @@ void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStre
 void write(float* streams, const Connection& connection, const B* update, const B* extra, int n,
            cudaStream_t stream);
 // The BF16 product of a wide call where cuBLAS multiplies no BF16 matrices (below sm_80): tiles of
-// the weights and the inputs, widened in `space` (product_space values), in FP32 SGEMMs.
+// the weights and the inputs, widened in `space` (product_space values), in FP32 SGEMMs. Token t's
+// rows start at value t * stride of `y`.
 inline constexpr int product_weights = 4 << 20, product_input = 8 << 20, product_output = 4 << 20,
                      product_space = product_weights + product_input + product_output;
-void linear_fp32(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
-                 float* space, cublasHandle_t blas, cudaStream_t stream);
+void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
+                 bool fp32, float* space, cublasHandle_t blas, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
@@ -113,7 +114,7 @@ bool attend_tiles(Attention a, const B* cache, const int* position, float* parts
 // BF16 matrices [rows][cols] over the same BF16 input rows [n][cols], for a call of a few tokens
 // (projection.cu); out[n][rows], BF16 or FP32.
 struct Projection {
-    Weight weights{};
+    Matrix weights{};
     void* out = nullptr;
     int rows  = 0;
     bool fp32 = false;
@@ -121,5 +122,13 @@ struct Projection {
 
 inline constexpr int projection_parts = 6, projection_tokens = 8;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
+
+// The bytes of `rows` rows of a matrix, and the BF16 words of rows [first, first + rows) of a coded
+// one, for the products of a wide call.
+inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
+    return m.coded ? rows * (cols / 256) * 400 : rows * cols * std::int64_t(sizeof(B));
+}
+
+void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels

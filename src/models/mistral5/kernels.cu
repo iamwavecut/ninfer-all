@@ -407,8 +407,8 @@ void write(float* streams, const Connection& c, const B* update, const B* extra,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void linear_fp32(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
-                 float* space, cublasHandle_t blas, cudaStream_t stream) {
+void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
+                 bool fp32, float* space, cublasHandle_t blas, cudaStream_t stream) {
     const auto widen = [&](const B* from, float* to, int count) {
         constexpr int block = kTurns * 256;
         widen_kernel<<<(count + block - 1) / block, 256, 0, stream>>>(from, to, count);
@@ -423,17 +423,17 @@ void linear_fp32(Weight weights, const B* x, void* y, int rows, int cols, int n,
         for (int r = 0; r < rows; r += tile) {
             const int count = std::min(tile, rows - r);
             widen(static_cast<const B*>(weights) + std::int64_t(r) * cols, space, count * cols);
-            const std::int64_t at = std::int64_t(t) * rows + r;
+            const std::int64_t at = std::int64_t(t) * stride + r;
             float* out            = fp32 ? static_cast<float*>(y) + at : outputs;
             const float one = 1.f, zero = 0.f;
             if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, count, m, cols, &one, space, cols,
-                            inputs, cols, &zero, out, fp32 ? rows : count) !=
+                            inputs, cols, &zero, out, fp32 ? stride : count) !=
                 CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("Mistral 5 Nano: cublasSgemm failed");
             }
             if (!fp32) {
                 round_kernel<<<dim3((count + 255) / 256, m), 256, 0, stream>>>(
-                    outputs, static_cast<B*>(y) + at, count, rows);
+                    outputs, static_cast<B*>(y) + at, count, stride);
             }
         }
     }

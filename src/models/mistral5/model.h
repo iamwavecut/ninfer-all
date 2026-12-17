@@ -21,14 +21,20 @@ struct Model {
     qwen3_5::InstanceInfo identity;
     ExpertResidency placement{};
     std::vector<std::filesystem::path> files;
-    Weight embedding{}, head{}, readout{}, norm{};
+    Weight embedding{}, readout{}, norm{};
+    Matrix head{};
+    bool coded = false; // some matrix is (Matrix::coded)
+    // Values of the largest coded matrix but the head, which a wide call decodes whole.
+    std::int64_t coded_values = 0;
 
     struct Vision {
         struct Block {
-            Weight q{}, k{}, v{}, out{}, attention_norm{}, ffn_norm{}, gate{}, up{}, down{};
+            Matrix q{}, k{}, v{}, out{}, gate{}, up{}, down{};
+            Weight attention_norm{}, ffn_norm{};
         };
 
-        Weight patch{}, pre{}, norm{}, merge{}, input{}, output{};
+        Matrix patch{}, merge{}, input{}, output{};
+        Weight pre{}, norm{};
         Block blocks[30]{};
     };
 
@@ -36,7 +42,8 @@ struct Model {
 
     struct Drafter {
         Layer layer;
-        Weight norm_e{}, norm_h{}, linear{}, norm{};
+        Weight norm_e{}, norm_h{}, norm{};
+        Matrix linear{};
         // The artifact's draft head (proposal/head, every vocabulary row); without it the drafts
         // take the target's head.
         std::optional<ninfer::Weight> head;
