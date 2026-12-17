@@ -23,6 +23,7 @@ def test_round_trip(tmp_path):
     with Artifact(a) as old, Artifact(b) as package, Artifact(c) as restored:
         assert [old.version, package.version, restored.version] == [3, 4, 3]
         assert package.directory.to_json() == restored.directory.to_json() == expected
+        assert not package.storage.extents
         verify(package)
         for obj in old.objects:
             assert (
@@ -73,6 +74,8 @@ def test_paged_and_grouped(tmp_path):
         order={"text/layers/0/moe": [1, 0]},
     )
     with Artifact(src) as old, Artifact(dst) as new:
+        assert old.version == 4 and not old.storage.extents
+        verify(old)
         verify(new)
         assert new.profile == [[20, 6]]
         assert new.storage.extents[1].physical == 0

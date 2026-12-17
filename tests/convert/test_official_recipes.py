@@ -282,16 +282,18 @@ def test_flash_next_nvfp4_recipe_keeps_modelopt_expert_words_and_multipliers(tmp
         # The HC8 form differs in the hyper-connection matrices alone.
         recipe = Recipe(model)
         RECIPES["qwen3_8_flash_next_nvfp4_hc8"](model, recipe, {"base": store})
-        convert(model, recipe, hc8, device="cpu", rows_per_chunk=32)
+        convert(model, recipe, hc8, device="cpu", rows_per_chunk=32, artifact_version=3)
         recipe = Recipe(model)
         RECIPES["qwen3_8_flash_next_nvfp4"](model, recipe, {"base": store})
-        convert(model, recipe, output, device="cpu", rows_per_chunk=32, artifact_version=4)
+        convert(model, recipe, output, device="cpu", rows_per_chunk=32)
     with Artifact(hc8) as artifact:
+        assert artifact.version == 3
         for name, format in expected.items():
             (parent, _, _), = binding_parts(artifact.directory.bindings[name], artifact.by_id)
             stored = "gguf_q8_0" if "_hc/" in name else format
             assert artifact.object(parent).format == stored, name
     with Artifact(output) as artifact:
+        assert artifact.version == 4 and not artifact.storage.extents
         parents = {}
         for name, format in expected.items():
             parts = binding_parts(artifact.directory.bindings[name], artifact.by_id)

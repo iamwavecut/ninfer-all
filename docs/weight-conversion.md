@@ -15,8 +15,10 @@ Run the commands below from the repository root.
 
 ## Write and repack v4
 
-`python3.11 -m tools.convert` writes v4 by default. Pass `--artifact-version 3` for an older
-engine. Current engines read both versions. Existing v3 models need no conversion.
+The converter, the Basalt and QUASAR drivers, and the Python writer default to v4 with
+linear storage. Current engines read both versions. Existing v3 models need no conversion.
+For an older engine, pass `--artifact-version 3` to a converter or `--version 3` to the repacker.
+In Python, pass `artifact_version=3` to `convert()` or `version=3` to `ArtifactWriter`.
 Use the following CPU-only commands with distinct input and output paths. Allow space for
 a second copy. The repacker streams the stored encodings and verifies input v4 object hashes.
 
@@ -33,8 +35,9 @@ counts. An older engine still needs to support the model and its numeric formats
 
 - Use `--group-experts` for individually bound GGUF or row-scaled FP8 gate, up and down projections.
   Each expert starts on a 4 KiB boundary. Each projection starts on a 256-byte boundary.
-  The logical banks, scales and expert numbers stay intact. Other bank formats require their
-  original storage.
+  The logical banks, scales and expert numbers stay intact. Flash-Next can
+  [read adjacent projections in parallel](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#physical-expert-order-in-v4).
+  Other bank formats require their original storage.
 - Use `--page-rows` on an artifact containing a fixed-width `ngram/table` or `engram/table`.
   Run it on the separate table when the model only names the table. Padding keeps each row
   on one 4 KiB page. It increases disk use and can increase the working set.
@@ -153,7 +156,7 @@ A compressed-tensors checkpoint with `weight_global_scale` already supplies a di
 The QUASAR Qwen3.8-27B NVFP4 checkpoint, which quantizes every Linear layer to NVFP4, has a driver
 of its own, `python3 -m tools.convert.quasar_nvfp4 --model DIR --dflash2 REFERENCE.ninfer --out
 PATH`: it imports the NVFP4 codes verbatim, keeps the BF16 parameters, and takes the DFlash2 draft
-from a reference v3 artifact.
+from a reference v3 or v4 artifact.
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;

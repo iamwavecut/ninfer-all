@@ -13,7 +13,7 @@ import torch
 
 from tools.artifact.schema import ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter
+from tools.artifact.writer import DEFAULT_VERSION, ArtifactWriter
 
 from .model import Model
 from .recipe import Recipe, WeightJob
@@ -74,7 +74,7 @@ def convert(
     device: str = "cuda",
     rows_per_chunk: int = 512,
     max_file_bytes: int | None = None,
-    artifact_version: int = 3,
+    artifact_version: int = DEFAULT_VERSION,
     progress: Callable[[int, int, WeightJob], None] | None = None,
     check: Callable[[], None] | None = None,
 ) -> dict:

@@ -377,8 +377,16 @@ measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, t
 ## Physical expert order in v4
 
 The [repacker](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#write-and-repack-v4)
-can place the three projections of a routed expert together. The engine keeps parallel
-reads. A single larger read reduced system calls but increased decode time in a paired test.
+places the gate, up and down projections of each routed expert together when you select
+`--group-experts`. The default layout is linear. Both layouts support parallel reads.
+
+For buffered Flash-Next expert reads, the engine splits each projection into requests of up to
+512 KiB on Linux or 1 MiB on Windows. Workers can read adjacent file ranges at the same time.
+Each request has its own file offset and destination in the staging buffer.
+
+The experiment below also used parallel workers for the combined reads. Combining adjacent
+ranges into requests of up to 2 MiB left fewer independent requests for the workers.
+It reduced system calls and increased decode time. The engine keeps the smaller requests.
 
 On a Linux RTX 3090 with CUDA 12.8, Qwen4-35B-A3B UD-IQ4_XS, IQ4_NL table, 1024 MiB pinned,
 4096 MiB device cache, DMA share 0.5 and 12 CPU threads, a 28-token prompt with 64 generated
@@ -387,11 +395,11 @@ warm files and prefix reuse off. Different prompts were used in the two runs.
 
 | Storage and read policy | Decode, tokens/s | Process read calls | CPU seconds |
 |---|---:|---:|---:|
-| Linear, parallel | 79.43 / 77.98 | 29804 / 30412 | 13.84 / 14.14 |
-| Grouped, parallel | 79.20 / 79.58 | 29804 / 30412 | 14.35 / 13.94 |
+| Linear, separate requests | 79.43 / 77.98 | 29804 / 30412 | 13.84 / 14.14 |
+| Grouped, separate requests | 79.20 / 79.58 | 29804 / 30412 | 14.35 / 13.94 |
 | Grouped, adjacent transfers combined up to 2 MiB | 59.35 / 57.72 | 6174 / 6282 | 16.94 / 17.87 |
 
 With a 5419-token prompt the same three cases decoded at 64.67 / 71.47, 64.45 / 73.00 and
-50.26 / 51.60 tokens/s. The combined-read series ran before the parallel series. The
-grouped file took 1,008,896 extra bytes. The two parallel layouts traded places across runs,
+50.26 / 51.60 tokens/s. The combined-read series ran before the separate-read series. The
+grouped file took 1,008,896 extra bytes. With separate reads, the layouts traded places across runs,
 so linear storage remains the default. Measure on the target storage and cache budget.

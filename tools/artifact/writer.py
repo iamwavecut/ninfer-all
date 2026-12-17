@@ -35,6 +35,7 @@ from .schema import (
     plan_objects,
 )
 
+DEFAULT_VERSION = 4
 ZERO_CHUNK_BYTES = 1024 * 1024
 # Windows file systems (NTFS, exFAT) fill the range between a file's written data and a later write
 # with zeros before that write. There each object's regions reach its file in ascending order.
@@ -194,7 +195,7 @@ class ArtifactWriter:
         metadata: dict | None = None,
         provenance: dict | None = None,
         max_file_bytes: int | None = None,
-        version: int = 3,
+        version: int = DEFAULT_VERSION,
         storage: v4.Storage | None = None,
         profile: list[list[int]] | None = None,
     ) -> None:
