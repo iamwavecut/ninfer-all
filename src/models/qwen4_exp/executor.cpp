@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/executor.h"
 #include "models/qwen4_exp/verification.h"
+#include "models/qwen4_exp/expert_budget.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
 
 #include "core/arena.h"
@@ -13,6 +14,7 @@
 #include "core/image_blocks.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
+#include "core/mapped_host_copy.h"
 #include "core/paged_kv_view.h"
 #include "core/pdl_scope.h"
 #include "core/paged_kv_storage.h"
@@ -595,23 +597,19 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
 
 // A layer's table for streamed row-scaled FP8 experts: the expert stream writes the native kernel's
 // Weight operands here as experts become resident in its slots; every other entry is a default
-// Weight. `requantize` (the int8 fallback) makes them Q8 group-32 operands.
-ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations, bool requantize) {
+// Weight. Both activation policies read the same codes and row scales.
+ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations) {
     ExpertTable out;
-    // The banks' shared stored format; `out.format` is the one the kernel runs.
-    QType stored_format = QType::GGUF_Q8_0;
     for (const auto& location : locations) {
         if (location.format != QType::FP8_E4M3FN_ROW_BF16 || location.scale_bytes == 0) {
             throw std::invalid_argument(
                 "a disk-resident FP8 bank must be row-scaled and carry its scale plane");
         }
         if (out.row_bytes == 0) {
-            stored_format = location.format;
-            out.format    = requantize ? QType::Q8_G32_FP16 : location.format;
+            out.format    = location.format;
             out.row_bytes = location.row_bytes;
             out.rows      = location.rows;
-        } else if (location.format != stored_format || location.row_bytes != out.row_bytes ||
-                   location.rows != out.rows) {
+        } else if (location.row_bytes != out.row_bytes || location.rows != out.rows) {
             throw std::invalid_argument("every expert of a bank must share its block type");
         }
     }
@@ -658,10 +656,6 @@ struct NativeExpertTable {
     bool e4m3_a16 = false;
     std::shared_ptr<DeviceBuffer> table; // shared by the layer's visits, as ExpertTable's
     std::vector<Weight> operands;
-    // The int8 fallback's re-quantized Q8 planes (one per FP8 projection operand), kept alive for
-    // the plan's lifetime; empty unless the int8 fallback ran. The a16 fallback binds the stored
-    // E4M3 planes as-is and owns nothing extra.
-    std::vector<std::shared_ptr<DeviceBuffer>> decoded;
     [[nodiscard]] ops::NativeExpertTable view() const {
         return {format, static_cast<const Weight*>(table ? table->p : nullptr), integer_a8,
                 e4m3_a16};
@@ -669,92 +663,30 @@ struct NativeExpertTable {
 };
 
 NativeExpertTable make_native_table(const Model& model, std::span<const WeightId> ids,
-                                  std::int32_t rows, std::int32_t columns, cudaStream_t stream) {
+                                    std::int32_t rows, std::int32_t columns) {
     NativeExpertTable out;
-    std::vector<Weight> operands;
+    auto& operands = out.operands;
+    operands.reserve(ids.size());
     for (const WeightId id : ids) {
-        const auto input  = model.input(id);
-        const auto source = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
-        const auto format = source.qtype;
-        // The fallback for a card without the FP8 A8 route (no --ada-fp8, or --ada-fp8 on a card
-        // that cannot run it): a16 runs the stored row-scaled E4M3 planes on the A16 expert route
-        // (exact widening, FP32 row scale); int8 re-quantizes them to Q8 group-32.
-        // prepare_native_expert still refuses FP8 under A16Only, so this intercepts before it.
-        if (format == QType::FP8_E4M3FN_ROW_BF16 &&
-            input.policy == ops::LinearPolicy::A16Only) {
-            if (source.layout != QuantLayout::RowScale || source.scales == nullptr) {
-                throw std::invalid_argument(model.weight(id).name +
-                                            ": FP8 expert fallback needs a row-scaled E4M3 plane");
-            }
-            Weight operand;
-            QType target;
-            if (model.options().ada_fp8_fallback == AdaFp8Fallback::A16) {
-                // --ada-fp8-fallback a16: the A16 expert route widens the stored E4M3 codes exactly
-                // to BF16 in the fragment load (the codec the scalar small-T and dense A16 routes
-                // use) and folds the row's BF16 scale into the FP32 accumulator -- grouped_a16's
-                // integer-format structure, on every target. The operand IS the stored plane: one
-                // byte a code, no BF16 copy, the expert cache holds as many FP8 experts as the A8
-                // route, and the weights are lossless (nothing is re-rounded to BF16).
-                operand = source;
-                out.e4m3_a16 = true;
-                target = QType::FP8_E4M3FN_ROW_BF16;
-            } else {
-                // --ada-fp8-fallback int8: re-quantize to Q8 group-32 (slots stay near the stored
-                // E4M3 size, so the expert cache holds nearly as many experts); a lossy second
-                // quantization. The decoded plane is owned by `out.decoded`.
-                const auto plane = std::make_shared<DeviceBuffer>(
-                    ops::q8_row_split_parent_bytes(source.n, source.k));
-                ops::dequant_e4m3_row_to_q8(source.qdata, source.scales, source.n, source.k,
-                                            plane->p, stream);
-                const std::size_t scale_off =
-                    (static_cast<std::size_t>(source.n) * static_cast<std::size_t>(source.k) +
-                     255) /
-                    256 * 256;
-                operand.qtype       = QType::Q8_G32_FP16;
-                operand.layout      = QuantLayout::RowSplit;
-                operand.qdata       = plane->p;
-                operand.scales      = static_cast<const std::byte*>(plane->p) + scale_off;
-                operand.group       = 32;
-                operand.group_size  = 32;
-                operand.scale_dtype = DType::FP16;
-                out.decoded.push_back(std::move(plane));
-                operand.ndim          = 2;
-                operand.n             = operand.shape[0] = operand.padded_shape[0] = source.n;
-                operand.k             = operand.shape[1] = operand.padded_shape[1] = source.k;
-                operand.payload       = operand.qdata;
-                operand.payload_bytes = out.decoded.back()->bytes;
-                target = QType::Q8_G32_FP16;
-            }
-            if (operands.empty()) {
-                out.format     = target;
-                out.integer_a8 = false;
-            } else if (out.format != target || out.integer_a8) {
-                throw std::invalid_argument(model.weight(id).name +
-                                            ": native expert bank has mixed formats or policies");
-            }
-            operands.push_back(operand);
-            continue;
-        }
-        // integer_a8 marks the int8 tensor-core route. The FP8 E4M3 route is selected by the format
-        // (moe_experts_native reads FP8_E4M3FN_ROW_BF16 and quantizes the activation to E4M3
-        // itself, ignoring integer_a8), so an FP8 bank is not an "integer A8" bank; keeping the
-        // flag false also makes the executor's binding match the op test's verified
-        // integer_a8=false path.
-        const bool a8 = format != QType::BF16 && format != QType::FP8_E4M3FN_ROW_BF16 &&
-                        input.policy != ops::LinearPolicy::A16Only;
-        Weight operand = ops::prepare_native_expert(input, rows, columns, a8);
+        const auto input = model.input(id);
+        const auto format = native_weight(input.weight, 0.0F, /*expert_bank=*/true).qtype;
+        const bool fp8    = format == QType::FP8_E4M3FN_ROW_BF16;
+        const bool a8     = format != QType::BF16 && input.policy != ops::LinearPolicy::A16Only;
+        const bool integer_a8 = a8 && !fp8;
+        const bool e4m3_a16   = fp8 && !a8;
         if (operands.empty()) {
-            out.format = operand.qtype;
-            out.integer_a8 = a8;
-        } else if (operand.qtype != out.format || a8 != out.integer_a8) {
+            out.format     = format;
+            out.integer_a8 = integer_a8;
+            out.e4m3_a16   = e4m3_a16;
+        } else if (format != out.format || integer_a8 != out.integer_a8 ||
+                   e4m3_a16 != out.e4m3_a16) {
             throw std::invalid_argument(model.weight(id).name +
                                         ": native expert bank has mixed formats or policies");
         }
-        operands.push_back(operand);
+        operands.push_back(ops::prepare_native_expert(input, rows, columns, a8));
     }
     out.table = std::make_shared<DeviceBuffer>(operands.size() * sizeof(Weight));
     out.table->copy_from_host(operands.data(), operands.size() * sizeof(Weight));
-    out.operands = std::move(operands);
     return out;
 }
 
@@ -784,9 +716,6 @@ struct MoePlan {
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
-    // Streamed row-scaled FP8 experts under the int8 fallback: the stream requantizes each one to
-    // Q8 group-32, and the located tables hold those operands.
-    bool requantize_fp8 = false;
     // Tensor parallelism: the routed experts [expert_begin, expert_end) the rank holds, the only
     // entries of its tables that are set; the shared expert's tables hold the rank's run of it. A
     // latent MoE's rank holds the layer's groups [group_begin, group_end) and the experts they
@@ -805,7 +734,7 @@ struct MoePlan {
     // Row-scaled FP8 experts in the artifact's files or in pinned memory: the expert stream fills
     // the located tables with the native kernel's operands.
     [[nodiscard]] bool streamed_fp8() const noexcept {
-        return native && (gate.format == QType::FP8_E4M3FN_ROW_BF16 || requantize_fp8);
+        return native && gate.format == QType::FP8_E4M3FN_ROW_BF16;
     }
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
@@ -1723,7 +1652,7 @@ struct Executor::Impl {
     };
 
     std::vector<SlotPool> slot_pools; // by rank; empty unless the experts are host resident
-    // With the automatic expert cache the pool buffers and a span's stack (span_stack, which
+    // With a device expert cache the pool buffers and a span's stack (span_stack, which
     // only run_span writes) are cache slots between prompts (ExpertCache::lend): a wide pass takes
     // them back, the next decode pass returns them. lent_ranks: the ranks with a lent buffer. An
     // expert stream borrows the stack alone, from the last span to the next (ExpertStream::lend).
@@ -2094,13 +2023,11 @@ struct Executor::Impl {
                                         "host or disk experts");
         }
         // A CPU product with BF16 activations differs from the E4M3 GPU product.
-        // Streamed conversions also keep their operands on the GPU.
         if (residency != ExpertResidency::Device &&
             options.hybrid_experts.dma_share.value_or(1.0F) < 1.0F &&
             std::any_of(layers.begin(), layers.end(), [](const LayerPlan& layer) {
                 const auto& m = layer.moe;
-                return m.requantize_fp8 ||
-                       (m.native && m.native->gate.format == QType::FP8_E4M3FN_ROW_BF16);
+                return m.native && m.native->gate.format == QType::FP8_E4M3FN_ROW_BF16;
             })) {
             throw std::invalid_argument(
                 "--expert-dma-share: FP8 experts run on the GPU only. "
@@ -3041,15 +2968,15 @@ struct Executor::Impl {
             const auto width = static_cast<std::int32_t>(config.moe_intermediate_size);
             const auto shared_width = static_cast<std::int32_t>(config.shared_expert_intermediate_size);
             NativeMoePlan native;
-            native.gate = make_native_table(model, lw.moe.gate, width, h, device.rank(rank).stream);
-            native.up = make_native_table(model, lw.moe.up, width, h, device.rank(rank).stream);
-            native.down = make_native_table(model, lw.moe.down, h, width, device.rank(rank).stream);
+            native.gate = make_native_table(model, lw.moe.gate, width, h);
+            native.up = make_native_table(model, lw.moe.up, width, h);
+            native.down = make_native_table(model, lw.moe.down, h, width);
             native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h,
-                                                   shared_width, device.rank(rank).stream);
+                                                   shared_width);
             native.experts = static_cast<std::int32_t>(lw.moe.gate.size());
             plan.moe.native = std::move(native);
             return plan;
@@ -3062,29 +2989,25 @@ struct Executor::Impl {
             lw.moe.located_gate.front().format == QType::FP8_E4M3FN_ROW_BF16) {
             const auto shared_width =
                 static_cast<std::int32_t>(config.shared_expert_intermediate_size);
-            // Where the FP8 A8 route is not live, a16 runs the stored codes on the A16 route, as
-            // the device banks do (make_native_table), and int8 runs the stream's Q8 operands.
+            // The streamed tables retain the same FP8 operands as the device banks.
             const auto& d       = device.rank(rank);
             const bool fallback = ops::device_tier(d.device) != ops::DeviceTier::Blackwell &&
                                   !(model.options().ada_fp8 &&
                                     d.compute_capability() == ops::kSm89ComputeCapability);
-            const bool requantize =
-                fallback && model.options().ada_fp8_fallback == AdaFp8Fallback::Int8;
-            plan.moe.gate           = make_located_fp8_table(lw.moe.located_gate, requantize);
-            plan.moe.up             = make_located_fp8_table(lw.moe.located_up, requantize);
-            plan.moe.down           = make_located_fp8_table(lw.moe.located_down, requantize);
-            plan.moe.requantize_fp8 = requantize;
+            plan.moe.gate = make_located_fp8_table(lw.moe.located_gate);
+            plan.moe.up   = make_located_fp8_table(lw.moe.located_up);
+            plan.moe.down = make_located_fp8_table(lw.moe.located_down);
             NativeMoePlan native;
             for (NativeExpertTable* bank : {&native.gate, &native.up, &native.down}) {
                 bank->format   = plan.moe.gate.format;
-                bank->e4m3_a16 = fallback && !requantize;
+                bank->e4m3_a16 = fallback;
             }
             native.shared_gate = make_native_table(model, std::span(&lw.moe.shared_gate, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_up   = make_native_table(model, std::span(&lw.moe.shared_up, 1),
-                                                   shared_width, h, device.rank(rank).stream);
+                                                   shared_width, h);
             native.shared_down = make_native_table(model, std::span(&lw.moe.shared_down, 1), h,
-                                                   shared_width, device.rank(rank).stream);
+                                                   shared_width);
             native.experts     = static_cast<std::int32_t>(lw.moe.located_gate.size());
             plan.moe.native    = std::move(native);
             return plan;
@@ -3517,7 +3440,7 @@ struct Executor::Impl {
         }
         const std::uint64_t plane =
             std::max<std::uint64_t>({width, 6144, middle}); // widest BF16 plane rows
-        const std::uint64_t row_b = options.ngram ? options.ngram->layout.row_bytes : 0;
+        const std::uint64_t row_b = options.ngram ? options.ngram->layout.staged_row_bytes() : 0;
         const std::uint64_t rows_columns = options.ngram ? std::uint64_t(kVectorTokens) : 0;
         if (tensor()) {
             RankBinding bind(device, 0);
@@ -4040,7 +3963,7 @@ struct Executor::Impl {
 
     // ---- Context memory that grows -------------------------------------------------------------
 
-    // Beside GGUF host or disk experts with an automatic cache, the device memory of the positions
+    // Beside GGUF host or disk experts with a cache, the device memory of the positions
     // that no sequence has reached holds experts: the indexer's pooled keys, the KV the device
     // keeps whole and a streamed layer's staging copy lie in growable regions. Startup backs them
     // whole and plans everything beside them, so the cache's fixed slots and every buffer have the
@@ -4049,7 +3972,7 @@ struct Executor::Impl {
     // once they were reset (settle_reach).
     [[nodiscard]] bool context_grows() const {
         if (model.options().experts == ExpertResidency::Device || config.dense() ||
-            options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) {
+            options.expert_cache_bytes == 0) {
             return false;
         }
         const bool native = std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
@@ -4261,17 +4184,28 @@ struct Executor::Impl {
         }
     }
 
+    std::vector<ExpertBudget> cache_budgets;
+    std::uint64_t cache_grown = 0, cache_released = 0;
+
+    // The rank must be bound. Sample at allocation or a change of reach only.
+    ExpertMemoryRoom cache_room(std::size_t rank) const {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return {free, serialized_copy_queue()
+                          ? local_video_memory_bytes(device.rank(rank).props.luid)
+                          : std::nullopt};
+    }
+
     // Frees `bytes` of the bound rank's memory from the expert cache, a few granules at least when
     // asked for more than the device has (~0). Whether the cache gave any.
     bool make_room(std::size_t rank, std::uint64_t bytes) {
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t lacking = bytes == ~std::uint64_t{0} ? std::uint64_t(64) << 20
-                                      : bytes > free             ? bytes - free
-                                                                 : 0;
+        const std::uint64_t lacking =
+            bytes == ~std::uint64_t{0} ? std::uint64_t(64) << 20 : cache_room(rank).deficit(bytes);
         if (lacking == 0) { return true; }
         CUDA_CHECK(ninfer::wait_for_device());
-        return (cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking)) != 0;
+        const auto freed = cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking);
+        cache_released += freed;
+        return freed != 0;
     }
 
     // Before a pass over the positions below `end` of sequence `s`, between passes.
@@ -4402,14 +4336,18 @@ struct Executor::Impl {
                     kept->buffer.region().unmap(0, kept->buffer.region().bytes());
                 }
             }
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            if (free <= growth_margin) { continue; }
-            if (cache) {
-                (void)cache->expand(r, free - growth_margin, !startup);
-            } else {
-                (void)stream->expand(r, free - growth_margin);
+            const auto mapped = cache ? cache->elastic_bytes(r) : stream->elastic_bytes(r);
+            const auto room   = cache_room(r);
+            const auto bytes  = cache_budgets[r].growth(room, growth_margin, mapped);
+            if (bytes != 0) {
+                if (cache) {
+                    cache_grown += cache->expand(r, bytes, !startup);
+                } else {
+                    cache_grown += stream->expand(r, bytes);
+                }
             }
+            // WDDM can change the budget or charge more than the mapped bytes.
+            if (!startup && room.local) { (void)make_room(r, growth_margin); }
         }
         // A device that kept its pages keeps more than `reached` says.
         for (std::size_t s = 0; s < sequences.size(); ++s) {
@@ -5385,11 +5323,13 @@ struct Executor::Impl {
                 }
                 host_layers.push_back(std::move(layer));
             }
-            if (!options.hybrid_experts.routing_profile.empty()) {
+            if (!options.hybrid_experts.routing_profile.empty() ||
+                !model.info().expert_counts.empty()) {
                 std::vector<std::size_t> widths;
                 for (const auto& layer : host_layers) { widths.push_back(layer.experts.size()); }
-                auto counts = read_expert_profile(options.hybrid_experts.routing_profile,
-                                                  model.info().artifact_id, widths);
+                auto counts = *expert_profile(options.hybrid_experts.routing_profile,
+                                              model.info().artifact_id, kExpertProfileFamily,
+                                              widths, model.info().expert_counts);
                 for (std::size_t layer = 0; layer < host_layers.size(); ++layer) {
                     host_layers[layer].route_counts = std::move(counts[layer]);
                 }
@@ -5411,32 +5351,21 @@ struct Executor::Impl {
             (residency == ExpertResidency::Host && options.expert_cache_bytes == 0)) {
             return;
         }
-        // What each rank lends: the request split evenly, or what is free less a margin for the
-        // allocations later startup makes (sampling, CUDA context growth).
+        // Reserve startup allocations and staging outside the slot ceiling. The
+        // final size is decided after graph capture, snapshots and warm-up.
         constexpr std::uint64_t kMargin = 1536ULL << 20;
-        std::vector<std::uint64_t> bytes(device.size(), 0);
+        const bool staged =
+            residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+        const auto limit = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache
+                               ? ExecutorOptions::kAutoExpertCache
+                               : options.expert_cache_bytes / device.size();
+        cache_budgets.assign(device.size(), ExpertBudget{limit});
+        std::vector<std::uint64_t> bytes(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
-            std::size_t free_bytes = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            const std::uint64_t available = free_bytes > kMargin ? free_bytes - kMargin : 0;
-            bytes[r] = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache
-                           ? available
-                           : std::min<std::uint64_t>(available,
-                                                     options.expert_cache_bytes / device.size());
-            cache_cut =
-                cache_cut || (options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache &&
-                              available < options.expert_cache_bytes / device.size());
+            bytes[r] =
+                cache_budgets[r].growth(cache_room(r), kMargin + (staged ? kStagingBytes : 0));
         }
-        // Disk experts keep their per-layer residency until staged experts can enter its slots.
-        const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
-        if (staged) {
-            for (auto& b : bytes) { b = b > kStagingBytes ? b - kStagingBytes : 0; }
-        }
-        // The automatic cache starts at half (the disk stream's pools at least at their widest
-        // call): grow_expert_cache completes it once the warm-up and the rest of startup have
-        // allocated what requests use, and can only add.
-        const bool grows = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache;
         if (residency == ExpertResidency::Disk) {
             if (options.expert_cache_bytes == 0) {
                 throw std::invalid_argument("disk-resident experts need a device expert cache");
@@ -5456,20 +5385,17 @@ struct Executor::Impl {
                     .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
                                     plan->moe.down.table_p()},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
-                    .own_pool    = i >= text_experts(),
-                    .requantize  = plan->moe.requantize_fp8});
+                    .own_pool    = i >= text_experts()});
             }
             stream = std::make_unique<ExpertStream>(
-                device, model.files(), std::move(stream_layers), bytes, grows,
+                device, model.files(), std::move(stream_layers), bytes, true,
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct});
             for (std::size_t r = 0; r < bytes.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
             }
             return;
         }
-        if (grows) {
-            for (auto& b : bytes) { b /= 2; }
-        }
+        for (auto& b : bytes) { b /= 2; }
         std::vector<ExpertCacheLayer> cache_layers;
         for (const auto& [plan, moe] : expert) {
             const auto bank = [](const ExpertTable& table,
@@ -5490,15 +5416,15 @@ struct Executor::Impl {
         std::vector<std::size_t> widths;
         for (const auto& [plan, moe] : expert) { widths.push_back(plan->moe.gate.pointers.size()); }
         auto& profile = cache_profile;
-        profile       = expert_profile(options.hybrid_experts.routing_profile, model.info().artifact_id,
-                                       config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily,
-                                       widths);
+        profile = expert_profile(options.hybrid_experts.routing_profile, model.info().artifact_id,
+                                 config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily,
+                                 widths, model.info().expert_counts);
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
                                               profile ? &*profile : nullptr,
                                               expert.size() > text_experts(), ExpertTierOptions{},
                                               expert_files.get());
         for (std::size_t r = 0; r < bytes.size(); ++r) {
-            memory.ranks[r].expert_cache_bytes += bytes[r];
+            memory.ranks[r].expert_cache_bytes += cache->base_bytes(r);
         }
         if (profile) { cache->seed(*profile); }
         if (staged) { allocate_misses(); }
@@ -5520,7 +5446,7 @@ struct Executor::Impl {
         }
     }
 
-    // Device staging of the missing experts, taken from the expert cache's share of each device.
+    // Device staging of the missing experts is workspace, outside the cache ceiling.
     static constexpr std::uint64_t kStagingBytes = 128ULL << 20;
 
     void allocate_misses() {
@@ -5752,9 +5678,11 @@ struct Executor::Impl {
                         a = b;
                         continue;
                     }
-                    while (b < end && static_cast<const std::byte*>(tables[k]->pointers[b - 1]) +
-                                              bytes[k] ==
-                                          tables[k]->pointers[b]) {
+                    const auto& pointers = tables[k]->pointers;
+                    while (b < end &&
+                           static_cast<const std::byte*>(pointers[b - 1]) + bytes[k] ==
+                               pointers[b] &&
+                           model.same_pinned_registration(pointers[a], pointers[b])) {
                         ++b;
                     }
                     CUDA_CHECK(cudaMemcpyAsync(bank + a * bytes[k], tables[k]->pointers[a],
@@ -6115,7 +6043,7 @@ struct Executor::Impl {
         const std::size_t heads = config.ngram_heads();
         if (table) {
             row_ids.resize(tokens.size() * heads);
-            row_b = options.ngram->layout.row_bytes;
+            row_b = options.ngram->layout.staged_row_bytes();
         }
         media_runs.clear();
         mrope = false;
@@ -6231,7 +6159,7 @@ struct Executor::Impl {
     // reading, uploaded to the rank once read. The pass's first upload waits for the read between
     // a pair of stall events.
     void stage_rows(RankState& rank) {
-        const std::size_t bytes = row_ids.size() * options.ngram->layout.row_bytes;
+        const std::size_t bytes = row_ids.size() * options.ngram->layout.staged_row_bytes();
         RankState& reader       = ranks[rows_rank];
         await_rows(reader);
         std::span<std::uint8_t> rows = staged_rows(reader, bytes);
@@ -6255,8 +6183,9 @@ struct Executor::Impl {
     void project_rows(std::span<const Part> parts, RankState& rank) {
         RankState& reader = ranks[rows_rank];
         if (&rank == &reader) {
-            table->submit(row_ids,
-                          staged_rows(reader, row_ids.size() * options.ngram->layout.row_bytes));
+            table->submit(
+                row_ids,
+                staged_rows(reader, row_ids.size() * options.ngram->layout.staged_row_bytes()));
             rows_waited = table->in_memory();
             if (rows_waited) { table->wait(); }
         }
@@ -6296,7 +6225,7 @@ struct Executor::Impl {
     void ple_projections(const PlePlan& p, const RankState& rank, const Part& part, PleInputs in,
                          WorkspaceArena& workspace, cudaStream_t s) {
         const auto heads = static_cast<std::int32_t>(config.ngram_heads());
-        const auto row_b = static_cast<std::int32_t>(options.ngram->layout.row_bytes);
+        const auto row_b = static_cast<std::int32_t>(options.ngram->layout.staged_row_bytes());
         const Tensor rows(columns(rank.rows, row_b * heads, part.column, 1), DType::U8,
                           {row_b, heads * part.count});
         ops::ngram_embed_rows(rows, options.ngram->format, heads, in.embedding, s);
@@ -9792,9 +9721,7 @@ struct Executor::Impl {
         std::uint64_t bytes   = t * (std::uint64_t(config.hc_count) * config.hidden_size * 4 + 4 +
                                    4 + std::uint64_t(config.hidden_size) * 2 + config.hc_count * 4);
         if (has_vision()) { bytes += t * 3 * 4; }
-        if (table) {
-            bytes += t * config.ngram_heads() * options.ngram->layout.row_bytes;
-        }
+        if (table) { bytes += t * config.ngram_heads() * options.ngram->layout.staged_row_bytes(); }
         bytes += std::uint64_t(group) *
                  (2 * std::uint64_t(config.num_experts_per_tok) * 4 + 4 + config.hidden_size * 4);
         return bytes + loop_plane_bytes(t);
@@ -9822,8 +9749,8 @@ struct Executor::Impl {
             bytes += span_mrope.bytes;
         }
         if (table) {
-            span_row_bytes = std::size_t(config.ngram_heads()) *
-                             options.ngram->layout.row_bytes;
+            span_row_bytes =
+                std::size_t(config.ngram_heads()) * options.ngram->layout.staged_row_bytes();
             span_rows      = plane(std::size_t(tokens) * span_row_bytes);
             span_host_rows = std::make_unique<PinnedHostBuffer>(span_rows.bytes);
             bytes += span_rows.bytes;
@@ -11154,28 +11081,60 @@ struct Executor::Impl {
         }
     }
 
-    // A device lacked the room for the cache size that was asked for.
-    bool cache_cut = false;
-
     void grow_expert_cache(std::uint64_t keep) {
         if (!cache && !stream && !hybrid) { return; }
+        if (hybrid && options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) { return; }
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
-            std::size_t free_bytes = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
+            if (!hybrid) { cache_budgets[r].fixed = memory.ranks[r].expert_cache_bytes; }
+            if (growing.empty()) {
+                const auto room = cache_room(r);
+                bytes[r] = hybrid
+                               ? ExpertBudget{ExecutorOptions::kAutoExpertCache}.growth(room, keep)
+                               : cache_budgets[r].growth(room, keep);
+            }
         }
         if (stream && span_stack.p != nullptr) {
             // Of a stack that follows the prompts (extend_span), the part that stays backed.
             const std::uint64_t kept = span_kept != 0 ? span_kept : span_tokens;
-            const std::uint64_t lent =
-                stream->lend(0, span_stack.p, span_stack.bytes / span_tokens * kept);
+            const std::uint64_t lent = stream->lend(
+                0, span_stack.p,
+                std::min(cache_budgets[0].remaining(), span_stack.bytes / span_tokens * kept));
+            cache_budgets[0].fixed += lent;
+            bytes[0] = std::min(bytes[0], cache_budgets[0].remaining());
+            memory.ranks[0].lent_bytes += lent;
             memory.ranks[0].expert_cache_bytes += lent;
             memory.ranks[0].workspace_bytes -= lent;
             memory.expert_cache_bytes += lent;
             memory.workspace_bytes -= lent;
+        }
+        // A cap must leave physical memory free. Count already allocated workspace
+        // before allocating any extra pages. lend() rounds down to whole slots.
+        std::vector<ExpertCache::Loan> loans;
+        if (cache) {
+            for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+                for (const auto& buffer : slot_pools[r].buffers) {
+                    loans.push_back(
+                        {.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
+                }
+            }
+            if (span_stack.p != nullptr) {
+                loans.push_back({.rank = 0, .base = span_stack.p, .bytes = span_stack.bytes});
+            }
+            if (workspace_lend_from > 0) {
+                loans.push_back({.rank  = 0,
+                                 .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
+                                          workspace_lend_from,
+                                 .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
+            }
+            for (auto& loan : loans) {
+                auto& budget     = cache_budgets[loan.rank];
+                loan.bytes       = budget.reserve_loan(loan.bytes);
+                bytes[loan.rank] = std::min(bytes[loan.rank], budget.remaining());
+            }
+            std::erase_if(loans, [](const auto& loan) { return loan.bytes == 0; });
         }
         std::vector<std::uint64_t> added;
         if (!growing.empty()) {
@@ -11220,33 +11179,40 @@ struct Executor::Impl {
             // The new slots take the next most routed experts of the profile, as construction's
             // did.
             if (cache_profile) { cache->seed(*cache_profile); }
-            std::vector<ExpertCache::Loan> loans;
-            for (std::size_t r = 0; r < slot_pools.size(); ++r) {
-                for (const auto& buffer : slot_pools[r].buffers) {
-                    loans.push_back(
-                        {.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
-                }
-            }
-            if (span_stack.p != nullptr) {
-                loans.push_back({.rank = 0, .base = span_stack.p, .bytes = span_stack.bytes});
-            }
-            if (workspace_lend_from > 0) {
-                loans.push_back({.rank  = 0,
-                                 .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
-                                          workspace_lend_from,
-                                 .bytes = ranks[0].workspace->capacity() - workspace_lend_from});
-            }
             if (!loans.empty()) {
                 lent_ranks.assign(device.size(), 0);
                 for (const auto& loan : loans) { lent_ranks[loan.rank] = 1; }
                 const auto lent = cache->lend(loans);
                 for (std::size_t r = 0; r < lent.size(); ++r) {
+                    cache_budgets[r].fixed =
+                        memory.ranks[r].expert_cache_bytes - added[r] + lent[r];
+                    memory.ranks[r].lent_bytes += lent[r];
                     memory.ranks[r].expert_cache_bytes += lent[r];
                     memory.ranks[r].workspace_bytes -= lent[r];
                     memory.expert_cache_bytes += lent[r];
                     memory.workspace_bytes -= lent[r];
                 }
                 pools_lent = true;
+            }
+        }
+        if (!hybrid) {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                RankBinding bind(device, r);
+                auto room  = cache_room(r);
+                auto& rank = memory.ranks[r];
+                // Seeding the slots can change residency. Check after their first use.
+                if (room.local && !growing.empty() && room.deficit(keep) != 0) {
+                    (void)make_room(r, keep);
+                    const auto mapped = cache ? cache->elastic_bytes(r) : stream->elastic_bytes(r);
+                    rank.expert_cache_bytes -= added[r] - mapped;
+                    memory.expert_cache_bytes -= added[r] - mapped;
+                    added[r] = mapped;
+                    room     = cache_room(r);
+                }
+                rank.cache_planned = true;
+                rank.free_bytes    = room.available();
+                rank.local_budget  = room.local.has_value();
+                rank.elastic_bytes = growing.empty() ? 0 : added[r];
             }
         }
         // The kernels that split a call's routes read the new blocks as cached.
@@ -13780,8 +13746,6 @@ void Executor::release_snapshot(SequenceSnapshot& out) { impl_->release_snapshot
 
 bool Executor::context_grows() const noexcept { return impl_->growth_started; }
 
-bool Executor::expert_cache_cut() const noexcept { return impl_->cache_cut; }
-
 std::vector<std::uint64_t> Executor::snapshot_bytes() const { return impl_->snapshot_bytes(); }
 
 std::vector<std::uint64_t> Executor::chunk_growth_bytes(std::uint32_t tokens) const {
@@ -13899,18 +13863,27 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
     if (impl_->hybrid) { return impl_->hybrid->stats(); }
     if (impl_->stream) {
         const auto stream = impl_->stream->stats();
-        return ExpertCacheStats{.routes       = stream.routes,
-                                .hits         = stream.hits,
-                                .admitted     = stream.routes - stream.hits,
-                                .copied_bytes = stream.read_bytes,
-                                .slots        = stream.slots};
+        return ExpertCacheStats{.routes               = stream.routes,
+                                .hits                 = stream.hits,
+                                .admitted             = stream.routes - stream.hits,
+                                .copied_bytes         = stream.read_bytes,
+                                .slots                = stream.slots,
+                                .cache_grown_bytes    = impl_->cache_grown,
+                                .cache_released_bytes = impl_->cache_released};
     }
     ExpertCacheStats out = impl_->cache ? impl_->cache->stats() : ExpertCacheStats{};
     if (impl_->misses) {
         const auto staged = impl_->misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
+        out.miss_requests   = staged.requests;
+        out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
+        out.miss_read_bytes = staged.buffered_bytes;
+        out.miss_read_ns    = staged.buffered_read_ns;
     }
+    out.cache_grown_bytes    = impl_->cache_grown;
+    out.cache_released_bytes = impl_->cache_released;
+    if (impl_->expert_files) { out.cache_read_bytes = impl_->expert_files->read_bytes(); }
     return out;
 }
 

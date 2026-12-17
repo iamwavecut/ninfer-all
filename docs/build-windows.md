@@ -58,6 +58,10 @@ imports the compiler together with `INCLUDE` and `LIB`; adding only the compiler
 
 ## Build
 
+Both release variants include `89` for the Ada FP8 kernels. For a local RTX 40 series
+build, use `-Arch 89`. FP8 activations on Ada require
+[`--ada-fp8`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--ada-fp8) at run time.
+
 `scripts\build.ps1` imports the VS 2022 BuildTools environment itself, forces CUDA 12.8 and the
 Ninja generator, and builds into `build-ninja`:
 
@@ -179,8 +183,13 @@ priority to normal before it reads the artifact and logs that it did, or warns w
 EcoQoS (`SetProcessInformation(ProcessPowerThrottling)` for execution speed and timer resolution),
 opens artifact files with `FILE_FLAG_OVERLAPPED` using a per-thread reusable event so concurrent
 reads never serialize on the kernel file-object lock or allocate an event per call, and warns when
-DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budget (spilling into
-shared system memory over PCIe). The Windows-only
+DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budget.
+The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)
+uses this budget when it grows. An overrun puts allocations at risk of eviction.
+Set process affinity before startup. The CPU expert pool selects an allowed logical CPU
+per physical core in the caller's processor group, with faster cores first.
+
+The Windows-only
 build option, untested:
 
 | option | effect |

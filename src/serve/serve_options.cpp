@@ -286,12 +286,13 @@ std::string serve_usage_text(const char* argv0) {
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
-           "                                Flash-Next disk requires a nonzero cache\n" +
+           "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
+           "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
-           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
-           "                                Windows and WSL2, which decode eagerly by default\n"
+           "  --cuda-graph                  enable graphs for host or disk experts on\n"
+           "                                Windows and WSL2 (already on for Flash-Next)\n"
            "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
@@ -327,16 +328,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                instead of the integer-activation ones\n"
            "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
            "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
-           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
-           "                                cards where their shape is registered; a load with\n"
-           "                                it set refuses a build without the sm_89 A8 unit\n"
-           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
-           "                                neither Blackwell nor sm_89\n"
-           "  --ada-fp8-fallback int8|a16  Qwen4Exp FP8 expert fallback when the FP8 A8\n"
-           "                                route is not live: a16 (default) runs the A16\n"
-           "                                expert route on the stored E4M3 codes -- exact\n"
-           "                                widening, FP32 row scale, slots stay FP8-sized;\n"
-           "                                int8 re-quantizes to Q8 group-32 (lossy, small slots)\n"
+           "  --ada-fp8                     allow FP8 A8 on Ada for Qwen3.5 and Qwen4Exp\n"
+           "                                (requires a build with sm_89). Qwen3.5 requires\n"
+           "                                Ada or Blackwell on every rank. Qwen4Exp uses\n"
+           "                                A16 on older ranks. Off by default.\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
@@ -1920,17 +1915,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
-            continue;
-        }
-        if (arg == "--ada-fp8-fallback") {
-            const std::string value = require_value("--ada-fp8-fallback");
-            if (value == "int8") {
-                options.ada_fp8_fallback = AdaFp8Fallback::Int8;
-            } else if (value == "a16") {
-                options.ada_fp8_fallback = AdaFp8Fallback::A16;
-            } else {
-                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
-            }
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {

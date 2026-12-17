@@ -33,8 +33,12 @@
 namespace ninfer::artifact {
 namespace {
 
-constexpr std::size_t kSlotBytes        = 64ULL * 1024 * 1024;
+// Device weights stream through up to four 8 MiB slots with two direct reads in flight. A
+// Samsung 970 EVO (PCIe 3.0) read 0.6-1.0 GiB/s with 64 MiB slots and four or two reads in flight,
+// and 3.2 GiB/s, its rated sequential read, with this shape.
+constexpr std::size_t kSlotBytes        = 8ULL * 1024 * 1024;
 constexpr std::size_t kMaximumSlotCount = 4;
+constexpr std::size_t kReadsInFlight    = 2;
 
 void check_cuda(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
@@ -224,8 +228,9 @@ std::uint64_t read_host_bytes(const Reader& reader, std::span<const HostReadTarg
                               StartupPhaseScope& phase, std::uint64_t total) {
     std::vector<CopyRange> ranges;
     std::uint64_t expected = 0;
+    std::vector<ReadSegment> segments;
     for (const auto& target : targets) {
-        for (const auto& segment : reader.segments(target.offset, target.bytes)) {
+        for (const auto& segment : reader.segments(target.offset, target.bytes, segments)) {
             ranges.push_back({segment.file_index, segment.file_offset,
                               checked_add(segment.file_offset, segment.bytes, "host range"),
                               target.destination + segment.destination_offset});
@@ -448,6 +453,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
     std::vector<std::vector<ZeroRange>> zeroes_by_rank(rank_count);
     std::vector<const DevicePlacement*> transcoded;
     std::vector<const DevicePlacement*> rebased;
+    std::vector<ReadSegment> segments;
     // Bytes of selected pieces that no run fills: the alignment between a small piece's planes,
     // zeroed instead of uploaded.
     std::uint64_t zeroed = 0;
@@ -480,8 +486,9 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
                 zeroed = checked_add(zeroed, placement.bytes - covered, "zeroed bytes");
             }
             for (const SelectedRun& run : runs) {
-                for (const auto& segment : reader.segments(
-                         checked_add(descriptor.offset, run.source, "selected run"), run.bytes)) {
+                for (const auto& segment :
+                     reader.segments(checked_add(descriptor.offset, run.source, "selected run"),
+                                     run.bytes, segments)) {
                     ranges_by_rank[placement.rank].push_back(
                         {segment.file_index, segment.file_offset,
                          checked_add(segment.file_offset, segment.bytes, "copy range"),
@@ -491,7 +498,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             continue;
         }
         const auto& descriptor = reader.directory().tensor(placement.object);
-        for (const auto& segment : reader.segments(descriptor.offset, descriptor.bytes)) {
+        for (const auto& segment : reader.segments(descriptor.offset, descriptor.bytes, segments)) {
             ranges_by_rank[placement.rank].push_back(
                 {segment.file_index, segment.file_offset,
                  checked_add(segment.file_offset, segment.bytes, "copy range"),
@@ -603,7 +610,8 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             auto ahead = span.begin;
             std::size_t issue = next_slot;
             for (auto source = span.begin; source < span.end; source += slot_bytes) {
-                while (parallel && ahead < span.end && issue - next_slot < slot_count) {
+                while (parallel && ahead < span.end &&
+                       issue - next_slot < std::min(slot_count, kReadsInFlight)) {
                     const auto index = issue++ % slot_count;
                     auto& slot       = *slots[index];
                     slot.wait();

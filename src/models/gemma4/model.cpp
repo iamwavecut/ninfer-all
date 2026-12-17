@@ -433,14 +433,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
         reader, expert_references,
         {.experts = config.num_experts, .width = config.moe_intermediate_size, .input = h});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, info.artifact_id, "gemma4",
-                             stored_experts.pieces(), options.expert_pinning);
+        order_pinned_experts(materialization, device, reader, "gemma4", stored_experts.pieces(),
+                             options.expert_pinning);
     }
     auto backing =
         artifact::materialize(reader, std::move(materialization), device, observer, nullptr,

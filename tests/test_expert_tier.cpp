@@ -409,9 +409,25 @@ void split() {
 }
 
 void pool() {
+    std::vector<CpuCore> hybrid{{1, 3, 0}};
+    for (int i = 16; i < 32; ++i) { hybrid.push_back({0, 1ULL << i, 0}); }
+    for (int i = 0; i < 16; i += 2) { hybrid.push_back({0, 3ULL << i, 1}); }
+    const auto full = select_core_cpus(hybrid, 0, 0xffffffff);
+    require(full.size() == 24 && full[0] == 0 && full[8] == 16, "performance cores first");
+    require(select_core_cpus(hybrid, 0, 0xffff) == std::vector<int>{0, 2, 4, 6, 8, 10, 12, 14} &&
+                select_core_cpus(hybrid, 0, 0xaaaa) == std::vector<int>{1, 3, 5, 7, 9, 11, 13, 15},
+            "choose an allowed sibling on each core");
+    require(select_core_cpus(hybrid, 1, 2) == std::vector<int>{65} &&
+                select_core_cpus({}, 0, 0x40) == std::vector<int>{6} &&
+                select_core_cpus(hybrid, 0, 0).empty(),
+            "group and topology fallback");
     for (const bool pin : {false, true}) {
         CpuSpinPool workers(4, pin);
-        require(workers.threads() == 4 && workers.pinned() == pin, "the pool's threads");
+        unsigned expected = 4;
+#ifdef _WIN32
+        if (pin) { expected = std::clamp(unsigned(physical_core_cpus().size()), 1U, 4U); }
+#endif
+        require(workers.threads() == expected && !workers.pinned(), "caller has yet to pin");
         for (int run = 0; run < 200; ++run) {
             const std::size_t count = std::size_t(1 + run * 7 % 97);
             std::vector<std::atomic<int>> hits(count);

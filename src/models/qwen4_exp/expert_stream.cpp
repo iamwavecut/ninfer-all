@@ -10,7 +10,6 @@
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "models/qwen4_exp/read_pool.h"
-#include "ninfer/ops/moe_experts.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,27 +73,6 @@ Weight fp8_expert_weight(const ExpertLocation& location, std::byte* target) {
     out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(n) * 2;
     out.qdata       = target;
     out.scales      = target + location.bytes;
-    return out;
-}
-
-// The int8 fallback's operand: the Q8 group-32 row-split planes that ops::dequant_e4m3_row_to_q8
-// writes at `dest`, codes first and the FP16 scales at the next 256-byte boundary.
-Weight requantized_expert_weight(const ExpertLocation& location, std::byte* dest) {
-    const auto n = location.rows;
-    const auto k = static_cast<std::int32_t>(location.row_bytes);
-    Weight out;
-    out.qtype         = QType::Q8_G32_FP16;
-    out.layout        = QuantLayout::RowSplit;
-    out.scale_dtype   = DType::FP16;
-    out.n             = out.shape[0] = out.padded_shape[0] = n;
-    out.k             = out.shape[1] = out.padded_shape[1] = k;
-    out.ndim          = 2;
-    out.group         = 32;
-    out.group_size    = 32;
-    out.qdata         = dest;
-    out.scales        = dest + aligned(location.bytes);
-    out.payload       = dest;
-    out.payload_bytes = ops::q8_row_split_parent_bytes(n, k);
     return out;
 }
 
@@ -235,9 +213,6 @@ struct ExpertStream::Impl {
         // copy at `entry_size` per expert, `table_staging` the pinned buffer the rewrite copies
         // through.
         bool fp8 = false;
-        // An FP8 bank under the int8 fallback: each slot holds the requantized expert after its
-        // E4M3 source, and the table the requantized operand.
-        bool requantize = false;
         std::size_t entry_size = sizeof(void*);
         std::array<std::vector<std::byte>, 3> mirror;
         std::unique_ptr<PinnedHostBuffer> table_staging;
@@ -274,15 +249,6 @@ struct ExpertStream::Impl {
 
     std::vector<Read> batch_reads;
     std::vector<Copy> batch_copies;
-    // The int8 fallback's conversions: one per streamed (expert, projection), run on the layer's
-    // stream after the copies that filled the slot's E4M3 source.
-    struct Requantize {
-        const std::byte* codes = nullptr;
-        const std::byte* scales = nullptr;
-        std::int32_t rows = 0, cols = 0;
-        std::byte* out = nullptr;
-    };
-    std::vector<Requantize> batch_requantize;
     // Direct reads (core/expert_direct.h): a window per rank that serves layers, by rank, in place
     // of the host staging (its halves at the same offsets); the batch's reads, by window file (the
     // artifact's files, then a drive mirror's).
@@ -304,7 +270,6 @@ struct ExpertStream::Impl {
             // the native kernel's Weight operands instead of void* base pointers.
             layer.fp8        = !spec.experts[0].empty() &&
                             spec.experts[0][0].format == QType::FP8_E4M3FN_ROW_BF16;
-            layer.requantize = layer.fp8 && spec.requantize;
             layer.entry_size = layer.fp8 ? sizeof(Weight) : sizeof(void*);
             if (layer.fp8) {
                 for (const auto& locations : spec.experts) {
@@ -424,16 +389,8 @@ struct ExpertStream::Impl {
         for (const std::size_t i : members) {
             for (int k = 0; k < 3; ++k) {
                 for (const auto& location : layers[i].spec.experts[k]) {
-                    // A row-scaled FP8 expert's slot region carries its codes and its BF16 scale
-                    // plane; every other format's scale_bytes is 0, so this is its bytes alone. The
-                    // int8 fallback's region also carries the requantized expert after its source.
-                    std::uint64_t need = location.bytes + location.scale_bytes;
-                    if (layers[i].requantize) {
-                        need = aligned(need) + ops::q8_row_split_parent_bytes(
-                                                   location.rows,
-                                                   static_cast<std::int32_t>(location.row_bytes));
-                    }
-                    sizes[k] = std::max(sizes[k], need);
+                    // Row-scaled FP8 keeps the BF16 scales immediately after the codes.
+                    sizes[k] = std::max(sizes[k], location.bytes + location.scale_bytes);
                 }
             }
         }
@@ -690,7 +647,6 @@ struct ExpertStream::Impl {
         batch_reads.clear();
         direct_batch.clear();
         batch_copies.clear();
-        batch_requantize.clear();
     }
 
     // Reads the staged batch in parallel and queues its copies on `stream`.
@@ -717,16 +673,9 @@ struct ExpertStream::Impl {
                     windows.empty() ? cudaMemcpyHostToDevice : cudaMemcpyDefault, stream));
             }
         }
-        // The conversions run after the copies that filled each slot's E4M3 source, on the same
-        // stream, so the operand is ready before the layer's kernel.
-        for (const Requantize& work : batch_requantize) {
-            ops::dequant_e4m3_row_to_q8(work.codes, work.scales, work.rows, work.cols, work.out,
-                                        stream);
-        }
         batch_reads.clear();
         direct_batch.clear();
         batch_copies.clear();
-        batch_requantize.clear();
     }
 
     // Direct reads: `cover` window bytes (whole blocks) in the half being filled of `rank`'s
@@ -980,16 +929,7 @@ struct ExpertStream::Impl {
                     }
                     slot.down_written = std::max(slot.down_written, location.bytes);
                 }
-                if (layer.requantize) {
-                    // After the slot's codes and scales; flush() writes it once they have arrived.
-                    std::byte* dest = target + aligned(location.bytes + location.scale_bytes);
-                    batch_requantize.push_back({target, target + location.bytes, location.rows,
-                                                static_cast<std::int32_t>(location.row_bytes),
-                                                dest});
-                    const Weight operand = requantized_expert_weight(location, dest);
-                    std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(Weight),
-                                &operand, sizeof(Weight));
-                } else if (layer.fp8) {
+                if (layer.fp8) {
                     const Weight operand = fp8_expert_weight(location, target);
                     std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(Weight),
                                 &operand, sizeof(Weight));

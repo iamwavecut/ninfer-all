@@ -238,6 +238,8 @@ ninfer_add_op_test(ninfer_fixed_point_test
 ninfer_add_op_test(ninfer_mma_fragments_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mma_fragments.cu"
   LIBRARIES ninfer_ops)
+# The fragment test issues the same Ada-only MMA as the expert kernel.
+ninfer_cuda_fp8_units(ninfer_mma_fragments_test "/test_mma_fragments[.]cu$")
 
 ninfer_add_op_test(ninfer_mtp_pack_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_pack.cpp"

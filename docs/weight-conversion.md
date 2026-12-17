@@ -13,6 +13,52 @@ logical bindings and frontend resources.
 
 Run the commands below from the repository root.
 
+## Write and repack v4
+
+The converter, the Basalt and QUASAR drivers, and the Python writer default to v4 with
+linear storage. Current engines read both versions. Existing v3 models need no conversion.
+For an older engine, pass `--artifact-version 3` to a converter or `--version 3` to the repacker.
+In Python, pass `artifact_version=3` to `convert()` or `version=3` to `ArtifactWriter`.
+Use the following CPU-only commands with distinct input and output paths. Allow space for
+a second copy. The repacker streams the stored encodings and verifies input v4 object hashes.
+
+```bash
+python3.11 -m tools.artifact.pack repack model.ninfer model-v4.ninfer
+python3.11 -m tools.artifact.inspect model-v4.ninfer --json
+python3.11 -m tools.artifact.pack verify model-v4.ninfer
+python3.11 -m tools.artifact.pack repack model-v4.ninfer dense-v3.ninfer --version 3
+```
+
+By default the output has linear storage. `--max-file-bytes` limits each output file.
+Downgrade restores the logical objects and bindings. It refuses to discard embedded expert
+counts. An older engine still needs to support the model and its numeric formats.
+
+- Use `--group-experts` for individually bound GGUF or row-scaled FP8 gate, up and down projections.
+  Each expert starts on a 4 KiB boundary. Each projection starts on a 256-byte boundary.
+  The logical banks, scales and expert numbers stay intact. Flash-Next can
+  [read adjacent projections in parallel](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#physical-expert-order-in-v4).
+  Other bank formats require their original storage.
+- Use `--page-rows` on an artifact containing a fixed-width `ngram/table` or `engram/table`.
+  Run it on the separate table when the model only names the table. Padding keeps each row
+  on one 4 KiB page. It increases disk use and can increase the working set.
+- Record counts with `--expert-profile-out counts.json` on the source artifact. Add
+  `--profile counts.json` to the repack command. Each profile must identify its source.
+  To change the embedded counts, write a new package. The runtime never edits the file.
+- To test physical order, use a trace with one JSON object per line. Each record supplies
+  `artifact_id`, `layer` (for example `text/layers/0/moe`), `phase` (`prefill`, `decode` or
+  `verify`), and the list `experts` or `misses`. Aggregate profile counts alone cannot
+  describe pairs. Use a separate workload to evaluate the order.
+
+```bash
+python3.11 -m tools.artifact.order model.ninfer trace.jsonl --phase decode --strategy misses > order.json
+python3.11 -m tools.artifact.pack repack model.ninfer ordered.ninfer --order order.json
+```
+
+The planner accepts `popularity`, `affinity` (co-activation) and `misses` (joint cache misses).
+It emits a permutation per layer. Supplying an order enables grouping.
+See the [container format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html)
+for section records and logical addressing.
+
 ## Upgrade an existing v2 artifact
 
 The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,
@@ -96,10 +142,21 @@ The built-in recipes are ordinary Python functions in
 | `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's IQ4_NL rows in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias) |
 | `inkling2_gguf` | Inkling 2 Mini from a llama.cpp GGUF (Unsloth's UD-IQ4_XS to UD-IQ1_M, IsValorum's APEX-I MiniPlus or another quantization), in llama.cpp's 24-block layout or the earlier 48-block one: every matrix in its block format, row for row, byte for byte (an MXFP4 expert bank as the same values in Q8_0 blocks), the BF16, F32 and Q8_0 vectors and small matrices (router, convolutions, clips, distance tables, mixing queries, controllers, norms, expert scales, sink and tap projections) as FP32; with `vision` the tower from the release's mmproj (BF16 matrices, or a Q8_0 mmproj's blocks), with `dspark` the release's drafter from its GGUF | `gguf`, `vision` (mmproj GGUF), `dspark` (the drafter's GGUF) |
 
+ModelOpt NVFP4 matrices can use ordinary E4M3 scales or the five CSF32 planes under
+`weight_scale.csf32_*`. The converter restores the original scale bytes in strips of up to
+128 rows. It multiplies decoded weights by the checkpoint's FP32 `weight_scale_2` before
+a recipe converts them to another format. This applies to the FP8 output head in
+`qwen3_8_27b_nvfp4_nvidia`. Reconvert from the checkpoint to update a previously rounded head.
+
+The target determines how the converter stores a matrix factor. Qwen4 routed experts keep
+the original FP32 multipliers. The [divisor-based NVFP4 format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#33-nvfp4)
+in both V3 and V4 requires an FP32 reciprocal for ModelOpt weights. This can round the factor.
+A compressed-tensors checkpoint with `weight_global_scale` already supplies a divisor.
+
 The QUASAR Qwen3.8-27B NVFP4 checkpoint, which quantizes every Linear layer to NVFP4, has a driver
 of its own, `python3 -m tools.convert.quasar_nvfp4 --model DIR --dflash2 REFERENCE.ninfer --out
 PATH`: it imports the NVFP4 codes verbatim, keeps the BF16 parameters, and takes the DFlash2 draft
-from a reference v3 artifact.
+from a reference v3 or v4 artifact.
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;

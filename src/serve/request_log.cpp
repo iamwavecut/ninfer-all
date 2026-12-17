@@ -856,8 +856,6 @@ std::string format_server_start_json(
         {"fp8_fuse_rmsnorm", engine_options.fp8_fuse_rmsnorm},
         {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
         {"ada_fp8", engine_options.ada_fp8},
-        {"ada_fp8_fallback",
-         engine_options.ada_fp8_fallback == ninfer::AdaFp8Fallback::A16 ? "a16" : "int8"},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
         {"prefix_reuse", options.allow_prefix_reuse},
@@ -1324,6 +1322,19 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
             {"admitted", monotonic_delta(experts_then.admitted, experts_now.admitted)},
             {"transferred_bytes",
              monotonic_delta(experts_then.transferred_bytes, experts_now.transferred_bytes)},
+            {"miss_requests",
+             monotonic_delta(experts_then.miss_requests, experts_now.miss_requests)},
+            {"miss_service_ns",
+             monotonic_delta(experts_then.miss_service_ns, experts_now.miss_service_ns)},
+            {"miss_read_bytes",
+             monotonic_delta(experts_then.miss_read_bytes, experts_now.miss_read_bytes)},
+            {"miss_read_ns", monotonic_delta(experts_then.miss_read_ns, experts_now.miss_read_ns)},
+            {"cache_read_bytes",
+             monotonic_delta(experts_then.cache_read_bytes, experts_now.cache_read_bytes)},
+            {"cache_grown_bytes",
+             monotonic_delta(experts_then.cache_grown_bytes, experts_now.cache_grown_bytes)},
+            {"cache_released_bytes",
+             monotonic_delta(experts_then.cache_released_bytes, experts_now.cache_released_bytes)},
             {"slots", experts_now.slots}};
     }
     record["engine_recoveries"] =

@@ -216,8 +216,9 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
                                                   std::size_t(text_cfg.num_experts));
-            load.expert_counts = models::placement_profile(hybrid.routing_profile,
-                                                           reader.artifact_id(), "hy4-flash", widths);
+            load.expert_counts =
+                models::placement_profile(hybrid.routing_profile, reader.artifact_id(), "hy4-flash",
+                                          widths, reader.directory().expert_counts);
         }
     }
     auto model = models::hy4_flash::load_model(reader, load, device, &options.startup_observer);
@@ -282,10 +283,9 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (options.expert_residency != ExpertResidency::Device) {
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
-        if (!hybrid.routing_profile.empty()) {
-            executor.expert_profile = models::read_expert_profile(hybrid.routing_profile,
-                                                                  model->info().artifact_id, widths);
-        }
+        executor.expert_profile =
+            models::expert_profile(hybrid.routing_profile, model->info().artifact_id, "hy4-flash",
+                                   widths, model->info().expert_counts);
     }
     executor.checkpoints = (options.context_cache.enabled || options.structured_output) &&
                            options.purpose == EnginePurpose::Generation;

@@ -1503,7 +1503,8 @@ host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reade
 // go. Otherwise each block keeps the places of all its experts with the pinned bytes of those the
 // block holds (ExpertLocation::pinned): they stay host experts, and the expert cache, its misses
 // and the slot pools read the others from the files. Row-scaled FP8 experts run through the expert
-// stream whether the block holds them or not; their residency becomes Disk.
+// stream whether the block holds them or not. A GPU-only partial placement can use
+// that same stream with pinned sources for the projections the block holds.
 void settle_host_experts(const std::vector<MoeWeights*>& blocks,
                          const std::vector<std::vector<ExpertPieces>>& pieces,
                          LoadOptions& options, const artifact::MaterializedArtifact& backing) {
@@ -1542,7 +1543,7 @@ void settle_host_experts(const std::vector<MoeWeights*>& blocks,
             moe->down.clear();
         }
     }
-    if (streamed) { options.experts = ExpertResidency::Disk; }
+    if (streamed || (!held && options.stream_partial)) { options.experts = ExpertResidency::Disk; }
 }
 
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
@@ -1565,7 +1566,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     // Host FP8 experts go through the stream on every card: its slots serve all layers, where the
     // native host banks' cache gives each layer the same number and admits one expert a call. The
-    // slots hold the stored codes or, under the int8 fallback, requantized misses.
+    // slots retain the stored E4M3 codes and BF16 scales on both A16 and A8 routes.
     const bool stream_fp8 = options.experts == ExpertResidency::Host && fp8_text_experts(reader);
     const bool tensor_parallel = !options.tensor_split.empty();
     if (tensor_parallel) {
@@ -1844,6 +1845,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     std::vector<std::filesystem::path> files;
     for (const auto& record : reader.directory().files) {
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
@@ -1867,7 +1869,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     // fallback.
     if (options.ada_fp8 && !kFp8A8Sm89Built) {
         throw std::invalid_argument(
-            "--ada-fp8: this build carries no sm_89 FP8 A8 unit (NINFER_SM89_FP8)");
+            "--ada-fp8 requires a build that includes CUDA architecture 89");
     }
     for (qwen3_5::loading::PendingWeight& weight : b.weights) {
         if (weight.rank >= options.ranks) {
@@ -1911,7 +1913,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto materialization = std::move(binder).finish();
     const auto blocks    = moe_blocks(weights, mtp_weights);
     const auto pieces    = host_expert_pieces(blocks, reader, pending);
-    order_pinned_experts(materialization, device, reader.artifact_id(),
+    order_pinned_experts(materialization, device, reader,
                          config.latent_moe ? kLatentProfileFamily : kExpertProfileFamily, pieces,
                          options.expert_pinning);
     auto backing = artifact::materialize(

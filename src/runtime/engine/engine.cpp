@@ -1285,15 +1285,15 @@ public:
             if (!local || local->usage_bytes <= local->budget_bytes) { continue; }
             const double usage_gib  = static_cast<double>(local->usage_bytes) / double(1ULL << 30);
             const double budget_gib = static_cast<double>(local->budget_bytes) / double(1ULL << 30);
-            const double spill_mib =
+            const double over_budget_mib =
                 static_cast<double>(local->usage_bytes - local->budget_bytes) / double(1ULL << 20);
             runtime::publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Warning,
                 "device %d (%s) exceeds its WDDM dedicated VRAM budget (%.2f GiB used vs %.2f "
-                "GiB budget; ~%.0f MiB spilled into shared system memory over PCIe): decode and "
+                "GiB budget, %.0f MiB over budget). WDDM may evict allocations. Decode and "
                 "prefill may slow down sharply; reduce --max-context, use a narrower --kv-dtype, "
                 "or move routed experts with --expert-residency host",
-                ctx.device, ctx.props.name, usage_gib, budget_gib, spill_mib);
+                ctx.device, ctx.props.name, usage_gib, budget_gib, over_budget_mib);
         }
     }
 

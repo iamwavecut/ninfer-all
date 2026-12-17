@@ -378,12 +378,9 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     if (options.expert_residency != ExpertResidency::Device) {
         const std::vector<std::size_t> widths(model->expert_banks().size(),
                                               std::size_t(model->config().num_experts));
-        if (!hybrid.routing_profile.empty()) {
-            executor.expert_profile = models::read_expert_profile(hybrid.routing_profile,
-                                                                  model->info().artifact_id, widths);
-        } else {
-            executor.expert_profile = models::builtin_expert_profile("deepseek-v4.1", widths);
-        }
+        executor.expert_profile =
+            models::expert_profile(hybrid.routing_profile, model->info().artifact_id,
+                                   "deepseek-v4.1", widths, model->info().expert_counts);
     }
     // Causal scoring keeps no context between requests. A banned word's hold (structured output)
     // keeps its state as a stop string's does.
@@ -542,14 +539,17 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
             double(experts.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576,
             double(model->expert_file_bytes()) / 1048576, pinned_end.c_str());
         const auto cpu = instance->executor->expert_cpu_description();
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
             "DeepSeek-V4.1: missing experts %s; cache seeded %s",
-            cpu.empty() ? (options.expert_residency == ExpertResidency::Disk && !hybrid.dma_share
-                               ? "copied to the GPU (disk experts: a CPU share needs --expert-dma-share)"
-                               : "copied to the GPU")
-                        : ("split between copies and " + cpu + (hybrid.dma_share
-                               ? " (fixed share)" : " (by measured speeds)")).c_str(),
-            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the built-in profile"
+            cpu.empty()
+                ? (options.expert_residency == ExpertResidency::Disk && !hybrid.dma_share
+                       ? "copied to the GPU (disk experts: a CPU share needs --expert-dma-share)"
+                       : "copied to the GPU")
+                : ("split between copies and " + cpu +
+                   (hybrid.dma_share ? " (fixed share)" : " (by measured speeds)"))
+                      .c_str(),
+            executor.expert_profile ? (hybrid.routing_profile.empty() ? "from the model profile"
                                                                       : "from --expert-profile")
                                     : "by the first requests");
     }

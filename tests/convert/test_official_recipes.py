@@ -217,7 +217,23 @@ def test_flash_next_nvfp4_recipe_keeps_modelopt_expert_words_and_multipliers(tmp
             scales = torch.randint(1, 0x7F, (n, k // 16), dtype=torch.uint8, generator=generator)
             multiplier = torch.rand((), generator=generator) * 0.01 + 0.001
             tensors[prefix + ".weight"] = codes
-            tensors[prefix + ".weight_scale"] = scales.view(torch.float8_e4m3fn)
+            if expert == 0:
+                tensors[prefix + ".weight_scale"] = scales.view(torch.float8_e4m3fn)
+            else:
+                # CSF32 and ordinary matrices can share one bank. One exception
+                # changes the first scale. The smallest FP32 has no FP32 reciprocal.
+                if role == "down":
+                    multiplier = torch.tensor(2. ** -149)
+                scales.fill_(0x38)
+                scales[0, 0] = 0x0F
+                plane = prefix + ".weight_scale.csf32_"
+                tensors[plane + "bases"] = torch.full((n,), 0x38, dtype=torch.uint8)
+                tensors[plane + "codes"] = torch.zeros(n * k // 32, dtype=torch.uint8)
+                offsets = torch.ones(n // 32 * (k // 32) + 1, dtype=torch.uint16)
+                offsets[0] = 0
+                tensors[plane + "offsets"] = offsets
+                tensors[plane + "page_bases"] = torch.zeros(1, dtype=torch.uint32)
+                tensors[plane + "exceptions"] = torch.tensor([0x0F00], dtype=torch.uint16)
             tensors[prefix + ".weight_scale_2"] = multiplier
             tensors[prefix + ".input_scale"] = torch.tensor(0.5)
             nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(n, k)
@@ -266,16 +282,18 @@ def test_flash_next_nvfp4_recipe_keeps_modelopt_expert_words_and_multipliers(tmp
         # The HC8 form differs in the hyper-connection matrices alone.
         recipe = Recipe(model)
         RECIPES["qwen3_8_flash_next_nvfp4_hc8"](model, recipe, {"base": store})
-        convert(model, recipe, hc8, device="cpu", rows_per_chunk=32)
+        convert(model, recipe, hc8, device="cpu", rows_per_chunk=32, artifact_version=3)
         recipe = Recipe(model)
         RECIPES["qwen3_8_flash_next_nvfp4"](model, recipe, {"base": store})
         convert(model, recipe, output, device="cpu", rows_per_chunk=32)
     with Artifact(hc8) as artifact:
+        assert artifact.version == 3
         for name, format in expected.items():
             (parent, _, _), = binding_parts(artifact.directory.bindings[name], artifact.by_id)
             stored = "gguf_q8_0" if "_hc/" in name else format
             assert artifact.object(parent).format == stored, name
     with Artifact(output) as artifact:
+        assert artifact.version == 4 and not artifact.storage.extents
         parents = {}
         for name, format in expected.items():
             parts = binding_parts(artifact.directory.bindings[name], artifact.by_id)

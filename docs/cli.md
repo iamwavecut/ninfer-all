@@ -9,6 +9,7 @@ The commands use a local build and Qwen3.8-27B `groupwise-int` with INT8 KV stor
 | [Speculative decoding options](https://iamwavecut.github.io/ninfer-all/docs/drafting.html) | Select a drafter and control the number of proposed tokens. |
 | [CLI option reference](https://iamwavecut.github.io/ninfer-all/docs/options.html) | Check syntax and defaults for `ninfer`. The [server flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html) cover `ninfer-serve`. |
 | [Launch files and downloads](https://iamwavecut.github.io/ninfer-all/docs/configuration.html) | Load a configuration, override its options or fetch weights from the Hub. |
+| [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache) | Limit expert slots on each GPU and interpret the startup memory report. |
 | [Memory and CPU settings](https://iamwavecut.github.io/ninfer-all/docs/memory.html) | Size the context, select CPU sockets and diagnose stalled work. |
 
 ## Text input

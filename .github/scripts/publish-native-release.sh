@@ -52,7 +52,7 @@ pathlib.Path('expected-assets.json').write_text(json.dumps(expected))
 PY
 current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
 if [[ "$current" != true ]]; then
-  echo 'Source was superseded on master; packages remain in Actions artifacts.'
+  echo 'A newer revision replaced this build on master. Skipping publication.'
   exit 0
 fi
 # The binaries report the tag allocated before the build. A retry resolves this revision's release;

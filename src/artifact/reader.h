@@ -23,8 +23,8 @@ struct ReadSegment {
 // the binder reads and NVFP4 divisors are the files' either way.
 enum class WeightValues : std::uint8_t { Stored, Zero };
 
-// Owns the cold directory and lazily opened files. Runtime views borrow materialized storage,
-// never this Reader. Encodings are interpreted only for requested objects.
+// Shares an immutable directory and owns its lazily opened files. Runtime views borrow
+// materialized storage, never this Reader. Encodings are interpreted only for requested objects.
 //
 // Each overlay (parse_directory's DirectoryRole::Overlay) joins the base's directory in order: its
 // components replace the base's components of the same names, with their bindings and uses, and
@@ -51,6 +51,13 @@ public:
 
     [[nodiscard]] std::vector<ReadSegment> segments(std::uint64_t offset,
                                                     std::uint64_t bytes) const;
+    // Reuse storage across the many slices of an upload plan.
+    [[nodiscard]] std::span<const ReadSegment> segments(std::uint64_t offset, std::uint64_t bytes,
+                                                        std::vector<ReadSegment>& scratch) const;
+    // Expose full pages to random row consumers. Ordinary ranges skip storage padding.
+    [[nodiscard]] std::vector<ReadSegment> row_segments(std::uint64_t offset, std::uint64_t bytes,
+                                                        std::uint32_t row_bytes,
+                                                        std::uint32_t& page_bytes) const;
     void read_into(std::uint64_t offset, std::span<std::byte> destination) const;
     [[nodiscard]] std::vector<std::byte> read_range(std::uint64_t offset,
                                                     std::uint64_t bytes) const;
@@ -59,6 +66,9 @@ public:
                                           std::span<std::byte> destination) const;
 
 private:
+    const StorageExtent* extent(std::uint64_t offset) const;
+    void physical_segments(std::uint64_t offset, std::uint64_t bytes, std::uint64_t destination,
+                           std::vector<ReadSegment>& result) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

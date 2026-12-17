@@ -375,11 +375,10 @@ CMake configure command as `-DNAME=VALUE`.
 | `NINFER_MEDIA_NATIVE_PNG=ON` | decodes PNG images natively instead of through FFmpeg, as Windows builds do by default, so that decoder can be tested on Linux |
 | `NINFER_DIRECTSTORAGE=ON` | Windows: fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
 
-`NINFER_SM89_FP8` follows the off-by-default rule: on a build carrying `89` it compiles the
-plain-E4M3 A8 prefill units, and a standard build is the dequantizing A16-only behavior (`OFF`,
-the default for Ada). Running the sm_89 A8 route takes the option plus
-the runtime flag `--ada-fp8` ([serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)): a load with the flag set refuses a build
-without the unit, or a pipeline rank that is neither Blackwell nor sm_89.
+Build with `89` for the Ada FP8 A8 kernels. Both CUDA variants of the Linux and Windows
+releases include them. An `86`-only build can run on Ada with A16 activations.
+Use [`--ada-fp8`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--ada-fp8)
+to enable FP8 activations on Ada at run time.
 
 The Windows option compiles against Windows headers but has not been run on this line.
 At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchronization schedule

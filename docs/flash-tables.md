@@ -71,7 +71,11 @@ the file system refuses that flag, as overlayfs does), and wakes only as many wo
 remain. On an RTX 4090 host in a container without io_uring, the 64 rows of a decode verification
 took 3.6 ms per round across 64 woken workers; read on the engine thread, the GPU's idle time
 before a verification fell from 2.4 ms to 0.8 ms a round.
-Bulk RAM/hot-set loading and mapped reads retain their existing paths.
+
+On Linux, the `mmap` reader checks all segment lengths before each batch that needs file data. A short segment
+fails the batch before any of its rows enter the cache. Keep the files unchanged while the
+engine runs. Truncation during a mapped copy or a storage fault can still terminate the process.
+Bulk RAM and hot-row loads use their own parallel reads.
 The Windows reader paths have not been run.
 
 On a serving workload with one RTX 3090, the table's pages evicted before the first request, the
@@ -199,3 +203,27 @@ all-zero table gives), and warns at startup: this is a non-standard, experimenta
 practical use. On the Q2_0 release it nearly doubles WikiText-2 perplexity, 2.66 to 5.01 over the
 fourteen windows of the comparison below; short factual answers survive, but nothing measured
 improves.
+
+## Import a Qwen4 PLE table
+
+Use an upstream NInfer v3 artifact with one PLE layer and a local model that supplies the
+matching `ngram` descriptor. The importer checks the hash controls, width and row count.
+It needs Python 3.11 and NumPy. Use a new destination file.
+
+```bash
+python3.11 -m tools.artifact.import_table upstream.ninfer --model model.ninfer table-v4.ninfer
+python3.11 -m tools.artifact.pack verify table-v4.ninfer
+```
+
+The importer preserves dense BF16 words. For paged Q8 it moves each FP16 scale before
+its 32 codes to form Q8_0 blocks. For paged NF4 it keeps the codes and scales. An NF4 row
+stores two codes per byte, low nibble first, then one E4M3FN scale per 16 values. Its
+`ngram/table` binding holds these bytes in little-endian uint16 words. The companion
+`ngram/nf4_lut` binding holds 127 × 16 BF16 words per equal-size shard. It accounts for
+the shard divisor with one round to nearest, ties to even. The table digest covers the
+dense encoded rows followed by the lookup tables.
+
+The disk and RAM caches hold packed rows. The CPU expands selected NF4 rows in the staging
+buffer before upload. This adds CPU work. Pass `--expand-nf4` at import to store the BF16
+words directly. Both variants use 4 KiB pages. This import covers table storage only.
+The model itself must use a supported NInfer-all recipe.

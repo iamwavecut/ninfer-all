@@ -138,6 +138,12 @@ The recipe keeps the routed experts as stored:
 | The rest of the model | as `qwen3_8_flash_next`: attention, Gated DeltaNet and embedding Q8, the head Q6, routers, norms and hyper-connection matrices BF16 |
 | n-gram table | a stock table GGUF's rows byte for byte, or the checkpoint's FP8 table: its values (code times scale) as Q8_0 rows, 136 bytes a row, by ggml's reference rounding |
 
+The converter accepts ordinary E4M3 block scales and ModelOpt CSF32 scales in the same
+checkpoint. For CSF32, it reconstructs the scale bytes from the row bases, packed deltas
+and exceptions during conversion. Both inputs produce standard ggml NVFP4 banks. The engine
+reads the same bank layout in both cases. The converter copies each FP32 matrix multiplier
+directly to `moe/expert_scales`.
+
 The checkpoint's `input_scale` values, the calibrated multipliers of NVFP4 activations, are not
 stored: the expert kernels take BF16 activations or choose their scales from each call's values
 ([Running](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#running)). `qwen3_8_flash_next_nvfp4_hc8` writes the same model with the

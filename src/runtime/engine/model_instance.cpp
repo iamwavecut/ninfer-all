@@ -1280,12 +1280,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // The routing profile given, else the one recorded on this family's release.
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        if (!options.hybrid_experts.routing_profile.empty()) {
-            profile.counts = models::read_expert_profile(options.hybrid_experts.routing_profile,
-                                                         instance->model->info().artifact_id, widths);
-        } else {
-            profile.counts = models::builtin_expert_profile("qwen3.5-moe", widths);
-        }
+        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
+                                                instance->model->info().artifact_id, "qwen3.5-moe",
+                                                widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
         profile.artifact = instance->model->info().artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(

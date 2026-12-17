@@ -484,7 +484,7 @@ struct HybridExpertOptions {
     // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
     // measured CPU and bus times; Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
-    std::uint32_t cpu_threads = 0; // automatic (one per physical core, half the CPUs), or 1..256
+    std::uint32_t cpu_threads = 0; // automatic (pool_cpu_count), or 1..256 within Windows affinity
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;
@@ -609,7 +609,8 @@ struct EngineOptions {
     // Host/disk experts: device memory lent to the persistent cache, split
     // evenly over the devices. Automatic sizing follows each family's KV/workspace reservations.
     // Zero disables the cache for native Qwen and Gemma, which retain bounded transient slots;
-    // Flash-Next disk residency requires a nonzero cache.
+    // With Flash-Next GGUF, the limit includes elastic slots and workspace loans.
+    // Disk residency there requires enough slots for the widest call.
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
@@ -802,15 +803,10 @@ struct EngineOptions {
     // Same trade for the SiLU-gated RMSNorm feeding the 5120x6144 output projection (the gated
     // delta net's output norm).
     bool fp8_fuse_gated_norm                 = false;
-    // FP8 A8 (E4M3 activations on the FP8 tensor cores) on Ada (sm_89) cards: set, the linear
-    // layers an sm_89 rank holds run their A8 routes where their shape is registered; unset, every
-    // rank runs the A16 routes. A load with the flag set refuses to start when the build lacks the
-    // sm_89 A8 unit or a pipeline rank is neither Blackwell nor sm_89. Blackwell ranks keep their
-    // A8 routes whatever the flag says.
+    // Enable FP8 A8 for eligible projections and experts on sm_89. Blackwell keeps
+    // its native routes. Qwen3.5 requires every rank to be Ada or Blackwell with this
+    // flag. Qwen4Exp uses A16 on older ranks.
     bool ada_fp8                            = false;
-    // Which fallback the Qwen4Exp FP8 experts run when their FP8 A8 route is not live; see
-    // AdaFp8Fallback. Ignored while the FP8 A8 route runs.
-    AdaFp8Fallback ada_fp8_fallback         = AdaFp8Fallback::A16;
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;

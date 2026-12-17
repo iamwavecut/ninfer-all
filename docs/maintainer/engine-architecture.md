@@ -10,7 +10,7 @@ See [resource scheduling](https://iamwavecut.github.io/ninfer-all/docs/maintaine
 ```mermaid
 flowchart LR
     A["Source and recipe"] --> B["Converter"]
-    B --> C["v3 artifact"]
+    B --> C["v3 or v4 artifact"]
     C --> D["Reader and binder"]
     D --> E["Model"]
     E --> F["Native parameters"]
@@ -43,7 +43,7 @@ For multiple GPUs, follow [layer placement](https://iamwavecut.github.io/ninfer-
 | Program | Reservations, physical state, model math and provisional results | Stable resource result or pending model batch |
 
 The in-tree [Engine interface](../../include/ninfer/engine.h) serves CLI, HTTP and inference benchmarks.
-The C++ product loads v3 `.ninfer` artifacts. Python tools convert and inspect weights.
+The C++ product loads v3 and v4 `.ninfer` artifacts. Python tools convert and inspect weights.
 Choose generation or offline causal scoring at startup. For [scoring](https://iamwavecut.github.io/ninfer-all/docs/perplexity.html),
 `CausalScoreCore` runs windows serially with temporary empty state and main KV.
 It bypasses requests, scheduling, continuations and cache replicas. Only scoring allocates scoring staging.
