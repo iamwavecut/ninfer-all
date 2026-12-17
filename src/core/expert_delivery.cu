@@ -9,7 +9,7 @@
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/expert_split.h"
-#include "core/file_read_queue.h"
+#include "core/file_read_pool.h"
 #include "core/growable_region.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
@@ -21,7 +21,6 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -412,13 +411,12 @@ struct ExpertDelivery::Impl {
     std::uint64_t half_bytes = 0;
     int half = 0;
     std::uint64_t staging_cursor = 0;
-    std::vector<QueuedFileRead> batch_reads;
+    std::vector<FileRead> batch_reads;
     struct StagedCopy { std::byte* target; const std::uint8_t* source; std::size_t bytes; };
     std::vector<StagedCopy> batch_copies;
-    std::vector<std::ifstream> files; // the artifact's, then a drive mirror's
-    std::unique_ptr<FileReadQueue> read_queue;
+    std::unique_ptr<FileReadPool> files; // the artifact's, then a drive mirror's
     std::size_t artifact_files = 0; // with a drive mirror, the artifact's file count
-    std::vector<QueuedFileRead> striped_reads;
+    std::vector<FileRead> striped_reads;
     // Direct reads (core/expert_direct.h): the window holds the two staging halves, then the round
     // area of round_window bytes; a batch's reads go to direct_reads instead of batch_reads.
     std::unique_ptr<DirectExpertWindow> direct;
@@ -632,13 +630,7 @@ struct ExpertDelivery::Impl {
             artifact_files    = mirror.empty() ? 0 : paths.size();
             std::vector<std::filesystem::path> all = paths;
             all.insert(all.end(), mirror.begin(), mirror.end());
-            for (const auto& path : all) {
-                files.emplace_back(path, std::ios::binary);
-                if (!files.back()) {
-                    throw std::runtime_error("expert delivery: cannot open " + path.string());
-                }
-            }
-            read_queue = FileReadQueue::open(all, false, 16);
+            files = std::make_unique<FileReadPool>(all);
             // Direct reads fill halves of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
             const std::uint64_t direct_half =
@@ -1236,10 +1228,10 @@ struct ExpertDelivery::Impl {
         pieces.push_back(std::move(piece));
     }
 
-    // Several reads share one bounded half. FileReadQueue can submit their extents together.
-    // Its fallback reads the same ranges through the OS page cache.
+    // Several reads share one bounded half. `landed` runs for each in turn once its bytes are there.
     // With a drive mirror, a read whose offset lies in an odd stripe goes to the mirror's copy.
-    void read_now(std::span<const QueuedFileRead> reads) {
+    void read_now(std::span<const FileRead> reads,
+                  const std::function<void(std::size_t)>& landed = {}) {
         if (artifact_files != 0) {
             striped_reads.assign(reads.begin(), reads.end());
             for (auto& read : striped_reads) {
@@ -1247,18 +1239,7 @@ struct ExpertDelivery::Impl {
             }
             reads = striped_reads;
         }
-        if (read_queue) {
-            read_queue->read(reads);
-            return;
-        }
-        for (const auto& read : reads) {
-            auto& file = files.at(read.file);
-            file.clear();
-            file.seekg(std::streamoff(read.offset));
-            file.read(reinterpret_cast<char*>(read.destination.data()),
-                      std::streamsize(read.destination.size()));
-            if (!file) { throw std::runtime_error("expert delivery: incomplete file read"); }
-        }
+        files->read(reads, landed);
     }
 
     // The window file a direct read of `file` at `offset` goes to: with a drive mirror, the
@@ -1279,12 +1260,20 @@ struct ExpertDelivery::Impl {
         CUDA_CHECK(ninfer::wait_for_event(copied[half]));
         if (direct) {
             direct->read(direct_reads);
+            for (const auto& copy : batch_copies) {
+                transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyDefault);
+            }
         } else {
-            read_now(batch_reads);
-        }
-        for (const auto& copy : batch_copies) {
-            transfer(stream, copy.target, copy.source, copy.bytes,
-                     direct ? cudaMemcpyDefault : cudaMemcpyHostToDevice);
+            // Copy i takes the bytes of read i, and leaves while the later reads are under way.
+            try {
+                read_now(batch_reads, [&](std::size_t i) {
+                    const auto& copy = batch_copies[i];
+                    transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice);
+                });
+            } catch (...) {
+                record(copied[half], stream); // the copies that left still read this half
+                throw;
+            }
         }
         record(copied[half], stream);
         batch_reads.clear();
@@ -1496,7 +1485,7 @@ struct ExpertDelivery::Impl {
         const cudaEvent_t done = take_event();
         std::uint64_t staged = 0;
         std::size_t issued = 0;
-        std::vector<QueuedFileRead> reads;
+        std::vector<FileRead> reads;
         std::vector<DirectRead> window_reads;
         std::vector<StagedCopy> staged_copies;
         auto* staging = round_staging ? static_cast<std::uint8_t*>(round_staging->data()) : nullptr;
@@ -1698,7 +1687,7 @@ struct ExpertDelivery::Impl {
         }
         const auto& layer = layers[li];
         std::vector<std::vector<const std::byte*>> blobs(cpu.size());
-        std::vector<QueuedFileRead> reads;
+        std::vector<FileRead> reads;
         std::uint64_t file_bytes = 0;
         for (const auto e : cpu) {
             for (const auto& blob : layer.source.experts[std::size_t(e)]) {
@@ -1723,7 +1712,13 @@ struct ExpertDelivery::Impl {
             }
         }
         issue();
-        if (!reads.empty()) { read_now(reads); }
+        double read_us = 0;
+        if (!reads.empty()) {
+            const auto reading = std::chrono::steady_clock::now();
+            read_now(reads);
+            read_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                                reading).count();
+        }
         const auto* ids = static_cast<const std::int32_t*>(host_ids->data());
         ExpertCpuProducts::Work work;
         work.layer    = li;
@@ -1765,7 +1760,7 @@ struct ExpertDelivery::Impl {
         }
         delta.cpu_experts += cpu.size();
         delta.read_bytes += file_bytes;
-        if (options.cpu.balance) { split.computed(work_done, microseconds); }
+        if (options.cpu.balance) { split.computed(work_done, microseconds + read_us); }
     }
 
     // The step of a request a stall message names (CudaHostHandshake::phase), with how this
