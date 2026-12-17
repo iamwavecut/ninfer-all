@@ -91,8 +91,8 @@ Reported by Mecki77 in the
 [artifact's Hugging Face discussion](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all/discussions/2),
 6 December 2026.
 
-- RTX 5070 Ti 16 GB under Windows. The report does not name the NInfer release, the driver, the
-  power limit or what else used the card.
+- NInfer-all `2026-12-06.2+bd95713` on an RTX 5070 Ti 16 GB under Windows. Mecki77 did not
+  report the driver version, the power limit or other workloads on the card.
 - [WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all),
   with the Vision tower resident.
 
