@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iostream>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -74,7 +77,7 @@ void wide() {
         for (int i = 0; i < hidden; ++i) {
             double update = double(x[i]) + double(y[i]);
             double v      = streams[s * hidden + i] * (1 - .1 * sigmoid(-float(keep[s]))) +
-                            2 * sigmoid(write[s]) * update;
+                       2 * sigmoid(write[s]) * update;
             sum[i] += sigmoid(read[s]) * v;
         }
     }
@@ -85,8 +88,13 @@ void wide() {
     }
 }
 
-void recurrent() {
-    constexpr int n = 5, Q = heads * key, K = 3 * Q, V = 3 * heads * value;
+void recurrent(const std::vector<int>& chunks) {
+    constexpr int Q = heads * key, K = 3 * Q, V = 3 * heads * value;
+    const int n      = std::accumulate(chunks.begin(), chunks.end(), 0);
+    const int widest = *std::max_element(chunks.begin(), chunks.end());
+    DeviceBuffer workspace(k::span_workspace_bytes(widest));
+    constexpr std::size_t kStride = k::state_values * sizeof(float) + k::history * sizeof(B);
+    Array<std::byte> kept(1);
     Array<B> q(n * Q), keys(n * K), v(n * V), b(n * heads * 3), decay(n * heads),
         gate(n * heads * value), out(n * heads * value), a(heads), dt(heads), norm(heads * value),
         hist(k::history), qc(4 * Q), kc(4 * K), vc(4 * V);
@@ -106,13 +114,14 @@ void recurrent() {
     vc.random();
     s.random(.01f);
     Layer l{};
-    l.q_conv = qc.p();
-    l.k_conv = kc.p();
-    l.v_conv = vc.p();
-    l.dt     = dt.p();
-    l.a_log  = a.p();
-    l.o_norm = norm.p();
-    for (int start : {0, 3}) {
+    l.q_conv  = qc.p();
+    l.k_conv  = kc.p();
+    l.v_conv  = vc.p();
+    l.dt      = dt.p();
+    l.a_log   = a.p();
+    l.o_norm  = norm.p();
+    int start = 0;
+    for (int m : chunks) {
         k::Delta d{q.p() + start * Q,
                    keys.p() + start * K,
                    v.p() + start * V,
@@ -120,10 +129,17 @@ void recurrent() {
                    decay.p() + start * heads,
                    gate.p() + start * heads * value,
                    out.p() + start * heads * value};
-        k::delta(l, d, hist.p(), s.p(), start ? 2 : 3, nullptr);
+        // The last narrow chunk also keeps the state after each of its tokens but the last.
+        const bool keeps = m > 1 && m < k::span_tokens && start + m == n;
+        if (keeps) { kept = Array<std::byte>(std::size_t(m - 1) * kStride); }
+        k::delta(l, d, hist.p(), s.p(), workspace.p, m,
+                 keeps ? k::Trail{kept.p(), kStride} : k::Trail{}, nullptr);
+        start += m;
     }
     out.load();
-    auto conv = [&](Array<B>& x, Array<B>& w, int dim, int offset, int t, int c) {
+    kept.load();
+    const int kept_from = n - int(kept.host.size() / kStride) - 1; // token of the first kept state
+    auto conv           = [&](Array<B>& x, Array<B>& w, int dim, int offset, int t, int c) {
         double z = 0;
         for (int j = 0; j < 4; ++j) {
             int at = t - 3 + j;
@@ -152,9 +168,9 @@ void recurrent() {
                 }
                 unit(kvec);
                 for (int j = 0; j < value; ++j) {
-                    double* row   = block + j * key;
-                    double error  = conv(v, vc, V, 3 * (Q + K), t, sub * value + j) -
-                                    std::inner_product(row, row + key, kvec, 0.);
+                    double* row  = block + j * key;
+                    double error = conv(v, vc, V, 3 * (Q + K), t, sub * value + j) -
+                                   std::inner_product(row, row + key, kvec, 0.);
                     double update = error * sigmoid(b[3 * th + r]);
                     for (int i = 0; i < key; ++i) { row[i] += update * kvec[i]; }
                 }
@@ -171,6 +187,20 @@ void recurrent() {
             for (int j = 0; j < value; ++j) {
                 close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), .002,
                       "GDP gate", .005);
+            }
+        }
+        if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
+        const auto* at    = kept.host.data() + (t - kept_from) * kStride;
+        const auto* after = reinterpret_cast<const float*>(at);
+        for (int i = 0; i < k::state_values; ++i) { close(after[i], state[i], 2e-5, "GDP trail"); }
+        const auto* rows = reinterpret_cast<const B*>(after + k::state_values);
+        for (auto [x, dim] : {std::pair{&q, Q}, {&keys, K}, {&v, V}}) {
+            const int offset = x == &q ? 0 : x == &keys ? 3 * Q : 3 * (Q + K);
+            for (int i = 0; i < 3 * dim; ++i) {
+                const int row = t - 2 + i / dim;
+                expect(rows[offset + i] == (row < 0 ? hist[offset + (row + 3) * dim + i % dim]
+                                                    : (*x)[row * dim + i % dim]),
+                       "GDP trail history");
             }
         }
     }
@@ -205,17 +235,26 @@ void routing() {
     }
 }
 
-void products() {
+// One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
+void products(int n, int used) {
     constexpr int bytes = latent * width / 32 * 17;
-    Array<unsigned char> up(bytes), down(bytes);
-    Array<int> ids(selected);
-    Array<float> w(selected);
-    Array<B> x(latent), norm(latent), mid(selected * width), y(selected * latent), out(latent);
+    const int pairs     = n * selected;
+    Array<unsigned char> up(std::size_t(used) * bytes), down(std::size_t(used) * bytes);
+    Array<int> ids(pairs);
+    Array<float> w(pairs);
+    Array<B> x(n * latent), norm(latent), mid(pairs * width), y(pairs * latent), out(n * latent);
     for (auto* u : {&up, &down}) {
-        for (int i = 0; i < bytes; ++i) {
-            (*u)[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
+        for (std::size_t i = 0; i < u->host.size(); ++i) {
+            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
         }
         u->upload();
+    }
+    for (int t = 0; t < n; ++t) { // the first experts take more pairs than the last
+        for (int j = 0, e = 0; j < selected; ++j, ++e) {
+            const int spare = used - selected - (e - j);
+            if (spare > 0 && rng() % 4 == 0) { ++e; }
+            ids[t * selected + j] = e;
+        }
     }
     x.random();
     norm.random();
@@ -225,43 +264,57 @@ void products() {
     layer.w1          = up.p();
     layer.w2          = down.p();
     layer.latent_norm = norm.p();
-    k::moe(layer, nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(), 1, nullptr);
+    DeviceBuffer workspace(k::expert_workspace_bytes(n));
+    k::moe(layer, nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(), workspace.p, n, nullptr);
     mid.load();
     y.load();
     out.load();
     const double mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
-    auto dot           = [&](Array<unsigned char>& a, int row, int cols, const auto& input) {
+    auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input) {
         double z = 0;
         for (int i = 0; i < cols; ++i) {
-            auto* p  = a.host.data() + 17 * ((row * cols + i) / 32);
+            auto* p  = a.host.data() + std::size_t(expert) * bytes + 17 * ((row * cols + i) / 32);
             int code = (p[1 + i % 16] >> (i % 32 >= 16 ? 4 : 0)) & 15;
             z += std::ldexp(mag[code % 8], int(p[0]) - 127) * (code >= 8 ? -1 : 1) *
                  double(input[i]);
         }
         return z;
     };
-    std::vector<double> activated(width), sum(latent);
-    for (int i = 0; i < width; ++i) {
-        double z     = 16 * std::tanh(std::max(0., dot(up, i, latent, x.host)) / 16);
-        activated[i] = rounded(z * z);
-        close(mid[i], activated[i], 2e-6, "expert up", .008);
+    // Many pairs: a few rows of each, the down products from the stored up products.
+    const int stride = n == 1 ? 1 : 61;
+    for (int p = 0; p < pairs; ++p) {
+        for (int i = p % stride; i < width; i += stride) {
+            double z =
+                16 *
+                std::tanh(std::max(0., dot(up, ids[p], i, latent, &x[p / selected * latent])) / 16);
+            close(mid[p * width + i], rounded(z * z), 2e-6, "expert up", .008);
+        }
+        for (int i = p % stride; i < latent; i += stride) {
+            close(y[p * latent + i], rounded(dot(down, ids[p], i, width, &mid[p * width])), 1e-4,
+                  "expert down", .008);
+        }
     }
-    for (int i = 0; i < latent; ++i) {
-        double z = rounded(dot(down, i, width, activated));
-        close(y[i], z, 1e-4, "expert down", .008);
-        sum[i] = z * std::accumulate(w.host.begin(), w.host.end(), 0.);
-    }
-    double rms =
-        std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / latent + 1e-5);
-    for (int i = 0; i < latent; ++i) {
-        close(out[i], sum[i] / rms * float(norm[i]), .002, "latent RMS", .01);
+    for (int t = 0; t < n; ++t) {
+        std::vector<double> sum(latent);
+        for (int j = 0; j < selected; ++j) {
+            for (int i = 0; i < latent; ++i) {
+                sum[i] += double(y[(t * selected + j) * latent + i]) * w[t * selected + j];
+            }
+        }
+        double rms =
+            std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / latent + 1e-5);
+        for (int i = 0; i < latent; ++i) {
+            close(out[t * latent + i], sum[i] / rms * float(norm[i]), .002, "latent RMS", .01);
+        }
     }
 }
 
-void attention() {
-    constexpr int base = index_top - 1, n = 5, end = base + n, C = k::cache_width;
+void attention(int base, int n) {
+    constexpr int C = k::cache_width;
+    const int end = base + n, rows = n < 16 ? n : 32;
     Array<int> pos(1), top(n * index_top);
-    Array<unsigned> scores(n * end);
+    Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
+    Array<float> parts(std::size_t(n) * k::attention_parts);
     Array<B> cache(end * C), q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128),
         iw(n * 4), y(n * 4096);
     pos[0] = base;
@@ -276,7 +329,7 @@ void attention() {
     for (int i = 0; i < 4; ++i) { iw[4 + i] = B(0.f); }
     iw.upload();
     k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
-    k::attend(a, cache.p(), pos.p(), end, n, nullptr);
+    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
     top.load();
     y.load();
     auto fp8 = [](Array<B>& x) {
@@ -315,10 +368,23 @@ void attention() {
             }
             std::stable_sort(order.begin(), order.end(),
                              [&](int i, int j) { return score[i] > score[j]; });
+            // Scores that FP32 cannot tell apart may trade places at the bound.
+            const double bound = score[order[index_top - 1]];
+            std::vector<int> actual(&top[t * index_top], &top[t * index_top] + index_top);
+            expect(std::adjacent_find(actual.begin(), actual.end(), std::greater_equal<>()) ==
+                           actual.end() &&
+                       actual.front() >= 0 && actual.back() <= p,
+                   "DSA order at row " + std::to_string(t));
             order.resize(index_top);
             std::sort(order.begin(), order.end());
-            expect(std::equal(order.begin(), order.end(), &top[t * index_top]),
-                   "DSA top 2048 at row " + std::to_string(t));
+            std::vector<int> differ;
+            std::set_symmetric_difference(order.begin(), order.end(), actual.begin(), actual.end(),
+                                          std::back_inserter(differ));
+            for (int i : differ) {
+                close(score[i], bound, 2e-5, ("DSA top 2048 at row " + std::to_string(t)).c_str());
+            }
+            expect(t != 1 || differ.empty(), "DSA ties keep the earliest positions");
+            order = actual;
         }
         for (int h = 0; h < 16; ++h) {
             double z[256] = {}, sum = 0;
@@ -428,9 +494,9 @@ void pixtral() {
             auto rotate  = [&](auto& original, auto& actual) {
                 double a = original[j], b = original[j + 1];
                 close(actual[j], a * std::cos(angle) - b * std::sin(angle), 1e-6, "vision cosine",
-                      .004);
+                       .004);
                 close(actual[j + 1], b * std::cos(angle) + a * std::sin(angle), 1e-6, "vision sine",
-                      .004);
+                       .004);
             };
             rotate(q0, q);
             rotate(k0, kvec);
@@ -446,10 +512,15 @@ int main() {
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
         wide();
-        recurrent();
+        recurrent({3, 2});
+        recurrent({130, 5, 97});
         routing();
-        products();
-        attention();
+        products(1, selected);
+        products(190, 14);
+        attention(index_top - 1, 5);
+        attention(index_top - 20, 41);
+        attention(6000, 17);
+        attention(21003, 34);
         draft();
         pixtral();
         std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";

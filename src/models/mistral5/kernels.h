@@ -4,13 +4,18 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
+#include <cstdint>
+
 namespace ninfer::models::mistral5::kernels {
 
 using B                           = __nv_bfloat16;
 inline constexpr int history      = 3 * (3072 + 9216 + 4608);
 inline constexpr int state_values = heads * key * value;
 inline constexpr int cache_width  = 256 + 256 + 128;
-inline constexpr int index_tile   = 16;
+// Calls of this many pairs or more group them by expert, of this many tokens or more run the
+// recurrent mixer in spans.
+inline constexpr int grouped_pairs = 160, span_tokens = 96;
 
 void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t stream);
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
@@ -27,14 +32,34 @@ void linear_simt(Weight weights, const B* x, void* y, int rows, int cols, int n,
                  cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
+// The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
+// `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
-         const B* input, B* intermediate, B* products, B* result, int n, cudaStream_t stream);
+         const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
+         cudaStream_t stream);
+std::size_t expert_workspace_bytes(int n);
+void narrow_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
+                    B* intermediate, B* products, int n, cudaStream_t stream);
+void grouped_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
+                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
 };
 
-void delta(const Layer& layer, Delta d, B* conv, float* state, int n, cudaStream_t stream);
+// Where a verification call of n tokens keeps the recurrent state after each token but its last:
+// token t's at p + t * stride, laid out as the state and then the convolutions' rows.
+struct Trail {
+    std::byte* p       = nullptr;
+    std::size_t stride = 0;
+};
+
+// `workspace` (span_workspace_bytes) serves the calls that run in spans (recurrence.cu).
+void delta(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
+           cudaStream_t stream);
+std::size_t span_workspace_bytes(int n);
+void delta_spans(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n,
+                 cudaStream_t stream);
 
 void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaStream_t stream);
 
@@ -53,6 +78,21 @@ void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* su
                    cudaStream_t stream);
 
 // The graph reads a dynamic base. An eager call knows how many positions it can reach.
-void attend(Attention a, B* cache, const int* position, int limit, int n, cudaStream_t stream);
+// `a.scores` holds `rows` token rows of index_stride(limit) at a time, and `parts` the partial
+// results of a call of a few tokens (attention_parts).
+void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
+            cudaStream_t stream);
+
+// The score row of a context, and the rows a workspace for calls of n tokens holds (attention.cu).
+inline constexpr int index_stride(int context) { return (context + 63) / 64 * 64; }
+
+int index_rows(int context, int n);
+void select_positions(Attention a, const B* cache, const int* position, int limit, int rows, int n,
+                      cudaStream_t stream);
+// The attention on tensor cores; false on a card without those instructions. A call of a few tokens
+// divides each token's positions, `parts` holding attention_parts values a token.
+inline constexpr int attention_pieces = 16, attention_parts = attention_pieces * 16 * (256 + 2);
+bool attend_tiles(Attention a, const B* cache, const int* position, float* parts, int n,
+                  cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels

@@ -1,0 +1,530 @@
+// The sparse attention of a prompt chunk: sixteen query heads a token over one key and value head,
+// on the 2048 positions its four index heads score highest.
+#include "models/mistral5/device_math.cuh"
+
+#include "core/device_launch.h"
+#include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_tier.h"
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
+
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+
+namespace ninfer::models::mistral5::kernels {
+namespace {
+
+using ops::Cache;
+using ops::cp_async;
+using ops::cp_commit;
+using ops::cp_wait;
+using ops::ldmatrix_x2;
+using ops::ldmatrix_x4;
+using ops::ldmatrix_x4_t;
+using ops::mma_bf16;
+using ops::smem_addr;
+
+__device__ __forceinline__ unsigned sortable(float f) {
+    const unsigned u = __float_as_uint(f);
+    return u ^ ((u & 0x80000000U) ? ~0U : 0x80000000U);
+}
+
+// ---- Scores -------------------------------------------------------------------------------------
+// Block (x, y): sixteen tokens against every gridDim.x-th tile of 64 keys. The tokens' four heads
+// lie eight rows apart in shared memory, so that one thread holds all four dots of its token and
+// adds their weighted positive parts in head order.
+constexpr int kIndexTokens = 16, kIndexKeys = 64, kIndexPitch = 136;
+
+__global__ void __launch_bounds__(128)
+    index_tc_kernel(Attention a, const B* __restrict__ cache, const int* position, int first,
+                    int rows, int stride) {
+#if !defined(NINFER_PRE_SM80_DEVICE)
+    static_assert(kIndexKeys == 4 * kIndexTokens);
+    __shared__ __align__(16) B ks[2][kIndexKeys][kIndexPitch]; // the queries first, then keys
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int t0     = first + int(blockIdx.y) * kIndexTokens;
+    const int tokens = min(kIndexTokens, rows - int(blockIdx.y) * kIndexTokens);
+    const int end    = *position + t0 + tokens; // of the last token
+    const auto load  = [&](int tile) {
+        if (tile * kIndexKeys < end) {
+#    pragma unroll
+            for (int i = 0; i < kIndexKeys * 16 / 128; ++i) {
+                const int row = (i * 128 + tid) / 16, piece = tid % 16;
+                if (tile * kIndexKeys + row >= end) { continue; } // past the cache's capacity
+                const B* from =
+                    cache + std::int64_t(tile * kIndexKeys + row) * cache_width + 512 + 8 * piece;
+                cp_async<16, Cache::cg>(&ks[tile / gridDim.x & 1][row][8 * piece], from);
+            }
+        }
+        cp_commit();
+    };
+    auto& qs = ks[0];
+    for (int i = tid; i < 4 * kIndexTokens * 16; i += 128) {
+        const int row = i / 16, piece = i % 16, token = row / 32 * 8 + row % 8, h = row % 32 / 8;
+        *reinterpret_cast<uint4*>(&qs[row][8 * piece]) =
+            token < tokens ? *reinterpret_cast<const uint4*>(
+                                 a.idx_q + (std::int64_t(4) * (t0 + token) + h) * 128 + 8 * piece)
+                           : make_uint4(0, 0, 0, 0);
+    }
+    const int token = 8 * wm + g;
+    float w[4];
+#    pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        w[h] = token < tokens ? get(a.idx_weight, 4 * (t0 + token) + h) : 0.f;
+    }
+    auto* scores = a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride;
+    unsigned q[8][2][4];
+    __syncthreads();
+#    pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        auto& r = q[i / 2][i % 2];
+        ldmatrix_x4(
+            r[0], r[1], r[2], r[3],
+            smem_addr(&qs[32 * wm + 16 * (i % 2) + (lane & 15)][16 * (i / 2) + 8 * (lane >> 4)]));
+    }
+    __syncthreads(); // every warp holds its queries
+    int tile = blockIdx.x;
+    load(tile);
+    for (; tile * kIndexKeys < end; tile += gridDim.x) {
+        cp_wait<0>();
+        __syncthreads(); // this tile has landed, and the one before it is read
+        load(tile + gridDim.x);
+        const auto& keys = ks[tile / gridDim.x & 1];
+        float c[2][4][4];
+#    pragma unroll
+        for (int i = 0; i < 32; ++i) { c[i / 16][i / 4 % 4][i % 4] = 0.f; }
+#    pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            unsigned b[4][2];
+#    pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                ldmatrix_x4(b[2 * i][0], b[2 * i][1], b[2 * i + 1][0], b[2 * i + 1][1],
+                            smem_addr(&keys[32 * wn + 16 * i + (lane & 7) + 8 * (lane >> 4)]
+                                           [16 * k + 8 * ((lane >> 3) & 1)]));
+            }
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                auto& z       = c[i / 4][i % 4];
+                const auto& u = q[k][i / 4];
+                mma_bf16(z[0], z[1], z[2], z[3], u[0], u[1], u[2], u[3], b[i % 4][0], b[i % 4][1]);
+            }
+        }
+        if (token >= tokens) { continue; }
+#    pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            float z[2] = {};
+#    pragma unroll
+            for (int h = 0; h < 4; ++h) {
+#    pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    z[j] = fmaf(fmaxf(0.f, c[h / 2][n][2 * (h % 2) + j]), w[h], z[j]);
+                }
+            }
+            *reinterpret_cast<uint2*>(scores + tile * kIndexKeys + 32 * wn + 8 * n +
+                                      2 * (lane & 3)) = make_uint2(sortable(z[0]), sortable(z[1]));
+        }
+    }
+#endif
+}
+
+// Each warp computes one index score at a time, for any card and for a few tokens.
+__global__ void index_kernel(Attention a, const B* cache, const int* position, int first,
+                             int stride) {
+    int t = first + blockIdx.y, end = *position + t + 1;
+    if (end <= index_top) { return; }
+    int lane = threadIdx.x & 31;
+    for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
+        float score = 0;
+        for (int h = 0; h < 4; ++h) {
+            float dot = 0;
+            for (int j = lane; j < 128; j += 32) {
+                dot += get(a.idx_q, (4 * t + h) * 128 + j) *
+                       __bfloat162float(cache[std::int64_t(pos) * cache_width + 512 + j]);
+            }
+            score += fmaxf(0.f, warp_sum(dot)) * get(a.idx_weight, 4 * t + h);
+        }
+        if (!lane) { a.scores[std::int64_t(blockIdx.y) * stride + pos] = sortable(score); }
+    }
+}
+
+// ---- Selection ----------------------------------------------------------------------------------
+// One block a token. A sample of the scores gives a bound that a little more than 2048 of them
+// reach; one pass over the row keeps those, in order, in shared memory; and the exact 2048th among
+// them decides. A bound that kept too few or too many is bisected. Equal scores: the earliest win,
+// so at most 2048 of those equal to a bound are kept.
+template <int Capacity>
+__global__ void __launch_bounds__(256)
+    select_kernel(Attention a, const int* position, int first, int stride) {
+    constexpr int kBatch = 2048, kRows = kBatch / 256;
+    extern __shared__ unsigned shared[];
+    unsigned* keys = shared;
+    int* ids       = reinterpret_cast<int*>(shared + Capacity);
+    __shared__ int above[8], equal[8];
+    const int t = first + blockIdx.x, count = *position + t + 1;
+    if (count <= index_top) { return; }
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const unsigned lower   = (1U << lane) - 1;
+    const unsigned* scores = a.scores + std::int64_t(blockIdx.x) * stride;
+
+    // The largest key that `rank` of keys[0, m) reach, to its top bits down to `last`.
+    const auto kth = [&](int m, int rank, int last) {
+        unsigned key = 0;
+#pragma unroll 1
+        for (int bit = 31; bit >= last; --bit) {
+            const unsigned trial = key | 1U << bit;
+            int reached          = 0;
+            for (int i = tid; i < m; i += 256) { reached += keys[i] >= trial; }
+#pragma unroll
+            for (int i = 16; i; i >>= 1) { reached += __shfl_xor_sync(0xffffffff, reached, i); }
+            if (!lane) { above[warp] = reached; }
+            __syncthreads();
+            reached = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { reached += above[w]; }
+            __syncthreads();
+            if (reached >= rank) { key = trial; }
+        }
+        return key;
+    };
+    // Passes the elements above `bound` and the first `ties` equal to it to sink(slot, i, key), in
+    // order; returns how many are above it and how many equal it.
+    const auto compact = [&](const unsigned* from, int m, unsigned bound, int ties, auto sink) {
+        int2 total = {0, 0};
+        for (int base = 0; base < m; base += kBatch) {
+            unsigned v[kRows], gt[kRows], eq[kRows];
+#pragma unroll
+            for (int i = 0; i < kRows; ++i) {
+                const int at = base + 256 * warp + 32 * i + lane;
+                v[i]         = at < m ? from[at] : 0;
+            }
+            int2 mine = {0, 0};
+#pragma unroll
+            for (int i = 0; i < kRows; ++i) {
+                const bool in = base + 256 * warp + 32 * i + lane < m;
+                gt[i]         = __ballot_sync(0xffffffff, in && v[i] > bound);
+                eq[i]         = __ballot_sync(0xffffffff, in && v[i] == bound);
+                mine.x += __popc(gt[i]);
+                mine.y += __popc(eq[i]);
+            }
+            if (!lane) { above[warp] = mine.x, equal[warp] = mine.y; }
+            __syncthreads();
+            int2 at = total;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) { at.x += above[w], at.y += equal[w]; }
+                total.x += above[w], total.y += equal[w];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < kRows; ++i) {
+                const int high = at.x + __popc(gt[i] & lower), tie = at.y + __popc(eq[i] & lower);
+                if ((gt[i] >> lane & 1) || ((eq[i] >> lane & 1) && tie < ties)) {
+                    sink(high + min(tie, ties), base + 256 * warp + 32 * i + lane, v[i]);
+                }
+                at.x += __popc(gt[i]), at.y += __popc(eq[i]);
+            }
+        }
+        return total;
+    };
+
+    // The sampled key that about 2048 * rank / share of the row's reach.
+    const float share = float(index_top) * Capacity / count;
+    const auto sample = [&](float rank) {
+        for (int i = tid; i < Capacity; i += 256) {
+            keys[i] = scores[std::int64_t(i) * count / Capacity];
+        }
+        __syncthreads();
+        return kth(Capacity, max(1, int(rank)), 0);
+    };
+    constexpr int kMost = Capacity - index_top; // above a bound, beside 2048 equal to it
+    unsigned bound = 0, low = 0, high = UINT_MAX;
+    float rank =
+        fminf(share + 3.5f * sqrtf(share) + 1.f, .5f * share * (1 + kMost / float(index_top)));
+    if (count > Capacity) { bound = sample(rank); }
+    int2 kept;
+    for (int attempt = 0;; ++attempt) {
+        __syncthreads();
+        kept = compact(scores, count, bound, index_top, [&](int slot, int i, unsigned v) {
+            if (slot < Capacity) { keys[slot] = v, ids[slot] = i; }
+        });
+        __syncthreads();
+        const bool many = kept.x > kMost && count > Capacity;
+        if (!many && kept.x + kept.y >= index_top) { break; }
+        unsigned next;
+        if (many) { // the first candidates are a sample of them all
+            low  = bound + 1;
+            next = kth(Capacity, int(Capacity * .5f * (index_top + kMost) / kept.x), 0);
+        } else {
+            high = bound - 1;
+            rank *= 1.5f;
+            next = sample(rank);
+        }
+        bound = attempt < 4 && next >= low && next <= high ? next : low + (high - low) / 2;
+    }
+    const int m             = kept.x + min(kept.y, index_top);
+    const unsigned smallest = kth(m, index_top, 0);
+    __syncthreads();
+    int more = 0;
+    for (int i = tid; i < m; i += 256) { more += keys[i] > smallest; }
+#pragma unroll
+    for (int i = 16; i; i >>= 1) { more += __shfl_xor_sync(0xffffffff, more, i); }
+    if (!lane) { above[warp] = more; }
+    __syncthreads();
+    more = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) { more += above[w]; }
+    __syncthreads();
+    int* top = a.top + std::int64_t(t) * index_top;
+    (void)compact(keys, m, smallest, index_top - more,
+                  [&](int slot, int i, unsigned) { top[slot] = ids[i]; });
+}
+
+// ---- Attention ----------------------------------------------------------------------------------
+// Block (token, piece), four warps: one piece of the token's 2048 positions, all of them in a wide
+// call. The sixteen query heads are the rows of the MMAs. Positions pass
+// through shared memory 32 at a time: warp w scores keys 8 w .. 8 w + 7 of a tile against the whole
+// query, the block shares the rows' maxima, and warp w then adds P V for dimensions 64 w ..
+// 64 w + 63 over all 32 keys. A probability enters P V in three BF16 parts, all 24 bits of it; the
+// online softmax and its sums are FP32. Several pieces leave their maxima, sums and P V for
+// merge_kernel.
+constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 + 2;
+
+__global__ void __launch_bounds__(128, 2)
+    attention_tc_kernel(Attention a, const B* __restrict__ cache, const int* position,
+                        float* __restrict__ parts) {
+#if !defined(NINFER_PRE_SM80_DEVICE)
+    __shared__ __align__(16) B queries[16][kPitch];
+    __shared__ __align__(16) B tiles[2][kTile][kPitch]; // keys, values
+    __shared__ __align__(16) B probs[3][16][kProbPitch];
+    __shared__ float maxima[4][16], sums[4][16];
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, tq = lane & 3, end = *position + t + 1;
+    const int count = min(end, index_top), tiles_n = (count + kTile - 1) / kTile;
+    const int begin = blockIdx.y * tiles_n / gridDim.y,
+              last  = (blockIdx.y + 1) * tiles_n / gridDim.y;
+    const int* top  = end > index_top ? a.top + std::int64_t(t) * index_top : nullptr;
+    // Warp w copies rows w, w + 4, ...; lane l the row's 16-byte piece l; zero past the end.
+    const auto stage = [&](int c, int part) {
+        if (c < last) {
+#    pragma unroll
+            for (int row = warp; row < kTile; row += 4) {
+                const int i = c * kTile + row, p = i < count ? (top ? top[i] : i) : 0;
+                ops::cp_async_zfill<16, Cache::cg>(&tiles[part][row][8 * lane],
+                                                   cache + std::int64_t(p) * cache_width +
+                                                       256 * part + 8 * lane,
+                                                   i < count ? 16 : 0);
+            }
+        }
+        cp_commit();
+    };
+    stage(begin, 0);
+    stage(begin, 1);
+#    pragma unroll
+    for (int row = warp; row < 16; row += 4) {
+        *reinterpret_cast<uint4*>(&queries[row][8 * lane]) =
+            *reinterpret_cast<const uint4*>(a.q + std::int64_t(16 * t + row) * 256 + 8 * lane);
+    }
+    float high[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {}, acc[8][4] = {};
+    for (int c = begin; c < last; ++c) {
+        cp_wait<1>();
+        __syncthreads(); // the tile's keys, and the query with the first
+        float score[4] = {};
+#    pragma unroll
+        for (int k = 0; k < 256; k += 16) {
+            unsigned q0, q1, q2, q3, k0, k1;
+            ldmatrix_x2(k0, k1,
+                        smem_addr(&tiles[0][8 * warp + (lane & 7)][k + 8 * ((lane >> 3) & 1)]));
+            ldmatrix_x4(q0, q1, q2, q3, smem_addr(&queries[lane & 15][k + 8 * (lane >> 4)]));
+            mma_bf16(score[0], score[1], score[2], score[3], q0, q1, q2, q3, k0, k1);
+        }
+        const int key0 = c * kTile + 8 * warp + 2 * tq;
+        float most[2]  = {-FLT_MAX, -FLT_MAX};
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            score[i]    = key0 + (i & 1) < count ? score[i] * (1.f / 16.f) : -FLT_MAX;
+            most[i / 2] = fmaxf(most[i / 2], score[i]);
+        }
+#    pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            most[r] = fmaxf(most[r], __shfl_xor_sync(0xffffffff, most[r], 1));
+            most[r] = fmaxf(most[r], __shfl_xor_sync(0xffffffff, most[r], 2));
+            if (!tq) { maxima[warp][g + 8 * r] = most[r]; }
+        }
+        __syncthreads(); // every warp has scored its keys and shared its maxima
+        stage(c + 1, 0);
+        float decay[2], p[4], part[2] = {};
+#    pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float next = high[r];
+#    pragma unroll
+            for (int w = 0; w < 4; ++w) { next = fmaxf(next, maxima[w][g + 8 * r]); }
+            decay[r] = expf(high[r] - next);
+            high[r]  = next;
+        }
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            p[i] = key0 + (i & 1) < count ? expf(score[i] - high[i / 2]) : 0.f;
+            part[i / 2] += p[i];
+        }
+#    pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            part[r] += __shfl_xor_sync(0xffffffff, part[r], 1);
+            part[r] += __shfl_xor_sync(0xffffffff, part[r], 2);
+            sum[r]  = sum[r] * decay[r] + part[r];
+            float x = p[2 * r], y = p[2 * r + 1];
+#    pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                const unsigned bits = pack(x, y);
+                const float2 f      = pair_of(bits);
+                *reinterpret_cast<unsigned*>(&probs[i][g + 8 * r][8 * warp + 2 * tq]) = bits;
+                x -= f.x, y -= f.y;
+            }
+        }
+        cp_wait<1>();
+        __syncthreads(); // the tile's values and its probabilities
+        float z[8][4] = {};
+#    pragma unroll
+        for (int k = 0; k < kTile; k += 16) {
+            unsigned u[3][4];
+#    pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                ldmatrix_x4(u[i][0], u[i][1], u[i][2], u[i][3],
+                            smem_addr(&probs[i][lane & 15][k + 8 * (lane >> 4)]));
+            }
+#    pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                unsigned b[4];
+                ldmatrix_x4_t(b[0], b[1], b[2], b[3],
+                              smem_addr(&tiles[1][k + (lane & 7) + 8 * ((lane >> 3) & 1)]
+                                              [64 * warp + 8 * j + 8 * (lane >> 4)]));
+#    pragma unroll
+                for (int i = 0; i < 6; ++i) {
+                    auto& f       = z[j + i % 2];
+                    const auto& v = u[i / 2];
+                    mma_bf16(f[0], f[1], f[2], f[3], v[0], v[1], v[2], v[3], b[2 * (i % 2)],
+                             b[2 * (i % 2) + 1]);
+                }
+            }
+        }
+#    pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float& f = acc[i / 4][i % 4];
+            f        = __fadd_rn(__fmul_rn(f, decay[i % 4 / 2]), z[i / 4][i % 4]);
+        }
+        __syncthreads(); // every warp has read the values, probabilities and maxima
+        stage(c + 1, 1);
+    }
+    cp_wait<0>();
+#    pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        if (!tq) { sums[warp][g + 8 * r] = sum[r]; }
+    }
+    __syncthreads();
+#    pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        float total = 0.f;
+#    pragma unroll
+        for (int w = 0; w < 4; ++w) { total += sums[w][g + 8 * r]; }
+        if (gridDim.y > 1) {
+            float* out = parts + ((t * gridDim.y + blockIdx.y) * 16 + g + 8 * r) * kPart;
+            if (!warp && !tq) { out[256] = high[r], out[257] = total; }
+#    pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out[64 * warp + 8 * j + 2 * tq]     = acc[j][2 * r];
+                out[64 * warp + 8 * j + 2 * tq + 1] = acc[j][2 * r + 1];
+            }
+            continue;
+        }
+        const float inv = 1.f / total;
+        B* out          = a.out + std::int64_t(16 * t + g + 8 * r) * 256 + 64 * warp + 2 * tq;
+#    pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            *reinterpret_cast<unsigned*>(out + 8 * j) =
+                pack(acc[j][2 * r] * inv, acc[j][2 * r + 1] * inv);
+        }
+    }
+#endif
+}
+
+// Block (token, head): the pieces' softmaxes as one.
+__global__ void merge_kernel(Attention a, const float* parts, int pieces) {
+    const int row = blockIdx.x * 16 + blockIdx.y, tid = threadIdx.x;
+    const auto part = [&](int p) {
+        return parts + ((int(blockIdx.x) * pieces + p) * 16 + int(blockIdx.y)) * kPart;
+    };
+    float high = -FLT_MAX, total = 0.f, sum = 0.f;
+    for (int p = 0; p < pieces; ++p) { high = fmaxf(high, part(p)[256]); }
+    for (int p = 0; p < pieces; ++p) {
+        const float w = expf(part(p)[256] - high);
+        total += w * part(p)[257];
+        sum += w * part(p)[tid];
+    }
+    a.out[row * 256 + tid] = __float2bfloat16_rn(sum / total);
+}
+
+bool tensor_cores() {
+    const auto tier = ops::current_device_tier();
+    return tier == ops::DeviceTier::Ampere || tier == ops::DeviceTier::Blackwell;
+}
+
+// Shared memory holds 8192 candidates on the cards that allow a block 99 KiB of it.
+bool wide_selection() {
+    const auto tier = ops::current_device_tier();
+    return tier != ops::DeviceTier::Pascal && tier != ops::DeviceTier::Turing;
+}
+
+template <int Capacity>
+void select(Attention a, const int* position, int first, int stride, int n, cudaStream_t stream) {
+    constexpr int kBytes = Capacity * 2 * sizeof(unsigned);
+    raise_dynamic_shared_memory(select_kernel<Capacity>, kBytes + 64);
+    select_kernel<Capacity><<<n, 256, kBytes, stream>>>(a, position, first, stride);
+}
+
+} // namespace
+
+int index_rows(int context, int n) {
+    constexpr std::int64_t kBytes = std::int64_t(256) << 20;
+    const std::int64_t fit = kBytes / (index_stride(context) * std::int64_t(sizeof(unsigned)));
+    return int(
+        std::min<std::int64_t>(n, std::max<std::int64_t>(128, fit / kIndexTokens * kIndexTokens)));
+}
+
+void select_positions(Attention a, const B* cache, const int* position, int limit, int rows, int n,
+                      cudaStream_t stream) {
+    const int stride = index_stride(limit);
+    const bool tiles = tensor_cores() && n >= kIndexTokens;
+    const int sms    = int(ops::detail::current_device_multiprocessors(80));
+    for (int first = 0; first < n; first += rows) {
+        const int m = std::min(n - first, rows);
+        if (tiles) {
+            const int y = (m + kIndexTokens - 1) / kIndexTokens;
+            const int x = std::clamp((4 * sms + y - 1) / y, 1, stride / kIndexKeys);
+            index_tc_kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, stride);
+        } else {
+            index_kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(
+                a, cache, position, first, stride);
+        }
+        if (wide_selection()) {
+            select<8192>(a, position, first, stride, m, stream);
+        } else {
+            select<5376>(a, position, first, stride, m, stream);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool attend_tiles(Attention a, const B* cache, const int* position, float* parts, int n,
+                  cudaStream_t stream) {
+    if (!tensor_cores()) { return false; }
+    const int sms = int(ops::detail::current_device_multiprocessors(80));
+    int pieces    = 1;
+    while (pieces < attention_pieces && 2 * pieces * n <= sms) { pieces *= 2; }
+    attention_tc_kernel<<<dim3(n, pieces), 128, 0, stream>>>(a, cache, position, parts);
+    if (pieces > 1) { merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces); }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+} // namespace ninfer::models::mistral5::kernels
