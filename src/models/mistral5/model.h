@@ -54,7 +54,7 @@ struct Model {
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool vision, DeviceContext& device,
+                            bool mtp, bool vision, bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer);
 
 } // namespace ninfer::models::mistral5
