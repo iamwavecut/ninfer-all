@@ -25,9 +25,13 @@ starts the API server. Choose the expert placement for your machine.
 - `--expert-residency device` keeps all text weights on the GPU. They take about 53.9 GiB
   before the context, workspace, image encoder and drafter.
 
-With host or disk placement, the device holds about 9.3 GiB of fixed text weights, a bank for
-one layer's experts, and a cache sized from free memory. All ten selected experts run on the GPU.
-CPU expert products, tensor parallelism and pipeline stages are unavailable for this model.
+With host or disk placement, the device holds about 9.3 GiB of fixed text weights, banks for
+one or two layers' experts, and a cache sized from free memory. All ten selected experts run on the
+GPU. CPU expert products, tensor parallelism and pipeline stages are unavailable for this model.
+A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
+before the next, so each layer's 1.6 GiB of experts cross the bus once per span while the previous
+layer computes. The start log names the span. Free memory bounds it, because the span's residual
+streams take 36 KB a token.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
 for text, text with three MTP drafts, and images with up to 128 cells. The GPU weights
@@ -56,9 +60,26 @@ Causal scoring accepts text.
 
 Drafting is optional. The MTP block pairs a token embedding with the preceding hidden state,
 has its own sparse attention cache, and shares the target embedding and output matrices.
-Use one to three drafts. The engine verifies them with the target and restores the accepted
-prefix after a short round. For copy proposals set `--lookup-ngram N`. The engine ignores
+Use one to three drafts. The engine verifies them with the target. A verification keeps the
+recurrent state after every token, so a round that rejects drafts continues from the last accepted
+one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
 `--ngram-draft-tokens` for this drafter.
+
+## Measurements
+
+Each row is one greedy `ninfer` request with a document of the given length, 128 new tokens and
+a 40,960-token context, on the published MXFP4 file. The CLI summary gives both rates.
+
+| Card | Experts | Prompt tokens | Prompt tok/s | Decode tok/s |
+|---|---|---:|---:|---:|
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 2,082 | 8,560 | 138.8 |
+| | GPU | 32,398 | 10,900 | 133.6 |
+| | RAM, 8 GiB GPU cache | 32,398 | 7,500 | 85.9 |
+| RTX 3090, 320 W, PCIe 4.0 x16 | RAM, automatic GPU cache | 2,082 | 1,020 | 51.2 |
+| | RAM, automatic GPU cache | 32,398 | 2,460 | 51.7 |
+
+With three MTP drafts and the 2,082-token prompt, the RTX PRO 6000 decoded 256 tokens at
+156.8 tok/s, 2.43 tokens a round.
 
 ## Prefix reuse
 
@@ -83,6 +104,10 @@ adds the learned bias for selection, and normalizes the original ten scores to s
 Experts operate at width 768 with a 4096-wide squared ReLU. The shared MLP reads the
 post-mixer residual. The implementation uses BF16 projections with FP32 accumulation.
 It retains the source quantization scales and uses the stored BF16 matrices directly.
+A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
+them by the MXFP4 blocks, decoded to BF16 without rounding. The recurrence runs in spans of 64
+tokens as one affine update. Tensor cores also score a chunk's index queries and run its
+attention. Pascal, Volta and Turing use FP32 kernels for these steps.
 [Mistral's vLLM implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/main/vllm/models/mistral/mistral_large5/nvidia)
 can quantize selected projections and activations to MXFP8. Output tokens can differ.
 

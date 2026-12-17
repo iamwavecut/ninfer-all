@@ -136,10 +136,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     warm.complete();
     instance->free_after_startup = free_bytes();
     const auto memory            = instance->executor->memory();
+    const auto step              = instance->executor->prompt_step();
+    const std::string spans =
+        step > run.prefill_chunk ? " layer by layer in spans of " + std::to_string(step) : "";
     publish_diagnostic(
         options.diagnostic_observer, DiagnosticLevel::Info,
-        "Mistral 5 Nano, %u sequences, %u prompt rows, %.0f MiB state, %.0f MiB expert cache",
-        run.sequences, run.prefill_chunk, double(memory.kv_bytes) / 1048576,
+        "Mistral 5 Nano, %u sequences, %u prompt rows%s, %.0f MiB state, %.0f MiB expert cache",
+        run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         double(memory.experts.cache_bytes) / 1048576);
     ConstructedMistral5 out;
     const auto& stats          = model->storage_stats();

@@ -44,7 +44,8 @@ public:
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
 
-    std::uint32_t prompt_step() const { return options().prefill_chunk; }
+    // The most tokens one forward() takes: a chunk, or a span of several.
+    std::uint32_t prompt_step() const;
 
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.

@@ -1,4 +1,4 @@
-#include "models/mistral5/kernels.h"
+#include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
 
@@ -8,20 +8,6 @@
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
-
-__device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
-
-__device__ float relu2(float x) {
-    float a = 16.f * tanhf(fmaxf(x, 0.f) * (1.f / 16.f));
-    return a * a;
-}
-
-__device__ float get(Weight w, int i) { return __bfloat162float(static_cast<const B*>(w)[i]); }
-
-__device__ float warp_sum(float x) {
-    for (int i = 16; i; i >>= 1) { x += __shfl_xor_sync(0xffffffff, x, i); }
-    return x;
-}
 
 template <bool Max = false>
 __device__ float reduce(float x) {
@@ -50,34 +36,59 @@ __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) 
     }
 }
 
+// Four values a load; 256 threads take the 3072 of a token in three turns.
+constexpr int kTurns = hidden / 4 / 256;
+
+__device__ __forceinline__ float4 quad(const B* x, int i) {
+    const uint2 bits = reinterpret_cast<const uint2*>(x)[i];
+    const float2 a = pair_of(bits.x), b = pair_of(bits.y);
+    return {a.x, a.y, b.x, b.y};
+}
+
 __global__ void read_kernel(const float* streams, Weight logit, Weight norm, B* x) {
-    const float* r = streams + blockIdx.x * (hidden * 3);
-    x += blockIdx.x * hidden;
-    float a = sigmoid(get(logit, 0)), b = sigmoid(get(logit, 1)), c = sigmoid(get(logit, 2));
-    float z[hidden / 256], sq = 0;
+    const auto* r =
+        reinterpret_cast<const float4*>(streams + std::int64_t(blockIdx.x) * 3 * hidden);
+    auto* y          = reinterpret_cast<uint2*>(x + std::int64_t(blockIdx.x) * hidden);
+    const float w[3] = {sigmoid(get(logit, 0)), sigmoid(get(logit, 1)), sigmoid(get(logit, 2))};
+    float4 z[kTurns];
+    float sq = 0;
 #pragma unroll
-    for (int j = 0; j < hidden / 256; ++j) {
-        int i = j * 256 + threadIdx.x;
-        z[j]  = a * r[i] + b * r[i + hidden] + c * r[i + 2 * hidden];
-        sq += z[j] * z[j];
+    for (int j = 0; j < kTurns; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        z[j]        = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            const float4 v = r[i + s * (hidden / 4)];
+            z[j].x += w[s] * v.x, z[j].y += w[s] * v.y, z[j].z += w[s] * v.z, z[j].w += w[s] * v.w;
+        }
+        sq += z[j].x * z[j].x + z[j].y * z[j].y + z[j].z * z[j].z + z[j].w * z[j].w;
     }
-    float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
+    const float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
 #pragma unroll
-    for (int j = 0; j < hidden / 256; ++j) {
-        int i = j * 256 + threadIdx.x;
-        x[i]  = __float2bfloat16_rn(z[j] * inv * get(norm, i));
+    for (int j = 0; j < kTurns; ++j) {
+        const int i    = j * 256 + threadIdx.x;
+        const float4 g = quad(static_cast<const B*>(norm), i);
+        y[i]           = {pack(z[j].x * inv * g.x, z[j].y * inv * g.y),
+                          pack(z[j].z * inv * g.z, z[j].w * inv * g.w)};
     }
 }
 
 __global__ void write_kernel(float* r, Weight write, Weight retain, const B* update,
                              const B* extra) {
-    int s   = blockIdx.y;
-    float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
-    int pos = blockIdx.x * hidden;
-    r += (3 * blockIdx.x + s) * hidden;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float x = get(update, pos + i) + (extra ? get(extra, pos + i) : 0.f);
-        r[i]    = a * r[i] + b * x;
+    const int s   = blockIdx.y;
+    const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
+    const std::int64_t pos = std::int64_t(blockIdx.x) * hidden;
+    auto* to               = reinterpret_cast<float4*>(r + 3 * pos + s * hidden);
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        float4 x    = quad(update + pos, i);
+        if (extra) {
+            const float4 e = quad(extra + pos, i);
+            x.x += e.x, x.y += e.y, x.z += e.z, x.w += e.w;
+        }
+        const float4 v = to[i];
+        to[i] = {a * v.x + b * x.x, a * v.y + b * x.y, a * v.z + b * x.z, a * v.w + b * x.w};
     }
 }
 
@@ -133,37 +144,6 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     }
 }
 
-__device__ float e2m1(unsigned code) {
-    // All nonzero half-integer and integer magnitudes are exact in FP32.
-    unsigned m = code & 7;
-    float a    = m < 4 ? .5f * m : (m < 6 ? float(m - 2) : 2.f * (m - 4));
-    return (code & 8) ? -a : a;
-}
-
-template <int K, int N, bool Up>
-__global__ void expert_kernel(Weight base, const void* const* table, const int* ids, const B* x,
-                              B* y) {
-    const int row = blockIdx.x * 4 + threadIdx.x / 32;
-    int pair = blockIdx.y, id = ids[pair];
-    constexpr int stride = K / 32 * 17;
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * experts + id])
-                          : static_cast<const unsigned char*>(base) + id * (N * stride);
-    w += row * stride;
-    x += (Up ? pair / selected : pair) * K;
-    float sum = 0.f;
-    int lane  = threadIdx.x & 31;
-    for (int i = lane; i < K / 2; i += 32) {
-        int block = i / 16, j = i & 15;
-        const auto* b = w + 17 * block;
-        float scale   = b[0] ? __uint_as_float(unsigned(b[0]) << 23) : 0x1p-127f;
-        unsigned code = b[1 + j];
-        int col       = block * 32 + j;
-        sum += scale * (get(x, col) * e2m1(code) + get(x, col + 16) * e2m1(code >> 4));
-    }
-    sum = warp_sum(sum);
-    if (lane == 0) { y[pair * N + row] = __float2bfloat16_rn(Up ? relu2(sum) : sum); }
-}
-
 __global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y) {
     int t = blockIdx.x;
     float vals[3], sq = 0.f;
@@ -205,11 +185,21 @@ __global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
     past[c + 2 * Dim] = __float2bfloat16_rn(w);
 }
 
+// Block (piece, row j, token t): row j of the three that token t + 1 convolves with.
+__global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t stride, int dim) {
+    const int row = int(blockIdx.z) - 2 + int(blockIdx.y), i = blockIdx.x * 1024 + 4 * threadIdx.x;
+    if (i >= dim) { return; }
+    const B* from = row < 0 ? past + (row + 3) * dim : x + row * dim;
+    *reinterpret_cast<uint2*>(trail + blockIdx.z * stride + blockIdx.y * dim + i) =
+        *reinterpret_cast<const uint2*>(from + i);
+}
+
 // Each warp owns one complete row of the transition matrix. Decay once per
 // token, then apply the three rank-one corrections in checkpoint order.
-__global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int n) {
+__global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int n, Trail trail) {
     int h = blockIdx.y, j = 8 * blockIdx.x + threadIdx.x / 32, lane = threadIdx.x & 31;
-    state += (h * value + j) * key + lane;
+    const int at = (h * value + j) * key + lane;
+    state += at;
     float s[4];
     for (int i = 0; i < 4; ++i) { s[i] = state[i * 32]; }
     float neg = -expf(get(a_log, h)), bias = get(dt, h);
@@ -241,6 +231,10 @@ __global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int
         }
         float z = warp_sum(dot) * rsqrtf(key * (warp_sum(sq) + 1e-6f));
         if (!lane) { d.out[th * value + j] = __float2bfloat16_rn(z); }
+        if (trail.p && t + 1 < n) {
+            auto* kept = reinterpret_cast<float*>(trail.p + t * trail.stride) + at;
+            for (int i = 0; i < 4; ++i) { kept[i * 32] = s[i]; }
+        }
     }
     for (int i = 0; i < 4; ++i) { state[i * 32] = s[i]; }
 }
@@ -291,101 +285,6 @@ __global__ void store_kernel(Attention a, B* cache, const int* position, int shi
                        : (a.idx_k ? get(a.idx_k, t * 128 + i) : 0.f);
     cache[(*position + t + shift) * cache_width + part * 128 + i] =
         __float2bfloat16_rn(part == 4 || a.fp8_kv ? round_fp8(x) : x);
-}
-
-__device__ unsigned sortable(float f) {
-    unsigned u = __float_as_uint(f);
-    return u ^ ((u & 0x80000000U) ? ~0U : 0x80000000U);
-}
-
-// Each warp computes one index score at a time. Tile the query rows to
-// bound workspace even when the sequence fills the full context.
-__global__ void index_kernel(Attention a, const B* cache, const int* position, int first,
-                             int limit) {
-    int t = first + blockIdx.y, end = *position + t + 1;
-    if (end <= index_top) { return; }
-    int lane = threadIdx.x & 31;
-    for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
-        float score = 0;
-        for (int h = 0; h < 4; ++h) {
-            float dot = 0;
-            for (int j = lane; j < 128; j += 32) {
-                dot +=
-                    get(a.idx_q, (4 * t + h) * 128 + j) * get(cache, pos * cache_width + 512 + j);
-            }
-            score += fmaxf(0.f, warp_sum(dot)) * get(a.idx_weight, 4 * t + h);
-        }
-        if (!lane) { a.scores[blockIdx.y * limit + pos] = sortable(score); }
-    }
-}
-
-// Find the exact kth score with four radix histograms, then compact the
-// winning positions in chronological order. The earliest ties win.
-__global__ void select_kernel(Attention a, const int* position, int first, int limit) {
-    int t = first + blockIdx.x, count = *position + t + 1;
-    if (count <= index_top) { return; }
-    const unsigned* scores = a.scores + blockIdx.x * limit;
-    int* top               = a.top + t * index_top;
-    int tid                = threadIdx.x;
-    __shared__ int hist[256], prefix[8], tie_prefix[8], used, left;
-    __shared__ unsigned threshold;
-    if (tid == 0) {
-        threshold = 0;
-        left      = index_top;
-        used      = 0;
-    }
-    unsigned mask = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0;
-        __syncthreads();
-        for (int i = tid; i < count; i += 256) {
-            unsigned v = scores[i];
-            if ((v & mask) == threshold) { atomicAdd(hist + ((v >> shift) & 255), 1); }
-        }
-        __syncthreads();
-        if (!tid) {
-            for (int j = 255; j >= 0; --j) {
-                if (left <= hist[j]) {
-                    threshold |= unsigned(j) << shift;
-                    break;
-                }
-                left -= hist[j];
-            }
-        }
-        mask |= 255U << shift;
-        __syncthreads(); // Complete the scan before any warp clears the next histogram.
-    }
-    __syncthreads();
-    int lane = tid & 31, warp = tid / 32;
-    unsigned lower = (1U << lane) - 1;
-    for (int i = 0; i < count; i += 256) {
-        int j       = i + tid;
-        unsigned v  = j < count ? scores[j] : 0;
-        unsigned eq = __ballot_sync(0xffffffff, j < count && v == threshold);
-        unsigned gt = __ballot_sync(0xffffffff, j < count && v > threshold);
-        if (!lane) {
-            prefix[warp]     = __popc(gt);
-            tie_prefix[warp] = __popc(eq);
-        }
-        __syncthreads();
-        if (!tid) {
-            for (int w = 0; w < 8; ++w) {
-                int wins      = min(left, tie_prefix[w]);
-                int total     = wins + prefix[w];
-                tie_prefix[w] = wins;
-                left -= wins;
-                prefix[w] = used;
-                used += total;
-            }
-        }
-        __syncthreads();
-        int ties = __popc(eq & lower), wins = tie_prefix[warp];
-        if (j < count && (v > threshold || (v == threshold && ties < wins))) {
-            top[prefix[warp] + __popc(gt & lower) + min(ties, wins)] = j;
-        }
-        __syncthreads();
-        if (used == index_top) { break; }
-    }
 }
 
 __global__ void attention_kernel(Attention a, const B* cache, const int* position) {
@@ -511,20 +410,40 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 }
 
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
-         const B* input, B* intermediate, B* products, B* result, int n, cudaStream_t stream) {
-    expert_kernel<latent, width, true>
-        <<<dim3(width / 4, n * selected), 128, 0, stream>>>(l.w1, table, ids, input, intermediate);
-    expert_kernel<width, latent, false><<<dim3(latent / 4, n * selected), 128, 0, stream>>>(
-        l.w2, table, ids, intermediate, products);
+         const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
+         cudaStream_t stream) {
+    if (n * selected >= grouped_pairs) {
+        grouped_experts(l, table, ids, input, intermediate, products, workspace, n, stream);
+    } else {
+        narrow_experts(l, table, ids, input, intermediate, products, n, stream);
+    }
     combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void delta(const Layer& l, Delta d, B* conv, float* state, int n, cudaStream_t stream) {
-    conv_kernel<3072><<<12, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
-    conv_kernel<9216><<<36, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * 3072, n);
-    conv_kernel<4608><<<18, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (3072 + 9216), n);
-    delta_kernel<<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n);
+void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
+           cudaStream_t stream) {
+    if (n >= span_tokens) {
+        delta_spans(l, d, conv, state, workspace, n, stream);
+    } else {
+        if (trail.p && n > 1) {
+            int offset      = 0;
+            const auto keep = [&](const B* x, int dim) {
+                history_kernel<<<dim3((dim + 1023) / 1024, 3, n - 1), 256, 0, stream>>>(
+                    x, conv + offset,
+                    reinterpret_cast<B*>(trail.p + state_values * sizeof(float)) + offset,
+                    std::int64_t(trail.stride / sizeof(B)), dim);
+                offset += 3 * dim;
+            };
+            keep(d.q, 3072);
+            keep(d.k, 9216);
+            keep(d.v, 4608);
+        }
+        conv_kernel<3072><<<12, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
+        conv_kernel<9216><<<36, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * 3072, n);
+        conv_kernel<4608><<<18, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (3072 + 9216), n);
+        delta_kernel<<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
+    }
     gate_kernel<<<n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -534,17 +453,13 @@ void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
-void attend(Attention a, B* cache, const int* position, int limit, int n, cudaStream_t stream) {
+void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
+            cudaStream_t stream) {
     store_kernel<<<dim3(n, a.idx_q ? 9 : 5), 128, 0, stream>>>(a, cache, position, 0);
-    if (limit > index_top) {
-        for (int first = 0; first < n; first += index_tile) {
-            int rows = std::min(n - first, index_tile);
-            index_kernel<<<dim3(std::min(512, (limit + 7) / 8), rows), 256, 0, stream>>>(
-                a, cache, position, first, limit);
-            select_kernel<<<rows, 256, 0, stream>>>(a, position, first, limit);
-        }
+    if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
+    if (!attend_tiles(a, cache, position, parts, n, stream)) {
+        attention_kernel<<<n * 16, 256, 0, stream>>>(a, cache, position);
     }
-    attention_kernel<<<n * 16, 256, 0, stream>>>(a, cache, position);
     CUDA_CHECK(cudaGetLastError());
 }
 
