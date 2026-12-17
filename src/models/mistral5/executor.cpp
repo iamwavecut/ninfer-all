@@ -4,6 +4,7 @@
 #include "models/weight_read_ahead.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/pinned_memory.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "models/inkling2/vision_kernels.h"
@@ -83,9 +84,28 @@ struct Executor::Impl {
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
     std::unique_ptr<models::WeightReadAhead> ahead;
-    bool reads_ahead = false;  // the call that runs
+    bool reads_ahead = false; // the call that runs
+
+    // The side stream of fork_experts().
+    struct Side {
+        cudaStream_t stream = nullptr;
+
+        ~Side() {
+            if (stream) { (void)cudaStreamDestroy(stream); }
+        }
+    } side;
+
+    struct Mark {
+        cudaEvent_t event = nullptr;
+
+        Mark() { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+
+        ~Mark() { (void)cudaEventDestroy(event); }
+    } forked, joined;
+
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
+    std::unique_ptr<PinnedHostBuffer> drafted; // the drafts and then their log-probabilities
     DeviceBuffer pixels, vision_scores, vision_prob;
     static constexpr int tile = 64;
     std::unique_ptr<WorkspaceArena> head_space;
@@ -180,10 +200,14 @@ struct Executor::Impl {
             draft_state          = DeviceBuffer(hidden * sizeof(B));
             auto bytes           = ops::argmax_logprobs_workspace_bytes(vocab, 1);
             head_space           = std::make_unique<WorkspaceArena>(bytes);
+            drafted = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
+        if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
+            CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
+        }
         span_tokens = plan_span();
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, span_tokens * span_row);
@@ -511,36 +535,62 @@ struct Executor::Impl {
         }
     }
 
-    void feed_forward(const Layer& l, B* x, B* y, B* routed, B* down, B* tmp, int n) {
+    void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         int dim = l.kind == '-' ? 12288 : width;
         linear(l.up, x, tmp, dim, hidden, n);
         kernels::activate(tmp, n * dim, stream);
         linear(l.down, tmp, y, hidden, dim, n);
-        if (l.bank >= 0) {
-            const auto table  = delivery ? delivery->tables(l.bank) : nullptr;
-            const auto* share = static_cast<const float*>(weights.p);
-            B* products       = tmp + n * selected * width;
-            if (delivery && narrow(n)) {
-                // The experts at hand run while the others arrive or the CPU computes them.
-                const auto stage = [&](const int* ids) {
-                    kernels::narrow_experts(l, table, ids, down, tmp, products, n, stream);
-                };
-                stage(call.cached_ids);
-                delivery->await(stream);
-                stage(call.missing_ids);
-                if (call.cpu) {
-                    kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
-                                       call.cpu, n, stream);
-                }
-                kernels::combine(l, products, share, x, n, stream);
-            } else {
-                if (delivery) { delivery->await(stream); }
-                kernels::moe(l, table, static_cast<int*>(indices.p), share, down, tmp, products, x,
-                             routing.p, n, stream);
-            }
-            linear(l.expand, x, routed, hidden, latent, n);
-        }
     }
+
+    // The routed experts after route(): `sum` takes their latent sum.
+    void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
+        const auto table  = delivery ? delivery->tables(l.bank) : nullptr;
+        const auto* share = static_cast<const float*>(weights.p);
+        B* products       = tmp + n * selected * width;
+        if (delivery && narrow(n)) {
+            // The experts at hand run while the others arrive or the CPU computes them.
+            const auto stage = [&](const int* ids) {
+                kernels::narrow_experts(l, table, ids, down, tmp, products, n, stream);
+            };
+            stage(call.cached_ids);
+            delivery->await(stream);
+            stage(call.missing_ids);
+            if (call.cpu) {
+                kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
+                                   call.cpu, n, stream);
+            }
+            kernels::combine(l, products, share, sum, n, stream);
+        } else {
+            if (delivery) { delivery->await(stream); }
+            kernels::moe(l, table, static_cast<int*>(indices.p), share, down, tmp, products, sum,
+                         routing.p, n, stream);
+        }
+        linear(l.expand, sum, routed, hidden, latent, n);
+    }
+
+    // The routed branch of a narrow call, from its input `routed`: on the side stream, beside the
+    // layer's mixer and shared MLP, until join(). Both read the layer's input and neither reads the
+    // other. Its buffers lie at the end of `scratch`, past what the others take of a narrow call.
+    void fork_experts(const Layer& l, B* routed, int n) {
+        B* end  = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
+        B* tmp  = end - n * selected * (width + latent);
+        B* sum  = tmp - n * latent;
+        B* down = sum - n * latent;
+        CUDA_CHECK(cudaEventRecord(forked.event, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+        std::swap(stream, side.stream);
+        route(l, routed, down, n);
+        routed_experts(l, down, sum, routed, tmp, n);
+        std::swap(stream, side.stream);
+    }
+
+    void join_experts() {
+        CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+    }
+
+    // Their projections must not take cuBLAS, whose handle runs on one stream.
+    bool forks(int n) const { return side.stream && n <= kernels::projection_tokens; }
 
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.
@@ -590,11 +640,21 @@ struct Executor::Impl {
                              d.norm_e, d.norm_h, tmp, 1, stream);
         linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
         kernels::residual_norm(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
-        route(l, routed, down, 1);
+        const bool forked = forks(1);
+        if (forked) {
+            fork_experts(l, routed, 1);
+        } else {
+            route(l, routed, down, 1);
+        }
         kernels::residual_norm(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
         mixer(l, Parts(&part, 1), x, y, tmp, 1, at, limit);
         kernels::residual_norm(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
-        feed_forward(l, x, y, routed, down, tmp, 1);
+        feed_forward(l, x, y, tmp, 1);
+        if (forked) {
+            join_experts();
+        } else {
+            routed_experts(l, down, x, routed, tmp, 1);
+        }
         kernels::residual_norm(sum, y, routed, d.norm, nullptr, state, 1, stream);
         linear(model.head, state, logits.p, vocab, hidden, 1);
         Tensor head(logits.p, DType::BF16, {vocab, 1});
@@ -619,12 +679,17 @@ struct Executor::Impl {
                 draft_step(seq, j, at[j] + 1);
             }
         }
+        // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
+        // the expert service, whose copies the graphs wait for, could then create no event.
+        auto* token = static_cast<int*>(drafted->data());
+        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
         CUDA_CHECK(
-            cudaMemcpyAsync(result, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(confidence, draft_probs.p, sizeof(float) * steps,
+            cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
                                    cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        for (int j = 0; j < steps; ++j) { confidence[j] = std::exp(confidence[j]); }
+        std::copy_n(token, steps, result);
+        std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
     }
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
@@ -645,7 +710,10 @@ struct Executor::Impl {
         if (image && model.mtp) {
             kernels::save_embeddings(residual, static_cast<B*>(image_input.p), n, stream);
         }
-        reads_ahead      = ahead && n <= ahead->columns();
+        const bool forked = forks(n);
+        // Beside the forked experts a verification's kernels leave the memory nothing to read ahead
+        // with: two drafts on an RTX PRO 6000 ran 202 tok/s with it and 206 without.
+        reads_ahead      = ahead && n <= (forked ? 1 : ahead->columns());
         const auto layer = [&](const Layer& l, float* residual, const int* at, int n, int limit) {
             if (l.kind == 'M') {
                 read_ahead({{l.q, 3072}, {l.k, 9216}, {l.v, 4608}, {l.gate, 1536}});
@@ -656,7 +724,11 @@ struct Executor::Impl {
                 // Both readers see the same pre-mixer residual. Overlap the expert
                 // transfer with the mixer and the shared MLP.
                 kernels::read(residual, l.shortcut, l.pre_norm, routed, n, stream);
-                route(l, routed, down, n);
+                if (forked) {
+                    fork_experts(l, routed, n);
+                } else {
+                    route(l, routed, down, n);
+                }
             }
             if (l.kind != '-') {
                 kernels::read(residual, l.mixer.read, l.mixer.norm, x, n, stream);
@@ -665,7 +737,14 @@ struct Executor::Impl {
                 if (l.bank < 0) { return; }
             }
             kernels::read(residual, l.ffn.read, l.ffn.norm, x, n, stream);
-            feed_forward(l, x, y, routed, down, tmp, n);
+            feed_forward(l, x, y, tmp, n);
+            if (l.bank >= 0) {
+                if (forked) {
+                    join_experts();
+                } else {
+                    routed_experts(l, down, x, routed, tmp, n);
+                }
+            }
             kernels::write(residual, l.ffn, y, l.bank >= 0 ? routed : nullptr, n, stream);
         };
         for (const Layer& l : model.layers) {

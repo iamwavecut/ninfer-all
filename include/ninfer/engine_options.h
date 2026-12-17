@@ -800,8 +800,8 @@ struct EngineOptions {
     // Q6G64 token embedding: the narrower-model option where Q4 costs measurable perplexity
     // (the 35B-A3B's 2048-wide table). Mutually exclusive with embedding_q4.
     bool embedding_q6                      = false;
-    // Qwen3.5 family: keep the token embedding in mapped host RAM (`--embedding-residency
-    // host`). Output is unchanged (the same gather reads the same stored bytes); excludes
+    // Qwen3.5, Flash-Next's family and Mistral 5 Nano: keep the token embedding in mapped host RAM
+    // (`--embedding-residency host`). Output is unchanged (the same gather reads the same stored bytes); excludes
     // embedding_q4/q6, which only shrink the device copy. Auto resolves at startup, and
     // options() reports the result; the other families resolve it to Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;

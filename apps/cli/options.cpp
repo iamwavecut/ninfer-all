@@ -236,8 +236,9 @@ std::string usage_text(const char* argv0) {
            std::string(ninfer::product::kSteeringHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
            "                                host memory, or in artifact files\n"
-           "  --embedding-residency device|host  token embedding on GPU (default) or in\n"
-           "                                mapped pinned host memory, read in place\n"
+           "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
+           "                                pinned host memory, read in place (default auto:\n"
+           "                                host beside Mistral 5 Nano's host or disk experts)\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
@@ -572,12 +573,14 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             }
         } else if (arg == "--embedding-residency") {
             const std::string residency = value(arg);
-            if (residency == "device") {
+            if (residency == "auto") {
+                options.embedding_residency = ninfer::EmbeddingResidency::Auto;
+            } else if (residency == "device") {
                 options.embedding_residency = ninfer::EmbeddingResidency::Device;
             } else if (residency == "host") {
                 options.embedding_residency = ninfer::EmbeddingResidency::Host;
             } else {
-                throw std::invalid_argument("--embedding-residency must be device or host");
+                throw std::invalid_argument("--embedding-residency must be auto, device or host");
             }
         } else if (arg == "--expert-cache-mib") {
             const std::string mib = value(arg);

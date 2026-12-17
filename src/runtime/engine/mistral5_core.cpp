@@ -74,8 +74,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      mtp, options.enable_vision, device, &options.startup_observer);
+    auto model =
+        load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes, mtp,
+             options.enable_vision, options.embedding_residency == EmbeddingResidency::Host, device,
+             &options.startup_observer);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {

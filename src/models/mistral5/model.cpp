@@ -15,7 +15,7 @@ bool is_mistral5(const artifact::Reader& reader) {
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool vision, DeviceContext& device,
+                            bool mtp, bool vision, bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
@@ -79,7 +79,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         }
         return ref;
     };
-    bind(out.embedding, "tok_embeddings/weight", {vocab, hidden});
+    const auto table =
+        bind(out.embedding, "tok_embeddings/weight", {vocab, hidden}, QType::BF16,
+             host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     bind(out.head, "output/weight", {vocab, hidden});
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
@@ -212,6 +214,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
                                         nullptr, {.files_after_bytes = host_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
+    if (host_embedding) {
+        out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
+    }
     out.banks = std::move(stored).resolve(reader, out.backing);
     if (!banks.empty()) {
         for (const auto& file : reader.directory().files) {

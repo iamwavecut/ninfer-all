@@ -25,8 +25,10 @@ starts the API server. Choose the expert placement for your machine.
 - `--expert-residency device` keeps all text weights on the GPU. They take about 53.9 GiB
   before the context, workspace, image encoder and drafter.
 
-With host or disk placement, the device holds about 9.3 GiB of fixed text weights, banks for
-one or two layers' experts, and a cache sized from free memory. The GPU copies and runs part of the
+With host or disk placement, the device holds about 7.8 GiB of fixed text weights, banks for
+one or two layers' experts, and a cache sized from free memory. The 1.5 GiB token embedding then
+stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
+on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
 copy, bit for bit as the GPU would. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Tensor
@@ -64,28 +66,36 @@ Causal scoring accepts text.
 Drafting is optional. The MTP block pairs a token embedding with the preceding hidden state,
 has its own sparse attention cache, and shares the target embedding and output matrices.
 Use one to three drafts; [two were fastest](#measurements) on both measured cards. The engine
-verifies them with the target. A verification keeps the recurrent state after every token, so a round that rejects drafts continues from the last accepted
-one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
+verifies them with the target. A verification keeps the recurrent state after every token, so a
+round that rejects drafts continues from the last accepted one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
 `--ngram-draft-tokens` for this drafter.
 
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length, 128 new tokens and
-a 40,960-token context, on the published MXFP4 file. The CLI summary gives both rates.
+a 40,960-token context, on the published MXFP4 file. The CLI summary gives both rates. The time to
+the first token is the prompt's.
 
-| Card | Experts | Prompt tokens | Prompt tok/s | Decode tok/s |
-|---|---|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 2,082 | 8,780 | 167.7 |
-| | GPU | 32,398 | 10,800 | 159.8 |
-| | RAM, 16 GiB GPU cache | 2,082 | 2,160 | 133.0 |
-| RTX 3090, 320 W, PCIe 4.0 x16 | RAM, automatic GPU cache | 2,082 | 1,000 | 60.9 |
-| | RAM, automatic GPU cache | 32,398 | 2,440 | 61.5 |
+| Card | Experts | Prompt tokens | Prompt tok/s | First token | Decode tok/s | Two MTP drafts, tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 512 | 5,120 | 0.10 s | 182.4 | 240.7 |
+| | GPU | 32,768 | 10,800 | 3.0 s | 168.5 | 212.1 |
+| | RAM, 16 GiB GPU cache | 512 | 678 | 0.76 s | 134.7 | — |
+| | RAM, 16 GiB GPU cache | 32,768 | 7,710 | 4.2 s | 123.9 | — |
+| RTX 5090, 575 W, PCIe 4.0 | RAM | 512 | 351 | 1.5 s | 118.9 | 138.6 |
+| | RAM | 32,768 | 5,160 | 6.4 s | 107.1 | 122.3 |
+| RTX 4090, 450 W | RAM | 512 | 384 | 1.3 s | 77.6 | 80.0 |
+| | RAM | 32,768 | 4,150 | 7.9 s | 75.6 | 84.9 |
+| | Disk | 512 | 186 | 2.8 s | 30.1 | — |
+| | Disk | 32,768 | 2,790 | 11.8 s | 28.8 | — |
+| RTX 3090, 320 W | RAM | 512 | 333 | 1.5 s | 65.9 | 78.6 |
+| | RAM | 32,768 | 2,470 | 13.3 s | 62.2 | 71.8 |
 
-MTP drafts after the 2,082-token prompt, with the experts as in the first row of each card:
+MTP drafts after a 2,082-token prompt, with the experts as in the first row of each card:
 
 | Card | No drafts | One | Two | Three |
 |---|---:|---:|---:|---:|
-| RTX PRO 6000, 256 new tokens | 167.8 | 198.3 | 204.1 | 187.4 |
+| RTX PRO 6000, 256 new tokens | 163.6 | 201.5 | 206.7 | 191.4 |
 | RTX 3090, 128 new tokens | 62.4 | 64.1 | 69.3 | 64.8 |
 
 `ninfer-serve` with `--max-concurrency 8` and different greedy requests of 200 tokens each, all
@@ -94,8 +104,9 @@ gets alone:
 
 | Card | Experts | 1 request | 2 | 4 | 8 |
 |---|---|---:|---:|---:|---:|
-| RTX PRO 6000 | GPU | 155.7 | 266.0 | 390.0 | 539.5 |
+| RTX PRO 6000 | GPU | 167.9 | 275.1 | 403.7 | 564.6 |
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
+| RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
 
 ## Prefix reuse
 
@@ -115,7 +126,9 @@ a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 
 in groups of 128, with the rounded values held in BF16. The checkpoint specifies up to
 1,048,576 positions. Each sequence reserves its configured capacity at startup.
 
-The routed branch reads the pre-mixer residual. It scores 512 experts with a sigmoid,
+The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
+result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
+two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
 Experts operate at width 768 with a 4096-wide squared ReLU. The shared MLP reads the
 post-mixer residual. The implementation uses BF16 projections with FP32 accumulation.

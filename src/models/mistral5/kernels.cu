@@ -28,14 +28,6 @@ __device__ float reduce(float x) {
     return x;
 }
 
-__global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
-    int t = blockIdx.x;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float x = get(embedding, ids[t] * hidden + i);
-        for (int s = 0; s < 3; ++s) { residual[(3 * t + s) * hidden + i] = x; }
-    }
-}
-
 // Four values a load; 256 threads take the 3072 of a token in three turns.
 constexpr int kTurns = hidden / 4 / 256;
 
@@ -43,6 +35,22 @@ __device__ __forceinline__ float4 quad(const B* x, int i) {
     const uint2 bits = reinterpret_cast<const uint2*>(x)[i];
     const float2 a = pair_of(bits.x), b = pair_of(bits.y);
     return {a.x, a.y, b.x, b.y};
+}
+
+// Both readers of the token embedding load a row before they use any of it, since the table may be
+// in host memory (Residency::Mapped).
+__global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
+    const int t  = blockIdx.x;
+    const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
+    float4 x[kTurns];
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) { x[j] = quad(row, j * 256 + threadIdx.x); }
+    auto* out = reinterpret_cast<float4*>(residual + std::int64_t(t) * 3 * hidden) + threadIdx.x;
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+#pragma unroll
+        for (int j = 0; j < kTurns; ++j) { out[(s * kTurns + j) * 256] = x[j]; }
+    }
 }
 
 __global__ void read_kernel(const float* streams, Weight logit, Weight norm, B* x) {
@@ -323,19 +331,26 @@ __global__ void attention_kernel(Attention a, const B* cache, const int* positio
 __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
                             Weight norm_e, Weight norm_h, B* paired) {
     int t         = blockIdx.x;
-    const B* emb  = static_cast<const B*>(embedding) + (ids ? ids[t] : t) * hidden;
+    const B* emb  = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
     const B* prev = t ? current + (t - 1) * hidden : prior;
     const B* x    = blockIdx.y ? prev : emb;
-    Weight norm   = blockIdx.y ? norm_h : norm_e;
-    float sq      = 0;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float z = get(x, i);
-        sq += z * z;
+    const B* norm = static_cast<const B*>(blockIdx.y ? norm_h : norm_e);
+    float4 z[kTurns];
+    float sq = 0;
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) { z[j] = quad(x, j * 256 + threadIdx.x); }
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        sq += z[j].x * z[j].x + z[j].y * z[j].y + z[j].z * z[j].z + z[j].w * z[j].w;
     }
-    float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
-    B* y      = paired + (2 * t + blockIdx.y) * hidden;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        y[i] = __float2bfloat16_rn(get(x, i) * inv * get(norm, i));
+    const float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
+    auto* y         = reinterpret_cast<uint2*>(paired + (2 * t + blockIdx.y) * hidden);
+#pragma unroll
+    for (int j = 0; j < kTurns; ++j) {
+        const int i    = j * 256 + threadIdx.x;
+        const float4 w = quad(norm, i);
+        y[i]           = {pack(z[j].x * inv * w.x, z[j].y * inv * w.y),
+                          pack(z[j].z * inv * w.z, z[j].w * inv * w.w)};
     }
 }
 
