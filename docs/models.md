@@ -144,7 +144,7 @@ MTP block and Vision tower, and without `--loop-adapter` it runs as before
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
-| [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) | 59.38 | MXFP4 routed experts, BF16 and FP32, Q4_0 draft head | ✓ | MTP | [One GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), optional host or disk experts, Tekken v15 |
+| [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) | 57.79 | MXFP4 routed experts, BF16 in 12 bits and FP32, Q4_0 draft head | ✓ | MTP | [One GPU](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), optional host or disk experts, Tekken v15 |
 
 ## Flint
 

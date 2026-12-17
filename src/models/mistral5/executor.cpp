@@ -74,6 +74,16 @@ struct Executor::Impl {
     Blas blas;
     std::vector<Sequence> sequences;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
+    // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
+    // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
+    // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
+    DeviceBuffer words;
+    std::vector<std::pair<Weight, std::int64_t>> decoded;
+    std::int64_t decoded_end = 0;
+    bool keeps_decoded       = false;
+    // A wide call multiplies the head a band of rows at a time, either form, so that a 12-bit head
+    // gives the products of the BF16 one.
+    static constexpr int kHeadRows = 8192;
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
     DeviceBuffer router, weights, branch, routing;
     int index_rows = 0;
@@ -111,9 +121,10 @@ struct Executor::Impl {
     DeviceBuffer pixels, vision_scores, vision_prob;
     static constexpr int tile = 64;
     std::unique_ptr<WorkspaceArena> head_space;
-    // A prompt step (prompt_step()): one chunk, or with host or disk experts a span of up to
-    // kSpanChunks of them that run layer by layer, so a layer's missing experts cross the bus once
-    // for the span. Every chunk computes the bits it would alone.
+    // A prompt step (prompt_step()): one chunk, or a span of up to kSpanChunks of them that run
+    // layer by layer: with host or disk experts, so that a layer's missing experts cross the bus
+    // once for the span, and with device experts beside 12-bit matrices, decoded once for it
+    // (coded_span()). Every chunk computes the bits it would alone.
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
     // A verification keeps the state after each of its tokens, so that a round that rejects drafts
@@ -217,6 +228,11 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
         span_tokens = plan_span();
+        if (m.coded) {
+            const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
+            const std::int64_t span = span_tokens > n ? layer_values() : 0;
+            reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
+        }
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, span_tokens * span_row);
         if (!m.banks.empty()) {
@@ -249,7 +265,7 @@ struct Executor::Impl {
     }
 
     struct Rows {
-        Weight weights;
+        const Matrix& weights;
         int rows, cols = hidden;
     };
 
@@ -257,7 +273,7 @@ struct Executor::Impl {
         if (!reads_ahead) { return; }
         models::WeightSpans spans;
         for (const Rows& m : matrices) {
-            spans.add(m.weights, std::int64_t(m.rows) * m.cols * std::int64_t(sizeof(B)));
+            spans.add(m.weights.data, kernels::matrix_bytes(m.weights, m.rows, m.cols));
         }
         ahead->launch(spans, stream);
     }
@@ -269,7 +285,8 @@ struct Executor::Impl {
     // span's other chunks must save in copies, beside a fixed one in half the memory left.
     std::uint32_t plan_span() const {
         const std::uint32_t chunk = options.prefill_chunk;
-        if (model.banks.empty() || chunk < 64) { return chunk; }
+        if (chunk < 64) { return chunk; }
+        if (model.banks.empty()) { return coded_span(); }
         std::uint64_t slot = 0;
         for (const auto& blob : model.banks.front().delivery.experts.front()) {
             slot += (blob.bytes + blob.zero_tail + 255) / 256 * 256;
@@ -295,21 +312,90 @@ struct Executor::Impl {
         return chunk;
     }
 
-    void linear(Weight w, const B* x, void* out, int rows, int cols, int n, bool fp32 = false) {
+    // The most values of one layer's coded matrices.
+    std::int64_t layer_values() const {
+        std::int64_t most = 0;
+        for (const Layer& l : model.layers) {
+            std::int64_t sum = 0;
+            for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
+                                    &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
+                                    &l.expand}) {
+                sum += w->coded ? w->values : 0;
+            }
+            most = std::max(most, sum);
+        }
+        return most;
+    }
+
+    // With device experts, coded matrices take spans of up to kSpanChunks chunks layer by layer,
+    // so that a long prompt decodes each matrix once a span and not once a chunk; the span's
+    // residual rows and a layer's words take at most half the free memory.
+    std::uint32_t coded_span() const {
+        const std::uint32_t chunk = options.prefill_chunk;
+        if (!model.coded) { return chunk; }
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t words = std::uint64_t(layer_values()) * sizeof(B);
+        for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
+            const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
+            if (tokens <= chunk) { continue; }
+            const std::uint64_t extra = std::uint64_t(tokens - chunk) * span_row + words;
+            if (2 * (extra + ExpertDeliveryOptions{}.keep_free_bytes) <= free) { return tokens; }
+        }
+        return chunk;
+    }
+
+    // The BF16 words of coded rows first .. first + rows - 1 of `w` for a wide call.
+    const B* words_of(const Matrix& w, int first, int rows, int cols) {
+        auto* base = static_cast<B*>(words.p);
+        if (!keeps_decoded) {
+            kernels::decode(w, first, rows, cols, base, stream);
+            return base;
+        }
+        for (const auto& [data, at] : decoded) {
+            if (data == w.data) { return base + at; }
+        }
+        const std::int64_t values = std::int64_t(rows) * cols;
+        if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words.bytes)) {
+            decoded.clear();
+            decoded_end = 0;
+        }
+        kernels::decode(w, first, rows, cols, base + decoded_end, stream);
+        decoded.emplace_back(w.data, decoded_end);
+        decoded_end += values;
+        return base + decoded.back().second;
+    }
+
+    void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
+                bool fp32 = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
             return;
         }
+        const int band = &w == &model.head ? kHeadRows : rows;
+        for (int first = 0; first < rows; first += band) {
+            const int count = std::min(band, rows - first);
+            Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
+            if (w.coded) { weights = words_of(w, first, count, cols); }
+            wide_linear(weights, x,
+                        static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
+                        rows, count, cols, n, fp32);
+        }
+    }
+
+    // Token t's `rows` products start at value t * stride of `out`.
+    void wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
+                     bool fp32) {
         if (!tensor_cores) {
-            kernels::linear_fp32(w, x, out, rows, cols, n, fp32,
+            kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
             return;
         }
         const float alpha = 1.f, beta = 0.f;
         check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
                                 CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,
-                                fp32 ? CUDA_R_32F : CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F,
+                                fp32 ? CUDA_R_32F : CUDA_R_16BF, stride, CUBLAS_COMPUTE_32F,
                                 CUBLAS_GEMM_DEFAULT));
     }
 
@@ -451,7 +537,7 @@ struct Executor::Impl {
         };
         std::array<kernels::Projection, kernels::projection_parts> matrices;
         int count    = 0;
-        auto project = [&](Weight w, int dim) {
+        auto project = [&](const Matrix& w, int dim) {
             B* out = tmp;
             tmp += (dim * n + 15) / 16 * 16; // the kernels load 16 bytes at once
             matrices[count++] = {w, out, dim, false};
@@ -762,13 +848,17 @@ struct Executor::Impl {
             }
             kernels::write(residual, l.ffn, y, l.bank >= 0 ? routed : nullptr, n, stream);
         };
+        keeps_decoded = model.coded && n > chunk;
         for (const Layer& l : model.layers) {
+            decoded.clear();
+            decoded_end = 0;
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row);
                 layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                       limit - n + row + m);
             }
         }
+        keeps_decoded = false;
         for (int row = 0; row < n; row += chunk) {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;

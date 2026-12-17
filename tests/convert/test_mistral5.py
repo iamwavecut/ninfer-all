@@ -5,7 +5,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tools.convert.mistral5 import draft_head, expert_bank, pack_mxfp4
+from tools.convert.coded_bf16 import decode
+from tools.artifact.formats import BF16_C12_G256
+from tools.convert.mistral5 import configure, draft_head, expert_bank, pack_mxfp4
+from tools.convert.model import Model, Parameter
+from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
 from tools.convert.sources.safetensors import SafetensorsSource
 
@@ -65,3 +69,30 @@ def test_invalid_blocks():
         pack_mxfp4(codes, np.zeros((2, 2), dtype=np.uint8))
     with pytest.raises(ValueError, match="reserved"):
         pack_mxfp4(codes, np.full((2, 3), 255, dtype=np.uint8))
+
+
+def test_matrices_in_12_bits():
+    rng = np.random.default_rng(3)
+    def matrix(shape):
+        return torch.from_numpy(rng.normal(0, .02, shape).astype(np.float32)).to(torch.bfloat16)
+    wide = matrix((4, 512))
+    wide[1, :9] = 0  # nine values below a block's range: no 12-bit form
+    parameters = {"text/output/weight": matrix((6, 768)),
+                  "mtp/layers/0/attention/wq/weight": matrix((3, 256)),
+                  "text/layers/3/shared_experts/w2/weight": wide,
+                  "text/layers/3/gate/weight": matrix((5, 256)),
+                  "text/layers/3/routed_expert_down_proj/weight": matrix((2, 256)),
+                  "text/tok_embeddings/weight": matrix((6, 256))}
+    model = Model({"text": {"config": {}, "resources": {}}})
+    for name, values in parameters.items():
+        model.add(Parameter(name, tuple(values.shape), array_source(values, name)))
+    recipe = Recipe(model)
+    configure(model, recipe)
+    coded = {name for name, (selection,) in recipe.selections.items()
+             if selection.format == BF16_C12_G256.name}
+    assert coded == {"text/output/weight", "mtp/layers/0/attention/wq/weight"}
+    for name in coded:
+        (selection,) = recipe.selections[name]
+        rows = selection.source.read_encoded(1, 3).codes.numpy()
+        words = parameters[name].view(torch.int16).numpy().view(np.uint16)[1:3]
+        np.testing.assert_array_equal(decode(rows, BF16_C12_G256), words)

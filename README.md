@@ -27,6 +27,7 @@ if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [qual
 
 ## What's New
 
+- **2026-12-18** · [12-bit Mistral 5 Nano matrices](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution).
 - **2026-12-17** · [Mistral 5 Nano Preview](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) in MXFP4, [Version 4 artifacts](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#write-and-repack-v4), [Swift Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#swift-qwen4-35b-a3b) in IQ3_XXS and IQ4_XS, [smaller Qwen4 index keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys), faster [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), faster [disk experts](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read), faster [model switches](https://iamwavecut.github.io/ninfer-all/docs/performance.html#weight-loading), faster [tokenizer loading and encoding](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#tokenization) for Gemma 4 and Qwen, and faster [Dexter INT8](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#int8-on-the-rtx-3060) on the RTX 3060 when the screen or cursor changes.
 - **2026-12-16** · [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/models.html#qwen4-35b-a3b) is available in NVIDIA’s NVFP4 and ISTA-DASLab’s GSQ-RCO Q3_K and Q4_K_S; the [KV cache](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) can take 2 bits a value.
 - **2026-12-15** · [Chat setup](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) suggests models that fit your GPU.
@@ -36,7 +37,6 @@ if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [qual
 - **2026-12-10** · The [download and launch scripts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) cover every published model.
 - **2026-12-08** · [Pascal GPUs](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61) can run NInfer-all with CUDA 12.
 - **2026-12-07** · Qwen4 now ships with the [updated MTP block](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts).
-- **2026-12-06** · [Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts) adds GSQ-RCO IQ2_S and IQ3_S downloads.
 - [Full changelog](./CHANGELOG)
 
 > [!IMPORTANT]

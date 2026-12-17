@@ -4,6 +4,7 @@
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
+#include "ops/coded_bf16.h"
 
 #include <algorithm>
 #include <cmath>
@@ -212,12 +213,46 @@ void recurrent(const std::vector<int>& chunks) {
     for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], 2e-5, "GDP state"); }
 }
 
-// A few tokens' projections: matrices of several heights in one launch.
-void projections(int n, int cols) {
+// A matrix's 12-bit form on the device. A few small values of each block lie below its base's range.
+struct Coded {
+    std::vector<std::uint16_t> words;
+    std::unique_ptr<DeviceBuffer> device;
+
+    explicit Coded(Array<B>& m) : words(m.host.size()) {
+        for (std::size_t i = 0; i < m.host.size(); i += 256) {
+            for (int j = 0, count = int(rng() % 5); j < count; ++j) {
+                m.host[i + rng() % 256] = B(j % 3 ? (j % 2 ? 1e-9f : -3e-12f) : 0.f);
+            }
+        }
+        m.upload();
+        std::memcpy(words.data(), m.host.data(), words.size() * 2);
+        const auto bytes = ninfer::test::encode_coded_bf16(words, 256);
+        device           = std::make_unique<DeviceBuffer>(bytes.size());
+        device->copy_from_host(bytes.data(), bytes.size());
+    }
+};
+
+// Rows of a coded matrix as the words a wide call's products read.
+void decoded(int rows, int cols) {
+    Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
+    m.random(.1f);
+    const Coded coded(m);
+    const int first = rows / 3;
+    k::decode({coded.device->p, true}, 0, first, cols, out.p(), nullptr);
+    k::decode({coded.device->p, true}, first, rows - first, cols,
+              out.p() + std::size_t(first) * cols, nullptr);
+    out.load();
+    expect(std::memcmp(out.host.data(), m.host.data(), m.device.bytes) == 0,
+           "decoded 12-bit rows differ from the BF16 words");
+}
+
+// A few tokens' projections: matrices of several heights in one launch, every second one in 12 bits.
+void projections(int n, int cols, bool codes) {
     const int rows[] = {40, 4, 512, 33};
     Array<B> x(std::size_t(n) * cols);
     x.random();
     std::vector<std::unique_ptr<Array<B>>> weights, outs;
+    std::vector<Coded> coded;
     Array<float> wide(std::size_t(n) * rows[2]);
     std::vector<k::Projection> list;
     for (int r : rows) {
@@ -225,8 +260,12 @@ void projections(int n, int cols) {
         outs.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
         weights.back()->random(.1f);
         const bool fp32 = list.size() == 2;
-        list.push_back(
-            {weights.back()->p(), fp32 ? static_cast<void*>(wide.p()) : outs.back()->p(), r, fp32});
+        Matrix matrix{weights.back()->p()};
+        if (codes && list.size() % 2 == 0) {
+            coded.emplace_back(*weights.back());
+            matrix = {coded.back().device->p, true};
+        }
+        list.push_back({matrix, fp32 ? static_cast<void*>(wide.p()) : outs.back()->p(), r, fp32});
     }
     k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
     wide.load();
@@ -313,8 +352,14 @@ void wide_products(int rows, int cols, int n, bool fp32) {
     DeviceBuffer space(k::product_space * sizeof(float));
     cublasHandle_t blas = nullptr;
     expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "no cuBLAS handle");
-    k::linear_fp32(w.p(), x.p(), fp32 ? static_cast<void*>(z.p()) : y.p(), rows, cols, n, fp32,
-                   static_cast<float*>(space.p), blas, nullptr);
+    // Two bands of rows, as the products of a matrix decoded a band at a time.
+    const int band = rows / 3;
+    for (int first : {0, band}) {
+        const int count = first ? rows - band : band;
+        void* out = fp32 ? static_cast<void*>(z.p() + first) : static_cast<void*>(y.p() + first);
+        k::linear_fp32(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n, fp32,
+                       static_cast<float*>(space.p), blas, nullptr);
+    }
     y.load();
     z.load();
     cublasDestroy(blas);
@@ -614,7 +659,11 @@ int main() {
         wide();
         recurrent({3, 2});
         recurrent({130, 5, 97});
-        for (int n : {1, 2, 3, 7}) { projections(n, n == 3 ? 768 : 3072); }
+        for (int n : {1, 2, 3, 7}) {
+            for (bool codes : {false, true}) { projections(n, n == 3 ? 768 : 3072, codes); }
+        }
+        decoded(1001, 3072);
+        decoded(64, 12288);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);

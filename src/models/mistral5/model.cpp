@@ -3,6 +3,8 @@
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
+#include <algorithm>
+#include <type_traits>
 #include <utility>
 
 namespace ninfer::models::mistral5 {
@@ -68,17 +70,35 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     front.public_token_count = vocab;
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending;
     std::string component = "text/";
-    auto bind             = [&](Weight& slot, const std::string& name, artifact::Shape shape,
-                                QType type                = QType::BF16,
-                                artifact::Residency where = artifact::Residency::Device) {
-        auto ref = binder.parameter(component + name, std::move(shape), where, type);
+    // A Matrix takes BF16 words plain or in 12 bits each, a Weight the one format `type`.
+    auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
+                    QType type                = QType::BF16,
+                    artifact::Residency where = artifact::Residency::Device) {
+        constexpr bool matrix = std::is_same_v<std::remove_reference_t<decltype(slot)>, Matrix>;
+        auto ref = binder.parameter(component + name, shape, where,
+                                    matrix ? std::nullopt : std::optional(type));
         if (ref.binding.parts.size() != 1 || ref.binding.parts[0].begin != 0) {
             throw artifact::ArtifactError(name +
                                           " needs a contiguous weight at the start of its object");
         }
-        if (where == artifact::Residency::Device) {
-            pending.emplace_back(&slot, ref.binding.parts.front().object);
+        const auto object = ref.binding.parts.front().object;
+        Weight* data      = nullptr;
+        if constexpr (matrix) {
+            const QType stored = reader.geometry(object).format;
+            slot.coded         = stored == QType::BF16_C12_G256;
+            slot.values        = std::int64_t(shape[0]) * shape[1];
+            if (!slot.coded && stored != QType::BF16) {
+                throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+            }
+            out.coded |= slot.coded;
+            if (slot.coded && name != "output/weight") {
+                out.coded_values = std::max(out.coded_values, slot.values);
+            }
+            data = &slot.data;
+        } else {
+            data = &slot;
         }
+        if (where == artifact::Residency::Device) { pending.emplace_back(data, object); }
         return ref;
     };
     const auto table =

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from tools.artifact.formats import BF16_C12_G256
+
+from .coded_bf16 import coded_bf16_source, coded_format
 from .gguf_blocks import dequantize_mxfp4, dequantize_q4_0, quantize_q4_0
 from .methods import import_encoded
 from .model import Model, Parameter
@@ -181,7 +185,19 @@ def build_model(store: SafetensorsSource) -> Model:
     return model
 
 
+# The matrices that the engine reads in 12 bits a value where their blocks allow it: the head, the
+# mixers' projections, the shared experts and the MLPs. The router and the experts' latent
+# projections stay in BF16, which the engine reads faster.
+CODED = re.compile(r"(text|mtp)/(output/weight|linear/weight|layers/\d+/("
+                   r"attention/(wq|wk|wv|w_decay|w_beta|wo_gate|wo)/weight|"
+                   r"attention/indexer/(wq_b|wk|weights_proj)/weight|"
+                   r"shared_experts/w[12]/weight|ffn/ffn/w[12]/weight))")
+
+
 def configure(model, recipe):
     for name, parameter in model.parameters.items():
         if parameter.direct_format in ("gguf_mxfp4", "gguf_q4_0"):
             recipe.assign(name, method=import_encoded)
+        elif (CODED.fullmatch(name) and coded_format(parameter.shape[1]) == BF16_C12_G256 and
+              (source := coded_bf16_source(parameter.source))):
+            recipe.assign(name, format=BF16_C12_G256.name, method=import_encoded, source=source)
