@@ -30,7 +30,8 @@ one or two layers' experts, and a cache sized from free memory. The 1.5 GiB toke
 stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
 on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
-copy, bit for bit as the GPU would. `--expert-dma-share auto` (the default) splits them by measured
+copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
+[routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Tensor
 parallelism and pipeline stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
@@ -63,10 +64,14 @@ one token. Each row has an extra separator, with an image end token on the last 
 default upper bound is 3025 cells per image. The processor also applies the context limit.
 Causal scoring accepts text.
 
-Drafting is optional. The MTP block pairs a token embedding with the preceding hidden state,
-has its own sparse attention cache, and shares the target embedding and output matrices.
-Use one to three drafts; [two were fastest](#measurements) on both measured cards. The engine
-verifies them with the target. A verification keeps the recurrent state after every token, so a
+Without `--spec`, one request at a time with every expert on the GPU drafts two tokens a round with
+the MTP block; `--spec none` turns it off. RAM or disk experts and several requests run without
+drafts. The block pairs a token embedding with the preceding hidden state,
+has its own sparse attention cache, and shares the target embedding. It drafts through a Q4_0 copy
+of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head` takes the
+BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N` takes one
+to three drafts; [two were fastest](#measurements). The engine
+verifies them with the target's BF16 matrix. A verification keeps the recurrent state after every token, so a
 round that rejects drafts continues from the last accepted one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
 `--ngram-draft-tokens` for this drafter.
 
@@ -78,25 +83,22 @@ the first token is the prompt's.
 
 | Card | Experts | Prompt tokens | Prompt tok/s | First token | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 512 | 5,120 | 0.10 s | 182.4 | 240.7 |
-| | GPU | 32,768 | 10,800 | 3.0 s | 168.5 | 212.1 |
-| | RAM, 16 GiB GPU cache | 512 | 678 | 0.76 s | 134.7 | — |
-| | RAM, 16 GiB GPU cache | 32,768 | 7,710 | 4.2 s | 123.9 | — |
-| RTX 5090, 575 W, PCIe 4.0 | RAM | 512 | 351 | 1.5 s | 118.9 | 138.6 |
-| | RAM | 32,768 | 5,160 | 6.4 s | 107.1 | 122.3 |
-| RTX 4090, 450 W | RAM | 512 | 384 | 1.3 s | 77.6 | 80.0 |
-| | RAM | 32,768 | 4,150 | 7.9 s | 75.6 | 84.9 |
-| | Disk | 512 | 186 | 2.8 s | 30.1 | — |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 32,768 | 10,800 | 3.0 s | 168.5 | 240.0 |
+| | RAM, 16 GiB GPU cache | 32,768 | 8,410 | 3.9 s | 125.9 | — |
+| RTX 5090, 575 W, PCIe 4.0 | RAM | 32,768 | 6,040 | 5.4 s | 107.2 | 122.3 |
+| RTX 4090, 450 W | RAM | 32,768 | 4,150 | 7.9 s | 75.6 | 84.9 |
 | | Disk | 32,768 | 2,790 | 11.8 s | 28.8 | — |
-| RTX 3090, 320 W | RAM | 512 | 333 | 1.5 s | 65.9 | 78.6 |
-| | RAM | 32,768 | 2,470 | 13.3 s | 62.2 | 71.8 |
+| RTX 3090, 320 W | RAM | 32,768 | 2,470 | 13.3 s | 62.2 | 71.8 |
 
-MTP drafts after a 2,082-token prompt, with the experts as in the first row of each card:
+The PRO 6000 drafted through the artifact's Q4_0 head, the other cards through the BF16 output matrix.
+Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
-| Card | No drafts | One | Two | Three |
-|---|---:|---:|---:|---:|
-| RTX PRO 6000, 256 new tokens | 163.6 | 201.5 | 206.7 | 191.4 |
-| RTX 3090, 128 new tokens | 62.4 | 64.1 | 69.3 | 64.8 |
+| Draft head | Prompt tokens | No drafts | One | Two | Three |
+|---|---:|---:|---:|---:|---:|
+| Q4_0 | 2,082 | 163.6 | 218.9 | 236.7 | 222.0 |
+| BF16, `--full-draft-head` | 2,082 | 163.6 | 201.5 | 206.7 | 191.3 |
+| Q4_0 | 32,768 | — | 209.6 | 239.9 | 232.8 |
+| BF16, `--full-draft-head` | 32,768 | — | 195.3 | 211.2 | 197.7 |
 
 `ninfer-serve` with `--max-concurrency 8` and different greedy requests of 200 tokens each, all
 started together. The rate is the sum over the requests; every answer equals the one its request
@@ -158,6 +160,7 @@ python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
   --out NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
 ```
 
-The recipe joins the experts of each projection into a bank. Each 32-value block keeps
+The recipe adds the draft head, the output matrix as ggml Q4_0 blocks.
+It joins the experts of each projection into a bank. Each 32-value block keeps
 its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. Other
 weights retain their BF16 or FP32 representation. One file supplies all components.

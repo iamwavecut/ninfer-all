@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/weight.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
 #include "models/qwen3_5/model.h"
@@ -8,6 +9,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,6 +37,9 @@ struct Model {
     struct Drafter {
         Layer layer;
         Weight norm_e{}, norm_h{}, linear{}, norm{};
+        // The artifact's draft head (proposal/head, every vocabulary row); without it the drafts
+        // take the target's head.
+        std::optional<ninfer::Weight> head;
     };
 
     std::optional<Drafter> mtp;
@@ -54,7 +59,7 @@ struct Model {
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool vision, bool host_embedding, DeviceContext& device,
-                            const StartupObserver* observer);
+                            bool mtp, bool draft_head, bool vision, bool host_embedding,
+                            DeviceContext& device, const StartupObserver* observer);
 
 } // namespace ninfer::models::mistral5

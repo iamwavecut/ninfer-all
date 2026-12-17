@@ -347,6 +347,17 @@ EngineOptions with_family_speculation(EngineOptions options) {
         }
         return options;
     }
+    if (runtime::is_mistral5_artifact(options.artifact_path)) {
+        // Mistral 5 Nano drafts with its MTP block while it serves one request at a time from the
+        // GPU. Experts off the device run without drafts: what a verification copies of them can
+        // cost more than its tokens save.
+        if (options.max_concurrency == 1 && options.expert_residency == ExpertResidency::Device &&
+            artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
+            speculative.backend      = SpeculativeBackend::Mtp;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticNanoDraftTokens;
+        }
+        return options;
+    }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
     const artifact::Reader reader(options.artifact_path);
