@@ -63,8 +63,8 @@ Causal scoring accepts text.
 
 Drafting is optional. The MTP block pairs a token embedding with the preceding hidden state,
 has its own sparse attention cache, and shares the target embedding and output matrices.
-Use one to three drafts; [two were fastest](#measurements) on both measured cards. The engine verifies them with the target. A verification keeps the
-recurrent state after every token, so a round that rejects drafts continues from the last accepted
+Use one to three drafts; [two were fastest](#measurements) on both measured cards. The engine
+verifies them with the target. A verification keeps the recurrent state after every token, so a round that rejects drafts continues from the last accepted
 one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
 `--ngram-draft-tokens` for this drafter.
 
@@ -85,8 +85,17 @@ MTP drafts after the 2,082-token prompt, with the experts as in the first row of
 
 | Card | No drafts | One | Two | Three |
 |---|---:|---:|---:|---:|
-| RTX PRO 6000, 256 new tokens | 167.7 | 192.2 | 198.3 | 182.7 |
+| RTX PRO 6000, 256 new tokens | 167.8 | 198.3 | 204.1 | 187.4 |
 | RTX 3090, 128 new tokens | 62.4 | 64.1 | 69.3 | 64.8 |
+
+`ninfer-serve` with `--max-concurrency 8` and different greedy requests of 200 tokens each, all
+started together. The rate is the sum over the requests; every answer equals the one its request
+gets alone:
+
+| Card | Experts | 1 request | 2 | 4 | 8 |
+|---|---|---:|---:|---:|---:|
+| RTX PRO 6000 | GPU | 155.7 | 266.0 | 390.0 | 539.5 |
+| | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 
 ## Prefix reuse
 
@@ -118,7 +127,9 @@ attention. Pascal, Volta and Turing use FP32 kernels for these steps.
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
-the cache while the mixer runs.
+the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
+eight tokens at a time: the fixed weights are read once for all of them, and each request's
+recurrence and attention advance its own state.
 [Mistral's vLLM implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/main/vllm/models/mistral/mistral_large5/nvidia)
 can quantize selected projections and activations to MXFP8. Output tokens can differ.
 

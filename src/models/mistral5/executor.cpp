@@ -76,7 +76,10 @@ struct Executor::Impl {
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
-    DecodeGraphExecutable graph;
+    // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
+    // and each of its draft steps.
+    static constexpr std::uint32_t kGraphTokens = 4;
+    std::vector<DecodeGraphExecutable> graphs, draft_graphs;
     // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
     std::unique_ptr<models::WeightReadAhead> ahead;
@@ -96,7 +99,15 @@ struct Executor::Impl {
     // the call (`replays`), and the kept tokens run again.
     std::size_t trail_rows = 0;
     bool replays           = false;
-    kernels::Trail trail; // of the verification that runs
+
+    // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
+    struct Part {
+        Sequence* sequence;
+        int first, n;
+        kernels::Trail trail;
+    };
+
+    using Parts = std::span<const Part>;
 
     std::size_t recurrent_bytes() const {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
@@ -393,9 +404,18 @@ struct Executor::Impl {
         return injected;
     }
 
-    // `at`: the device cell with the rows' first position; `limit`: the context after them.
-    void mixer(const Layer& l, Sequence& seq, const B* x, B* y, B* tmp, int n, const int* at,
+    // `at`: the device cell with the rows' first position, one a part; `limit`: the longest context
+    // after them.
+    void mixer(const Layer& l, Parts parts, const B* x, B* y, B* tmp, int n, const int* at,
                int limit) {
+        // Each sequence's rows advance its own state. One sequence's are the call's n, which may be
+        // a chunk of its part.
+        const auto each = [&](auto&& advance) {
+            if (parts.size() == 1) { return advance(parts.front(), 0, n, at); }
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                advance(parts[i], parts[i].first, parts[i].n, at + i);
+            }
+        };
         std::array<kernels::Projection, kernels::projection_parts> matrices;
         int count    = 0;
         auto project = [&](Weight w, int dim) {
@@ -417,12 +437,19 @@ struct Executor::Impl {
                              tmp};
             run_projections();
             read_ahead({{l.out, hidden, 1536}, {l.up, width}, {l.down, hidden, width}});
-            auto* state = reinterpret_cast<float*>(static_cast<std::byte*>(seq.recurrence.p) +
-                                                   l.state * state_stride);
-            auto* conv  = reinterpret_cast<B*>(state + kernels::state_values);
-            kernels::Trail kept;
-            if (trail.p) { kept = {trail.p + l.state * state_stride, trail.stride}; }
-            kernels::delta(l, d, conv, state, d.out + n * heads * value, n, kept, stream);
+            each([&](const Part& part, int row, int m, const int*) {
+                auto* state = reinterpret_cast<float*>(
+                    static_cast<std::byte*>(part.sequence->recurrence.p) + l.state * state_stride);
+                auto* conv = reinterpret_cast<B*>(state + kernels::state_values);
+                kernels::Trail kept;
+                if (part.trail.p) {
+                    kept = {part.trail.p + l.state * state_stride, part.trail.stride};
+                }
+                const kernels::Delta rows{
+                    d.q + row * 3072,   d.k + row * 9216,    d.v + row * 4608,  d.beta + row * 72,
+                    d.decay + row * 24, d.gate + row * 1536, d.out + row * 1536};
+                kernels::delta(l, rows, conv, state, d.out + n * heads * value, m, kept, stream);
+            });
             linear(l.out, d.out, y, hidden, 1536, n);
             return;
         }
@@ -449,13 +476,19 @@ struct Executor::Impl {
         a.out    = tmp;
         a.scores = static_cast<unsigned*>(scores.p);
         a.top    = static_cast<int*>(top.p);
-        auto* kv = static_cast<B*>(seq.kv.p) +
-                   std::size_t(l.state) * options.max_context * kernels::cache_width;
         tmp += 4096 * n;
         // The partial results of a few tokens; a wide call leaves none.
-        auto* parts =
+        auto* results =
             reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(tmp) + 15) / 16 * 16);
-        kernels::attend(a, kv, at, limit, index_rows, parts, n, stream);
+        each([&](const Part& part, int row, int m, const int* at) {
+            kernels::Attention rows = a;
+            rows.q += row * 4096, rows.k += row * 256, rows.v += row * 256, rows.out += row * 4096;
+            if (indexed) { rows.idx_k += row * 128; }
+            if (selects) { rows.idx_weight += row * 4, rows.idx_q += row * 512; }
+            auto* kv = static_cast<B*>(part.sequence->kv.p) +
+                       std::size_t(l.state) * options.max_context * kernels::cache_width;
+            kernels::attend(rows, kv, at, limit, index_rows, results, m, stream);
+        });
         linear(l.out, a.out, y, hidden, 4096, n);
     }
 
@@ -539,50 +572,64 @@ struct Executor::Impl {
         kernels::draft_cache(a, kv, at, n, stream);
     }
 
-    void propose(Sequence& seq, int anchor, int steps, int* result, float* confidence) {
-        const auto& d = *model.mtp;
-        const auto& l = d.layer;
-        B* x          = static_cast<B*>(scratch.p);
-        B* y          = x + hidden;
-        B* routed     = y + hidden;
-        B* sum        = routed + hidden;
-        B* down       = sum + hidden;
-        B* tmp        = down + latent;
-        auto* ids     = static_cast<int*>(draft_ids.p);
-        auto* probs   = static_cast<float*>(draft_probs.p);
-        auto* state   = static_cast<B*>(draft_state.p);
+    // Draft step j of `seq`, whose position is in cell j; `limit` is the context after it.
+    void draft_step(Sequence& seq, int j, int limit) {
+        const auto& d   = *model.mtp;
+        const auto& l   = d.layer;
+        B* x            = static_cast<B*>(scratch.p);
+        B* y            = x + hidden;
+        B* routed       = y + hidden;
+        B* sum          = routed + hidden;
+        B* down         = sum + hidden;
+        B* tmp          = down + latent;
+        const int* at   = static_cast<int*>(position.p) + j;
+        auto* ids       = static_cast<int*>(draft_ids.p);
+        auto* state     = static_cast<B*>(draft_state.p);
+        const Part part = {&seq, 0, 1, {}};
+        kernels::draft_input(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
+                             d.norm_e, d.norm_h, tmp, 1, stream);
+        linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
+        kernels::residual_norm(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
+        route(l, routed, down, 1);
+        kernels::residual_norm(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
+        mixer(l, Parts(&part, 1), x, y, tmp, 1, at, limit);
+        kernels::residual_norm(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
+        feed_forward(l, x, y, routed, down, tmp, 1);
+        kernels::residual_norm(sum, y, routed, d.norm, nullptr, state, 1, stream);
+        linear(model.head, state, logits.p, vocab, hidden, 1);
+        Tensor head(logits.p, DType::BF16, {vocab, 1});
+        Tensor token(ids + j + 1, DType::I32, {1}),
+            logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
+        auto scope = head_space->scope();
+        ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+    }
+
+    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
+        auto& seq = sequences.at(slot);
+        std::array<int, kSpanChunks> at{};
+        for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
+        auto* ids = static_cast<int*>(draft_ids.p);
         CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(
+            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
-            int at = int(seq.position) - 1 + j;
-            CUDA_CHECK(
-                cudaMemcpyAsync(position.p, &at, sizeof(int), cudaMemcpyHostToDevice, stream));
-            kernels::draft_input(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
-                                 d.norm_e, d.norm_h, tmp, 1, stream);
-            linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
-            kernels::residual_norm(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
-            route(l, routed, down, 1);
-            kernels::residual_norm(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
-            mixer(l, seq, x, y, tmp, 1, static_cast<int*>(position.p), at + 1);
-            kernels::residual_norm(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
-            feed_forward(l, x, y, routed, down, tmp, 1);
-            kernels::residual_norm(sum, y, routed, d.norm, nullptr, state, 1, stream);
-            linear(model.head, state, logits.p, vocab, hidden, 1);
-            Tensor head(logits.p, DType::BF16, {vocab, 1});
-            Tensor token(ids + j + 1, DType::I32, {1}), logprob(probs + j, DType::FP32, {1});
-            auto scope = head_space->scope();
-            ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+            if (slot == 0 && std::size_t(j) < draft_graphs.size()) {
+                draft_graphs[j].launch(stream);
+            } else {
+                draft_step(seq, j, at[j] + 1);
+            }
         }
         CUDA_CHECK(
             cudaMemcpyAsync(result, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(confidence, probs, sizeof(float) * steps, cudaMemcpyDeviceToHost,
-                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(confidence, draft_probs.p, sizeof(float) * steps,
+                                   cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (int j = 0; j < steps; ++j) { confidence[j] = std::exp(confidence[j]); }
     }
 
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
-    void run(Sequence& seq, int n, int limit, int rows, int first) {
+    void run(Parts parts, int n, int limit, int rows, int first) {
         const int chunk = std::min(n, int(options.prefill_chunk));
         auto* residual  = static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
@@ -593,7 +640,8 @@ struct Executor::Impl {
         B* down         = routed + chunk * hidden;
         B* tmp          = down + chunk * latent;
         kernels::embed(ids, model.embedding, residual, n, stream);
-        const bool image = model.vision && n == chunk && inject(seq, n, residual);
+        const bool image = model.vision && parts.size() == 1 && n == chunk &&
+                           inject(*parts.front().sequence, n, residual);
         if (image && model.mtp) {
             kernels::save_embeddings(residual, static_cast<B*>(image_input.p), n, stream);
         }
@@ -612,7 +660,7 @@ struct Executor::Impl {
             }
             if (l.kind != '-') {
                 kernels::read(residual, l.mixer.read, l.mixer.norm, x, n, stream);
-                mixer(l, seq, x, y, tmp, n, at, limit);
+                mixer(l, parts, x, y, tmp, n, at, limit);
                 kernels::write(residual, l.mixer, y, nullptr, n, stream);
                 if (l.bank < 0) { return; }
             }
@@ -634,13 +682,18 @@ struct Executor::Impl {
             kernels::read(residual + std::int64_t(row + m - outputs) * 3 * hidden, model.readout,
                           model.norm, x, outputs, stream);
             if (model.mtp) {
-                if (trail.p && n > 1) {
-                    CUDA_CHECK(cudaMemcpy2DAsync(trail.p + model.recurrent * state_stride,
-                                                 trail.stride, x, hidden * sizeof(B),
-                                                 hidden * sizeof(B), n - 1,
-                                                 cudaMemcpyDeviceToDevice, stream));
+                for (std::size_t i = 0; i < parts.size(); ++i) {
+                    const Part& part = parts[i];
+                    const int from = part.first, count = parts.size() == 1 ? m : part.n;
+                    if (part.trail.p && count > 1) {
+                        CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * state_stride,
+                                                     part.trail.stride, x + from * hidden,
+                                                     hidden * sizeof(B), hidden * sizeof(B),
+                                                     count - 1, cudaMemcpyDeviceToDevice, stream));
+                    }
+                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
+                                  x + from * hidden, tmp, count, image);
                 }
-                advance_draft(seq, ids + row, at + row / chunk, x, tmp, m, image);
             }
             if (kept) {
                 linear(model.head, x + (outputs - kept) * hidden,
@@ -661,7 +714,7 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
-            run(sequences.front(), n, from + n, 1, 0);
+            run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
         } else {
             CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
@@ -670,7 +723,15 @@ struct Executor::Impl {
         }
     }
 
-    void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
+    // The trail a verification of `slot` writes.
+    kernels::Trail trail(std::uint32_t slot) {
+        auto& s = sequences.at(slot);
+        if (replays) { return {}; }
+        return {static_cast<std::byte*>(s.trail.p), s.recurrence.bytes};
+    }
+
+    void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
+              bool verifies = false) {
         auto& seq = sequences.at(slot);
         if (input.size() > options.prefill_chunk && input.size() <= span_tokens &&
             seq.next_image < seq.items.size()) {
@@ -693,13 +754,60 @@ struct Executor::Impl {
         }
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
-        if (slot == 0 && input.size() == 1 && rows == 1 && !first && graph.ready() &&
-            seq.next_image == seq.items.size()) {
-            graph.launch(stream);
+        const int n = int(input.size());
+        if (slot == 0 && !first && rows == input.size() && input.size() <= graphs.size() &&
+            (n == 1 || verifies) && seq.next_image == seq.items.size()) {
+            graphs[n - 1].launch(stream);
         } else {
-            run(seq, int(input.size()), int(seq.position + input.size()), int(rows), int(first));
+            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
+                int(seq.position) + n, int(rows), int(first));
         }
         seq.position += std::uint32_t(input.size());
+    }
+
+    // A few tokens of each of several sequences, all with their logits, in calls of up to
+    // projection_tokens: the calls read the fixed weights once for their sequences.
+    void together(Indices slots, Tokens input, Indices widths, bool verifies) {
+        std::array<Part, kernels::projection_tokens> parts;
+        std::array<int, kernels::projection_tokens> at{};
+        static_assert(kernels::projection_tokens <= int(kSpanChunks));
+        for (std::size_t i = 0, row = 0; i < slots.size();) {
+            int n = 0, count = 0, limit = 0;
+            const std::size_t first = i;
+            for (; i < slots.size() && n + int(widths[i]) <= kernels::projection_tokens; ++i) {
+                auto& s = sequences.at(slots[i]);
+                if (s.next_image != s.items.size() ||
+                    widths[i] > options.max_context - s.position) {
+                    break;
+                }
+                at[count]      = int(s.position);
+                parts[count++] = {&s, n, int(widths[i]),
+                                  verifies ? trail(slots[i]) : kernels::Trail{}};
+                n += int(widths[i]);
+                limit = std::max(limit, int(s.position + widths[i]));
+            }
+            if (count < 2) { // the sequence alone, with its checks and graphs
+                i = first + 1;
+                step(slots[first], input.subspan(row, widths[first]), widths[first],
+                     std::uint32_t(row), verifies);
+                row += widths[first];
+                continue;
+            }
+            const Tokens ids = input.subspan(row, n);
+            if (row + n > kMaxLogitRows ||
+                std::any_of(ids.begin(), ids.end(), [](int id) { return id < 0 || id >= vocab; })) {
+                throw std::invalid_argument("Invalid Mistral 5 token or logit range");
+            }
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), ids.size_bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            run(Parts(parts).first(count), n, limit, n, int(row));
+            for (int j = 0; j < count; ++j) {
+                parts[j].sequence->position += std::uint32_t(parts[j].n);
+            }
+            row += std::size_t(n);
+        }
     }
 
     void copy(const DeviceBuffer& src, DeviceBuffer& dst) { copy(src, dst, src.bytes); }
@@ -777,11 +885,26 @@ void Executor::warm_up() {
     for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
     if (options().cuda_graphs) {
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));
-        DecodeGraphDefinition definition;
-        definition.capture(p.stream,
-                           [&] { p.run(p.sequences.front(), 1, options().max_context, 1, 0); });
-        p.graph.instantiate(definition);
-        p.graph.upload(p.stream);
+        const auto record = [&](auto&& body) {
+            DecodeGraphDefinition definition;
+            definition.capture(p.stream, body);
+            DecodeGraphExecutable out;
+            out.instantiate(definition);
+            out.upload(p.stream);
+            return out;
+        };
+        auto& seq                = p.sequences.front();
+        const int limit          = int(options().max_context);
+        const auto drafts        = std::max(options().lookup_tokens, options().mtp_tokens);
+        const std::uint32_t most = std::min(drafts + 1, Impl::kGraphTokens);
+        for (std::uint32_t n = 1; n <= most; ++n) {
+            const Impl::Part part{&seq, 0, int(n), n == 1 ? kernels::Trail{} : p.trail(0)};
+            p.graphs.push_back(
+                record([&] { p.run(Impl::Parts(&part, 1), int(n), limit, int(n), 0); }));
+        }
+        for (std::uint32_t j = 0; j < options().mtp_tokens; ++j) {
+            p.draft_graphs.push_back(record([&] { p.draft_step(seq, int(j), limit); }));
+        }
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));
     }
     if (p.delivery) { p.delivery->prime(options().profile ? &*options().profile : nullptr); }
@@ -855,9 +978,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
 }
 
 void Executor::decode(Indices slots, Tokens input) {
-    for (std::uint32_t i = 0; i < slots.size(); ++i) {
-        impl_->step(slots[i], input.subspan(i, 1), 1, i);
-    }
+    impl_->together(slots, input, std::vector<std::uint32_t>(slots.size(), 1), false);
 }
 
 Tensor Executor::logits(std::uint32_t rows) const {
@@ -870,26 +991,21 @@ Tensor Executor::logits(std::uint32_t rows) const {
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        impl_->propose(impl_->sequences.at(slots[i]), anchors[i], int(steps),
-                       drafts.data() + i * steps, confidence.data() + i * steps);
+        impl_->propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
+                       confidence.data() + i * steps);
     }
 }
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
     std::uint32_t first = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        auto& s   = impl_->sequences.at(slots[i]);
-        auto part = input.subspan(first, widths[i]);
+        auto& s         = impl_->sequences.at(slots[i]);
+        const auto part = input.subspan(first, widths[i]);
         s.proposed.assign(part.begin(), part.end());
-        if (impl_->replays) {
-            impl_->copy(s.recurrence, s.trail, s.recurrence.bytes);
-        } else {
-            impl_->trail = {static_cast<std::byte*>(s.trail.p), s.recurrence.bytes};
-        }
-        impl_->step(slots[i], part, widths[i], first);
-        impl_->trail = {};
+        if (impl_->replays) { impl_->copy(s.recurrence, s.trail, s.recurrence.bytes); }
         first += widths[i];
     }
+    impl_->together(slots, input, widths, true);
 }
 
 void Executor::commit(Indices slots, Indices kept) {
