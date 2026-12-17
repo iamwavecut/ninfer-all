@@ -638,7 +638,7 @@ std::uint32_t deepseek_part_budget(const ChatPart& part, const DeepSeekMediaOpti
 }
 
 // An Inkling 2 image's cell budget: the bound, a quarter of it at low detail.
-std::uint32_t inkling_part_budget(const ChatPart& part, const InklingMediaOptions& k) {
+std::uint32_t grid_part_budget(const ChatPart& part, const ImageGridOptions& k) {
     return part.media.image_detail == ImageDetail::Low ? std::max(k.max_tokens / 4, 1U)
                                                        : k.max_tokens;
 }
@@ -648,8 +648,8 @@ int ceil_div(int a, int b) { return (a + b - 1) / b; }
 // The prompt positions of one media run: Gemma's pooled tokens, DeepSeek's span, Inkling's cells,
 // Qwen's merged tokens.
 std::size_t media_run_tokens(const VisionItem& item, const ProcessorOptions& options) {
-    if (options.inkling) {
-        const int m = options.inkling->merge;
+    if (options.image_grid) {
+        const int m = options.image_grid->merge;
         return static_cast<std::size_t>(item.grid.h / m) * (item.grid.w / m);
     }
     if (options.deepseek) {
@@ -662,18 +662,18 @@ std::size_t media_run_tokens(const VisionItem& item, const ProcessorOptions& opt
 }
 
 MediaPads media_pads(const ProcessorOptions& options) {
-    return options.inkling    ? kInklingMediaPads
+    return options.image_grid ? (options.image_grid->pixtral ? kMistralMediaPads : kInklingMediaPads)
            : options.deepseek ? kDeepSeekMediaPads
            : options.gemma    ? kGemmaMediaPads
                               : kQwenMediaPads;
 }
 
 void refuse_image_only_video(std::span<ChatPart* const> parts, const ProcessorOptions& options) {
-    if (!options.deepseek && !options.inkling) { return; }
+    if (!options.deepseek && !options.image_grid) { return; }
     for (const ChatPart* part : parts) {
         if (part->kind != ChatPartKind::Image) {
             throw ProcessorError(ProcessorErrorKind::InvalidMedia,
-                                 options.inkling ? "Inkling 2 reads images, not video"
+                                 options.image_grid ? "This model accepts images only"
                                                  : "DeepSeek-V4.1 reads images, not video");
         }
     }
@@ -682,10 +682,44 @@ void refuse_image_only_video(std::span<ChatPart* const> parts, const ProcessorOp
 // Inkling 2's patches of `rgb` [height][width][3] under `plan` into `destination`: resized first
 // when the plan says so, then per patch of the row-major grid its channel, row and column values,
 // those past the image the padding.
-void write_inkling_patches(std::span<const std::uint8_t> rgb, int width, int height,
-                           const InklingImagePlan& plan, const InklingMediaOptions& k,
+void write_grid_patches(std::span<const std::uint8_t> rgb, int width, int height,
+                           const ImageGridPlan& plan, const ImageGridOptions& k,
                            std::uint16_t* destination, const PreparationControl* control) {
     std::vector<std::uint8_t> resized;
+    if (k.pixtral) {
+        // OpenCV INTER_CUBIC on float RGB in mistral-common, replicated border.
+        constexpr float mean[] = {.48145466f,.45782750f,.40821073f};
+        constexpr float stddev[] = {.26862954f,.26130258f,.27577711f};
+        const auto cubic=[](float d) {
+            d=std::abs(d);
+            return d <= 1.f ? (1.25f*d-2.25f)*d*d+1.f
+                           : ((-.75f*d+3.75f)*d-6.f)*d+3.f;
+        };
+        for (int y=0;y<plan.height;++y) {
+            if (control && !(y % k.patch)) { check_preparation_control(*control); }
+            float fy=float((y+.5)*height/plan.height-.5);
+            int iy=int(std::floor(fy));
+            for (int x=0;x<plan.width;++x) {
+                float fx=float((x+.5)*width/plan.width-.5);
+                int ix=int(std::floor(fx));
+                float rgbf[3]={};
+                for (int dy=-1; dy<=2; ++dy) {
+                    int sy=std::clamp(iy+dy,0,height-1);
+                    for (int dx=-1; dx<=2; ++dx) {
+                        int sx=std::clamp(ix+dx,0,width-1);
+                        float weight=cubic(fy-(iy+dy))*cubic(fx-(ix+dx));
+                        for (int c=0;c<3;++c) { rgbf[c]+=rgb[(sy*width+sx)*3+c]*weight; }
+                    }
+                }
+                int patch=y/k.patch*plan.grid_w+x/k.patch;
+                for (int c=0;c<3;++c) {
+                    int pos=((patch*3+c)*k.patch+y%k.patch)*k.patch+x%k.patch;
+                    destination[pos]=to_bf16((rgbf[c]/255.f-mean[c])/stddev[c]);
+                }
+            }
+        }
+        return;
+    }
     if (plan.width != width || plan.height != height) {
         resized = pil_bicubic_resize(rgb, width, height, plan.width, plan.height);
         rgb     = resized;
@@ -711,13 +745,13 @@ void write_inkling_patches(std::span<const std::uint8_t> rgb, int width, int hei
     }
 }
 
-Prepared prepare_inkling_image(std::span<const std::uint8_t> bytes, std::uint32_t budget,
+Prepared prepare_grid_image(std::span<const std::uint8_t> bytes, std::uint32_t budget,
                                const ProcessorOptions& options, const media::decode::Policy& policy,
                                MediaPreprocessCache& cache, ConcurrentMediaBudget& request_budget,
                                const PreparationControl& control) {
-    const InklingMediaOptions& k     = *options.inkling;
+    const ImageGridOptions& k     = *options.image_grid;
     const media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const InklingImagePlan plan      = inkling_image_plan(image.width, image.height, k, budget);
+    const ImageGridPlan plan      = image_grid_plan(image.width, image.height, k, budget);
     Prepared out;
     out.item.modality = Modality::Image;
     out.item.grid     = {1, plan.grid_h, plan.grid_w};
@@ -729,17 +763,17 @@ Prepared prepare_inkling_image(std::span<const std::uint8_t> bytes, std::uint32_
     const std::size_t elements =
         static_cast<std::size_t>(plan.grid_h) * plan.grid_w * 3 * k.patch * k.patch;
     out.payload = cache.allocate_payload(elements, control);
-    write_inkling_patches(image.rgb, image.width, image.height, plan, k,
+    write_grid_patches(image.rgb, image.width, image.height, plan, k,
                           out.payload->mutable_span().data(), &control);
     return out;
 }
 
-VisionItem inspect_inkling_item(const ChatPart& part, const ProcessorOptions& options,
+VisionItem inspect_grid_item(const ChatPart& part, const ProcessorOptions& options,
                                 const media::decode::Policy& policy) {
-    const InklingMediaOptions& k         = *options.inkling;
+    const ImageGridOptions& k         = *options.image_grid;
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    const InklingImagePlan plan =
-        inkling_image_plan(image.width, image.height, k, inkling_part_budget(part, k));
+    const ImageGridPlan plan =
+        image_grid_plan(image.width, image.height, k, grid_part_budget(part, k));
     VisionItem item;
     item.modality = Modality::Image;
     item.grid     = {1, plan.grid_h, plan.grid_w};
@@ -1011,10 +1045,10 @@ ProcessorOptions part_options(const ChatPart& part, const ProcessorOptions& opti
 // whose Vision tokens differ from the same bytes seen at full detail.
 Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
                          const ProcessorOptions& options) {
-    if (options.inkling) {
+    if (options.image_grid) {
         // Inkling 2's cells depend on the budget the part is seen at.
-        std::string keyed = "ninfer inkling budget " +
-                            std::to_string(inkling_part_budget(part, *options.inkling)) + "\n";
+        std::string keyed = (options.image_grid->pixtral ? "ninfer pixtral budget " : "ninfer inkling budget ") +
+                            std::to_string(grid_part_budget(part, *options.image_grid)) + "\n";
         keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
         return sha256(std::string_view(keyed));
     }
@@ -1061,11 +1095,11 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         return;
     }
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    if (options.inkling) {
-        const InklingMediaOptions& k = *options.inkling;
-        const InklingImagePlan plan  = inkling_image_plan(
+    if (options.image_grid) {
+        const ImageGridOptions& k = *options.image_grid;
+        const ImageGridPlan plan  = image_grid_plan(
             image.width, image.height, k, std::numeric_limits<std::uint32_t>::max());
-        if (plan.cells(k.merge) > inkling_part_budget(part, k)) {
+        if (plan.cells(k.merge) > grid_part_budget(part, k)) {
             throw ProcessorError(ProcessorErrorKind::InvalidMedia,
                                  "image exceeds its Vision budget and oversized_image is set to "
                                  "'error'");
@@ -1251,7 +1285,14 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
             throw std::logic_error("rendered media placeholder metadata does not match its text");
         }
         expanded.append(source, source_cursor, placeholder.bytes.begin - source_cursor);
-        if (options.inkling) {
+        if (options.image_grid && options.image_grid->pixtral) {
+            const int rows = item.grid.h / options.image_grid->merge;
+            for (int r = 0; r < rows; ++r) {
+                append_media_token_run(expanded, pads.image, item.grid.w / options.image_grid->merge,
+                                       Modality::Image, index, r, rendered.media_token_runs);
+                expanded.append(r+1 == rows ? "[IMG_END]" : "[IMG_BREAK]");
+            }
+        } else if (options.image_grid) {
             append_media_token_run(expanded, kInklingMediaPads.image,
                                    media_run_tokens(item, options), Modality::Image, index, 0,
                                    rendered.media_token_runs);
@@ -1305,7 +1346,7 @@ void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorO
         options.gemma ? std::uint64_t(options.gemma->pooling) * options.gemma->pooling
                       : std::uint64_t(kMerge * kMerge);
     stats.raw_patches += patches;
-    stats.vision_tokens += options.deepseek || options.inkling ? media_run_tokens(item, options)
+    stats.vision_tokens += options.deepseek || options.image_grid ? media_run_tokens(item, options)
                                                                : patches / per_token;
     stats.attention_pairs += checked_mul(static_cast<std::uint64_t>(item.grid.t),
                                          checked_mul(spatial, spatial, "vision attention pairs"),
@@ -1327,7 +1368,7 @@ void enforce_media_item_resource_limits(const PreprocessStats& stats, bool segme
 }
 
 std::size_t prepared_patch_features(const ProcessorOptions& options) {
-    return options.inkling    ? std::size_t(3) * options.inkling->patch * options.inkling->patch
+    return options.image_grid    ? std::size_t(3) * options.image_grid->patch * options.image_grid->patch
            : options.deepseek ? std::size_t(3) * options.deepseek->patch * options.deepseek->patch
            : options.gemma    ? std::size_t(3) * options.gemma->patch * options.gemma->patch
                               : std::size_t(kPatchFeatures);
@@ -1337,7 +1378,7 @@ std::size_t prepared_patch_features(const ProcessorOptions& options) {
 // of its resize bound, each video at its clip or item limit, together at most max_patch_bytes.
 std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const ProcessorOptions& options) {
     const std::uint64_t per_token =
-        options.inkling    ? std::uint64_t(options.inkling->merge) * options.inkling->merge
+        options.image_grid    ? std::uint64_t(options.image_grid->merge) * options.image_grid->merge
         : options.deepseek ? std::uint64_t(options.deepseek->merge) * options.deepseek->merge
         : options.gemma    ? std::uint64_t(options.gemma->pooling) * options.gemma->pooling
                            : std::uint64_t(kMerge * kMerge);
@@ -1354,7 +1395,7 @@ std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const Processo
         }
         if (part->kind == ChatPartKind::Image) {
             patches =
-                options.inkling ? inkling_part_budget(*part, *options.inkling) * per_token
+                options.image_grid ? grid_part_budget(*part, *options.image_grid) * per_token
                 : options.deepseek
                     ? deepseek_part_budget(*part, *options.deepseek) * per_token
                 : options.gemma
@@ -1467,6 +1508,7 @@ void assign_positions(ProcessedInput& output,
 void assign_gemma_positions(ProcessedInput& output,
                             std::span<const EncodedChat::MediaTokenRun> media_runs,
                             const ProcessorOptions& options) {
+    const bool pixtral = options.image_grid && options.image_grid->pixtral;
     const std::size_t length = output.input_ids.size();
     output.positions.assign(length * 3, 0);
     output.token_types.assign(length, 0);
@@ -1490,12 +1532,12 @@ void assign_gemma_positions(ProcessedInput& output,
         if (item.modality != run.modality || run.frame_index != next_frame[run.item_index]) {
             throw std::logic_error("encoded media token run identity is inconsistent");
         }
-        const std::size_t expected_frames = item.modality == Modality::Image ? 1 : item.grid.t;
+        const std::size_t expected_frames = pixtral ? item.grid.h / options.image_grid->merge : item.modality == Modality::Image ? 1 : item.grid.t;
         if (run.frame_index >= expected_frames) {
             throw std::logic_error("encoded media token run exceeds its temporal grid");
         }
         ++next_frame[run.item_index];
-        const std::size_t expected = media_run_tokens(item, options);
+        const std::size_t expected = pixtral ? item.grid.w / options.image_grid->merge : media_run_tokens(item, options);
         if (run.tokens.count != expected) {
             throw std::invalid_argument("vision placeholder run does not match media grid");
         }
@@ -1508,7 +1550,7 @@ void assign_gemma_positions(ProcessedInput& output,
     }
     for (std::size_t index = 0; index < output.vision_items.size(); ++index) {
         const VisionItem& item     = output.vision_items[index];
-        const std::size_t expected = item.modality == Modality::Image ? 1 : item.grid.t;
+        const std::size_t expected = pixtral ? item.grid.h / options.image_grid->merge : item.modality == Modality::Image ? 1 : item.grid.t;
         if (next_frame[index] != expected || item.token_spans.size() != expected) {
             throw std::invalid_argument("media grid count does not match placeholder runs");
         }
@@ -1582,13 +1624,23 @@ DeepSeekImagePlan deepseek_image_plan(int width, int height, const DeepSeekMedia
     return plan;
 }
 
-InklingImagePlan inkling_image_plan(int width, int height, const InklingMediaOptions& options,
+ImageGridPlan image_grid_plan(int width, int height, const ImageGridOptions& options,
                                     std::uint32_t budget) {
     if (width <= 0 || height <= 0 || budget == 0) {
         throw ProcessorError(ProcessorErrorKind::InvalidMedia, "Inkling 2 image plan");
     }
     const int m = options.merge, align = options.patch * m;
-    InklingImagePlan plan{width, height, ceil_div(width, align) * m, ceil_div(height, align) * m};
+    if (options.pixtral) {
+        const double ratio = std::max(1.,std::max(width,height)/1540.);
+        int w = ceil_div(std::max(1,int(std::nearbyint(width/ratio))),align);
+        int h = ceil_div(std::max(1,int(std::nearbyint(height/ratio))),align);
+        while (std::uint32_t(w*h) > budget) {
+            if (h == 1 || (w > 1 && double(w)*height >= double(h)*width)) { --w; }
+            else { --h; }
+        }
+        return {align*w,align*h,m*w,m*h};
+    }
+    ImageGridPlan plan{width, height, ceil_div(width, align) * m, ceil_div(height, align) * m};
     if (plan.cells(m) <= budget) { return plan; }
     // llama.cpp's calc_size_preserved_ratio at this alignment and budget, in its FP32 arithmetic:
     // the sides rounded to whole cells, and past the budget each scaled down by the same factor to
@@ -1615,14 +1667,14 @@ InklingImagePlan inkling_image_plan(int width, int height, const InklingMediaOpt
 }
 
 std::vector<std::uint16_t> inkling_patches(std::span<const std::uint8_t> rgb, int width,
-                                           int height, const InklingImagePlan& plan,
-                                           const InklingMediaOptions& options) {
+                                           int height, const ImageGridPlan& plan,
+                                           const ImageGridOptions& options) {
     if (rgb.size() != std::size_t(width) * height * 3) {
         throw std::invalid_argument("inkling_patches: invalid sizes");
     }
     std::vector<std::uint16_t> out(std::size_t(plan.grid_h) * plan.grid_w * 3 * options.patch *
                                    options.patch);
-    write_inkling_patches(rgb, width, height, plan, options, out.data(), nullptr);
+    write_grid_patches(rgb, width, height, plan, options, out.data(), nullptr);
     return out;
 }
 
@@ -1812,8 +1864,8 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
         throw std::invalid_argument("processor budgets must be positive");
     }
     if (!media_cache_) { throw std::invalid_argument("processor media cache must not be null"); }
-    if (options_.inkling) {
-        (void)media_token_id(tokenizer_, kInklingMediaPads.image);
+    if (options_.image_grid) {
+        (void)media_token_id(tokenizer_, media_pads(options_).image);
         return;
     }
     if (options_.deepseek) {
@@ -1857,7 +1909,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             check_preparation_control(control);
             const ProcessorOptions options = part_options(*part, options_);
             enforce_image_resize_policy(*part, options, policy);
-            VisionItem item = options_.inkling    ? inspect_inkling_item(*part, options_, policy)
+            VisionItem item = options_.image_grid    ? inspect_grid_item(*part, options_, policy)
                               : options_.deepseek ? inspect_deepseek_item(*part, options_, policy)
                               : options_.gemma  ? inspect_gemma_item(*part, options_, policy)
                               : part->kind == ChatPartKind::Image
@@ -1978,9 +2030,9 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                 [this, part, kind, digest, options = part_options(*part, options_), &policy,
                  &request_budget, &worker_control]() {
                     Prepared built;
-                    if (options.inkling) {
-                        built = prepare_inkling_image(
-                            part->media.bytes, inkling_part_budget(*part, *options.inkling),
+                    if (options.image_grid) {
+                        built = prepare_grid_image(
+                            part->media.bytes, grid_part_budget(*part, *options.image_grid),
                             options, policy, *media_cache_, request_budget, worker_control);
                     } else if (options.deepseek) {
                         built = prepare_deepseek_image(
@@ -2105,7 +2157,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     stats.media_preprocess_seconds      = media_preprocess_seconds;
     stats.media_preprocess_work_seconds = cache_stats.build_seconds;
     output.vision_items                 = std::move(items);
-    if (options_.gemma || options_.deepseek || options_.inkling) {
+    if (options_.gemma || options_.deepseek || options_.image_grid) {
         assign_gemma_positions(output, encoded.media_token_runs, options_);
     } else {
         assign_positions(output, encoded.media_token_runs);

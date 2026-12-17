@@ -1,0 +1,224 @@
+#include "models/mistral5/model.h"
+#include "models/qwen3_5/frontend/tokenizer.h"
+
+#include <utility>
+
+namespace ninfer::models::mistral5 {
+
+bool is_mistral5(const artifact::Reader& reader) {
+    const auto& parts = reader.directory().components;
+    const auto text   = parts.find("text");
+    return text != parts.end() && text->second.config.contains("architectures") &&
+           text->second.config.at("architectures") ==
+               nlohmann::json::array({"Mistral5ForCausalLM"});
+}
+
+std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
+                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            bool mtp, bool vision, DeviceContext& device,
+                            const StartupObserver* observer) {
+    const auto& c = reader.directory().component("text").config;
+    const auto& g = c.at("gdp");
+    const auto& m = c.at("moe");
+    const auto& d = c.at("dsa");
+    if (!is_mistral5(reader) || c.at("hybrid_layer_pattern") != pattern ||
+        c.at("n_layers") != sizeof(pattern) - 1 || c.at("dim") != hidden ||
+        c.at("vocab_size") != vocab || c.at("hidden_dim") != 12288 || c.at("n_heads") != 16 ||
+        c.at("head_dim") != 256 || c.at("n_kv_heads") != 1 || c.at("nope") != "nope" ||
+        c.at("norm_eps") != 1e-5 || c.at("ffn_type") != "squared_relu" ||
+        c.at("squared_relu_tanh_clamp_scale") != 16 || g.at("num_householder") != 3 ||
+        g.at("n_qk_heads") != heads || g.at("n_v_heads") != heads || g.at("qk_head_dim") != key ||
+        g.at("v_head_dim") != value || g.at("conv_kernel_size") != 4 ||
+        g.at("output_gate") != "mamba2" || g.at("decay").at("activation") != "softplus" ||
+        !g.at("decay").at("lower_bound").is_null() || d.at("topk") != index_top ||
+        d.at("head_dim") != 128 || d.at("n_heads") != 4 || d.at("rope_head_dim") != 0 ||
+        m.at("expert_latent_dim") != latent || m.at("expert_hidden_dim") != width ||
+        m.at("num_experts") != experts || m.at("num_experts_per_tok") != selected ||
+        m.at("routed_scale") != 3.16 || m.at("num_shared_experts") != 1 ||
+        m.at("router_bias_space") != "score" || m.at("renorm_strategy") != "NORMALIZED_SIGMOID" ||
+        !m.at("expert_latent_rms_norm").get<bool>() || !m.at("shortcut_moe_pos1").get<bool>() ||
+        c.at("residual").at("wide_residual").at("num_residuals") != 3 ||
+        c.at("residual").at("wide_residual").at("retention").at("max_forget") != 0.1) {
+        throw artifact::ArtifactError(
+            "Expected the Mistral 5 Nano GDP, DSA and shortcut MoE configuration");
+    }
+    auto model        = std::make_unique<Model>();
+    auto& out         = *model;
+    out.placement     = placement;
+    out.identity.name = reader.directory().metadata.value("name", std::string("Mistral 5 Nano"));
+    out.identity.artifact_id = reader.artifact_id();
+    artifact::Binder binder(reader);
+    const auto resource = [&](std::string_view role) {
+        const auto bytes = binder.host_object(binder.resource("text", role));
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    auto& front                  = out.frontend;
+    front.tokenizer_json         = resource("tokenizer.json");
+    front.tokenizer_config_json  = resource("tokenizer_config.json");
+    front.chat_template_jinja    = resource("chat_template.jinja");
+    front.generation_config_json = resource("generation_config.json");
+    front.tokenizer =
+        std::make_shared<const qwen3_5::frontend::Tokenizer>(qwen3_5::frontend::TokenizerResources{
+            front.tokenizer_json, front.tokenizer_config_json, front.generation_config_json});
+    if (front.tokenizer->vocab_size() != vocab || !front.tokenizer->has_exact_token_domain(vocab)) {
+        throw artifact::ArtifactError("Mistral 5 requires the full Tekken vocabulary");
+    }
+    front.public_token_count = vocab;
+    std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending;
+    std::string component = "text/";
+    auto bind             = [&](Weight& slot, const std::string& name, artifact::Shape shape,
+                                QType type                = QType::BF16,
+                                artifact::Residency where = artifact::Residency::Device) {
+        auto ref = binder.parameter(component + name, std::move(shape), where, type);
+        if (ref.binding.parts.size() != 1 || ref.binding.parts[0].begin != 0) {
+            throw artifact::ArtifactError(name +
+                                          " needs a contiguous weight at the start of its object");
+        }
+        if (where == artifact::Residency::Device) {
+            pending.emplace_back(&slot, ref.binding.parts.front().object);
+        }
+        return ref;
+    };
+    bind(out.embedding, "tok_embeddings/weight", {vocab, hidden});
+    bind(out.head, "output/weight", {vocab, hidden});
+    bind(out.norm, "norm/weight", {hidden});
+    bind(out.readout, "wide_residual_readout/read_logit", {3});
+    std::vector<ExpertBankReferences> banks;
+    out.layers.reserve(sizeof(pattern));
+    const int count = int(sizeof(pattern)) - 1;
+    for (int i = 0; i < count + int(mtp); ++i) {
+        const bool drafting = i == count;
+        if (drafting) {
+            const auto& config = reader.directory().component("mtp").config;
+            if (config.at("n_layers") != 1 || config.at("depth") != 3 ||
+                config.at("norm_strategy") != "megatron" || !config.at("is_moe").get<bool>() ||
+                config.at("nope") != "nope" || config.at("dsa").at("topk") != index_top ||
+                !config.at("shortcut_moe").get<bool>()) {
+                throw artifact::ArtifactError("Expected the Nano MTP block");
+            }
+            component = "mtp/";
+            auto& d   = out.mtp.emplace();
+            bind(d.norm_e, "norm_e/weight", {hidden});
+            bind(d.norm_h, "norm_h/weight", {hidden});
+            bind(d.norm, "norm/weight", {hidden});
+            bind(d.linear, "linear/weight", {hidden, hidden * 2});
+        }
+        if (pattern[i] == 'E') { continue; }
+        auto& l               = drafting ? out.mtp->layer : out.layers.emplace_back();
+        l.kind                = drafting ? '*' : pattern[i];
+        const std::string p   = "layers/" + std::to_string(drafting ? 0 : i) + "/";
+        const auto connection = [&](Connection& x, const std::string& name) {
+            const auto base = p + name + "_connection/";
+            if (!drafting) {
+                bind(x.read, base + "reader/read_logit", {3});
+                bind(x.write, base + "writer/write_logit", {3});
+                bind(x.retention, base + "writer/discount/retention_logit", {3});
+            }
+            bind(x.norm, p + name + "_norm/weight", {hidden});
+        };
+        if (l.kind == '-') {
+            connection(l.ffn, "ffn");
+            bind(l.up, p + "ffn/ffn/w1/weight", {12288, hidden});
+            bind(l.down, p + "ffn/ffn/w2/weight", {hidden, 12288});
+            continue;
+        }
+        connection(l.mixer, "attention");
+        const auto a = p + "attention/";
+        if (l.kind == 'M') {
+            l.state = out.recurrent++;
+            bind(l.q, a + "wq/weight", {3072, hidden});
+            bind(l.k, a + "wk/weight", {9216, hidden});
+            bind(l.v, a + "wv/weight", {4608, hidden});
+            bind(l.q_conv, a + "q_conv1d/weight", {3072, 4});
+            bind(l.k_conv, a + "k_conv1d/weight", {9216, 4});
+            bind(l.v_conv, a + "v_conv1d/weight", {4608, 4});
+            bind(l.decay, a + "w_decay/weight", {24, hidden});
+            bind(l.beta, a + "w_beta/weight", {72, hidden});
+            bind(l.gate, a + "wo_gate/weight", {1536, hidden});
+            bind(l.a_log, a + "decay/A_log", {24});
+            bind(l.dt, a + "decay/dt_bias", {24});
+            bind(l.o_norm, a + "o_norm/weight", {1536});
+            bind(l.out, a + "wo/weight", {hidden, 1536});
+        } else {
+            l.state = out.attention++;
+            bind(l.q, a + "wq/weight", {4096, hidden});
+            bind(l.k, a + "wk/weight", {256, hidden});
+            bind(l.v, a + "wv/weight", {256, hidden});
+            bind(l.out, a + "wo/weight", {hidden, 4096});
+            const auto j = a + "indexer/";
+            bind(l.idx_q, j + "wq_b/weight", {512, hidden});
+            bind(l.idx_k, j + "wk/weight", {128, hidden});
+            bind(l.idx_w, j + "weights_proj/weight", {4, hidden});
+            bind(l.idx_norm, j + "q_input_norm/weight", {hidden});
+            bind(l.idx_bias, j + "q_input_norm/bias", {hidden});
+            bind(l.idx_k_norm, j + "k_norm/weight", {128});
+            bind(l.idx_k_bias, j + "k_norm/bias", {128});
+        }
+        if (!drafting && pattern[i + 1] != 'E') { continue; }
+        l.bank = out.routed++;
+        connection(l.ffn, "ffn");
+        if (!drafting) { bind(l.shortcut, p + "shortcut_moe_reader/read_logit", {3}); }
+        bind(l.pre_norm, p + "shortcut_moe_pre_norm/weight", {hidden});
+        bind(l.router, p + "gate/weight", {experts, hidden});
+        bind(l.bias, p + "router_biases", {experts}, QType::FP32);
+        bind(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden});
+        bind(l.latent_norm, p + "routed_expert_norm/weight", {latent});
+        bind(l.expand, p + "routed_expert_up_proj/weight", {hidden, latent});
+        bind(l.up, p + "shared_experts/w1/weight", {width, hidden});
+        bind(l.down, p + "shared_experts/w2/weight", {hidden, width});
+        const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
+                           : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
+                                                                : artifact::Residency::Values;
+        auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4, where);
+        auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4, where);
+        if (where != artifact::Residency::Device) {
+            banks.push_back({std::move(w1), std::move(w2)});
+        }
+    }
+    if (vision) {
+        const auto& config = reader.directory().component("vision").config;
+        if (config.at("num_hidden_layers") != 30 || config.at("num_attention_heads") != 16 ||
+            config.at("patch_size") != 14 || config.at("spatial_merge_size") != 2 ||
+            config.at("hidden_size") != 2048 || config.at("max_image_size") != 1540 ||
+            config.at("image_token_id") != 10 || config.at("image_break_token_id") != 12 ||
+            config.at("image_end_token_id") != 13 || config.at("rope_theta") != 10000 ||
+            !config.at("projector_gelu_tanh_approximate").get<bool>()) {
+            throw artifact::ArtifactError("Expected the Mistral 5 Nano Pixtral encoder");
+        }
+        component = "vision/";
+        auto& v   = out.vision.emplace();
+        bind(v.patch, "vision_encoder/patch_conv/weight", {2048, 588});
+        bind(v.pre, "vision_encoder/ln_pre/weight", {2048});
+        bind(v.norm, "pre_mm_projector_norm/weight", {2048});
+        bind(v.merge, "patch_merger/merging_layer/weight", {2048, 8192});
+        bind(v.input, "vision_language_adapter/w_in/weight", {hidden, 2048});
+        bind(v.output, "vision_language_adapter/w_out/weight", {hidden, hidden});
+        int i = 0;
+        for (auto& b : v.blocks) {
+            const auto prefix = "vision_encoder/transformer/layers/" + std::to_string(i++) + "/";
+            bind(b.attention_norm, prefix + "attention_norm/weight", {2048});
+            bind(b.ffn_norm, prefix + "ffn_norm/weight", {2048});
+            bind(b.q, prefix + "attention/wq/weight", {2048, 2048});
+            bind(b.k, prefix + "attention/wk/weight", {2048, 2048});
+            bind(b.v, prefix + "attention/wv/weight", {2048, 2048});
+            bind(b.out, prefix + "attention/wo/weight", {2048, 2048});
+            bind(b.gate, prefix + "feed_forward/w1/weight", {6144, 2048});
+            bind(b.up, prefix + "feed_forward/w3/weight", {6144, 2048});
+            bind(b.down, prefix + "feed_forward/w2/weight", {2048, 6144});
+        }
+    }
+    StoredExpertBanks stored(reader, banks,
+                             {.experts = experts, .width = width, .input = latent, .gated = false});
+    out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
+                                        nullptr, {.files_after_bytes = host_bytes});
+    for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
+    out.banks = std::move(stored).resolve(reader, out.backing);
+    if (!banks.empty()) {
+        for (const auto& file : reader.directory().files) {
+            out.files.push_back(file.path ? path.parent_path() / *file.path : path);
+        }
+    }
+    return model;
+}
+
+} // namespace ninfer::models::mistral5

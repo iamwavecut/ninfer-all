@@ -1,0 +1,43 @@
+{{- '<s>' -}}
+{%- if tools is defined and tools -%}
+    {{- raise_exception('Mistral 5 tool calls are unavailable') -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' + message.content + '[/SYSTEM_PROMPT]' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and reasoning_effort == 'low') -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]' -}}
+{%- elif reasoning_effort is defined and reasoning_effort == 'max' -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS]' -}}
+{%- elif reasoning_effort is not defined or reasoning_effort == 'high' -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]' -}}
+{%- else -%}
+    {{- raise_exception('Mistral 5 supports low, high and max reasoning effort') -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message.role == 'system' -%}
+        {{- '' -}}
+    {%- elif message.role == 'user' -%}
+        {{- '[INST]' -}}
+        {%- if message.content is string -%}
+            {{- message.content -}}
+        {%- else -%}
+            {%- for part in message.content -%}
+                {%- if part.type == 'image' -%}
+                    {{- '[IMG]' -}}
+                {%- elif part.type == 'text' -%}
+                    {{- part.text -}}
+                {%- else -%}
+                    {{- raise_exception('Mistral 5 accepts text and images') -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '[/INST]' -}}
+    {%- elif message.role == 'assistant' -%}
+        {{- message.content + '</s>' -}}
+    {%- else -%}
+        {{- raise_exception('Unsupported Mistral 5 message role') -}}
+    {%- endif -%}
+{%- endfor -%}

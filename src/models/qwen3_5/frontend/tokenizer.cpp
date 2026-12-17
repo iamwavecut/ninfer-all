@@ -154,6 +154,10 @@ constexpr std::string_view kDeepSeekSplitPatterns[] = {
 constexpr std::string_view kO200kSplitPattern =
     R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
 
+// Tekken v15 has no contraction suffix and groups numbers from the right.
+constexpr std::string_view kTekkenSplitPattern =
+    R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
+
 // What a byte-level tokenizer.json describes: NFC or no normalization, its pre-tokenizer, and
 // whether a word the vocabulary holds whole skips the merges (model.ignore_merges).
 struct ByteLevelPipeline {
@@ -198,7 +202,9 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
         const auto& bytes  = splits.back();
         if (splits.size() == 2) {
             const bool o200k = isolates(splits[0], kO200kSplitPattern);
-            require(o200k || isolates(splits[0], kQwenSplitPattern), "pre_tokenizer.Split");
+            const bool tekken = isolates(splits[0], kTekkenSplitPattern);
+            if (tekken) { pipeline.split = ByteLevelSplit::Tekken; }
+            require(tekken || o200k || isolates(splits[0], kQwenSplitPattern), "pre_tokenizer.Split");
             if (o200k) { pipeline.split = ByteLevelSplit::O200k; }
         } else {
             require(splits.size() == std::size(kFlintSplitPatterns) + 1, "pre_tokenizer");
@@ -792,11 +798,13 @@ std::size_t flint_piece_end(std::string_view text, std::size_t begin) {
 // prefix of anything but a line break, a letter or a number, then [upper]*[lower]+ or
 // [upper]+[lower]*, then an English contraction), as a backtracking engine takes them in order;
 // npos where neither matches.
-std::size_t o200k_word_match(std::string_view text, std::size_t at, std::size_t end) {
+std::size_t o200k_word_match(std::string_view text, std::size_t at, std::size_t end,
+                            bool contractions = true) {
     constexpr std::size_t none = std::string_view::npos;
     const auto cp = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
     // An English contraction after a word.
     const auto contraction = [&](std::size_t word_end) {
+        if (!contractions) { return word_end; }
         const std::size_t after = contraction_end(text, word_end, end);
         return after == none ? word_end : after;
     };
@@ -956,16 +964,28 @@ std::size_t deepseek_match(std::string_view text, std::size_t at, std::size_t en
 // The end of o200k_base's match at `begin` (Inkling 2), its alternatives taken in order: the
 // word forms, up to three numbers, a run of anything but whitespace, letters and numbers (a space
 // before it, line breaks after it), then whitespace. Some alternative matches at every code point.
-std::size_t o200k_word_end(std::string_view text, std::size_t begin) {
+std::size_t o200k_word_end(std::string_view text, std::size_t begin, bool tekken,
+                           std::size_t& digits_end) {
     constexpr std::size_t none = std::string_view::npos;
     const std::size_t end      = text.size();
-    if (const std::size_t word = o200k_word_match(text, begin, end); word != none) { return word; }
+    if (const std::size_t word = o200k_word_match(text, begin, end, !tekken); word != none) { return word; }
     const auto cp = [&](std::size_t offset) { return input_codepoint_at(text, offset); };
     const uni::CodepointSpan first = cp(begin);
     // \p{N}{1,3}
     if (uni::is_number(first.value)) {
+        // Find a numeric run once. Subsequent groups in this run have three digits.
+        int limit = 3;
+        if (tekken && begin >= digits_end) {
+            digits_end = begin;
+            int remainder = 0;
+            while (digits_end < end && uni::is_number(cp(digits_end).value)) {
+                digits_end += cp(digits_end).length;
+                remainder = (remainder + 1) % 3;
+            }
+            if (remainder) { limit = remainder; }
+        }
         std::size_t digits = begin;
-        for (int count = 0; count < 3 && digits < end && uni::is_number(cp(digits).value);
+        for (int count = 0; count < limit && digits < end && uni::is_number(cp(digits).value);
              ++count) {
             digits += cp(digits).length;
         }
@@ -993,7 +1013,9 @@ std::size_t o200k_word_end(std::string_view text, std::size_t begin) {
 // piece of Flint's and DeepSeek's first two splits from one word to the next.
 std::size_t split_word_end(ByteLevelSplit split, std::string_view text, std::size_t begin,
                            std::size_t& piece_end) {
-    if (split == ByteLevelSplit::O200k) { return o200k_word_end(text, begin); }
+    if (split == ByteLevelSplit::O200k || split == ByteLevelSplit::Tekken) {
+        return o200k_word_end(text, begin, split == ByteLevelSplit::Tekken, piece_end);
+    }
     if (split == ByteLevelSplit::Flint) { return flint_word_end(text, begin, piece_end); }
     if (begin >= piece_end) { piece_end = flint_piece_end(text, begin); }
     if (uni::is_number(input_codepoint_at(text, begin).value)) { return piece_end; }
@@ -1519,6 +1541,8 @@ constexpr std::size_t kWordLookaheadBytes = 4;
 // ideograph or kana, punctuation or a symbol decide it alone; the same decide a DeepSeek word.
 bool reusable_word_end(ByteLevelSplit split, std::int32_t next) noexcept {
     if (split == ByteLevelSplit::Qwen) { return !uni::is_whitespace(next); }
+    // A longer numeric suffix can change every earlier group of that number.
+    if (split == ByteLevelSplit::Tekken) { return uni::is_punctuation(next) || uni::is_symbol(next); }
     // o200k_base has no CJK split: an ideograph or kana is a letter its word may continue with.
     if (split == ByteLevelSplit::O200k) {
         return uni::is_number(next) || uni::is_punctuation(next) || uni::is_symbol(next);

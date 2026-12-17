@@ -1,0 +1,105 @@
+#pragma once
+
+#include "models/mistral5/model.h"
+#include "models/expert_profile.h"
+#include "models/score_rows.h"
+#include "models/qwen3_5/frontend/prepared_prompt.h"
+
+namespace ninfer::models::mistral5 {
+
+struct Options {
+    std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
+    bool checkpoints{}, cuda_graphs{};
+    std::uint32_t image_cells{};
+    std::optional<std::uint64_t> expert_cache_bytes;
+    std::optional<ExpertRouteCounts> profile;
+    ExpertDiskReads disk{};
+};
+
+struct Memory {
+    std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    ExpertDeliveryMemory experts;
+};
+
+struct Snapshot {
+    std::uint32_t position{};
+};
+
+struct Piece {
+    std::uint32_t sequence;
+    std::span<const std::int32_t> tokens;
+    bool logits;
+};
+
+class Executor {
+public:
+    static constexpr std::uint32_t kMaxLogitRows = 256;
+    Executor(const Model& model, DeviceContext& device, Options options);
+    ~Executor();
+    const Options& options() const;
+    Memory memory() const;
+    void warm_up();
+    cudaStream_t head_stream() const;
+    void check_experts() const;
+    ExpertDeliveryStats expert_stats() const;
+    ExpertRouteCounts expert_totals() const;
+
+    std::uint32_t prompt_step() const { return options().prefill_chunk; }
+
+    void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
+    // After the prompt stream has completed.
+    double vision_seconds(std::uint32_t sequence) const;
+    void reset(std::uint32_t sequence);
+    std::uint32_t position(std::uint32_t sequence) const;
+    void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
+                 std::uint32_t state_at = 0);
+    void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
+               const LogitRows& take);
+    void forward_branches(std::uint32_t seq, std::span<const std::int32_t> tokens,
+                          std::span<const std::uint32_t> lengths);
+    void forward_prompt_branches(std::uint32_t seq, std::span<const std::int32_t> prompt,
+                                 std::span<const std::int32_t> tokens,
+                                 std::span<const std::uint32_t> lengths);
+
+    bool shares_prompt_passes() const { return true; }
+
+    void forward_pieces(std::span<const Piece> pieces);
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
+    Tensor logits(std::uint32_t rows) const;
+
+    std::uint32_t draft_tokens() const { return options().mtp_tokens; }
+
+    void draft(std::span<const std::uint32_t> slots, std::span<const int> anchors,
+               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
+
+    std::uint32_t verify_tokens() const {
+        return std::max(options().lookup_tokens, options().mtp_tokens);
+    }
+
+    void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint32_t> widths);
+    void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
+    void snapshot(std::uint32_t seq, Snapshot& out);
+    void restore(std::uint32_t seq, const Snapshot& from);
+
+    bool rewind(std::uint32_t, std::uint32_t n) { return n == 0; }
+
+    std::uint32_t rewind_reach(std::uint32_t, std::uint32_t) const { return 0; }
+
+    std::uint64_t image_bytes(std::uint32_t position) const;
+
+    std::uint64_t image_stable_bytes(std::uint32_t) const { return 0; }
+
+    std::uint32_t take_image_floor(std::uint32_t) { return 0; }
+
+    Snapshot save_image(std::uint32_t seq, const Snapshot* at, std::span<std::byte* const> pages,
+                        std::size_t page_bytes, std::size_t first_page = 0);
+    void load_image(std::uint32_t seq, const Snapshot& at, std::span<std::byte* const> pages,
+                    std::size_t page_bytes);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ninfer::models::mistral5

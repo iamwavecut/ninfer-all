@@ -1,0 +1,7 @@
+ninfer_add_op_test(ninfer_mistral5_kernels_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp"
+  LIBRARIES ninfer_model_runtime)
+
+ninfer_add_test(ninfer_mistral5_tekken_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tekken.cpp"
+  LIBRARIES ninfer_engine ninfer_core ninfer_text ninfer::json)

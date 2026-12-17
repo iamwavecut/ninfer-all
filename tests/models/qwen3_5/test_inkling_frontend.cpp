@@ -915,9 +915,9 @@ std::string words_digest(std::span<const std::uint16_t> words) {
 
 void test_image_processing() {
     const OrderedJson cases = OrderedJson::parse(read_fixture("image_cases.json"));
-    const fi::InklingMediaOptions options;
+    const fi::ImageGridOptions options;
     for (const OrderedJson& c : cases.at("plans")) {
-        const auto plan = fi::inkling_image_plan(c[0], c[1], options, c[2]);
+        const auto plan = fi::image_grid_plan(c[0], c[1], options, c[2]);
         expect(plan.width == c[3] && plan.height == c[4] && plan.grid_w == c[5] &&
                    plan.grid_h == c[6] && plan.cells(options.merge) <= c[2].get<std::uint64_t>(),
                "image plan of " + c.dump());
@@ -926,7 +926,7 @@ void test_image_processing() {
     const int width = synthetic["width"], height = synthetic["height"];
     const std::vector<std::uint8_t> rgb = synthetic_image(width, height);
     for (const OrderedJson& c : synthetic.at("patches")) {
-        const auto plan = fi::inkling_image_plan(width, height, options, c["budget"]);
+        const auto plan = fi::image_grid_plan(width, height, options, c["budget"]);
         expect(plan.width == c["size"][0] && plan.height == c["size"][1] &&
                    plan.grid_w == c["grid"][0] && plan.grid_h == c["grid"][1],
                "synthetic plan at budget " + c["budget"].dump());

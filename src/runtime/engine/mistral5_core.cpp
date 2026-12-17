@@ -1,0 +1,183 @@
+#include "runtime/engine/mistral5_core.h"
+
+#include "core/startup.h"
+#include "models/expert_profile.h"
+#include "runtime/contract/lookup_draft.h"
+#include "runtime/engine/cuda_graph_mode.h"
+#include "runtime/engine/diagnostics.h"
+#include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
+
+#include <set>
+
+namespace ninfer::runtime {
+
+bool is_mistral5_artifact(const std::filesystem::path& path) {
+    if (path.extension() != ".ninfer") { return false; }
+    try {
+        return models::mistral5::is_mistral5(artifact::Reader(path));
+    } catch (const std::exception&) { return false; }
+}
+
+ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceContext& device) {
+    using namespace models::mistral5;
+    const auto start   = std::chrono::steady_clock::now();
+    const auto& hybrid = options.hybrid_experts;
+    const auto& spec   = options.speculative;
+    const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
+    if (device.size() != 1 || options.tensor_parallel ||
+        (options.enable_vision && options.vision_residency != VisionResidency::Auto &&
+         options.vision_residency != VisionResidency::Resident) ||
+        (!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
+        (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 3)) ||
+        spec.mtp_policy != MtpDraftPolicy::Fixed || spec.mtp_attention_window.value_or(0) ||
+        (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes || spec.draft_confidence ||
+        spec.draft_experts || !spec.draft_model.empty() ||
+        spec.proposal_head == ProposalHead::Optimized) {
+        throw std::invalid_argument(
+            "Mistral 5 Nano runs on one GPU with context lookup or up to three MTP drafts");
+    }
+    const float floor = spec.draft_min_p.value_or(0.0F);
+    if (!(floor >= 0.0F && floor <= 1.0F) || (!mtp && floor > 0.0F)) {
+        throw std::invalid_argument(
+            "Mistral 5 Nano requires --spec mtp for --draft-min-p in [0,1]");
+    }
+    if (mtp && spec.ngram_draft_tokens) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Nano uses MTP. For copy proposals, use --lookup-ngram. "
+                           "This model ignores --ngram-draft-tokens.");
+    }
+    if (!options.max_context || options.max_context > context || options.rope_yarn ||
+        options.rope_yarn_factor > 1 || options.rope_scaling_factor > 1) {
+        throw std::invalid_argument("Mistral 5 Nano uses NoPE with 1 to 1048576 positions");
+    }
+    if (options.kv_cache != KvCacheStorage::BFloat16) {
+        throw std::invalid_argument("Mistral 5 Nano requires --kv-dtype bf16");
+    }
+    if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
+        hybrid.adaptive_cache || hybrid.dma_share.value_or(1) != 1 || hybrid.cpu_threads ||
+        hybrid.route_bias || hybrid.experts_per_token.value_or(selected) != selected ||
+        options.expert_placement == ExpertPlacement::Hot) {
+        throw std::invalid_argument("Mistral 5 Nano computes all ten routed experts on the GPU");
+    }
+    if (options.expert_residency == ExpertResidency::Device &&
+        (!hybrid.record_profile.empty() || !hybrid.routing_profile.empty())) {
+        throw std::invalid_argument("Expert profiles require host or disk placement");
+    }
+    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    inspect.complete();
+    install_device_route_profile_for(options, device);
+    StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
+    auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
+                      mtp, options.enable_vision, device, &options.startup_observer);
+    device.synchronize();
+    materialize.complete();
+    const auto free_bytes = [] {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return free;
+    };
+    const auto cells =
+        options.enable_vision
+            ? std::min(
+                  {3025U, options.max_context,
+                   options.vision_max_merged_tokens ? options.vision_max_merged_tokens : 3025U})
+            : 0U;
+    StartupPhaseScope front(options.startup_observer, StartupPhase::FrontendInitialize);
+    auto instance = std::make_unique<Mistral5Instance>(Mistral5Instance{
+        .model    = nullptr,
+        .frontend = models::qwen3_5::make_frontend(
+            model->resources(), {.chat_template_path       = options.chat_template_path,
+                                 .architecture             = models::Architecture::Mistral5,
+                                 .vision_enabled           = options.enable_vision,
+                                 .max_context              = options.max_context,
+                                 .media_cache_bytes        = options.media_cache_bytes,
+                                 .media_live_bytes         = options.media_live_bytes,
+                                 .media_preprocess_threads = options.media_preprocess_threads,
+                                 .vision_max_merged_tokens = cells}),
+        .executor           = nullptr,
+        .capacity           = options.max_context,
+        .free_after_weights = free_bytes(),
+        .record_profile     = hybrid.record_profile});
+    front.complete();
+    StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+    Options run;
+    run.max_context   = options.max_context;
+    run.image_cells   = cells;
+    run.sequences     = options.max_concurrency;
+    run.mtp_tokens    = spec.draft_tokens;
+    run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+                                           "Mistral 5 Nano");
+    run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
+    run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.expert_cache_bytes = options.expert_cache_bytes;
+    run.disk               = {hybrid.mirror, hybrid.direct};
+    if (!model->banks.empty()) {
+        const std::vector<std::size_t> widths(model->banks.size(), experts);
+        run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
+                                             "mistral5", widths, reader.directory().expert_counts);
+    }
+    const auto ceiling = std::min({2048U, options.prefill_chunk ? options.prefill_chunk : 2048U,
+                                   std::max(256U, options.max_context)});
+    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+        run.prefill_chunk = chunk;
+        try {
+            instance->executor = std::make_unique<Executor>(*model, device, run);
+            break;
+        } catch (const DeviceMemoryExhausted&) {
+            if (chunk <= 256) { throw; }
+        }
+    }
+    program.complete();
+    StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
+    instance->executor->warm_up();
+    device.synchronize();
+    warm.complete();
+    instance->free_after_startup = free_bytes();
+    const auto memory            = instance->executor->memory();
+    publish_diagnostic(
+        options.diagnostic_observer, DiagnosticLevel::Info,
+        "Mistral 5 Nano, %u sequences, %u prompt rows, %.0f MiB state, %.0f MiB expert cache",
+        run.sequences, run.prefill_chunk, double(memory.kv_bytes) / 1048576,
+        double(memory.experts.cache_bytes) / 1048576);
+    ConstructedMistral5 out;
+    const auto& stats          = model->storage_stats();
+    out.load.architecture      = "Mistral5ForCausalLM";
+    out.load.model_name        = model->info().name;
+    out.load.prefill_signature = "mistral5";
+    out.load.load_seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    out.load.upload_seconds           = stats.upload_seconds;
+    out.load.artifact_bytes_read      = stats.read_bytes;
+    out.load.host_to_device_bytes     = stats.h2d_bytes;
+    out.load.peak_staging_bytes       = stats.peak_staging_bytes;
+    out.load.pinned_weight_bytes      = stats.pinned_bytes;
+    out.load.device_object_count      = stats.device_object_count;
+    out.load.host_object_count        = stats.host_object_count;
+    out.load.rope.native_context      = context;
+    out.model_metadata.model_id       = out.load.model_name;
+    out.model_metadata.vocab_size     = vocab;
+    out.model_metadata.embedding_size = hidden;
+    out.model_metadata.native_context = context;
+    std::set<std::string> formats;
+    for (const auto& object : reader.directory().objects) {
+        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
+        if (!tensor) { continue; }
+        std::uint64_t count = 1;
+        for (auto dim : tensor->shape) { count *= dim; }
+        out.model_metadata.parameters += count;
+        out.model_metadata.weight_bytes += tensor->bytes;
+        formats.emplace(tensor->format);
+    }
+    for (const auto& format : formats) {
+        if (!out.model_metadata.weights_id.empty()) { out.model_metadata.weights_id += "+"; }
+        out.model_metadata.weights_id += format;
+    }
+    out.load.weight_formats.assign(formats.begin(), formats.end());
+    instance->model = std::move(model);
+    out.instance    = std::move(instance);
+    return out;
+}
+
+} // namespace ninfer::runtime
