@@ -100,15 +100,39 @@ separately.
 | Shared directory only | 37.62 s | 36.78–38.60 s |
 | Four 8 MiB buffers and two reads only | 15.88 s | 15.64–16.10 s |
 
-**Pinned host buffers.** A pinned host buffer of 64 MiB or more is first touched on several
-threads and then registered, as host experts and the host KV arena are, when every device reads
-registered memory at its host address. Other buffers, and hosts where a device cannot, use
-`cudaHostAlloc`, which zeroes and locks the block on one thread. A Qwen4-35B-A3B load on the RTX
-3090 pins 3,630 MiB of streamed sparse-attention KV. With the model-switch setup above on master
-b87bdbe, the median switch fell from 10.78 s (10.56–11.17 s, 16 switches) to 9.65 s
-(9.46–9.73 s, 16 switches), in two passes in opposite orders. Over the same switches, the time
-from weights ready to engine ready fell from a median of 2.57 s to 1.65 s. Greedy output
-matched.
+**Pinned host buffers.** For blocks of at least 64 MiB the allocator checks that every
+visible device can read registered memory at its host address. It requests huge pages where
+available, touches the new pages in parallel and registers the block for all devices.
+It uses `cudaHostAlloc` for smaller blocks and when the mapping, registration or address
+check fails. A late refusal incurs the first touch before the retry.
+
+On the RTX 3090 above, Qwen4-35B-A3B pins 3,630 MiB of streamed sparse-attention KV.
+The contributor measured parallel first touch and registration without the huge-page hint
+against b87bdbe. The median switch fell from 10.78 s (10.56–11.17 s) to 9.65 s
+(9.46–9.73 s), with 16 switches per build in opposite orders. The median time from
+weights ready to engine ready fell from 2.57 s to 1.65 s. Greedy output matched.
+
+On a Ryzen 9 9950X3D with an RTX 4090, Debian 13 and CUDA 12.9.2, the initial
+read-then-write first touch increased the median interval from weights ready to engine
+ready from 2.05 to 2.18 s. A huge-page hint alone left it at 2.18 s. New mappings now
+take a direct zero write on each page. Previously filled pages retain their bytes.
+
+The router switched between Qwen4-35B-A3B UD-IQ4_XS and Swift IQ4_XS (20.2 GiB each),
+with an external IQ4_NL table, context 163,840, two sequences, INT8 KV, vision on
+and one model loaded. Times include a greedy chat request capped at four tokens.
+Both builds used the same RTX 4090 profile. Each row covers four switches in opposite
+orders, two per destination. Every response matched.
+
+| Files | Allocation | Median s (range) | To Qwen4 s | To Swift s |
+|---|---|---:|---:|---:|
+| Cold files | `cudaHostAlloc` | 5.20 (4.94–5.46) | 4.97 | 5.42 |
+| Cold files | First write and registration | 4.74 (4.52–4.98) | 4.52 | 4.96 |
+| tmpfs | `cudaHostAlloc` | 4.58 (4.47–4.67) | 4.51 | 4.64 |
+| tmpfs | First write and registration | 4.20 (4.06–4.85) | 4.14 | 4.52 |
+
+Registration with a direct first write was faster for all four cold switches and three
+of four on tmpfs. The other tmpfs switch to Swift took 0.24 s longer. In the cold run
+the median interval from weights ready to engine ready fell from 2.05 to 1.74 s.
 
 **Direct reads.** Two Linux hosts with an RTX 3090 at 300 W and CUDA 12.8 loaded one
 contiguous 2 GiB BF16 tensor into each destination. Each pair of configurations used

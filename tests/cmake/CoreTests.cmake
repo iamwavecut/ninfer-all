@@ -132,8 +132,16 @@ ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
+# Keep the registration and allocation failure cases local to this executable.
+ninfer_add_test(ninfer_arena_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
   LIBRARIES ninfer_core)
+if(NOT MSVC)
+  target_compile_definitions(ninfer_arena_test PRIVATE NINFER_TEST_LINK_WRAP=1)
+  target_link_options(ninfer_arena_test PRIVATE
+    "LINKER:--wrap=cudaHostRegister"
+    "LINKER:--wrap=cudaHostAlloc")
+endif()
 
 ninfer_add_test(ninfer_layout_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_layout.cpp"
   LIBRARIES ninfer_core)
