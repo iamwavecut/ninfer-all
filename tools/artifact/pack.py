@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import v4
+from .cli import add_artifact_version
 from .layouts import align_up, row_scale_geometry
 from .reader import Artifact
 from .schema import (
@@ -18,7 +19,7 @@ from .schema import (
     binding_parts,
     plan_objects,
 )
-from .writer import ArtifactWriter
+from .writer import DEFAULT_VERSION, ArtifactWriter
 
 
 def _spec(obj):
@@ -173,7 +174,7 @@ def repack(
     source,
     output,
     *,
-    version=4,
+    version=DEFAULT_VERSION,
     group=False,
     pages=False,
     profile=None,
@@ -248,7 +249,7 @@ def main():
     p = commands.add_parser("repack")
     p.add_argument("source")
     p.add_argument("output")
-    p.add_argument("--version", type=int, choices=(3, 4), default=4)
+    add_artifact_version(p, "--version")
     p.add_argument("--group-experts", action="store_true")
     p.add_argument("--page-rows", action="store_true")
     p.add_argument("--profile", type=Path)
