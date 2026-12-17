@@ -73,6 +73,7 @@ struct Executor::Impl {
     Memory memory;
     Blas blas;
     std::vector<Sequence> sequences;
+    DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
     DeviceBuffer router, weights, branch, routing;
     int index_rows = 0;
@@ -163,6 +164,7 @@ struct Executor::Impl {
         reserve(handle_workspace, 8U << 20);
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+        if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
@@ -300,7 +302,8 @@ struct Executor::Impl {
             return;
         }
         if (!tensor_cores) {
-            kernels::linear_simt(w, x, out, rows, cols, n, fp32, stream);
+            kernels::linear_fp32(w, x, out, rows, cols, n, fp32,
+                                 static_cast<float*>(products32.p), blas.handle, stream);
             return;
         }
         const float alpha = 1.f, beta = 0.f;

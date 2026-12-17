@@ -72,9 +72,10 @@ __global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, in
 
 // Block (head, span). Without Output, thread c holds column c of [M | N], starting from [I | 0];
 // with it, thread v holds row v of the span's state and reads the tokens' outputs. A token's three
-// raw keys reach shared memory while the token before runs.
+// raw keys reach shared memory while the token before runs. One block an SM: without that bound
+// ptxas gives Pascal's threads 32 registers for the column and keeps the rest in local memory.
 template <bool Output>
-__global__ void __launch_bounds__(Output ? value : kColumns)
+__global__ void __launch_bounds__(Output ? value : kColumns, 1)
     transition_kernel(Delta d, Weight a_log, Weight dt, float* states, float* maps, int n) {
     constexpr int kThreads = Output ? value : kColumns, kWords = 3 * (key / 2) / kThreads;
     __shared__ __align__(16) float ks[2][3][key];

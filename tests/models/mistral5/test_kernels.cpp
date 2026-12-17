@@ -304,6 +304,37 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     }
 }
 
+// The wide product without BF16 tensor cores, past a tile of the weights or of the inputs.
+void wide_products(int rows, int cols, int n, bool fp32) {
+    Array<B> w(std::size_t(rows) * cols), x(std::size_t(n) * cols), y(std::size_t(n) * rows);
+    Array<float> z(std::size_t(n) * rows);
+    w.random();
+    x.random();
+    DeviceBuffer space(k::product_space * sizeof(float));
+    cublasHandle_t blas = nullptr;
+    expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "no cuBLAS handle");
+    k::linear_fp32(w.p(), x.p(), fp32 ? static_cast<void*>(z.p()) : y.p(), rows, cols, n, fp32,
+                   static_cast<float*>(space.p), blas, nullptr);
+    y.load();
+    z.load();
+    cublasDestroy(blas);
+    const auto check = [&](int t, int r) {
+        double sum = 0, size = 0;
+        for (int i = 0; i < cols; ++i) {
+            const double v = double(float(w[r * cols + i])) * double(float(x[t * cols + i]));
+            sum += v;
+            size += std::abs(v);
+        }
+        const int at = t * rows + r;
+        close(fp32 ? z[at] : float(y[at]), fp32 ? sum : rounded(sum), 1e-6 * size,
+              "wide product", fp32 ? 0 : .008);
+    };
+    for (int i = 0; i < 400; ++i) { check(int(rng() % n), int(rng() % rows)); }
+    for (int t : {0, n - 1}) {
+        for (int r : {0, rows - 1}) { check(t, r); }
+    }
+}
+
 void products(int n, int used) {
     constexpr int bytes = latent * width / 32 * 17;
     const int pairs     = n * selected;
@@ -584,6 +615,10 @@ int main() {
         recurrent({3, 2});
         recurrent({130, 5, 97});
         for (int n : {1, 2, 3, 7}) { projections(n, n == 3 ? 768 : 3072); }
+        wide_products(1400, 3072, 9, true);
+        wide_products(3001, 3072, 70, false);
+        wide_products(350, 12288, 700, false);
+        wide_products(1152, 588, 130, false);
         routing();
         products(1, selected);
         products(6, 14);

@@ -6988,7 +6988,7 @@
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
         "gguf_moe_columns/q8_0/whole": [[8, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-2080-ti-sm75", "multiprocessors": 68, "origin": "built in: RTX 2080 Ti at 260 W, 2026-11-23; MoE vector columns at 250 W, 2026-11-24; ternary small-T 33-64 columns at 260 W, 2026-11-28",
+    {"hardware_class": "nvidia-geforce-rtx-2080-ti-sm75", "multiprocessors": 68, "origin": "built in: RTX 2080 Ti at 260 W, 2026-11-23; MoE vector columns at 250 W, 2026-11-24; ternary small-T 33-64 columns at 260 W, 2026-11-28; gguf_grouped_columns, gguf_projection, gguf_vector, moe_route, q6_head keys at 250 W, 2026-12-17",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[8192, "16x1x32"], [1048576, "4x2x32e"]],
         "attn_i8_small/h24/int8/w2": [[8192, "16x1x32"], [1048576, "4x2x32e"]],
@@ -7114,7 +7114,21 @@
         "gguf_moe_columns/q6_k/spread": [[4, "one"], [8, ""]],
         "gguf_moe_columns/q6_k/whole": [[8, ""]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[8, ""]]
+        "gguf_moe_columns/q8_0/whole": [[8, ""]],
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
+        "gguf_projection/q5_k/12288x2048": [[8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, "static_k"], [5, "aligned_r2"], [6, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x10240": [[3, "aligned_r2"], [4, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x2048": [[3, "static_k"], [4, "aligned_r2"], [7, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[4, "aligned_r2"], [6, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "aligned_r2"], [4, "aligned_r4"], [5, "aligned_r2"], [6, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/256x2048": [[3, "static_k"], [4, "aligned_r2"], [5, "static_k"], [6, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[6, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "aligned_r2"], [5, ""], [8, "aligned_r4"]],
+        "gguf_vector/q8_0": [[8, "aligned_w1"]],
+        "moe_route/bf16/2048": [[4, ""], [8, "two_columns"]],
+        "moe_route/bf16/2560": [[8, ""]],
+        "q6_head/248320x2048": [[2, "gemv"], [3, ""], [8, "small_t"]]
      }},
     {"hardware_class": "nvidia-quadro-rtx-6000-sm75", "multiprocessors": 72, "origin": "built in: Quadro RTX 6000 at 250 W, 2026-11-23; MoE vector columns at 250 W, 2026-11-24; ternary small-T 33-64 columns at 250 W, 2026-11-28",
      "routes": {

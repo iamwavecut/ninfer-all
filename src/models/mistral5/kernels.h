@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/mistral5/weights.h"
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -28,8 +29,12 @@ void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStrea
 void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream);
 void write(float* streams, const Connection& connection, const B* update, const B* extra, int n,
            cudaStream_t stream);
-void linear_simt(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
-                 cudaStream_t stream);
+// The BF16 product of a wide call where cuBLAS multiplies no BF16 matrices (below sm_80): tiles of
+// the weights and the inputs, widened in `space` (product_space values), in FP32 SGEMMs.
+inline constexpr int product_weights = 4 << 20, product_input = 8 << 20, product_output = 4 << 20,
+                     product_space = product_weights + product_input + product_output;
+void linear_fp32(Weight weights, const B* x, void* y, int rows, int cols, int n, bool fp32,
+                 float* space, cublasHandle_t blas, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
@@ -91,8 +96,10 @@ void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* su
 void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream);
 
-// The score row of a context, and the rows a workspace for calls of n tokens holds (attention.cu).
-inline constexpr int index_stride(int context) { return (context + 63) / 64 * 64; }
+// The score row of a context -- its keys' scores and the largest of every 32 -- and the rows a
+// workspace for calls of n tokens holds (attention.cu).
+inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; }
+inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
 
 int index_rows(int context, int n);
 void select_positions(Attention a, const B* cache, const int* position, int limit, int rows, int n,
