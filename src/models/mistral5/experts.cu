@@ -269,9 +269,11 @@ __global__ void __launch_bounds__(128)
     }
 }
 
-// A few pairs: block (row tile, pair), 32 rows of one expert against one input. Thread (row,
-// quarter) holds eight of the row's 32 columns modulo 32 as FP32 sums of their own, which end in
-// one fixed tree; it loads the codes of kAhead blocks at a time.
+// A few pairs, those with an expert (an ID of -1: another stage's pair): block (row tile, pair), 32
+// rows of one expert against one input. Thread (row, quarter) holds eight of the row's 32 columns
+// modulo 32 as FP32 sums of their own, which end in one fixed tree; it loads the codes of kAhead
+// blocks at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and
+// each sum one fused operation a column.
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, const int* __restrict__ ids,
@@ -280,6 +282,7 @@ __global__ void __launch_bounds__(128)
     static_assert(kSteps % kAhead == 0 && N % kTile == 0);
     __shared__ __align__(16) float xs[K];
     const int tid = threadIdx.x, pair = blockIdx.y, e = ids[pair];
+    if (e < 0) { return; }
     const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
     const auto* from =
         reinterpret_cast<const uint2*>(x + std::int64_t(Up ? pair / selected : pair) * K);
@@ -315,10 +318,10 @@ __global__ void __launch_bounds__(128)
                 unsigned a, b;
                 codes_bf16(codes, 4 * half, a, b);
                 const float2 p = pair_of(a), q = pair_of(b);
-                acc[half][0] = fmaf(p.x * s, v.x, acc[half][0]);
-                acc[half][1] = fmaf(p.y * s, v.y, acc[half][1]);
-                acc[half][2] = fmaf(q.x * s, v.z, acc[half][2]);
-                acc[half][3] = fmaf(q.y * s, v.w, acc[half][3]);
+                acc[half][0] = __fmaf_rn(__fmul_rn(p.x, s), v.x, acc[half][0]);
+                acc[half][1] = __fmaf_rn(__fmul_rn(p.y, s), v.y, acc[half][1]);
+                acc[half][2] = __fmaf_rn(__fmul_rn(q.x, s), v.z, acc[half][2]);
+                acc[half][3] = __fmaf_rn(__fmul_rn(q.y, s), v.w, acc[half][3]);
             }
         }
     }
@@ -329,7 +332,23 @@ __global__ void __launch_bounds__(128)
     if (!quarter) { y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? relu2(sum) : sum); }
 }
 
+// Block p: the CPU's row of pair p, which neither stage of the call computed.
+__global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
+                            const int* cpu) {
+    const int p = blockIdx.x;
+    if (!*cpu || cached[p] >= 0 || missing[p] >= 0) { return; }
+    const int i = p * (latent / 8) + threadIdx.x;
+    to[i]       = from[i];
+}
+
 } // namespace
+
+void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
+               int n, cudaStream_t stream) {
+    take_kernel<<<n * selected, latent / 8, 0, stream>>>(
+        static_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), cached, missing, cpu);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void narrow_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
                     B* intermediate, B* products, int n, cudaStream_t stream) {

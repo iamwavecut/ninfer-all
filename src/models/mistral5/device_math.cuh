@@ -2,6 +2,7 @@
 
 // Device helpers the Mistral 5 kernels share.
 
+#include "models/mistral5/activation.h"
 #include "models/mistral5/kernels.h"
 #include "ops/common/pre_sm80.cuh"
 
@@ -10,11 +11,6 @@
 namespace ninfer::models::mistral5::kernels {
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
-
-__device__ __forceinline__ float relu2(float x) {
-    float a = 16.f * tanhf(fmaxf(x, 0.f) * (1.f / 16.f));
-    return a * a;
-}
 
 __device__ __forceinline__ float get(Weight w, int i) {
     return __bfloat162float(static_cast<const B*>(w)[i]);

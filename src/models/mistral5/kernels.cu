@@ -417,6 +417,11 @@ void moe(const Layer& l, const void* const* table, const int* ids, const float* 
     } else {
         narrow_experts(l, table, ids, input, intermediate, products, n, stream);
     }
+    combine(l, products, weights, result, n, stream);
+}
+
+void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
+             cudaStream_t stream) {
     combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
     CUDA_CHECK(cudaGetLastError());
 }

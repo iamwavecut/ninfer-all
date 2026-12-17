@@ -1,8 +1,10 @@
 #include "models/mistral5/executor.h"
 
 #include "core/decode_graph.h"
+#include "models/weight_read_ahead.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "models/inkling2/vision_kernels.h"
 
@@ -72,8 +74,14 @@ struct Executor::Impl {
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
     DeviceBuffer router, weights, branch, routing;
     int index_rows = 0;
+    std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
     DecodeGraphExecutable graph;
+    // Reads a narrow call's weights into the L2 cache beside the kernels before those that take
+    // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
+    std::unique_ptr<models::WeightReadAhead> ahead;
+    bool reads_ahead = false;  // the call that runs
+    ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
     DeviceBuffer pixels, vision_scores, vision_prob;
     static constexpr int tile = 64;
@@ -163,6 +171,8 @@ struct Executor::Impl {
             head_space           = std::make_unique<WorkspaceArena>(bytes);
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
+        if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
+        if (ahead && !ahead->active()) { ahead.reset(); }
         span_tokens = plan_span();
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, span_tokens * span_row);
@@ -175,9 +185,38 @@ struct Executor::Impl {
             transport.cache_bytes   = options.expert_cache_bytes;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
+            const float dma_share   = options.expert_dma_share.value_or(0.F);
+            if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
+                throw std::invalid_argument(
+                    "Mistral 5 Nano: the DMA share must be 0..1 and CPU threads 0..256");
+            }
+            if (dma_share < 1) {
+                constexpr int most          = (kernels::grouped_pairs - 1) / selected;
+                cpu_experts                 = std::make_unique<CpuExperts>();
+                transport.cpu.products      = cpu_experts.get();
+                transport.cpu.input_bytes   = CpuExperts::input_bytes(most);
+                transport.cpu.product_bytes = CpuExperts::product_bytes(most);
+                transport.cpu.share         = 1.0 - double(dma_share);
+                transport.cpu.balance       = !options.expert_dma_share;
+                transport.cpu.threads       = options.expert_cpu_threads;
+            }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
         }
+    }
+
+    struct Rows {
+        Weight weights;
+        int rows, cols = hidden;
+    };
+
+    void read_ahead(std::initializer_list<Rows> matrices) {
+        if (!reads_ahead) { return; }
+        models::WeightSpans spans;
+        for (const Rows& m : matrices) {
+            spans.add(m.weights, std::int64_t(m.rows) * m.cols * std::int64_t(sizeof(B)));
+        }
+        ahead->launch(spans, stream);
     }
 
     static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
@@ -214,6 +253,11 @@ struct Executor::Impl {
     }
 
     void linear(Weight w, const B* x, void* out, int rows, int cols, int n, bool fp32 = false) {
+        if (n <= kernels::projection_tokens && cols % 256 == 0) {
+            const kernels::Projection one{w, out, rows, fp32};
+            kernels::project(&one, 1, x, cols, n, stream);
+            return;
+        }
         if (!tensor_cores) {
             kernels::linear_simt(w, x, out, rows, cols, n, fp32, stream);
             return;
@@ -223,6 +267,15 @@ struct Executor::Impl {
                                 CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,
                                 fp32 ? CUDA_R_32F : CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F,
                                 CUBLAS_GEMM_DEFAULT));
+    }
+
+    // Several matrices over one input: in one launch for a few tokens.
+    void linears(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
+        if (n <= kernels::projection_tokens) {
+            kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
+            return;
+        }
+        for (const auto& p : parts) { linear(p.weights, x, p.out, p.rows, cols, n, p.fp32); }
     }
 
     void vision_attention(B* q, B* k, B* v, B* out, int n) {
@@ -343,11 +396,16 @@ struct Executor::Impl {
     // `at`: the device cell with the rows' first position; `limit`: the context after them.
     void mixer(const Layer& l, Sequence& seq, const B* x, B* y, B* tmp, int n, const int* at,
                int limit) {
+        std::array<kernels::Projection, kernels::projection_parts> matrices;
+        int count    = 0;
         auto project = [&](Weight w, int dim) {
             B* out = tmp;
             tmp += (dim * n + 15) / 16 * 16; // the kernels load 16 bytes at once
-            linear(w, x, out, dim, hidden, n);
+            matrices[count++] = {w, out, dim, false};
             return out;
+        };
+        const auto run_projections = [&] {
+            linears(std::span(std::as_const(matrices)).first(count), x, hidden, n);
         };
         if (l.kind == 'M') {
             kernels::Delta d{project(l.q, 3072),
@@ -357,6 +415,8 @@ struct Executor::Impl {
                              project(l.decay, 24),
                              project(l.gate, 1536),
                              tmp};
+            run_projections();
+            read_ahead({{l.out, hidden, 1536}, {l.up, width}, {l.down, hidden, width}});
             auto* state = reinterpret_cast<float*>(static_cast<std::byte*>(seq.recurrence.p) +
                                                    l.state * state_stride);
             auto* conv  = reinterpret_cast<B*>(state + kernels::state_values);
@@ -367,20 +427,24 @@ struct Executor::Impl {
             return;
         }
         kernels::Attention a{};
-        a.fp8_kv = !model.mtp || &l != &model.mtp->layer;
-        a.q      = project(l.q, 4096);
-        a.k      = project(l.k, 256);
-        a.v      = project(l.v, 256);
-        if (options.max_context > index_top) {
-            a.idx_k = project(l.idx_k, 128);
+        a.fp8_kv           = !model.mtp || &l != &model.mtp->layer;
+        const bool indexed = options.max_context > index_top,
+                   selects = indexed && limit > index_top;
+        a.q                = project(l.q, 4096);
+        a.k                = project(l.k, 256);
+        a.v                = project(l.v, 256);
+        if (indexed) { a.idx_k = project(l.idx_k, 128); }
+        if (selects) { a.idx_weight = project(l.idx_w, 4); }
+        run_projections();
+        read_ahead({{l.out, hidden, 4096}, {l.up, width}, {l.down, hidden, width}});
+        if (indexed) {
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
-            if (limit > index_top) {
-                a.idx_weight = project(l.idx_w, 4);
-                kernels::norm(x, l.idx_norm, l.idx_bias, y, hidden, n, stream);
-                a.idx_q = tmp;
-                tmp += 512 * n;
-                linear(l.idx_q, y, a.idx_q, 512, hidden, n);
-            }
+        }
+        if (selects) {
+            kernels::norm(x, l.idx_norm, l.idx_bias, y, hidden, n, stream);
+            a.idx_q = tmp;
+            tmp += 512 * n;
+            linear(l.idx_q, y, a.idx_q, 512, hidden, n);
         }
         a.out    = tmp;
         a.scores = static_cast<unsigned*>(scores.p);
@@ -395,13 +459,23 @@ struct Executor::Impl {
         linear(l.out, a.out, y, hidden, 4096, n);
     }
 
+    // A call whose pairs run one by one, in two stages around the transfer of missing experts.
+    static bool narrow(int n) { return n * selected < kernels::grouped_pairs; }
+
     void route(const Layer& l, const B* in, B* down, int n) {
         auto* ids  = static_cast<int*>(indices.p);
         auto* gate = static_cast<float*>(router.p);
-        linear(l.router, in, gate, experts, hidden, n, true);
+        linears(std::array<kernels::Projection, 2>{{{l.router, gate, experts, true},
+                                                    {l.compress, down, latent, false}}},
+                in, hidden, n);
         kernels::route(gate, l.bias, ids, static_cast<float*>(weights.p), n, stream);
-        if (delivery) { (void)delivery->begin(l.bank, ids, n * selected, stream); }
-        linear(l.compress, in, down, latent, hidden, n);
+        if (delivery) {
+            const ExpertDelivery::Input input{down, CpuExperts::input_bytes(n)};
+            call = delivery->begin(l.bank, ids, n * selected, stream,
+                                   cpu_experts && narrow(n)
+                                       ? std::span(&input, 1)
+                                       : std::span<const ExpertDelivery::Input>());
+        }
     }
 
     void feed_forward(const Layer& l, B* x, B* y, B* routed, B* down, B* tmp, int n) {
@@ -410,10 +484,27 @@ struct Executor::Impl {
         kernels::activate(tmp, n * dim, stream);
         linear(l.down, tmp, y, hidden, dim, n);
         if (l.bank >= 0) {
-            if (delivery) { delivery->await(stream); }
-            auto table = delivery ? delivery->tables(l.bank) : nullptr;
-            kernels::moe(l, table, static_cast<int*>(indices.p), static_cast<float*>(weights.p),
-                         down, tmp, tmp + n * selected * width, x, routing.p, n, stream);
+            const auto table  = delivery ? delivery->tables(l.bank) : nullptr;
+            const auto* share = static_cast<const float*>(weights.p);
+            B* products       = tmp + n * selected * width;
+            if (delivery && narrow(n)) {
+                // The experts at hand run while the others arrive or the CPU computes them.
+                const auto stage = [&](const int* ids) {
+                    kernels::narrow_experts(l, table, ids, down, tmp, products, n, stream);
+                };
+                stage(call.cached_ids);
+                delivery->await(stream);
+                stage(call.missing_ids);
+                if (call.cpu) {
+                    kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
+                                       call.cpu, n, stream);
+                }
+                kernels::combine(l, products, share, x, n, stream);
+            } else {
+                if (delivery) { delivery->await(stream); }
+                kernels::moe(l, table, static_cast<int*>(indices.p), share, down, tmp, products, x,
+                             routing.p, n, stream);
+            }
             linear(l.expand, x, routed, hidden, latent, n);
         }
     }
@@ -506,7 +597,13 @@ struct Executor::Impl {
         if (image && model.mtp) {
             kernels::save_embeddings(residual, static_cast<B*>(image_input.p), n, stream);
         }
+        reads_ahead      = ahead && n <= ahead->columns();
         const auto layer = [&](const Layer& l, float* residual, const int* at, int n, int limit) {
+            if (l.kind == 'M') {
+                read_ahead({{l.q, 3072}, {l.k, 9216}, {l.v, 4608}, {l.gate, 1536}});
+            } else if (l.kind != '-') {
+                read_ahead({{l.q, 4096}, {l.k, 256}, {l.v, 256}});
+            }
             if (l.bank >= 0) {
                 // Both readers see the same pre-mixer residual. Overlap the expert
                 // transfer with the mixer and the shared MLP.
@@ -549,6 +646,27 @@ struct Executor::Impl {
                 linear(model.head, x + (outputs - kept) * hidden,
                        static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
             }
+        }
+        if (reads_ahead) { ahead->join(stream); }
+        reads_ahead = false;
+    }
+
+    // A first prompt would load the prompt's kernels, cuBLAS's among them, as it reaches them:
+    // about 0.15 s. With host or disk experts only the products run here, not the experts'
+    // transfer.
+    void load_prompt_kernels() {
+        const int n = int(std::min(options.prefill_chunk, options.max_context - 1));
+        if (!delivery) {
+            const int from = std::min(int(options.max_context) - n, 2 * index_top);
+            CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
+            CUDA_CHECK(
+                cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
+            run(sequences.front(), n, from + n, 1, 0);
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
+            auto* x = static_cast<B*>(scratch.p);
+            linear(model.layers.front().up ? model.layers.front().up : model.head, x,
+                   x + n * hidden, latent, hidden, n);
         }
     }
 
@@ -649,8 +767,13 @@ ExpertRouteCounts Executor::expert_totals() const {
     return impl_->delivery ? impl_->delivery->totals() : ExpertRouteCounts{};
 }
 
+std::string Executor::expert_cpu_description() const {
+    return impl_->delivery ? impl_->delivery->cpu_description() : std::string{};
+}
+
 void Executor::warm_up() {
     auto& p = *impl_;
+    p.load_prompt_kernels();
     for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
     if (options().cuda_graphs) {
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));

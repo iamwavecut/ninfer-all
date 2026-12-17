@@ -13,6 +13,10 @@ struct Options {
     std::uint32_t image_cells{};
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> profile;
+    // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the
+    // rest (cpu_experts.h). Unset: each call splits its misses by measured CPU and bus speeds.
+    std::optional<float> expert_dma_share;
+    std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
     ExpertDiskReads disk{};
 };
 
@@ -43,6 +47,7 @@ public:
     void check_experts() const;
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
+    std::string expert_cpu_description() const; // ExpertDelivery::cpu_description
 
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;

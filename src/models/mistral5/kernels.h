@@ -38,8 +38,16 @@ void moe(const Layer& layer, const void* const* table, const int* ids, const flo
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
          cudaStream_t stream);
 std::size_t expert_workspace_bytes(int n);
+// The products of a call of fewer than grouped_pairs pairs, but for those whose ID is -1.
 void narrow_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
                     B* intermediate, B* products, int n, cudaStream_t stream);
+// The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says
+// that there are any (ExpertDelivery::Call).
+void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
+               int n, cudaStream_t stream);
+// The weighted and normalized latent sum of each token's products.
+void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
+             cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
                      B* intermediate, B* products, void* workspace, int n, cudaStream_t stream);
 
@@ -94,5 +102,17 @@ void select_positions(Attention a, const B* cache, const int* position, int limi
 inline constexpr int attention_pieces = 16, attention_parts = attention_pieces * 16 * (256 + 2);
 bool attend_tiles(Attention a, const B* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
+
+// BF16 matrices [rows][cols] over the same BF16 input rows [n][cols], for a call of a few tokens
+// (projection.cu); out[n][rows], BF16 or FP32.
+struct Projection {
+    Weight weights{};
+    void* out = nullptr;
+    int rows  = 0;
+    bool fp32 = false;
+};
+
+inline constexpr int projection_parts = 6, projection_tokens = 8;
+void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
 } // namespace ninfer::models::mistral5::kernels

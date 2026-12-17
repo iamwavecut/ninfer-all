@@ -55,14 +55,19 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 Nano requires --kv-dtype bf16");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
-        hybrid.adaptive_cache || hybrid.dma_share.value_or(1) != 1 || hybrid.cpu_threads ||
-        hybrid.route_bias || hybrid.experts_per_token.value_or(selected) != selected ||
+        hybrid.adaptive_cache || hybrid.route_bias ||
+        hybrid.experts_per_token.value_or(selected) != selected ||
         options.expert_placement == ExpertPlacement::Hot) {
-        throw std::invalid_argument("Mistral 5 Nano computes all ten routed experts on the GPU");
+        throw std::invalid_argument(
+            "Mistral 5 Nano runs all ten routed experts of a token, without "
+            "mapped misses, prefill buffers, an adaptive cache, a route "
+            "bias or hot placement");
     }
     if (options.expert_residency == ExpertResidency::Device &&
-        (!hybrid.record_profile.empty() || !hybrid.routing_profile.empty())) {
-        throw std::invalid_argument("Expert profiles require host or disk placement");
+        (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
+         !hybrid.routing_profile.empty())) {
+        throw std::invalid_argument("Expert DMA shares, CPU threads and routing profiles require "
+                                    "host or disk experts (--expert-residency host|disk)");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
@@ -112,6 +117,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.expert_cache_bytes = options.expert_cache_bytes;
+    run.expert_dma_share   = hybrid.dma_share;
+    run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
@@ -144,6 +151,16 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         "Mistral 5 Nano, %u sequences, %u prompt rows%s, %.0f MiB state, %.0f MiB expert cache",
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         double(memory.experts.cache_bytes) / 1048576);
+    if (!model->banks.empty()) {
+        const auto cpu = instance->executor->expert_cpu_description();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Nano: missing experts %s",
+                           cpu.empty()
+                               ? "copied to the GPU"
+                               : ("split between copies and " + cpu +
+                                  (hybrid.dma_share ? " (fixed share)" : " (by measured speeds)"))
+                                     .c_str());
+    }
     ConstructedMistral5 out;
     const auto& stats          = model->storage_stats();
     out.load.architecture      = "Mistral5ForCausalLM";
