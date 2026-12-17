@@ -234,7 +234,13 @@ ByteLevelPipeline validate_pipeline(const Json& root, const Json& model) {
 struct VocabMetadata {
     std::vector<std::string> id_to_token;
     std::unordered_map<std::string, int> token_to_id;
-    std::unordered_set<int> occupied_ids;
+    std::vector<bool> occupied_ids;
+
+    // Added tokens can fill gaps or extend id_to_token without entering the BPE vocabulary.
+    [[nodiscard]] bool has_id(int id) const noexcept {
+        const auto index = static_cast<std::size_t>(id);
+        return index < occupied_ids.size() && occupied_ids[index];
+    }
 };
 
 Json read_json_asset(std::string_view contents, std::string_view label) {
@@ -323,22 +329,32 @@ VocabMetadata load_vocab(const Json& model, std::string_view label) {
         throw std::invalid_argument("field model.vocab must not be empty in " + std::string(label));
     }
 
-    int max_id = -1;
     VocabMetadata metadata;
+    // Distinct nonnegative IDs require at least vocab.size() slots. Sparse IDs can need more.
+    std::vector<const std::string*> by_id(vocab.size());
+    metadata.token_to_id.reserve(vocab.size());
+
     for (const auto& item : vocab.items()) {
-        const int id = parse_token_id(item.value(), "model.vocab", label);
-        if (!metadata.occupied_ids.insert(id).second) {
+        const int id     = parse_token_id(item.value(), "model.vocab", label);
+        const auto index = static_cast<std::size_t>(id);
+        if (index >= by_id.size()) { by_id.resize(index + 1); }
+        if (by_id[index]) {
             throw std::invalid_argument("field model.vocab has duplicate id in " +
                                         std::string(label));
         }
-        max_id = std::max(max_id, id);
+        by_id[index] = &item.key();
+        metadata.token_to_id.emplace(item.key(), id);
     }
 
-    metadata.id_to_token.resize(static_cast<std::size_t>(max_id + 1));
-    for (const auto& item : vocab.items()) {
-        const int id = parse_token_id(item.value(), "model.vocab", label);
-        metadata.id_to_token.at(static_cast<std::size_t>(id)) = item.key();
-        metadata.token_to_id.emplace(item.key(), id);
+    // The JSON object owns its keys until both indexes are complete. A null slot is a gap,
+    // distinct from a token whose spelling is empty.
+    metadata.id_to_token.resize(by_id.size());
+    metadata.occupied_ids.resize(by_id.size());
+    for (std::size_t id = 0; id < by_id.size(); ++id) {
+        if (by_id[id]) {
+            metadata.id_to_token[id]  = *by_id[id];
+            metadata.occupied_ids[id] = true;
+        }
     }
     return metadata;
 }
@@ -410,11 +426,9 @@ int parse_added_token_decoder_id(std::string_view key, std::string_view label) {
     return static_cast<int>(parsed);
 }
 
-std::vector<AddedToken>
-load_added_tokens(const Json& root, std::string_view label, std::vector<std::string>& id_to_token,
-                  const std::unordered_set<int>& occupied_vocab_ids,
-                  const std::unordered_map<std::string, int>& occupied_vocab_tokens,
-                  bool normalizing) {
+std::vector<AddedToken> load_added_tokens(const Json& root, std::string_view label,
+                                          VocabMetadata& vocab, bool normalizing) {
+    auto& id_to_token = vocab.id_to_token;
     const Json& added = require_array_field(root, "added_tokens", label);
     std::vector<AddedToken> tokens;
     tokens.reserve(added.size());
@@ -426,9 +440,9 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
         const auto index = static_cast<std::size_t>(token.id);
         // An added token may repeat its own vocabulary entry (DeepSeek's BOS, EOS and pad are in
         // both); it then matches in the text as any added token does.
-        const auto entry   = occupied_vocab_tokens.find(token.content);
-        const bool repeats = entry != occupied_vocab_tokens.end() && entry->second == token.id;
-        if (occupied_vocab_ids.contains(token.id) && !repeats) {
+        const auto entry   = vocab.token_to_id.find(token.content);
+        const bool repeats = entry != vocab.token_to_id.end() && entry->second == token.id;
+        if (vocab.has_id(token.id) && !repeats) {
             throw std::invalid_argument("field added_tokens overlaps existing id in " +
                                         std::string(label));
         }
@@ -436,7 +450,7 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
             throw std::invalid_argument("field added_tokens has duplicate id in " +
                                         std::string(label));
         }
-        if ((entry != occupied_vocab_tokens.end() && !repeats) ||
+        if ((entry != vocab.token_to_id.end() && !repeats) ||
             !seen_added_contents.emplace(token.content, token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
@@ -448,11 +462,9 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
     return tokens;
 }
 
-void merge_added_tokens_decoder(const Json& root, std::string_view label,
-                                std::vector<std::string>& id_to_token,
-                                const std::unordered_set<int>& occupied_vocab_ids,
-                                const std::unordered_map<std::string, int>& occupied_vocab_tokens,
+void merge_added_tokens_decoder(const Json& root, std::string_view label, VocabMetadata& vocab,
                                 std::vector<AddedToken>& tokens, bool normalizing) {
+    auto& id_to_token   = vocab.id_to_token;
     const Json& decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;
     std::unordered_map<std::string, int> token_by_content;
@@ -482,12 +494,11 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
             }
             continue;
         }
-        if (occupied_vocab_ids.contains(id)) {
+        if (vocab.has_id(id)) {
             throw std::invalid_argument("added_tokens_decoder overlaps vocabulary id " +
                                         std::to_string(id));
         }
-        if (token_by_content.contains(token.content) ||
-            occupied_vocab_tokens.contains(token.content)) {
+        if (token_by_content.contains(token.content) || vocab.token_to_id.contains(token.content)) {
             throw std::invalid_argument("conflicting added-token content mapping for " +
                                         token.content);
         }
@@ -1888,17 +1899,11 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     split_                           = pipeline.split;
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
-    decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
-    valid_token_ids_.resize(decoded_token_bytes_.size());
-    for (const int id : vocab_metadata.occupied_ids) {
-        valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
-    }
-    added_tokens_ =
-        load_added_tokens(root, tokenizer_label, decoded_token_bytes_, vocab_metadata.occupied_ids,
-                          vocab_metadata.token_to_id, nfc_);
-    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
+    added_tokens_                = load_added_tokens(root, tokenizer_label, vocab_metadata, nfc_);
+    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, vocab_metadata,
                                added_tokens_, nfc_);
+    decoded_token_bytes_ = std::move(vocab_metadata.id_to_token);
+    valid_token_ids_     = vocab_metadata.occupied_ids;
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) { index_added_token(index); }
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());
@@ -1921,7 +1926,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         if (!added_token_ids[index]) {
             token = decode_byte_level_token(token, id);
             if (words) { words->insert(id, token); }
-        } else if (words && vocab_metadata.occupied_ids.contains(id)) {
+        } else if (words && vocab_metadata.has_id(id)) {
             words->insert(id, decode_byte_level_token(token, id, true));
         }
     }
@@ -1945,8 +1950,7 @@ void Tokenizer::load_sentencepiece(const nlohmann::json& root, const nlohmann::j
         decoded_token_bytes_[id] = decode_sentencepiece_token(vocab.id_to_token[id]);
     }
     auto symbols = std::make_shared<SentencePieceSymbols>(vocab.id_to_token);
-    valid_token_ids_.assign(decoded_token_bytes_.size(), false);
-    for (const int id : vocab.occupied_ids) { valid_token_ids_[static_cast<std::size_t>(id)] = true; }
+    valid_token_ids_ = std::move(vocab.occupied_ids);
     // Added tokens may repeat a vocabulary entry (<bos>, <eos>, ...); their content is matched in
     // the input text and decodes as itself.
     const auto add = [&](AddedToken token) {

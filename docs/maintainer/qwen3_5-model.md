@@ -601,6 +601,16 @@ reuses the work of earlier requests:
 
 #### Tokenization
 
+The shared loader reserves the token-to-ID index and reads the BPE vocabulary once.
+It checks for duplicate IDs with a temporary table of pointers to JSON keys.
+It then copies the spellings in ID order and records occupied IDs in a bitmap.
+Added tokens can fill gaps without becoming ordinary BPE entries.
+
+On an Apple M2 Max with Apple Clang 21 (`-O3`), median tokenizer construction took
+465 ms for Gemma 4 26B-A4B IT, 297 ms for Qwen3.5-4B and 277 ms for Qwen4-35B-A3B.
+Each measurement used nine timed loads after one warm-up, including JSON parsing and
+excluding file reads. The fixtures used an empty added-token decoder and EOS ID 1.
+
 The frontend skips to the next possible added token when all markers start with the same byte.
 It checks the second byte before comparing candidates and keeps their match order and literal
 span exclusions. A one-byte marker can precede any byte.

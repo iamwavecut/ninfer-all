@@ -537,6 +537,36 @@ int test_tokenizer_config_merge() {
     return failures;
 }
 
+int test_large_sparse_vocabulary() {
+    using Json = nlohmann::json;
+    Json vocab = {{"a", 0}, {"b", 1}, {"ab", 90'000}};
+    for (int id = 2; id < 80'000; ++id) { vocab[std::to_string(id)] = id; }
+    Json root = {{"model",
+                  {{"type", "BPE"},
+                   {"vocab", std::move(vocab)},
+                   {"merges", Json::array({Json::array({"a", "b"})})}}},
+                 {"added_tokens", Json::array({added(85'000, "<extra>")})}};
+    const auto load = [&] {
+        const auto text = root.dump();
+        return fi::Tokenizer({text, R"({"added_tokens_decoder":{}})", R"({"eos_token_id":1})"});
+    };
+    const auto tokenizer = load();
+    const std::vector<int> expected{90'000, 85'000, 1};
+    int failures = check(tokenizer.encode("ab<extra>b") == expected &&
+                             tokenizer.decode(expected) == "ab<extra>b" &&
+                             !tokenizer.is_valid_token(80'000),
+                         "sparse vocabulary lost a merge, an added token or an ID gap");
+
+    root["added_tokens"] = Json::array({added(90'000, "<extra>")});
+    failures += check(throws_invalid_argument(load), "added token replaced an occupied ID");
+    root["added_tokens"] = Json::array();
+    root["model"]["vocab"]["z"] = 1;
+    failures += check(throws_invalid_argument(load), "duplicate vocabulary ID was accepted");
+    root["model"]["vocab"]["z"] = -1;
+    failures += check(throws_invalid_argument(load), "negative vocabulary ID was accepted");
+    return failures;
+}
+
 int test_bpe_merge_order() {
     const std::string tokenizer_json = nlohmann::json{
         {"model",
@@ -5905,6 +5935,7 @@ int main() {
     failures += test_declared_frontend_semantics();
     failures += test_ngram_proposal_only_sources();
     failures += test_tokenizer_config_merge();
+    failures += test_large_sparse_vocabulary();
     failures += test_bpe_merge_order();
     failures += test_boundary_aware_tokenization();
     failures += test_sentencepiece_symbols();
