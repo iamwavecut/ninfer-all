@@ -236,7 +236,8 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 ## Qwen4-35B-A3B
 
 The [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored) artifact uses
-ISTA-DASLab’s GSQ-RCO quantization. It is the only IQ3_XXS variant in the catalog.
+ISTA-DASLab’s GSQ-RCO quantization. The memory estimate below applies only to this build.
+For UkisAI’s fine-tune, see [Swift](#swift-qwen4-35b-a3b).
 From the repository root, [download](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) the model and its
 recommended BF16 table. Choose **one** launch command.
 
@@ -299,6 +300,22 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
   For the RTX 5080, see [UD-IQ4_XS with host experts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b).
 - **The launchers.** `run.sh <key>` and `run.bat <key>` start these files with the model and table
   that `download-model.sh <key>` and `download-model.bat <key>` fetch: `--list` shows the keys.
+
+### Swift Qwen4-35B-A3B
+
+Choose `qwen4-35b-a3b-swift-iq3_xxs` (17.04 GiB) or `qwen4-35b-a3b-swift-iq4_xs` (20.15 GiB).
+Both use the same [BF16 n-gram table](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables).
+Allow 55.19 or 58.30 GiB of disk space respectively if you also need the table.
+
+```bash
+model=qwen4-35b-a3b-swift-iq3_xxs
+./scripts/download-model.sh "$model"
+./scripts/run.sh "$model" -- --max-context 4096
+```
+
+The model names the original IQ4_NL table (10.73 GiB). The engine reports the difference
+when it loads BF16. If you already have the model and want the original table, download
+`qwen4-35b-a3b-ngram-iq4_nl` and pass its file to `ninfer-serve` with `--ngram-table`.
 
 ## Edge0-145B and Edge0-120B
 
