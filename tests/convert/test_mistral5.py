@@ -5,7 +5,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tools.convert.mistral5 import expert_bank, pack_mxfp4
+from tools.convert.mistral5 import draft_head, expert_bank, pack_mxfp4
+from tools.convert.sources.logical import array_source
 from tools.convert.sources.safetensors import SafetensorsSource
 
 
@@ -35,6 +36,27 @@ def test_stored_experts(tmp_path):
         np.testing.assert_array_equal(blocks[..., 0], scales[2:13])
         unpacked = np.concatenate((blocks[..., 1:] % 16, blocks[..., 1:] // 16), axis=-1)
         np.testing.assert_array_equal(unpacked.reshape(11, cols), codes[2:13])
+
+
+def test_draft_head():
+    rng = np.random.default_rng(7)
+    head = rng.normal(0, .02, (6, 96)).astype(np.float32)
+    head[2, 32:64] = 0
+    source = draft_head(array_source(torch.from_numpy(head).to(torch.bfloat16), "head"))
+    stored = torch.from_numpy(head).to(torch.bfloat16).to(torch.float32).numpy().reshape(6, 3, 32)
+    blocks = source.read_encoded(1, 6).codes.numpy().reshape(5, 3, 18)
+    for row in range(5):
+        for group in range(3):
+            x = stored[row + 1, group].astype(np.float64)
+            scale = np.frombuffer(blocks[row, group, :2].tobytes(), "<f2")[0].astype(np.float64)
+            codes = np.concatenate((blocks[row, group, 2:] % 16, blocks[row, group, 2:] // 16))
+            assert abs(scale) == abs(np.float16(np.abs(x).max() / 8))
+            decoded = scale * (codes.astype(np.float64) - 8)
+            # The value opposite the largest one saturates at seven steps.
+            assert np.all(np.abs(decoded - x) <= abs(scale) * 1.001)
+            np.testing.assert_array_equal(
+                source.values((row + 1) * 96 + group * 32, (row + 1) * 96 + group * 32 + 32),
+                decoded.astype(np.float32))
 
 
 def test_invalid_blocks():

@@ -921,7 +921,7 @@
         "moe_route/bf16/2560": [[8, ""]],
         "q6_head/248320x2048": [[2, ""], [3, "small_t"], [8, ""]]
      }},
-    {"hardware_class": "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Workstation Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; PTQ1_0 matrix async tiles at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28",
+    {"hardware_class": "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Workstation Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; PTQ1_0 matrix async tiles at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28; gguf_grouped_columns, gguf_projection, hyper_connection, moe_dense_rows, moe_route, q6_head keys at 600 W, 2026-12-17",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[65536, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w3": [[8192, "16x1x32"], [1048576, "8x2x32q"]],
@@ -1083,7 +1083,28 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]]
+        "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]],
+        "gguf_grouped_columns/q5_k": [[4, "four"], [8, "eight"]],
+        "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[3, ""], [4, "static_k"], [5, "aligned_r4"], [7, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x4096": [[8, "aligned_r2"]],
+        "gguf_projection/q8_0/2048x6144": [[3, "aligned_r2"], [4, "static_k"], [5, "aligned_r4"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/256x2048": [[3, "static_k"], [5, ""], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "aligned_r4"], [5, ""], [6, "aligned_r4"], [8, "static_k"]],
+        "hyper_connection/bf16/2048": [[8, ""]],
+        "hyper_connection/bf16/2560": [[8, ""]],
+        "hyper_connection/bf16/5120": [[8, ""]],
+        "hyper_connection/q8_0/2048": [[8, ""]],
+        "hyper_connection/q8_0/2560": [[1, "narrow"], [8, ""]],
+        "hyper_connection/q8_0/5120": [[8, ""]],
+        "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_route/bf16/2048": [[3, "two_columns"], [6, ""], [8, "two_columns"]],
+        "moe_route/bf16/2560": [[3, ""], [4, "two_columns"], [8, ""]],
+        "q6_head/248320x2048": [[8, ""]]
      }},
     {"hardware_class": "nvidia-tesla-v100-sxm2-32gb-sm70", "multiprocessors": 80, "origin": "built in: Tesla V100-SXM2-32GB at 300 W, 2026-10-15; GDN routes measured at 300 W, 2026-10-16; GGUF routes at 300 W, 2026-11-19; calibrated route catalog at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24",
      "routes": {

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .gguf_blocks import dequantize_mxfp4
+from .gguf_blocks import dequantize_mxfp4, dequantize_q4_0, quantize_q4_0
 from .methods import import_encoded
 from .model import Model, Parameter
 from .sources.logical import EncodedRows, LogicalSource
@@ -62,6 +62,23 @@ def expert_bank(store, prefix, projection, count, rows, cols, consumed):
         return torch.from_numpy(floats[begin-a*cols:end-a*cols])
 
     return LogicalSource((count * rows, cols), prefix, values, encoded)
+
+
+def draft_head(head: LogicalSource) -> LogicalSource:
+    """The output head's rows as ggml Q4_0 blocks. The MTP block drafts through them; the target
+    verifies with the BF16 head."""
+    cols = head.shape[1]
+
+    def encoded(begin, end):
+        blocks = quantize_q4_0(head.rows(begin, end).to(torch.float32).numpy())
+        return EncodedRows("gguf_q4_0", torch.from_numpy(blocks), torch.empty(0, dtype=torch.float16))
+
+    def values(begin, end):
+        a, b = begin // cols, -(-end // cols)
+        floats = dequantize_q4_0(encoded(a, b).codes.numpy()).reshape(-1)
+        return torch.from_numpy(floats[begin-a*cols:end-a*cols])
+
+    return LogicalSource(head.shape, f"q4_0({head.label})", values, encoded)
 
 
 def tekken_resources(data: dict, vocab: int):
@@ -157,10 +174,14 @@ def build_model(store: SafetensorsSource) -> Model:
         model.add(Parameter(path, dims, tensor_source(store, name, dims, source_shape=info.shape),
                             direct_format="bf16" if info.dtype == "BF16" else "fp32",
                             residency=component))
+    head = draft_head(model.parameters["text/output/weight"].source)
+    model.components["text"]["proposal"] = {"domain": "full"}
+    model.add(Parameter("proposal/head", head.shape, head, inputs=("mtp/final_hidden",),
+                        direct_format="gguf_q4_0", residency="proposal"))
     return model
 
 
 def configure(model, recipe):
     for name, parameter in model.parameters.items():
-        if parameter.direct_format == "gguf_mxfp4":
+        if parameter.direct_format in ("gguf_mxfp4", "gguf_q4_0"):
             recipe.assign(name, method=import_encoded)

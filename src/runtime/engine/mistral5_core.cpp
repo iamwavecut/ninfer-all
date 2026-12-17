@@ -33,7 +33,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         spec.mtp_policy != MtpDraftPolicy::Fixed || spec.mtp_attention_window.value_or(0) ||
         (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes || spec.draft_confidence ||
         spec.draft_experts || !spec.draft_model.empty() ||
-        spec.proposal_head == ProposalHead::Optimized) {
+        (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
         throw std::invalid_argument(
             "Mistral 5 Nano runs on one GPU with context lookup or up to three MTP drafts");
     }
@@ -72,12 +72,19 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
+    const auto& proposal = reader.directory().component("text").proposal;
+    const bool draft_head =
+        proposal && !proposal->indexed && spec.proposal_head != ProposalHead::Full;
+    if (spec.proposal_head == ProposalHead::Optimized && !draft_head) {
+        throw std::invalid_argument("--lm-head-draft: the artifact stores no draft head over the "
+                                    "whole vocabulary");
+    }
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    auto model =
-        load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes, mtp,
-             options.enable_vision, options.embedding_residency == EmbeddingResidency::Host, device,
-             &options.startup_observer);
+    auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
+                      mtp, draft_head, options.enable_vision,
+                      options.embedding_residency == EmbeddingResidency::Host, device,
+                      &options.startup_observer);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {

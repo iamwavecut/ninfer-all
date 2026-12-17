@@ -10,6 +10,7 @@
 #include "models/inkling2/vision_kernels.h"
 
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/linear.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -195,12 +196,17 @@ struct Executor::Impl {
             }
         }
         if (m.mtp) {
-            draft_ids            = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
-            draft_probs          = DeviceBuffer(options.mtp_tokens * sizeof(float));
-            draft_state          = DeviceBuffer(hidden * sizeof(B));
-            auto bytes           = ops::argmax_logprobs_workspace_bytes(vocab, 1);
-            head_space           = std::make_unique<WorkspaceArena>(bytes);
-            drafted = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            draft_ids   = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
+            draft_probs = DeviceBuffer(options.mtp_tokens * sizeof(float));
+            draft_state = DeviceBuffer(hidden * sizeof(B));
+            auto bytes  = ops::argmax_logprobs_workspace_bytes(vocab, 1);
+            if (const auto& head = m.mtp->head) {
+                bytes = std::max(
+                    bytes, ops::linear_workspace_capacity_bytes(head->qtype, vocab, hidden,
+                                                                ops::LinearPolicy::AllowA8, 1, 1));
+            }
+            head_space = std::make_unique<WorkspaceArena>(bytes);
+            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
@@ -656,8 +662,14 @@ struct Executor::Impl {
             routed_experts(l, down, x, routed, tmp, 1);
         }
         kernels::residual_norm(sum, y, routed, d.norm, nullptr, state, 1, stream);
-        linear(model.head, state, logits.p, vocab, hidden, 1);
         Tensor head(logits.p, DType::BF16, {vocab, 1});
+        if (d.head) {
+            auto scope = head_space->scope();
+            ops::linear(Tensor(state, DType::BF16, {hidden, 1}), *d.head, head,
+                        ops::LinearPolicy::AllowA8, *head_space, stream);
+        } else {
+            linear(model.head, state, logits.p, vocab, hidden, 1);
+        }
         Tensor token(ids + j + 1, DType::I32, {1}),
             logprob(static_cast<float*>(draft_probs.p) + j, DType::FP32, {1});
         auto scope = head_space->scope();

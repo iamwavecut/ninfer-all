@@ -1,4 +1,6 @@
 #include "models/mistral5/model.h"
+#include "artifact/views.h"
+#include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <utility>
@@ -15,8 +17,8 @@ bool is_mistral5(const artifact::Reader& reader) {
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool vision, bool host_embedding, DeviceContext& device,
-                            const StartupObserver* observer) {
+                            bool mtp, bool draft_head, bool vision, bool host_embedding,
+                            DeviceContext& device, const StartupObserver* observer) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -209,6 +211,10 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             bind(b.down, prefix + "feed_forward/w2/weight", {2048, 6144});
         }
     }
+    std::optional<artifact::ParameterReference> drafts;
+    if (mtp && draft_head) {
+        drafts = binder.parameter("proposal/head", {vocab, hidden}, artifact::Residency::Device);
+    }
     StoredExpertBanks stored(reader, banks,
                              {.experts = experts, .width = width, .input = latent, .gated = false});
     out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
@@ -217,6 +223,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
+    if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
     out.banks = std::move(stored).resolve(reader, out.backing);
     if (!banks.empty()) {
         for (const auto& file : reader.directory().files) {
