@@ -1,13 +1,17 @@
 // FP64 references over the actual BF16 inputs, at the Nano release's head and expert sizes.
+#include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
@@ -208,6 +212,40 @@ void recurrent(const std::vector<int>& chunks) {
     for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], 2e-5, "GDP state"); }
 }
 
+// A few tokens' projections: matrices of several heights in one launch.
+void projections(int n, int cols) {
+    const int rows[] = {40, 4, 512, 33};
+    Array<B> x(std::size_t(n) * cols);
+    x.random();
+    std::vector<std::unique_ptr<Array<B>>> weights, outs;
+    Array<float> wide(std::size_t(n) * rows[2]);
+    std::vector<k::Projection> list;
+    for (int r : rows) {
+        weights.push_back(std::make_unique<Array<B>>(std::size_t(r) * cols));
+        outs.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
+        weights.back()->random(.1f);
+        const bool fp32 = list.size() == 2;
+        list.push_back(
+            {weights.back()->p(), fp32 ? static_cast<void*>(wide.p()) : outs.back()->p(), r, fp32});
+    }
+    k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
+    wide.load();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        outs[i]->load();
+        for (int t = 0; t < n; ++t) {
+            for (int r = 0; r < rows[i]; ++r) {
+                double z = 0;
+                for (int c = 0; c < cols; ++c) {
+                    z += double((*weights[i])[r * cols + c]) * double(x[t * cols + c]);
+                }
+                const int at = t * rows[i] + r;
+                close(list[i].fp32 ? double(wide[at]) : double((*outs[i])[at]), z, 1e-5,
+                      "projection", list[i].fp32 ? 1e-5 : .005);
+            }
+        }
+    }
+}
+
 void routing() {
     Array<float> logits(2 * experts), bias(experts), w(2 * selected);
     Array<int> ids(2 * selected);
@@ -236,6 +274,36 @@ void routing() {
 }
 
 // One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
+// The CPU's products of every pair, of every backend this machine has, are the GPU's bit for bit.
+void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& ids, Array<B>& x,
+              const Array<B>& rows) {
+    constexpr int bytes = latent * width / 32 * 17;
+    std::vector<int> used(ids.host);
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    std::vector<std::vector<const std::byte*>> blobs;
+    for (int e : used) {
+        blobs.push_back({reinterpret_cast<const std::byte*>(&up.host[std::size_t(e) * bytes]),
+                         reinterpret_cast<const std::byte*>(&down.host[std::size_t(e) * bytes])});
+    }
+    using Backend = ops::GgufCpuBackend;
+    for (auto backend : {Backend::Scalar, Backend::Avx2, Backend::Avx512Vnni}) {
+        if (!ops::gguf_cpu_backend_available(backend)) { continue; }
+        for (unsigned threads : {1U, 5U}) {
+            CpuSpinPool pool(threads, false);
+            CpuExperts cpu(backend);
+            std::vector<B> out(rows.host.size());
+            const auto done = cpu.compute({0, used, blobs, ids.host,
+                                           reinterpret_cast<const std::byte*>(x.host.data()),
+                                           reinterpret_cast<std::byte*>(out.data()), &pool});
+            expect(done.bytes == out.size() * sizeof(B), "CPU expert product bytes");
+            expect(std::memcmp(out.data(), rows.host.data(), done.bytes) == 0,
+                   std::string("CPU expert rows differ from the GPU's, ") +
+                       ops::gguf_cpu_backend_name(backend));
+        }
+    }
+}
+
 void products(int n, int used) {
     constexpr int bytes = latent * width / 32 * 17;
     const int pairs     = n * selected;
@@ -280,6 +348,7 @@ void products(int n, int used) {
         }
         return z;
     };
+    if (n * selected < k::grouped_pairs) { cpu_rows(up, down, ids, x, y); }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
@@ -514,8 +583,10 @@ int main() {
         wide();
         recurrent({3, 2});
         recurrent({130, 5, 97});
+        for (int n : {1, 2, 3, 7}) { projections(n, n == 3 ? 768 : 3072); }
         routing();
         products(1, selected);
+        products(6, 14);
         products(190, 14);
         attention(index_top - 1, 5);
         attention(index_top - 20, 41);

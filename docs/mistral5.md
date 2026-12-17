@@ -26,8 +26,11 @@ starts the API server. Choose the expert placement for your machine.
   before the context, workspace, image encoder and drafter.
 
 With host or disk placement, the device holds about 9.3 GiB of fixed text weights, banks for
-one or two layers' experts, and a cache sized from free memory. All ten selected experts run on the
-GPU. CPU expert products, tensor parallelism and pipeline stages are unavailable for this model.
+one or two layers' experts, and a cache sized from free memory. The GPU copies and runs part of the
+experts a decode step misses in the cache while CPU threads compute the others from the host
+copy, bit for bit as the GPU would. `--expert-dma-share auto` (the default) splits them by measured
+CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Tensor
+parallelism and pipeline stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span while the previous
 layer computes. The start log names the span. Free memory bounds it, because the span's residual
@@ -48,7 +51,7 @@ limit. Tool calls and video are unavailable.
 ```bash
 ninfer "$model" --expert-residency host --vision --vision-residency resident \
   --vision-max-merged 128 --messages examples/cli/messages/image_natural.json
-ninfer "$model" --expert-residency host --spec mtp --draft-tokens 3 \
+ninfer "$model" --expert-residency host --spec mtp --draft-tokens 2 \
   --prompt 'Write a Python function to sum a list.'
 ```
 
@@ -60,7 +63,7 @@ Causal scoring accepts text.
 
 Drafting is optional. The MTP block pairs a token embedding with the preceding hidden state,
 has its own sparse attention cache, and shares the target embedding and output matrices.
-Use one to three drafts. The engine verifies them with the target. A verification keeps the
+Use one to three drafts; [two were fastest](#measurements) on both measured cards. The engine verifies them with the target. A verification keeps the
 recurrent state after every token, so a round that rejects drafts continues from the last accepted
 one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
 `--ngram-draft-tokens` for this drafter.
@@ -72,14 +75,18 @@ a 40,960-token context, on the published MXFP4 file. The CLI summary gives both 
 
 | Card | Experts | Prompt tokens | Prompt tok/s | Decode tok/s |
 |---|---|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 2,082 | 8,560 | 138.8 |
-| | GPU | 32,398 | 10,900 | 133.6 |
-| | RAM, 8 GiB GPU cache | 32,398 | 7,500 | 85.9 |
-| RTX 3090, 320 W, PCIe 4.0 x16 | RAM, automatic GPU cache | 2,082 | 1,020 | 51.2 |
-| | RAM, automatic GPU cache | 32,398 | 2,460 | 51.7 |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 2,082 | 8,780 | 167.7 |
+| | GPU | 32,398 | 10,800 | 159.8 |
+| | RAM, 16 GiB GPU cache | 2,082 | 2,160 | 133.0 |
+| RTX 3090, 320 W, PCIe 4.0 x16 | RAM, automatic GPU cache | 2,082 | 1,000 | 60.9 |
+| | RAM, automatic GPU cache | 32,398 | 2,440 | 61.5 |
 
-With three MTP drafts and the 2,082-token prompt, the RTX PRO 6000 decoded 256 tokens at
-156.8 tok/s, 2.43 tokens a round.
+MTP drafts after the 2,082-token prompt, with the experts as in the first row of each card:
+
+| Card | No drafts | One | Two | Three |
+|---|---:|---:|---:|---:|
+| RTX PRO 6000, 256 new tokens | 167.7 | 192.2 | 198.3 | 182.7 |
+| RTX 3090, 128 new tokens | 62.4 | 64.1 | 69.3 | 64.8 |
 
 ## Prefix reuse
 
@@ -108,6 +115,10 @@ A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores mult
 them by the MXFP4 blocks, decoded to BF16 without rounding. The recurrence runs in spans of 64
 tokens as one affine update. Tensor cores also score a chunk's index queries and run its
 attention. Pascal, Volta and Turing use FP32 kernels for these steps.
+
+A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
+with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
+the cache while the mixer runs.
 [Mistral's vLLM implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/main/vllm/models/mistral/mistral_large5/nvidia)
 can quantize selected projections and activations to MXFP8. Output tokens can differ.
 
