@@ -103,6 +103,9 @@ and prefill remain outside speculative acceleration. A later request cannot enab
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
 
+On Qwen4 and Flash-Next, [`--qsa-indexer-dtype`](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys)
+sets the storage format of the sparse-attention index independently of the KV cache.
+
 ## Stop the server
 
 Press Ctrl+C twice to stop the server. The first press only shows a prompt on the console's bottom

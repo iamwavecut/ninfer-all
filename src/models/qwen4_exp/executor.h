@@ -127,6 +127,11 @@ struct ExecutorOptions {
     // leaves it off and builds the executor again with it where the sequences' own pools do not
     // fit the device.
     bool kv_resident_shared = false;
+    // The indexer's pooled keys' format (ops::qsa_indexer_select): FP32, BF16 (256 bytes a block
+    // instead of 512), INT8 with a scale a key (132) or E4M3 (128): half or about a quarter of
+    // their device memory and of the bytes a query's scoring reads. The selection follows the
+    // stored keys, so it can differ from FP32's near ties.
+    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
     // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
     // KV stays on the device when, once everything else is allocated, it leaves room for the
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'

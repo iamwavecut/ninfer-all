@@ -50,6 +50,24 @@ attention over 1K to 256K synthetic keys, FP16 storage leaves a 2.4 to 3.1 times
 error than BF16 at every length; in the model the differences go both ways, with no trend in
 length, so BF16 stays the default.
 
+## Pooled index keys
+
+For Qwen4 and Flash-Next, `ninfer-serve` and `ninfer-perplexity` accept
+`--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3`. The indexer stores one key per four
+positions. It scores those keys in FP32 to select the blocks for sparse attention.
+This setting is independent of `--kv-dtype`. A smaller format can change the selection
+and the generated output. Use the same format when comparing perplexity runs.
+
+| Format | Storage per key | Qwen4-35B-A3B at 524,288 positions per sequence |
+|---|---:|---:|
+| `fp32` (default) | 512 bytes | 704 MiB |
+| `bf16` | 256 bytes | 352 MiB |
+| `int8` with one FP32 scale | 132 bytes | 181.5 MiB |
+| `fp8_e4m3` without scaling | 128 bytes | 176 MiB |
+
+These figures cover the pooled keys of the ten main sparse-attention layers and the MTP
+layer. The keys stay on the GPU even when KV streams from host memory.
+
 ## Streamed sparse-attention KV
 
 Each query of a sparse-attention layer reads 512 blocks of four positions that the indexer selects
@@ -229,8 +247,8 @@ Qwen3.5 family uses. A position costs 24 KiB in `bf16` (the default), 18.4 KiB i
 `bf16p`, 12.4 KiB in `int8`, 12.1 KiB
 in `fp8`, 9.6 KiB in `rk8v4`, 9.4 KiB in `k8v4`, 6.8 KiB in `nvfp4`, 6.6 KiB in `rk4v4` and
 `rk4v4-e8`, 5.1 KiB in `rk2v4-e8`, and 6.5, 5.0 and 3.5 KiB in the [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)
-`sk4v4`, `sk4v2` and `sk2v2`; the indexer's pooled keys stay FP32 beside it, another
-1.5 KiB a position in every format. The sparse attention decodes each row it reads, keys in the
+`sk4v4`, `sk4v2` and `sk2v2`. The [pooled index keys](#pooled-index-keys) add 1.5 KiB
+a position in the default FP32 format over the twelve main sparse-attention layers. The sparse attention decodes each row it reads, keys in the
 rotated basis the cache stores them in. What the quantized formats cost in quality has not been
 measured on this model yet.
 
