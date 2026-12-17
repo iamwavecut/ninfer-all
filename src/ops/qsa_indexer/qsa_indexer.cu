@@ -1268,16 +1268,16 @@ void launch_pool(const Tensor& projection, const int* first, const Tensor& key_n
     const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
     // Chosen by conditionals, as launch_select_span chooses the scoring kernels.
-    const int format = key_format(pooled);
-    const bool yarn  = rope.scaled != 0;
+    const int format  = key_format(pooled);
+    const bool scaled = rope.scaled != 0;
     auto* const pool_kernel =
         format == kKeysBf16
-            ? (yarn ? qsa_pool_kernel<true, kKeysBf16> : qsa_pool_kernel<false, kKeysBf16>)
+            ? (scaled ? qsa_pool_kernel<true, kKeysBf16> : qsa_pool_kernel<false, kKeysBf16>)
         : format == kKeysInt8
-            ? (yarn ? qsa_pool_kernel<true, kKeysInt8> : qsa_pool_kernel<false, kKeysInt8>)
+            ? (scaled ? qsa_pool_kernel<true, kKeysInt8> : qsa_pool_kernel<false, kKeysInt8>)
         : format == kKeysFp8
-            ? (yarn ? qsa_pool_kernel<true, kKeysFp8> : qsa_pool_kernel<false, kKeysFp8>)
-            : (yarn ? qsa_pool_kernel<true, kKeysFp32> : qsa_pool_kernel<false, kKeysFp32>);
+            ? (scaled ? qsa_pool_kernel<true, kKeysFp8> : qsa_pool_kernel<false, kKeysFp8>)
+            : (scaled ? qsa_pool_kernel<true, kKeysFp32> : qsa_pool_kernel<false, kKeysFp32>);
     pdl::launch_arch(static_cast<unsigned>(tokens / kBlock + 1), kHeadDim, 0, stream, pool_kernel,
                      static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
                      direct_weight(key_norm), eps, unit_offset,
@@ -1367,8 +1367,8 @@ void launch_select_span(const Tensor& projection, const int* first,
     const bool split       = split_selection(capacity);
     // The kernels are chosen by conditionals: MSVC's host pass cannot deduce one pointer type
     // from these template-ids.
-    const int format = key_format(pooled);
-    const bool yarn  = rope.scaled != 0;
+    const int format  = key_format(pooled);
+    const bool scaled = rope.scaled != 0;
     // The scalar scoring zeroes the state of a selection in one launch.
     const bool one_launch =
         split && route == ScoreRoute::Scalar && one_select_launch(tokens, capacity);
@@ -1382,13 +1382,13 @@ void launch_select_span(const Tensor& projection, const int* first,
                 2 * multiprocessors,
                 scalar_ctas(tokens, capacity, scalar_plan(tokens, capacity, multiprocessors)));
             auto* const score_kernel =
-                format == kKeysBf16   ? (yarn ? qsa_score_kernel<true, kKeysBf16>
+                format == kKeysBf16   ? (scaled ? qsa_score_kernel<true, kKeysBf16>
                                               : qsa_score_kernel<false, kKeysBf16>)
-                : format == kKeysInt8 ? (yarn ? qsa_score_kernel<true, kKeysInt8>
+                : format == kKeysInt8 ? (scaled ? qsa_score_kernel<true, kKeysInt8>
                                               : qsa_score_kernel<false, kKeysInt8>)
                 : format == kKeysFp8
-                    ? (yarn ? qsa_score_kernel<true, kKeysFp8> : qsa_score_kernel<false, kKeysFp8>)
-                    : (yarn ? qsa_score_kernel<true, kKeysFp32>
+                    ? (scaled ? qsa_score_kernel<true, kKeysFp8> : qsa_score_kernel<false, kKeysFp8>)
+                    : (scaled ? qsa_score_kernel<true, kKeysFp32>
                             : qsa_score_kernel<false, kKeysFp32>);
             pdl::launch_arch(static_cast<unsigned>(ctas), kScoreThreads, 0, stream, score_kernel,
                              static_cast<const __nv_bfloat16*>(projection.data), first,
