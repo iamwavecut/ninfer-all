@@ -119,8 +119,9 @@ std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const Eng
         options.kv_cache);
     const std::uint64_t positions =
         resident != 0 ? std::min(resident, options.max_context) : options.max_context;
-    const std::uint64_t keys = std::uint64_t(text.indexer_head_dim) * sizeof(float) *
-                               options.max_context / text.indexer_compress_ratio;
+    const std::uint64_t keys =
+        std::uint64_t(qsa_indexer_row_bytes(options.qsa_indexer_dtype, text.indexer_head_dim)) *
+        options.max_context / text.indexer_compress_ratio;
     return states * options.max_concurrency *
            (positions * text.num_key_value_heads * layout.physical_bytes_per_token_head() + keys);
 }
@@ -566,6 +567,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.kv_resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
         options.kv_cache);
+    executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
@@ -2009,6 +2011,10 @@ struct Qwen4ExpCore::Impl {
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
                "-kv" + std::to_string(static_cast<int>(options.kv_cache)) +
                (options.gdn_state_fp16 ? "-gdn16" : "") +
+               (options.qsa_indexer_dtype == QsaIndexerDtype::Fp32
+                    ? std::string()
+                    : std::string("-indexer-") +
+                          qsa_indexer_dtype_name(options.qsa_indexer_dtype)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dmtp() ? "-dmtp-" + instance.model->dmtp()->artifact_hex : "") +
                (instance.model->dspine() != nullptr

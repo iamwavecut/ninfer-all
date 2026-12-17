@@ -729,6 +729,10 @@ public:
         if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
             throw std::invalid_argument("--kv-page-budget requires Inkling 2");
         }
+        if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--qsa-indexer-dtype requires Qwen4/Flash-Next");
+        }
         if (options.vision_adaptive_video &&
             (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
             throw std::invalid_argument(

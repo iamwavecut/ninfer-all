@@ -396,6 +396,18 @@ every sequence's own `max_context` runs out of device or pinned host memory (`De
 without drafts it chose itself, which it drops first. It then builds the executor again with N of one sequence's
 `max_context` fewer at a time, down to one.
 
+**Pooled-key formats (`--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3`):** FP32 by default (512 bytes a block). `bf16`
+stores each pooled key rounded to BF16 (256 bytes); `int8` stores 128 INT8 values and an FP32 scale (132 bytes,
+`ops::kQsaPooledInt8Row`), quantized symmetrically by the key's largest magnitude after the norm and rotation;
+`fp8_e4m3` stores each value rounded to E4M3 without a scale, saturated at ±448 (128 bytes). Every scoring route (the
+scalar kernel and the SIMT tiles; the A100 tensor tile reads FP32 keys only) widens the stored key to FP32 as it loads
+it, so scores and the selection follow the stored keys. sm_89 and newer widen E4M3 pairs in one instruction; older
+cards move a code's bits into an FP16 and scale it by 2^8, which gives the same values with a few integer operations a
+key, where the vendor's conversion is a software routine. A3B's keys at 524,288 positions take 704 MiB in FP32, 352 MiB
+in BF16, 182 MiB in INT8 and 176 MiB in E4M3, and a decode step's scoring reads that share of the bytes. Context images
+carry the rows as they are, so their profile name marks the format (`-indexer-bf16`, `-indexer-int8`,
+`-indexer-fp8_e4m3`).
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):

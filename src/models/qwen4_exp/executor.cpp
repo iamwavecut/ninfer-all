@@ -1902,11 +1902,10 @@ struct Executor::Impl {
             }
             const auto states = config.visits() - gdn_layers + (verify_width > 0 && !masked);
             const auto keys =
-                states * config.indexer_head_dim *
+                states * pooled_row_bytes() *
                 (store_pages != 0 ? std::uint64_t(store_pages + 1) *
                                         (kPagedKVPageSize / config.indexer_compress_ratio)
-                                  : std::uint64_t(options.sequences) * pooled_slots) *
-                sizeof(float);
+                                  : std::uint64_t(options.sequences) * pooled_slots);
             const auto indexer = keys + ops::qsa_indexer_select_workspace_bytes(
                                             static_cast<std::int32_t>(options.prefill_chunk),
                                             static_cast<std::int32_t>(pooled_slots));
@@ -3948,7 +3947,7 @@ struct Executor::Impl {
                 state.paged_index
                     ? kv_physical_pages() * (kPagedKVPageSize / config.indexer_compress_ratio)
                     : pooled_slots;
-            state.pooled = context_buffer(std::uint64_t(config.indexer_head_dim) * rows * 4, rank);
+            state.pooled = context_buffer(rows * pooled_row_bytes(), rank);
         }
         state.tail = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
                                   (config.indexer_compress_ratio - 1) * 4);
@@ -4006,7 +4005,7 @@ struct Executor::Impl {
             each_attention_state_of(sequence, [&](LayerState& state, std::size_t rank,
                                                   std::uint32_t) {
                 add(state.pooled, rank,
-                    std::uint64_t(config.indexer_head_dim) * 4 *
+                    std::uint64_t(pooled_row_bytes()) *
                         (kPagedKVPageSize / config.indexer_compress_ratio),
                     state.paged_index ? kPagedPlane : slot);
                 for (KvPlane& plane : state.kv) {
@@ -4354,6 +4353,24 @@ struct Executor::Impl {
             reached[s] = std::min(reached[s], target[s]);
             if (target[s] == 0) { pool_limits[s] = 0; }
         }
+    }
+
+    // The bytes of one block's pooled key in the qsa_indexer_dtype format.
+    [[nodiscard]] std::size_t pooled_row_bytes() const noexcept {
+        return qsa_indexer_row_bytes(options.qsa_indexer_dtype, config.indexer_head_dim);
+    }
+
+    // A sparse-attention state's pooled keys as the indexer ops take them: `rows` rows in the
+    // qsa_indexer_dtype format (the logical capacity; a paged index finds them through its table).
+    [[nodiscard]] Tensor pooled_tensor(void* keys, std::int32_t rows) const {
+        const auto dim = static_cast<std::int32_t>(config.indexer_head_dim);
+        switch (options.qsa_indexer_dtype) {
+        case QsaIndexerDtype::Int8: return Tensor(keys, DType::I8, {ops::kQsaPooledInt8Row, rows});
+        case QsaIndexerDtype::Bf16: return Tensor(keys, DType::BF16, {dim, rows});
+        case QsaIndexerDtype::Fp8E4m3: return Tensor(keys, DType::FP8_E4M3FN, {dim, rows});
+        case QsaIndexerDtype::Fp32: break;
+        }
+        return Tensor(keys, DType::FP32, {dim, rows});
     }
 
     // Every sparse-attention state of every sequence, with its rank and KV heads (0: the
@@ -7229,7 +7246,7 @@ struct Executor::Impl {
                                         cache, qo, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled = pooled_tensor(state.index_base(), static_cast<std::int32_t>(pooled_slots));
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -7340,7 +7357,7 @@ struct Executor::Impl {
             ops::kv_cache_append(ko, v3, Tensor(positions, DType::I32, {n}), cache, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled = pooled_tensor(state.index_base(), static_cast<std::int32_t>(pooled_slots));
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -7390,9 +7407,8 @@ struct Executor::Impl {
                            (begin + static_cast<std::uint32_t>(n)) / config.indexer_compress_ratio +
                                1)
                 : pooled_slots;
-        const Tensor pooled(state.index_base(), DType::FP32,
-                            {static_cast<std::int32_t>(config.indexer_head_dim),
-                             static_cast<std::int32_t>(pooled_slots)});
+        const Tensor pooled =
+            pooled_tensor(state.index_base(), static_cast<std::int32_t>(pooled_slots));
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
                                         config.norm_unit_offset};
         const int row = rows ? part.column : 0;
@@ -13274,7 +13290,7 @@ struct Executor::Impl {
             });
         }
         const std::uint32_t ratio = config.indexer_compress_ratio;
-        const std::size_t key     = std::size_t(config.indexer_head_dim) * 4;
+        const std::size_t key     = pooled_row_bytes();
         auto* base = static_cast<std::byte*>(state.index_base());
         const std::size_t first = begin / ratio;
         const std::size_t past = end / ratio;
