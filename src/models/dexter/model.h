@@ -96,7 +96,7 @@ private:
     artifact::MaterializedArtifact backing_;
     Config config_;
     Weights weights_;
-    std::shared_ptr<const qwen3_5::frontend::Tokenizer> tokenizer_;
+    std::unique_ptr<const qwen3_5::frontend::Tokenizer> tokenizer_;
 };
 
 // Whether the artifact's text component is Dexter's.

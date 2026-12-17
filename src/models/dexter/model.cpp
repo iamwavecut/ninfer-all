@@ -192,9 +192,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, DeviceContext&
         const auto bytes = binder.host_object(binder.resource("text", role));
         return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     };
-    model->tokenizer_ = qwen3_5::frontend::shared_tokenizer(qwen3_5::frontend::TokenizerResources{
-        resource("tokenizer.json"), resource("tokenizer_config.json"),
-        resource("generation_config.json")});
+    model->tokenizer_ =
+        std::make_unique<const qwen3_5::frontend::Tokenizer>(qwen3_5::frontend::TokenizerResources{
+            resource("tokenizer.json"), resource("tokenizer_config.json"),
+            resource("generation_config.json")});
     if (model->tokenizer_->vocab_size() > model->config_.text.vocab_size) {
         throw ArtifactError("the tokenizer has more tokens than the embedding table has rows");
     }
