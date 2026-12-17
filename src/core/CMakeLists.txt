@@ -60,6 +60,8 @@ add_library(ninfer_core STATIC
   snapshot_file.cpp
   direct_storage_reader.cpp
   file_read_queue.cpp
+  file_read_pool.cpp
+  read_pool.cpp
   expert_mirror.cpp
   expert_direct.cpp
   paged_kv_cache.cpp

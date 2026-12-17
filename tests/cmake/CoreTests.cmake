@@ -76,6 +76,10 @@ ninfer_add_test(ninfer_snapshot_file_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_snapshot_file.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_file_read_pool_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_pool.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_file_read_queue_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_queue.cpp"
   LIBRARIES ninfer_core)

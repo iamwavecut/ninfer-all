@@ -10,8 +10,8 @@
 #include "core/expert_split.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/read_pool.h"
 #include "models/qwen4_exp/expert_files.h"
-#include "models/qwen4_exp/read_pool.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cuda/atomic>

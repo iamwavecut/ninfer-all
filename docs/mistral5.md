@@ -21,7 +21,9 @@ starts the API server. Choose the expert placement for your machine.
 
 - `--expert-residency host` keeps 44.6 GiB of routed text experts in pinned RAM. Use
   `--expert-host-mib N` to cap pinned experts and read the rest from the file.
-- `--expert-residency disk` reads selected experts into bounded buffers. Use a fast local SSD.
+- `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
+  system's page cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
+  Use a fast local SSD, or a machine with about 60 GiB of free RAM for the file.
 - `--expert-residency device` keeps all text weights on the GPU. They take about 53.9 GiB
   before the context, workspace, image encoder and drafter.
 
@@ -83,26 +85,28 @@ document. The CLI summary gives both rates. Every card ran at its default power 
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.43 s | 9,490 | 178.9 | 257.4 |
-| | | 64,000 | 5.9 s | 10,800 | 173.3 | 232.5 |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.43 s | 9,490 | 178.9 | 258.8 |
+| | | 64,000 | 5.9 s | 10,800 | 173.3 | 247.1 |
 | | | 1,000,000 | 118.5 s | 8,440 | 110.0 | 147.7 |
-| | RAM, 16 GiB GPU cache | 4,096 | 0.84 s | 4,850 | 144.6 | 147.6 |
-| | | 64,000 | 7.7 s | 8,270 | 150.7 | 152.4 |
+| | RAM, 16 GiB GPU cache | 4,096 | 0.66 s | 6,250 | 120.8 | 151.5 |
+| | | 64,000 | 6.2 s | 10,300 | 121.5 | 157.4 |
 | RTX 5090, 575 W | RAM | 4,096 | 1.1 s | 3,600 | 105.1 | 119.5 |
 | | | 64,000 | 7.7 s | 8,270 | 103.0 | 108.8 |
-| | Disk | 4,096 | 9.8 s | 418 | 25.8 | — |
-| | | 64,000 | 17.4 s | 3,690 | 27.8 | — |
+| | Disk | 4,096 | 1.7 s | 2,350 | 64.1 | — |
+| | | 64,000 | 8.2 s | 7,800 | 63.0 | — |
 | RTX 4090, 450 W | RAM | 4,096 | 1.5 s | 2,820 | 71.8 | 88.7 |
 | | | 64,000 | 11.0 s | 5,810 | 70.7 | 65.0 |
-| | Disk | 4,096 | 4.7 s | 868 | 13.7 | — |
-| | | 64,000 | 20.9 s | 3,060 | 14.8 | — |
+| | Disk | 4,096 | 1.8 s | 2,250 | 38.6 | — |
+| | | 64,000 | 11.1 s | 5,770 | 41.0 | — |
 | RTX 3090, 350 W | RAM | 4,096 | 1.7 s | 2,410 | 57.4 | 65.8 |
 | | | 64,000 | 21.8 s | 2,930 | 56.8 | 62.1 |
-| | Disk | 4,096 | 5.1 s | 802 | 13.7 | — |
-| | | 64,000 | 23.9 s | 2,680 | 13.4 | — |
+| | Disk | 4,096 | 3.4 s | 1,210 | 29.3 | — |
+| | | 64,000 | 22.3 s | 2,870 | 30.4 | — |
 
 The time to the first token and the prompt rate are from the request without drafts. With RAM
-experts they depend on the bus, with disk experts on the drive and the system's file cache. The
+experts they depend on the bus, with disk experts on the drive and the system's page cache. In the
+disk rows the page cache already held the file (59.4 GiB on the RTX 4090 and 3090 machines, 54.7 GiB
+on the RTX 5090 machine); a file that has to come from the drive reads at the drive's speed. The
 million-token context takes 10.1 GiB of GPU memory, 11.4 GiB with MTP. A longer answer decodes
 faster with RAM experts, because the GPU cache follows its routes: 256 tokens after the 64,000-token
 prompt on the RTX 5090 run at 107.7 tok/s, and at 141.3 tok/s with two drafts.

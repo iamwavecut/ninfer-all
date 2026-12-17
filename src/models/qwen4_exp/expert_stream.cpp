@@ -8,8 +8,8 @@
 #include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
+#include "core/read_pool.h"
 #include "core/weight.h"
-#include "models/qwen4_exp/read_pool.h"
 
 #include <algorithm>
 #include <chrono>

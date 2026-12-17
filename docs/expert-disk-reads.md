@@ -1,14 +1,48 @@
 # Disk expert reads
 
 With `--expert-residency disk` the routed experts stay in the artifact's files, and each call reads
-the experts that its device cache lacks. Two options change how those reads reach the GPU:
-`--expert-mirror` spreads them over a second drive, and `--expert-direct` lets the drive write them
-into device memory. Both apply to every family that has disk experts: native Qwen MoE models,
-Qwen3.8-Flash-Next, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2. Neither option changes a result: the experts
-arrive byte for byte as stored, so tokens, log probabilities and perplexity keep their bits.
+the experts that its device cache lacks. Two options change [how those reads reach the
+GPU](#how-the-experts-are-read): `--expert-mirror` spreads them over a second drive, and
+`--expert-direct` lets the drive write them into device memory. Both apply to every family that has
+disk experts: native Qwen MoE models, Qwen3.8-Flash-Next, Gemma 4, Flint, DeepSeek-V4.1, Inkling 2
+and Mistral 5 Nano. Neither option changes a result: the experts arrive byte for byte as stored, so
+tokens, log probabilities and perplexity keep their bits.
 
 Both options require `--expert-residency disk`; startup refuses `--expert-mirror` and
 `--expert-direct on` with another residency.
+
+## How the experts are read
+
+Eight threads read a call's missing experts into pinned host memory, up to 512 KiB at a time, and
+each expert leaves for the GPU as soon as its own bytes have arrived. Qwen3.8-Flash-Next has readers
+of its own, also with several threads. The reads are ordinary positioned reads, which containers
+allow.
+
+They go through the operating system's page cache, and NInfer keeps no other copy in RAM. The first
+read of an expert takes the drive's time. Later reads copy it from RAM for as long as the system
+keeps the file there, so free RAM of the artifact's size brings disk experts closest to
+`--expert-residency host`. To fill the page cache before a start, read the file once:
+
+```bash
+cat model.ninfer > /dev/null
+```
+
+With the file in the page cache, a greedy request with 128 new tokens and no drafts ran at these
+rates, each card at its default power limit. `--expert-cache-mib` limited the caches of Flint and
+Gemma 4, which hold most of their experts on these cards otherwise:
+
+| Model | Card | GPU expert cache | Input tokens | First token | Decode tok/s |
+|---|---|---:|---:|---:|---:|
+| Mistral 5 Nano | RTX 5090, 575 W | 17.4 GiB | 64,000 | 8.2 s | 63.0 |
+| | RTX 4090, 450 W | 9.7 GiB | 64,000 | 11.1 s | 41.0 |
+| | RTX 3090, 350 W | 9.9 GiB | 64,000 | 22.3 s | 30.4 |
+| Flint UD-Q4_K_XL | RTX 4090, 450 W | 4.0 GiB | 3,968 | 1.0 s | 36.0 |
+| | | | 62,383 | 6.9 s | 33.0 |
+| Gemma 4 26B-A4B QAT Q4_0 | RTX 3090, 350 W | 2.0 GiB | 4,782 | 1.3 s | 27.6 |
+| | | | 72,014 | 15.3 s | 27.4 |
+
+[Mistral 5 Nano's table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements)
+has the same requests with the experts in RAM.
 
 ## A second drive: `--expert-mirror DIR`
 
@@ -82,7 +116,7 @@ then uses no pinned host staging:
 
 | Reader | Families | Window per device |
 |---|---|---|
-| Expert delivery | native Qwen MoE, Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 | 128 MiB, plus the larger of 8 MiB and the largest expert (rounded up to 4 KiB) |
+| Expert delivery | native Qwen MoE, Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano | 128 MiB, plus the larger of 8 MiB and the largest expert (rounded up to 4 KiB) |
 | Expert stream | Qwen3.8-Flash-Next, native experts | 256 MiB |
 | Expert misses | Qwen3.8-Flash-Next, GGUF experts | the larger of 64 MiB and the largest expert projection |
 
