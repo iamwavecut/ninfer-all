@@ -57,6 +57,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         // template's own rendering of an earlier call; the name is the only literal text.
         return {.head = std::string(kGemmaCallOpen) + std::string(kGemmaCallHead),
                 .tail = kGemmaArgumentsOpen};
+    case ToolCallSyntax::Mistral5:
+        throw std::invalid_argument("Mistral 5 tool calls are unavailable");
     case ToolCallSyntax::Flint:
         // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly.
         return {.head = std::string(kFlintCallOpen), .tail = {}};
@@ -601,6 +603,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     const bool new_turn = !continuation && options.add_generation_prompt;
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
         result.model_opens_reasoning = true;
+    } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
+        result.model_opens_reasoning = new_turn;
     } else if (options.tool_call_syntax == ToolCallSyntax::Flint) {
         result.model_opens_reasoning = new_turn && context.value("enable_thinking", true);
     } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {

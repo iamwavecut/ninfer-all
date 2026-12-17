@@ -1,0 +1,60 @@
+#pragma once
+
+#include "models/mistral5/weights.h"
+#include "models/expert_banks.h"
+#include "models/qwen3_5/model.h"
+#include "models/qwen3_5/frontend/resources.h"
+#include "ninfer/model_enums.h"
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ninfer::models::mistral5 {
+
+struct Model {
+    artifact::MaterializedArtifact backing;
+    qwen3_5::FrontendResources frontend;
+    qwen3_5::InstanceInfo identity;
+    ExpertResidency placement{};
+    std::vector<std::filesystem::path> files;
+    Weight embedding{}, head{}, readout{}, norm{};
+
+    struct Vision {
+        struct Block {
+            Weight q{}, k{}, v{}, out{}, attention_norm{}, ffn_norm{}, gate{}, up{}, down{};
+        };
+
+        Weight patch{}, pre{}, norm{}, merge{}, input{}, output{};
+        Block blocks[30]{};
+    };
+
+    std::optional<Vision> vision;
+
+    struct Drafter {
+        Layer layer;
+        Weight norm_e{}, norm_h{}, linear{}, norm{};
+    };
+
+    std::optional<Drafter> mtp;
+    std::vector<Layer> layers;
+    std::vector<ExpertBanks> banks;
+    int recurrent = 0, attention = 0, routed = 0;
+
+    const auto& resources() const { return frontend; }
+
+    const auto& info() const { return identity; }
+
+    const auto& storage_stats() const { return backing.stats(); }
+
+    ExpertResidency expert_residency() const { return placement; }
+};
+
+bool is_mistral5(const artifact::Reader& reader);
+std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
+                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            bool mtp, bool vision, DeviceContext& device,
+                            const StartupObserver* observer);
+
+} // namespace ninfer::models::mistral5

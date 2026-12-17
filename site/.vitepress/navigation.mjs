@@ -64,6 +64,7 @@ export const sidebar = [
     ['Qwen3.8-Flash-Next', 'qwen3-8-flash-next'],
     ['DeepSeek-V4.1-Flash', 'deepseek-v41'],
     ['Edge0', 'edge0'],
+    ['Mistral 5 Nano', 'mistral5'],
     ['Flint', 'flint'],
     ['Gemma 4', 'gemma4'],
     ['Hy4-Flash', 'hy4-flash'],

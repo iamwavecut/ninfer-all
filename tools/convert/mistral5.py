@@ -1,0 +1,166 @@
+"""Mistral 5 Nano. Convert the consolidated Mistral checkpoint and its Tekken v15 vocabulary."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .gguf_blocks import dequantize_mxfp4
+from .methods import import_encoded
+from .model import Model, Parameter
+from .sources.logical import EncodedRows, LogicalSource
+from .sources.safetensors import SafetensorsSource, tensor_source
+
+
+def pack_mxfp4(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Pair lanes j and j+16 in ggml order. Mistral pairs adjacent lanes, low nibble first."""
+    if (codes.dtype != np.uint8 or scales.dtype != np.uint8 or codes.ndim != 2 or
+            codes.shape[1] % 16 or scales.shape != (len(codes), codes.shape[1] // 16)):
+        raise ValueError("MXFP4 requires one exponent per 16 packed bytes in each row")
+    if np.any(scales == 255):
+        raise ValueError("MXFP4 contains a reserved E8M0 exponent")
+    src = codes.reshape(*scales.shape, 16)
+    blocks = np.empty((*scales.shape, 17), dtype=np.uint8)
+    blocks[..., 0] = scales
+    first, last = src[..., :8], src[..., 8:]
+    blocks[..., 1::2] = (first & 15) | (last << 4)
+    blocks[..., 2::2] = (first >> 4) | (last & 240)
+    return blocks.reshape(len(codes), -1)
+
+
+def expert_bank(store, prefix, projection, count, rows, cols, consumed):
+    keys = [(f"{prefix}.experts.{e}.{projection}.weight", f"{prefix}.experts.{e}.{projection}.weight_scale")
+            for e in range(count)]
+    for codes, scales in keys:
+        for key, width in ((codes, cols // 2), (scales, cols // 32)):
+            info = store.describe(key)
+            if info.shape != (rows, width) or info.dtype != "U8":
+                raise ValueError(f"{key} must have shape {(rows, width)} and dtype U8")
+            consumed.add(key)
+
+    def encoded(begin, end):
+        blocks = np.empty((end - begin, cols // 32 * 17), dtype=np.uint8)
+        offset = 0
+        while begin < end:
+            expert, low = divmod(begin, rows)
+            n = min(rows - low, end - begin)
+            def read(key, width):
+                return store.read_flat(key, low * width, (low + n) * width).numpy().reshape(n, width)
+            codes, scales = keys[expert]
+            blocks[offset:offset+n] = pack_mxfp4(read(codes, cols // 2), read(scales, cols // 32))
+            offset += n
+            begin += n
+        return EncodedRows("gguf_mxfp4", torch.from_numpy(blocks), torch.empty(0, dtype=torch.float16))
+
+    def values(begin, end):
+        a, b = begin // cols, -(-end // cols)
+        floats = dequantize_mxfp4(encoded(a, b).codes.numpy()).reshape(-1)
+        return torch.from_numpy(floats[begin-a*cols:end-a*cols])
+
+    return LogicalSource((count * rows, cols), prefix, values, encoded)
+
+
+def tekken_resources(data: dict, vocab: int):
+    cfg = data["config"]
+    first = cfg["default_num_special_tokens"]
+    if cfg["version"] != "v15" or cfg["default_vocab_size"] != vocab or first != 1000:
+        raise ValueError("Mistral 5 Nano requires its Tekken v15 tokenizer")
+    # Use the same byte alphabet as the engine's other byte-level BPE models.
+    visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
+    escape = iter(range(256, 512))
+    chars = [chr(b if b in visible else next(escape)) for b in range(256)]
+    ranks = {}
+    merges = []
+    for row in data["vocab"][:vocab-first]:
+        raw = base64.b64decode(row["token_bytes"], validate=True)
+        token = "".join(chars[b] for b in raw)
+        if row["rank"] != len(ranks) or not token or token in ranks:
+            raise ValueError("Tekken requires distinct byte strings in rank order")
+        # A rank of the concatenation licenses every split into two lower-ranked bytestrings.
+        for j in range(1, len(token)):
+            if token[:j] in ranks and token[j:] in ranks:
+                merges.append([token[:j], token[j:]])
+        ranks[token] = first + row["rank"]
+    if len(ranks) + first != vocab or any(c not in ranks for c in chars):
+        raise ValueError("Incomplete Tekken vocabulary")
+    special = {x["rank"]: x["token_str"] for x in data["special_tokens"]}
+    added = [dict(id=i, content=special.get(i, f"<SPECIAL_{i}>"), normalized=False,
+                  special=True, single_word=False, lstrip=False, rstrip=False) for i in range(first)]
+    tokenizer = dict(model=dict(type="BPE", vocab=ranks, merges=merges, ignore_merges=True),
+                     normalizer=None, added_tokens=added, decoder=dict(type="ByteLevel"),
+                     pre_tokenizer=dict(type="Sequence", pretokenizers=[
+                         dict(type="Split", pattern=dict(Regex=cfg["pattern"]), behavior="Isolated"),
+                         dict(type="ByteLevel", add_prefix_space=False, use_regex=False)]))
+    controls = dict(bos_token="<s>", eos_token="</s>", pad_token="<pad>", unk_token="<unk>",
+                    add_bos_token=False, add_prefix_space=False,
+                    added_tokens_decoder={str(x["id"]): {k: v for k, v in x.items() if k != "id"}
+                                          for x in added})
+    template = Path(__file__).parents[1] / "chat_templates/mistral5.jinja"
+    return {"tokenizer.json": json.dumps(tokenizer, ensure_ascii=False).encode(),
+            "tokenizer_config.json": json.dumps(controls).encode(),
+            "chat_template.jinja": template.read_bytes(),
+            "generation_config.json": b'{"bos_token_id":1,"eos_token_id":2,"pad_token_id":11}'}
+
+
+def build_model(store: SafetensorsSource) -> Model:
+    config = json.loads((store.root / "params.json").read_text())
+    pattern = config["hybrid_layer_pattern"]
+    moe = config["moe"]
+    if (len(pattern) != config["n_layers"] or config["dim"] != 3072 or
+            config["ffn_type"] != "squared_relu" or config["nope"] != "nope" or
+            moe["router_bias_space"] != "score" or not moe["shortcut_moe_pos1"] or
+            moe["renorm_strategy"] != "NORMALIZED_SIGMOID" or
+            not config["converted"]["PackMxfp4RoutedExperts"]):
+        raise ValueError("Expected Mistral 5 Nano with score-space routing and MXFP4 experts")
+    vocab = config["vocab_size"]
+    tekken = json.loads((store.root / "tekken.json").read_bytes())
+    resources = tekken_resources(tekken, vocab)
+    refs = {role: "resource/text/" + role for role in resources}
+    text = {**config, "architectures": ["Mistral5ForCausalLM"], "model_type": "mistral5",
+            "hidden_size": config["dim"], "num_hidden_layers": len(pattern)}
+    model = Model({"text": {"config": text, "resources": refs},
+                   "vision": {"config": text.pop("vision_encoder"), "resources": {}},
+                   "mtp": {"config": text.pop("mtp"), "resources": {}}},
+                  resources={refs[k]: v for k, v in resources.items()},
+                  token_count=vocab, special_token_ids=tuple(range(1000)))
+    consumed = set()
+    for pos in [i-1 for i, kind in enumerate(pattern) if kind == "E"] + [None]:
+        if pos is None:
+            prefix, target = "mtp_layers.0", "mtp/layers/0"
+        else:
+            if pos < 0 or pattern[pos] not in "M*":
+                raise ValueError("Each MoE must follow a mixer")
+            prefix, target = f"layers.{pos}", f"text/layers/{pos}"
+        latent, width = moe["expert_latent_dim"], moe["expert_hidden_dim"]
+        for projection, rows, cols in (("w1", width, latent), ("w2", latent, width)):
+            source = expert_bank(store, prefix, projection, moe["num_experts"], rows, cols, consumed)
+            name = f"{target}/experts/{projection}"
+            model.add(Parameter(name, source.shape, source, inputs=(name + "/input",),
+                                direct_format="gguf_mxfp4", residency="experts"))
+
+    for name in sorted(store.weight_map.keys() - consumed):
+        info = store.describe(name)
+        if ".experts." in name or info.dtype not in ("BF16", "F32"):
+            raise ValueError(f"{name}: unexpected {info.dtype} tensor")
+        component = ("mtp" if name.startswith("mtp_") else "vision" if name.startswith(
+            ("vision_", "patch_merger.", "pre_mm_projector_norm.")) else "text")
+        dims = info.shape
+        if len(dims) > 2:
+            if name != "vision_encoder.patch_conv.weight" or dims != (2048, 3, 14, 14):
+                raise ValueError(f"{name}: unexpected shape {dims}")
+            dims = (dims[0], int(np.prod(dims[1:])))
+        path = component + "/" + name.removeprefix("mtp_").replace(".", "/")
+        model.add(Parameter(path, dims, tensor_source(store, name, dims, source_shape=info.shape),
+                            direct_format="bf16" if info.dtype == "BF16" else "fp32",
+                            residency=component))
+    return model
+
+
+def configure(model, recipe):
+    for name, parameter in model.parameters.items():
+        if parameter.direct_format == "gguf_mxfp4":
+            recipe.assign(name, method=import_encoded)

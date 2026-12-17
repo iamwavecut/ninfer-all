@@ -24,6 +24,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
@@ -55,6 +56,7 @@ namespace {
 // own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
+           runtime::is_mistral5_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
            runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
@@ -127,6 +129,7 @@ EngineOptions with_family_vision(EngineOptions options) {
         return options;
     }
     const bool streams = options.enable_vision &&
+                         !runtime::is_mistral5_artifact(options.artifact_path) &&
                          options.expert_residency != ExpertResidency::Device &&
                          own_family_artifact(options.artifact_path);
     options.vision_residency = streams ? VisionResidency::Overlay : VisionResidency::Resident;
@@ -205,7 +208,8 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (inkling2 && options.kv_cache_automatic) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
-    if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
+    if (options.kv_cache_automatic && (runtime::is_mistral5_artifact(options.artifact_path) ||
+                                       runtime::is_flint_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
                                        runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
@@ -709,13 +713,14 @@ public:
     using Gemma4Core = runtime::Gemma4Core;
     // Flint: likewise.
     using FlintCore = runtime::FlintCore;
+    using Mistral5Core = runtime::Mistral5Core;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
     using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
-                              std::unique_ptr<FlintCore>, std::unique_ptr<DeepSeekV41Core>,
+                              std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
 
     explicit Impl(EngineOptions engine_options)
@@ -754,6 +759,7 @@ public:
     void construct(EngineOptions requested) {
         for (;;) {
             const bool tower = options.enable_vision &&
+                               !runtime::is_mistral5_artifact(options.artifact_path) &&
                                requested.vision_residency == VisionResidency::Auto &&
                                options.vision_residency != VisionResidency::Overlay &&
                                own_family_artifact(options.artifact_path);
@@ -830,6 +836,7 @@ public:
         flash.reset();
         gemma.reset();
         flint.reset();
+        mistral5.reset();
         deepseek.reset();
         hy4.reset();
         inkling.reset();
@@ -872,6 +879,23 @@ public:
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<FlintCore>(*flint, device, options);
+            finalize_phase.complete();
+            return;
+        }
+        if (runtime::is_mistral5_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Mistral5", kMaximumConcurrency);
+            auto constructed    = runtime::construct_mistral5(options, device);
+            mistral5               = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = mistral5->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(mistral5->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Mistral5Core>(*mistral5, device, options);
             finalize_phase.complete();
             return;
         }
@@ -1102,6 +1126,7 @@ public:
                 if constexpr (std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Gemma4Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Mistral5Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
@@ -1133,6 +1158,7 @@ public:
     // The model's frontend and prompt capacity, whichever family it is.
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         return gemma      ? gemma->frontend
+               : mistral5 ? mistral5->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
                : hy4      ? hy4->frontend
@@ -1143,6 +1169,7 @@ public:
 
     [[nodiscard]] std::uint32_t capacity() const {
         return gemma      ? gemma->capacity
+               : mistral5 ? mistral5->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
                : hy4      ? hy4->capacity
@@ -1167,6 +1194,7 @@ public:
     std::unique_ptr<runtime::Qwen4ExpInstance> flash;
     std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::FlintInstance> flint;
+    std::unique_ptr<runtime::Mistral5Instance> mistral5;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
     std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
@@ -1427,6 +1455,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Qwen4ExpCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Gemma4Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Mistral5Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
@@ -1700,7 +1729,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 ||
         impl_->inkling) {
         return true;
     }
@@ -1710,7 +1739,7 @@ bool Engine::runs_branches() const {
 bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
-        impl_->flint || impl_->deepseek || impl_->hy4 || impl_->inkling) {
+        impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return false;
     }
     return impl_->options.speculative.backend != SpeculativeBackend::None;
@@ -1718,7 +1747,7 @@ bool Engine::read_endpoints_need_drafting() const {
 
 std::uint32_t Engine::branch_token_limit() const {
     if (!runs_branches()) { return 0; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 ||
         impl_->inkling) {
         return std::numeric_limits<std::uint32_t>::max();
     }
@@ -1759,7 +1788,7 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->mistral5 || impl_->deepseek || impl_->hy4 ||
         impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;

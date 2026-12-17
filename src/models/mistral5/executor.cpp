@@ -1,0 +1,709 @@
+#include "models/mistral5/executor.h"
+
+#include "core/decode_graph.h"
+#include "core/device_buffer.h"
+#include "core/device_wait.h"
+#include "models/mistral5/kernels.h"
+#include "models/inkling2/vision_kernels.h"
+
+#include "ninfer/ops/argmax.h"
+#include <cublas_v2.h>
+#include <cmath>
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace ninfer::models::mistral5 {
+namespace {
+
+using kernels::B;
+using Tokens  = std::span<const std::int32_t>;
+using Indices = std::span<const std::uint32_t>;
+
+void check_blas(cublasStatus_t status) {
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(std::string("Mistral 5 projection failed, ") +
+                                 cublasGetStatusString(status));
+    }
+}
+
+struct Blas {
+    cublasHandle_t handle{};
+
+    Blas() { check_blas(cublasCreate(&handle)); }
+
+    ~Blas() { cublasDestroy(handle); }
+
+    Blas(const Blas&)            = delete;
+    Blas& operator=(const Blas&) = delete;
+};
+
+struct Sequence {
+    std::uint32_t position{};
+    std::vector<std::int32_t> proposed;
+    DeviceBuffer recurrence, kv, checkpoint, before_verify, image;
+    std::vector<qwen3_5::VisionItem> items;
+    std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
+    std::size_t next_image = 0;
+    bool encoded           = false;
+    std::optional<CudaEventTimer> vision_timer;
+    double prior_vision_ms = 0;
+    bool timed             = false;
+};
+
+constexpr std::size_t cache_stride = kernels::cache_width * sizeof(B);
+constexpr std::size_t state_stride =
+    kernels::state_values * sizeof(float) + kernels::history * sizeof(B);
+
+} // namespace
+
+struct Executor::Impl {
+    const Model& model;
+    Options options;
+    cudaStream_t stream;
+    bool tensor_cores;
+    Memory memory;
+    Blas blas;
+    std::vector<Sequence> sequences;
+    DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
+    DeviceBuffer router, weights, branch;
+    std::unique_ptr<ExpertDelivery> delivery;
+    DecodeGraphExecutable graph;
+    DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
+    DeviceBuffer pixels, vision_scores, vision_prob;
+    static constexpr int tile = 64;
+    std::unique_ptr<WorkspaceArena> head_space;
+
+    std::size_t recurrent_bytes() const {
+        return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
+    }
+
+    B* last_hidden(Sequence& s) const {
+        return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.p) +
+                                    model.recurrent * state_stride);
+    }
+
+    Impl(const Model& m, DeviceContext& device, Options opt)
+        : model(m), options(std::move(opt)), stream(device.entry().stream),
+          tensor_cores(device.entry().compute_capability() >= 80), sequences(options.sequences) {
+        for (auto& s : sequences) {
+            s.recurrence = DeviceBuffer(recurrent_bytes());
+            s.kv         = DeviceBuffer(cache_stride * options.max_context * m.attention);
+            s.checkpoint = DeviceBuffer(s.recurrence.bytes);
+            if (options.lookup_tokens || options.mtp_tokens) {
+                s.before_verify = DeviceBuffer(s.recurrence.bytes);
+            }
+            memory.kv_bytes +=
+                s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.before_verify.bytes;
+        }
+        memory.kv_backed_bytes = memory.kv_bytes;
+        const std::size_t n    = options.prefill_chunk;
+        auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
+            block = DeviceBuffer(bytes);
+            memory.workspace_bytes += bytes;
+        };
+        reserve(handle_workspace, 8U << 20);
+        check_blas(cublasSetStream(blas.handle, stream));
+        check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
+        reserve(branch, recurrent_bytes());
+        reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
+        reserve(position, sizeof(int));
+        reserve(tokens, n * sizeof(int));
+        reserve(streams, n * 3 * hidden * sizeof(float));
+        reserve(router, n * experts * sizeof(float));
+        reserve(indices, n * selected * sizeof(int));
+        reserve(weights, n * selected * sizeof(float));
+        if (options.max_context > index_top) {
+            reserve(scores, kernels::index_tile * options.max_context * sizeof(unsigned));
+            reserve(top, n * index_top * sizeof(int));
+        }
+        // Three independent hidden-width slots, a latent vector and the larger of the
+        // mixer, dense and routed MLP workspaces. Reuse starts at a stream boundary.
+        reserve(scratch, n * (3 * hidden + latent + selected * (width + latent)) * sizeof(B));
+        if (m.vision) {
+            const std::size_t cells = options.image_cells;
+            // Patches, residual and projected activations share storage over disjoint lifetimes.
+            reserve(pixels, 4 * cells * 8 * 2048 * sizeof(B));
+            if (tensor_cores) {
+                reserve(vision_scores, 4 * cells * 16 * tile * sizeof(float));
+                reserve(vision_prob, 4 * cells * 16 * tile * sizeof(B));
+            }
+            if (m.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
+            for (auto& seq : sequences) {
+                reserve(seq.image, cells * hidden * sizeof(B));
+                seq.vision_timer.emplace(device, stream);
+            }
+        }
+        if (m.mtp) {
+            draft_ids            = DeviceBuffer((1 + options.mtp_tokens) * sizeof(int));
+            draft_probs          = DeviceBuffer(options.mtp_tokens * sizeof(float));
+            draft_state          = DeviceBuffer(hidden * sizeof(B));
+            auto bytes           = ops::argmax_logprobs_workspace_bytes(vocab, 1);
+            head_space           = std::make_unique<WorkspaceArena>(bytes);
+            memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
+        }
+        if (!m.banks.empty()) {
+            std::vector<ExpertDeliveryLayer> sources;
+            for (const auto& bank : m.banks) { sources.push_back(bank.delivery); }
+            ExpertDeliveryOptions transport;
+            transport.pair_capacity = options.prefill_chunk * selected;
+            transport.top_k         = selected;
+            transport.cache_bytes   = options.expert_cache_bytes;
+            transport.disk          = options.disk;
+            transport.banks         = 1;
+            transport.device_waits  = options.cuda_graphs;
+            delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
+                                                        transport);
+        }
+    }
+
+    void linear(Weight w, const B* x, void* out, int rows, int cols, int n, bool fp32 = false) {
+        if (!tensor_cores) {
+            kernels::linear_simt(w, x, out, rows, cols, n, fp32, stream);
+            return;
+        }
+        const float alpha = 1.f, beta = 0.f;
+        check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
+                                CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,
+                                fp32 ? CUDA_R_32F : CUDA_R_16BF, rows, CUBLAS_COMPUTE_32F,
+                                CUBLAS_GEMM_DEFAULT));
+    }
+
+    void vision_attention(B* q, B* k, B* v, B* out, int n) {
+        if (!tensor_cores) {
+            kernels::vision_attention_simt(q, k, v, out, n, stream);
+            return;
+        }
+        constexpr int h = 2048, d = 128;
+        const float scale = 1.f / std::sqrt(float(d)), one = 1.f, zero = 0.f;
+        auto* score = static_cast<float*>(vision_scores.p);
+        auto* prob  = static_cast<B*>(vision_prob.p);
+        for (int first = 0; first < n; first += tile) {
+            int m = std::min(n - first, tile);
+            check_blas(cublasGemmStridedBatchedEx(
+                blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, d, &scale, k, CUDA_R_16BF, h, d,
+                q + first * h, CUDA_R_16BF, h, d, &zero, score, CUDA_R_32F, n, n * m, 16,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            inkling2::vision_kernels::softmax_rows(score, 16 * m, n, prob, stream);
+            check_blas(cublasGemmStridedBatchedEx(blas.handle, CUBLAS_OP_N, CUBLAS_OP_N, d, m, n,
+                                                  &one, v, CUDA_R_16BF, h, d, prob, CUDA_R_16BF, n,
+                                                  n * m, &zero, out + first * h, CUDA_R_16BF, h, d,
+                                                  16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        }
+    }
+
+    void encode_image(Sequence& seq, const qwen3_5::VisionItem& item) {
+        constexpr int h = 2048;
+        int n           = item.grid.height * item.grid.width;
+        const auto data = seq.payloads.at(seq.next_image)->span();
+        if (!model.vision || !n || item.grid.height % 2 || item.grid.width % 2 ||
+            data.size() != std::size_t(n) * 588 || std::size_t(n) > 4 * options.image_cells) {
+            throw std::invalid_argument("Invalid Mistral 5 image grid");
+        }
+        auto& tower    = *model.vision;
+        auto* residual = static_cast<B*>(pixels.p);
+        B* x           = residual + n * h;
+        B* a           = x + n * h;
+        B* b           = a + 3 * n * h;
+        CUDA_CHECK(
+            cudaMemcpyAsync(x, data.data(), data.size_bytes(), cudaMemcpyHostToDevice, stream));
+        linear(tower.patch, x, residual, h, 588, n);
+        kernels::vision_norm(residual, nullptr, tower.pre, residual, n, stream);
+        B* update = nullptr;
+        for (auto& block : tower.blocks) {
+            kernels::vision_norm(residual, update, block.attention_norm, x, n, stream);
+            B* q = a;
+            B* k = a + n * h;
+            B* v = k + n * h;
+            linear(block.q, x, q, h, h, n);
+            linear(block.k, x, k, h, h, n);
+            linear(block.v, x, v, h, h, n);
+            kernels::vision_rope(q, k, n, item.grid.width, stream);
+            vision_attention(q, k, v, b, n);
+            linear(block.out, b, a, h, h, n);
+            kernels::vision_norm(residual, a, block.ffn_norm, x, n, stream);
+            linear(block.gate, x, a, 3 * h, h, n);
+            linear(block.up, x, b, 3 * h, h, n);
+            kernels::vision_activation(a, b, 3 * n * h, stream);
+            linear(block.down, a, x, h, 3 * h, n);
+            update = x;
+        }
+        kernels::vision_norm(residual, update, tower.norm, b, n, stream);
+        kernels::vision_merge(b, x, n, item.grid.width, stream);
+        linear(tower.merge, x, a, h, 4 * h, n / 4);
+        linear(tower.input, a, b, hidden, h, n / 4);
+        kernels::vision_activation(b, nullptr, hidden * (n / 4), stream);
+        linear(tower.output, b, static_cast<B*>(seq.image.p), hidden, hidden, n / 4);
+    }
+
+    // Only the cells occupy image embeddings. Row separators and the image end
+    // use their normal token vectors, even when a chunk ends in an image.
+    bool inject(Sequence& seq, int n, float* residual) {
+        const auto from = std::size_t(seq.position), until = from + n;
+        bool injected = false;
+        bool started  = false;
+        while (seq.next_image < seq.items.size()) {
+            const auto& item = seq.items[seq.next_image];
+            if (item.token_spans.front().begin >= until) { break; }
+            if (!seq.encoded) {
+                // One event pair per sequence. Read it at the prompt fence, or before
+                // another chunk with a new image needs to use the same pair.
+                if (!started) {
+                    if (seq.timed) {
+                        CUDA_CHECK(ninfer::wait_for_stream(stream));
+                        seq.prior_vision_ms += seq.vision_timer->elapsed_ms();
+                    }
+                    seq.vision_timer->start();
+                    started = true;
+                }
+                encode_image(seq, item);
+                seq.encoded = true;
+            }
+            std::size_t offset = 0;
+            for (auto span : item.token_spans) {
+                auto start = std::max(from, span.begin),
+                     end   = std::min(until, span.begin + span.count);
+                if (start < end) {
+                    auto* embeddings =
+                        static_cast<B*>(seq.image.p) + (offset + start - span.begin) * hidden;
+                    kernels::overlay(residual + (start - from) * 3 * hidden, embeddings,
+                                     int(end - start), stream);
+                    injected = true;
+                }
+                offset += span.count;
+            }
+            const auto last = item.token_spans.back();
+            if (last.begin + last.count > until) { break; }
+            seq.payloads[seq.next_image++].reset();
+            seq.encoded = false;
+        }
+        if (started) {
+            seq.vision_timer->record_stop();
+            seq.timed = true;
+        }
+        return injected;
+    }
+
+    void mixer(const Layer& l, Sequence& seq, const B* x, B* y, B* tmp, int n, int limit) {
+        auto project = [&](Weight w, int dim) {
+            B* out = tmp;
+            tmp += dim * n;
+            linear(w, x, out, dim, hidden, n);
+            return out;
+        };
+        if (l.kind == 'M') {
+            kernels::Delta d{project(l.q, 3072),
+                             project(l.k, 9216),
+                             project(l.v, 4608),
+                             project(l.beta, 72),
+                             project(l.decay, 24),
+                             project(l.gate, 1536),
+                             tmp};
+            auto* state = reinterpret_cast<float*>(static_cast<std::byte*>(seq.recurrence.p) +
+                                                   l.state * state_stride);
+            auto* conv  = reinterpret_cast<B*>(state + kernels::state_values);
+            kernels::delta(l, d, conv, state, n, stream);
+            linear(l.out, d.out, y, hidden, 1536, n);
+            return;
+        }
+        kernels::Attention a{};
+        a.fp8_kv = !model.mtp || &l != &model.mtp->layer;
+        a.q      = project(l.q, 4096);
+        a.k      = project(l.k, 256);
+        a.v      = project(l.v, 256);
+        if (options.max_context > index_top) {
+            a.idx_k = project(l.idx_k, 128);
+            kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
+            if (limit > index_top) {
+                a.idx_weight = project(l.idx_w, 4);
+                kernels::norm(x, l.idx_norm, l.idx_bias, y, hidden, n, stream);
+                a.idx_q = tmp;
+                tmp += 512 * n;
+                linear(l.idx_q, y, a.idx_q, 512, hidden, n);
+            }
+        }
+        a.out    = tmp;
+        a.scores = static_cast<unsigned*>(scores.p);
+        a.top    = static_cast<int*>(top.p);
+        auto* kv = static_cast<B*>(seq.kv.p) +
+                   std::size_t(l.state) * options.max_context * kernels::cache_width;
+        kernels::attend(a, kv, static_cast<int*>(position.p), limit, n, stream);
+        linear(l.out, a.out, y, hidden, 4096, n);
+    }
+
+    void route(const Layer& l, const B* in, B* down, int n) {
+        auto* ids  = static_cast<int*>(indices.p);
+        auto* gate = static_cast<float*>(router.p);
+        linear(l.router, in, gate, experts, hidden, n, true);
+        kernels::route(gate, l.bias, ids, static_cast<float*>(weights.p), n, stream);
+        if (delivery) { (void)delivery->begin(l.bank, ids, n * selected, stream); }
+        linear(l.compress, in, down, latent, hidden, n);
+    }
+
+    void feed_forward(const Layer& l, B* x, B* y, B* routed, B* down, B* tmp, int n) {
+        int dim = l.kind == '-' ? 12288 : width;
+        linear(l.up, x, tmp, dim, hidden, n);
+        kernels::activate(tmp, n * dim, stream);
+        linear(l.down, tmp, y, hidden, dim, n);
+        if (l.bank >= 0) {
+            if (delivery) { delivery->await(stream); }
+            auto table = delivery ? delivery->tables(l.bank) : nullptr;
+            kernels::moe(l, table, static_cast<int*>(indices.p), static_cast<float*>(weights.p),
+                         down, tmp, tmp + n * selected * width, x, n, stream);
+            linear(l.expand, x, routed, hidden, latent, n);
+        }
+    }
+
+    // Only the MTP block's keys, values and index keys survive a target pass.
+    // The target token at p pairs with the previous hidden state in cell p-1.
+    void advance_draft(Sequence& seq, B* current, B* tmp, int n, bool image) {
+        auto& d     = *model.mtp;
+        auto& l     = d.layer;
+        auto* prior = last_hidden(seq);
+        kernels::draft_input(image ? nullptr : static_cast<int*>(tokens.p),
+                             image ? image_input.p : model.embedding, prior, current, d.norm_e,
+                             d.norm_h, tmp, n, stream);
+        CUDA_CHECK(cudaMemcpyAsync(prior, current + (n - 1) * hidden, hidden * sizeof(B),
+                                   cudaMemcpyDeviceToDevice, stream));
+        B* projected = tmp + 2 * n * hidden;
+        linear(d.linear, tmp, projected, hidden, 2 * hidden, n);
+        kernels::residual_norm(projected, nullptr, nullptr, l.mixer.norm, nullptr, tmp, n, stream);
+        kernels::Attention a{};
+        a.fp8_kv = false;
+        a.k      = projected;
+        a.v      = a.k + n * 256;
+        linear(l.k, tmp, a.k, 256, hidden, n);
+        linear(l.v, tmp, a.v, 256, hidden, n);
+        if (options.max_context > index_top) {
+            a.idx_k = a.v + n * 256;
+            linear(l.idx_k, tmp, a.idx_k, 128, hidden, n);
+            kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
+        }
+        auto* kv = static_cast<B*>(seq.kv.p) +
+                   std::size_t(l.state) * options.max_context * kernels::cache_width;
+        kernels::draft_cache(a, kv, static_cast<int*>(position.p), n, stream);
+    }
+
+    void propose(Sequence& seq, int anchor, int steps, int* result, float* confidence) {
+        const auto& d = *model.mtp;
+        const auto& l = d.layer;
+        B* x          = static_cast<B*>(scratch.p);
+        B* y          = x + hidden;
+        B* routed     = y + hidden;
+        B* sum        = routed + hidden;
+        B* down       = sum + hidden;
+        B* tmp        = down + latent;
+        auto* ids     = static_cast<int*>(draft_ids.p);
+        auto* probs   = static_cast<float*>(draft_probs.p);
+        auto* state   = static_cast<B*>(draft_state.p);
+        CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
+        for (int j = 0; j < steps; ++j) {
+            int at = int(seq.position) - 1 + j;
+            CUDA_CHECK(
+                cudaMemcpyAsync(position.p, &at, sizeof(int), cudaMemcpyHostToDevice, stream));
+            kernels::draft_input(ids + j, model.embedding, j ? state : last_hidden(seq), nullptr,
+                                 d.norm_e, d.norm_h, tmp, 1, stream);
+            linear(d.linear, tmp, sum, hidden, 2 * hidden, 1);
+            kernels::residual_norm(sum, nullptr, nullptr, l.pre_norm, nullptr, routed, 1, stream);
+            route(l, routed, down, 1);
+            kernels::residual_norm(sum, nullptr, nullptr, l.mixer.norm, nullptr, x, 1, stream);
+            mixer(l, seq, x, y, tmp, 1, at + 1);
+            kernels::residual_norm(sum, y, nullptr, l.ffn.norm, sum, x, 1, stream);
+            feed_forward(l, x, y, routed, down, tmp, 1);
+            kernels::residual_norm(sum, y, routed, d.norm, nullptr, state, 1, stream);
+            linear(model.head, state, logits.p, vocab, hidden, 1);
+            Tensor head(logits.p, DType::BF16, {vocab, 1});
+            Tensor token(ids + j + 1, DType::I32, {1}), logprob(probs + j, DType::FP32, {1});
+            auto scope = head_space->scope();
+            ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
+        }
+        CUDA_CHECK(
+            cudaMemcpyAsync(result, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(confidence, probs, sizeof(float) * steps, cudaMemcpyDeviceToHost,
+                                   stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (int j = 0; j < steps; ++j) { confidence[j] = std::exp(confidence[j]); }
+    }
+
+    void run(Sequence& seq, int n, int limit, int rows, int first) {
+        auto* residual = static_cast<float*>(streams.p);
+        auto* x        = static_cast<B*>(scratch.p);
+        B* y           = x + n * hidden;
+        B* routed      = y + n * hidden;
+        B* down        = routed + n * hidden;
+        B* tmp         = down + n * latent;
+        kernels::embed(static_cast<int*>(tokens.p), model.embedding, residual, n, stream);
+        const bool image = model.vision && inject(seq, n, residual);
+        if (image && model.mtp) {
+            kernels::save_embeddings(residual, static_cast<B*>(image_input.p), n, stream);
+        }
+        for (const Layer& l : model.layers) {
+            if (l.bank >= 0) {
+                // Both readers see the same pre-mixer residual. Overlap the expert
+                // transfer with the mixer and the shared MLP.
+                kernels::read(residual, l.shortcut, l.pre_norm, routed, n, stream);
+                route(l, routed, down, n);
+            }
+            if (l.kind != '-') {
+                kernels::read(residual, l.mixer.read, l.mixer.norm, x, n, stream);
+                mixer(l, seq, x, y, tmp, n, limit);
+                kernels::write(residual, l.mixer, y, nullptr, n, stream);
+                if (l.bank < 0) { continue; }
+            }
+            kernels::read(residual, l.ffn.read, l.ffn.norm, x, n, stream);
+            feed_forward(l, x, y, routed, down, tmp, n);
+            kernels::write(residual, l.ffn, y, l.bank >= 0 ? routed : nullptr, n, stream);
+        }
+        int outputs = model.mtp ? n : rows;
+        if (outputs) {
+            kernels::read(residual + (n - outputs) * 3 * hidden, model.readout, model.norm, x,
+                          outputs, stream);
+            if (model.mtp) { advance_draft(seq, x, tmp, n, image); }
+        }
+        if (rows) {
+            linear(model.head, x + (outputs - rows) * hidden,
+                   static_cast<B*>(logits.p) + first * vocab, vocab, hidden, rows);
+        }
+    }
+
+    void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
+        auto& seq = sequences.at(slot);
+        if (input.empty() || input.size() > options.prefill_chunk || rows > input.size() ||
+            first + rows > kMaxLogitRows || input.size() > options.max_context - seq.position ||
+            std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
+            throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, &seq.position, sizeof(int), cudaMemcpyHostToDevice,
+                                   stream));
+        if (slot == 0 && input.size() == 1 && rows == 1 && !first && graph.ready() &&
+            seq.next_image == seq.items.size()) {
+            graph.launch(stream);
+        } else {
+            run(seq, int(input.size()), int(seq.position + input.size()), int(rows), int(first));
+        }
+        seq.position += std::uint32_t(input.size());
+    }
+
+    void copy(const DeviceBuffer& src, DeviceBuffer& dst) {
+        CUDA_CHECK(cudaMemcpyAsync(dst.p, src.p, src.bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void image(Sequence& seq, std::uint32_t at, bool saved, std::span<std::byte* const> pages,
+               std::size_t page_bytes, bool load) {
+        std::size_t off = 0;
+        auto transfer   = [&](void* p, std::size_t bytes) {
+            auto* data = static_cast<std::byte*>(p);
+            while (bytes) {
+                if (!page_bytes || off / page_bytes >= pages.size()) {
+                    throw std::invalid_argument("Truncated Mistral 5 context image");
+                }
+                std::byte* host = pages[off / page_bytes] + off % page_bytes;
+                const auto n    = std::min(bytes, page_bytes - off % page_bytes);
+                if (load) {
+                    CUDA_CHECK(cudaMemcpyAsync(data, host, n, cudaMemcpyHostToDevice, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(host, data, n, cudaMemcpyDeviceToHost, stream));
+                }
+                off += n;
+                data += n;
+                bytes -= n;
+            }
+        };
+        transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
+        for (int i = 0; i < model.attention; ++i) {
+            transfer(static_cast<std::byte*>(seq.kv.p) + i * cache_stride * options.max_context,
+                     at * cache_stride);
+        }
+    }
+};
+
+Executor::Executor(const Model& m, DeviceContext& device, Options options)
+    : impl_(std::make_unique<Impl>(m, device, std::move(options))) {}
+
+Executor::~Executor() = default;
+
+const Options& Executor::options() const { return impl_->options; }
+
+Memory Executor::memory() const {
+    auto out = impl_->memory;
+    if (impl_->delivery) { out.experts = impl_->delivery->memory(); }
+    return out;
+}
+
+cudaStream_t Executor::head_stream() const { return impl_->stream; }
+
+void Executor::check_experts() const {
+    if (impl_->delivery) { impl_->delivery->check(); }
+}
+
+ExpertDeliveryStats Executor::expert_stats() const {
+    return impl_->delivery ? impl_->delivery->stats() : ExpertDeliveryStats{};
+}
+
+ExpertRouteCounts Executor::expert_totals() const {
+    return impl_->delivery ? impl_->delivery->totals() : ExpertRouteCounts{};
+}
+
+void Executor::warm_up() {
+    auto& p = *impl_;
+    for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
+    if (options().cuda_graphs) {
+        CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+        DecodeGraphDefinition definition;
+        definition.capture(p.stream,
+                           [&] { p.run(p.sequences.front(), 1, options().max_context, 1, 0); });
+        p.graph.instantiate(definition);
+        p.graph.upload(p.stream);
+        CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+    }
+    if (p.delivery) { p.delivery->prime(options().profile ? &*options().profile : nullptr); }
+}
+
+void Executor::set_media(std::uint32_t slot, const qwen3_5::PreparedPromptData& prompt) {
+    auto& seq           = impl_->sequences.at(slot);
+    seq.items           = prompt.vision_items;
+    seq.payloads        = prompt.media_payloads;
+    seq.next_image      = 0;
+    seq.encoded         = false;
+    seq.timed           = false;
+    seq.prior_vision_ms = 0;
+}
+
+double Executor::vision_seconds(std::uint32_t slot) const {
+    const auto& seq = impl_->sequences.at(slot);
+    return seq.timed ? (seq.prior_vision_ms + seq.vision_timer->elapsed_ms()) / 1000.0 : 0.0;
+}
+
+void Executor::reset(std::uint32_t slot) {
+    auto& s    = impl_->sequences.at(slot);
+    s.position = 0;
+    s.items.clear();
+    s.payloads.clear();
+    s.next_image = 0;
+    CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, head_stream()));
+}
+
+std::uint32_t Executor::position(std::uint32_t slot) const {
+    return impl_->sequences.at(slot).position;
+}
+
+void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+    impl_->step(slot, input, rows);
+}
+
+void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
+    score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
+                 [&](Tokens part, std::uint32_t rows) {
+                     forward(slot, part, rows);
+                     return rows ? logits(rows) : Tensor{};
+                 });
+}
+
+void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices lengths) {
+    auto& s       = impl_->sequences.at(slot);
+    const auto at = s.position;
+    impl_->copy(s.recurrence, impl_->branch);
+    std::uint32_t row = 0;
+    for (auto n : lengths) {
+        impl_->step(slot, input.first(n), 1, row++);
+        impl_->copy(impl_->branch, s.recurrence);
+        s.position = at;
+        input      = input.subspan(n);
+    }
+}
+
+void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens input,
+                                       Indices lengths) {
+    forward(slot, prompt, 0);
+    forward_branches(slot, input, lengths);
+}
+
+void Executor::forward_pieces(std::span<const Piece> pieces) {
+    std::uint32_t row = 0;
+    for (const auto& p : pieces) {
+        impl_->step(p.sequence, p.tokens, p.logits ? 1 : 0, row);
+        row += p.logits;
+    }
+}
+
+void Executor::decode(Indices slots, Tokens input) {
+    for (std::uint32_t i = 0; i < slots.size(); ++i) {
+        impl_->step(slots[i], input.subspan(i, 1), 1, i);
+    }
+}
+
+Tensor Executor::logits(std::uint32_t rows) const {
+    if (!rows || rows > kMaxLogitRows) {
+        throw std::invalid_argument("Invalid Mistral 5 logit rows");
+    }
+    return Tensor(impl_->logits.p, DType::BF16, {vocab, int(rows)});
+}
+
+void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
+                     std::span<float> confidence) {
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        impl_->propose(impl_->sequences.at(slots[i]), anchors[i], int(steps),
+                       drafts.data() + i * steps, confidence.data() + i * steps);
+    }
+}
+
+void Executor::verify(Indices slots, Tokens input, Indices widths) {
+    std::uint32_t first = 0;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        auto& s   = impl_->sequences.at(slots[i]);
+        auto part = input.subspan(first, widths[i]);
+        s.proposed.assign(part.begin(), part.end());
+        impl_->copy(s.recurrence, s.before_verify);
+        impl_->step(slots[i], part, widths[i], first);
+        first += widths[i];
+    }
+}
+
+void Executor::commit(Indices slots, Indices kept) {
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        auto& s = impl_->sequences.at(slots[i]);
+        if (kept[i] < s.proposed.size()) {
+            s.position -= std::uint32_t(s.proposed.size());
+            impl_->copy(s.before_verify, s.recurrence);
+            if (kept[i]) { impl_->step(slots[i], Tokens(s.proposed).first(kept[i]), 0); }
+        }
+        s.proposed.clear();
+    }
+}
+
+void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
+    auto& s     = impl_->sequences.at(slot);
+    at.position = s.position;
+    impl_->copy(s.recurrence, s.checkpoint);
+}
+
+void Executor::restore(std::uint32_t slot, const Snapshot& at) {
+    auto& s = impl_->sequences.at(slot);
+    impl_->copy(s.checkpoint, s.recurrence);
+    s.position = at.position;
+}
+
+std::uint64_t Executor::image_bytes(std::uint32_t at) const {
+    return impl_->recurrent_bytes() + impl_->model.attention * cache_stride * at;
+}
+
+Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
+                              std::span<std::byte* const> pages, std::size_t page_bytes,
+                              std::size_t first) {
+    if (first) { throw std::logic_error("A Mistral 5 image starts at its recurrent state"); }
+    auto& s = impl_->sequences.at(slot);
+    auto n  = at ? at->position : s.position;
+    impl_->image(s, n, at != nullptr, pages, page_bytes, false);
+    return {n};
+}
+
+void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
+                          std::size_t page_bytes) {
+    auto& s = impl_->sequences.at(slot);
+    impl_->image(s, at.position, false, pages, page_bytes, true);
+    s.position = at.position;
+}
+
+} // namespace ninfer::models::mistral5

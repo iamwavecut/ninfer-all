@@ -28,7 +28,7 @@ memory. Choose one [placement](https://iamwavecut.github.io/ninfer-all/docs/opti
 
 These options apply to [Qwen4-35B-A3B](#qwen4-35b-a3b), [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#run),
 [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run), [Gemma 4 26B-A4B](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#expert-residency),
-[Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#expert-residency), [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#serving-and-placements)
+[Mistral 5 Nano](#mistral-5-nano), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#expert-residency), [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#serving-and-placements)
 and [native Qwen MoE](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#routed-expert-residency).
 For [DeepSeek-V4.1-Flash](#deepseek-v41-flash), use the host or disk recipe on one card.
 Dense models such as Ternary Bonsai 2.5 and Gemma 4 31B have no routed experts.
@@ -392,6 +392,17 @@ hf download WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all gemma-4-31B-it-QAT-Q4
 # is the longest with both on an RTX 3090).
 ninfer-serve --config configs/gemma4-31b.ini
 ```
+
+## Mistral 5 Nano
+
+Download [NemoChonk Nano Preview](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) and start the server with the text experts in host RAM.
+
+```bash
+hf download WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer --local-dir models
+ninfer-serve --config configs/nemochonk-nano-host.ini
+```
+
+With less RAM, append `--expert-residency disk`. See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
 
 ## Flint
 

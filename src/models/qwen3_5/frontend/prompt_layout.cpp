@@ -27,6 +27,9 @@ struct RoleMarker {
     ChatRole role;
 };
 
+constexpr RoleMarker kMistralRoles[] = {{"[SYSTEM_PROMPT]", ChatRole::System},
+                                        {"[INST]", ChatRole::User},
+                                        {"[/INST]", ChatRole::Assistant}};
 constexpr RoleMarker kFlintRoles[] = {{"<|system|>", ChatRole::System},
                                       {"<|developer|>", ChatRole::Developer},
                                       {"<|user|>", ChatRole::User},
@@ -171,6 +174,9 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
     if (find_marker(output, kQwenStart, 0) == std::string::npos &&
         find_marker(output, kGemmaStart, 0) == std::string::npos &&
         find_marker(output, kHy4Start, 0) == std::string::npos) {
+        if (find_marker(output, "[MODEL_SETTINGS]", 0) != std::string::npos) {
+            return inspect_marker_layout(output, media, kMistralRoles, "[IMG]");
+        }
         if (find_role(output, kInklingRoles, 0, role_at) != nullptr) {
             return inspect_marker_layout(output, media, kInklingRoles, kInklingImage);
         }

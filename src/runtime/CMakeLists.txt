@@ -55,6 +55,8 @@ add_library(ninfer_engine STATIC
   engine/qwen4_exp_core.cpp
   engine/gemma4_core.cpp
   engine/flint_core.cpp
+  engine/sequence_core.cpp
+  engine/mistral5_core.cpp
   engine/inkling2_core.cpp
   engine/deepseek_v41_core.cpp
   engine/hy4_flash_core.cpp

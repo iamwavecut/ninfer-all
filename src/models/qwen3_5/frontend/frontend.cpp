@@ -281,11 +281,11 @@ fi::DeepSeekMediaOptions deepseek_media_options(const FrontendResources& resourc
 // Inkling 2's processor_config.json (the converter's description of the release's image
 // processing): patches of 20 merged 2 x 2, the cell budget of an image, padding -1, values
 // (x / 255 - 0.5) / 0.5.
-fi::InklingMediaOptions inkling_media_options(const FrontendResources& resources) {
+fi::ImageGridOptions inkling_media_options(const FrontendResources& resources) {
     constexpr std::string_view kResource = "processor_config.json";
     const Json config = parse_resource_json(resources.processor_config_json, kResource);
     const Json& image = require_object(config, "image_processor", kResource);
-    fi::InklingMediaOptions out;
+    fi::ImageGridOptions out;
     const auto values = [&](const char* field, double expected) {
         const Json& v = image.contains(field) ? image.at(field) : Json();
         return v.is_array() && v.size() == 3 &&
@@ -1008,6 +1008,13 @@ ModelSamplingDefaults with_post_thinking(ModelSamplingDefaults sampling) {
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
+    if (architecture == Architecture::Mistral5) {
+        // Nano Preview recommends min-p 0.005 at temperature and top-p 1.
+        sampling.thinking = {.temperature = 1.0F, .top_k = kSamplingTopKCap, .top_p = 1.0F,
+                             .min_p = 0.005F, .presence_penalty = 0.0F, .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::Flint) {
         // Flint's generation_config.json, whether or not it reasons (it decides that itself).
         sampling.thinking      = {.temperature       = 1.0F,
@@ -1086,6 +1093,7 @@ public:
         : chat_template(
               compile_chat_template(resources, options.chat_template_path,
                                     options.architecture != Architecture::Gemma4 &&
+                                        options.architecture != Architecture::Mistral5 &&
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
                                         options.architecture != Architecture::Inkling2 &&
@@ -1094,6 +1102,7 @@ public:
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Mistral5    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
@@ -1110,9 +1119,10 @@ public:
         const bool gemma_media = options.architecture == Architecture::Gemma4 && vision_enabled;
         const bool deepseek_media =
             options.architecture == Architecture::DeepSeekV41 && vision_enabled;
-        const bool inkling_media = options.architecture == Architecture::Inkling2 && vision_enabled;
-        if (inkling_media) {
-            fi::InklingMediaOptions& k = processor.inkling.emplace(inkling_media_options(resources));
+        const bool pixtral = options.architecture == Architecture::Mistral5;
+        const bool grid_media = (options.architecture == Architecture::Inkling2 || pixtral) && vision_enabled;
+        if (grid_media) {
+            fi::ImageGridOptions& k = processor.image_grid.emplace(pixtral ? fi::ImageGridOptions{14,2,3025,true} : inkling_media_options(resources));
             if (options.vision_max_merged_tokens != 0) {
                 k.max_tokens = std::min(k.max_tokens, options.vision_max_merged_tokens);
             }
@@ -1154,12 +1164,12 @@ public:
         // 3 x 16 x 16, DeepSeek-V4.1 merges 3 x 3 of 3 x 14 x 14, Inkling 2 2 x 2 of 3 x 20 x 20,
         // Qwen 2 x 2 of 2 x 3 x 16 x 16.
         const std::uint64_t patches_per_token =
-            inkling_media    ? std::uint64_t(processor.inkling->merge) * processor.inkling->merge
+            grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
                            : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
-            inkling_media    ? std::uint64_t(3) * processor.inkling->patch * processor.inkling->patch
+            grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
                            : kPreparedVisionPatchFeatures;
@@ -1214,6 +1224,20 @@ public:
                 thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
                                                               "<channel|>", gemma->channel_close);
             }
+            return;
+        }
+        if (options.architecture == Architecture::Mistral5) {
+            mistral5 = true;
+            // Like Flint, the model opens its own reasoning. The v15 control IDs are part of
+            // the tokenizer contract. Tool requests need a different grammar.
+            const auto open = tokenizer->encode("[THINK]");
+            const auto close = tokenizer->encode("[/THINK]");
+            if (open != std::vector<int>{34} || close != std::vector<int>{35}) {
+                throw std::invalid_argument("Mistral 5 needs Tekken v15 reasoning tokens");
+            }
+            flint = std::make_shared<const fi::FlintMarkers>(fi::FlintMarkers{34, 35, -1});
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          "[/THINK]", 35);
             return;
         }
         if (options.architecture == Architecture::Flint) {
@@ -1350,7 +1374,8 @@ public:
 
     // The syntax the model writes its calls in, which a forced call's opener has to match.
     [[nodiscard]] fi::ToolCallSyntax tool_call_syntax() const noexcept {
-        return gemma      ? fi::ToolCallSyntax::Gemma
+        return mistral5   ? fi::ToolCallSyntax::Mistral5
+               : gemma    ? fi::ToolCallSyntax::Gemma
                : flint    ? fi::ToolCallSyntax::Flint
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
@@ -1386,7 +1411,8 @@ public:
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     std::shared_ptr<const fi::GemmaMarkers> gemma; // the Gemma 4 dialect, null for Qwen
-    std::shared_ptr<const fi::FlintMarkers> flint; // the Flint dialect, null for Qwen
+    bool mistral5 = false;
+    std::shared_ptr<const fi::FlintMarkers> flint; // model-initiated thought delimiters
     std::shared_ptr<const fi::DeepSeekMarkers> deepseek; // the DeepSeek dialect, null for Qwen
     std::shared_ptr<const fi::InklingMarkers> inkling;   // the Inkling dialect, null for Qwen
     // Qwen4's </think> token, which closes the reasoning whatever follows it; empty for a template

@@ -1,0 +1,103 @@
+# Mistral 5 Nano Preview
+
+[NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
+on one CUDA GPU. The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
+contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
+one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
+applies. Flash 422B uses different dimensions.
+
+## Run
+
+```bash
+hf download WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer --local-dir models
+model=models/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
+ninfer "$model" --expert-residency host --max-context 512 --reasoning-effort low \
+  --max-new 80 --temperature 0 --prompt 'What is the capital of France? Reply with only the city name.'
+```
+
+The [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#mistral-5-nano)
+starts the API server. Choose the expert placement for your machine.
+
+- `--expert-residency host` keeps 44.6 GiB of routed text experts in pinned RAM. Use
+  `--expert-host-mib N` to cap pinned experts and read the rest from the file.
+- `--expert-residency disk` reads selected experts into bounded buffers. Use a fast local SSD.
+- `--expert-residency device` keeps all text weights on the GPU. They take about 53.9 GiB
+  before the context, workspace, image encoder and drafter.
+
+With host or disk placement, the device holds about 9.3 GiB of fixed text weights, a bank for
+one layer's experts, and a cache sized from free memory. All ten selected experts run on the GPU.
+CPU expert products, tensor parallelism and pipeline stages are unavailable for this model.
+
+On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
+for text, text with three MTP drafts, and images with up to 128 cells. The GPU weights
+took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request with
+disk experts and a 2048-token context on this card.
+
+## Prompts and generation
+
+The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
+or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
+low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
+limit. Tool calls and video are unavailable.
+
+```bash
+ninfer "$model" --expert-residency host --vision --vision-residency resident \
+  --vision-max-merged 128 --messages examples/cli/messages/image_natural.json
+ninfer "$model" --expert-residency host --spec mtp --draft-tokens 3 \
+  --prompt 'Write a Python function to sum a list.'
+```
+
+The resident 30-layer image encoder adds 3.1 GiB of weights and image workspace. It uses
+14-pixel patches, two-dimensional rotary positions and a learned 2 × 2 merger. One cell takes
+one token. Each row has an extra separator, with an image end token on the last row. The
+default upper bound is 3025 cells per image. The processor also applies the context limit.
+Causal scoring accepts text.
+
+Drafting is optional. The MTP block pairs a token embedding with the preceding hidden state,
+has its own sparse attention cache, and shares the target embedding and output matrices.
+Use one to three drafts. The engine verifies them with the target and restores the accepted
+prefix after a short round. For copy proposals set `--lookup-ngram N`. The engine ignores
+`--ngram-draft-tokens` for this drafter.
+
+## Prefix reuse
+
+A text checkpoint includes the recurrent matrices, convolution history and the occupied
+rows of each attention and indexer cache. With MTP it also includes the previous hidden
+state and the draft cache. Each checkpoint starts with the recurrent state, so it shares
+no pages with earlier checkpoints. Image prompts bypass token-only prefix reuse.
+
+## Model execution
+
+The 72 entries in `hybrid_layer_pattern` describe sublayers. A mixer followed by an expert
+sublayer shares a checkpoint index with it. Three residual streams carry activations between
+sublayers. A gated delta product with three Householder updates per head retains a recurrent
+matrix and three samples of each causal convolution. A NoPE attention layer has 16 query
+heads and one shared key/value head. It reads all keys through position 2048, then uses
+a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
+in groups of 128, with the rounded values held in BF16. The checkpoint specifies up to
+1,048,576 positions. Each sequence reserves its configured capacity at startup.
+
+The routed branch reads the pre-mixer residual. It scores 512 experts with a sigmoid,
+adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
+Experts operate at width 768 with a 4096-wide squared ReLU. The shared MLP reads the
+post-mixer residual. The implementation uses BF16 projections with FP32 accumulation.
+It retains the source quantization scales and uses the stored BF16 matrices directly.
+[Mistral's vLLM implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/main/vllm/models/mistral/mistral_large5/nvidia)
+can quantize selected projections and activations to MXFP8. Output tokens can differ.
+
+## Convert
+
+Use a complete local copy of the Nano Preview release with `params.json`, `tekken.json`,
+`consolidated.safetensors.index.json` and all four shards.
+
+```bash
+python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
+  --recipe mistral5_mxfp4 --device cpu --rows-per-chunk 4096 --artifact-version 4 \
+  --name 'NemoChonk Nano 95B A7B Preview MXFP4' \
+  --out NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
+```
+
+The recipe joins the experts of each projection into a bank. Each 32-value block keeps
+its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. Other
+weights retain their BF16 or FP32 representation. One file supplies all components.

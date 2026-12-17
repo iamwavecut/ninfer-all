@@ -303,6 +303,25 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
+        if args.recipe == "mistral5_mxfp4":
+            from . import mistral5
+
+            if (paths or overrides or args.layers or args.proposal or args.components or
+                    args.override or args.ngram_sha256 or args.loop_passes):
+                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER")
+            index = args.model / "consolidated.safetensors.index.json"
+            model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
+            recipe = Recipe(model)
+            mistral5.configure(model, recipe)
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes, artifact_version=args.artifact_version,
+                progress=lambda i, total, job: print(
+                    f"[{i+1}/{total}] {job.parameters[0]} {job.spec.format}", flush=True))
+            print(describe(report), flush=True)
+            return
         if args.model.is_dir() and is_dexter(args.model):
             if set(paths) - {"moments"} or overrides or args.layers or args.proposal or \
                     args.components:
