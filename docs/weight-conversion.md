@@ -139,6 +139,17 @@ The built-in recipes are ordinary Python functions in
 | `deepseek_v41_gguf` | DeepSeek-V4.1-Flash from ISTA-DASLab's split GSQ-RCO GGUF, in llama.cpp's layout or the earlier one: every matrix in its block format, byte for byte, the routed experts' gate and up banks interleaved per expert by whole rows, the BF16 and F32 tensors (router, compressors, indexers, hyper-connection matrices, norms, sinks) as FP32, the Engram gate as the FP32 product of its BF16 factors; the Engram GGUF's IQ4_NL rows in the same artifact or in a table artifact of their own | `gguf` (the first shard), `engram` (the Engram GGUF), `dspark`, `vision`, `bias_vl` (the earlier layout's image routing bias) |
 | `inkling2_gguf` | Inkling 2 Mini from a llama.cpp GGUF (Unsloth's UD-IQ4_XS to UD-IQ1_M, IsValorum's APEX-I MiniPlus or another quantization), in llama.cpp's 24-block layout or the earlier 48-block one: every matrix in its block format, row for row, byte for byte (an MXFP4 expert bank as the same values in Q8_0 blocks), the BF16, F32 and Q8_0 vectors and small matrices (router, convolutions, clips, distance tables, mixing queries, controllers, norms, expert scales, sink and tap projections) as FP32; with `vision` the tower from the release's mmproj (BF16 matrices, or a Q8_0 mmproj's blocks), with `dspark` the release's drafter from its GGUF | `gguf`, `vision` (mmproj GGUF), `dspark` (the drafter's GGUF) |
 
+ModelOpt NVFP4 matrices can use ordinary E4M3 scales or the five CSF32 planes under
+`weight_scale.csf32_*`. The converter restores the original scale bytes in strips of up to
+128 rows. It multiplies decoded weights by the checkpoint's FP32 `weight_scale_2` before
+a recipe converts them to another format. This applies to the FP8 output head in
+`qwen3_8_27b_nvfp4_nvidia`. Reconvert from the checkpoint to update a previously rounded head.
+
+The target determines how the converter stores a matrix factor. Qwen4 routed experts keep
+the original FP32 multipliers. The [divisor-based NVFP4 format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#33-nvfp4)
+in both V3 and V4 requires an FP32 reciprocal for ModelOpt weights. This can round the factor.
+A compressed-tensors checkpoint with `weight_global_scale` already supplies a divisor.
+
 The QUASAR Qwen3.8-27B NVFP4 checkpoint, which quantizes every Linear layer to NVFP4, has a driver
 of its own, `python3 -m tools.convert.quasar_nvfp4 --model DIR --dflash2 REFERENCE.ninfer --out
 PATH`: it imports the NVFP4 codes verbatim, keeps the BF16 parameters, and takes the DFlash2 draft
