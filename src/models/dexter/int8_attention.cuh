@@ -73,11 +73,7 @@ __global__ void __launch_bounds__(Br * 2, Blocks)
     std::int8_t* const k_s = q_s + Br * D;
     std::int8_t* const v_s = k_s + Bc * D;
     const auto place       = [](int row, int chunk) { // the rows' banks differ
-        if constexpr (Chunks == 4) {
-            return row * D + (chunk ^ ((row >> 1) & 3)) * 16;
-        } else {
-            return row * D + (chunk ^ (row & (min(Chunks, 8) - 1))) * 16;
-        }
+        return row * D + (chunk ^ (row & (min(Chunks, 8) - 1))) * 16;
     };
     const auto stage = [&](std::int8_t* to, int rows, const Int8Heads& heads, int at, int row0,
                            int stop) {
@@ -276,10 +272,8 @@ __global__ void __launch_bounds__(Br * 2, Blocks)
                 }
             }
         }
-        if (tile + 1 < tiles) {
-            ops::cp_wait<0>();
-            __syncthreads();
-        }
+        ops::cp_wait<0>();
+        __syncthreads();
     }
 
     if constexpr (PartTiles > 0) {

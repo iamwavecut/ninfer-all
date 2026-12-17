@@ -4922,7 +4922,7 @@
         "gguf_projection/q8_0/512x2048": [[5, "aligned_r2"], [8, "static_k"]],
         "gguf_projection/q8_0/6144x2048": [[5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 170 W, 2026-12-12; gguf_grouped_columns keys at 170 W, 2026-12-15",
+    {"hardware_class": "nvidia-geforce-rtx-3060-sm86", "multiprocessors": 28, "origin": "built in: RTX 3060 at 170 W, 2026-11-23; MoE vector columns at 170 W, 2026-11-24; ternary small-T 33-64 columns at 170 W, 2026-11-28; gguf_matrix, gguf_projection, moe_dense_rows, moe_route, q6_head keys at 170 W, 2026-12-12; gguf_grouped_columns keys at 170 W, 2026-12-15; Dexter INT8 products at 170 W, 2026-12-17",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[8192, ""], [65536, "4x2x32"], [1048576, "4x2x32e"]],
@@ -4968,6 +4968,7 @@
         "attn_parallel_tiles": [[1, ""]],
         "attn_prompt_fast": [[1, "on"]],
         "attn_pv_f16": [[1, "on"]],
+        "dexter_int8_product": [[3712, "banded"]],
         "gdn_two_stage/h32": [[2147483647, "on"]],
         "gdn_two_stage/h48": [[2147483647, "on"]],
         "q4_linear_add/5120x17408": [[8, ""], [16, "small_t_c16"], [24, ""], [32, "small_t_c32"]],

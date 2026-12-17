@@ -169,6 +169,12 @@ survives a second interleaved measurement, and its output matches the compiled r
 turns the prompt key splits off and `N` forces N splits wherever a call may split; `NINFER_LINEAR_ROUTES`
 (`legacy` or `unified`) takes one table for every Linear shape and every `unified/*` switch. `--fast-prefill-kernel` turns the fast prompt kernel on regardless.
 
+## Dexter INT8 products
+
+The RTX 3060 profile sets `dexter_int8_product` to `banded` for large products on
+[long passes](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#int8-on-the-rtx-3060).
+This entry comes from timing whole executor steps. The calibrator does not set it.
+
 ## Q8_0 vector projections
 
 Dense and MoE models use the same schedule for individual Q8_0 projections. Fused SwiGLU,
