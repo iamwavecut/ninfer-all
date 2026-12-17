@@ -12,6 +12,8 @@ import re
 import sys
 from collections.abc import Mapping
 
+from tools.artifact.cli import add_artifact_version
+
 from .official_recipes import RECIPES
 from .pipeline import convert, describe
 from .proposal import DEFAULT_RANKING, add_official_proposal
@@ -286,8 +288,7 @@ def main(argv=None):
         help="split the artifact into an entry and .part-NNNN files of at most this many bytes "
         "(default: one file)",
     )
-    parser.add_argument("--artifact-version", type=int, choices=(3, 4), default=4,
-                        help="write a v4 package (default) or a v3 artifact for older engines")
+    add_artifact_version(parser)
     args = parser.parse_args(argv)
     if args.compat_bf16 and args.recipe != "qwen3_8_flash_next_gguf_preserve":
         raise ValueError("--compat-bf16 requires qwen3_8_flash_next_gguf_preserve")
