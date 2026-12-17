@@ -80,36 +80,46 @@ round that rejects drafts continues from the last accepted one without another p
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
-the published MXFP4 file. The context is 65,536 tokens, and 1,048,576 for the million-token
-document. The CLI summary gives both rates. Every card ran at its default power limit.
+the MXFP4 file with 12-bit dense matrices. The context is 65,536 tokens, and 1,048,576 for the
+million-token document. The CLI summary gives both rates. Every card ran at its default power
+limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.43 s | 9,490 | 178.9 | 258.8 |
-| | | 64,000 | 5.9 s | 10,800 | 173.3 | 247.1 |
-| | | 1,000,000 | 118.5 s | 8,440 | 110.0 | 147.7 |
-| | RAM, 16 GiB GPU cache | 4,096 | 0.66 s | 6,250 | 120.8 | 151.5 |
-| | | 64,000 | 6.2 s | 10,300 | 121.5 | 157.4 |
-| RTX 5090, 575 W | RAM | 4,096 | 1.1 s | 3,600 | 105.1 | 119.5 |
-| | | 64,000 | 7.7 s | 8,270 | 103.0 | 108.8 |
-| | Disk | 4,096 | 1.7 s | 2,350 | 64.1 | — |
-| | | 64,000 | 8.2 s | 7,800 | 63.0 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.5 s | 2,820 | 71.8 | 88.7 |
-| | | 64,000 | 11.0 s | 5,810 | 70.7 | 65.0 |
-| | Disk | 4,096 | 1.8 s | 2,250 | 38.6 | — |
-| | | 64,000 | 11.1 s | 5,770 | 41.0 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.7 s | 2,410 | 57.4 | 65.8 |
-| | | 64,000 | 21.8 s | 2,930 | 56.8 | 62.1 |
-| | Disk | 4,096 | 3.4 s | 1,210 | 29.3 | — |
-| | | 64,000 | 22.3 s | 2,870 | 30.4 | — |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.45 s | 9,170 | 192.9 | 273.2 |
+| | | 64,000 | 6.0 s | 10,600 | 184.8 | 260.0 |
+| | | 1,000,000 | 119.2 s | 8,390 | 118.9 | 155.2 |
+| | RAM, 16 GiB GPU cache | 4,096 | 0.65 s | 6,250 | 130.3 | 152.4 |
+| | | 64,000 | 6.2 s | 10,300 | 120.2 | 160.3 |
+| RTX 5090, 575 W | RAM | 4,096 | 1.1 s | 3,800 | 110.8 | 127.4 |
+| | | 64,000 | 7.8 s | 8,250 | 109.1 | 115.5 |
+| | Disk | 4,096 | 1.7 s | 2,500 | 72.7 | — |
+| | | 64,000 | 8.4 s | 7,660 | 69.0 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,860 | 78.8 | 98.7 |
+| | | 64,000 | 11.2 s | 5,740 | 78.1 | 82.2 |
+| | Disk | 4,096 | 1.7 s | 2,420 | 41.0 | — |
+| | | 64,000 | 11.1 s | 5,760 | 41.0 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.7 s | 2,380 | 60.5 | 66.7 |
+| | | 64,000 | 22.0 s | 2,910 | 59.8 | 62.3 |
+| | Disk | 4,096 | 3.0 s | 1,400 | 35.0 | — |
+| | | 64,000 | 22.3 s | 2,870 | 38.9 | — |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 7.2 s | 570 | 49.1 | — |
+| | | 64,000 | 123.8 s | 517 | 46.5 | — |
+| | Disk | 4,096 | 7.2 s | 566 | 43.6 | — |
+| | | 64,000 | 123.9 s | 517 | 41.6 | — |
+| Tesla P40, 250 W | RAM | 4,096 | 41.6 s | 99 | 15.0 | — |
+| | | 64,000 | 1,028 s | 62 | 12.6 | — |
+| | Disk | 4,096 | 41.5 s | 99 | 15.2 | — |
 
-The time to the first token and the prompt rate are from the request without drafts. With RAM
-experts they depend on the bus, with disk experts on the drive and the system's page cache. In the
-disk rows the page cache already held the file (59.4 GiB on the RTX 4090 and 3090 machines, 54.7 GiB
-on the RTX 5090 machine); a file that has to come from the drive reads at the drive's speed. The
-million-token context takes 10.1 GiB of GPU memory, 11.4 GiB with MTP. A longer answer decodes
-faster with RAM experts, because the GPU cache follows its routes: 256 tokens after the 64,000-token
-prompt on the RTX 5090 run at 107.7 tok/s, and at 141.3 tok/s with two drafts.
+The V100 and P40 rows are from the file with BF16 matrices. The time to
+the first token and the prompt rate are from the request without drafts. With RAM experts they
+depend on the bus, with disk experts on the drive and the system's page cache. In the disk rows the
+page cache already held the file; a file that has to come from the drive reads at the drive's
+speed. Cards before Ampere have no BF16 tensor cores: the V100 and P40 multiply the prompt's dense
+matrices and routed experts in FP32. The million-token context takes 10.1 GiB of GPU memory,
+11.4 GiB with MTP. A longer answer decodes faster with RAM experts, because the GPU cache follows
+its routes: 256 tokens after the 64,000-token prompt on the RTX 5090 run at 107.7 tok/s, and at
+141.3 tok/s with two drafts.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
