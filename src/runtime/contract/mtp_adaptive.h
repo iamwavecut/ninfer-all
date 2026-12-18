@@ -71,6 +71,14 @@ public:
         return expected;
     }
 
+    // Whether a round should verify this request's first draft even where its rows look dear: a
+    // request with fewer than kProbeObservations observations of its first draft, or one whose
+    // first draft went unverified for kProbeInterval rounds. A survival never verified is never
+    // corrected, so a plan that cut it would hold the request at none for the rest of its reply.
+    [[nodiscard]] bool needs_probe() const noexcept {
+        return observations_[0] < kProbeObservations || stale_rounds_[0] >= kProbeInterval;
+    }
+
     [[nodiscard]] bool confident_tail(std::uint32_t window) const noexcept {
         return window != 0 && window <= kAdaptiveMtpMaximumDrafts &&
                success_streak_[window - 1U] >= kWideningSuccessStreak;
@@ -91,6 +99,8 @@ private:
     static constexpr float kFastAlpha                    = 0.375F;
     static constexpr float kSlowAlpha                    = 0.125F;
     static constexpr std::uint8_t kWideningSuccessStreak = 6;
+    static constexpr std::uint16_t kProbeObservations    = 4;
+    static constexpr std::uint8_t kProbeInterval         = 8;
     static constexpr std::array<float, kAdaptiveMtpMaximumDrafts> kPriorSurvival{
         0.54F,      0.16F,       0.08F,        0.04F,         0.02F,
         0.01F,      0.005F,      0.0025F,      0.00125F,      0.000625F,
@@ -661,7 +671,8 @@ public:
         return shape(rows);
     }
 
-    // extents[j] in [0, limits[j]]; a row without a signal keeps its limit (a lookup's proposal).
+    // extents[j] in [0, limits[j]]; a row without a signal keeps its limit (a lookup's proposal),
+    // and a row whose signal needs a probe verifies at least one draft.
     void plan(std::span<const MtpAdaptiveSignal* const> signals,
               std::span<const std::uint32_t> limits, std::span<std::uint32_t> extents) const noexcept {
         const std::size_t b = signals.size();
@@ -678,7 +689,9 @@ public:
         std::uint32_t total = 0;
         for (std::size_t j = 0; j < b; ++j) {
             const std::uint32_t limit = std::min(limits[j], kAdaptiveMtpMaximumDrafts);
-            const std::uint32_t first = signals[j] == nullptr ? limit : 0U;
+            const std::uint32_t first = signals[j] == nullptr ? limit
+                                        : limit != 0 && signals[j]->needs_probe() ? 1U
+                                                                                  : 0U;
             for (std::uint32_t d = 0; d <= total; ++d) {
                 if (best[j][d] == kNone) { continue; }
                 for (std::uint32_t e = first; e <= limit; ++e) {
