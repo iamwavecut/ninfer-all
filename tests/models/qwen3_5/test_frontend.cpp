@@ -2173,10 +2173,12 @@ int test_text_and_image_prepare(const Frontend& frontend) {
                 return ninfer::has_shared_candidate_evidence(
                     opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
             });
+        // The boundary after the picture, the message's last part, follows its <|vision_end|>.
         failures += check(explicit_marker != prepared_data.context_cache.opportunities.end() &&
-                              explicit_marker->frontier >= span.begin + span.count &&
-                              explicit_marker->frontier < prepared_data.token_ids.size(),
-                          "media expansion did not remap the following message cache boundary");
+                              span.begin + span.count < prepared_data.token_ids.size() &&
+                              prepared_data.token_ids[span.begin + span.count] == 248054 &&
+                              explicit_marker->frontier == span.begin + span.count + 1,
+                          "a boundary after a picture did not follow its <|vision_end|>");
     }
     if (image_patches.size() == 16 * 1536) {
         failures += check(image_patches[0] == bf16_bits(-1.0F) &&
@@ -4625,6 +4627,47 @@ int test_gemma_media_layout() {
     }
     failures += check(digests.size() == 3 && digests[0] != digests[1] && digests[1] != digests[2],
                       "one picture at different budgets shared a vision identity");
+
+    {
+        // A cache boundary after a message's last part that is a picture (OpenAI's automatic
+        // boundary) lands after its <image|>: Gemma writes <|image|> with no closing marker.
+        ninfer::MessagePart picture;
+        picture.kind              = ninfer::MessagePartKind::Media;
+        picture.media.kind        = ninfer::MediaKind::Image;
+        picture.media.bytes       = bytes;
+        picture.media.media_type  = "image/x-portable-pixmap";
+        picture.media.source_name = "gemma.ppm";
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        message.parts.push_back(
+            ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "Describe it.", .media = {}});
+        message.parts.push_back(std::move(picture));
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(message));
+        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count      = 1,
+            .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = 2,
+        });
+        const auto prepared = frontend.prepare(std::move(input));
+        const auto& data    = FrontendFactory::inspect(prepared);
+        const auto marked   = std::find_if(
+            data.context_cache.opportunities.begin(), data.context_cache.opportunities.end(),
+            [](const auto& opportunity) {
+                return ninfer::has_shared_candidate_evidence(
+                    opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+            });
+        bool follows = false;
+        if (marked != data.context_cache.opportunities.end() && data.vision_items.size() == 1 &&
+            data.vision_items.front().token_spans.size() == 1) {
+            const auto span = data.vision_items.front().token_spans.front();
+            follows         = span.begin + span.count < data.token_ids.size() &&
+                      data.token_ids[span.begin + span.count] == kGemmaEoi &&
+                      marked->frontier == span.begin + span.count + 1;
+        }
+        failures += check(follows, "a boundary after a Gemma picture did not follow its <image|>");
+    }
 
     ninfer::MessagePart video;
     video.kind              = ninfer::MessagePartKind::Media;

@@ -793,14 +793,23 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                     result.cache_boundaries[i] =
                         source_boundary(output, origin.tag, origin.part_ends[part]);
                 else if (part < origin.part_tags.size()) {
-                    if (origin.part_tags[part]) {
-                        if (const auto region =
-                                unique_output_region(output, origin.part_tags[part]))
-                            result.cache_boundaries[i] = region->end;
-                    } else if (origin.part_media[part]) {
-                        result.cache_boundaries[i] =
-                            layout.media_placeholders[*origin.part_media[part]].bytes.end +
-                            std::string_view("<|vision_end|>").size();
+                    // The boundary follows the first `part + 1` parts wherever the template writes
+                    // them: Mistral 5 writes one image after only text before that text, as
+                    // mistral-common does. A media part ends where its placeholder's part ends.
+                    const auto part_end = [&](std::size_t p) -> std::optional<std::size_t> {
+                        if (origin.part_tags[p]) {
+                            if (const auto region = unique_output_region(output, origin.part_tags[p]))
+                                return region->end;
+                        } else if (origin.part_media[p]) {
+                            return layout.media_placeholders[*origin.part_media[p]].part_end;
+                        }
+                        return std::nullopt;
+                    };
+                    if (auto end = part_end(part)) {
+                        for (std::size_t p = 0; p < part; ++p) {
+                            if (const auto earlier = part_end(p)) end = std::max(*end, *earlier);
+                        }
+                        result.cache_boundaries[i] = end;
                     }
                 }
             }

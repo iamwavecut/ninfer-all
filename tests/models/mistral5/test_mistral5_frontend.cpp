@@ -19,6 +19,7 @@
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/resources.h"
+#include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/registry.h"
@@ -26,6 +27,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
@@ -134,7 +136,7 @@ std::string byte_level_symbol(std::uint8_t byte) {
 constexpr std::string_view kTekkenPattern =
     R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 
-ninfer::models::qwen3_5::Frontend mistral_frontend() {
+ninfer::models::qwen3_5::Frontend mistral_frontend(bool vision = false) {
     static const std::string chat = read_source("tools/chat_templates/mistral5.jinja");
     static const auto files       = [] {
         Json vocab = Json::object();
@@ -186,7 +188,7 @@ ninfer::models::qwen3_5::Frontend mistral_frontend() {
     resources.public_token_count = static_cast<std::uint32_t>(resources.tokenizer->vocab_size());
     ninfer::models::qwen3_5::FrontendOptions options;
     options.architecture   = ninfer::models::Architecture::Mistral5;
-    options.vision_enabled = false;
+    options.vision_enabled = vision;
     options.max_context    = std::numeric_limits<std::uint32_t>::max();
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
@@ -721,11 +723,86 @@ void test_call_grammars() {
     }
 }
 
+// A cache boundary after a message's last part (OpenAI's automatic boundary) lands after the whole
+// message, before its [/INST], with every image's [IMG_END] in the prefix. Mistral 5 writes [IMG]
+// with no closing marker, and fewer bytes than Qwen's <|vision_end|> may follow it; it writes one
+// image after only text before that text, as mistral-common does.
+void test_image_cache_boundary() {
+    const auto frontend = mistral_frontend(true);
+    const auto image    = [] {
+        const std::string header = "P6\n56 28\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        ppm.resize(header.size() + 56 * 28 * 3, 128);
+        ninfer::MessagePart part;
+        part.kind              = ninfer::MessagePartKind::Media;
+        part.media.kind        = ninfer::MediaKind::Image;
+        part.media.bytes       = std::move(ppm);
+        part.media.media_type  = "image/x-portable-pixmap";
+        part.media.source_name = "gray.ppm";
+        return part;
+    };
+    const auto text = [](std::string value) {
+        return ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = std::move(value)};
+    };
+    constexpr ninfer::TokenId kInstClose = 4, kImageEnd = 13;
+    struct Case {
+        std::string label;
+        std::vector<ninfer::MessagePart> parts;
+    };
+    const std::string sentence = "Here are two pictures of it.";
+    std::vector<Case> cases;
+    cases.push_back({"image only", {image()}});
+    cases.push_back({"6 characters + image", {text("abcdef"), image()}});
+    cases.push_back({"7 characters + image", {text("abcdefg"), image()}});
+    cases.push_back({"text + 2 images", {text(sentence), image(), image()}});
+    cases.push_back({"2 images + text", {image(), image(), text(sentence)}});
+    for (Case& c : cases) {
+        const auto images = static_cast<std::size_t>(
+            std::count_if(c.parts.begin(), c.parts.end(), [](const ninfer::MessagePart& part) {
+                return part.kind == ninfer::MessagePartKind::Media;
+            }));
+        ninfer::PromptInput input;
+        const auto part_count = static_cast<std::uint32_t>(c.parts.size());
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = std::move(c.parts)});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count      = 1,
+            .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = part_count});
+        try {
+            const auto prompt = frontend.prepare(std::move(input));
+            const auto& data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+            const auto& ids   = data.token_ids;
+            const auto marked = std::find_if(
+                data.context_cache.opportunities.begin(), data.context_cache.opportunities.end(),
+                [](const auto& opportunity) {
+                    return ninfer::has_shared_candidate_evidence(
+                        opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+                });
+            if (marked == data.context_cache.opportunities.end()) {
+                expect(false, c.label + ": the boundary after the last part made no opportunity");
+                continue;
+            }
+            const auto prefix = std::span<const ninfer::TokenId>(ids).first(marked->frontier);
+            expect(marked->frontier < ids.size() && ids[marked->frontier] == kInstClose &&
+                       static_cast<std::size_t>(std::count(prefix.begin(), prefix.end(),
+                                                           kImageEnd)) == images,
+                   c.label + ": the boundary after the last part is at " +
+                       std::to_string(marked->frontier) + " of " + std::to_string(ids.size()) +
+                       ", after " + decoded(prefix));
+        } catch (const std::exception& error) {
+            expect(false, c.label + ": " + error.what());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_prompt();
+        test_image_cache_boundary();
         test_decoder();
         test_output_session();
         test_call_grammars();
