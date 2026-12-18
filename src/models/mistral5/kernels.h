@@ -142,8 +142,9 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
 inline constexpr int piece_tokens = 4;
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 
-// BF16 matrices [rows][cols] over the same BF16 input rows [n][cols], for a call of a few tokens
-// (projection.cu); out[n][rows], BF16 or FP32.
+// Matrices [rows][cols] (Matrix: BF16 words, 12-bit or MXFP8) over the same BF16 input rows
+// [n][cols], for a call of a few tokens (projection.cu); out[n][rows], BF16 or FP32. An encoded
+// matrix gives the sums of its BF16 words bit for bit.
 struct Projection {
     Matrix weights{};
     void* out = nullptr;
@@ -154,10 +155,12 @@ struct Projection {
 inline constexpr int projection_parts = 6, projection_tokens = 8;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
-// The bytes of `rows` rows of a matrix, and the BF16 words of rows [first, first + rows) of a coded
-// one, for the products of a wide call.
+// The bytes of `rows` rows of a matrix (an MXFP8 one's codes), and the BF16 words of rows
+// [first, first + rows) of an encoded one, for the products of a wide call.
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
-    return m.coded ? rows * (cols / 256) * 400 : rows * cols * std::int64_t(sizeof(B));
+    return m.coded    ? rows * (cols / 256) * 400
+           : m.scales ? rows * cols
+                      : rows * cols * std::int64_t(sizeof(B));
 }
 
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);

@@ -12,13 +12,20 @@ inline constexpr char pattern[] =
 
 using Weight = const void*;
 
-// A matrix in BF16 words, or in the same words in 12 bits each (QType::BF16_C12_G256).
+// A matrix in BF16 words, in the same words in 12 bits each (QType::BF16_C12_G256), or in MXFP8
+// (QType::MXFP8, RowSplit): an E4M3 code a value at `data`, then at `scales` one E8M0 exponent a
+// row's 32 values, the release's quantization of its MQA, indexer query, dense and shared-expert
+// matrices.
 struct Matrix {
     Weight data{};
     bool coded          = false;
     std::int64_t values = 0; // rows times columns
+    Weight scales{};         // MXFP8 only
 
     explicit operator bool() const { return data; }
+
+    // Not BF16 words: a wide call's products read the matrix decoded to them.
+    bool encoded() const { return coded || scales; }
 };
 
 struct Connection {

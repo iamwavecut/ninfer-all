@@ -69,8 +69,10 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     }
     front.public_token_count = vocab;
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending;
+    std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
     std::string component = "text/";
-    // A Matrix takes BF16 words plain or in 12 bits each, a Weight the one format `type`.
+    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, a Weight the one format
+    // `type`.
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
@@ -84,14 +86,22 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         const auto object = ref.binding.parts.front().object;
         Weight* data      = nullptr;
         if constexpr (matrix) {
-            const QType stored = reader.geometry(object).format;
-            slot.coded         = stored == QType::BF16_C12_G256;
-            slot.values        = std::int64_t(shape[0]) * shape[1];
-            if (!slot.coded && stored != QType::BF16) {
-                throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+            const auto& geometry = reader.geometry(object);
+            slot.coded           = geometry.format == QType::BF16_C12_G256;
+            slot.values          = std::int64_t(shape[0]) * shape[1];
+            if (geometry.format == QType::MXFP8) {
+                if (geometry.layout != QuantLayout::RowSplit || shape[1] % 256 ||
+                    geometry.padded_columns != shape[1] || where != artifact::Residency::Device) {
+                    throw artifact::ArtifactError(name + " needs MXFP8 rows of whole 256 columns");
+                }
+                mxfp8.emplace_back(&slot, object);
+            } else if (!slot.coded && geometry.format != QType::BF16) {
+                throw artifact::ArtifactError(
+                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows");
             }
-            out.coded |= slot.coded;
-            if (slot.coded && name != "output/weight") {
+            const bool encoded = slot.coded || geometry.format == QType::MXFP8;
+            out.coded |= encoded;
+            if (encoded && name != "output/weight") {
                 out.coded_values = std::max(out.coded_values, slot.values);
             }
             data = &slot.data;
@@ -240,6 +250,13 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
                                         nullptr, {.files_after_bytes = host_bytes});
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
+    for (const auto& [matrix, id] : mxfp8) {
+        const auto& parent = out.backing.device_parent(id);
+        if (parent.geometry.format != QType::MXFP8 || parent.geometry.layout != QuantLayout::RowSplit) {
+            throw artifact::ArtifactError("Mistral 5 MXFP8 rows changed their layout at load");
+        }
+        matrix->scales = parent.data + parent.geometry.scale_offset;
+    }
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }

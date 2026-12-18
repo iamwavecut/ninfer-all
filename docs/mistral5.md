@@ -25,10 +25,10 @@ starts the API server. Choose the expert placement for your machine.
 - `--expert-residency disk` reads selected experts from the file into bounded buffers, [through the
   system's page cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read).
   Use a fast local SSD, or a machine with about 60 GiB of free RAM for the file.
-- `--expert-residency device` keeps all text weights on the GPU. They take about 52.4 GiB
+- `--expert-residency device` keeps all text weights on the GPU. They take about 51.7 GiB
   before the context, workspace, image encoder and drafter.
 
-With host or disk placement, the device holds about 6.3 GiB of fixed text weights, banks for
+With host or disk placement, the device holds about 5.6 GiB of fixed text weights, banks for
 one or two layers' experts, and a cache sized from free memory. The 1.5 GiB token embedding then
 stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
 on the GPU. The GPU copies and runs part of the
@@ -253,17 +253,27 @@ result. With the experts on the GPU, a call of up to eight tokens runs the two a
 two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
 Experts operate at width 768 with a 4096-wide squared ReLU. The shared MLP reads the
-post-mixer residual. The implementation uses BF16 projections with FP32 accumulation.
-It retains the source quantization scales. The file holds the words of 344 matrices (the head,
-the mixers' projections, the shared experts and the MLPs) in
+post-mixer residual. The implementation multiplies BF16 inputs with FP32 sums.
+The release stores 112 matrices in BF16 with a power-of-two scale for each 32 values of a row
+(`qscale_weight`): the MQA projections, the index queries, the dense and shared-expert MLPs, their
+counterparts in the MTP block and its input projection. Its `params.json` declares them MXFP8 (E4M3
+values with an E8M0 scale a block of 32), and
+[Mistral's vLLM implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/main/vllm/models/mistral/mistral_large5/nvidia)
+rounds them to those values at load; its emulation and Marlin kernels then multiply BF16 inputs by
+them, as NInfer does. The file stores the same values as
+[`mxfp8`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#35-mxfp8),
+8.25 bits a weight, and holds the words of 243 other matrices (the head and the recurrent mixers'
+projections) in
 [12 bits each](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#37-coded-bf16)
-(`bf16_c12_g256`), bit for bit: 1.6 GiB less to store and to read each decode step. Eleven
-down projections have a block of 256 values that the form cannot hold, and stay BF16, as do the
-router and the experts' latent projections, which the GPU reads faster in BF16. A call of up to eight tokens
-reads the 12-bit words directly. A wider call decodes a whole matrix to BF16 and multiplies it as
-before, so either file gives the same answers. In a prompt that runs layer by layer, a layer's
-matrices are decoded once for the whole span; with the experts on the GPU, 12-bit matrices make a
-long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
+(`bf16_c12_g256`), bit for bit: 2.3 GiB less than BF16 words to store and to read each decode step.
+Answers differ from those of a file with the 112 matrices' BF16 words. With RAM experts an RTX 3090
+decodes 71.2 tok/s instead of 67.0 after 4,096 tokens and 69.3 instead of 66.4 after 64,000, and
+the perplexity of the quick corpus is 4.3613 instead of 4.3629.
+The router and the experts' latent projections stay BF16, which the GPU reads faster. A call of up
+to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 and
+multiplies it as before, so both calls multiply by the same weights. In a prompt that runs layer by
+layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
+matrices make a long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
 multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
 chunks of 2048, whose routes size the transfer buffers.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
@@ -282,8 +292,6 @@ with an L2 cache of 16 MiB or more, such a call also reads the weights of the ne
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
 eight tokens at a time: the fixed weights are read once for all of them, and each request's
 recurrence and attention advance its own state.
-[Mistral's vLLM implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/main/vllm/models/mistral/mistral_large5/nvidia)
-can quantize selected projections and activations to MXFP8. Output tokens can differ.
 
 ## Convert
 
@@ -299,8 +307,10 @@ python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview \
 
 The recipe adds the draft head, the output matrix as ggml Q4_0 blocks.
 It joins the experts of each projection into a bank. Each 32-value block keeps
-its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. A dense
-matrix whose blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
+its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 order. A matrix with a
+`qscale_weight` takes MXFP8 codes: each value divided by its scale, clamped to ±448 and rounded to
+the nearest E4M3 value, as Mistral's inference computes them at load. Another dense matrix whose
+blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
 
