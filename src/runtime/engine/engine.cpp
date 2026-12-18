@@ -379,7 +379,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // cache, an RTX 5090 decoded 125.2 and 110.2 tok/s after 4,096 tokens and 117.0 and 103.4
         // after 64,000, a Tesla V100 32 GB 55.6 and 49.4, then 54.0 and 48.1, both with about 60% of
         // the experts in the cache; an RTX 3090, 24 GB with 43% in its cache, 42.1 and 44.3, then
-        // 42.9 and 44.0.
+        // 42.9 and 44.0. Beside the drafts it verifies a context lookup, which proposes where the
+        // reply repeats its context: 512 greedy tokens of code, prose, arithmetic and a file edit,
+        // three runs each on an RTX PRO 6000 Blackwell Server, decoded 234.1, 234.8, 277.0 and 251.0
+        // tok/s with it against 234.4, 222.1, 271.6 and 253.3 without it with device experts, and
+        // 206.5, 209.1, 240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with host experts, and
+        // 209.3, 212.2, 243.6 and 220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. Four
+        // lookup drafts instead of seven lost 0.8% with device experts.
         if (options.max_concurrency == 1 &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
@@ -402,6 +408,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
                 speculative.draft_min_p = major == 7 && minor >= 5
                                               ? SpeculativeOptions::kAutomaticNanoTuringDraftMinP
                                               : SpeculativeOptions::kAutomaticNanoDraftMinP;
+            }
+            if (speculative.lookup_ngram == 0) {
+                speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
             }
         }
         return options;
