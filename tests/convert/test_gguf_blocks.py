@@ -617,3 +617,35 @@ def test_q4_0_blocks_are_ggml_reference_quantization():
     # the binary16 rounding of d over up to eight steps.
     assert np.all(error <= d * np.float32(1.0 + 1.0 / 128))
     assert decoded[2, 70] == np.float32(-0.75) and decoded[2, 80] == np.float32(0.65625)
+
+
+def test_padded_shapes_and_untaken_block_types_are_read(tmp_path):
+    # DealignAI's Qwen4 GGUFs pad MTP matrices and norms to four dimensions and embed a Q5_1 table:
+    # the reader drops outer dimensions of 1 past two, sizes Q4_1/Q5_1 tensors, and keeps a
+    # two-dimensional one-row matrix as stored.
+    rng = np.random.default_rng(5)
+    matrix = rng.integers(0, 2**16, size=(3, 64), dtype=np.uint16)
+    vector = rng.standard_normal(64).astype(np.float32)
+    row = rng.standard_normal((1, 64)).astype(np.float32)
+    q5_1 = rng.integers(0, 256, size=(2, 2 * 24), dtype=np.uint8)
+    q4_1 = rng.integers(0, 256, size=(2, 2 * 20), dtype=np.uint8)
+    path = tmp_path / "padded.gguf"
+    write_gguf(path, {"general.architecture": "test"}, [
+        ("matrix", (1, 1, 3, 64), 30, matrix.tobytes()),
+        ("vector", (1, 1, 1, 64), 0, vector.tobytes()),
+        ("row", (1, 64), 0, row.tobytes()),
+        ("q5_1", (2, 64), 7, q5_1.tobytes()),
+        ("q4_1", (1, 2, 64), 3, q4_1.tobytes()),
+    ])
+    with GGUFFile(path) as source:
+        shapes = {name: info.shape for name, info in source.tensors.items()}
+        assert shapes == {"matrix": (3, 64), "vector": (64,), "row": (1, 64),
+                          "q5_1": (2, 64), "q4_1": (2, 64)}
+        assert source.tensors["q5_1"].type_name == "Q5_1"
+        assert source.tensors["q5_1"].nbytes == q5_1.nbytes
+        assert not source.truncated()
+        assert np.array_equal(source.read_bf16_words("matrix"), matrix)
+        assert np.array_equal(source.read_bf16_words("matrix", 1, 3), matrix[1:3])
+        assert np.array_equal(source.read_direct("vector"), vector)
+        assert np.array_equal(source.read_direct("row"), row)
+        assert bytes(source.tensor_bytes("q5_1")) == q5_1.tobytes()
