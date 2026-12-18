@@ -353,16 +353,16 @@ void projections(int n, int cols, int form) {
     }
 }
 
-void routing() {
-    Array<float> logits(2 * experts), bias(experts), w(2 * selected);
-    Array<int> ids(2 * selected);
+void routing(int routes) {
+    Array<float> logits(2 * experts), bias(experts), w(2 * routes);
+    Array<int> ids(2 * routes);
     for (int i = 0; i < experts; ++i) {
         logits[i] = float(i % 23 - 11) / 8;
         bias[i]   = i % 51 == 0 ? 1.f : 0.f;
     }
     logits.upload();
     bias.upload();
-    k::route(logits.p(), bias.p(), ids.p(), w.p(), 2, nullptr);
+    k::route(logits.p(), bias.p(), ids.p(), w.p(), 2, routes, nullptr);
     ids.load();
     w.load();
     for (int t = 0; t < 2; ++t) {
@@ -372,10 +372,10 @@ void routing() {
         std::stable_sort(order.begin(), order.end(),
                          [&](int a, int b) { return p(a) + bias[a] > p(b) + bias[b]; });
         double sum = 0;
-        for (int j = 0; j < selected; ++j) { sum += p(order[j]); }
-        for (int j = 0; j < selected; ++j) {
-            expect(ids[t * selected + j] == order[j], "router index");
-            close(w[t * selected + j], 3.16 * p(order[j]) / sum, 2e-6, "router weight");
+        for (int j = 0; j < routes; ++j) { sum += p(order[j]); }
+        for (int j = 0; j < routes; ++j) {
+            expect(ids[t * routes + j] == order[j], "router index");
+            close(w[t * routes + j], 3.16 * p(order[j]) / sum, 2e-6, "router weight");
         }
     }
 }
@@ -383,7 +383,7 @@ void routing() {
 // One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
 // The CPU's products of every pair, of every backend this machine has, are the GPU's bit for bit.
 void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& ids, Array<B>& x,
-              const Array<B>& rows) {
+              const Array<B>& rows, int routes) {
     constexpr int bytes = latent * width / 32 * 17;
     std::vector<int> used(ids.host);
     std::sort(used.begin(), used.end());
@@ -398,7 +398,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
         for (unsigned threads : {1U, 5U}) {
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(backend);
+            CpuExperts cpu(routes, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -463,12 +463,13 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
-// The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
-// a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
-// kernel's FP16 products).
-void products(int n, int used, bool tabled = false) {
+// The routed experts of n tokens over the first `used` experts, `routes` of them a token (the
+// trained ten, or --experts-per-token's), from one bank or (`tabled`) through a table of expert
+// pointers, as host and disk placements reach them (on Volta, the GGUF matrix kernel's FP16
+// products).
+void products(int n, int used, bool tabled = false, int routes = selected) {
     constexpr int bytes = latent * width / 32 * 17;
-    const int pairs     = n * selected;
+    const int pairs     = n * routes;
     // A tail past the last expert, as the banks keep: the GGUF decoder reads up to three bytes past
     // a row's last block.
     Array<unsigned char> up(std::size_t(used) * bytes + 64), down(std::size_t(used) * bytes + 64);
@@ -482,10 +483,10 @@ void products(int n, int used, bool tabled = false) {
         u->upload();
     }
     for (int t = 0; t < n; ++t) { // the first experts take more pairs than the last
-        for (int j = 0, e = 0; j < selected; ++j, ++e) {
-            const int spare = used - selected - (e - j);
+        for (int j = 0, e = 0; j < routes; ++j, ++e) {
+            const int spare = used - routes - (e - j);
             if (spare > 0 && rng() % 4 == 0) { ++e; }
-            ids[t * selected + j] = e;
+            ids[t * routes + j] = e;
         }
     }
     x.random();
@@ -496,7 +497,7 @@ void products(int n, int used, bool tabled = false) {
     layer.w1          = up.p();
     layer.w2          = down.p();
     layer.latent_norm = norm.p();
-    DeviceBuffer workspace(k::expert_workspace_bytes(n));
+    DeviceBuffer workspace(k::expert_workspace_bytes(n, routes));
     Array<const void*> table(4 * experts);
     if (tabled) {
         for (int e = 0; e < used; ++e) {
@@ -506,7 +507,7 @@ void products(int n, int used, bool tabled = false) {
         table.upload();
     }
     k::moe(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
-           workspace.p, n, nullptr);
+           workspace.p, n, routes, nullptr);
     mid.load();
     y.load();
     out.load();
@@ -525,9 +526,9 @@ void products(int n, int used, bool tabled = false) {
             share.upload();
             ops::gguf::moe_local_experts(ids.p(), pairs, first, last, local.p(), nullptr);
             k::expert_products(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
-                               first ? other.p() : held.p(), workspace.p, n, nullptr);
+                               first ? other.p() : held.p(), workspace.p, n, routes, nullptr);
         }
-        k::gather_rows(other.p(), held.p(), ids.p(), half, used, n, nullptr);
+        k::gather_rows(other.p(), held.p(), ids.p(), half, used, n, routes, nullptr);
         held.load();
         expect(std::memcmp(held.host.data(), y.host.data(), held.host.size() * sizeof(B)) == 0,
                "expert-parallel rows differ from one table's");
@@ -554,13 +555,13 @@ void products(int n, int used, bool tabled = false) {
         const double c = rounded(t * (1 + side * 1e-6));
         return rounded(c * c);
     };
-    if (n * selected < k::grouped_pairs) { cpu_rows(up, down, ids, x, y); }
+    if (n * routes < k::grouped_pairs) { cpu_rows(up, down, ids, x, y, routes); }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
         for (int i = p % stride; i < width; i += stride) {
             double size    = 0;
-            const double s = dot(up, ids[p], i, latent, &x[p / selected * latent], &size);
+            const double s = dot(up, ids[p], i, latent, &x[p / routes * latent], &size);
             const double v = float(mid[p * width + i]);
             if (!(v >= activated(s, 1e-5 * size, -1) && v <= activated(s, 1e-5 * size, 1))) {
                 close(v, activated(s, 0, 0), 0, "expert up");
@@ -573,9 +574,9 @@ void products(int n, int used, bool tabled = false) {
     }
     for (int t = 0; t < n; ++t) {
         std::vector<double> sum(latent);
-        for (int j = 0; j < selected; ++j) {
+        for (int j = 0; j < routes; ++j) {
             for (int i = 0; i < latent; ++i) {
-                sum[i] += double(y[(t * selected + j) * latent + i]) * w[t * selected + j];
+                sum[i] += double(y[(t * routes + j) * latent + i]) * w[t * routes + j];
             }
         }
         double rms =
@@ -1101,13 +1102,19 @@ int main() {
             wide_products(5500, 3072, 2048, false, true);
             wide_products(700, 12288, 1500, true, true);
         }
-        routing();
+        for (int routes : {1, 4, selected, most_selected}) { routing(routes); }
         products(1, selected);
         products(6, 14);
         products(190, 14);
         products(6, 14, true);
         products(190, 14, true);
         products(2048, 40, true);
+        // --experts-per-token: fewer and more experts a token than the trained ten.
+        products(1, 6, false, 4);
+        products(1, most_selected + 3, false, most_selected);
+        products(9, most_selected + 3, true, most_selected);
+        products(12, most_selected + 3, true, most_selected);
+        products(190, 14, true, 4);
         if (const std::string why = fp8_rows_mismatch(); !why.empty()) {
             throw std::runtime_error(why);
         }

@@ -65,22 +65,24 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
     }
 }
 
-CpuExperts::CpuExperts(ops::GgufCpuBackend backend)
-    : backend_(ops::gguf_cpu_backend_selected(backend)) {}
+CpuExperts::CpuExperts(int routes, ops::GgufCpuBackend backend)
+    : routes_(routes), backend_(ops::gguf_cpu_backend_selected(backend)) {}
 
 std::size_t CpuExperts::input_bytes(int tokens) { return std::size_t(tokens) * latent * 2; }
 
-std::size_t CpuExperts::product_bytes(int tokens) { return selected * input_bytes(tokens); }
+std::size_t CpuExperts::product_bytes(int tokens, int routes) {
+    return std::size_t(routes) * input_bytes(tokens);
+}
 
 ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     using Clock        = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int pairs    = int(work.ids.size());
-    if (pairs == 0 || pairs % selected != 0) {
+    if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
-    inputs_.resize(std::size_t(pairs / selected) * latent);
+    inputs_.resize(std::size_t(pairs / routes_) * latent);
     for (std::size_t i = 0; i < inputs_.size(); ++i) {
         inputs_[i] = std::bit_cast<float>(std::uint32_t(values[i]) << 16);
     }
@@ -124,7 +126,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             call.columns  = g.size;
             call.activate = up;
             for (int c = 0; c < g.size; ++c) {
-                call.x[c]   = up ? inputs_.data() + std::size_t(g.pairs[c] / selected) * latent
+                call.x[c]   = up ? inputs_.data() + std::size_t(g.pairs[c] / routes_) * latent
                                             : middle_.data() + (g.at + c) * width;
                 call.out[c] = (up ? middle_.data() : rows_.data()) + (g.at + c) * n;
             }
@@ -142,7 +144,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     phase(true);
     phase(false);
     const auto done = work.pool ? work.pool->finished() : Clock::now();
-    return {product_bytes(pairs / selected),
+    return {product_bytes(pairs / routes_, routes_),
             std::chrono::duration<double, std::micro>(done - started).count()};
 }
 

@@ -12,6 +12,8 @@ namespace ninfer::models::mistral5 {
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     bool checkpoints{}, cuda_graphs{};
+    // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
+    std::uint32_t experts_per_token{};
     // The target layers' rows (kv_rows.h); the MTP layer's are BF16.
     KvForm kv_form = KvForm::Exact;
     std::uint32_t image_cells{};

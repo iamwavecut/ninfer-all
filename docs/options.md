@@ -793,7 +793,8 @@ It cannot be combined with `--expert-route-bias`.
 
 The range is 1 to 16, up to the number of routed experts in the bank. Supported models are
 [Qwen3.5 and Qwen3.6 MoE](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#sparse-moe), Qwen4-35B-A3B,
-Qwen3.8-Flash-Next, Edge0, Gemma 4 MoE, Flint, Hy4-Flash, DeepSeek-V4.1-Flash and Inkling 2.
+Qwen3.8-Flash-Next, Edge0, Gemma 4 MoE, Flint, Hy4-Flash, DeepSeek-V4.1-Flash, Inkling 2 and
+Mistral 5 Nano.
 Qwen models use the same setting for their MoE MTP block. Separate draft models keep their
 own settings. Dense models reject the override.
 

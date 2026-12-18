@@ -6,6 +6,8 @@ namespace ninfer::models::mistral5 {
 // The release numbers the weights of both branches by the mixer's sublayer.
 inline constexpr int hidden = 3072, vocab = 262144, heads = 24, key = 128, value = 64;
 inline constexpr int experts = 512, selected = 10, latent = 768, width = 4096;
+// The most routed experts a token takes (--experts-per-token); `selected` is the trained count.
+inline constexpr int most_selected = 16;
 inline constexpr int index_top = 2048, context = 1048576;
 inline constexpr char pattern[] =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
