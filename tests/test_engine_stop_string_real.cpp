@@ -202,6 +202,10 @@ int run() {
         }
         if (cut) { break; }
     }
+    if (!cut) {
+        std::cout << "the reply: " << whole_ids.size() << " tokens, " << whole.size()
+                  << " bytes of content\n";
+    }
     check(cut.has_value(), "the reply holds a usable stop string");
     if (!cut) { return 1; }
 

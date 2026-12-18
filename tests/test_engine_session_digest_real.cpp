@@ -27,6 +27,7 @@
 //                                 NINFER_DIGEST_DRAFTS tokens (3 by default)
 //   NINFER_DIGEST_DEVICES         device indices, comma separated
 //   NINFER_DIGEST_TENSOR_PARALLEL 1: the devices share every layer (tensor parallelism)
+//   NINFER_DIGEST_EXPERTS         host | disk: where the routed experts stay
 //   NINFER_DIGEST_TOKENS          the first output limit, 24 by default
 namespace {
 
@@ -76,6 +77,10 @@ ninfer::EngineOptions engine_options(const char* artifact) {
         }
     }
     if (variable("NINFER_DIGEST_TENSOR_PARALLEL") == "1") { options.tensor_parallel = true; }
+    if (const auto experts = variable("NINFER_DIGEST_EXPERTS"); !experts.empty()) {
+        options.expert_residency =
+            experts == "disk" ? ninfer::ExpertResidency::Disk : ninfer::ExpertResidency::Host;
+    }
     if (const auto table = variable("NINFER_DIGEST_NGRAM_TABLE"); table == "off") {
         options.ngram_table.disabled = true;
     } else if (!table.empty()) {
