@@ -2,7 +2,7 @@
 
 `scripts/run.sh` and `scripts/run.bat` serve a model that `scripts/download-model.{sh,bat}`
 fetches. The [model catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html) lists the available weights and companion files.
-`scripts/model-catalog.txt` records each key, revision, size, SHA-256 digest, dependencies and launch configuration.
+`scripts/model-catalog.txt` records each key, revision, size, SHA-256 digest, dependencies and launch configuration. WaveCut repositories are listed at `main`, because their history is squashed to free storage; the size and digest still pin the file, so a republished file needs a new line.
 
 ```
 run.sh <model> [profile] [-- server options]

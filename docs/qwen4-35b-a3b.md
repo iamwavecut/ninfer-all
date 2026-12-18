@@ -77,7 +77,7 @@ or for QUASAR IQ2_S and GSQ-RCO Q3_K and Q4_K_S the BF16 mmproj of their own rel
 repository's `NOTICE` lists the sources and these changes.
 
 Qwen replaced the weights of the MTP block on 2026-12-07
-([`e45bb952`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f)); the rest of the model
+(commit `e45bb952` of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)); the rest of the model
 is unchanged. QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S and the two NVFP4 files carry a tuned head.
 Swift uses its own block. The other nine files use block 40 of the updated GGUFs
 (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), or, for the NVFP4 Abliterated

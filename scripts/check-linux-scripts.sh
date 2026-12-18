@@ -39,13 +39,15 @@ fi
 # model-catalog.txt feeds both download scripts and both launchers. Each line has ten fields, none
 # empty (Windows' for /f merges empty fields), a unique key, a size and a sha256; it needs only keys
 # that exist (a model only tables, an adapter exactly one model), and its configuration is in
-# configs/. The guide marks upstream artifacts without launcher keys as manual downloads.
+# configs/. A WaveCut repository downloads main: its history is squashed, so a commit pinned there
+# stops resolving. The guide marks upstream artifacts without launcher keys as manual downloads.
 catalog_problems="$(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog" | awk -F'|' '
   NF != 10 { print $1 ": " NF " fields"; next }
   {
     for (i = 1; i <= 10; i++) if ($i == "") print $1 ": empty field " i
     if (seen[$1]++) print $1 ": listed twice"
     if ($2 !~ /^(model|table|adapter|drafter)$/) print $1 ": kind " $2
+    if ($3 ~ /^WaveCut\// && $4 != "main") print $1 ": revision " $4 " of a squashed WaveCut repository, not main"
     if ($6 !~ /^[0-9]+$/) print $1 ": size " $6
     if (length($7) != 64 || $7 ~ /[^0-9a-f]/) print $1 ": sha256 " $7
     kind[$1] = $2; needs[$1] = $8; keys[++n] = $1
@@ -616,10 +618,11 @@ done
 # one that does not is refused, which is the property the staging and checksum work exists for and
 # the one a regression would silently remove. Without NINFER_TEST_FAKE_SIZE the fixture writes an
 # empty file, so every pinned model should be rejected, leave the real artifact path alone, and
-# keep the revision-scoped .part it was told to delete.
+# keep the digest-scoped .part it was told to delete.
 rm -f -- "$tmp/models"/*.ninfer
 for key in "${models[@]}"; do
   model="$(artifact_of "$key")"
+  digest="$(catalog_field "$key" 7)"
 
   if PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$tmp/models" \
        "$downloader" "$key" >/dev/null 2>&1; then
@@ -630,8 +633,8 @@ for key in "${models[@]}"; do
     printf 'download-model.sh %s promoted an unverified payload to %s\n' "$key" "$model" >&2
     exit 1
   fi
-  if ! compgen -G "$tmp/models/$model."*".part" >/dev/null; then
-    printf 'download-model.sh %s did not stage its download under a revision-scoped name\n' "$key" >&2
+  if [[ ! -f "$tmp/models/$model.${digest:0:16}.part" ]]; then
+    printf 'download-model.sh %s did not stage its download under its sha256-scoped name\n' "$key" >&2
     exit 1
   fi
   rm -f -- "$tmp/models/$model."*".part"

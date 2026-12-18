@@ -46,7 +46,7 @@ A high peak can depend on one easy-to-predict answer. Use the median to compare 
 A setting gives the drafter and its token limit. A slash gives the confidence floor.
 Each setting was tested after the no-draft baseline for its artifact. File pages can stay cached between settings.
 Both Qwen4 artifacts kept all experts on the GPU. Each ran with [both tables](#qwen4-35b-a3b).
-The [GSQ-RCO IQ2_S artifact](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-all/blob/24e4c676024a54c4c8c5a94b94140378a8e86388/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-ninfer-v3.ninfer) includes MTP and DFlash2.
+The [GSQ-RCO IQ2_S artifact](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-NInfer-all) includes MTP and DFlash2.
 The [UD-IQ4_XS artifact](#qwen4-35b-a3b) includes MTP. The [Qwen3.8 artifact](#qwen38-27b) includes both.
 Changing the weight format can change the answers. These measurements do not rank model quality.
 
@@ -294,13 +294,13 @@ See [model reports](https://iamwavecut.github.io/ninfer-all/docs/performance.htm
 
 ## Qwen4-35B-A3B
 
-[UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all/blob/4236d97bc7632ebd85dc76e5044935fcd1b73cf3/Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer) weights and INT8 KV. All eight GPUs ran both configurations.
+[UD-IQ4_XS](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-IQ4_XS-NInfer-all) weights and INT8 KV. All eight GPUs ran both configurations.
 Changing the table can change the answer. These runs also differ in residency and, in some cases, [host](#hardware).
 They do not isolate the cost of the row format.
 
 ### IQ4_NL in RAM
 
-The chart uses the [IQ4_NL table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all/blob/a9446c3963b8554bd68befbe3e228de33676c6d6/Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer) in RAM. For normal use, choose [BF16](#bf16-on-disk).
+The chart uses the [IQ4_NL table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all) in RAM. For normal use, choose [BF16](#bf16-on-disk).
 On the RTX 5080 with host experts,
 MTP raised median decode speed by 41.6% at 512 tokens and 44.2% at 32,768.
 The first token took 4.5% and 4.3% longer, respectively.
@@ -400,7 +400,7 @@ The first token took 4.5% and 4.3% longer, respectively.
 
 ### BF16 on disk
 
-Use the [BF16 table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all/blob/a9446c3963b8554bd68befbe3e228de33676c6d6/Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer) for [quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
+Use the [BF16 table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all) for [quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
 For regular use, [load BF16 into RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if you can spare 38.15 GiB.
 The results below use the default disk mode. The OS can cache pages without keeping the whole file in RAM.
 
@@ -502,7 +502,7 @@ On the RTX 3090 Ti the first server had a large [run order effect](#file-cache-a
 
 ## Inkling 2 Mini
 
-[UD-IQ4_XS](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all/blob/5f321441b870feb0ccd070cd1e9531dbc39e462f/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer). The server normally enables DSpark for one request with this artifact.
+[UD-IQ4_XS](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all). The server normally enables DSpark for one request with this artifact.
 
 On the long prompt, DSpark raised the median from 130.4 to 197.7 tokens/s on the RTX 4090. On the RTX 3090 Ti the gain was smaller at 13.8%.
 
@@ -600,7 +600,7 @@ On the long prompt, DSpark raised the median from 130.4 to 197.7 tokens/s on the
 
 ## Qwen3.8-27B
 
-[GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all/blob/80739c9992ea95a53e2a696a2f57636ac005f305/Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer) with INT8 KV on all eight GPUs.
+[GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all) with INT8 KV on all eight GPUs.
 
 <details>
 <summary>GPU weights without drafts</summary>
@@ -635,7 +635,7 @@ On the long prompt, DSpark raised the median from 130.4 to 197.7 tokens/s on the
 
 ## Ternary Bonsai 2.5 27B
 
-[PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all/blob/6ef6a4433d1530b8e1d929942420a89af8874d1e/Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer) with INT8 KV on all eight GPUs.
+[PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all) with INT8 KV on all eight GPUs.
 
 <details>
 <summary>GPU weights without drafts</summary>

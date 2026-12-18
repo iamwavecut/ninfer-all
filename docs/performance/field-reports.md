@@ -533,7 +533,7 @@ Reported by @uos1231234 in
   access (`cudaDeviceCanAccessPeer` returns 0 both ways). Driver 615.71.09.
 - Ubuntu 22.04, Xeon E5-2686 v4 (36 threads), 31,924 MiB of RAM.
 - Release 2026-11-23.5 (`64dec86e`), the Linux x64 CUDA 13.4 package.
-- [WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all/tree/50d6ad60cfcd170633ead778e3a09958fc1e7887),
+- [WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all),
   `Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer` (16,494,910,976 bytes).
 
 ```bash
@@ -767,7 +767,7 @@ Reported by @phyrexia in
 - RTX 4080 SUPER 16 GB on a PCIe Gen3 x4 link, Linux, driver 580.196.07.
 - [Release 2026-11-29.6](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-11-29.6)
   (`427692bbc0f0`), the Linux CUDA 12.9 package.
-- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all/tree/1bfa39d6ca13e2499b982ef0bd2ef303896d66eb),
+- [WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q3_K_XL-NInfer-all),
   the same target weights in every run.
 
 ```bash
