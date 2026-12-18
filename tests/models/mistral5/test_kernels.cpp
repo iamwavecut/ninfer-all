@@ -533,25 +533,38 @@ void products(int n, int used, bool tabled = false) {
                "expert-parallel rows differ from one table's");
     }
     const double mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
-    auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input) {
+    auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input,
+                   double* size = nullptr) {
         double z = 0;
         for (int i = 0; i < cols; ++i) {
             auto* p  = a.host.data() + std::size_t(expert) * bytes + 17 * ((row * cols + i) / 32);
             int code = (p[1 + i % 16] >> (i % 32 >= 16 ? 4 : 0)) & 15;
-            z += std::ldexp(mag[code % 8], int(p[0]) - 127) * (code >= 8 ? -1 : 1) *
-                 double(input[i]);
+            const double term = std::ldexp(mag[code % 8], int(p[0]) - 127) * double(input[i]);
+            z += code >= 8 ? -term : term;
+            if (size) { *size += std::abs(term); }
         }
         return z;
+    };
+    // The release's activation of an up product s (vLLM's clamped_relu2): s rounded to BF16, the
+    // clamp 16 tanh(s / 16) rounded to BF16, its square rounded. FP32 sums within `slack` of s, and
+    // FP32's tanh within 1e-6 of the exact one, bound the value: an exact one away from rounding
+    // midpoints.
+    auto activated = [](double s, double slack, double side) {
+        const double t = 16 * std::tanh(std::max(0., rounded(s + side * slack)) / 16);
+        const double c = rounded(t * (1 + side * 1e-6));
+        return rounded(c * c);
     };
     if (n * selected < k::grouped_pairs) { cpu_rows(up, down, ids, x, y); }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
         for (int i = p % stride; i < width; i += stride) {
-            double z =
-                16 *
-                std::tanh(std::max(0., dot(up, ids[p], i, latent, &x[p / selected * latent])) / 16);
-            close(mid[p * width + i], rounded(z * z), 2e-6, "expert up", .008);
+            double size    = 0;
+            const double s = dot(up, ids[p], i, latent, &x[p / selected * latent], &size);
+            const double v = float(mid[p * width + i]);
+            if (!(v >= activated(s, 1e-5 * size, -1) && v <= activated(s, 1e-5 * size, 1))) {
+                close(v, activated(s, 0, 0), 0, "expert up");
+            }
         }
         for (int i = p % stride; i < latent; i += stride) {
             close(y[p * latent + i], rounded(dot(down, ids[p], i, width, &mid[p * width])), 1e-4,

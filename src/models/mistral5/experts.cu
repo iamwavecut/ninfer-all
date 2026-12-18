@@ -180,7 +180,8 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 #    pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float sum                 = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
-                out[16 * (i / 2) + 8 * (i % 2)] = __float2bfloat16_rn(Up ? relu2(sum) : sum);
+                out[16 * (i / 2) + 8 * (i % 2)] =
+                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
             }
         }
     }
@@ -313,7 +314,7 @@ __global__ void __launch_bounds__(128)
         if (8 * warp + i >= n) { break; }
         float z[8];
 #pragma unroll
-        for (int r = 0; r < 8; ++r) { z[r] = Up ? relu2(acc[i][r]) : acc[i][r]; }
+        for (int r = 0; r < 8; ++r) { z[r] = Up ? expert_relu2(acc[i][r]) : acc[i][r]; }
         B* out = y + std::int64_t(sorted[g + 8 * warp + i]) * N + row0;
         *reinterpret_cast<uint2*>(out + 4 * lane)       = make_uint2(pack(z[0], z[1]), pack(z[2], z[3]));
         *reinterpret_cast<uint2*>(out + 128 + 4 * lane) = make_uint2(pack(z[4], z[5]), pack(z[6], z[7]));
@@ -380,7 +381,9 @@ __global__ void __launch_bounds__(128)
                 ((acc[0][2] + acc[1][2]) + (acc[0][3] + acc[1][3]));
     sum += __shfl_xor_sync(0xffffffff, sum, 1);
     sum += __shfl_xor_sync(0xffffffff, sum, 2);
-    if (!quarter) { y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? relu2(sum) : sum); }
+    if (!quarter) {
+        y[std::int64_t(pair) * N + row] = __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+    }
 }
 
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
@@ -406,7 +409,10 @@ __global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t q
     for (std::int64_t i = blockIdx.x * std::int64_t(blockDim.x) + threadIdx.x; i < quads;
          i += std::int64_t(gridDim.x) * blockDim.x) {
         float4 v = from[i];
-        if (Up) { v = make_float4(relu2(v.x), relu2(v.y), relu2(v.z), relu2(v.w)); }
+        if (Up) {
+            v = make_float4(expert_relu2(v.x), expert_relu2(v.y), expert_relu2(v.z),
+                            expert_relu2(v.w));
+        }
         const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
         const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
         to[i] = make_uint2(*reinterpret_cast<const unsigned*>(&a),

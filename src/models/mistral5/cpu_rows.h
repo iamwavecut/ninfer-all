@@ -18,7 +18,7 @@ struct CpuRowsCall {
     int columns                 = 0;
     const float* x[kCpuColumns] = {};    // k values each
     float* out[kCpuColumns]     = {};    // out[c][r]
-    bool activate               = false; // relu2 of each sum
+    bool activate               = false; // expert_relu2 of each sum
 };
 
 // Every sum rounds to BF16 last, ties to even.

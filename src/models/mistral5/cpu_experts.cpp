@@ -57,7 +57,7 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
                     lane[j] = n == 16 ? lane[j] + lane[j + 16] : lane[2 * j] + lane[2 * j + 1];
                 }
             }
-            const float sum = call.activate ? relu2(lane[0]) : lane[0];
+            const float sum = call.activate ? expert_relu2(lane[0]) : lane[0];
             const auto bits = std::bit_cast<std::uint32_t>(sum);
             call.out[c][r] =
                 std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16 & 1U)) & 0xFFFF0000U);

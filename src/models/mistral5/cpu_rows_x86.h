@@ -14,11 +14,20 @@ inline float block_scale(std::uint8_t exponent) {
     return exponent ? std::bit_cast<float>(std::uint32_t(exponent) << 23) : 0x1p-127F;
 }
 
-// activation.h's relu2, eight values at a time: the same operations in the same order. Past
-// e^80 the tanh is 1 whatever the exponential.
-inline __m256 relu2(__m256 x) {
+// BF16's nearest value, ties to even, as FP32.
+inline __m256 to_bf16(__m256 x) {
+    const __m256i bits = _mm256_castps_si256(x);
+    const __m256i odd  = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+    const __m256i sum  = _mm256_add_epi32(bits, _mm256_add_epi32(odd, _mm256_set1_epi32(0x7FFF)));
+    return _mm256_castsi256_ps(_mm256_and_si256(sum, _mm256_set1_epi32(int(0xFFFF0000U))));
+}
+
+// activation.h's expert_relu2, eight values at a time: the same operations in the same order.
+// Past e^80 the tanh is 1 whatever the exponential.
+inline __m256 expert_relu2(__m256 sum) {
     const auto set   = [](float v) { return _mm256_set1_ps(v); };
     const __m256 one = set(1.0F);
+    const __m256 x   = to_bf16(sum);
     const __m256 a   = _mm256_mul_ps(_mm256_max_ps(x, _mm256_setzero_ps()), set(1.0F / 16.0F));
     const __m256 z   = _mm256_mul_ps(a, a);
     __m256 p         = _mm256_fmadd_ps(set(-5.70498872745e-3F), z, set(2.06390887954e-2F));
@@ -45,16 +54,8 @@ inline __m256 relu2(__m256 x) {
         const __m256 q  = _mm256_div_ps(set(2.0F), _mm256_add_ps(e, one));
         t               = _mm256_blendv_ps(t, _mm256_sub_ps(one, q), far);
     }
-    t = _mm256_mul_ps(set(16.0F), t);
+    t = to_bf16(_mm256_mul_ps(set(16.0F), t));
     return _mm256_mul_ps(t, t);
-}
-
-// BF16's nearest value, ties to even, as FP32.
-inline __m256 to_bf16(__m256 x) {
-    const __m256i bits = _mm256_castps_si256(x);
-    const __m256i odd  = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
-    const __m256i sum  = _mm256_add_epi32(bits, _mm256_add_epi32(odd, _mm256_set1_epi32(0x7FFF)));
-    return _mm256_castsi256_ps(_mm256_and_si256(sum, _mm256_set1_epi32(int(0xFFFF0000U))));
 }
 
 // The sum of t[0 .. 16) as the GPU's tree: neighbours, then pairs of them, and so on.
@@ -77,7 +78,7 @@ void rows(const CpuRowsCall& call, Row&& row) {
     for (int c = 0; c < C; ++c) {
         for (int r = call.begin; r < call.end; r += 8) {
             __m256 x = _mm256_loadu_ps(call.out[c] + r);
-            if (call.activate) { x = relu2(x); }
+            if (call.activate) { x = expert_relu2(x); }
             _mm256_storeu_ps(call.out[c] + r, to_bf16(x));
         }
     }
