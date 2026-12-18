@@ -227,7 +227,7 @@ fell from 676.4 to 673.6 tok/s at 100K. An append to a cached 200K context took 
 578 ms. All 15 pairs matched output tokens and acceptance. Sampled power averaged 425.2 and
 453.8 W with different sampling intervals.
 
-## RTX 4090 48 GB: Qwen4-35B-A3B FP8 with `--ada-fp8`
+## RTX 4090 48 GB: Qwen4-35B-A3B FP8 with Ada FP8
 
 Reported by @lededev in [#949](https://github.com/iamwavecut/ninfer-all/issues/949),
 17 December 2026, after [#830](https://github.com/iamwavecut/ninfer-all/pull/830). The card is a
