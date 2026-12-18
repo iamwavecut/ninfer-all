@@ -45,7 +45,8 @@ context instead. The device also keeps 320 MiB free for the CUDA graphs that the
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next
 pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded
-[routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
+[routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes; Nano's halves every expert's count each
+four decode passes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
 `--expert-route-bias B` (lossy, one GPU) adds `B` to the sigmoid score of each expert the GPU holds
 when a decode or verification call picks a layer's ten experts

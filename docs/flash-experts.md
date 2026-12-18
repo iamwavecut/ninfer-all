@@ -84,7 +84,10 @@ decay and the ratio keep the cache from trading experts whose counts differ by a
 the earlier constants (Strata's: up to 96 swaps, decay 0.7, the victim's count plus 1.5), 512-token
 replies after a 2K prompt with host experts decoded 0.9% faster here on an RTX 3060, Flint 4.5%,
 Inkling 2 1.8% and Gemma 4 26B-A4B 0.4% faster on the same card, and Qwen3.6-35B-A3B 14.9% faster
-on an RTX 5090 with a 6 GiB cache, the same texts (November 24, 2026).
+on an RTX 5090 with a 6 GiB cache, the same texts (November 24, 2026). Mistral 5 Nano multiplies
+its counts by 0.5 instead: with host experts and two drafts a round, 256-token replies after a
+64,000-token prompt decoded 9.5% faster on an RTX 3090 (91.5 to 100.2 tok/s), 512-token replies
+after 4,096 tokens 3.6% faster (101.9 to 105.6), the same texts (December 18, 2026).
 
 The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
 counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
