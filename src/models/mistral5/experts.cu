@@ -187,85 +187,136 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 #endif
 }
 
-// The same grouping without tensor cores: eight rows a block, 32 pairs at a time, lane l
-// multiplying columns [8 l, 8 l + 8) of every 256. A row's codes are decoded once for its pairs.
+// The same grouping without tensor cores, in FP32. Groups of kSimtPairs pairs of one expert, in
+// expert order: (expert, first pair), from one block of 1024 threads.
+constexpr int kSimtPairs = 32, kSimtRows = 256, kSimtHalf = 16, kSimtPitch = kSimtPairs + 4;
+
+__global__ void __launch_bounds__(1024)
+    simt_groups_kernel(const int* __restrict__ bounds, int count, int2* __restrict__ groups,
+                       int* __restrict__ group_count) {
+    __shared__ int scan[1024];
+    const int t = threadIdx.x, per = (count + 1023) / 1024, first = t * per, last = min(count, first + per);
+    int c = 0;
+    for (int e = first; e < last; ++e) { c += (bounds[e + 1] - bounds[e] + kSimtPairs - 1) / kSimtPairs; }
+    scan[t] = c;
+    __syncthreads();
+    for (int o = 1; o < 1024; o <<= 1) {
+        const int v = t >= o ? scan[t - o] : 0;
+        __syncthreads();
+        scan[t] += v;
+        __syncthreads();
+    }
+    int at = scan[t] - c;
+    for (int e = first; e < last; ++e) {
+        for (int g = bounds[e]; g < bounds[e + 1]; g += kSimtPairs) { groups[at++] = make_int2(e, g); }
+    }
+    if (t == 1023) { *group_count = scan[t]; }
+}
+
+// Block (256-row tile, group): 256 rows of one expert against up to 32 of its pairs. A half step of 16
+// columns: thread t unpacks the low or the high nibbles of rows 2 t and 2 t + 1's block into shared
+// FP32 weights (every E2M1 value times its scale is exact), and widens four inputs of one pair; lane l
+// of warp w then sums rows 4 l ... 4 l + 3 and 128 + 4 l ... 128 + 4 l + 3 against pairs 8 w ... 8 w + 7,
+// one FMA a column, in column order. The next half step's codes and inputs are in registers while a
+// half step multiplies. A sum depends only on its row and its pair.
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128)
     grouped_simt_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
-                        const int* __restrict__ sorted, const int* __restrict__ active,
-                        const int* __restrict__ active_count, const B* __restrict__ x,
+                        const int* __restrict__ sorted, const int2* __restrict__ groups,
+                        const int* __restrict__ group_count, const B* __restrict__ x,
                         B* __restrict__ y) {
-    if (int(blockIdx.y) >= *active_count) { return; }
-    constexpr int kStride = K / kCols * kBlock, kGroup = 32, kPiece = 256;
-    static_assert(K % kPiece == 0 && N % 8 == 0);
-    __shared__ __align__(16) B xs[kGroup][kPiece];
-    const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
-    const int tid = threadIdx.x, lane = tid & 31, row0 = blockIdx.x * 8 + 2 * (tid >> 5);
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
-                          : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += row0 * kStride + lane / 4 * kBlock;
-    const int byte = 1 + 8 * (lane & 1), shift = lane & 2 ? 4 : 0;
-    for (int g = begin; g < end; g += kGroup) {
-        const int n = min(kGroup, end - g);
-        float acc[2][kGroup];
-#pragma unroll
-        for (int i = 0; i < 2 * kGroup; ++i) { acc[i / kGroup][i % kGroup] = 0.f; }
-        for (int c = 0; c < K; c += kPiece) {
-            __syncthreads();
-            for (int i = tid; i < n * (kPiece / 8); i += 128) {
-                const int p = i / (kPiece / 8), v = i % (kPiece / 8);
-                const std::int64_t from =
-                    std::int64_t(Up ? sorted[g + p] / selected : sorted[g + p]);
-                reinterpret_cast<uint4*>(xs[p])[v] =
-                    *reinterpret_cast<const uint4*>(x + from * K + c + 8 * v);
-            }
-            __syncthreads();
-            float wf[2][8];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const auto* block = w + r * kStride + c / kCols * kBlock;
-                const float scale = block_scale(block[0]);
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    unsigned codes = 0, a, b;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        codes |= unsigned(block[byte + 4 * i + j]) << 8 * j;
-                    }
-                    codes_bf16(codes, shift, a, b);
-                    const float2 p = pair_of(a), q = pair_of(b);
-                    wf[r][4 * i] = p.x * scale, wf[r][4 * i + 1] = p.y * scale;
-                    wf[r][4 * i + 2] = q.x * scale, wf[r][4 * i + 3] = q.y * scale;
-                }
-            }
-#pragma unroll
-            for (int p = 0; p < kGroup; ++p) {
-                if (p >= n) { break; }
-                const uint4 bits  = reinterpret_cast<const uint4*>(xs[p])[lane];
-                const float2 f[4] = {pair_of(bits.x), pair_of(bits.y), pair_of(bits.z),
-                                     pair_of(bits.w)};
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        acc[r][p] = fmaf(wf[r][2 * j], f[j].x, acc[r][p]);
-                        acc[r][p] = fmaf(wf[r][2 * j + 1], f[j].y, acc[r][p]);
-                    }
-                }
-            }
-        }
+    if (int(blockIdx.y) >= *group_count) { return; }
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
+    // Five words hold a block from any of its four alignments; the last block of a row ends its
+    // fifth word, so no row is read past its end.
+    static_assert(N % kSimtRows == 0 && K % kCols == 0 && kStride % 4 == 0 && kSteps % 4 == 0);
+    __shared__ __align__(16) float ws[kSimtHalf][kSimtRows];
+    __shared__ __align__(16) float xs[kSimtHalf][kSimtPitch];
+    const int2 group = groups[blockIdx.y];
+    const int e = group.x, g = group.y, n = min(kSimtPairs, bounds[e + 1] - g);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, row0 = blockIdx.x * kSimtRows;
+    const auto* expert = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+                               : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    const auto* w = reinterpret_cast<const unsigned*>(expert + std::int64_t(row0 + 2 * tid) * kStride);
+    const int own = tid % kSimtPairs, quad = tid / kSimtPairs;
+    const uint2* from = nullptr;
+    if (own < n) {
+        const int at = sorted[g + own];
+        from = reinterpret_cast<const uint2*>(x + std::int64_t(Up ? at / selected : at) * K) + quad;
+    }
+    unsigned words[2][5];
+    const auto load = [&](int s) {
+        const int first = kBlock * s / 4;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
 #pragma unroll
-            for (int p = 0; p < kGroup; ++p) {
-                if (p >= n) { break; }
-                const float sum = warp_sum(acc[r][p]);
-                if (!lane) {
-                    y[std::int64_t(sorted[g + p]) * N + row0 + r] =
-                        __float2bfloat16_rn(Up ? relu2(sum) : sum);
+            for (int i = 0; i < 5; ++i) { words[r][i] = __ldg(w + r * (kStride / 4) + first + i); }
+        }
+    };
+    load(0);
+    uint2 input = from ? __ldg(from) : make_uint2(0, 0);
+    float acc[8][8] = {};
+    const bool busy = 8 * warp < n;
+    for (int s = 0; s < kSteps; ++s) {
+        const int skip    = kBlock * s % 4;
+        const unsigned sh = 8 * (skip + 1);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            __syncthreads();
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                float2 v[2][2];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const float scale = block_scale((words[r][0] >> 8 * skip) & 0xffu);
+                    unsigned a, b;
+                    codes_bf16(__funnelshift_rc(words[r][m], words[r][m + 1], sh), 4 * h, a, b);
+                    const float2 p = pair_of(a), q = pair_of(b);
+                    v[r][0] = make_float2(p.x * scale, p.y * scale);
+                    v[r][1] = make_float2(q.x * scale, q.y * scale);
+                }
+                *reinterpret_cast<float2*>(&ws[4 * m][2 * tid])     = make_float2(v[0][0].x, v[1][0].x);
+                *reinterpret_cast<float2*>(&ws[4 * m + 1][2 * tid]) = make_float2(v[0][0].y, v[1][0].y);
+                *reinterpret_cast<float2*>(&ws[4 * m + 2][2 * tid]) = make_float2(v[0][1].x, v[1][1].x);
+                *reinterpret_cast<float2*>(&ws[4 * m + 3][2 * tid]) = make_float2(v[0][1].y, v[1][1].y);
+            }
+            {
+                const float2 p = pair_of(input.x), q = pair_of(input.y);
+                xs[4 * quad][own] = p.x, xs[4 * quad + 1][own] = p.y;
+                xs[4 * quad + 2][own] = q.x, xs[4 * quad + 3][own] = q.y;
+            }
+            __syncthreads();
+            if (const int next = 2 * s + h + 1; next < 2 * kSteps && from) {
+                input = __ldg(from + (next >> 1) * (kCols / 4) + (next & 1) * (kSimtHalf / 4));
+            }
+            if (h == 1 && s + 1 < kSteps) { load(s + 1); }
+            if (busy) {
+#pragma unroll 4
+                for (int k = 0; k < kSimtHalf; ++k) {
+                    const float4 w0 = *reinterpret_cast<const float4*>(&ws[k][4 * lane]);
+                    const float4 w1 = *reinterpret_cast<const float4*>(&ws[k][128 + 4 * lane]);
+                    const float4 a  = *reinterpret_cast<const float4*>(&xs[k][8 * warp]);
+                    const float4 b  = *reinterpret_cast<const float4*>(&xs[k][8 * warp + 4]);
+                    const float wr[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+                    const float xr[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) { acc[i][r] = fmaf(wr[r], xr[i], acc[i][r]); }
+                    }
                 }
             }
         }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (8 * warp + i >= n) { break; }
+        float z[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) { z[r] = Up ? relu2(acc[i][r]) : acc[i][r]; }
+        B* out = y + std::int64_t(sorted[g + 8 * warp + i]) * N + row0;
+        *reinterpret_cast<uint2*>(out + 4 * lane)       = make_uint2(pack(z[0], z[1]), pack(z[2], z[3]));
+        *reinterpret_cast<uint2*>(out + 128 + 4 * lane) = make_uint2(pack(z[4], z[5]), pack(z[6], z[7]));
     }
 }
 
@@ -431,10 +482,19 @@ void narrow_experts(const Layer& l, const void* const* table, int count, const i
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The SIMT kernels' part of the workspace after the routing: the groups, then their count.
+int simt_groups(int pairs) { return pairs / kSimtPairs + std::min(pairs, experts); }
+
+bool simt_tier() {
+    const auto tier = ops::current_device_tier();
+    return tier != ops::DeviceTier::Ampere && tier != ops::DeviceTier::Blackwell;
+}
+
 std::size_t expert_workspace_bytes(int n) {
     const int pairs = n * selected;
+    const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
     return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
-           (ops::current_device_volta() ? volta_bytes(pairs) : 0);
+           std::max(ops::current_device_volta() ? volta_bytes(pairs) : 0, round256(simt));
 }
 
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
@@ -449,18 +509,22 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
         volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, stream);
         return;
     }
-    const auto tier = ops::current_device_tier();
-    if (tier == ops::DeviceTier::Ampere || tier == ops::DeviceTier::Blackwell) {
+    if (!simt_tier()) {
         grouped_kernel<latent, width, true><<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(
             l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
         grouped_kernel<width, latent, false>
             <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
                 l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
     } else {
-        grouped_simt_kernel<latent, width, true><<<dim3(width / 8, slots), 128, 0, stream>>>(
-            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
-        grouped_simt_kernel<width, latent, false><<<dim3(latent / 8, slots), 128, 0, stream>>>(
-            l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
+        const int most = simt_groups(pairs);
+        auto* groups   = reinterpret_cast<int2*>(static_cast<std::byte*>(workspace) +
+                                               round256(ops::gguf::moe_routing_bytes(experts, pairs)));
+        auto* found    = reinterpret_cast<int*>(groups + most);
+        simt_groups_kernel<<<1, 1024, 0, stream>>>(r.bounds, count, groups, found);
+        grouped_simt_kernel<latent, width, true><<<dim3(width / kSimtRows, most), 128, 0, stream>>>(
+            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate);
+        grouped_simt_kernel<width, latent, false><<<dim3(latent / kSimtRows, most), 128, 0, stream>>>(
+            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products);
     }
     CUDA_CHECK(cudaGetLastError());
 }

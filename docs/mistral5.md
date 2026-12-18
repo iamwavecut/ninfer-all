@@ -124,10 +124,10 @@ limit.
 | | | 64,000 | 39.3 s | 1,630 | 53.2 | 53.9 |
 | | Disk | 4,096 | 2.5 s | 1,610 | 46.3 | — |
 | | | 64,000 | 39.2 s | 1,630 | 45.0 | — |
-| Quadro RTX 6000, 250 W | RAM | 4,096 | 5.6 s | 730 | 35.6 | 33.4 |
-| | | 64,000 | 112.8 s | 567 | 33.2 | 32.9 |
-| | Disk | 4,096 | 7.0 s | 586 | 25.3 | — |
-| | | 64,000 | 131.1 s | 488 | 26.4 | — |
+| Quadro RTX 6000, 250 W | RAM | 4,096 | 3.8 s | 1,070 | 35.0 | 33.4 |
+| | | 64,000 | 94.4 s | 678 | 31.5 | 32.9 |
+| | Disk | 4,096 | 4.9 s | 829 | 25.2 | — |
+| | | 64,000 | 94.6 s | 677 | 25.1 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 41.6 s | 99 | 15.0 | — |
 | | | 64,000 | 1,028 s | 62 | 12.6 | — |
 | | Disk | 4,096 | 41.5 s | 99 | 15.2 | — |
@@ -141,9 +141,9 @@ the system's page cache. In the disk rows the page cache already held the file; 
 come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
 rows of the RTX 3090, the Tesla V100 and the Quadro RTX 6000 are medians: six runs on the RTX 3090
 took 2.4 to 2.9 s to the first token and decoded at 30.9 to 40.1 tok/s, three on the V100 2.5 to
-3.0 s and 41.7 to 48.1 tok/s, seven on the Quadro RTX 6000 5.8 to 7.5 s and 24.9 to 26.5 tok/s.
+3.0 s and 41.7 to 48.1 tok/s, three on the Quadro RTX 6000 4.7 to 5.3 s and 24.4 to 25.7 tok/s.
 Two drafts decode slower than none on the Quadro RTX 6000 (33.4 against 35.6 tok/s after 4,096
-tokens, 60.5% of the drafts accepted). Cards before Ampere have no BF16 tensor cores. The V100 multiplies
+tokens with release 2026-12-18.5, 60.5% of the drafts accepted). Cards before Ampere have no BF16 tensor cores. The V100 multiplies
 a prompt's dense matrices and routed experts on its FP16 tensor cores with FP32 sums; the Quadro
 RTX 6000 multiplies the dense matrices there and the routed experts in FP32; the P40 multiplies them
 in FP32. The million-token context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
