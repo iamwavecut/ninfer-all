@@ -140,6 +140,19 @@ struct Executor::Impl {
     std::unique_ptr<PinnedHostBuffer> drafted; // the drafts and then their log-probabilities
     DeviceBuffer pixels, vision_scores, vision_prob;
     static constexpr int tile = 64;
+    // A streamed tower's window (Model::Vision::streamed): block i's matrices go to slot i % 2 on
+    // `copy` while block i - 1 computes from the other.
+    struct Window {
+        DeviceBuffer slot[2];
+        std::size_t bytes = 0;
+        cudaStream_t copy = nullptr;
+        Mark copied[2], used[2];
+
+        ~Window() {
+            if (copy) { (void)cudaStreamDestroy(copy); }
+        }
+    };
+    std::unique_ptr<Window> window;
     std::unique_ptr<WorkspaceArena> head_space;
     // A prompt step (prompt_step()): one chunk, or a span of up to kSpanChunks of them that run
     // layer by layer: with host or disk experts, so that a layer's missing experts cross the bus
@@ -240,9 +253,20 @@ struct Executor::Impl {
                 reserve(vision_prob, 4 * cells * 16 * tile * sizeof(B));
             }
             if (m.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
+            memory.vision_encode_bytes = pixels.bytes + vision_scores.bytes + vision_prob.bytes;
             for (auto& seq : sequences) {
                 reserve(seq.image, cells * hidden * sizeof(B));
                 seq.vision_timer.emplace(device, stream);
+            }
+            if (m.vision->streamed) {
+                window = std::make_unique<Window>();
+                for (const Matrix* w : block_matrices(m.vision->blocks[0])) {
+                    window->bytes += slot_bytes(*w);
+                }
+                memory.vision_pinned_bytes = window->bytes * std::size(m.vision->blocks);
+                for (auto& slot : window->slot) { reserve(slot, window->bytes); }
+                memory.vision_window_bytes = 2 * window->bytes;
+                CUDA_CHECK(cudaStreamCreateWithFlags(&window->copy, cudaStreamNonBlocking));
             }
         }
         if (m.mtp) {
@@ -583,6 +607,48 @@ struct Executor::Impl {
         }
     }
 
+    using Block = Model::Vision::Block;
+
+    // A tower block's matrices, in their order in a window slot.
+    static std::array<const Matrix*, 7> block_matrices(const Block& b) {
+        return {&b.q, &b.k, &b.v, &b.out, &b.gate, &b.up, &b.down};
+    }
+    static std::array<Matrix*, 7> block_matrices(Block& b) {
+        return {&b.q, &b.k, &b.v, &b.out, &b.gate, &b.up, &b.down};
+    }
+
+    // A block matrix's bytes in a window slot: 2048 x 2048, or 6144 x 2048 and 2048 x 6144 for the
+    // MLP, rounded up to 256.
+    static std::size_t slot_bytes(const Matrix& w) {
+        return (std::size_t(w.values) / 2048 * (w.coded ? 400 * 8 : 2048 * sizeof(B)) + 255) / 256 *
+               256;
+    }
+
+    // Block i's matrices in window slot `s`.
+    Block staged(int i, int s) const {
+        Block block  = model.vision->blocks[i];
+        auto* cursor = static_cast<std::byte*>(window->slot[s].p);
+        for (Matrix* w : block_matrices(block)) {
+            w->data = cursor;
+            cursor += slot_bytes(*w);
+        }
+        return block;
+    }
+
+    // Copies block i to slot `s` once the slot's last block has run; the slot's next user waits
+    // for `copied`.
+    void upload(int i, int s) {
+        CUDA_CHECK(cudaStreamWaitEvent(window->copy, window->used[s].event, 0));
+        auto* cursor = static_cast<std::byte*>(window->slot[s].p);
+        for (const Matrix* w : block_matrices(model.vision->blocks[i])) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                cursor, w->data, std::size_t(kernels::matrix_bytes(*w, w->values / 2048, 2048)),
+                cudaMemcpyHostToDevice, window->copy));
+            cursor += slot_bytes(*w);
+        }
+        CUDA_CHECK(cudaEventRecord(window->copied[s].event, window->copy));
+    }
+
     void encode_image(Sequence& seq, const qwen3_5::VisionItem& item) {
         constexpr int h = 2048;
         int n           = item.grid.height * item.grid.width;
@@ -600,8 +666,17 @@ struct Executor::Impl {
             cudaMemcpyAsync(x, data.data(), data.size_bytes(), cudaMemcpyHostToDevice, stream));
         linear(tower.patch, x, residual, h, 588, n);
         kernels::vision_norm(residual, nullptr, tower.pre, residual, n, stream);
-        B* update = nullptr;
-        for (auto& block : tower.blocks) {
+        B* update           = nullptr;
+        const int count     = int(std::size(tower.blocks));
+        const bool streamed = window != nullptr;
+        if (streamed) { upload(0, 0); }
+        for (int i = 0; i < count; ++i) {
+            if (streamed) {
+                // The next block goes to the other slot while this one computes.
+                if (i + 1 < count) { upload(i + 1, 1 - i % 2); }
+                CUDA_CHECK(cudaStreamWaitEvent(stream, window->copied[i % 2].event, 0));
+            }
+            const Block block = streamed ? staged(i, i % 2) : tower.blocks[i];
             kernels::vision_norm(residual, update, block.attention_norm, x, n, stream);
             B* q = a;
             B* k = a + n * h;
@@ -618,6 +693,7 @@ struct Executor::Impl {
             kernels::vision_activation(a, b, 3 * n * h, stream);
             linear(block.down, a, x, h, 3 * h, n);
             update = x;
+            if (streamed) { CUDA_CHECK(cudaEventRecord(window->used[i % 2].event, stream)); }
         }
         kernels::vision_norm(residual, update, tower.norm, b, n, stream);
         kernels::vision_merge(b, x, n, item.grid.width, stream);

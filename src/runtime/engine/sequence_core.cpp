@@ -3119,6 +3119,19 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
         memory.drafter_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
+    if constexpr (requires { memory.vision_encode_bytes; }) {
+        if (memory.vision_encode_bytes) {
+            VisionWorkspaceMemorySummary vision{
+                .aggregate_prompt_tokens = impl_->max_context,
+                .max_item_tokens         = impl_->instance.executor->options().image_cells,
+                .encode_peak_bytes       = memory.vision_encode_bytes,
+                .residency               = memory.vision_window_bytes ? VisionResidency::Overlay
+                                                                      : VisionResidency::Resident};
+            vision.window_capacity_bytes = memory.vision_window_bytes;
+            vision.pinned_weight_bytes   = memory.vision_pinned_bytes;
+            out.vision_workspace         = vision;
+        }
+    }
     return out;
 }
 
