@@ -13,7 +13,11 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kWarpRows = 4, kChunk = 256; // a warp's rows, a load's columns
+// A warp's rows, a load's columns. Two rows a warp instead of four spread a call's rows over twice
+// the warps: 256 greedy tokens with drafts and host experts spent 1,564 instead of 1,772 ms in the
+// projections on a Quadro RTX 6000 and 762 instead of 801 ms on an RTX 3090, the same answers; one
+// row a warp took 1,571 and 758 ms.
+constexpr int kWarpRows = 2, kChunk = 256;
 // The most input bytes a block stages in shared memory (the limit without an opt-in).
 constexpr std::size_t kStagedBytes = 48 << 10;
 
@@ -25,7 +29,7 @@ struct Parts {
 // A row's storage: BF16 words, their 12-bit form (ops/hyper_connection/coded_bf16.cuh), or MXFP8.
 enum class Form { Words, Coded, Mxfp8 };
 
-// Eight columns of four rows: words() as BF16 words, values() (MXFP8) as four FP32 pairs.
+// Eight columns of a warp's rows: words() as BF16 words, values() (MXFP8) as four FP32 pairs.
 template <Form F>
 struct Columns;
 
@@ -97,7 +101,7 @@ struct Columns<Form::Mxfp8> {
     }
 };
 
-// Warp w of a block holds four rows, each as 32 partial FP32 sums; lane l multiplies columns
+// Warp w of a block holds kWarpRows rows, each as 32 partial FP32 sums; lane l multiplies columns
 // 8 l .. 8 l + 7 of every 256, the next 256 already on their way. With S the block first copies the
 // call's input rows to shared memory, where its eight warps read them: they no longer bring every
 // token's columns of the next two chunks through L1 into registers, as many bytes as the weights
@@ -237,9 +241,9 @@ int blocks_of(const Parts& parts, int rows) {
     return blocks;
 }
 
-// Block b: 4 kWarps<S> rows of one matrix. Only a call with an MXFP8 part takes the kernel with the
-// MXFP8 reader, so that BF16 and 12-bit calls run the code they run without it. A block of rows of
-// one part reads one form, so all its threads reach the staging's barrier (project_rows).
+// Block b: kWarpRows kWarps<S> rows of one matrix. Only a call with an MXFP8 part takes the kernel
+// with the MXFP8 reader, so that BF16 and 12-bit calls run the code they run without it. A block of
+// rows of one part reads one form, so all its threads reach the staging's barrier (project_rows).
 template <int N, bool Mxfp8, bool S>
 __global__ void __launch_bounds__(32 * kWarps<S>)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
