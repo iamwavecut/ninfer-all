@@ -817,8 +817,8 @@ The idea is EMBER's "Lite" tier (rb 0.1 on DeepSeek-V4.1).
 
 The score is the one each router weights its experts by, so a value means different things per
 family: the softmax probability for Qwen3.5/3.6 MoE, Gemma 4, Qwen3.8-Flash-Next and Edge0 (a
-layer's probabilities add up to one), the sigmoid for Flint and Inkling 2 (each in `0..1`;
-Inkling 2's selection bias added) and DeepSeek-V4.1's square root of softplus with its selection
+layer's probabilities add up to one), the sigmoid for Flint, Inkling 2 and Mistral 5 Nano (each in `0..1`;
+the selection bias of Inkling 2 and Nano added) and DeepSeek-V4.1's square root of softplus with its selection
 bias. Output then depends on what the cache holds, which differs between runs, prompts and cache
 sizes, so two runs of the same request can answer differently even with greedy sampling.
 `ninfer-perplexity --expert-route-bias B` applies the bias to its scored chunks too, which

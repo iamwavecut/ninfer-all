@@ -39,7 +39,10 @@ experts to make room for them and takes the room back when a sequence ends; the 
 the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every sequence's whole
 context instead. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
-CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Pipeline
+CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
+`--expert-route-bias B` (lossy, one GPU) adds `B` to the sigmoid score of each expert the GPU holds
+when a decode or verification call picks a layer's ten experts
+([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
 stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of

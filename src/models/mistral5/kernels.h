@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/expert_route_bias.h"
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/weights.h"
 #include <cublas_v2.h>
@@ -53,7 +54,10 @@ bool fp16_products();
 void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
-void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
+// The ten experts of each token by score and bias, weighted by their scores; `held` adds its bias
+// to the score of each expert the device holds (expert_route_bias.h) before the ranking.
+void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream,
+           const ExpertRouteBias& held = {});
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,

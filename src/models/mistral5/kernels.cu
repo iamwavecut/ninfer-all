@@ -149,10 +149,11 @@ __global__ void activate_kernel(B* x, int count) {
 }
 
 // Bias changes only the ranking. Break ties in favor of the smaller expert ID.
-__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights) {
+__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights,
+                             ExpertRouteBias held) {
     int t = blockIdx.x, i = threadIdx.x;
     float p    = sigmoid(logits[t * experts + i]);
-    float rank = p + bias[i];
+    float rank = p + bias[i] + expert_route_bonus(held, i);
     __shared__ int best[16];
     __shared__ float prob[selected];
     for (int k = 0; k < selected; ++k) {
@@ -708,8 +709,10 @@ void activate(B* x, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream) {
-    route_kernel<<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids, weights);
+void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream,
+           const ExpertRouteBias& held) {
+    route_kernel<<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids, weights,
+                                            held);
     CUDA_CHECK(cudaGetLastError());
 }
 
