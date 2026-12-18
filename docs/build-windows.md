@@ -185,7 +185,10 @@ opens artifact files with `FILE_FLAG_OVERLAPPED` using a per-thread reusable eve
 reads never serialize on the kernel file-object lock or allocate an event per call, and warns when
 DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budget.
 The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)
-uses this budget when it grows. An overrun puts allocations at risk of eviction.
+uses this budget when it grows, and the other families' host and disk experts size their layer
+banks and automatic expert caches (and grow an elastic cache) in no more of it than the budget
+less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
+risk of eviction.
 Set process affinity before startup. The CPU expert pool selects an allowed logical CPU
 per physical core in the caller's processor group, with faster cores first.
 
