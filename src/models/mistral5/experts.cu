@@ -40,90 +40,95 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
     b                   = __byte_perm(low, high, 0x7362);
 }
 
-// Block (row tile, active slot): 64 rows of one expert against its pairs, 128 at a time. Thread
-// (row, quarter) unpacks eight codes of its row a step, from two aligned words loaded two steps
-// ahead. Before Blackwell it stores a quarter step of two pairs' inputs loaded with them: with the
-// inputs in three cp.async stages instead, a 2048-token chunk's routed experts took 3 to 4 % longer
-// on an RTX 3090. On Blackwell the cp.async stages are the faster, by 5 to 6 % on an RTX 5070.
-#if defined(NINFER_PRE_BLACKWELL_DEVICE)
-constexpr bool kStaged = true;
-#else
-constexpr bool kStaged = false;
-#endif
-
-template <int K, int N, bool Up>
+// Block (row tile, active slot): Rows rows of one expert against its pairs, 128 at a time for 64
+// rows and 64 at a time for 128. Thread (row, quarter) unpacks eight codes of its row a step, and
+// of the row 64 below in a tile of 128, from two aligned words loaded two steps ahead. Staged, it
+// also stores a quarter step of the inputs of a pair, or of two, loaded with them; otherwise the
+// inputs arrive in three cp.async stages.
+template <int K, int N, bool Up, int Rows, bool Staged>
 __global__ void __launch_bounds__(kWarps * 32, 2)
     grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                    const int* __restrict__ sorted, const int* __restrict__ active,
                    const int* __restrict__ active_count, const B* __restrict__ x,
                    B* __restrict__ y, int routes) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
-    static_assert(N % kRows == 0 && K % kCols == 0 && K / kCols % 2 == 0);
+    // A tile's pairs, and the sets of 64 rows and of 64 pairs a thread loads.
+    constexpr int kTile = kRows * kPairs / Rows, kRowSets = Rows / 64, kPairSets = kTile / 64;
+    constexpr int kRowWarps = Rows / 32;
+    static_assert(N % Rows == 0 && K % kCols == 0 && K / kCols % 2 == 0 &&
+                  kRowWarps * kTile / 32 == kWarps);
     if (int(blockIdx.y) >= *active_count) { return; }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
-    __shared__ __align__(16) B ws[2][kRows][kPitch];
-    __shared__ float scales[2][kRows];
-    __shared__ __align__(16) B xs[kStaged ? 2 : kStages][kPairs][kPitch];
+    __shared__ __align__(16) B ws[2][Rows][kPitch];
+    __shared__ float scales[2][Rows];
+    __shared__ __align__(16) B xs[Staged ? 2 : kStages][kTile][kPitch];
     const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
-    const int wm = warp & 1, wn = warp >> 1, row0 = blockIdx.x * kRows;
+    const int wm = warp % kRowWarps, wn = warp / kRowWarps, row0 = blockIdx.x * Rows;
     const int own = tid >> 2, quarter = tid & 3;
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += (row0 + own) * kStride + 1 + 4 * quarter;
 
     struct Codes {
-        unsigned low, high, scale;
-        uint4 in[2];
+        unsigned low[kRowSets], high[kRowSets], scale[kRowSets];
+        uint4 in[kPairSets];
     };
 
-    const B* from[2];
+    const B* from[kPairSets];
     const auto fetch = [&](Codes& c, int step) {
         if (step >= kSteps) { return; }
-        const auto at = reinterpret_cast<std::uintptr_t>(w + step * kBlock);
-        c.low         = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
-        c.high        = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
-        if (quarter == 0) { c.scale = w[step * kBlock - 1]; }
 #    pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (kStaged && from[i]) {
+        for (int r = 0; r < kRowSets; ++r) {
+            const auto* row = w + 64 * r * kStride + step * kBlock;
+            const auto at   = reinterpret_cast<std::uintptr_t>(row);
+            c.low[r]        = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
+            c.high[r]       = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
+            if (quarter == 0) { c.scale[r] = row[-1]; }
+        }
+#    pragma unroll
+        for (int i = 0; i < kPairSets; ++i) {
+            if (Staged && from[i]) {
                 c.in[i] = *reinterpret_cast<const uint4*>(from[i] + step * kCols);
             }
         }
     };
     const auto unpack = [&](const Codes& c, int step) {
         if (step >= kSteps) { return; }
-        const unsigned shift =
-            8 * (unsigned(reinterpret_cast<std::uintptr_t>(w + step * kBlock)) & 3);
-        const unsigned codes = __funnelshift_rc(c.low, c.high, shift);
-        uint2 a, b;
-        codes_bf16(codes, 0, a.x, a.y);
-        codes_bf16(codes, 4, b.x, b.y);
-        B* row                                            = ws[step & 1][own];
-        *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
-        *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
-        if (quarter == 0) { scales[step & 1][own] = block_scale(c.scale); }
 #    pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (kStaged && from[i]) {
+        for (int r = 0; r < kRowSets; ++r) {
+            const auto* at = w + 64 * r * kStride + step * kBlock;
+            const unsigned shift = 8 * (unsigned(reinterpret_cast<std::uintptr_t>(at)) & 3);
+            const unsigned codes = __funnelshift_rc(c.low[r], c.high[r], shift);
+            uint2 a, b;
+            codes_bf16(codes, 0, a.x, a.y);
+            codes_bf16(codes, 4, b.x, b.y);
+            B* row                                            = ws[step & 1][64 * r + own];
+            *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
+            *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
+            if (quarter == 0) { scales[step & 1][64 * r + own] = block_scale(c.scale[r]); }
+        }
+#    pragma unroll
+        for (int i = 0; i < kPairSets; ++i) {
+            if (Staged && from[i]) {
                 *reinterpret_cast<uint4*>(&xs[step & 1][64 * i + own][8 * quarter]) = c.in[i];
             }
         }
     };
-    for (int g = begin; g < end; g += kPairs) {
-        const int n = min(kPairs, end - g);
+    for (int g = begin; g < end; g += kTile) {
+        const int n = min(kTile, end - g);
 #    pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kPairSets; ++i) {
             const int p = 64 * i + own;
             from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / routes : sorted[g + p]) * K +
                                   8 * quarter
                             : nullptr;
         }
         const auto load = [&](int step) {
-            if constexpr (!kStaged) {
+            if constexpr (!Staged) {
                 if (step < kSteps) {
 #    pragma unroll
-                    for (int i = 0; i < 2; ++i) {
+                    for (int i = 0; i < kPairSets; ++i) {
                         if (from[i]) {
                             ops::cp_async<16, ops::Cache::cg>(
                                 &xs[step % kStages][64 * i + own][8 * quarter],
@@ -141,7 +146,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         const auto run = [&](int step) {
             if (!computes) { return; }
             const auto& a_rows = ws[step & 1];
-            const auto& b_rows = xs[kStaged ? step & 1 : step % kStages];
+            const auto& b_rows = xs[Staged ? step & 1 : step % kStages];
             float part[2][4][4];
 #    pragma unroll
             for (int i = 0; i < 32; ++i) { part[i / 16][i / 4 % 4][i % 4] = 0.f; }
@@ -186,7 +191,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         unpack(even, 0);
         fetch(even, 2);
         const auto advance = [&](Codes& next, int step) {
-            if constexpr (!kStaged) { ops::cp_wait<kStages - 2>(); }
+            if constexpr (!Staged) { ops::cp_wait<kStages - 2>(); }
             __syncthreads(); // this step's rows and pairs are in place, the last step's read
             unpack(next, step + 1);
             fetch(next, step + 3);
@@ -863,13 +868,27 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
         return;
     }
     if (!simt_tier()) {
-        grouped_kernel<latent, width, true><<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(
-            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate,
-            routes);
-        grouped_kernel<width, latent, false>
-            <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
-                l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products,
-                routes);
+        // Up products in tiles of 128 rows and 64 pairs, which read each pair's input half as
+        // often, down products in tiles of 64 rows and 128 pairs; before Blackwell the inputs come
+        // through registers, on Blackwell in cp.async stages. A 2048-token chunk's routes: up 3.31
+        // to 3.41 ms against 4.25 to 4.34 in tiles of 64 rows on an RTX 3090 and 4.30 to 4.38
+        // against 5.11 to 5.17 on an RTX 5070; down 4.16 to 4.25 against 4.38 to 4.61 in tiles of
+        // 128 rows (RTX 3090), 5.02 to 5.07 against 5.09 to 5.20 (RTX 5070).
+        const auto run = [&]<bool Staged>() {
+            grouped_kernel<latent, width, true, 128, Staged>
+                <<<dim3(width / 128, slots), kWarps * 32, 0, stream>>>(
+                    l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input,
+                    intermediate, routes);
+            grouped_kernel<width, latent, false, kRows, Staged>
+                <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                    l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
+                    products, routes);
+        };
+        if (ops::current_device_tier() == ops::DeviceTier::Blackwell) {
+            run.template operator()<false>();
+        } else {
+            run.template operator()<true>();
+        }
     } else {
         const int most = simt_groups(pairs);
         auto* groups   = reinterpret_cast<int2*>(static_cast<std::byte*>(workspace) +
