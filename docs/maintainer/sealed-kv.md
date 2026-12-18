@@ -130,6 +130,8 @@ emulated fragments.
   [Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) it answered 104
   against 106 and 108.
 - DeepSeek-V4.1-Flash and Hy4-Flash, which keep the caches of their releases.
+- Mistral 5 Nano. Its attention reads the 2,048 single positions its index selects, one row each,
+  and its kernels decode only its own row formats.
 
 MTP blocks and drafters beside a sealed cache keep `rk4v4` rows (`unsealed_kv_storage`): their
 provisional rows are rewritten every round.
