@@ -45,6 +45,31 @@ def test_round_trip(tmp_path):
         Artifact(b)
 
 
+def test_replace_resource(tmp_path):
+    a, b, c = [tmp_path / name for name in ("v3", "v4", "new")]
+    expected = _small(a)
+    repack(a, b)
+    template = "{{- 'новый' -}}\n".encode()
+    repack(b, c, resources={"chat_template.jinja": template})
+    with Artifact(b) as old, Artifact(c) as new:
+        verify(new)
+        assert new.read_object("template") == template
+        for obj in old.objects:
+            if obj.id != "template":
+                assert new.read_object(obj.id) == old.read_object(obj.id)
+        directory = new.directory.to_json()
+        assert directory["components"] == expected["components"]
+        assert directory["bindings"] == expected["bindings"]
+        assert directory["uses"] == expected["uses"]
+    for name, match in (
+        ("text/tokenizer.json", "no resource"),
+        ("vision/chat_template.jinja", "no resource"),
+    ):
+        with pytest.raises(ArtifactError, match=match):
+            repack(b, tmp_path / "bad", resources={name: b"x"})
+        assert not (tmp_path / "bad").exists()
+
+
 def test_paged_and_grouped(tmp_path):
     specs = [
         TensorSpec(k, (32, 256), "gguf_q4_0", "gguf_blocks_v1")

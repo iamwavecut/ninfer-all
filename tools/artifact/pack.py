@@ -170,6 +170,34 @@ def verify(artifact):
             pass
 
 
+def _replacements(directory, objects, resources):
+    """Map `[COMPONENT/]ROLE` (text by default) to new bytes of that role's resource object."""
+    by_id = {obj.id: obj for obj in objects}
+    replaced = {}
+    for name, data in resources.items():
+        component, _, role = name.rpartition("/")
+        component = component or "text"
+        object_id = directory.components.get(component, {}).get("resources", {}).get(role)
+        if object_id is None:
+            raise ArtifactError(f"{component} has no resource {role!r}")
+        if not isinstance(by_id[object_id], ResourceObject):
+            raise ArtifactError(f"{object_id}: not a resource object")
+        if any(
+            other != (component, role)
+            for other in (
+                (c, r)
+                for c, value in directory.components.items()
+                for r, oid in value.get("resources", {}).items()
+                if oid == object_id
+            )
+        ):
+            raise ArtifactError(f"{object_id}: shared by another resource role")
+        if object_id in replaced:
+            raise ArtifactError(f"{object_id}: replaced twice")
+        replaced[object_id] = bytes(data)
+    return replaced
+
+
 def repack(
     source,
     output,
@@ -180,10 +208,20 @@ def repack(
     profile=None,
     order=None,
     max_file_bytes=None,
+    resources=None,
 ):
+    """Rewrite `source` into `output`. `resources` maps `[COMPONENT/]ROLE` to new bytes for that
+    resource, for example `{"chat_template.jinja": b"..."}`; every other object is copied as stored.
+    """
     with Artifact(source) as a:
         d = a.directory
-        specs = [_spec(obj) for obj in a.objects]
+        replaced = _replacements(d, a.objects, resources or {})
+        specs = [
+            ResourceSpec(obj.id, len(replaced[obj.id]), obj.encoding)
+            if obj.id in replaced
+            else _spec(obj)
+            for obj in a.objects
+        ]
         counts = a.profile
         if profile is not None:
             if (
@@ -235,6 +273,9 @@ def repack(
             max_file_bytes=max_file_bytes,
         ) as writer:
             for i, obj in enumerate(a.objects):
+                if obj.id in replaced:
+                    writer.write_object(obj.id, replaced[obj.id])
+                    continue
                 chunks = a.iter_object(obj.id)
                 writer.write_object(
                     obj.id, _digest(a, i, chunks) if a.hashes else chunks
@@ -255,6 +296,13 @@ def main():
     p.add_argument("--profile", type=Path)
     p.add_argument("--order", type=Path)
     p.add_argument("--max-file-bytes", type=int)
+    p.add_argument(
+        "--resource",
+        action="append",
+        default=[],
+        metavar="[COMPONENT/]ROLE=PATH",
+        help="replace a resource, e.g. chat_template.jinja=tools/chat_templates/mistral5.jinja",
+    )
     args = parser.parse_args()
     if args.action == "verify":
         with Artifact(args.source) as a:
@@ -274,7 +322,20 @@ def main():
             profile=json.loads(args.profile.read_bytes()) if args.profile else None,
             order=json.loads(args.order.read_bytes()) if args.order else None,
             max_file_bytes=args.max_file_bytes,
+            resources=_resource_args(args.resource),
         )
+
+
+def _resource_args(items):
+    resources = {}
+    for item in items:
+        name, sep, path = item.partition("=")
+        if not sep or not name or not path:
+            raise SystemExit(f"--resource expects [COMPONENT/]ROLE=PATH, got {item!r}")
+        if name in resources:
+            raise SystemExit(f"--resource {name} given twice")
+        resources[name] = Path(path).read_bytes()
+    return resources
 
 
 if __name__ == "__main__":

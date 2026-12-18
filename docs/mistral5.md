@@ -58,17 +58,20 @@ Tool calls follow mistral-common's v15 encoding. The tools come before the first
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
 result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
-are not one JSON object, or that the output limit cuts off, stays in the content. Strict tools, a
-forced function and a response format beside tools constrain the calls with a grammar; a response
-format leaves no room for a reasoning block.
+are not one JSON object, or that the output limit cuts off, stays in the content. With
+`--structured-output`, strict tools, a forced function and a response format beside tools constrain
+the calls with a grammar; a response format leaves no room for a reasoning block. Without it, Chat
+Completions runs strict tools non-strict and refuses a response format
+([structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
 A JSON Schema response format goes into the model settings before the reasoning effort,
 `[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "high"}[/MODEL_SETTINGS]`, as
 mistral-common and Mistral's vLLM fork write it; a JSON object format puts
 `{"anyOf": [{"type": "object"}, {"type": "array"}]}` there. Serving's format instruction is added
 to the system prompt as for the other families; `--no-structured-output-instruction` leaves the
-prompt as vLLM writes it. The published artifact's built-in template predates tool calls and
-response formats: pass `--chat-template tools/chat_templates/mistral5.jinja`.
+prompt as vLLM writes it. The published files carry this template since 2026-12-18. A copy
+downloaded earlier has one without tool calls and response formats: download the file again or
+pass `--chat-template tools/chat_templates/mistral5.jinja`.
 
 ```bash
 ninfer "$model" --expert-residency host --vision --vision-residency resident \
@@ -299,3 +302,8 @@ its E8M0 scale and all 32 E2M1 codes. It permutes the nibbles to ggml MXFP4 orde
 matrix whose blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
+
+The same command converts a release with the Preview's tensors and files, such as
+[OpenUncensored's edit](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored):
+its [artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all)
+comes from the edit's v2 weights.
