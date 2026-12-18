@@ -265,7 +265,10 @@ answers (128 new tokens, one run each):
 
 A text checkpoint includes the recurrent matrices, convolution history and the occupied
 rows of each attention and indexer cache. With MTP it also includes the previous hidden
-state and the draft cache. A prompt with images is reused where the same images (by content and
+state and the draft cache. With `--host-cache-sharing` (the default) a checkpoint starts with the
+cache rows of its whole blocks of 1024 positions, block after block, and ends with the recurrent
+state, so a conversation's later checkpoints take the host pages of the blocks an earlier one
+saved and copy only the rest. A prompt with images is reused where the same images (by content and
 grid) fill the same token spans; a resumed sequence skips the images its state already holds, and
 an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache)
 holds is copied in, not encoded again.
