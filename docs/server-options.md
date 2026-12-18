@@ -635,7 +635,7 @@ Draft through the full output head even when the artifact stores a proposal head
 
 **Default** off
 
-MTP, and DFlash/DFlash2/DSpark/DSpine on Qwen3.8-Flash-Next and Gemma 4: each round verifies 3..`--draft-tokens` drafts (Qwen3.8-Flash-Next and Gemma 4: 1..`--draft-tokens` for a lone request, drafting only those, and up to three in a round of several on Flash-Next), the width favored by the drafts' measured survival and the measured round cost; DFlash, DFlash2 and DSpine on Qwen3.5-core models: each round without a copy drafts and verifies `--draft-tokens` or half of them, chosen the same way; Inkling 2's DSpark and DFlash2: a lone request's round drafts 1..`--draft-tokens`, and the request decodes plainly while its measured rounds commit tokens slower; see [Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp).
+MTP, and DFlash/DFlash2/DSpark/DSpine on Qwen3.8-Flash-Next and Gemma 4: each round verifies 3..`--draft-tokens` drafts (Qwen3.8-Flash-Next and Gemma 4: 1..`--draft-tokens` for a lone request, drafting only those, and up to three in a round of several on Flash-Next), the width favored by the drafts' measured survival and the measured round cost; DFlash, DFlash2 and DSpine on Qwen3.5-core models: each round without a copy drafts and verifies `--draft-tokens` or half of them, chosen the same way; Inkling 2's DSpark and DFlash2: a lone request's round drafts 1..`--draft-tokens`, and the request decodes plainly while its measured rounds commit tokens slower; Mistral 5 Nano's MTP: each round drafts 1..`--draft-tokens` (at most 3), chosen the same way; see [Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp).
 
 #### `--mtp-attention-window`
 
