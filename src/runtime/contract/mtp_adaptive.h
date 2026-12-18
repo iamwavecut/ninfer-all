@@ -758,8 +758,12 @@ private:
 // doubles the next run, up to kLongestRun, and one behind by more than kFar quadruples it, up to
 // kLongestFarRun, so a mode far behind costs a few probe steps in four thousand; a switch starts
 // again from kRunSteps. A plain step only slows down as the context grows, so rounds that still
-// lead the plain rate last measured by kLead skip the plain probe. A new request starts
-// speculating.
+// lead the plain rate last measured by kLead skip the plain probe. A run's moving rate can trail
+// the rounds that follow it (the first rounds of a reply after a short prompt wait for experts a
+// longer prompt would have brought into the device cache, and draft narrower), so a plain probe
+// that beats it by less than kFar starts plain steps only if it also beats kRoundProbe rounds timed
+// afresh after it; a wider lead, which those rounds would rarely overturn, switches at once.
+// A new request starts speculating.
 class SpeculationGate final {
 public:
     void reset() noexcept { *this = SpeculationGate{}; }
@@ -777,6 +781,19 @@ public:
                 run_seconds_ = run_seconds_ * (1.0 - kAlpha) + seconds;
             }
             if (++steps_ >= run_steps_ && run_seconds_ > 0.0) {
+                if (confirming_) {
+                    confirming_ = false;
+                    steps_      = kWarmSteps;
+                    run_steps_  = kRunSteps;
+                    if (plain_tokens_ / plain_seconds_ >
+                        run_tokens_ / run_seconds_ * (1.0 + kMargin)) {
+                        speculating_ = false;
+                        ++switches_;
+                        run_tokens_  = plain_tokens_;
+                        run_seconds_ = plain_seconds_;
+                    }
+                    return;
+                }
                 if (speculating_ && plain_seconds_ > 0.0 &&
                     run_tokens_ / run_seconds_ >
                         plain_tokens_ / plain_seconds_ * (1.0 + kLead)) {
@@ -802,6 +819,15 @@ public:
         plain_tokens_  = speculating_ ? probe_tokens_ : run_tokens_;
         plain_seconds_ = speculating_ ? probe_seconds_ : run_seconds_;
         if (probe_tokens_ / probe_seconds_ > run_tokens_ / run_seconds_ * (1.0 + kMargin)) {
+            if (speculating_ &&
+                probe_tokens_ / probe_seconds_ < run_tokens_ / run_seconds_ * (1.0 + kFar)) {
+                // Plain steps beat the run's rounds narrowly: rounds timed afresh decide.
+                confirming_  = true;
+                run_tokens_  = 0.0;
+                run_seconds_ = 0.0;
+                run_steps_   = kWarmSteps + kRoundProbe;
+                return;
+            }
             speculating_ = !speculating_;
             ++switches_;
             // The probe measured the mode that now runs, so its first steps count.
@@ -843,6 +869,7 @@ public:
         }
         speculating_ = true;
         probing_     = false;
+        confirming_  = false;
         steps_       = 0;
         run_steps_   = kRunSteps;
         run_tokens_  = 0.0;
@@ -864,6 +891,7 @@ private:
 
     bool speculating_      = true;
     bool probing_          = false;
+    bool confirming_       = false; // rounds timed afresh after a plain probe that won
     bool observed_         = false;
     std::uint32_t steps_   = 0;
     std::uint32_t switches_ = 0;

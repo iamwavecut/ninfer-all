@@ -347,6 +347,40 @@ void the_gate_runs_the_faster_mode() {
     require(losing.speculates() && losing.switches() == 0, "a reset gate did not speculate");
 }
 
+void fresh_rounds_answer_a_plain_probe() {
+    // Mistral 5 Nano on an RTX 3090, host experts, a reply after a prompt of a few dozen tokens: the
+    // first run of rounds commits 79.8 tok/s while the experts it routes to reach the device cache
+    // and its drafts widen, a plain step 82.6 tok/s, the rounds after them 113 to 172 tok/s (here
+    // three tokens in 20 ms).
+    SpeculationGate gate;
+    int plain = 0, step = 0;
+    double tokens = 0.0, seconds = 0.0;
+    for (; step < 400; ++step) {
+        if (gate.speculates()) {
+            const double round = step < 17 ? 3.0 / 79.8 : 0.020;
+            gate.observe(3, round);
+            tokens += 3.0;
+            seconds += round;
+        } else {
+            gate.observe(1, 1.0 / 82.6);
+            tokens += 1.0;
+            seconds += 1.0 / 82.6;
+            ++plain;
+        }
+    }
+    require(gate.switches() == 0 && gate.speculates(), "cold first rounds gave way to plain steps");
+    require(plain == 5, "rounds far ahead of plain decoding were probed again");
+    require(tokens / seconds > 0.95 * 150.0, "the plain probe cost more than 5% of the rounds' rate");
+
+    // Rounds that stay behind plain steps (63.6 tok/s against 67.1) give way nine rounds after the
+    // probe.
+    SpeculationGate behind;
+    int behind_plain = 0;
+    (void)gated_rate(behind, 90, 1.5, 0.0236, 0.0149, &behind_plain);
+    require(behind.switches() == 1 && !behind.speculates() && behind_plain == 90 - 16 - 9,
+            "rounds behind plain steps were not given up after the fresh rounds");
+}
+
 // Steps of `rows` requests under the batch gate: a round commits `round_tokens` (whole tokens
 // around that mean) in `round_seconds`, a plain step a token a request in `plain_seconds`.
 double batch_rate(BatchSpeculationGate& gate, std::size_t rows, int steps, double round_tokens,
@@ -499,6 +533,7 @@ int main() {
         the_packed_plan_spends_rows_on_survival();
         a_cut_row_probes_its_first_draft();
         the_gate_runs_the_faster_mode();
+        fresh_rounds_answer_a_plain_probe();
         the_batch_gate_keeps_a_mode_per_request_count();
         another_lone_request_starts_in_rounds();
         the_batch_width_follows_drafts_and_cost();
