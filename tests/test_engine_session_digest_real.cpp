@@ -28,6 +28,9 @@
 //   NINFER_DIGEST_DEVICES         device indices, comma separated
 //   NINFER_DIGEST_TENSOR_PARALLEL 1: the devices share every layer (tensor parallelism)
 //   NINFER_DIGEST_EXPERTS         host | disk: where the routed experts stay
+//   NINFER_DIGEST_NOTES           a count of numbered notes that open the prompt, for a core that
+//                                 keeps no prompt shorter than its stored minimum (1,024 tokens
+//                                 for Flint's and Mistral 5 Nano's)
 //   NINFER_DIGEST_TOKENS          the first output limit, 24 by default
 namespace {
 
@@ -105,13 +108,20 @@ ninfer::EngineOptions engine_options(const char* artifact) {
 }
 
 ninfer::PromptInput story() {
+    std::string text;
+    if (const auto notes = variable("NINFER_DIGEST_NOTES"); !notes.empty()) {
+        const unsigned long count = std::stoul(std::string(notes));
+        for (unsigned long i = 1; i <= count; ++i) {
+            text += "Note " + std::to_string(i) + ": the keeper wound clock number " +
+                    std::to_string(i) + " at dawn.\n";
+        }
+    }
+    text += "Tell a long story about a lighthouse keeper who repairs clocks. Use many short "
+            "sentences.";
     ninfer::PromptInput input;
     input.messages.push_back(ninfer::ChatMessage{
         .role  = ninfer::ChatRole::User,
-        .parts = {ninfer::MessagePart{
-            .kind = ninfer::MessagePartKind::Text,
-            .text = "Tell a long story about a lighthouse keeper who repairs clocks. Use many short "
-                    "sentences."}}});
+        .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = std::move(text)}}});
     input.options.enable_thinking = false;
     return input;
 }
