@@ -90,56 +90,57 @@ round that rejects drafts continues from the last accepted one without another p
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
-the MXFP4 file with 12-bit dense matrices. The context is 65,536 tokens, and 1,048,576 for the
+the MXFP4 file with 12-bit dense matrices and release 2026-12-18.5. The context is 65,536 tokens, and 1,048,576 for the
 million-token document. The CLI summary gives both rates. Every card ran at its default power
 limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.40 s | 10,200 | 193.3 | 277.9 |
-| | | 64,000 | 4.9 s | 13,000 | 184.9 | 254.6 |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.40 s | 10,300 | 191.9 | 275.4 |
+| | | 64,000 | 4.9 s | 13,100 | 183.8 | 252.9 |
 | | | 1,000,000 | 101.3 s | 9,870 | 119.1 | 161.6 |
-| | RAM, 16 GiB GPU cache | 4,096 | 0.65 s | 6,250 | 130.3 | 152.4 |
-| | | 64,000 | 6.2 s | 10,300 | 120.2 | 160.3 |
-| RTX 5090, 575 W | RAM | 4,096 | 1.1 s | 3,800 | 110.8 | 127.4 |
-| | | 64,000 | 7.8 s | 8,250 | 109.1 | 115.5 |
-| | Disk | 4,096 | 1.7 s | 2,500 | 72.7 | — |
-| | | 64,000 | 8.4 s | 7,660 | 69.0 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,860 | 78.8 | 98.7 |
-| | | 64,000 | 11.2 s | 5,740 | 78.1 | 82.2 |
-| | Disk | 4,096 | 1.7 s | 2,420 | 41.0 | — |
-| | | 64,000 | 11.1 s | 5,760 | 41.0 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.7 s | 2,380 | 60.5 | 66.7 |
-| | | 64,000 | 22.0 s | 2,910 | 59.8 | 62.3 |
-| | Disk | 4,096 | 3.0 s | 1,400 | 35.0 | — |
-| | | 64,000 | 22.3 s | 2,870 | 38.9 | — |
-| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.8 s | 1,480 | 51.4 | — |
-| | | 64,000 | 40.9 s | 1,560 | 49.8 | — |
-| | Disk | 4,096 | 2.6 s | 1,550 | 44.0 | — |
-| | | 64,000 | 40.9 s | 1,570 | 42.0 | — |
-| Quadro RTX 6000, 250 W | RAM | 4,096 | 5.6 s | 729 | 35.0 | 31.0 |
-| | | 64,000 | 114.6 s | 559 | 33.2 | 31.6 |
-| | Disk | 4,096 | 5.6 s | 727 | 26.0 | — |
-| | | 64,000 | 132.9 s | 482 | 25.4 | — |
+| | RAM, 44.6 GiB GPU cache | 4,096 | 0.44 s | 9,390 | 163.8 | 220.3 |
+| | | 64,000 | 6.3 s | 10,200 | 159.3 | 236.2 |
+| RTX 5090, 575 W | RAM | 4,096 | 0.64 s | 6,440 | 138.1 | 171.4 |
+| | | 64,000 | 7.3 s | 8,770 | 134.6 | 180.2 |
+| | Disk | 4,096 | 1.9 s | 2,130 | 89.6 | — |
+| | | 64,000 | 7.9 s | 8,110 | 95.7 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 81.8 | 101.5 |
+| | | 64,000 | 11.0 s | 5,810 | 78.6 | 89.9 |
+| | Disk | 4,096 | 1.7 s | 2,470 | 41.9 | — |
+| | | 64,000 | 11.0 s | 5,810 | 41.6 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.7 s | 2,480 | 65.1 | 75.5 |
+| | | 64,000 | 22.2 s | 2,880 | 64.2 | 72.2 |
+| | Disk | 4,096 | 2.7 s | 1,520 | 38.2 | — |
+| | | 64,000 | 22.4 s | 2,860 | 38.1 | — |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.6 s | 1,570 | 54.5 | — |
+| | | 64,000 | 39.3 s | 1,630 | 53.2 | — |
+| | Disk | 4,096 | 3.0 s | 1,390 | 41.7 | — |
+| | | 64,000 | 39.2 s | 1,630 | 45.0 | — |
+| Quadro RTX 6000, 250 W | RAM | 4,096 | 5.6 s | 730 | 35.6 | 31.0 |
+| | | 64,000 | 112.8 s | 567 | 33.2 | 31.6 |
+| | Disk | 4,096 | 7.1 s | 579 | 24.9 | — |
+| | | 64,000 | 131.1 s | 488 | 26.4 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 41.6 s | 99 | 15.0 | — |
 | | | 64,000 | 1,028 s | 62 | 12.6 | — |
 | | Disk | 4,096 | 41.5 s | 99 | 15.2 | — |
 | | | 64,000 | 1,028 s | 62 | 12.7 | — |
 
-The V100 and P40 rows are from the file with BF16 matrices. The P40 rows and the Quadro RTX 6000's
-64,000-token rate with drafts are from BF16 cache rows, measured before E4M3 rows
-became the default; E4M3 rows now run as fast on these cards (1,480 against 1,490 tok/s for 4,096
-tokens on the V100, 559 against 496 tok/s for 64,000 on the Quadro RTX 6000). The time to
-the first token and the prompt rate are from the request without drafts. With RAM experts they
-depend on the bus, with disk experts on the drive and the system's page cache. In the disk rows the
-page cache already held the file; a file that has to come from the drive reads at the drive's
-speed. Cards before Ampere have no BF16 tensor cores. The V100 multiplies a prompt's dense
-matrices and routed experts on its FP16 tensor cores with FP32 sums; the Quadro RTX 6000 multiplies
-the dense matrices there and the routed experts in FP32; the P40 multiplies them in FP32. The
-million-token context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
+The P40 rows, the million-token row and the Quadro RTX 6000's rates with drafts are from earlier
+builds, the P40 rows from the file with BF16 matrices and BF16 cache rows; E4M3 rows run as fast on
+these cards (1,480 against 1,490 tok/s for 4,096 tokens on the V100, 559 against 496 tok/s for
+64,000 on the Quadro RTX 6000). The time to the first token and the prompt rate are from the
+request without drafts. With RAM experts they depend on the bus, with disk experts on the drive and
+the system's page cache. In the disk rows the page cache already held the file; a file that has to
+come from the drive reads at the drive's speed. Disk rows vary between runs: the RTX 3090's
+4,096-token disk row is the median of six runs, which took 2.4 to 2.9 s to the first token and
+decoded at 30.9 to 40.1 tok/s. Cards before Ampere have no BF16 tensor cores. The V100 multiplies
+a prompt's dense matrices and routed experts on its FP16 tensor cores with FP32 sums; the Quadro
+RTX 6000 multiplies the dense matrices there and the routed experts in FP32; the P40 multiplies them
+in FP32. The million-token context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
 `--kv-dtype bf16`). A longer answer decodes faster with RAM experts, because the GPU cache follows
-its routes: 256 tokens after the 64,000-token prompt on the RTX 5090 run at 107.7 tok/s, and at
-141.3 tok/s with two drafts.
+its routes: 256 tokens after the 64,000-token prompt on the RTX 3090 run at 67.9 tok/s, and at
+81.2 tok/s with two drafts.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 

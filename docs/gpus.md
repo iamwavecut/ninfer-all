@@ -97,7 +97,7 @@ means the card calibrates once at its first start.
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | RTX 5090 | 32 GB | GeForce | ✓ | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, 35B-A3B NVFP4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk), Edge0 (three-layer slices; the 145B NVFP4 under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-d-and-rtx-5090-edge0-under-windows)), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency) |
+| ✅ | RTX 5090 | 32 GB | GeForce | ✓ | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, 35B-A3B NVFP4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk), Edge0 (three-layer slices; the 145B NVFP4 under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-d-and-rtx-5090-edge0-under-windows)), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ✅ | RTX 5090 D | 32 GB | GeForce | ✓ | [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html) in GSQ-RCO Q4_K_S, UD-IQ4_XS and NVIDIA's NVFP4 |
 | ⬜ | RTX 5090 D V2 | 24 GB | GeForce | ✓ | |
 | ✅ | RTX 5080 | 16 GB | GeForce | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), IQ3_S under WSL2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5080-wsl2)), Inkling 2 Mini (experts in host memory, also under WSL2 in that report) |
@@ -106,7 +106,7 @@ means the card calibrates once at its first start.
 | ✅ | RTX 5060 Ti | 16 / 8 GB | GeForce | ✓ | Qwen3.8-27B NVFP4 with tensor parallelism over two and four cards ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-two-and-four-cards)); Qwen4-35B-A3B UD-Q4_K_XL over two cards ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5060-ti-qwen4-35b-a3b-on-two-cards)); Inkling 2 Mini on the 16 GB card (experts in host memory; under Windows in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-5070-and-rtx-5060-ti-windows)) |
 | ✅ | RTX 5060 | 8 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory, on disk) |
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |
-| ✅ | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | Workstation | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash (experts in host memory, on disk; DSpark drafts), Inkling 2 Mini |
+| ✅ | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | Workstation | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash (experts in host memory, on disk; DSpark drafts), Inkling 2 Mini, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ⬜ | RTX PRO 6000 Blackwell Max-Q | 96 GB | Workstation | ✓ | |
 | ✅ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | Qwen4-35B-A3B Q8_0 on the 48 GB card |
 | ✅ | RTX PRO 4500 Blackwell | 32 GB | Workstation | ✓ | Inkling 2 Mini |
@@ -120,7 +120,7 @@ means the card calibrates once at its first start.
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | RTX 4090 | 24 GB | GeForce | ✓ | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk) and its loop adapter, Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-wsl2)), [Qwen4 Heretic V2 on a modified card](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-qwen4-heretic-v2), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency) |
+| ✅ | RTX 4090 | 24 GB | GeForce | ✓ | [Qwen drafting](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, Flash-Next, Flint (experts in host memory), DeepSeek-V4.1-Flash (experts in host memory, on disk) and its loop adapter, Inkling 2 Mini; Swift 1.5 IQ3_S ([field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-qwen-code-with-dflash2)); Qwen3.8-27B UD-Q3_K_XL ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-llmprobe-hard-suite)); Inkling 2 Mini under WSL2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-wsl2)), [Qwen4 Heretic V2 on a modified card](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-qwen4-heretic-v2), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ✅ | RTX 4090 D | 24 GB | GeForce | | Edge0-145B NVFP4 under Windows on a 48 GB board (experts in host memory; [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4090-d-and-rtx-5090-edge0-under-windows)) |
 | ✅ | RTX 4080 Super | 16 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory); UD-Q3_K_XL with DSpark and DFlash2 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4080-super-inkling-2-speculation)) |
 | ✅ | RTX 4080 | 16 GB | GeForce | ✓ | IQ3_S ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4080-and-rtx-4090-windows-11)) |
@@ -151,7 +151,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
 | ✅ | RTX 3090 Ti | 24 GB | GeForce | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), Flash-Next over two cards |
-| ✅ | RTX 3090 | 24 GB | GeForce | ✓ | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, 35B-A3B, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk; the reference card), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090) (experts on the GPU, in host memory, on disk), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency) |
+| ✅ | RTX 3090 | 24 GB | GeForce | ✓ | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), Bonsai 2 and 2.5, Qwen3.8-27B, IQ3_S, 35B-A3B, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash (experts in host memory, on disk; the reference card), [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#inkling-2-on-rtx-3090-and-rtx-5090) (experts on the GPU, in host memory, on disk), [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#latency), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ⬜ | RTX 3080 Ti | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 3080 | 12 / 10 GB | GeForce | 10 GB (68 SMs) | |
 | ✅ | RTX 3070 Ti | 8 GB | GeForce | ✓ | Inkling 2 Mini under Windows 11 (experts in host memory; [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-3070-ti-windows-11)) |
@@ -195,7 +195,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | RTX 2060 | 12 GB | GeForce | ✓ | |
 | ⬜ | RTX 2060 Super | 8 GB | GeForce | ✓ | |
 | ✅ | Quadro RTX 8000 | 48 GB | Workstation | ✓ | Bonsai 2, Gemma 4, Flash-Next |
-| ✅ | Quadro RTX 6000 | 24 GB | Workstation | ✓ | Bonsai 2.5, Inkling 2 Mini, Qwen4-35B-A3B ([speed](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)) |
+| ✅ | Quadro RTX 6000 | 24 GB | Workstation | ✓ | Bonsai 2.5, Inkling 2 Mini, Qwen4-35B-A3B ([speed](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ⬜ | Quadro RTX 5000 | 16 GB | Workstation | | |
 | ⬜ | Quadro RTX 4000 | 8 GB | Workstation | ✓ | |
 | ⬜ | T1000 | 8 GB | Workstation | | no tensor cores; whether the `75` build runs on it is unknown |
@@ -210,7 +210,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | TITAN V | 12 GB | GeForce | | |
 | ⬜ | Quadro GV100 | 32 GB | Workstation | | |
 | ✅ | Tesla V100-SXM2 | 16 GB | Data center | ✓ | Bonsai 2, IQ3_S, Qwen3.8-27B (Q4 embedding and head), Flash-Next (experts in host memory, on disk), Gemma 4 |
-| ✅ | Tesla V100-SXM2 | 32 GB | Data center | ✓ | [Four models at 300 W](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), DeepSeek-V4.1-Flash (experts in host memory, on disk; 16 GB of the card), Edge0 (three-layer slices), Inkling 2 Mini, Qwen4-35B-A3B ([250 W test](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)) |
+| ✅ | Tesla V100-SXM2 | 32 GB | Data center | ✓ | [Four models at 300 W](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), DeepSeek-V4.1-Flash (experts in host memory, on disk; 16 GB of the card), Edge0 (three-layer slices), Inkling 2 Mini, Qwen4-35B-A3B ([250 W test](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ⬜ | Tesla V100 PCIe | 32 GB | Data center | ✓ | |
 | ✅ | Tesla V100-FHHL | 16 GB | Data center | ✓ | Bonsai 2.5 |
 | ⬜ | Tesla V100 PCIe | 16 GB | Data center | | |
@@ -228,7 +228,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ⬜ | Quadro P6000 | 24 GB | Workstation | | |
 | ⬜ | Quadro P5000 | 16 GB | Workstation | | |
 | ⬜ | Quadro P4000 | 8 GB | Workstation | | |
-| ✅ | Tesla P40 | 24 GB | Data center | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), Ternary Bonsai 2 27B (single GPU, 2x pipeline stages, 2x tensor parallel and position-split attention without P2P) |
+| ✅ | Tesla P40 | 24 GB | Data center | ✓ | [Four models on Linux](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html), Ternary Bonsai 2 27B (single GPU, 2x pipeline stages, 2x tensor parallel and position-split attention without P2P), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | ⬜ | Tesla P100 (`sm_60`) | 16 / 12 GB | Data center | | compile-verified only (no CUDA 12.8+ `sm_60` test host) |
 
 The RTX 3060 also ran the Windows test suite for a contributor

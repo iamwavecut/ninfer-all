@@ -69,7 +69,7 @@ The table below also lists configurations from other reports.
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | TITAN RTX | 24 GB | `75` | 280 W | [TITAN RTX](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html) |
-| Quadro RTX 6000 | 24 GB | `75` | 250 W | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html) |
+| Quadro RTX 6000 | 24 GB | `75` | 250 W | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | RTX 2080 Ti | 11 GB | `75`, the image | 250 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | Tesla T10, two | 16 GB each | `75` | | [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#tesla-t10-two-cards) |
 | Tesla V100-SXM2-16GB | 16 GB | `70` | 300 W | [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html) |
