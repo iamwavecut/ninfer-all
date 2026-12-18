@@ -178,9 +178,9 @@ where it goes to pinned host memory (`overlay`):
   holds more of them;
 - Qwen3.8-Flash-Next or Qwen4 with every expert on one GPU, where the weights do not leave room for
   the requests' whole context beside the tower;
-- Qwen3.8-Flash-Next, Qwen4, Gemma 4, DeepSeek-V4.1 or Inkling 2, where the GPU refuses the
-  requests' state, KV or CUDA Graphs at startup: the Engine frees the attempt, logs a warning and
-  loads again.
+- Qwen3.8-Flash-Next, Qwen4, Gemma 4, DeepSeek-V4.1, Inkling 2 or Mistral 5 Nano, where the GPU
+  refuses the requests' state, KV or CUDA Graphs at startup: the Engine frees the attempt, logs a
+  warning and loads again.
 
 The first table gives the decode speed, in tok/s, of the same five
 replies (two texts, a conversation of two 1,024 x 1,024 images and a follow-up turn) and the time to

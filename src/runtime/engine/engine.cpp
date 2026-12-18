@@ -134,7 +134,6 @@ EngineOptions with_family_vision(EngineOptions options) {
         return options;
     }
     const bool streams = options.enable_vision &&
-                         !runtime::is_mistral5_artifact(options.artifact_path) &&
                          options.expert_residency != ExpertResidency::Device &&
                          own_family_artifact(options.artifact_path);
     options.vision_residency = streams ? VisionResidency::Overlay : VisionResidency::Resident;
@@ -791,7 +790,6 @@ public:
     void construct(EngineOptions requested) {
         for (;;) {
             const bool tower = options.enable_vision &&
-                               !runtime::is_mistral5_artifact(options.artifact_path) &&
                                requested.vision_residency == VisionResidency::Auto &&
                                options.vision_residency != VisionResidency::Overlay &&
                                own_family_artifact(options.artifact_path);
