@@ -1,6 +1,8 @@
 #include "runtime/engine/mistral5_core.h"
 
 #include "core/startup.h"
+#include "core/tensor_parallel.h"
+#include "models/expert_parallel.h"
 #include "models/expert_profile.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -8,7 +10,10 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/weight_values.h"
 
+#include <algorithm>
+#include <iterator>
 #include <set>
+#include <string_view>
 
 namespace ninfer::runtime {
 namespace {
@@ -57,12 +62,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 Nano runs on one GPU, or divides its routed experts "
                                     "over several with --tensor-parallel");
     }
-    if (options.tensor_parallel && (options.expert_residency == ExpertResidency::Device ||
-                                    hybrid.dma_share || hybrid.cpu_threads != 0)) {
+    if (options.tensor_parallel && (hybrid.dma_share || hybrid.cpu_threads != 0)) {
         throw std::invalid_argument("--tensor-parallel divides Mistral 5 Nano's experts over the "
-                                    "devices from host memory or the files "
-                                    "(--expert-residency host|disk), every device copying its "
-                                    "misses (no --expert-dma-share or --expert-cpu-threads)");
+                                    "devices, every device holding or copying its own (no "
+                                    "--expert-dma-share or --expert-cpu-threads)");
+    }
+    const bool hot = options.expert_placement == ExpertPlacement::Hot;
+    if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
+        throw std::invalid_argument("--expert-placement hot deals Mistral 5 Nano's experts over the "
+                                    "devices of --tensor-parallel with --expert-residency device");
     }
     if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
         throw std::invalid_argument("Mistral 5 Nano's image encoder runs on the GPU: "
@@ -93,18 +101,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
-        hybrid.adaptive_cache || hybrid.experts_per_token.value_or(selected) != selected ||
-        options.expert_placement == ExpertPlacement::Hot) {
+        hybrid.adaptive_cache || hybrid.experts_per_token.value_or(selected) != selected) {
         throw std::invalid_argument(
             "Mistral 5 Nano runs all ten routed experts of a token, without "
-            "mapped misses, prefill buffers, an adaptive cache or hot placement");
+            "mapped misses, prefill buffers or an adaptive cache");
     }
     check_expert_route_bias(options);
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
-         !hybrid.routing_profile.empty())) {
+         (!hybrid.routing_profile.empty() && !hot))) {
         throw std::invalid_argument("Expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+                                    "host or disk experts (--expert-residency host|disk), except "
+                                    "a profile for --expert-placement hot");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
@@ -118,11 +126,42 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
+    const bool stream_vision =
+        options.enable_vision && options.vision_residency == VisionResidency::Overlay;
+    const bool host_embedding = options.embedding_residency == EmbeddingResidency::Host;
+    // Expert parallelism with the experts on the devices: each device's share, by --tensor-split
+    // or by speed within its free memory, and with a hot placement the routing profile that deals
+    // each layer's experts by their routes.
+    std::vector<double> split;
+    models::ExpertRouteCounts counts;
+    if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
+        split = options.tensor_split;
+        if (split.empty()) {
+            split = models::default_expert_split(
+                reader,
+                [&](std::string_view name) {
+                    if (name.starts_with("vision/")) { return options.enable_vision && !stream_vision; }
+                    if (name.starts_with("mtp/")) { return mtp; }
+                    return name.starts_with("text/") &&
+                           !(host_embedding && name == "text/tok_embeddings/weight");
+                },
+                [](std::string_view name) {
+                    return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
+                },
+                rank_free_bytes(device), rank_copy_bandwidth(device));
+        }
+        if (hot) {
+            const auto layers =
+                std::size_t(std::count(std::begin(pattern), std::end(pattern) - 1, 'E'));
+            const std::vector<std::size_t> widths(layers, experts);
+            counts = models::placement_profile(hybrid.routing_profile, reader.artifact_id(),
+                                               "mistral5", widths,
+                                               reader.directory().expert_counts);
+        }
+    }
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      mtp, draft_head, options.enable_vision,
-                      options.enable_vision && options.vision_residency == VisionResidency::Overlay,
-                      options.embedding_residency == EmbeddingResidency::Host, device,
-                      &options.startup_observer);
+                      mtp, draft_head, options.enable_vision, stream_vision, host_embedding, device,
+                      &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {
@@ -224,10 +263,20 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             list += first == last ? "none"
                                   : std::to_string(first) + "-" + std::to_string(last - 1);
         }
+        if (!model->owners.empty()) {
+            std::vector<std::vector<std::vector<std::uint32_t>>> owners(
+                model->owners.begin(), model->owners.begin() + std::ptrdiff_t(counts.empty()
+                                                                                  ? model->owners.size()
+                                                                                  : counts.size()));
+            list = models::describe_expert_owners(owners, counts);
+        }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 Nano: expert parallelism, routed experts by device %s, each "
-                           "served by its own delivery and cache",
-                           list.c_str());
+                           "Mistral 5 Nano: expert parallelism, routed experts by device %s%s",
+                           list.c_str(),
+                           model->owners.empty() ? ", each served by its own delivery and cache"
+                           : hot                 ? " a layer, the most routed first, each device's "
+                                                   "on that device"
+                                                 : ", each device's on that device");
     }
     if (!model->banks.empty()) {
         const auto cpu = instance->executor->expert_cpu_description();

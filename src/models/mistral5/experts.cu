@@ -479,6 +479,20 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void map_kernel(int* __restrict__ ids, const int* __restrict__ map, int count) {
+    const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < count) { ids[i] = map[ids[i]]; }
+}
+
+} // namespace
+
+void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
+    map_kernel<<<(count + 255) / 256, 256, 0, stream>>>(ids, map, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, cudaStream_t stream) {
     narrow_kernel<latent, width, true>

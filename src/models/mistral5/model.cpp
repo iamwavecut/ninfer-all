@@ -1,9 +1,12 @@
 #include "models/mistral5/model.h"
 #include "artifact/views.h"
+#include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
+#include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -21,7 +24,8 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
                             bool mtp, bool draft_head, bool vision, bool stream_vision,
                             bool host_embedding, DeviceContext& device,
-                            const StartupObserver* observer) {
+                            const StartupObserver* observer, std::span<const double> expert_split,
+                            const ExpertRouteCounts& expert_counts) {
     const auto& c = reader.directory().component("text").config;
     const auto& g = c.at("gdp");
     const auto& m = c.at("moe");
@@ -122,6 +126,24 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     std::vector<ExpertBankReferences> banks;
     out.layers.reserve(sizeof(pattern));
     const int count = int(sizeof(pattern)) - 1;
+    // Expert parallelism over the devices' own experts: each rank's experts of each MoE layer, the
+    // MTP layer's in plain ranges (no profile counts its routes).
+    const std::size_t ranks = expert_split.size();
+    std::vector<std::tuple<std::size_t, int, bool, artifact::ObjectHandle>> pieces;
+    if (ranks) {
+        if (placement != ExpertResidency::Device || ranks != device.size() || ranks < 2) {
+            throw std::invalid_argument("Mistral 5 Nano divides its device experts over two or "
+                                        "more devices, a share each");
+        }
+        out.ends = split_shares(experts, unit_positions(experts, 1), expert_split);
+        if (out.ends[1] == 0) {
+            throw std::invalid_argument(
+                "Mistral 5 Nano: the first device of --tensor-split needs a share of the experts");
+        }
+        out.owners = place_experts(experts, std::size_t(std::count(pattern, pattern + count, 'E')),
+                                   out.ends, expert_counts);
+        if (mtp) { out.owners.push_back(place_experts(experts, 1, out.ends, {}).front()); }
+    }
     for (int i = 0; i < count + int(mtp); ++i) {
         const bool drafting = i == count;
         if (drafting) {
@@ -205,10 +227,44 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         const auto where = placement == ExpertResidency::Device ? artifact::Residency::Device
                            : placement == ExpertResidency::Host ? artifact::Residency::PinnedOrFiles
                                                                 : artifact::Residency::Values;
-        auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4, where);
-        auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4, where);
-        if (where != artifact::Residency::Device) {
-            banks.push_back({std::move(w1), std::move(w2)});
+        if (!out.owners.empty()) {
+            // Each rank's rows of the two banks, expert after expert, on its own device.
+            for (const auto& [name, rows, columns, second] :
+                 {std::tuple{p + "experts/w1", std::uint64_t(width), std::uint64_t(latent), false},
+                  std::tuple{p + "experts/w2", std::uint64_t(latent), std::uint64_t(width), true}}) {
+                const auto& bindings = reader.directory().bindings;
+                const auto found     = bindings.find(component + name);
+                if (found == bindings.end() || found->second.parts.size() != 1 ||
+                    found->second.parts[0].begin != 0 ||
+                    found->second.elements != std::uint64_t(experts) * rows * columns ||
+                    reader.geometry(found->second.parts[0].object).format != QType::GGUF_MXFP4) {
+                    throw artifact::ArtifactError(name + " needs one MXFP4 object of every expert");
+                }
+                for (std::size_t r = 0; r < ranks; ++r) {
+                    artifact::ObjectSelection selection;
+                    for (const std::uint32_t e : out.owners[std::size_t(l.bank)][r]) {
+                        const std::uint64_t begin = std::uint64_t(e) * rows;
+                        if (!selection.rows.empty() && selection.rows.back().second == begin) {
+                            selection.rows.back().second += rows;
+                        } else {
+                            selection.rows.emplace_back(begin, begin + rows);
+                        }
+                    }
+                    if (selection.rows.empty()) { continue; }
+                    selection.columns = {{0, columns}};
+                    pieces.emplace_back(r, l.bank, second,
+                                        binder.select_device(found->second.parts[0].object,
+                                                             std::move(selection), r));
+                }
+            }
+        } else {
+            auto w1 = bind(l.w1, p + "experts/w1", {experts * width, latent}, QType::GGUF_MXFP4,
+                           where);
+            auto w2 = bind(l.w2, p + "experts/w2", {experts * latent, width}, QType::GGUF_MXFP4,
+                           where);
+            if (where != artifact::Residency::Device) {
+                banks.push_back({std::move(w1), std::move(w2)});
+            }
         }
     }
     if (vision) {
@@ -263,6 +319,20 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         matrix->scales = parent.data + parent.geometry.scale_offset;
     }
     for (const auto& [slot, id] : pinned) { *slot = out.backing.pinned_parent(id).data; }
+    if (!out.owners.empty()) {
+        out.pieces.assign(ranks, std::vector<Model::Piece>(std::size_t(out.routed)));
+        for (const auto& [rank, bank, second, id] : pieces) {
+            auto& piece = out.pieces[rank][std::size_t(bank)];
+            (second ? piece.w2 : piece.w1) = out.backing.device_parent(id).data;
+        }
+        const auto own = [&](Layer& l) {
+            if (l.bank < 0) { return; }
+            l.w1 = out.pieces[0][std::size_t(l.bank)].w1;
+            l.w2 = out.pieces[0][std::size_t(l.bank)].w2;
+        };
+        for (auto& l : out.layers) { own(l); }
+        if (out.mtp) { own(out.mtp->layer); }
+    }
     if (host_embedding) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
