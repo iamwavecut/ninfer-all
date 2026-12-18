@@ -192,11 +192,11 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (!context.is_object()) throw std::invalid_argument("chat_template_kwargs must be an object");
     for (const auto& item : context.items()) {
         const auto& key = item.key();
-        if (key == "messages" || key == "tools" || key == "add_generation_prompt" ||
-            key == "continue_final_message" || key == "bos_token" || key == "eos_token" ||
-            key == "pad_token" || key == "unk_token" || key == "sep_token" || key == "cls_token" ||
-            key == "mask_token" || key == "additional_special_tokens" ||
-            special_tokens.contains(key)) {
+        if (key == "messages" || key == "tools" || key == "response_format" ||
+            key == "add_generation_prompt" || key == "continue_final_message" ||
+            key == "bos_token" || key == "eos_token" || key == "pad_token" || key == "unk_token" ||
+            key == "sep_token" || key == "cls_token" || key == "mask_token" ||
+            key == "additional_special_tokens" || special_tokens.contains(key)) {
             throw std::invalid_argument("chat_template_kwargs cannot override " + key);
         }
     }
@@ -504,6 +504,11 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             context["tools"].push_back(std::move(tool));
             tool_tags.push_back(tag("/tools/" + std::to_string(i)));
         }
+    }
+    // Like every other input string, the schema's strings stay text: a control token's spelling in
+    // them does not become that token.
+    if (!options.response_format_json.empty()) {
+        context["response_format"] = Json::parse(options.response_format_json);
     }
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());

@@ -412,6 +412,7 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
         };
         input.context_cache.markers.insert(input.context_cache.markers.begin(), automatic);
     }
+    product::apply_response_format(input, request.structured_output);
     if (semantics.structured_output_instruction) {
         product::apply_structured_output_instruction(input, request.structured_output);
     }

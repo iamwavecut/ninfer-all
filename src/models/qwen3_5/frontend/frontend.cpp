@@ -433,8 +433,31 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
     return result;
 }
 
+// PromptOptions::response_format as OpenAI's response format object, the two forms mistral-common
+// reads, with the schema's members in their given order.
+std::string template_response_format(const StructuredOutputOptions& format) {
+    using Ordered = nlohmann::ordered_json;
+    switch (format.kind) {
+    case StructuredOutputKind::None:
+        return {};
+    case StructuredOutputKind::JsonObject:
+        return Ordered{{"type", "json_object"}}.dump();
+    case StructuredOutputKind::JsonSchema: {
+        Ordered schema = Ordered::parse(format.schema, nullptr, false);
+        if (schema.is_discarded()) {
+            throw std::invalid_argument("prompt response_format schema is not JSON");
+        }
+        return Ordered{{"type", "json_schema"}, {"json_schema", {{"schema", std::move(schema)}}}}
+            .dump();
+    }
+    default:
+        throw std::invalid_argument("prompt response_format takes a JSON object or a JSON Schema");
+    }
+}
+
 fi::ChatRenderOptions render_options(const PromptOptions& options, fi::ToolCallSyntax syntax,
                                      std::span<const PromptCacheMarker> cache_markers = {}) {
+    std::string response_format = template_response_format(options.response_format);
     fi::ChatRenderOptions rendered{.continuation              = options.continuation,
                                    .enable_thinking           = options.enable_thinking,
                                    .reasoning_effort          = options.reasoning_effort,
@@ -442,6 +465,7 @@ fi::ChatRenderOptions render_options(const PromptOptions& options, fi::ToolCallS
                                    .chat_template_kwargs_json = options.chat_template_kwargs_json,
                                    .add_vision_id             = options.add_vision_id,
                                    .tool_jsons                = options.tool_jsons,
+                                   .response_format_json      = std::move(response_format),
                                    .forced_tool_name          = options.forced_tool_name,
                                    .open_answer               = options.open_answer,
                                    .tool_call_syntax          = syntax};
