@@ -186,10 +186,10 @@ took 2.5 to 4.7 s to the first token and decoded at 38.7 to 40.6 tok/s, three on
 3.9 s and 38.9 to 48.0 tok/s, three on the Quadro RTX 6000 4.7 to 5.3 s and 24.4 to 25.7 tok/s.
 Two drafts decode slower than none on the Quadro RTX 6000 (33.4 against 35.6 tok/s after 4,096
 tokens with release 2026-12-18.5, 60.5% of the drafts accepted) and on the Tesla P40 (21.4 against
-22.0 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor cores. The V100 multiplies
-a prompt's dense matrices and routed experts on its FP16 tensor cores with FP32 sums; the Quadro
-RTX 6000 multiplies the dense matrices there and the routed experts in FP32; the P40 multiplies them
-in FP32. The million-token context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
+22.0 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16
+tensor cores. The V100 and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts
+on their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The million-token
+context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
 `--kv-dtype bf16`). A longer answer decodes faster with RAM experts, because the GPU cache follows
 its routes: 256 tokens after the 64,000-token prompt on the RTX 3090 run at 67.9 tok/s, and at
 81.2 tok/s with two drafts.
@@ -379,10 +379,12 @@ chunks of 2048, whose routes size the transfer buffers.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
 multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
-is an FP16 plane times a power of two. The recurrence runs in spans of 64 tokens as one affine
-update. Tensor cores also score a chunk's index queries and run its attention; Pascal, Volta and
-Turing use FP32 kernels for these steps, and Turing also for the routed experts. Volta and Turing
-multiply a wide call's BF16 matrices and inputs as their FP16 values on the tensor cores, as other
+is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
+their own: its E2M1 values are FP16 values, and each input row, a token's or an intermediate one,
+becomes FP16 times the power of two that brings its largest value below 2^15. The recurrence runs
+in spans of 64 tokens as one affine update. Tensor cores also score a chunk's index queries and run
+its attention; Pascal, Volta and Turing use FP32 kernels for these steps. Volta and Turing multiply
+a wide call's BF16 matrices and inputs as their FP16 values on the tensor cores, as other
 families' wide calls do there
 ([Volta](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)); Pascal
 multiplies them as FP32 ones in cuBLAS.
