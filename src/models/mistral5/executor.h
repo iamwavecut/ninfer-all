@@ -14,6 +14,9 @@ struct Options {
     bool checkpoints{}, cuda_graphs{};
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
+    // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
+    // word's hold began, in a buffer of that state's size, and can return there (hold()).
+    bool holds{};
     // The target layers' rows (kv_rows.h); the MTP layer's are BF16.
     KvForm kv_form = KvForm::Exact;
     std::uint32_t image_cells{};
@@ -119,9 +122,14 @@ public:
     void snapshot(std::uint32_t seq, Snapshot& out);
     void restore(std::uint32_t seq, const Snapshot& from);
 
-    bool rewind(std::uint32_t, std::uint32_t n) { return n == 0; }
-
-    std::uint32_t rewind_reach(std::uint32_t, std::uint32_t) const { return 0; }
+    // Banned words: keeps the state after the sequence's first `at` tokens, now where the sequence
+    // stands there, else from the round that commit() keeps past it (Options::holds).
+    void hold(std::uint32_t seq, std::uint32_t at);
+    // Takes the sequence back `n` tokens to the state hold() kept; false where it kept none there.
+    bool rewind(std::uint32_t seq, std::uint32_t n);
+    // Any distance where hold() keeps, is to keep or can keep the state at `position` (the
+    // sequence's position or a later one); 0 elsewhere and without Options::holds.
+    std::uint32_t rewind_reach(std::uint32_t seq, std::uint32_t position) const;
 
     std::uint64_t image_bytes(std::uint32_t position) const;
 
