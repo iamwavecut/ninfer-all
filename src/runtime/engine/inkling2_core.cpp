@@ -2940,6 +2940,7 @@ struct Inkling2Core::Impl {
         // plain steps of that many requests commit tokens faster than rounds.
         const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
                                  speculative.size() + drafting.size() == decoding && !(block_gate && decoding == 1);
+        if (batch_gated && decoding == 1) { batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id); }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
             batch.insert(batch.end(), drafting.begin(), drafting.end());

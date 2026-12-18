@@ -3893,6 +3893,7 @@ struct Qwen4ExpCore::Impl {
         // The decoding requests alone, every one able to draft: a step the batch gate times, plain
         // while plain steps of that many requests commit tokens faster than rounds.
         const std::size_t gated = drafts_fit && plain.empty() && deferred.empty() ? ran : 0;
+        if (gated == 1) { batch_gate.lone(speculative.front()->id); }
         const bool drafting = !speculative.empty() && drafts_fit && batch_gate.speculates(gated);
         std::vector<RoundRow> rows;
         std::size_t lookups = 0;

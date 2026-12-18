@@ -628,8 +628,10 @@ private:
 // keeps the extents that maximize expected committed tokens per unit of that cost: for every total
 // it finds the best split over the rows (a knapsack over each row's expected tokens, whose gains
 // shrink with depth), then takes the total with the best ratio. Costs are measured per total as
-// rounds run; a total not yet measured is priced from the nearest measured totals, or from a cost
-// that grows by a twentieth of one row's per extra row while nothing is measured.
+// rounds run; a total not yet measured, or not run for kFreshRounds rounds, is priced from the
+// nearest measured totals, or from a cost that grows by a twentieth of one row's per extra row
+// while nothing is measured. A total the plan stopped choosing is measured again that way: a cost
+// taken while the expert cache was cold would otherwise keep the plan off that total for good.
 class MtpPackedPlanner final {
 public:
     static constexpr std::uint32_t kMaximumRows =
@@ -640,23 +642,27 @@ public:
         float& cost           = seconds_[rows - 1U];
         std::uint16_t& counts = samples_[rows - 1U];
         const auto sample     = static_cast<float>(seconds);
-        cost                  = counts == 0 ? sample : cost + kAlpha * (sample - cost);
+        ++rounds_;
+        // A total that has not run for a while starts its average again.
+        if (rounds_ - last_[rows - 1U] > kFreshRounds) { counts = 0; }
+        cost = counts == 0 ? sample : cost + kAlpha * (sample - cost);
         if (counts != UINT16_MAX) { ++counts; }
+        last_[rows - 1U] = rounds_;
     }
 
     [[nodiscard]] float cost(std::uint32_t rows) const noexcept {
         rows = std::clamp(rows, 1U, kMaximumRows);
-        if (samples_[rows - 1U] >= kMeasuredRounds) { return seconds_[rows - 1U]; }
+        if (measured(rows)) { return seconds_[rows - 1U]; }
         std::uint32_t below = 0;
         std::uint32_t above = 0;
         for (std::uint32_t r = rows; r-- > 1U;) {
-            if (samples_[r - 1U] >= kMeasuredRounds) {
+            if (measured(r)) {
                 below = r;
                 break;
             }
         }
         for (std::uint32_t r = rows + 1U; r <= kMaximumRows; ++r) {
-            if (samples_[r - 1U] >= kMeasuredRounds) {
+            if (measured(r)) {
                 above = r;
                 break;
             }
@@ -724,8 +730,13 @@ public:
     }
 
 private:
+    [[nodiscard]] bool measured(std::uint32_t rows) const noexcept {
+        return samples_[rows - 1U] >= kMeasuredRounds && rounds_ - last_[rows - 1U] <= kFreshRounds;
+    }
+
     static constexpr float kAlpha                  = 0.125F;
     static constexpr std::uint16_t kMeasuredRounds = 4;
+    static constexpr std::uint32_t kFreshRounds    = 64;
     static constexpr float kRowShare               = 0.05F;
     // A deeper plan replaces a shallower one only for a ratio this much better.
     static constexpr float kGain = 1.005F;
@@ -734,6 +745,8 @@ private:
 
     std::array<float, kMaximumRows> seconds_{};
     std::array<std::uint16_t, kMaximumRows> samples_{};
+    std::array<std::uint32_t, kMaximumRows> last_{};
+    std::uint32_t rounds_ = 0;
 };
 
 // Whether a lone request's speculative rounds commit tokens faster than plain decode steps. Both
@@ -819,6 +832,23 @@ public:
         run_steps_   = sure ? kRunSteps : kFirstRunSteps;
     }
 
+    // Other text from here on: rounds run again, timed afresh, and probe plain steps after a run of
+    // kRunSteps steps, since a text's first rounds may keep fewer drafts than its later ones. The
+    // plain rate last measured stands, a plain run under way giving it; a probe under way ends.
+    void renew() noexcept {
+        if (!observed_) { return; }
+        if (!speculating_ && !probing_ && run_seconds_ > 0.0) {
+            plain_tokens_  = run_tokens_;
+            plain_seconds_ = run_seconds_;
+        }
+        speculating_ = true;
+        probing_     = false;
+        steps_       = 0;
+        run_steps_   = kRunSteps;
+        run_tokens_  = 0.0;
+        run_seconds_ = 0.0;
+    }
+
 private:
     static constexpr std::uint32_t kWarmSteps  = 1;
     static constexpr std::uint32_t kFirstRunSteps = 16;
@@ -854,10 +884,21 @@ private:
 // round gains less over plain steps the more rows it verifies, so a count no step has reached yet
 // starts in plain steps where a smaller count runs them and in rounds where a larger count runs
 // them, sure of either; else in the mode of the nearest count that has run (the smaller of two as
-// near), else in rounds.
+// near), else in rounds. A lone request's rounds gain on plain steps by how far its own drafts
+// survive, which its text decides, so another lone request starts the gate of one request in
+// rounds again (SpeculationGate::renew); counts of several requests average their texts and keep
+// their runs.
 class BatchSpeculationGate final {
 public:
     static constexpr std::size_t kMaximumRows = 32;
+
+    // The request that a step of one request runs, by an identity no later request repeats; call it
+    // before speculates(1).
+    void lone(std::uint64_t request) noexcept {
+        if (request == lone_) { return; }
+        lone_ = request;
+        gates_[0].renew();
+    }
 
     [[nodiscard]] bool speculates(std::size_t rows) const noexcept {
         if (rows == 0 || rows > gates_.size()) { return true; }
@@ -905,6 +946,7 @@ private:
     }
 
     std::array<SpeculationGate, kMaximumRows> gates_{};
+    std::uint64_t lone_ = UINT64_MAX;
 };
 
 // How many of a request's drafts survive against what the drafter's probabilities predict: moving
