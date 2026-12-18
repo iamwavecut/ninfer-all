@@ -275,7 +275,7 @@ the artifact, and the test is skipped without it; `NINFER_STOP_NGRAM_TABLE` name
 reply in speculative rounds (`NINFER_STOP_DRAFTS` tokens; `NINFER_STOP_DRAFT_MODEL` names the
 DSpine drafter), `NINFER_STOP_EXPERTS=host` or `disk` places the
 routed experts, `NINFER_STOP_CONTEXT_CACHE=hybrid` selects the hybrid prefix cache,
-`NINFER_STOP_KV=int8` an int8 KV cache, `NINFER_STOP_DEVICES=0,1` the devices (pipeline stages, or
+`NINFER_STOP_KV=int8` or `sk4v4` an int8 or sk4v4 KV cache, `NINFER_STOP_DEVICES=0,1` the devices (pipeline stages, or
 tensor parallelism with `NINFER_STOP_TENSOR_PARALLEL=1`),
 `NINFER_STOP_THINKING=1` leaves thinking as the template has it and `on` turns it on, `NINFER_STOP_CONTINUE=1` continues
 the stopped reply as the final assistant message in place of a new user turn,
@@ -356,7 +356,7 @@ criterion. `NINFER_BAD_WORDS_ARTIFACT` names the artifact, and the test is skipp
 `NINFER_BAD_WORDS_SPECULATIVE` (with `NINFER_BAD_WORDS_DRAFTS`, 2), `NINFER_BAD_WORDS_DRAFT_MODEL`,
 `NINFER_BAD_WORDS_NGRAM_TABLE`, `NINFER_BAD_WORDS_EXPERTS`, `NINFER_BAD_WORDS_DEVICES` and
 `NINFER_BAD_WORDS_THINKING=on` work as the stop-string test's variables do
-(`NINFER_BAD_WORDS_NGRAM_TABLE=off` included), `NINFER_BAD_WORDS_KV=int8` or `rk8v4` selects the KV
+(`NINFER_BAD_WORDS_NGRAM_TABLE=off` included), `NINFER_BAD_WORDS_KV=int8`, `rk8v4`, `sk4v4`, `sk4v2` or `sk2v2` selects the KV
 format and `NINFER_BAD_WORDS_TOKENS` each reply's limit (256):
 
 ```bash

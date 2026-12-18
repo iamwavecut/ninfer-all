@@ -240,7 +240,9 @@ decodes at 179 tok/s with `sk4v4` or `sk2v2` and 185 with `int8`, and four at 39
 
 Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the three formats, with one
 or many requests, speculation, the context cache, pipeline stages and tensor parallelism by heads. An
-MTP block or drafter beside them keeps its own cache in `rk4v4`. Gemma 4, DeepSeek-V4.1 and Hy4-Flash
+MTP block or drafter beside them keeps its own cache in `rk4v4`. Mistral 5 seals its target layers'
+keys and values, keeps their index keys in E4M3 rows and its MTP block in BF16, and verifies up to 63
+drafts a round. Gemma 4, DeepSeek-V4.1 and Hy4-Flash
 refuse them, and so do `--kv-resident` with a number, `--graft` and `--tensor-attention positions`. The layout and the kernels are in
 [Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html).
 

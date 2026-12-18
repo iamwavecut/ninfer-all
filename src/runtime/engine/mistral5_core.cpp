@@ -31,12 +31,14 @@ models::mistral5::KvForm kv_form(KvCacheStorage storage) {
     case KvCacheStorage::RotatedLloyd4KeyInt4Value: return KvForm::Rk4v4;
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return KvForm::Rk4v4E8;
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return KvForm::Rk2v4E8;
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2: return KvForm::Index;
     default: break;
     }
     throw std::invalid_argument(
-        "Mistral 5's attention reads the 2048 positions its index selects, one row each; "
-        "sealed pages hold rows only as whole pages. Its rows: --kv-dtype fp8 (the default), "
-        "bf16, f16, bf16p, int8, mxfp8, k8v4, nvfp4, rk8v4, rk4v4, rk4v4-e8 or rk2v4-e8");
+        "Mistral 5's caches: --kv-dtype fp8 (the default), bf16, f16, bf16p, int8, mxfp8, k8v4, "
+        "nvfp4, rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, sk4v4, sk4v2 or sk2v2");
 }
 
 } // namespace
@@ -199,6 +201,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     Options run;
     run.max_context   = options.max_context;
     run.kv_form       = form;
+    run.sealed_kv     = options.kv_cache;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/mistral5/kv_rows.h"
+#include "ninfer/kv_cache_storage.h"
 #include "models/mistral5/model.h"
 #include "models/expert_profile.h"
 #include "models/score_rows.h"
@@ -17,8 +18,10 @@ struct Options {
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
     // word's hold began, in a buffer of that state's size, and can return there (hold()).
     bool holds{};
-    // The target layers' rows (kv_rows.h); the MTP layer's are BF16.
+    // The target layers' rows (kv_rows.h); the MTP layer's are BF16. With `Index` the target
+    // layers keep their keys and values in sealed pages of `sealed_kv` (core/sealed_kv.h).
     KvForm kv_form = KvForm::Exact;
+    KvCacheStorage sealed_kv = KvCacheStorage::SealedK4V4;
     std::uint32_t image_cells{};
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).

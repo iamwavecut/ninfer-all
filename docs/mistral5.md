@@ -311,12 +311,24 @@ rows too, and `fp16` the BF16 rows. Six formats keep a target layer's keys and v
 bits, with a loss, and its index keys exact: `k8v4` (E4M3 keys, NVFP4 values, 544 bytes), `nvfp4`
 (432 bytes), `rk8v4` (Hadamard-rotated INT8 keys, INT4 values, 544 bytes), `rk4v4` (rotated 4-bit
 Lloyd-Max keys, 416 bytes), `rk4v4-e8` (416 bytes) and `rk2v4-e8` (352 bytes). Their effect on
-answers is not measured. The attention reads the 2048 positions the indexer selects, one row each,
-so the sealed formats, which hold rows only as whole pages, are refused. With RAM experts on the RTX 4090 and a
+answers is measured only by the document questions below. With RAM experts on the RTX 4090 and a
 context of 1,048,576 positions, the smaller rows leave the expert cache 6.26 GiB against 1.66: the
 64,000-token prompt runs at 5,760 tok/s against 4,390 and decodes at 73.0 tok/s against 69.7. With
 the experts on the PRO 6000's GPU, `bf16` decodes 0.4–0.7% faster (193.3 against 192.0 tok/s at
-4,096 tokens, 185.0 against 184.2 at 64,000). The selection skips every 32 keys whose
+4,096 tokens, 185.0 against 184.2 at 64,000).
+
+`sk4v4`, `sk4v2` and `sk2v2` ([Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)) seal a target layer's keys and
+values in pages of 64 positions and keep its index keys in E4M3 rows of 144 bytes: 422, 358 and 294
+bytes a position. The attention reads the selected positions as runs of four rows with a mask of the
+selected ones. On the RTX A6000 with RAM experts and a context of 65,536 positions, the cache takes
+402, 370 and 338 MiB against 516 in `fp8`; a prompt of 64,591 tokens prefills at 3,410–3,440 tok/s
+against 3,500 and decodes at 112.0–112.3 tok/s against 108.2, and one of 4,114 tokens at 3,110–3,120
+against 3,140 and 109.4–112.0 against 110.8. Asked for a fact in that 4,114-token document,
+`sk4v4` and `sk2v2` reply as `fp8` does, byte for byte, and `sk4v2` says the document lacks it; in
+one of 7,660 tokens `sk4v4` and `sk4v2` give the reply of `rk4v4`, that the document lacks it,
+`sk2v2` calls the record that holds it not legitimate, and `fp8` and `rk2v4-e8` find it.
+
+The selection skips every 32 keys whose
 largest score is below its bound. The checkpoint specifies up to
 1,048,576 positions. Each sequence reserves its configured capacity at startup.
 

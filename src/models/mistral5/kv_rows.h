@@ -6,7 +6,9 @@
 // the engine's row codings (ops/kv_cache/kv_row.h) keep the keys and values at eight or four bits,
 // the keys of the rk formats Hadamard-rotated (ops/kv_cache/row128.h), while the index keys stay
 // exact. A row holds the key codes, the value codes, the index keys' 128 codes, the key scales, the
-// value scales and the index keys' exponent byte, padded to 16 bytes.
+// value scales and the index keys' exponent byte, padded to 16 bytes. Under the sealed formats
+// (sk4v4, sk4v2, sk2v2) a layer keeps its keys and values in sealed pages (core/sealed_kv.h) and its
+// rows hold only the index keys (`Index`).
 
 #include "ops/kv_cache/kv_row.h"
 #include "ops/kv_cache/row128.h"
@@ -21,8 +23,8 @@ namespace ninfer::models::mistral5 {
 enum class Coding : std::uint8_t { Exact, Int8G64, Int4G32, Lloyd4, Nvfp4G16, Int4E8, RootE8 };
 
 // An attention layer's rows: BF16 (the MTP layer's, and the target layers' under --kv-dtype bf16),
-// or a key and a value coding.
-enum class KvForm : std::uint8_t { Bf16, Exact, K8v4, Nvfp4, Rk8v4, Rk4v4, Rk4v4E8, Rk2v4E8 };
+// a key and a value coding, or the index keys alone (`Index`, beside sealed pages).
+enum class KvForm : std::uint8_t { Bf16, Exact, K8v4, Nvfp4, Rk8v4, Rk4v4, Rk4v4E8, Rk2v4E8, Index };
 
 NINFER_KV_ROW_HOST_DEVICE constexpr Coding key_coding(KvForm f) {
     switch (f) {
@@ -82,6 +84,7 @@ struct RowLayout {
 
 NINFER_KV_ROW_HOST_DEVICE constexpr RowLayout row_layout(KvForm f) {
     if (f == KvForm::Bf16) { return {512, 1024, 1280, 1280, 1280, 1280}; }
+    if (f == KvForm::Index) { return {0, 0, 128, 128, 128, 144}; }
     RowLayout r{};
     r.values       = code_bytes(key_coding(f));
     r.index        = r.values + code_bytes(value_coding(f));
@@ -95,7 +98,8 @@ NINFER_KV_ROW_HOST_DEVICE constexpr RowLayout row_layout(KvForm f) {
 static_assert(row_layout(KvForm::Exact).bytes == 656 &&
               row_layout(KvForm::Exact).index_scale == 644);
 
-// fn(std::integral_constant<KvForm, f>{}): a kernel's instance for a form known at run time.
+// fn(std::integral_constant<KvForm, f>{}): a kernel's instance for a form of keys and values known
+// at run time (not `Index`, whose rows hold none).
 template <typename Fn>
 decltype(auto) with_form(KvForm f, Fn&& fn) {
     using F = KvForm;
