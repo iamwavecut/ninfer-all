@@ -40,7 +40,15 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
 
 // Block (row tile, active slot): 64 rows of one expert against its pairs, 128 at a time. Thread
 // (row, quarter) unpacks eight codes of its row a step, from two aligned words loaded two steps
-// ahead; the pairs' inputs arrive with cp.async.
+// ahead. Before Blackwell it stores a quarter step of two pairs' inputs loaded with them: with the
+// inputs in three cp.async stages instead, a 2048-token chunk's routed experts took 3 to 4 % longer
+// on an RTX 3090. On Blackwell the cp.async stages are the faster, by 5 to 6 % on an RTX 5070.
+#if defined(NINFER_PRE_BLACKWELL_DEVICE)
+constexpr bool kStaged = true;
+#else
+constexpr bool kStaged = false;
+#endif
+
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(kWarps * 32, 2)
     grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
@@ -53,7 +61,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
     __shared__ __align__(16) B ws[2][kRows][kPitch];
     __shared__ float scales[2][kRows];
-    __shared__ __align__(16) B xs[kStages][kPairs][kPitch];
+    __shared__ __align__(16) B xs[kStaged ? 2 : kStages][kPairs][kPitch];
     const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int wm = warp & 1, wn = warp >> 1, row0 = blockIdx.x * kRows;
@@ -64,14 +72,22 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 
     struct Codes {
         unsigned low, high, scale;
+        uint4 in[2];
     };
 
+    const B* from[2];
     const auto fetch = [&](Codes& c, int step) {
         if (step >= kSteps) { return; }
         const auto at = reinterpret_cast<std::uintptr_t>(w + step * kBlock);
         c.low         = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
         c.high        = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
         if (quarter == 0) { c.scale = w[step * kBlock - 1]; }
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (kStaged && from[i]) {
+                c.in[i] = *reinterpret_cast<const uint4*>(from[i] + step * kCols);
+            }
+        }
     };
     const auto unpack = [&](const Codes& c, int step) {
         if (step >= kSteps) { return; }
@@ -85,10 +101,15 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
         *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
         if (quarter == 0) { scales[step & 1][own] = block_scale(c.scale); }
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (kStaged && from[i]) {
+                *reinterpret_cast<uint4*>(&xs[step & 1][64 * i + own][8 * quarter]) = c.in[i];
+            }
+        }
     };
     for (int g = begin; g < end; g += kPairs) {
         const int n = min(kPairs, end - g);
-        const B* from[2];
 #    pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int p = 64 * i + own;
@@ -97,16 +118,19 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
                             : nullptr;
         }
         const auto load = [&](int step) {
-            if (step < kSteps) {
+            if constexpr (!kStaged) {
+                if (step < kSteps) {
 #    pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    if (from[i]) {
-                        ops::cp_async<16, ops::Cache::cg>(
-                            &xs[step % kStages][64 * i + own][8 * quarter], from[i] + step * kCols);
+                    for (int i = 0; i < 2; ++i) {
+                        if (from[i]) {
+                            ops::cp_async<16, ops::Cache::cg>(
+                                &xs[step % kStages][64 * i + own][8 * quarter],
+                                from[i] + step * kCols);
+                        }
                     }
                 }
+                ops::cp_commit();
             }
-            ops::cp_commit();
         };
         const bool computes = 32 * wn < n;
         float acc[2][4][4];
@@ -115,7 +139,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         const auto run = [&](int step) {
             if (!computes) { return; }
             const auto& a_rows = ws[step & 1];
-            const auto& b_rows = xs[step % kStages];
+            const auto& b_rows = xs[kStaged ? step & 1 : step % kStages];
             float part[2][4][4];
 #    pragma unroll
             for (int i = 0; i < 32; ++i) { part[i / 16][i / 4 % 4][i % 4] = 0.f; }
@@ -160,7 +184,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
         unpack(even, 0);
         fetch(even, 2);
         const auto advance = [&](Codes& next, int step) {
-            ops::cp_wait<kStages - 2>();
+            if constexpr (!kStaged) { ops::cp_wait<kStages - 2>(); }
             __syncthreads(); // this step's rows and pairs are in place, the last step's read
             unpack(next, step + 1);
             fetch(next, step + 3);
