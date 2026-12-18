@@ -132,18 +132,14 @@ jobs:
           else
             echo top=true >> "$GITHUB_OUTPUT"
           fi
-      # While the repository variable NINFER_LINUX_RUNNER names a temporary runner, the CUDA builds
-      # run there; a pull request from a fork stays on a hosted runner.
+      # The CUDA builds run on the temporary runner while one is online
+      # (.github/scripts/choose-linux-runner.py); a pull request from a fork stays on a hosted runner.
       - id: runner
         env:
           CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-        run: |
-          if [[ "$CONFIGURED" == ninfer-native-debian13 && "$FORK" != true ]]; then
-            echo label=ninfer-native-debian13 >> "$GITHUB_OUTPUT"
-          else
-            echo label=ubuntu-24.04 >> "$GITHUB_OUTPUT"
-          fi
+          RUNNER_TOKEN: ${{ secrets.NINFER_RUNNER_TOKEN }}
+        run: python .github/scripts/choose-linux-runner.py --hosted-label ubuntu-24.04
 
   release-tools:
     needs: build-inputs

@@ -28,7 +28,7 @@ on:
         options: ['0', '2', '4', '8']
         default: '8'
       linux_runner:
-        description: Linux runner (configured follows the NINFER_LINUX_RUNNER repository variable; the temporary runner must already provide Debian 13)
+        description: Linux runner (configured takes the temporary runner while one is online, see NINFER_LINUX_RUNNER; it must already provide Debian 13)
         type: choice
         options: [configured, github-hosted, ninfer-native-debian13]
         default: configured
@@ -93,20 +93,15 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      # A push follows the repository variable NINFER_LINUX_RUNNER, which names a temporary runner
-      # while one is registered; a dispatch may choose either runner.
+      # A push takes the temporary runner while one is online (.github/scripts/choose-linux-runner.py);
+      # a dispatch may choose either runner.
       - name: Choose the Linux runner
         id: runner
         env:
           CHOICE: ${{ inputs.linux_runner || 'configured' }}
           CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
-        run: |
-          label="$CHOICE"
-          [[ "$label" != configured ]] || label="${CONFIGURED:-github-hosted}"
-          case "$label" in
-            github-hosted|ninfer-native-debian13) echo "label=$label" >> "$GITHUB_OUTPUT" ;;
-            *) echo "Unknown Linux runner: $label" >&2; exit 1 ;;
-          esac
+          RUNNER_TOKEN: ${{ secrets.NINFER_RUNNER_TOKEN }}
+        run: python .github/scripts/choose-linux-runner.py
       - name: Check publication scope
         env:
           PUBLISH: ${{ inputs.publish }}
