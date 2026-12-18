@@ -13,6 +13,8 @@
 #include "ops/common/mma.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cstdint>
 
@@ -204,6 +206,201 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 #    pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float sum                 = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
+                out[16 * (i / 2) + 8 * (i % 2)] =
+                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+            }
+        }
+    }
+#endif
+}
+
+// Four codes, one a byte of `codes` from bit `shift`, as FP16 pairs: every E2M1 value is exact in
+// FP16 with a zero low byte.
+__device__ __forceinline__ void codes_f16(unsigned codes, int shift, unsigned& a, unsigned& b) {
+    codes >>= shift;
+    unsigned pick = codes & 0x07070707u;
+    pick          = __byte_perm(pick | (pick >> 4), 0, 0x4420) & 0x7777u;
+    // The high bytes of 0, .5, 1, 1.5, 2, 3, 4 and 6.
+    const unsigned high =
+        __byte_perm(0x3E3C3800u, 0x46444240u, pick) | (codes & 0x08080808u) << 4;
+    a = __byte_perm(high, 0, 0x1404);
+    b = __byte_perm(high, 0, 0x3424);
+}
+
+// factors[r] for row r of `x` (K BF16 values): the exponent of the power of two that brings the
+// row's largest magnitude into [2^14, 2^15), at most 127; 0 for a row of zeros. Times it, every
+// value of the row above 2^-31 of the largest is exactly an FP16 value.
+template <int K>
+__global__ void __launch_bounds__(256) factor_rows_kernel(const B* x, int* factors) {
+    static_assert(K % 256 == 0);
+    __shared__ unsigned most[8];
+    const int t     = threadIdx.x;
+    const auto* row = reinterpret_cast<const unsigned short*>(x) + std::int64_t(blockIdx.x) * K;
+    unsigned high   = 0;
+#pragma unroll
+    for (int i = 0; i < K / 256; ++i) { high = max(high, unsigned(row[t + 256 * i]) & 0x7fffu); }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) { high = max(high, __shfl_xor_sync(0xffffffffu, high, o)); }
+    if ((t & 31) == 0) { most[t >> 5] = high; }
+    __syncthreads();
+    if (t == 0) {
+#pragma unroll
+        for (int i = 1; i < 8; ++i) { high = max(high, most[i]); }
+        factors[blockIdx.x] = high ? min(141 - int(high >> 7), 127) : 0;
+    }
+}
+
+// Turing's tensor cores multiply FP16 operands only (sm75_mma.cuh), so there a prompt's routed
+// experts run as grouped_kernel's blocks do on FP16 ones: the codes as FP16 values, and each input
+// row (a token's for the up products, a pair's for the down ones) times the power of two of its
+// factor_rows_kernel exponent, which the sums give back before the squared ReLU and the BF16
+// rounding. Turing has no cp.async: a step's inputs pass through registers two steps ahead, as its
+// codes do, into two stages.
+template <int K, int N, bool Up>
+__global__ void __launch_bounds__(kWarps * 32, 2)
+    turing_grouped_kernel(Weight base, const void* const* table, int count,
+                          const int* __restrict__ bounds, const int* __restrict__ sorted,
+                          const int* __restrict__ active, const int* __restrict__ active_count,
+                          const B* __restrict__ x, const int* __restrict__ factors,
+                          B* __restrict__ y, int routes) {
+#if defined(NINFER_SM75_DEVICE)
+    static_assert(N % kRows == 0 && K % kCols == 0 && K / kCols % 2 == 0);
+    if (int(blockIdx.y) >= *active_count) { return; }
+    constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
+    __shared__ __align__(16) __half ws[2][kRows][kPitch];
+    __shared__ float scales[2][kRows];
+    __shared__ __align__(16) __half xs[2][kPairs][kPitch];
+    const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int wm = warp & 1, wn = warp >> 1, row0 = blockIdx.x * kRows;
+    const int own = tid >> 2, quarter = tid & 3;
+    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
+                          : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
+    w += (row0 + own) * kStride + 1 + 4 * quarter;
+
+    struct Step {
+        unsigned low, high, scale;
+        uint4 in[2];
+    };
+
+    const B* from[2];
+    float factor[2]; // 2^f of the rows from[] reads
+    const auto fetch = [&](Step& c, int step) {
+        if (step >= kSteps) { return; }
+        const auto at = reinterpret_cast<std::uintptr_t>(w + step * kBlock);
+        c.low         = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
+        c.high        = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
+        if (quarter == 0) { c.scale = w[step * kBlock - 1]; }
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (from[i]) { c.in[i] = *reinterpret_cast<const uint4*>(from[i] + step * kCols); }
+        }
+    };
+    const auto stash = [&](const Step& c, int step) {
+        if (step >= kSteps) { return; }
+        const unsigned shift =
+            8 * (unsigned(reinterpret_cast<std::uintptr_t>(w + step * kBlock)) & 3);
+        const unsigned codes = __funnelshift_rc(c.low, c.high, shift);
+        uint2 a, b;
+        codes_f16(codes, 0, a.x, a.y);
+        codes_f16(codes, 4, b.x, b.y);
+        __half* row                                       = ws[step & 1][own];
+        *reinterpret_cast<uint2*>(row + 4 * quarter)      = a;
+        *reinterpret_cast<uint2*>(row + 16 + 4 * quarter) = b;
+        if (quarter == 0) { scales[step & 1][own] = block_scale(c.scale); }
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (from[i]) {
+                uint4 v      = c.in[i];
+                unsigned* h  = &v.x;
+#    pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 pair = __floats2half2_rn(__uint_as_float(h[j] << 16) * factor[i],
+                                                           __uint_as_float(h[j] & 0xffff0000u) *
+                                                               factor[i]);
+                    h[j] = *reinterpret_cast<const unsigned*>(&pair);
+                }
+                *reinterpret_cast<uint4*>(&xs[step & 1][64 * i + own][8 * quarter]) = v;
+            }
+        }
+    };
+    for (int g = begin; g < end; g += kPairs) {
+        const int n = min(kPairs, end - g);
+#    pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int p = 64 * i + own, r = p < n ? sorted[g + p] / (Up ? routes : 1) : 0;
+            from[i]     = p < n ? x + std::int64_t(r) * K + 8 * quarter : nullptr;
+            factor[i]   = __uint_as_float(unsigned(factors[r] + 127) << 23);
+        }
+        const bool computes = 32 * wn < n;
+        float acc[2][4][4];
+#    pragma unroll
+        for (int i = 0; i < 32; ++i) { acc[i / 16][i / 4 % 4][i % 4] = 0.f; }
+        const auto run = [&](int step) {
+            if (!computes) { return; }
+            const auto& a_rows = ws[step & 1];
+            const auto& b_rows = xs[step & 1];
+            float part[2][4][4];
+#    pragma unroll
+            for (int i = 0; i < 32; ++i) { part[i / 16][i / 4 % 4][i % 4] = 0.f; }
+#    pragma unroll
+            for (int k = 0; k < kCols; k += 16) {
+                unsigned a[2][4], b[4][2];
+#    pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    ops::ldmatrix_x4(
+                        a[m][0], a[m][1], a[m][2], a[m][3],
+                        ops::smem_addr(
+                            &a_rows[32 * wm + 16 * m + (lane & 15)][k + 8 * (lane >> 4)]));
+                    ops::ldmatrix_x4(
+                        b[2 * m][0], b[2 * m][1], b[2 * m + 1][0], b[2 * m + 1][1],
+                        ops::smem_addr(&b_rows[32 * wn + 16 * m + (lane & 7) + 8 * (lane >> 4)]
+                                              [k + 8 * ((lane >> 3) & 1)]));
+                }
+#    pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    auto& c       = part[i / 4][i % 4];
+                    const auto& u = a[i / 4];
+                    ops::mma_f16(c[0], c[1], c[2], c[3], u[0], u[1], u[2], u[3], b[i % 4][0],
+                                 b[i % 4][1]);
+                }
+            }
+#    pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float scale = scales[step & 1][32 * wm + 16 * (i / 2) + 8 * (i % 2) + gid];
+#    pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float& sum = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
+                    sum        = fmaf(part[i / 2][j / 2][2 * (i % 2) + j % 2], scale, sum);
+                }
+            }
+        };
+        const auto advance = [&](Step& next, int step) {
+            __syncthreads(); // this step's rows and pairs are in place, the last step's read
+            stash(next, step + 1);
+            fetch(next, step + 3);
+            run(step);
+        };
+        Step even{}, odd{};
+        __syncthreads(); // the previous pairs' last reads are done
+        fetch(even, 0);
+        fetch(odd, 1);
+        stash(even, 0);
+        fetch(even, 2);
+        for (int step = 0; step < kSteps; step += 2) {
+            advance(odd, step);
+            advance(even, step + 1);
+        }
+        if (!computes) { continue; }
+#    pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = 32 * wn + 8 * (j / 2) + 2 * tig + j % 2;
+            if (p >= n) { continue; }
+            const int r = sorted[g + p], f = factors[Up ? r / routes : r];
+            B* out      = y + std::int64_t(r) * N + row0 + 32 * wm + gid;
+#    pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float sum = ldexpf(acc[i / 2][j / 2][2 * (i % 2) + j % 2], -f);
                 out[16 * (i / 2) + 8 * (i % 2)] =
                     __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
             }
@@ -616,12 +813,21 @@ bool simt_tier() {
     return tier != ops::DeviceTier::Ampere && tier != ops::DeviceTier::Blackwell;
 }
 
+bool turing_tier() { return ops::current_device_tier() == ops::DeviceTier::Turing; }
+
+// Turing's part of the workspace after the routing: the factors of the tokens' input rows, then
+// those of the pairs' up products.
+std::size_t turing_bytes(int n, int pairs) {
+    return round256(std::size_t(n + pairs) * sizeof(int));
+}
+
 template <class G>
 std::size_t expert_workspace_bytes(int n, int routes) {
     const int pairs = n * routes;
     const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
     return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
-           std::max(ops::current_device_volta() ? volta_bytes<G>(pairs) : 0, round256(simt));
+           std::max({ops::current_device_volta() ? volta_bytes<G>(pairs) : 0,
+                     turing_tier() ? turing_bytes(n, pairs) : 0, round256(simt)});
 }
 
 template <class G>
@@ -637,6 +843,23 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
         volta_experts<G>(table, count, r, slots, input, intermediate, products, space, pairs, routes,
                          stream);
+        return;
+    }
+    if (turing_tier()) {
+        auto* factors = reinterpret_cast<int*>(
+            static_cast<std::byte*>(workspace) +
+            round256(ops::gguf::moe_routing_bytes(experts, pairs)));
+        factor_rows_kernel<latent><<<n, 256, 0, stream>>>(input, factors);
+        turing_grouped_kernel<latent, width, true>
+            <<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(
+                l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, factors,
+                intermediate, routes);
+        factor_rows_kernel<width><<<pairs, 256, 0, stream>>>(intermediate, factors + n);
+        turing_grouped_kernel<width, latent, false>
+            <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
+                l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate,
+                factors + n, products, routes);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (!simt_tier()) {
