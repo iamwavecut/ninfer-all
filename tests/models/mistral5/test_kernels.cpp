@@ -263,9 +263,12 @@ void recurrent(const std::vector<int>& chunks) {
                 z[j]       = rounded(dot / std::sqrt(double(key))) * g * sigmoid(g);
             }
             double rms = std::sqrt(std::inner_product(z, z + value, z, 0.) / value + 1e-5);
+            // The kernel rounds dot / sqrt(key) to BF16 from FP32 sums, which near a rounding
+            // boundary may take the neighbor of the oracle's rounding (2^-7 relative at most), and
+            // rounds its output to BF16 (2^-8 more).
             for (int j = 0; j < value; ++j) {
                 close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), .002,
-                      "GDP gate", .005);
+                      "GDP gate", 0x1p-7 + 0x1p-8);
             }
         }
         if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
