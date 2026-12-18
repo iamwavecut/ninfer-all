@@ -199,8 +199,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         step > run.prefill_chunk ? " layer by layer in spans of " + std::to_string(step) : "";
     publish_diagnostic(
         options.diagnostic_observer, DiagnosticLevel::Info,
-        "Mistral 5 Nano, %u sequences, %u prompt rows%s, %.0f MiB state, %.0f MiB expert cache",
+        "Mistral 5 Nano, %u sequences, %u prompt rows%s, %.0f MiB state%s, %.0f MiB expert cache",
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
+        memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
     if (memory.vision_window_bytes) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
