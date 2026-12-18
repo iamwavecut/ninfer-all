@@ -119,7 +119,7 @@ API key blank.
 | `setup-chat.ps1` | picks a model for the GPU, downloads it, adds a Start menu shortcut and opens its chat |
 | `chat.bat` | `run.bat` that also opens the chat page in the browser |
 | `chat-models.txt` | what `setup-chat.ps1` offers for each GPU memory size |
-| `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter at a pinned revision, with its size, SHA-256 and launch configuration |
+| `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter with its repository and revision (`main` for WaveCut repositories), size, SHA-256 and launch configuration |
 | `configs\*.ini` | [launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files) of the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html): `ninfer-serve.exe --config configs\<file>.ini` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
