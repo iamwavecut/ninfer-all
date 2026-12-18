@@ -185,14 +185,37 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
     int t = first + blockIdx.y, end = *position + t + 1;
     if (end <= index_top) { return; }
     int lane = threadIdx.x & 31;
+    float q[4][4], w[4]; // lane's dims lane + 32 i of the four heads' queries
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        w[h] = get(a.idx_weight, 4 * t + h);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (4 * t + h) * 128 + 32 * i + lane); }
+    }
     for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
+        float k[4];
+        if constexpr (Fp8) {
+            const auto* r = static_cast<const unsigned char*>(cache) + std::int64_t(pos) * fp8_row;
+            const unsigned e = r[644];
+            const float s    = fp8_scale(e);
+            if (fp8_plain(e)) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { k[i] = fp8_code(r[512 + 32 * i + lane]) * s; }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { k[i] = fp8_times(r[512 + 32 * i + lane], s); }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { k[i] = cached<false>(cache, pos, 512 + 32 * i + lane); }
+        }
         float score = 0;
+#pragma unroll
         for (int h = 0; h < 4; ++h) {
             float dot = 0;
-            for (int j = lane; j < 128; j += 32) {
-                dot += get(a.idx_q, (4 * t + h) * 128 + j) * cached<Fp8>(cache, pos, 512 + j);
-            }
-            score += fmaxf(0.f, warp_sum(dot)) * get(a.idx_weight, 4 * t + h);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { dot += q[h][i] * k[i]; }
+            score += fmaxf(0.f, warp_sum(dot)) * w[h];
         }
         if (!lane) { a.scores[std::int64_t(blockIdx.y) * stride + pos] = sortable(score); }
     }
@@ -676,6 +699,11 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
     if (pieces > 1) { merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces); }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream) {
+    merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::models::mistral5::kernels

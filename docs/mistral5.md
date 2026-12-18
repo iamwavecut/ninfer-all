@@ -112,12 +112,12 @@ limit.
 | | | 64,000 | 22.0 s | 2,910 | 59.8 | 62.3 |
 | | Disk | 4,096 | 3.0 s | 1,400 | 35.0 | — |
 | | | 64,000 | 22.3 s | 2,870 | 38.9 | — |
-| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.8 s | 1,460 | 48.0 | — |
-| | | 64,000 | 44.7 s | 1,430 | 46.7 | — |
-| | Disk | 4,096 | 2.7 s | 1,500 | 41.2 | — |
-| | | 64,000 | 44.5 s | 1,440 | 40.7 | — |
-| Quadro RTX 6000, 250 W | RAM | 4,096 | 5.9 s | 697 | 34.2 | 32.0 |
-| | | 64,000 | 129.4 s | 495 | 31.2 | 31.6 |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.8 s | 1,480 | 51.4 | — |
+| | | 64,000 | 40.9 s | 1,560 | 49.8 | — |
+| | Disk | 4,096 | 2.6 s | 1,550 | 44.0 | — |
+| | | 64,000 | 40.9 s | 1,570 | 42.0 | — |
+| Quadro RTX 6000, 250 W | RAM | 4,096 | 5.6 s | 729 | 35.0 | 31.0 |
+| | | 64,000 | 114.6 s | 559 | 33.2 | 31.6 |
 | | Disk | 4,096 | 7.3 s | 559 | 25.7 | — |
 | | | 64,000 | 163.9 s | 390 | 24.6 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 41.6 s | 99 | 15.0 | — |
@@ -125,7 +125,10 @@ limit.
 | | Disk | 4,096 | 41.5 s | 99 | 15.2 | — |
 | | | 64,000 | 1,028 s | 62 | 12.7 | — |
 
-The V100 and P40 rows are from the file with BF16 matrices. The time to
+The V100 and P40 rows are from the file with BF16 matrices. The P40 rows, the Quadro RTX 6000's
+disk rows and its 64,000-token rate with drafts are from BF16 cache rows, measured before E4M3 rows
+became the default; E4M3 rows now run as fast on these cards (1,480 against 1,490 tok/s for 4,096
+tokens on the V100, 559 against 496 tok/s for 64,000 on the Quadro RTX 6000). The time to
 the first token and the prompt rate are from the request without drafts. With RAM experts they
 depend on the bus, with disk experts on the drive and the system's page cache. In the disk rows the
 page cache already held the file; a file that has to come from the drive reads at the drive's
@@ -173,7 +176,10 @@ heads and one shared key/value head. It reads all keys through position 2048, th
 a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
 in groups of 128. The eight attention layers store the E4M3 codes of a position's keys, values and
 index keys with one power of two a 128, 656 bytes: the rounded values without loss, in about half
-the bytes of BF16. The attention widens them to BF16 as it loads them. The MTP block's cache holds
+the bytes of BF16. The attention widens them to BF16 as it loads them. Cards before Ampere, which
+attend without tensor cores, widen the codes with integer operations, each row once for two heads,
+and a call of up to four tokens divides a token's 2048 positions into 16 parts that run at the same
+time. The MTP block's cache holds
 BF16 values. These rows are `--kv-dtype fp8`, the default; `bf16` stores the same values in BF16
 rows of 1,280 bytes, and the two give the same answers. With RAM experts on the RTX 4090 and a
 context of 1,048,576 positions, the smaller rows leave the expert cache 6.26 GiB against 1.66: the

@@ -557,7 +557,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
     v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
     keys.upload();
     v.upload();
-    for (int i = 0; i < 4; ++i) { iw[4 + i] = B(0.f); }
+    for (int i = 0; n > 1 && i < 4; ++i) { iw[4 + i] = B(0.f); }
     iw.upload();
     // The values each position holds: earlier positions random, rounded as their layer stores them.
     std::vector<float> cached(std::size_t(end) * C);
@@ -804,6 +804,9 @@ int main() {
         }
         const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
         for (const auto [fp8, round_kv] : rows) {
+            attention(100, 2, fp8, round_kv); // pieces past the positions stay empty
+            attention(index_top + 500, 1, fp8, round_kv);
+            attention(30000, 3, fp8, round_kv);
             attention(index_top - 1, 5, fp8, round_kv);
             attention(index_top - 20, 41, fp8, round_kv);
             attention(6000, 17, fp8, round_kv);
