@@ -150,42 +150,43 @@ __global__ void activate_kernel(B* x, int count) {
 
 // Bias changes only the ranking. Break ties in favor of the smaller expert ID.
 __global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights,
-                             ExpertRouteBias held) {
+                             ExpertRouteBias held, int routes) {
     int t = blockIdx.x, i = threadIdx.x;
     float p    = sigmoid(logits[t * experts + i]);
     float rank = p + bias[i] + expert_route_bonus(held, i);
     __shared__ int best[16];
-    __shared__ float prob[selected];
-    for (int k = 0; k < selected; ++k) {
+    __shared__ float prob[most_selected];
+    for (int k = 0; k < routes; ++k) {
         float top    = reduce<true>(rank);
         unsigned tie = __ballot_sync(0xffffffff, rank == top);
         if (!(i & 31)) { best[i / 32] = tie ? i + __ffs(tie) - 1 : experts; }
         __syncthreads();
         int id = i < 16 ? best[i] : experts;
         for (int d = 8; d; d >>= 1) { id = min(id, __shfl_xor_sync(0xffffffff, id, d)); }
-        if (i == 0) { ids[t * selected + k] = id; }
+        if (i == 0) { ids[t * routes + k] = id; }
         __syncthreads();
-        if (i == ids[t * selected + k]) {
+        if (i == ids[t * routes + k]) {
             prob[k] = p;
             rank    = -FLT_MAX;
         }
     }
     __syncthreads();
-    if (i < selected) {
+    if (i < routes) {
         float sum = 0;
-        for (float v : prob) { sum += v; }
-        weights[t * selected + i] = prob[i] * (3.16f / fmaxf(sum, FLT_MIN));
+        for (int k = 0; k < routes; ++k) { sum += prob[k]; }
+        weights[t * routes + i] = prob[i] * (3.16f / fmaxf(sum, FLT_MIN));
     }
 }
 
-__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y) {
+__global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y,
+                               int routes) {
     int t = blockIdx.x;
     float vals[3], sq = 0.f;
     for (int j = 0; j < 3; ++j) {
         int i   = j * 256 + threadIdx.x;
         float z = 0;
-        for (int k = 0; k < selected; ++k) {
-            int pair = t * selected + k;
+        for (int k = 0; k < routes; ++k) {
+            int pair = t * routes + k;
             z += weights[pair] * get(products, pair * latent + i);
         }
         vals[j] = z;
@@ -709,33 +710,35 @@ void activate(B* x, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream,
-           const ExpertRouteBias& held) {
+void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
+           cudaStream_t stream, const ExpertRouteBias& held) {
     route_kernel<<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids, weights,
-                                            held);
+                                            held, routes);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream) {
-    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, stream);
-    combine(l, products, weights, result, n, stream);
+         int routes, cudaStream_t stream) {
+    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, routes,
+                    stream);
+    combine(l, products, weights, result, n, routes, stream);
 }
 
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream) {
-    if (n * selected >= grouped_pairs) {
-        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, stream);
+                     int routes, cudaStream_t stream) {
+    if (n * routes >= grouped_pairs) {
+        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, routes,
+                        stream);
     } else {
-        narrow_experts(l, table, count, ids, input, intermediate, products, n, stream);
+        narrow_experts(l, table, count, ids, input, intermediate, products, n, routes, stream);
     }
 }
 
 void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
-             cudaStream_t stream) {
-    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result);
+             int routes, cudaStream_t stream) {
+    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result, routes);
     CUDA_CHECK(cudaGetLastError());
 }
 

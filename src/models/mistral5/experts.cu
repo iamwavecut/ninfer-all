@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                    const int* __restrict__ sorted, const int* __restrict__ active,
                    const int* __restrict__ active_count, const B* __restrict__ x,
-                   B* __restrict__ y) {
+                   B* __restrict__ y, int routes) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     static_assert(N % kRows == 0 && K % kCols == 0 && K / kCols % 2 == 0);
     if (int(blockIdx.y) >= *active_count) { return; }
@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 #    pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int p = 64 * i + own;
-            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / selected : sorted[g + p]) * K +
+            from[i] = p < n ? x + std::int64_t(Up ? sorted[g + p] / routes : sorted[g + p]) * K +
                                   8 * quarter
                             : nullptr;
         }
@@ -225,7 +225,7 @@ __global__ void __launch_bounds__(128)
     grouped_simt_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                         const int* __restrict__ sorted, const int2* __restrict__ groups,
                         const int* __restrict__ group_count, const B* __restrict__ x,
-                        B* __restrict__ y) {
+                        B* __restrict__ y, int routes) {
     if (int(blockIdx.y) >= *group_count) { return; }
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock;
     // Five words hold a block from any of its four alignments; the last block of a row ends its
@@ -243,7 +243,7 @@ __global__ void __launch_bounds__(128)
     const uint2* from = nullptr;
     if (own < n) {
         const int at = sorted[g + own];
-        from = reinterpret_cast<const uint2*>(x + std::int64_t(Up ? at / selected : at) * K) + quad;
+        from = reinterpret_cast<const uint2*>(x + std::int64_t(Up ? at / routes : at) * K) + quad;
     }
     unsigned words[2][5];
     const auto load = [&](int s) {
@@ -329,7 +329,7 @@ __global__ void __launch_bounds__(128)
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
-                  const B* __restrict__ x, B* __restrict__ y) {
+                  const B* __restrict__ x, B* __restrict__ y, int routes) {
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0);
     __shared__ __align__(16) float xs[K];
@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(128)
     if (e < 0) { return; }
     const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
     const auto* from =
-        reinterpret_cast<const uint2*>(x + std::int64_t(Up ? pair / selected : pair) * K);
+        reinterpret_cast<const uint2*>(x + std::int64_t(Up ? pair / routes : pair) * K);
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += row * kStride;
@@ -439,11 +439,11 @@ std::size_t volta_bytes(int pairs) {
 // block.
 void volta_experts(const void* const* table, int count, const ops::gguf::MoeRouting& r, int slots,
                    const B* input, B* intermediate, B* products, std::byte* space, int pairs,
-                   cudaStream_t stream) {
+                   int routes, cudaStream_t stream) {
     const auto product = [&]<bool Up>(const void* const* experts, int rows, int k, const B* x,
                                       B* out) {
         const auto plan = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, k, false);
-        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? selected : 1, space,
+        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? routes : 1, space,
                                                   stream);
         auto* sums = reinterpret_cast<float*>(
             space + round256(ops::gguf::moe_matrix_activation_bytes(k, pairs)));
@@ -466,15 +466,15 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
 } // namespace
 
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
-               int n, cudaStream_t stream) {
-    take_kernel<<<n * selected, latent / 8, 0, stream>>>(
+               int n, int routes, cudaStream_t stream) {
+    take_kernel<<<n * routes, latent / 8, 0, stream>>>(
         static_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), cached, missing, cpu);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
-                 cudaStream_t stream) {
-    gather_kernel<<<n * selected, latent / 8, 0, stream>>>(
+                 int routes, cudaStream_t stream) {
+    gather_kernel<<<n * routes, latent / 8, 0, stream>>>(
         reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), ids, first, last);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -494,11 +494,12 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
 }
 
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream) {
-    narrow_kernel<latent, width, true>
-        <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, count, ids, input, intermediate);
-    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-        l.w2, table, count, ids, intermediate, products);
+                    const B* input, B* intermediate, B* products, int n, int routes,
+                    cudaStream_t stream) {
+    narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
+        l.w1, table, count, ids, input, intermediate, routes);
+    narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
+        l.w2, table, count, ids, intermediate, products, routes);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -510,8 +511,8 @@ bool simt_tier() {
     return tier != ops::DeviceTier::Ampere && tier != ops::DeviceTier::Blackwell;
 }
 
-std::size_t expert_workspace_bytes(int n) {
-    const int pairs = n * selected;
+std::size_t expert_workspace_bytes(int n, int routes) {
+    const int pairs = n * routes;
     const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
     return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
            std::max(ops::current_device_volta() ? volta_bytes(pairs) : 0, round256(simt));
@@ -519,22 +520,25 @@ std::size_t expert_workspace_bytes(int n) {
 
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream) {
-    const int pairs = n * selected;
+                     int routes, cudaStream_t stream) {
+    const int pairs = n * routes;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
     const int slots = std::min(pairs, count);
     if (table && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
-        volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, stream);
+        volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, routes,
+                      stream);
         return;
     }
     if (!simt_tier()) {
         grouped_kernel<latent, width, true><<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(
-            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
+            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate,
+            routes);
         grouped_kernel<width, latent, false>
             <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
-                l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
+                l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products,
+                routes);
     } else {
         const int most = simt_groups(pairs);
         auto* groups   = reinterpret_cast<int2*>(static_cast<std::byte*>(workspace) +
@@ -542,9 +546,9 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
         auto* found    = reinterpret_cast<int*>(groups + most);
         simt_groups_kernel<<<1, 1024, 0, stream>>>(r.bounds, count, groups, found);
         grouped_simt_kernel<latent, width, true><<<dim3(width / kSimtRows, most), 128, 0, stream>>>(
-            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate);
+            l.w1, table, count, r.bounds, r.sorted, groups, found, input, intermediate, routes);
         grouped_simt_kernel<width, latent, false><<<dim3(latent / kSimtRows, most), 128, 0, stream>>>(
-            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products);
+            l.w2, table, count, r.bounds, r.sorted, groups, found, intermediate, products, routes);
     }
     CUDA_CHECK(cudaGetLastError());
 }

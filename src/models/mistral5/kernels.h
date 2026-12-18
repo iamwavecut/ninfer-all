@@ -54,40 +54,43 @@ bool fp16_products();
 void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
-// The ten experts of each token by score and bias, weighted by their scores; `held` adds its bias
-// to the score of each expert the device holds (expert_route_bias.h) before the ranking.
-void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream,
-           const ExpertRouteBias& held = {});
+// The `routes` experts of each token (`selected` as trained, up to most_selected with
+// --experts-per-token) by score and bias, weighted by their scores over the chosen ones; `held`
+// adds its bias to the score of each expert the device holds (expert_route_bias.h) before the
+// ranking. A call's pairs are token-major: pair p is token p / routes's.
+void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
+           cudaStream_t stream, const ExpertRouteBias& held = {});
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream);
-std::size_t expert_workspace_bytes(int n);
+         int routes, cudaStream_t stream);
+std::size_t expert_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
 // IDs number. A pair whose ID is -1 leaves its product row alone.
 // The products of a call of fewer than grouped_pairs pairs.
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream);
+                    const B* input, B* intermediate, B* products, int n, int routes,
+                    cudaStream_t stream);
 // The products of a call, narrow or grouped by its pairs.
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     int routes, cudaStream_t stream);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
-                 cudaStream_t stream);
+                 int routes, cudaStream_t stream);
 // ids[i] = map[ids[i]] for the `count` IDs: a hot placement's numbering of a call's routes.
 void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
 // The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says
 // that there are any (ExpertDelivery::Call).
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
-               int n, cudaStream_t stream);
+               int n, int routes, cudaStream_t stream);
 // The weighted and normalized latent sum of each token's products.
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
-             cudaStream_t stream);
+             int routes, cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     int routes, cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;

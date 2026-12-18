@@ -306,6 +306,8 @@ The routed branch reads the pre-mixer residual, so neither it nor the mixer read
 result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,
 adds the learned bias for selection, and normalizes the original ten scores to sum to 3.16.
+`--experts-per-token N` (1 to 16, lossy, [experimental routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing)) takes `N` experts a token
+instead, in the MTP block too, and normalizes their `N` scores to sum to 3.16.
 Experts operate at width 768 with a 4096-wide squared ReLU, (16 tanh(x / 16))² of the positive
 BF16 product x. As in Mistral's implementation, the routed experts round the clamp
 16 tanh(x / 16) to BF16 before they square it. The shared MLP reads the post-mixer residual. The
