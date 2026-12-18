@@ -7,8 +7,8 @@
 // same bit for bit with every place of the experts, an automatic cache and none
 // (--expert-cache-mib 0, which keeps the two whole-layer banks only); experts off the device
 // deliver bytes, and a request group decodes several rows a round.
-// Drafting: MTP rounds run, and Gumbel sampling (--gumbel-sampling) with MTP gives the same tokens
-// for the same seed.
+// Drafting: MTP rounds run, automatic drafting chooses MTP with a context lookup beside it, and
+// Gumbel sampling (--gumbel-sampling) with MTP gives the same tokens for the same seed.
 // Thinking budget: a reached budget closes the reasoning the model opened with the guidance and
 // [/THINK], and the model answers after it.
 // Vision: an image prompt gets a reply (reasoning or an answer), with the same greedy tokens with the
@@ -216,6 +216,27 @@ void check_drafting(const char* artifact, ExpertResidency place) {
                   << std::endl;
         expect(result.speculative.enabled && result.speculative.rounds > 0,
                "greedy MTP runs drafted rounds");
+    }
+    {
+        EngineOptions automatic         = base(artifact, place, 1);
+        automatic.speculative.automatic = true;
+        Engine engine(automatic);
+        const SpeculativeOptions& chosen = engine.options().speculative;
+        expect(chosen.backend == SpeculativeBackend::Mtp &&
+                   chosen.draft_tokens == SpeculativeOptions::kAutomaticNanoDraftTokens &&
+                   chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
+               "automatic drafting chooses MTP with a context lookup beside it");
+        const auto result = engine.generate(engine.prepare(prompt), greedy(96, false));
+        std::cout << nlohmann::json{{"kind", "automatic"},
+                                    {"lookup_ngram", chosen.lookup_ngram},
+                                    {"rounds", result.speculative.rounds},
+                                    {"drafted", result.speculative.drafted_tokens},
+                                    {"accepted", result.speculative.accepted_tokens},
+                                    {"same_as_plain", result.generated_token_ids == plain}}
+                         .dump()
+                  << std::endl;
+        expect(result.speculative.enabled && result.speculative.rounds > 0,
+               "automatic drafting runs drafted rounds");
     }
     options.gumbel_sampling = true;
     Engine engine(options);

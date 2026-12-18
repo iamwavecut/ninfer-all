@@ -107,25 +107,32 @@ Causal scoring accepts text.
 Without `--spec`, one request at a time with its experts on the GPU, in RAM on Volta and newer
 cards, or on disk on those with at least 30 GiB of memory, drafts two tokens a round with the MTP
 block. With RAM or disk experts a round ends at the first draft at or below 0.5
-(`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Disk experts on cards
-with less memory, RAM experts on Pascal and several requests run without drafts: a verification
-needs more experts than a step, and a smaller GPU cache misses more of them. After 4,096 tokens, with
-the file in the page cache and 256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an
-RTX 5090 and 55.6 instead of 49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their
-caches, but 42.1 instead of 44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding hidden state,
-has its own sparse attention cache, and shares the target embedding. It drafts through a Q4_0 copy
-of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head` takes the
-BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N` takes one
-to three drafts; [two were fastest](#measurements). With `--adaptive-mtp` each round drafts one
-to `--draft-tokens`, the width with the most committed tokens a second by the drafts' measured
-survival and the measured round times ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)),
+(`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Beside the drafts a
+round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which proposes where the reply
+repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens of code, prose,
+arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0 tok/s with it and
+234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1, 240.2 and 217.7
+against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and 220.0 against
+209.4, 199.4, 238.2 and 221.0 with disk experts. Disk experts on cards with less memory, RAM experts
+on Pascal and several requests run without drafts: a verification needs more experts than a step,
+and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
+256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of
+49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their caches, but 42.1 instead of
+44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding
+hidden state, has its own sparse attention cache, and shares the target embedding. It drafts through
+a Q4_0 copy of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head`
+takes the BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N`
+takes one to three drafts; [two were fastest](#measurements). With `--adaptive-mtp` each round
+drafts one to `--draft-tokens`, the width with the most committed tokens a second by the drafts'
+measured survival and the measured round times
+([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)),
 and verifies every draft the floor keeps. It is not faster than the default: on an RTX A6000 with
 host experts, 512 greedy tokens of code, prose, arithmetic and a file edit decoded 86.0, 78.2, 103.8
 and 101.4 tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 with three,
-against 86.9, 78.3, 104.0 and 103.6 with the default. The engine
-verifies them with the target's BF16 matrix. A verification keeps the recurrent state after every token, so a
-round that rejects drafts continues from the last accepted one without another pass. For copy proposals set `--lookup-ngram N`. The engine ignores
-`--ngram-draft-tokens` for this drafter.
+against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's
+BF16 matrix. A verification keeps the recurrent state after every token, so a round that rejects
+drafts continues from the last accepted one without another pass. `--lookup-ngram N` sets the
+lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.
 
 ## Measurements
 

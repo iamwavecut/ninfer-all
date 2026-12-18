@@ -131,7 +131,8 @@ struct SpeculativeOptions {
     // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
     // newer and with disk experts on those with at least kAutomaticNanoDiskDraftMemory bytes,
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
-    // (kAutomaticNanoTuringDraftMinP on Turing); others run without drafts. options()
+    // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
+    // tokens beside them unless lookup_ngram is set; others run without drafts. options()
     // report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
