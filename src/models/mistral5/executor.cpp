@@ -776,7 +776,35 @@ struct Executor::Impl {
         CUDA_CHECK(cudaEventRecord(window->copied[s].event, window->copy));
     }
 
+    // The image's embeddings in seq.image: from the cache of encoded images when it holds them,
+    // else encoded, and then kept there.
     void encode_image(Sequence& seq, const qwen3_5::VisionItem& item) {
+        const int n          = item.grid.height * item.grid.width;
+        const auto& payload  = *seq.payloads.at(seq.next_image);
+        const auto& cache    = options.embeddings;
+        const auto key       = cache.key(item, payload, 0, std::uint64_t(n / 4), hidden);
+        const auto elements  = std::size_t(n / 4) * hidden;
+        const bool keyed     = cache.cache && key.elements() == elements;
+        if (keyed) {
+            if (const auto hit = cache.cache->lookup(key); hit && hit.elements == elements) {
+                CUDA_CHECK(cudaMemcpyAsync(seq.image.p, hit.span().data(), hit.span().size_bytes(),
+                                           cudaMemcpyHostToDevice, stream));
+                // The lease keeps the cached rows until the copy has read them.
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                return;
+            }
+        }
+        encode_tower(seq, item);
+        if (keyed) {
+            (void)cache.cache->capture(key, [&](std::span<std::uint16_t> output) {
+                CUDA_CHECK(cudaMemcpyAsync(output.data(), seq.image.p, output.size_bytes(),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+            });
+        }
+    }
+
+    void encode_tower(Sequence& seq, const qwen3_5::VisionItem& item) {
         constexpr int h = 2048;
         int n           = item.grid.height * item.grid.width;
         const auto data = seq.payloads.at(seq.next_image)->span();
@@ -839,6 +867,12 @@ struct Executor::Impl {
         while (seq.next_image < seq.items.size()) {
             const auto& item = seq.items[seq.next_image];
             if (item.token_spans.front().begin >= until) { break; }
+            // An image wholly before the position the sequence resumes at is in its state.
+            if (const auto last = item.token_spans.back();
+                !seq.encoded && last.begin + last.count <= from) {
+                seq.payloads[seq.next_image++].reset();
+                continue;
+            }
             if (!seq.encoded) {
                 // One event pair per sequence. Read it at the prompt fence, or before
                 // another chunk with a new image needs to use the same pair.
