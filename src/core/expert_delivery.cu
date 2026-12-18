@@ -11,6 +11,7 @@
 #include "core/expert_split.h"
 #include "core/file_read_pool.h"
 #include "core/growable_region.h"
+#include "core/host_memory.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
@@ -660,9 +661,8 @@ struct ExpertDelivery::Impl {
         const auto physical = [&](std::uint64_t bytes) {
             return checked_add(bytes, granule - 1) / granule * granule;
         };
-        const auto available = [&] {
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const auto available = [&]() -> std::uint64_t {
+            const std::uint64_t free = device_free();
             return free > options.keep_free_bytes ? free - options.keep_free_bytes : 0;
         };
         // Banks before the cache: every miss lands in one. A second bank is dropped before the
@@ -967,6 +967,17 @@ struct ExpertDelivery::Impl {
         for (std::uint32_t p = 0; p < pools.size(); ++p) {
             tier->set_free(p, std::uint32_t(pools[p].free.size()));
         }
+    }
+
+    // The bound rank's free device memory that the cache may take beside keep_free_bytes: CUDA's
+    // figure, under WDDM no more than the process's budget for the adapter's local memory leaves,
+    // which can be lower. Flash-Next sizes its own cache the same way (ExpertMemoryRoom).
+    [[nodiscard]] std::uint64_t device_free() const {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        return budgeted_free_bytes(free, serialized_copy_queue()
+                                             ? local_video_memory_bytes(rank.props.luid)
+                                             : std::nullopt);
     }
 
     // Whether na slots of pool a give its layers fewer each than nb of pool b give b's (the lower
@@ -2260,8 +2271,7 @@ struct ExpertDelivery::Impl {
     // supplies, to the pools whose layers hold the fewest each (fill_pools).
     std::uint64_t grow() {
         const std::uint64_t before = cache.growable.mapped_bytes();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t free   = device_free();
         const std::uint64_t g    = cache.growable.granule();
         const std::uint64_t room = free > options.keep_free_bytes
                                        ? (free - options.keep_free_bytes) / g * g : 0;
