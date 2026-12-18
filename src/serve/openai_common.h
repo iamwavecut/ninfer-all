@@ -47,6 +47,10 @@ void apply_openai_prompt_cache_policy(GenerationRequest& request, OpenAIPromptCa
 [[nodiscard]] nlohmann::json openai_token_logprobs_json(std::span<const ninfer::TokenLogprob> records,
                                                         int top_logprobs, bool bytes);
 
+// A token's bytes as the text openai_token_logprobs_json() gives it: U+FFFD for a sequence that
+// is not valid UTF-8 on its own.
+[[nodiscard]] std::string openai_token_text(std::string_view bytes);
+
 // What /v1/models advertises about the one resident model.
 struct ModelDescription {
     std::string id;

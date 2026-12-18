@@ -75,6 +75,8 @@ struct GenerationOutcome {
     std::string reasoning;
     // The content tokens' logprob records, when the request asked for them.
     std::vector<ninfer::TokenLogprob> content_logprobs;
+    // The prompt tokens' records, when the request scored its prompt (prompt_logprobs).
+    std::vector<ninfer::TokenLogprob> prompt_logprobs;
     // A branched read's records (GenerationService::submit_branches), one per read.
     std::vector<ninfer::BranchResult> branches;
     std::vector<ninfer::GeneratedToolCall> tool_calls;
@@ -301,6 +303,8 @@ public:
                                                   const ContextCacheHints& context_cache) const;
 
     [[nodiscard]] bool runs_branches() const { return engine_->runs_branches(); }
+    // ninfer::Engine::scores_prompts: whether a request may set prompt_logprobs.
+    [[nodiscard]] bool scores_prompts() const { return engine_->scores_prompts(); }
     // ninfer::Engine::read_endpoints_need_drafting.
     [[nodiscard]] bool read_endpoints_need_drafting() const {
         return engine_->read_endpoints_need_drafting();

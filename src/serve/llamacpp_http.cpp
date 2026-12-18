@@ -320,6 +320,10 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
         lease                            = lease_model(request.model, req, &request.generation);
         request.model                    = lease.model();
+        if (request.generation.prompt_logprobs && !lease.service().scores_prompts()) {
+            bad_request("echo with logprobs scores the prompt, which this model does not support",
+                        "logprobs", "prompt_logprobs_not_supported");
+        }
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;

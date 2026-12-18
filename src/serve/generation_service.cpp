@@ -946,6 +946,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);
     outcome.content_logprobs    = std::move(result.content_logprobs);
+    outcome.prompt_logprobs     = std::move(result.prompt_logprobs);
     outcome.branches            = std::move(result.branches);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());

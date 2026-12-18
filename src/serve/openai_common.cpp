@@ -81,6 +81,8 @@ std::string responses_identifier(std::string_view prefix) {
 
 using Json = nlohmann::json;
 
+std::string openai_token_text(std::string_view bytes) { return lossy_utf8(bytes); }
+
 Json openai_token_logprobs_json(std::span<const ninfer::TokenLogprob> records, int top_logprobs,
                                 bool bytes) {
     const auto entry = [bytes](std::string_view token, float logprob) {
