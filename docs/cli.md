@@ -75,7 +75,8 @@ keeps its own step and one of them moves (a loop that counts, `'time1','time2',.
 beside values that change otherwise is an enumeration and does not fire). `conclude` stops
 instead when the output left cannot hold the control span and one more token (Inkling 2 closes its
 thinking block with the guidance and `<|end_message|>`, Flint its `<think>` block with the guidance
-and `</think>`, Gemma 4 its thought channel with the guidance and `<channel|>`). The run summary
+and `</think>`, Gemma 4 its thought channel with the guidance and `<channel|>`, Mistral 5 Nano its `[THINK]` block
+with the guidance and `[/THINK]`). The run summary
 prints `reasoning loop`
 when the guard fires. The option cannot be combined with `--no-thinking`. The check and its
 limits are described in [serving](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions), under `--reasoning-loop`.

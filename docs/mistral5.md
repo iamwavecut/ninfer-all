@@ -41,7 +41,10 @@ copy, bit for bit as the GPU would. Each sequence's attention and indexer rows t
 memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
 experts to make room for them and takes the room back when a sequence ends; the start log reports
 the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every sequence's whole
-context instead. The cache starts with the experts that a recorded
+context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
+(256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
+families with an executor of their own do, and with growing rows another 256 MiB for their next
+pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
 `--expert-route-bias B` (lossy, one GPU) adds `B` to the sigmoid score of each expert the GPU holds
@@ -403,7 +406,29 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   tokens copied 21,496 and 19,281 MiB of experts against 57,620 and 34,555 MiB chunk by chunk (disk
   experts: 23,036 and 19,411 against 62,124 and 34,785). Beside the automatic cache of a 48 GB card,
   which holds most experts, the 1,029-token span copied 3,053 against 3,589 MiB, more than the three
-  quarters the test allows, so on such a card the test needs a fixed cache.
+  quarters the test allows, so on such a card the test needs a fixed cache. On an RTX PRO 6000
+  Blackwell Server (96 GB, stock 600 W) with a 4 GiB cache the spans copied 21,726 and 19,252 MiB
+  against 57,594 and 34,530 MiB (disk experts: 23,141 and 19,784 against 63,102 and 34,731); with
+  60,000 MiB held before the load (`NINFER_SPAN_HOLD_MIB=60000`) the automatic cache lacked
+  experts, and the spans copied 7,956 and 5,288 against 13,671 and 7,643 MiB.
+- **Branches.** `ninfer_mistral5_branches_real_test` (`NINFER_MISTRAL5_EXPERTS=device`, `host` or
+  `disk`) reads several continuations of one state in one pass. On the RTX PRO 6000 with device and
+  with host experts each branch equals a pass of the same shape bit for bit: alone against its plain
+  chunk, beside any tokens of another branch, and after a prompt's last chunk, which leaves the
+  sequence the chunk's state. A prompt on the second sequence equals the first, and a decode step
+  of both gives both the same row.
+- **Engine.** `ninfer_mistral5_engine_real_test` (`NINFER_MISTRAL5_PLACEMENTS`,
+  `NINFER_MISTRAL5_IMAGE`) on the RTX PRO 6000: greedy tokens of a 2,600-token prompt and of four
+  short prompts are the same with device, host and disk experts, each with the automatic cache and
+  with none (`--expert-cache-mib 0`), and the four requests decode 75 rows in 30 rounds. With host
+  experts the automatic cache (45,710 MiB) served 768,053 of 769,720 routes and moved 47.9 GB;
+  without a cache 16,859 routes hit the banks and 65.8 GB moved (disk experts: 17,138 and 72.8 GB).
+  MTP accepted 49 of 79 drafts in 40 rounds with the plain tokens, and Gumbel sampling with MTP gave
+  the same 96 tokens for its seed. A thinking budget of 24 tokens closed the reasoning with the
+  guidance and `[/THINK]`, and the model answered after it. An image prompt gave the same 48 greedy
+  tokens with the tower resident and streamed from pinned memory (3,120 MiB through a 208 MiB
+  window), again from the prepared-image cache; Nano spent all 48 on reasoning that describes the
+  image.
 - **Engine routes.** `ninfer_engine_logprobs_real_test` (`NINFER_LOGPROBS_EXPERTS=host`) and
   `ninfer_engine_session_digest_real_test` (`NINFER_DIGEST_EXPERTS=host`) pass without drafts and
   with MTP: 201 tokens with 50 log probability records, and every session digest equal to its
