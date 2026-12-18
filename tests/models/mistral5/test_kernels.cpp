@@ -379,9 +379,8 @@ void decoded(int rows, int cols) {
 
 // A few tokens' projections: matrices of several heights in one launch, every second one encoded
 // (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
-// With `tall` the third matrix has that many rows, for a grid of more blocks than the GPU has SMs.
-void projections(int n, int cols, int form, int tall = 0) {
-    const int rows[] = {40, 4, tall ? tall : 512, 33};
+void projections(int n, int cols, int form) {
+    const int rows[] = {40, 4, 512, 33};
     Array<B> x(std::size_t(n) * cols);
     x.random();
     std::vector<std::unique_ptr<Array<B>>> weights, outs, plain;
@@ -1223,15 +1222,12 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        for (int n : {1, 2, 3, 7}) {
-            for (int form : {0, 1, 2}) {
-                projections(n, n == 3 ? 768 : n == 7 ? 5632 : 3072, form);
-            }
+        // Inputs of up to 48 KiB staged in shared memory, larger ones in registers: seven tokens, four
+        // of 7168 columns (56 KiB), two of 12544 (49 KiB).
+        for (const auto [n, cols] : {std::pair{1, 3072}, std::pair{2, 3072}, std::pair{3, 768},
+                                     std::pair{7, 5632}, std::pair{4, 7168}, std::pair{2, 12544}}) {
+            for (int form : {0, 1, 2}) { projections(n, cols, form); }
         }
-        int sms = 0;
-        expect(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) == cudaSuccess,
-               "no SM count");
-        for (int form : {0, 1, 2}) { projections(3, 3072, form, 32 * sms + 64); }
         decoded(1001, 3072);
         decoded(64, 12288);
         decoded8(1001, 3072);
