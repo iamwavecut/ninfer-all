@@ -32,4 +32,4 @@ include(dspine/sources.cmake)
 include(dflash2/sources.cmake)
 include(dflash/sources.cmake)
 ninfer_cuda_fp8_units(ninfer_model_runtime
-  "/(deepseek_v41|flint|gemma4|hy4_flash|inkling2)/(kernels|kv_kernels|kv_planes)\\.cu$")
+  "/((deepseek_v41|flint|gemma4|hy4_flash|inkling2)/(kernels|kv_kernels|kv_planes)|mistral5/(attention|kernels))\\.cu$")

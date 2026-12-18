@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/mistral5/kv_rows.h"
 #include "models/mistral5/weights.h"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -14,12 +15,12 @@ using B                           = __nv_bfloat16;
 inline constexpr int history      = 3 * (3072 + 9216 + 4608);
 inline constexpr int state_values = heads * key * value;
 inline constexpr int cache_width  = 256 + 256 + 128;
-// The bytes a position takes in a layer's cache. A target layer rounds its keys, values and index
-// keys to E4M3 over one power of two a 128 and stores them so (fp8_kv): the codes of the keys
-// (bytes 0-255), the values (256-511) and the index keys (512-639), then each 128's power of two as
-// the exponent byte of an FP32 (640-644; 0 when the 128 are zero), padded to 16 bytes. The MTP
-// layer, whose keys and values are not rounded, keeps cache_width BF16 values.
-inline constexpr int fp8_row = 656, bf16_row = cache_width * 2;
+// The bytes a position takes in a layer's cache (kv_rows.h). A target layer rounds its keys, values
+// and index keys to E4M3 over one power of two a 128; its exact rows store them so: the codes of
+// the keys (bytes 0-255), the values (256-511) and the index keys (512-639), then each 128's power
+// of two as the exponent byte of an FP32 (640-644; 0 when the 128 are zero), padded to 16 bytes.
+// The MTP layer, whose keys and values are not rounded, keeps cache_width BF16 values.
+inline constexpr int fp8_row = row_layout(KvForm::Exact).bytes, bf16_row = cache_width * 2;
 // Calls of this many pairs or more group them by expert, of this many tokens or more run the
 // recurrent mixer in spans.
 inline constexpr int grouped_pairs = 160, span_tokens = 96;
@@ -96,7 +97,7 @@ struct Attention {
     B *q, *k, *v, *idx_q, *idx_k, *idx_weight, *out;
     unsigned* scores;
     int* top;
-    bool fp8_kv   = true; // the cache's rows are fp8_row bytes, else bf16_row
+    KvForm form   = KvForm::Exact; // the cache's rows
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
 };
 

@@ -50,14 +50,16 @@ __device__ __forceinline__ float fp8_times(unsigned code, float scale) {
 }
 
 // Whether a code times the power of two of exponent byte `e` is a BF16 value as it stands, with
-// nothing for fp8_times' rounding to do: the codes are multiples of 2^-9 with four significant bits,
-// so a power of 2^-124 or more (e >= 3) keeps the product on BF16's grid, and e == 0 is a zero 128.
+// nothing for fp8_times' rounding to do: the codes are multiples of 2^-9 with four significant
+// bits, so a power of 2^-124 or more (e >= 3) keeps the product on BF16's grid, and e == 0 is a
+// zero 128.
 __device__ __forceinline__ bool fp8_plain(unsigned e) { return e == 0 || (e >= 3 && e < 135); }
 // For such an exponent byte: its power of two times 2^120, which turns fp8_bits into the value with
 // one exact multiplication (below 2^135 no product reaches infinity).
 __device__ __forceinline__ float fp8_scale120(unsigned e) {
     return e ? __uint_as_float((e + 120) << 23) : 0.f;
 }
+// Value i of an exact row (kv_rows.h).
 __device__ __forceinline__ float fp8_value(const unsigned char* row, int i) {
     return fp8_times(row[i], fp8_scale(row[640 + i / 128]));
 }
