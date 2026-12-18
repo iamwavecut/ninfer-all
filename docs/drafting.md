@@ -69,8 +69,8 @@ and DSpine, whose drafters predict the official token ids, and drafts with MTP o
 published converted as
 [Qwen3.8-27B-DSpine-b16-NInfer-all](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all),
 and `python -m tools.convert --model CHECKPOINT --recipe dspine_q8 --out drafter.ninfer` converts
-another DSpine checkpoint (`dspine_bf16` keeps every weight in BF16). Every family takes a DSpine
-drafter: Qwen3.5-core models and Qwen3.8-Flash-Next with up to 15 drafts a round (its block of 16
+another DSpine checkpoint (`dspine_bf16` keeps every weight in BF16). A DSpine drafter runs with
+Qwen3.5-core models and Qwen3.8-Flash-Next with up to 15 drafts a round (its block of 16
 less the anchor), Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 with up to 7. On Qwen3.5-core models
 `--lm-head-draft` takes the drafter's candidates from the artifact's proposal head, as DFlash2's.
 On Qwen3.5-core models a sampled request verifies DSpine's
