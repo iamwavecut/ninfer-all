@@ -172,13 +172,19 @@ The workflow supplies the existing bucket credential. Keep compiler versions and
 to preserve cache compatibility. Remove the runner registrations and rentals after verifying the
 archives and HF snapshots.
 
-Native release's `linux_runner` input defaults to `configured`, which follows the repository
-variable `NINFER_LINUX_RUNNER`. While it is `ninfer-native-debian13`, every Native release builds
-Linux in one job per Toolkit on the temporary runner, and CI's CUDA jobs run there too, except for
-pull requests from forks. Without the variable both use GitHub-hosted runners in Debian 13
-containers. One machine takes these jobs one after another at the hosted path, with up to 32
-compilers each; the 12.9.2 Toolkit stays installed and patched between jobs. Delete the variable
-before removing the runner, or the jobs that name its label wait for a runner that no longer exists.
+Native release's `linux_runner` input defaults to `configured`: Native release and CI's CUDA jobs
+build Linux on the temporary runner while one with label `ninfer-native-debian13` is online, in one
+job per Toolkit, and on GitHub-hosted runners in Debian 13 containers otherwise. Pull requests from
+forks always use hosted runners. The workflows read the runner list with the secret
+`NINFER_RUNNER_TOKEN`, a fine-grained token with read-only Administration access to this
+repository (`.github/scripts/choose-linux-runner.py`). The repository variable
+`NINFER_LINUX_RUNNER` is `auto` when unset and `github-hosted` keeps the hosted runners. Without the
+secret only `ninfer-native-debian13` in the variable selects the temporary runner, and the jobs that
+name its label then wait while no such runner is online: delete the variable before removing the
+runner. One machine takes these jobs one after another at the hosted path, with up to 32
+compilers each; the 12.9.2 Toolkit stays installed and patched between jobs. A second runner on the
+same machine fails its jobs on the package manager's lock and the hosted path, so each runner needs
+a machine of its own.
 
 The bootstrap writes the aggregate `native-linux-cuda-<toolkit>-shared-v1` family, as the final
 Linux job of Native release does. The next hosted shards start from it. The bootstrap keeps the
