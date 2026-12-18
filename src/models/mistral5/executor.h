@@ -5,6 +5,7 @@
 #include "models/expert_profile.h"
 #include "models/score_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 
 namespace ninfer::models::mistral5 {
 
@@ -27,6 +28,9 @@ struct Options {
     // empty, to each device's room and bus speed.
     bool expert_parallel{};
     std::vector<double> expert_split;
+    // The frontend's cache of encoded images: an image it holds is copied in, not encoded again,
+    // and an encoded one goes to it.
+    qwen3_5::VisionEmbeddings embeddings;
 };
 
 struct Memory {

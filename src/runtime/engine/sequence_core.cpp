@@ -69,6 +69,24 @@ double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
 }
 
+// An image's token span in a prompt, named by the image's content digest and grid: a prefix with
+// images is reused only where the same images fill the same spans.
+using MediaMark = ContextMediaMark;
+
+std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
+    std::uint64_t key = 1469598103934665603ULL; // FNV-1a over the digest and grid
+    const auto mix    = [&](std::uint64_t value) {
+        for (int i = 0; i < 8; ++i) {
+            key ^= (value >> (8 * i)) & 0xFFu;
+            key *= 1099511628211ULL;
+        }
+    };
+    for (const std::uint8_t byte : item.content_digest) { mix(byte); }
+    mix(std::uint64_t(item.grid.height));
+    mix(std::uint64_t(item.grid.width));
+    return key;
+}
+
 bool request_error(const std::exception_ptr& error) {
     try {
         std::rethrow_exception(error);
@@ -112,6 +130,8 @@ struct SequenceCore<Instance>::Request {
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
+    // The prompt's image spans, ascending.
+    std::vector<MediaMark> media;
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
@@ -197,6 +217,8 @@ struct SequenceCore<Instance>::Impl {
         std::shared_ptr<Request> request;
         std::vector<TokenId> fed;
         std::vector<TokenId> anchor;
+        // The image spans among `fed` and `anchor`.
+        std::vector<MediaMark> media, anchor_media;
         // runtime::lookup_draft's copy source, as its distance from the end of `fed`.
         runtime::LookupCursor lookup_cursor;
         typename Instance::Snapshot snapshot;
@@ -754,14 +776,16 @@ struct SequenceCore<Instance>::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
-            slot.fed.clear();
-            slot.anchor.clear();
+            forget(slot);
         }
         complete(request, std::move(error));
     }
 
-    // The tokens `held` the prompt starts with.
-    static std::uint32_t prefix_reuse(const std::vector<TokenId>& held, const Request& prompt) {
+    // The tokens `held` the prompt starts with, when its images among them are exactly
+    // `held_media`.
+    static std::uint32_t prefix_reuse(const std::vector<TokenId>& held,
+                                      const std::vector<MediaMark>& held_media,
+                                      const Request& prompt) {
         // A prompt's last token is fed, since its first sample needs the logits there; a
         // branched read's branches bring their own, so it can resume at its prompt's end.
         const auto& tokens     = prompt.prompt_tokens;
@@ -770,25 +794,51 @@ struct SequenceCore<Instance>::Impl {
             !std::equal(held.begin(), held.end(), tokens.begin())) {
             return 0;
         }
+        std::size_t marks = 0;
+        while (marks < prompt.media.size() && prompt.media[marks].begin < held.size()) { ++marks; }
+        if (marks != held_media.size() ||
+            !std::equal(held_media.begin(), held_media.end(), prompt.media.begin())) {
+            return 0;
+        }
         return static_cast<std::uint32_t>(held.size());
     }
 
-    // Where the prompt departs from what a sequence read: their common prefix, at most what
-    // prefix_reuse() allows.
-    static std::uint32_t departure(const std::vector<TokenId>& held, const Request& prompt) {
+    // Where the prompt departs from what a sequence read (`held`, with `held_media`): their
+    // common prefix, at most what prefix_reuse() allows, cut back to the start of an image it
+    // would split; 0 when the images before it differ.
+    static std::uint32_t departure(const std::vector<TokenId>& held,
+                                   const std::vector<MediaMark>& held_media,
+                                   const Request& prompt) {
         const auto& tokens = prompt.prompt_tokens;
         if (held.empty() || tokens.empty()) { return 0; }
         const std::size_t most =
             std::min(held.size(), prompt.branches ? tokens.size() : tokens.size() - 1);
-        return static_cast<std::uint32_t>(
+        std::size_t at = std::size_t(
             std::mismatch(held.begin(), held.begin() + std::ptrdiff_t(most), tokens.begin()).first -
             held.begin());
+        for (const MediaMark& mark : held_media) {
+            if (mark.begin < at && at < mark.begin + mark.count) { at = mark.begin; }
+        }
+        std::size_t a = 0, b = 0;
+        while (a < held_media.size() && held_media[a].begin < at) { ++a; }
+        while (b < prompt.media.size() && prompt.media[b].begin < at) { ++b; }
+        if (a != b || !std::equal(held_media.begin(), held_media.begin() + std::ptrdiff_t(a),
+                                  prompt.media.begin())) {
+            return 0;
+        }
+        return static_cast<std::uint32_t>(at);
+    }
+
+    // A sequence that goes back to its first `n` tokens keeps the image spans that begin there.
+    static void shorten(Slot& slot, std::size_t n) {
+        slot.fed.resize(n);
+        std::erase_if(slot.media, [n](const MediaMark& mark) { return mark.begin >= n; });
     }
 
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
         return store.best([&](const typename Store::Image& image) {
-            return prefix_reuse(image.tokens, prompt);
+            return prefix_reuse(image.tokens, image.media, prompt);
         });
     }
 
@@ -808,10 +858,10 @@ struct SequenceCore<Instance>::Impl {
         std::uint32_t most = 0;
         for (const Slot& held : slots) {
             if (held.request && !held.request->reusable) { continue; }
-            most = std::max(most, departure(held.fed, r));
+            most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
-            most = std::max(most, departure(image.tokens, r));
+            most = std::max(most, departure(image.tokens, image.media, r));
         }
         return most;
     }
@@ -863,7 +913,7 @@ struct SequenceCore<Instance>::Impl {
             r.checkpoint_at = 0;
         }
         if (r.message_checkpoint == 0) { return; }
-        if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, {}, from);
+        if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, r.media, from);
             at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at) &&
             !std::binary_search(r.shared_at.begin(), r.shared_at.end(), at)) {
             r.checkpoint_at = at;
@@ -884,7 +934,8 @@ struct SequenceCore<Instance>::Impl {
     // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
     // the store, unless the store already holds that prefix or it is too short to be worth it.
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
-                     const typename Instance::Snapshot* at, PrefixReusePath path) {
+                     const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
+                     PrefixReusePath path) {
         if (!store.enabled()) { return; }
         const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
                               path == PrefixReusePath::PrivateLongAnchor;
@@ -897,7 +948,7 @@ struct SequenceCore<Instance>::Impl {
         if (position != tokens.size()) { return; } // the state holds other tokens
         store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, std::vector<ContextMediaMark>{}, path, position, lineages[s],
+            tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             });
@@ -915,19 +966,20 @@ struct SequenceCore<Instance>::Impl {
         const bool anchored = !slot.anchor.empty() && slot.anchor.size() <= slot.fed.size() &&
                               std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin());
         if (anchored) {
-            store_image(s, slot.anchor, &slot.snapshot, slot.anchor_path);
+            store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path);
         }
         if (slot.fed != slot.anchor && !slot.disposable) {
-            store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint);
+            store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
         }
     }
 
-    // Loads the stored image of `tokens` into sequence `s`; false when the store no longer holds
-    // it.
-    bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens) {
+    // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
+    // longer holds it.
+    bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
+                        const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, std::span<const ContextMediaMark>{}, lineages[s],
+            tokens, media, lineages[s],
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
@@ -938,14 +990,16 @@ struct SequenceCore<Instance>::Impl {
         return true;
     }
 
-    // Sequence `s` resumes from the stored image of `tokens`, as a request would; false when the
-    // store no longer holds it. These models read text.
+    // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
+    // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                       const std::vector<ContextMediaMark>& media) {
-        if (!media.empty() || !restore_stored(s, tokens)) { return false; }
-        Slot& slot = slots[s];
-        slot.fed   = tokens;
+                       const std::vector<MediaMark>& media) {
+        if (!restore_stored(s, tokens, media)) { return false; }
+        Slot& slot  = slots[s];
+        slot.fed    = tokens;
+        slot.media  = media;
         slot.anchor.clear();
+        slot.anchor_media.clear();
         slot.disposable = false;
         return true;
     }
@@ -959,6 +1013,8 @@ struct SequenceCore<Instance>::Impl {
     static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
+        slot.media.clear();
+        slot.anchor_media.clear();
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -970,7 +1026,8 @@ struct SequenceCore<Instance>::Impl {
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
         if (!reuse_prefixes || !prompt.reusable) { return 0; }
-        return std::max(prefix_reuse(slot.fed, prompt), prefix_reuse(slot.anchor, prompt));
+        return std::max(prefix_reuse(slot.fed, slot.media, prompt),
+                        prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
@@ -1031,38 +1088,41 @@ struct SequenceCore<Instance>::Impl {
         std::uint32_t reused = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
-            const std::uint32_t live       = prefix_reuse(slot.fed, r);
-            const std::uint32_t anchored   = prefix_reuse(slot.anchor, r);
+            const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
+            const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
             const auto [image, from_store] = find_stored(r);
             // A prompt that departs from what the sequence read after its last prompt (a reply the
             // template renders otherwise, a regenerated one) resumes where it departs, the
             // sequence taken back there, when its rings still hold that position's window: the
             // closure of the last prompt, which the anchor at the default boundary would compute
             // again, and the reply's tokens the prompt keeps.
-            const std::uint32_t departs = live == 0 ? departure(slot.fed, r) : 0;
+            const std::uint32_t departs = live == 0 ? departure(slot.fed, slot.media, r) : 0;
             if (departs > std::max(anchored, from_store) &&
                 executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
-                slot.fed.resize(departs);
+                shorten(slot, departs);
                 reused       = departs;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             } else if (from_store > std::max(live, anchored)) {
-                std::vector<TokenId> tokens = store.images()[image].tokens;
-                const PrefixReusePath path  = store.images()[image].path;
+                std::vector<TokenId> tokens  = store.images()[image].tokens;
+                std::vector<MediaMark> media = store.images()[image].media;
+                const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens)) {
-                    slot.fed = std::move(tokens);
-                    slot.anchor.clear();
+                if (restore_stored(s, tokens, media)) {
+                    forget(slot);
+                    slot.fed   = std::move(tokens);
+                    slot.media = std::move(media);
                     reused       = from_store;
                     r.reuse_path = path;
                 }
             } else if (anchored > live) {
                 if (slot.fed != slot.anchor && !slot.disposable &&
                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
-                    store_image(s, slot.fed, nullptr, PrefixReusePath::PrivateEndpoint);
+                    store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
                 }
                 executor.restore(s, slot.snapshot);
                 slot.fed     = slot.anchor;
+                slot.media   = slot.anchor_media;
                 reused       = anchored;
                 r.reuse_path = slot.anchor_path;
             } else if (live > 0) {
@@ -1073,8 +1133,7 @@ struct SequenceCore<Instance>::Impl {
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
             executor.reset(s);
-            slot.fed.clear();
-            slot.anchor.clear();
+            forget(slot);
         }
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
@@ -1471,11 +1530,13 @@ struct SequenceCore<Instance>::Impl {
             const auto [image, from_store] = find_stored(r);
             if (from_store > r.reused) {
                 const auto additional = from_store - r.reused;
-                auto tokens = store.images()[image].tokens;
+                auto tokens     = store.images()[image].tokens;
+                auto media      = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens)) {
+                if (restore_stored(r.slot, tokens, media)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
+                    slot.media   = std::move(media);
                     r.reuse_path = path;
                     r.reused = r.prefilled = from_store;
                     place_departure(r, from_store);
@@ -1643,20 +1704,26 @@ struct SequenceCore<Instance>::Impl {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
+        for (const MediaMark& mark : r.media) {
+            if (mark.begin >= r.prefilled && mark.begin < r.prefilled + n) {
+                slot.media.push_back(mark);
+            }
+        }
         r.prefilled += n;
         r.progress = Clock::now();
         count_prefill(r, r.prefilled - r.reused, r.progress);
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
-            store_image(r.slot, slot.fed, nullptr,
+            store_image(r.slot, slot.fed, slot.media, nullptr,
                         r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);
-            slot.anchor_path = anchor_path(r);
-            slot.anchor = slot.fed;
+            slot.anchor_path  = anchor_path(r);
+            slot.anchor       = slot.fed;
+            slot.anchor_media = slot.media;
         }
         if (r.observation.prompt_progress) {
             CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
@@ -1700,7 +1767,8 @@ struct SequenceCore<Instance>::Impl {
                     throw std::logic_error("a branched read lost the state at its prompt's end");
                 }
                 executor.restore(r.slot, slot.snapshot);
-                slot.fed = slot.anchor;
+                slot.fed   = slot.anchor;
+                slot.media = slot.anchor_media;
             }
             branch_pass(request);
             return;
@@ -1711,15 +1779,17 @@ struct SequenceCore<Instance>::Impl {
             if (slot.fed == r.prompt_tokens) {
                 if (slot.anchor != slot.fed) {
                     executor.snapshot(r.slot, slot.snapshot);
-                    slot.anchor_path = PrefixReusePath::PrivateResponseReplay;
-                    slot.anchor = slot.fed;
+                    slot.anchor_path  = PrefixReusePath::PrivateResponseReplay;
+                    slot.anchor       = slot.fed;
+                    slot.anchor_media = slot.media;
                 }
             } else {
                 if (slot.anchor != r.prompt_tokens) {
                     throw std::logic_error("a branched read lost the state at its prompt's end");
                 }
                 executor.restore(r.slot, slot.snapshot);
-                slot.fed = slot.anchor;
+                slot.fed   = slot.anchor;
+                slot.media = slot.anchor_media;
             }
         }
         const std::uint32_t n = prefill_step_tokens(r);
@@ -1955,7 +2025,7 @@ struct SequenceCore<Instance>::Impl {
             if (!executor.rewind(r.slot, tokens)) {
                 throw std::logic_error("The executor could not return to a banned word's hold");
             }
-            slot.fed.resize(back_to);
+            shorten(slot, back_to);
             r.position -= tokens;
         }
         r.feed.clear();
@@ -1980,7 +2050,7 @@ struct SequenceCore<Instance>::Impl {
         Slot& slot    = slots[r.slot];
         if (!r.hold_fed || *r.hold_fed >= slot.fed.size()) { return; }
         const auto tokens = static_cast<std::uint32_t>(slot.fed.size() - *r.hold_fed);
-        if (instance.executor->rewind(r.slot, tokens)) { slot.fed.resize(*r.hold_fed); }
+        if (instance.executor->rewind(r.slot, tokens)) { shorten(slot, *r.hold_fed); }
     }
 
     // A request whose next feed would pass the context finishes.
@@ -2707,8 +2777,7 @@ struct SequenceCore<Instance>::Impl {
         const std::vector<TokenId>& tokens = window;
         const std::uint32_t first_target   = window_target;
         executor.reset(0);
-        slots[0].fed.clear();
-        slots[0].anchor.clear();
+        forget(slots[0]);
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -2920,8 +2989,18 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
             if (data.has_media()) { throw std::invalid_argument("This model reads text prompts only"); }
         }
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        // A token-only match cannot distinguish the pixels behind two image grids.
-        request->reusable   = !data.has_media() && options.execution.allow_prefix_reuse && identity.reusable;
+        // A token-only match cannot tell the pixels behind two image grids apart: a prefix with
+        // images matches where the same images (MediaMark::key) fill the same spans.
+        for (const auto& item : data.vision_items) {
+            for (const auto& span : item.token_spans) {
+                request->media.push_back(MediaMark{.begin = std::uint32_t(span.begin),
+                                                   .count = std::uint32_t(span.count),
+                                                   .key   = image_key(item)});
+            }
+        }
+        std::sort(request->media.begin(), request->media.end(),
+                  [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&
