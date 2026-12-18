@@ -182,8 +182,8 @@ forms of those instructions and Turing shapes of the kernels that do not fit
 - BF16 products run on FP16 tensor cores for every output whose operands are FP16 values, and in
   FP32 for the others; no value is narrowed. BF16-cache attention multiplies Q, K and V as their
   FP16 roundings, and every attention PV product with BF16 values rounds the probabilities to
-  FP16. The hyper-connection and router products of Qwen4 and Flash-Next over prompt chunks run in
-  FP16 as on Volta ([below](#tesla-v100-sm_70)).
+  FP16. The hyper-connection and router products of Qwen4 and Flash-Next over prompt chunks, and
+  Mistral 5 Nano's projections over them, run in FP16 as on Volta ([below](#tesla-v100-sm_70)).
 - Every model, KV format and drafter runs. The Linear routes come from the legacy table only, and
   `NINFER_LINEAR_ROUTES=unified` is refused.
 

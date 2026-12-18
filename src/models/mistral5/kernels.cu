@@ -466,7 +466,7 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
     CUDA_CHECK(cudaGetLastError());
 }
 
-bool fp16_products() { return ops::current_device_volta(); }
+bool fp16_products() { return ops::detail::sm70::takes_bf16_product(); }
 
 void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, void* space, cudaStream_t stream) {
