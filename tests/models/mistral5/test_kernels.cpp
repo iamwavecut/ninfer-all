@@ -379,8 +379,9 @@ void decoded(int rows, int cols) {
 
 // A few tokens' projections: matrices of several heights in one launch, every second one encoded
 // (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
-void projections(int n, int cols, int form) {
-    const int rows[] = {40, 4, 512, 33};
+// With `tall` the third matrix has that many rows, for a grid of more blocks than the GPU has SMs.
+void projections(int n, int cols, int form, int tall = 0) {
+    const int rows[] = {40, 4, tall ? tall : 512, 33};
     Array<B> x(std::size_t(n) * cols);
     x.random();
     std::vector<std::unique_ptr<Array<B>>> weights, outs, plain;
@@ -1227,6 +1228,10 @@ int main() {
                 projections(n, n == 3 ? 768 : n == 7 ? 5632 : 3072, form);
             }
         }
+        int sms = 0;
+        expect(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) == cudaSuccess,
+               "no SM count");
+        for (int form : {0, 1, 2}) { projections(3, 3072, form, 32 * sms + 64); }
         decoded(1001, 3072);
         decoded(64, 12288);
         decoded8(1001, 3072);
