@@ -175,22 +175,23 @@ int shared_prompt_check(Executor& executor, std::int32_t domain, std::uint32_t h
     const auto against_alone = [&](const std::vector<std::vector<float>>& rows,
                                    const std::vector<std::vector<float>>& reference,
                                    const std::string& what, std::uint32_t tolerated) {
-        std::uint32_t far = 0;
+        // Not `far`: the Windows SDK's minwindef.h defines `far` (and `near`) as empty macros.
+        std::uint32_t astray = 0;
         for (std::uint32_t s = 0; s < kPieces; ++s) {
             const double own = distance(rows[s], reference[s]);
             double margin    = 1e30;
             for (std::uint32_t o = 0; o < kPieces; ++o) {
                 if (o != s) { margin = std::min(margin, distance(rows[s], reference[o]) - own); }
             }
-            far += margin > 0 ? 0 : 1;
+            astray += margin > 0 ? 0 : 1;
             std::cout << what << ", piece " << s << ": difference from alone " << own
                       << ", nearer its own than any other by " << margin << ", argmax "
                       << (wide_argmax(rows[s], domain) == wide_argmax(reference[s], domain) ? "agrees"
                                                                                           : "differs")
                       << '\n';
         }
-        shared_expect(far <= tolerated, what + ": at most " + std::to_string(tolerated) +
-                                            " rows lie nearer another sequence run alone");
+        shared_expect(astray <= tolerated, what + ": at most " + std::to_string(tolerated) +
+                                               " rows lie nearer another sequence run alone");
     };
     std::cout << "chunk route spread (one chunk against two) " << spread << '\n';
     against_alone(packed.first, alone, "shared pass logits", 1);
