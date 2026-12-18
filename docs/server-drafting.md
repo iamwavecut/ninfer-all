@@ -95,8 +95,11 @@ The Inkling 2 Engine also times a lone DSpark or DFlash2 request's rounds agains
 long context a round can cost more than the tokens it keeps save. It keeps decayed sums of the
 tokens committed and the seconds spent in the running mode; after a run of steps it runs the other
 mode for a few (4 plain steps, or 8 rounds while the request decodes plainly, after one warm-up
-step each) and switches when that mode committed tokens more than 3% faster. The first run is 16
-steps; a probe that keeps the mode doubles the next run up to 1,024 steps, or quadruples it up to
+step each) and switches when that mode committed tokens more than 3% faster. Plain steps that beat
+the rounds by less than 25% run only once they also beat 8 rounds timed after the probe (after one
+warm-up round): a reply's first rounds after a short prompt wait for experts the device cache does
+not hold yet and draft narrower than its later ones (Mistral 5 Nano on an RTX 3090: 79.8 tok/s in
+the first 16 rounds, 113 to 172 later, 82.6 in plain steps). The first run is 16 steps; a probe that keeps the mode doubles the next run up to 1,024 steps, or quadruples it up to
 4,096 when the probed mode trailed by more than 25%, and a switch starts again from 64. A plain step
 only slows down as the context grows, so while rounds lead the plain rate last measured by more
 than 10% the plain probe is skipped. Plain steps still write the drafter's caches, so a round can
