@@ -16,7 +16,10 @@
 // NINFER_LOGPROBS_ARTIFACT names the artifact, NINFER_LOGPROBS_NGRAM_TABLE a Qwen3.8-Flash-Next
 // table artifact, NINFER_LOGPROBS_SPECULATIVE=mtp|dflash2|dspine verifies the tokens in
 // speculative rounds (NINFER_LOGPROBS_DRAFT_MODEL names the DSpine drafter), and
-// NINFER_LOGPROBS_CONTEXT_CACHE=hybrid admits every request through the hybrid prefix cache.
+// NINFER_LOGPROBS_CONTEXT_CACHE=hybrid admits every request through the hybrid prefix cache, and
+// NINFER_LOGPROBS_EXPERTS=host|disk keeps the routed experts there. NINFER_LOGPROBS_REASONING
+// adds that many tokens to every request, for a model that may reason before it answers even
+// without thinking (Mistral 5 Nano); the records cover the answer only.
 namespace {
 
 int g_failures = 0;
@@ -44,6 +47,10 @@ ninfer::EngineOptions engine_options(const char* artifact) {
             if (end == std::string::npos) { break; }
             begin = end + 1;
         }
+    }
+    if (const char* experts = std::getenv("NINFER_LOGPROBS_EXPERTS"); experts && *experts) {
+        options.expert_residency = std::string_view(experts) == "disk" ? ninfer::ExpertResidency::Disk
+                                                                       : ninfer::ExpertResidency::Host;
     }
     if (const char* table = std::getenv("NINFER_LOGPROBS_NGRAM_TABLE"); table && *table) {
         options.ngram_table.path = table;
@@ -80,7 +87,11 @@ ninfer::PromptInput prompt(std::string text) {
 
 ninfer::RequestOptions request(bool logprobs, std::uint32_t tokens) {
     ninfer::RequestOptions options;
-    options.execution.requested_output_tokens = tokens;
+    static const std::uint32_t reasoning = [] {
+        const char* value = std::getenv("NINFER_LOGPROBS_REASONING");
+        return value != nullptr && *value != '\0' ? static_cast<std::uint32_t>(std::stoul(value)) : 0U;
+    }();
+    options.execution.requested_output_tokens = tokens + reasoning;
     options.execution.sampling.temperature    = 0.0F;
     options.execution.allow_prefix_reuse      = false;
     options.execution.logprobs                = logprobs;
