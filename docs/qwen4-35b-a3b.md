@@ -37,9 +37,11 @@ block drafts ([Running](#running)). So is the IQ2_S of QUASAR-QAT's quantization
 tuned MTP head ([QUASAR IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s)). One repository holds two conversions of NVIDIA's
 ModelOpt checkpoint
 ([nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4),
-[NVIDIA's NVFP4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#nvidias-nvfp4)). Two more repositories hold models with their
-refusals removed: [GSQ-RCO IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored), and the two
-[conversions](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint. The
+[NVIDIA's NVFP4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#nvidias-nvfp4)). Three more repositories hold models with their
+refusals removed: [GSQ-RCO IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored), the two
+[conversions](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint) of satellitedown's abliterated ModelOpt NVFP4 checkpoint, and
+DealignAI's Q4_K_M ([Uncensored DealignAI Q4_K_M](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#uncensored-dealignai-q4_k_m)), whose license reserves
+hosted inference to DealignAI. The
 models are stored without the n-gram table, which is published once, in three row formats
 ([the n-gram tables](#the-n-gram-tables)):
 
@@ -59,26 +61,28 @@ models are stored without the n-gram table, which is published once, in three ro
 | [NVFP4 Abliterated HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-Abliterated-NInfer-all) | 21.46 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | Q8_0 |
 | [NVFP4](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-NInfer-all) | 22.27 | NVFP4 codes and block scales as NVIDIA's checkpoint stores them, an FP32 multiplier per matrix | the layout of NVFP4 Abliterated; fussraider's tuned MTP head; OceanZ's DFlash2 drafter, Q8_0 projections | BF16 |
 | [NVFP4 HC8](https://huggingface.co/WaveCut/Qwen4-35B-A3B-NVFP4-NInfer-all) | 21.96 | the same | the same, the hyper-connection matrices as Q8_0 rows; a second file of the same repository | BF16 |
+| [Uncensored DealignAI Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Uncensored-DealignAI-Q4_K_M-NInfer-all) | 22.31 | gate and up Q4_K; down Q6_K in 20 layers, Q4_K in 20 | attention query, key and output Q4_K, value Q6_K in 6 layers and Q4_K in 4; Gated DeltaNet query-key-value-gate Q6_K in 14 layers and Q4_K in 16, output Q4_K; shared expert as the routed ones; head and token table Q6_K; MTP block Q4_K and Q6_K, fussraider's tuned head; OceanZ's DFlash2 drafter, Q8_0 projections | BF16 |
 | [UD-Q4_K_M](https://huggingface.co/WaveCut/Qwen4-35B-A3B-UD-Q4_K_M-NInfer-all) | 23.11 | gate and up Q4_K in 24 layers, Q5_K in 8, IQ4_XS in 8; down Q5_K in 32, Q6_K in 8 | attention, Gated DeltaNet, shared expert and head Q8_0; token table Q5_K; MTP block Q5_K | IQ4_NL |
 | [Q8_0](https://huggingface.co/WaveCut/Qwen4-35B-A3B-Q8_0-NInfer-all) | 36.67 | Q8_0 | Q8_0 | Q8_0 |
 | [n-gram tables](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all) | 38.15, 20.27 and 10.73 | — | BF16 rows (256 bytes a row), the recommended table: ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` byte for byte; Q8_0 rows (136 bytes a row) and IQ4_NL rows (72 bytes a row), only when disk space is short: the table shards of Unsloth's releases byte for byte; the Q8_0 table is also ISTA-DASLab's `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` byte for byte | — |
 
 Every matrix of the GGUF conversions keeps its GGUF blocks byte for byte except the 39 edited
-output matrices of GSQ-RCO IQ3_XXS Uncensored, the MTP blocks of QUASAR IQ2_S and GSQ-RCO Q3_K and
-Q4_K_S, and the hyper-connection matrices, which the engine reads as Q8_0 rows. Where Unsloth stores one in another
+output matrices of GSQ-RCO IQ3_XXS Uncensored, the MTP blocks of QUASAR IQ2_S, GSQ-RCO Q3_K and
+Q4_K_S and Uncensored DealignAI Q4_K_M, and the hyper-connection matrices, which the engine reads as Q8_0 rows. Where Unsloth stores one in another
 format (UD-IQ1_S's text up matrices
 and its MTP block's mixers, Q4_K; UD-IQ4_XS's text up matrices, Q6_K, and its MTP block's mixers,
 Q5_K; UD-Q4_K_M's MTP block's mixers, Q5_K; the GSQ-RCO builds' final mixer, BF16, and MTP block's
-mixers, Q4_K), the converter decodes it
+mixers, Q4_K; the DealignAI build's mixers, BF16), the converter decodes it
 and quantizes the values to Q8_0 by ggml's reference rounding. The GGUFs' F32 matrices (the routers
 and the Gated DeltaNet convolutions, 22,478,848 values) hold BF16 values exactly and are stored as
 BF16. The GSQ-RCO builds' BF16 matrices stay BF16. The Vision tower is Unsloth's `mmproj-BF16.gguf`,
-or for QUASAR IQ2_S and GSQ-RCO Q3_K and Q4_K_S the BF16 mmproj of their own release, kept in BF16. Each
+or for QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S and Uncensored DealignAI Q4_K_M the BF16 mmproj of their own release, kept in BF16. Each
 repository's `NOTICE` lists the sources and these changes.
 
 Qwen replaced the weights of the MTP block on 2026-12-07
 (commit `e45bb952` of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)); the rest of the model
-is unchanged. QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S and the two NVFP4 files carry a tuned head.
+is unchanged. QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, Uncensored DealignAI Q4_K_M and the two NVFP4 files carry a
+tuned head.
 Swift uses its own block. The other nine files use block 40 of the updated GGUFs
 (Unsloth's revision `400b9113`, ISTA-DASLab's `cd2fc3d8`), or, for the NVFP4 Abliterated
 files, the MTP tensors of [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) at

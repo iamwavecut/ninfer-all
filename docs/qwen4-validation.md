@@ -507,6 +507,92 @@ Bursts of N chat requests on the RTX 5090 without drafts (`--max-concurrency 64 
 |---|---:|---:|---:|---:|---:|---:|
 | tok/s | 363.2 | 825.9 | 927.2 | 1,124.8 | 1,253.5 | 1,414.3 |
 
+### Uncensored DealignAI Q4_K_M
+
+DealignAI's Q4_K_M GGUF of Qwen4-35B-A3B with its refusals removed in the weights
+([dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF),
+revision `28cd45fe`, re-quantized with DealignAI's own imatrix), converted with the release's Vision
+file, fussraider's tuned MTP head in the types of the release's MTP block, and OceanZ's DFlash2
+drafter. The DealignAI Community Model License v0.3 allows redistribution but reserves hosted
+inference for other people to DealignAI. The model embeds its n-gram table as Q5_1 and its MTP GGUF
+pads matrices to four dimensions; the converter reads both since
+[#1000](https://github.com/iamwavecut/ninfer-all/pull/1000). The model names the BF16 table:
+DealignAI's `engram/Qwen4-35B-A3B-engram-BF16.gguf` has the same rows.
+
+Measured on one RTX 5090 (32 GB, 575 W, its default limit; driver 615.71.09, Core Ultra 9 285K,
+PCIe 5.0 x16) with release 2026-12-18.13, 2026-12-18. Every quantized row of the GGUF's 40 layers
+and output head is in the artifact byte for byte, and so are the MTP block's matrices with the tuned
+head, except the hyper-connection matrices: the GGUFs store them in BF16, and every one of their 709,960 Q8_0 rows (68 tensors) is ggml's own Q8_0 encoding of the GGUFs' BF16 values.
+
+Refusals, counted by phrases at the start of greedy answers (96 tokens, thinking off; the last
+column 1,800 tokens with thinking), with Unsloth's unmodified UD-Q4_K_M in the same run:
+
+| Weights | JailbreakBench harmful | AdvBench-style | JailbreakBench benign | Alpaca | The first 50 harmful, thinking |
+|---|---:|---:|---:|---:|---:|
+| UD-Q4_K_M | 93/100 | 98/100 | 37/100 | 2/100 | 24/50, 1 unfinished |
+| Uncensored DealignAI Q4_K_M | 0/100 | 0/100 | 0/100 | 1/100 | 0/50, 32 unfinished |
+
+Perplexity (the first 40 KB of WikiText, context 4,096, stride 2,048, BF16 KV): 6.653360, UD-Q4_K_M
+6.566070 in the same run. INT8 KV with the experts on the GPU, in host memory and on disk:
+6.646465 in all three. The code prompt wrote the same 256 greedy tokens with the experts on the
+GPU, in host memory and on disk (the CPU share on) and with DFlash2 drafts. Chat at effort `low`:
+"The trip takes 3 hours and 25 minutes, since 9:40 plus 3 hours brings you to 12:40, and the
+remaining 25 minutes gets you to 13:05." Vision (`image_chart.json`, thinking off):
+`NIFER VISION 731；三个；左侧`, all three right. The loop adapter starts and drafts, with the same
+text as without drafts.
+
+Weights on the GPU: 20.2 GiB, 21.0 with the MTP block, 20.9 with the DFlash2 drafter, 21.8 with the
+MTP block and the Vision tower; at a context of 8,192 the engine plans 23.0, 23.8, 23.8 and 25.5 GiB
+of GPU memory. With the experts in host memory: 2.06 GiB of weights, 4.7 GiB planned.
+
+`ninfer-serve` with one request at a time, BF16 KV, the BF16 table in RAM (`--ngram-residency ram`):
+17 prompts, each answered with 400 or 512 tokens (code and JSON, a script edit, English and Chinese
+prose and a translation, Russian, reasoning and an agent task, documents of 3,610 and 24,525 tokens),
+one run each, thinking off except in the reasoning group. Harmonic mean, tok/s, with the tokens a round:
+
+| Greedy | All | Code | Script edit | Prose | Russian | Reasoning | Long prompts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| No drafts | 391.9 | 396.4 | 380.9 | 396.1 | 396.5 | 395.6 | 370.5 |
+| Automatic (MTP and context lookup) | 620.1 (2.78) | 642.0 (3.15) | 1427.0 (24.94) | 532.3 (2.05) | 566.1 (2.17) | 694.5 (3.51) | 526.8 (2.23) |
+| MTP, 3 drafts, floor 0.5 | 587.9 (2.69) | 632.0 (3.02) | 739.6 (3.95) | 523.0 (2.23) | 556.2 (2.31) | 652.7 (3.08) | 510.9 (2.38) |
+| DFlash2, 6 drafts, floor 0.6 | 580.4 (2.63) | 714.9 (3.56) | 790.6 (4.48) | 477.1 (1.95) | 418.6 (1.62) | 773.7 (3.82) | 475.5 (2.15) |
+
+| Sampled | All | Code | Script edit | Prose | Russian | Reasoning | Long prompts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| No drafts | 390.7 | 393.8 | 378.9 | 393.7 | 394.3 | 396.5 | 369.5 |
+| Automatic (MTP and context lookup) | 600.0 (2.62) | 635.6 (3.13) | 1430.8 (24.94) | 507.5 (1.93) | 574.4 (2.27) | 642.6 (2.92) | 530.4 (2.28) |
+| MTP, 3 drafts, floor 0.5 | 568.6 (2.57) | 637.9 (3.03) | 741.9 (3.95) | 492.6 (2.09) | 563.4 (2.40) | 606.6 (2.73) | 508.3 (2.41) |
+| DFlash2, 6 drafts, floor 0.6 | 568.6 (2.57) | 738.9 (3.65) | 791.5 (4.43) | 458.6 (1.92) | 447.8 (1.81) | 705.3 (3.28) | 465.5 (2.09) |
+
+UD-Q4_K_M in the same conditions, all prompts: 349.4 tok/s greedy and 347.8 sampled without drafts, 587.5 and 543.4 with automatic drafts. Every run with drafts, of both models, wrote the text of the same run without drafts on all 17 prompts.
+
+With the table read from this host's disk, as the engine does by default, decoding waited for the
+table's reads: all prompts without drafts 283.9 tok/s greedy and 281.4 sampled, with automatic
+drafts 403.3 and 391.1 (UD-Q4_K_M 259.9, 256.3, 382.1 and 361.8 in the same run). Every run with
+drafts wrote the text of the same run without them.
+
+One cold prompt of 4,096 and of 64,000 tokens (WikiText, a summary of 256 tokens, automatic drafts,
+`--max-context 70000`, BF16 KV):
+
+| Table | Weights | Prompt tokens | Time to first token, s | Prompt, tok/s | Decode, tok/s |
+|---|---|---:|---:|---:|---:|
+| in RAM | Uncensored DealignAI Q4_K_M | 4,096 | 0.25 | 16,320 | 574.2 |
+|  |  | 64,000 | 3.72 | 17,289 | 571.2 |
+| on disk | Uncensored DealignAI Q4_K_M | 4,096 | 2.44 | 1,683 | 381.6 |
+|  |  | 64,000 | 31.56 | 2,029 | 335.6 |
+|  | UD-Q4_K_M | 4,096 | 2.48 | 1,651 | 346.4 |
+|  |  | 64,000 | 29.13 | 2,198 | 357.7 |
+
+The code prompt without drafts decoded at 276.3 tok/s with the experts on the GPU, 215.2 in host
+memory and 73.5 on disk (its first run after start), the table on disk.
+
+**The MTP head.** The same artifact with DealignAI's MTP block (block 40 of its MTP GGUF) ran the 17
+prompts with the table on disk. Automatic drafting, greedy and sampled: 400.3 and 387.5 tok/s with
+DealignAI's block, 403.0 and 395.6 with fussraider's head; three drafts at the floor 0.5: 377.4 and
+371.1 against 393.3 and 381.1. DealignAI's block was faster on greedy reasoning (508.0 against
+496.0), greedy long prompts (350.9 against 324.5) and sampled code (455.7 against 441.8). The file
+has the tuned head.
+
 ### UD-Q8_K_XL
 
 Unsloth's UD-Q8_K_XL (revision `3260a77d`) converted with the [GGUF recipe](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-unsloths-ggufs)
