@@ -29,7 +29,8 @@
 //                              place of pipeline stages
 //   NINFER_STOP_THINKING       1: thinking stays as the template has it; on: thinking is on
 //                              (a template that renders a reply without thinking differently in
-//                              the history)
+//                              the history); none: reasoning effort none (a model that reasons
+//                              with thinking off, such as Mistral 5 Nano)
 //   NINFER_STOP_CONTINUE       1: the next request continues the stopped reply as the final
 //                              assistant message, in place of a new user turn
 //   NINFER_STOP_PROMPT         the first user message, in place of the built-in one
@@ -135,6 +136,9 @@ ninfer::PromptInput conversation(std::vector<ninfer::ChatMessage> messages,
     }
     if (const auto thinking = variable("NINFER_STOP_THINKING"); thinking == "on") {
         input.options.enable_thinking = true;
+    } else if (thinking == "none") {
+        input.options.enable_thinking  = false;
+        input.options.reasoning_effort = ninfer::ReasoningEffort::None;
     } else if (thinking != "1") {
         input.options.enable_thinking = false;
     }

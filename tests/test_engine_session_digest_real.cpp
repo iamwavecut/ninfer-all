@@ -20,7 +20,9 @@
 // that session under the reply's slot, and a save guarded by the reply's digest takes it. A reply
 // that a stop string ends names what its cell keeps as well. Output limits from
 // NINFER_DIGEST_TOKENS to twelve tokens past it end in every position of a round. Then a cleared
-// context cache keeps no session, and the same prompt is read whole and answered alike.
+// context cache keeps no session, the same prompt is read whole and answered as its first whole
+// read was, and a repeat of it resumes in the cache again. Whether a reply that resumed in the
+// cache equals the whole read is only reported: a resumed prompt computes in other chunks.
 //   NINFER_DIGEST_ARTIFACT        the artifact (skipped without one)
 //   NINFER_DIGEST_NGRAM_TABLE     a Qwen3.8-Flash-Next table artifact, or off: without the table
 //   NINFER_DIGEST_SPECULATIVE     mtp | dflash | dflash2 | dspark | lookup: speculative rounds of
@@ -180,6 +182,7 @@ int run() {
     }
     std::uint32_t rounds = 0, mismatches = 0;
     std::optional<bool> keeps_last;
+    std::optional<std::vector<ninfer::TokenId>> first_read; // the first reply, of a prompt read whole
     std::string reply_text;
     for (std::uint32_t limit = from; limit < from + 12; ++limit) {
         auto prompt = engine.prepare(story());
@@ -187,6 +190,10 @@ int run() {
         const auto reply = engine.generate(std::move(prompt), request(limit));
         rounds += reply.speculative.rounds;
         const std::string label = "limit " + std::to_string(limit);
+        if (limit == from) {
+            check(reply.reused_prompt_tokens == 0, "the first request reads its prompt whole");
+            first_read = reply.generated_token_ids;
+        }
         check(reply.finish_reason == ninfer::FinishReason::OutputLimit &&
                   reply.generated_token_ids.size() == limit,
               label + " ends at its output limit");
@@ -200,7 +207,8 @@ int run() {
         if (*keeps_last) { ledger = std::move(whole); }
         const bool same = reply.session_digest == digest(ledger);
         mismatches += same ? 0U : 1U;
-        std::cout << label << ": " << reply.speculative.rounds << " rounds, digest "
+        std::cout << label << ": reused " << reply.reused_prompt_tokens << ", "
+                  << reply.speculative.rounds << " rounds, digest "
                   << reply.session_digest << (same ? " =" : " !=") << " ledger "
                   << digest(ledger) << " (" << ledger.size() << " tokens)\n";
         check(same, label + ": the reply's digest is that of its prompt and its tokens");
@@ -230,13 +238,25 @@ int run() {
     }
     const auto cold = engine.generate(engine.prepare(story()), request(from));
     check(cold.reused_prompt_tokens == 0, "a cleared context cache offers no prefix");
-    check(cold.generated_token_ids == warm.generated_token_ids,
-          "the reply after a clear is the one before it");
-    const auto again = engine.generate(engine.prepare(story()), request(from));
+    check(first_read && cold.generated_token_ids == *first_read,
+          "the reply after a clear is the one the first whole read gave");
+    // With the routed experts off the GPU a sequence core keeps an image only where a prompt step
+    // ends (MessageCheckpoint::on_steps), so a prompt read whole in one step keeps none; the next
+    // request of it keeps one where it departs from the reply, and the one after that resumes
+    // there, as before the clear.
+    auto again           = engine.generate(engine.prepare(story()), request(from));
+    std::uint32_t repeat = 1;
+    if (again.reused_prompt_tokens == 0) {
+        again  = engine.generate(engine.prepare(story()), request(from));
+        repeat = 2;
+    }
     check(again.reused_prompt_tokens > 0, "the cache fills again after a clear");
     std::cout << "clear: reused " << warm.reused_prompt_tokens << " before, "
               << cold.reused_prompt_tokens << " after, " << again.reused_prompt_tokens
-              << " on the next request\n";
+              << " on repeat " << repeat << "; the reply that resumed at "
+              << warm.reused_prompt_tokens << " tokens "
+              << (warm.generated_token_ids == cold.generated_token_ids ? "equals" : "differs from")
+              << " the whole read\n";
     std::cout << "SESSION_DIGEST rounds=" << rounds << " mismatches=" << mismatches
               << " failures=" << g_failures << '\n';
     return g_failures == 0 ? 0 : 1;
