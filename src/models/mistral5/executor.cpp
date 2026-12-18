@@ -140,6 +140,7 @@ struct Executor::Impl {
     // them. Null where the device's cache is too small (ops::weight_read_ahead_budget).
     std::unique_ptr<models::WeightReadAhead> ahead;
     bool reads_ahead = false; // the call that runs
+    bool prompting   = false; // the call that runs is a prompt's (forward(), forward_pieces())
 
     // The side stream of fork_experts().
     struct Side {
@@ -1009,7 +1010,11 @@ struct Executor::Impl {
         linears(std::array<kernels::Projection, 2>{{{l.router, gate, experts, true},
                                                     {l.compress, down, latent, false}}},
                 in, hidden, n);
-        kernels::route(gate, l.bias, ids, static_cast<float*>(weights.p), n, stream);
+        const bool biased = delivery && options.expert_route_bias != 0.0F &&
+                            (!prompting || options.expert_route_bias_prompts);
+        kernels::route(gate, l.bias, ids, static_cast<float*>(weights.p), n, stream,
+                       biased ? delivery->route_bias(std::size_t(l.bank), options.expert_route_bias)
+                              : ExpertRouteBias{});
         const int* held = ids;
         if (!ranges.empty()) {
             send_experts(l, down, ids, n);
@@ -1623,7 +1628,9 @@ std::uint32_t Executor::position(std::uint32_t slot) const {
 }
 
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+    impl_->prompting = true;
     impl_->step(slot, input, rows);
+    impl_->prompting = false;
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
@@ -1655,10 +1662,12 @@ void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens
 
 void Executor::forward_pieces(std::span<const Piece> pieces) {
     std::uint32_t row = 0;
+    impl_->prompting  = true;
     for (const auto& p : pieces) {
         impl_->step(p.sequence, p.tokens, p.logits ? 1 : 0, row);
         row += p.logits;
     }
+    impl_->prompting = false;
 }
 
 void Executor::decode(Indices slots, Tokens input) {

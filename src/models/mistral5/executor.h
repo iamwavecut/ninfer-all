@@ -31,6 +31,11 @@ struct Options {
     // The frontend's cache of encoded images: an image it holds is copied in, not encoded again,
     // and an encoded one goes to it.
     qwen3_5::VisionEmbeddings embeddings;
+    // --expert-route-bias (lossy, host or disk experts on one device): added to the score of each
+    // expert the device holds when the router ranks them, in decode and verification calls, and
+    // with expert_route_bias_prompts in prompt calls too.
+    float expert_route_bias = 0.0F;
+    bool expert_route_bias_prompts{};
 };
 
 struct Memory {

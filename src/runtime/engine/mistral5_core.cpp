@@ -93,14 +93,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
-        hybrid.adaptive_cache || hybrid.route_bias ||
-        hybrid.experts_per_token.value_or(selected) != selected ||
+        hybrid.adaptive_cache || hybrid.experts_per_token.value_or(selected) != selected ||
         options.expert_placement == ExpertPlacement::Hot) {
         throw std::invalid_argument(
             "Mistral 5 Nano runs all ten routed experts of a token, without "
-            "mapped misses, prefill buffers, an adaptive cache, a route "
-            "bias or hot placement");
+            "mapped misses, prefill buffers, an adaptive cache or hot placement");
     }
+    check_expert_route_bias(options);
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
          !hybrid.routing_profile.empty())) {
@@ -173,6 +172,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_split       = options.tensor_split;
     run.embeddings = models::qwen3_5::VisionEmbeddings(instance->frontend.vision_embedding_cache(),
                                                        options);
+    run.expert_route_bias  = hybrid.route_bias;
+    run.expert_route_bias_prompts = hybrid.route_bias_prompts;
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
