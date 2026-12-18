@@ -240,13 +240,15 @@ int check_selection(const std::string& label, const Sequence& seq, const std::ve
         return 1;
     }
     if (actual == expected) return 0;
-    // Only blocks tied with the 512th score within 1e-5 relative may differ.
+    // Only blocks tied with the 512th score within 1e-5 relative (or 1e-5 of the peak when the
+    // 512th score is zero) may differ.
     std::vector<double> sorted(score);
     std::sort(sorted.begin(), sorted.end(), std::greater<>());
-    const double edge = sorted[kTop - 1];
+    const double edge  = sorted[kTop - 1];
+    const double limit = 1e-5 * (edge > 0.0 ? edge : sorted.front());
     std::set<int> a(actual.begin(), actual.end()), e(expected.begin(), expected.end());
     for (int b = 0; b < blocks; ++b) {
-        if (a.count(b) != e.count(b) && std::abs(score[b] - edge) > 1e-5 * std::abs(edge)) {
+        if (a.count(b) != e.count(b) && std::abs(score[b] - edge) > limit) {
             std::cerr << label << ": block " << b << " (score " << score[b] << ", 512th " << edge
                       << ") selected=" << a.count(b) << " expected=" << e.count(b) << '\n';
             return 1;
