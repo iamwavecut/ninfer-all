@@ -29,6 +29,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
+| RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -910,6 +911,49 @@ caches and 114.5 with paging on the RTX 3090, and at 193.2 and 201.8 on the RTX 
 reporter put the latter difference within run variation. Seven prompts gave identical output
 bytes on each card. These measurements cover the contributor's builds. The integrated
 [shared pool](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool) uses a single budget and the engine's queue.
+
+## RTX 5090: Mistral 5 Nano with host experts
+
+Reported by @sersol-ai in [#955](https://github.com/iamwavecut/ninfer-all/issues/955),
+17 December 2026: one RTX 5090 32 GB at a 500 W limit (the default is 575 W), driver 620.73.04,
+PCIe 5.0 x16, no display; Ubuntu 26.04.1, a Ryzen 7 9800X3D and 64 GB of DDR5-6000. Release
+`2026-12-17.5` (`bc820f9`, CUDA 13.4, `120a`) with the published
+[Preview MXFP4](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all) file.
+
+```bash
+ninfer-serve NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  --expert-residency host --max-context 262144 --max-concurrency 4 \
+  [--spec mtp --draft-tokens 2] [--no-thinking]
+```
+
+For four sequences of 262,144 positions the engine kept 11,954 MiB of state and a 4,811 MiB expert
+cache on the GPU. Single requests at temperature 0, a nonce and filler, 256 tokens out, the median
+of three runs from the server's own timings, with `--no-thinking` (the model still reasons, about
+147 of the 256 tokens):
+
+| Drafts | Decode 4K / 32K / 128K | Prompt 4K / 32K / 128K | First token 4K / 32K / 128K |
+|---|---:|---:|---:|
+| MTP 2 | 109.5 / 105.0 / 99.8 tok/s | 4,203 / 6,854 / 6,645 tok/s | 1.02 / 4.83 / 19.31 s |
+| none | 100.6 / 99.6 / 93.8 tok/s | 4,341 / 6,930 / 6,697 tok/s | 0.97 / 4.76 / 19.15 s |
+
+MTP accepted 66, 61 and 63% of the drafts. With MTP 2, sessions started together, each with its
+own ~23K-token prompt and 512 tokens out over two turns:
+
+| Sessions | Total | Decode per session (p50) | First token p50 / max |
+|---:|---:|---:|---:|
+| 1 | 85.5 tok/s | 136.3 tok/s | 3.79 s |
+| 4 | 80.8 tok/s | 65.0 tok/s | 21.0 / 40.0 s |
+| 8 | 80.2 tok/s | 61.1 tok/s | 32.2 / 86.0 s |
+
+Two ~124K-token requests started together read their prompts one after the other, about 21 s
+each; the second one's first token came at about 43 s. With thinking on and MTP 2, 24 of 24
+samples of 12 coding problems passed their unit tests, and two single-file canvas pages of 83.8K
+and 83.9K tokens decoded at 125.3 and 137.3 tok/s and ran without errors.
+
+The 44.6 GiB of pinned experts and the default 8 GiB host KV tier left 1.2-2.9 GiB of the RAM
+free; swap did not grow. A request with tools was refused on this release:
+[#958](https://github.com/iamwavecut/ninfer-all/pull/958) added Mistral 5 tool calls in
+`2026-12-18.1`, and the published files carry the template since 18 December 2026.
 
 ## Send a report
 
