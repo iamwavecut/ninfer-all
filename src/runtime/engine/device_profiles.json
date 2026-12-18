@@ -10190,7 +10190,7 @@
         "moe_route/bf16/2048": [[6, "two_columns"], [8, ""]],
         "moe_route/bf16/2560": [[5, ""], [6, "two_columns"], [8, ""]]
      }},
-    {"hardware_class": "nvidia-tesla-p40-sm61", "multiprocessors": 30, "origin": "built in: Tesla P40 at 250 W, 2026-12-08",
+    {"hardware_class": "nvidia-tesla-p40-sm61", "multiprocessors": 30, "origin": "built in: Tesla P40 at 250 W, 2026-12-08; gguf_grouped_columns, gguf_vector keys at 250 W, 2026-12-18",
      "routes": {
         "gguf_moe_columns/iq1_m/spread": [[8, ""]],
         "gguf_moe_columns/iq1_m/whole": [[8, ""]],
@@ -10246,7 +10246,9 @@
         "gguf_vector/q4_k": [[4, "cooperative"], [8, ""]],
         "gguf_vector/q6_k": [[8, "cooperative"]],
         "moe_route/bf16/2048": [[8, "two_columns"]],
-        "moe_route/bf16/2560": [[6, "two_columns"], [8, ""]]
+        "moe_route/bf16/2560": [[6, "two_columns"], [8, ""]],
+        "gguf_grouped_columns/q5_k": [[2, ""], [4, "four"], [8, "eight"]],
+        "gguf_vector/q8_0": [[8, "aligned_w1"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5090-d-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 D at 575 W, 2026-12-16",
      "routes": {
