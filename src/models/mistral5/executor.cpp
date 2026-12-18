@@ -125,6 +125,14 @@ struct Core {
     // back when a sequence needs more rows and takes it again when one is reset.
     bool growing = false;
     static constexpr std::size_t kKvHeadroom = std::size_t(256) << 20;
+    // What the device keeps free beside the planned memory, as the other own families do: room for
+    // the CUDA graphs where this run captures them, else for the kernels CUDA loads at their first
+    // launch (lazy module loading), which a prompt or reply reaches after startup.
+    static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
+    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
+    [[nodiscard]] std::size_t launch_reserve() const {
+        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
+    }
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
     std::vector<Sequence> sequences;
@@ -543,17 +551,19 @@ struct Core {
             }
             plan_place();
         }
-        if (growing) {
-            // The rows that grow later need their memory too: the elastic cache gives it back, but
-            // what else the device holds must leave room for all of them.
+        {
+            // The rows that grow later need their memory too (the elastic cache gives it back,
+            // but what else the device holds must leave room for all of them), and the device
+            // keeps launch_reserve() free beside the workspace, with every expert on it too.
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+            const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
             if (unbacked() + keep > free) {
                 throw DeviceMemoryExhausted(
                     "Mistral 5: " + std::to_string(unbacked() >> 20) +
-                    " MiB of attention caches and " + std::to_string(keep >> 20) +
-                    " MiB kept free need more than the " + std::to_string(free >> 20) +
+                    " MiB of growing attention caches and " + std::to_string(keep >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading need more than the " +
+                    std::to_string(free >> 20) +
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
         }
@@ -566,7 +576,7 @@ struct Core {
             transport.cache_bytes   = options.expert_cache_bytes;
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
-            if (growing) { transport.keep_free_bytes += kKvHeadroom; }
+            transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
             transport.elastic = growing;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
@@ -686,7 +696,7 @@ struct Core {
             return mapped;
         };
         if (need) {
-            const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes;
+            const std::uint64_t keep = launch_reserve();
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
@@ -823,8 +833,9 @@ struct Core {
         const std::uint64_t bank = expert_slot() * held, all = bank * model.banks.size();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = ExpertDeliveryOptions{}.keep_free_bytes + chunk * span_row +
-                                    2 * bank + options.expert_cache_bytes.value_or(0);
+        const std::uint64_t fixed = launch_reserve() + (growing ? kKvHeadroom : 0) +
+                                    chunk * span_row + 2 * bank +
+                                    options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
         if (cache >= all) { return chunk; }
@@ -869,7 +880,7 @@ struct Core {
             const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
             if (tokens <= chunk) { continue; }
             const std::uint64_t extra = std::uint64_t(tokens - chunk) * span_row + words;
-            if (2 * (extra + ExpertDeliveryOptions{}.keep_free_bytes) <= free) { return tokens; }
+            if (2 * (extra + launch_reserve()) <= free) { return tokens; }
         }
         return chunk;
     }

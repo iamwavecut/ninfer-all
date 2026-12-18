@@ -638,6 +638,82 @@ void test_output_session() {
     }
 }
 
+// A thinking budget and --reasoning-loop conclude close the reasoning the model opened with
+// [THINK]: the control span (the guidance, then [/THINK]) ends it, and the model's next tokens are
+// content.
+void test_thinking_control() {
+    const auto frontend = mistral_frontend();
+    const auto prompt   = frontend.prepare(weather_prompt({}));
+    expect(prompt.summary().model_opens_reasoning, "the model opens its reasoning at high effort");
+    std::string looping;
+    for (int step = 0; step < 120; ++step) {
+        looping += "step " + std::to_string(step) + " checks value " +
+                   std::to_string(step * 7919 % 9973) + ". ";
+    }
+    for (int i = 0; i < 60; ++i) {
+        looping += "Wait, let me double-check the case where the list is empty. Then the function "
+                   "returns zero, which matches the expected output, so that case is fine. ";
+    }
+    for (const bool loop : {false, true}) {
+        const std::string mode = loop ? "loop guard" : "thinking budget";
+        auto session           = frontend.make_output_session(
+            prompt, {}, {},
+            loop ? ninfer::ThinkingControlOptions{.loop = ninfer::ReasoningLoopAction::Conclude}
+                           : ninfer::ThinkingControlOptions{.budget = 4});
+        Turn turn;
+        const auto commit = [&] {
+            for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+                (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning
+                                                                   : turn.content) += delta.text;
+            }
+        };
+        const std::vector<ninfer::TokenId> thought = joined({{kThinkOpen}, bytes(looping)});
+        constexpr std::uint32_t kLarge             = 1'000'000;
+        ninfer::runtime::OutputDecision last{};
+        std::size_t consumed = 0;
+        for (const std::size_t width : {std::size_t(1), std::size_t(200)}) {
+            // One token a round until the budget could be reached, then wider rounds.
+            const std::size_t end = width == 1 ? std::size_t(16) : thought.size();
+            for (; consumed < end; consumed += std::min(width, end - consumed)) {
+                const std::size_t n = std::min(width, end - consumed);
+                last = session.preview_model(std::span(thought.data() + consumed, n), kLarge,
+                                             ninfer::FinishReason::OutputLimit);
+                commit();
+                if (last.finished() ||
+                    last.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl) {
+                    break;
+                }
+            }
+            if (last.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl) {
+                break;
+            }
+        }
+        expect(last.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+                   (!loop || session.thinking_stats().loop_detected),
+               mode + " applies the control span");
+        expect(loop || consumed < 16, "the budget closes the reasoning within its first tokens");
+        const auto span = session.pending_control_tokens();
+        const std::vector<ninfer::TokenId> control(span.begin(), span.end());
+        expect(control.size() > 1 && control.back() == kThinkClose &&
+                   frontend.thinking_control_token_count() == control.size(),
+               mode + "'s control span ends with [/THINK]");
+        expect(!session.reasoning_closed(), mode + ": the reasoning is open before the span");
+        const auto forced = session.preview_control(control, kLarge);
+        expect(forced.accepted_tokens == control.size() && !forced.finished(),
+               mode + "'s control span is accepted whole");
+        commit();
+        expect(session.reasoning_closed(), mode + ": [/THINK] closes the reasoning");
+        std::vector<ninfer::TokenId> answer = bytes("Sunny.");
+        answer.push_back(kEos);
+        (void)session.preview_model(answer, kLarge, ninfer::FinishReason::OutputLimit);
+        commit();
+        expect(turn.reasoning.ends_with("directly now.") && turn.content == "Sunny." &&
+                   turn.reasoning.find("[THINK]") == std::string::npos,
+               mode + ": reasoning, then content: [" + turn.reasoning.substr(0, 40) + "...] [" +
+                   turn.content + "]");
+    }
+}
+
 // Whether `grammar` admits `next` after `prefix`.
 bool admits(const std::shared_ptr<ninfer::text::GrammarState>& grammar,
             const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
@@ -805,6 +881,7 @@ int main() {
         test_image_cache_boundary();
         test_decoder();
         test_output_session();
+        test_thinking_control();
         test_call_grammars();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

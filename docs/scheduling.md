@@ -55,7 +55,7 @@ these passes as `shared_prefill_passes`. Requests that arrive together share the
 the others arrive. A branched read, the decision and rerank endpoints' reads of one request, runs
 its state's last chunk and its branches as blocks of these passes, up to 64 blocks a pass.
 
-Gemma 4, Flint, Inkling 2 and DeepSeek-V4.1 share prompt passes too. The prompt step of the
+Gemma 4, Flint, Inkling 2, DeepSeek-V4.1 and Mistral 5 Nano share prompt passes too. The prompt step of the
 request with the shortest remaining prompt takes the next steps of other text prompts that are
 prefilling, shortest remaining first, while they fit `--prefill-chunk` tokens together; a step that
 does not end its prompt may take the room that is left, 64 tokens at least. Every layer's products,

@@ -110,8 +110,8 @@ Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of tw
 them so under `fp8`, its default: 656 bytes a position and layer against `bf16`'s 1,280, with the
 same values; `int8`, `mxfp8` and `bf16p` store these rows, `fp16` the BF16 ones. Its `k8v4`,
 `nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` and `rk2v4-e8` code the keys and values as the other
-families do, the index keys exact, in 352 to 544 bytes; it refuses the sealed formats
-([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)).
+families do, the index keys exact, in 352 to 544 bytes, and its `sk4v4`, `sk4v2` and `sk2v2` seal
+them a 64-token page at a time, the index keys exact ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)).
 
 `rk8v4` is the best all-round choice: rotated INT8 keys with a packed signed int4 value plane,
 about 23% smaller than INT8 for about 0.082% perplexity, and the flattest decode curve of any
