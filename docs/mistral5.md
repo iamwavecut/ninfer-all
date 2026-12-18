@@ -9,8 +9,8 @@ one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight Lic
 applies. [Flash 422B-A24B Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
 has the same blocks at larger dimensions (hidden 5632, 92 layers, 512 experts of width 7168, ten a
 token). The converter and the engine take its geometry from the source and the artifact, and the
-kernel test checks every Mistral 5 kernel at Flash's shapes against its oracle. No Flash artifact
-is published yet.
+kernel test checks every Mistral 5 kernel at Flash's shapes against its oracle. An artifact of an
+abliterated Flash is a [work in progress](#flash-422b-a24b).
 
 ## Run
 
@@ -415,6 +415,30 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   default 240 tokens with reasoning effort none (`NINFER_STOP_THINKING=none`). With
   `NINFER_STOP_PROMPT` set to a step-by-step arithmetic question and `NINFER_STOP_TOKENS=600`, it
   passes without drafts and with MTP.
+
+## Flash 422B-A24B
+
+[mrfakename's abliterated Flash](https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated)
+is published as a work-in-progress [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-NInfer-all)
+of 236.0 GiB: MXFP4 routed experts, BF16 matrices in 12 bits, the Pixtral image encoder and the
+MTP block.
+
+```bash
+hf download WaveCut/NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-NInfer-all NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-ninferall-v4.ninfer --local-dir models
+model=models/NemoChonk-Flash-422B-A24B-Preview-Uncensored-MXFP4-ninferall-v4.ninfer
+ninfer "$model" --expert-residency host --max-context 512 --reasoning-effort low \
+  --max-new 80 --temperature 0 --prompt 'What is the capital of France? Reply with only the city name.'
+```
+
+With host experts on an RTX PRO 6000 Blackwell (96 GB), the GPU held 23.7 GiB of fixed weights, a
+12.1 GiB workspace and a 57.2 GiB expert cache, and the process used 210 GiB of host RAM. The file
+holds an expert profile recorded with it: 128 requests eight at a time and 32 with two MTP drafts,
+over the 36 MoE layers and the MTP block. With the profile the capital question found 75.6% of its
+experts in the cache, 36% without it. The question answers "Paris", and a request for a Fibonacci
+function gives correct code without drafts and with two MTP drafts (88.5% and 90.2% of the drafts
+accepted). The card ran at 400 W instead of its 600 W default, so these runs give no speed. Disk
+experts, images, expert parallelism and long contexts are not yet tested with Flash. The
+[Convert](#convert) command converts Flash's release folder the same way.
 
 ## Convert
 
