@@ -4,13 +4,17 @@
 #include "models/weight_read_ahead.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/expert_parallel.h"
 #include "core/pinned_memory.h"
+#include "core/tensor_parallel.h"
+#include "core/tensor_split.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "models/inkling2/vision_kernels.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/linear.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -66,6 +70,7 @@ constexpr std::size_t state_stride =
 
 struct Executor::Impl {
     const Model& model;
+    DeviceContext& device;
     Options options;
     cudaStream_t stream;
     bool tensor_cores;
@@ -89,6 +94,21 @@ struct Executor::Impl {
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
+    // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
+    // layer from a delivery and cache of its own. Rank 0 routes a call, sends its latent inputs and
+    // routes to the others (route()), which reply with the product rows of their pairs, and takes
+    // those rows beside its own before combine(): every pair's row is the one a single device
+    // computes.
+    struct Peer {
+        cudaStream_t stream = nullptr;
+        std::unique_ptr<ExpertDelivery> delivery;
+        DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+    };
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    std::vector<Peer> peers; // by rank; rank 0's is unused
+    std::unique_ptr<ExpertParallelExchange> exchange;
+    DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
+    std::size_t slot = 0;     // the exchange's, of the call that runs
     // The first sequence's decode step (index 0) and verifications of two to kGraphTokens tokens,
     // and each of its draft steps.
     static constexpr std::uint32_t kGraphTokens = 4;
@@ -167,8 +187,8 @@ struct Executor::Impl {
                                     model.recurrent * state_stride);
     }
 
-    Impl(const Model& m, DeviceContext& device, Options opt)
-        : model(m), options(std::move(opt)), stream(device.entry().stream),
+    Impl(const Model& m, DeviceContext& context, Options opt)
+        : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
           tensor_cores(device.entry().compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()), sequences(options.sequences) {
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
@@ -244,6 +264,7 @@ struct Executor::Impl {
         if (m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
+        if (options.expert_parallel) { plan_ranges(); }
         span_tokens = plan_span();
         if (m.coded) {
             const std::int64_t band = m.head.coded ? std::int64_t(kHeadRows) * hidden : 0;
@@ -252,9 +273,24 @@ struct Executor::Impl {
         }
         reserve(tokens, span_tokens * sizeof(int));
         reserve(streams, span_tokens * span_row);
+        if (!ranges.empty()) {
+            reserve(pack, input_bytes(int(n)));
+            reserve(local, n * selected * sizeof(int));
+            exchange = std::make_unique<ExpertParallelExchange>(device, input_bytes(int(n)),
+                                                                n * selected * latent * sizeof(B));
+            peers.resize(device.size());
+            for (std::size_t r = 1; r < peers.size(); ++r) {
+                RankBinding bind(device, r);
+                Peer& peer = peers[r];
+                CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+                peer.local        = DeviceBuffer(n * selected * sizeof(int));
+                peer.intermediate = DeviceBuffer(n * selected * width * sizeof(B));
+                peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes(int(n)));
+            }
+        }
         if (!m.banks.empty()) {
-            std::vector<ExpertDeliveryLayer> sources;
-            for (const auto& bank : m.banks) { sources.push_back(bank.delivery); }
+            const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
+            std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * selected;
             transport.top_k         = selected;
@@ -266,7 +302,8 @@ struct Executor::Impl {
                 throw std::invalid_argument(
                     "Mistral 5 Nano: the DMA share must be 0..1 and CPU threads 0..256");
             }
-            if (dma_share < 1) {
+            // Under expert parallelism every device copies its misses.
+            if (dma_share < 1 && ranges.empty()) {
                 constexpr int most          = (kernels::grouped_pairs - 1) / selected;
                 cpu_experts                 = std::make_unique<CpuExperts>();
                 transport.cpu.products      = cpu_experts.get();
@@ -278,6 +315,102 @@ struct Executor::Impl {
             }
             delivery = std::make_unique<ExpertDelivery>(device.entry(), m.files, std::move(sources),
                                                         transport);
+            for (std::size_t r = 1; r < peers.size(); ++r) {
+                RankBinding bind(device, r);
+                ExpertDeliveryOptions peer = transport;
+                peer.cpu                   = {};
+                // The delivery serves the calls on the rank's own stream.
+                RankContext rank   = device.rank(r);
+                rank.stream        = peers[r].stream;
+                peers[r].delivery  = std::make_unique<ExpertDelivery>(
+                    rank, m.files, delivery_sources(ranges[r].first, ranges[r].second), peer);
+            }
+        }
+    }
+
+    ~Impl() {
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.stream) { continue; }
+            RankBinding bind(device, r);
+            (void)ninfer::wait_for_stream(peer.stream);
+            peer.delivery.reset();
+            peer.local        = {};
+            peer.intermediate = {};
+            peer.workspace    = {};
+            (void)cudaStreamDestroy(peer.stream);
+        }
+        exchange.reset();
+    }
+
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    // The banks' experts [first, last) of every layer: one device's delivery sources.
+    std::vector<ExpertDeliveryLayer> delivery_sources(std::uint32_t first,
+                                                      std::uint32_t last) const {
+        std::vector<ExpertDeliveryLayer> sources;
+        for (const auto& bank : model.banks) {
+            ExpertDeliveryLayer layer;
+            layer.aliases = bank.delivery.aliases;
+            layer.experts.assign(bank.delivery.experts.begin() + first,
+                                 bank.delivery.experts.begin() + last);
+            sources.push_back(std::move(layer));
+        }
+        return sources;
+    }
+
+    // An expert's bytes in a device slot.
+    std::uint64_t expert_slot() const {
+        std::uint64_t slot = 0;
+        for (const auto& blob : model.banks.front().delivery.experts.front()) {
+            slot += (blob.bytes + blob.zero_tail + 255) / 256 * 256;
+        }
+        return slot;
+    }
+
+    // A call's input to the other devices: its latent rows, then its routes.
+    static std::size_t input_bytes(int n) {
+        return std::size_t(n) * (latent * sizeof(B) + selected * sizeof(int));
+    }
+
+    // Each device's experts: in proportion to --tensor-split, or so that every device's misses
+    // take the same time, its cache holding what its room beside its own buffers allows and its
+    // bus copying the rest (delivery_shares).
+    void plan_ranges() {
+        if (model.banks.empty() || device.size() < 2) {
+            throw std::invalid_argument("Mistral 5 Nano divides host or disk experts over two or "
+                                        "more devices");
+        }
+        std::vector<double> weights = options.expert_split;
+        if (weights.empty()) {
+            const std::size_t n = options.prefill_chunk;
+            const std::uint64_t peer =
+                n * selected * (width + latent) * sizeof(B) + input_bytes(int(n)) +
+                kernels::expert_workspace_bytes(int(n)) + ExpertDeliveryOptions{}.keep_free_bytes;
+            const auto free = rank_free_bytes(device);
+            std::vector<double> room(device.size());
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                // Rank 0 keeps an eighth of its memory for the prompt's spans and workspace.
+                const std::uint64_t keep = r ? peer : peer + free[0] / 8;
+                room[r] = options.expert_cache_bytes ? double(*options.expert_cache_bytes)
+                          : free[r] > keep           ? double(free[r] - keep)
+                                                     : 0.0;
+            }
+            const double all = double(expert_slot()) * experts * double(model.banks.size());
+            weights = delivery_shares(room, rank_host_copy_bandwidth(device), all,
+                                      rank_copy_bandwidth(device));
+        }
+        if (weights.size() != device.size()) {
+            throw std::invalid_argument("--tensor-split needs a weight for every device");
+        }
+        const auto ends = split_experts(experts, weights);
+        for (std::size_t r = 0; r + 1 < ends.size(); ++r) {
+            ranges.emplace_back(std::uint32_t(ends[r]), std::uint32_t(ends[r + 1]));
+        }
+        if (ranges[0].second == 0) {
+            throw std::invalid_argument(
+                "Mistral 5 Nano: the first device of --tensor-split needs a share of the experts");
         }
     }
 
@@ -304,11 +437,8 @@ struct Executor::Impl {
         const std::uint32_t chunk = options.prefill_chunk;
         if (chunk < 64) { return chunk; }
         if (model.banks.empty()) { return coded_span(); }
-        std::uint64_t slot = 0;
-        for (const auto& blob : model.banks.front().delivery.experts.front()) {
-            slot += (blob.bytes + blob.zero_tail + 255) / 256 * 256;
-        }
-        const std::uint64_t bank = slot * experts, all = bank * model.banks.size();
+        const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
+        const std::uint64_t bank = expert_slot() * held, all = bank * model.banks.size();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t fixed = ExpertDeliveryOptions{}.keep_free_bytes + chunk * span_row +
@@ -642,12 +772,65 @@ struct Executor::Impl {
                                                     {l.compress, down, latent, false}}},
                 in, hidden, n);
         kernels::route(gate, l.bias, ids, static_cast<float*>(weights.p), n, stream);
+        const int* held = ids;
+        if (!ranges.empty()) {
+            send_experts(l, down, ids, n);
+            held = static_cast<int*>(local.p);
+            ops::gguf::moe_local_experts(ids, n * selected, 0, int(ranges[0].second),
+                                         static_cast<int*>(local.p), stream);
+        }
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(n)};
-            call = delivery->begin(l.bank, ids, n * selected, stream,
+            call = delivery->begin(l.bank, held, n * selected, stream,
                                    cpu_experts && narrow(n)
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
+        }
+    }
+
+    // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
+    // number): a narrow call's in two stages around the transfer of the missing experts.
+    static void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
+                              int count, const int* ids, const B* x, B* intermediate, B* products,
+                              void* workspace, int n, cudaStream_t on) {
+        const auto table = from.tables(l.bank);
+        if (narrow(n)) {
+            kernels::narrow_experts(l, table, count, c.cached_ids, x, intermediate, products, n,
+                                    on);
+            from.await(on);
+            kernels::narrow_experts(l, table, count, c.missing_ids, x, intermediate, products, n,
+                                    on);
+        } else {
+            from.await(on);
+            kernels::expert_products(l, table, count, ids, x, intermediate, products, workspace,
+                                     n, on);
+        }
+    }
+
+    // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
+    // and routes go to every other device, which computes the rows of its experts' pairs on its
+    // own stream and replies with them.
+    void send_experts(const Layer& l, const B* down, const int* ids, int n) {
+        const std::size_t pairs = std::size_t(n) * selected, rows = n * latent * sizeof(B);
+        auto* in                = static_cast<std::byte*>(pack.p);
+        CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
+                                   stream));
+        const std::size_t bytes = input_bytes(n);
+        slot                    = exchange->send(pack.p, bytes, stream);
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            RankBinding bind(device, r);
+            Peer& peer  = peers[r];
+            auto* input = static_cast<std::byte*>(exchange->receive(r, bytes, slot, peer.stream));
+            auto* mine  = static_cast<int*>(peer.local.p);
+            const auto [first, last] = ranges[r];
+            ops::gguf::moe_local_experts(reinterpret_cast<const int*>(input + rows), int(pairs),
+                                         int(first), int(last), mine, peer.stream);
+            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
+            held_products(l, *peer.delivery, c, int(last - first), mine,
+                          reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
+                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
+            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
         }
     }
 
@@ -660,26 +843,29 @@ struct Executor::Impl {
 
     // The routed experts after route(): `sum` takes their latent sum.
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
-        const auto table  = delivery ? delivery->tables(l.bank) : nullptr;
         const auto* share = static_cast<const float*>(weights.p);
+        const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * selected * width;
-        if (delivery && narrow(n)) {
-            // The experts at hand run while the others arrive or the CPU computes them.
-            const auto stage = [&](const int* ids) {
-                kernels::narrow_experts(l, table, ids, down, tmp, products, n, stream);
-            };
-            stage(call.cached_ids);
-            delivery->await(stream);
-            stage(call.missing_ids);
+        if (!delivery) {
+            kernels::moe(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, stream);
+        } else {
+            // A narrow call's experts at hand run while the others arrive or the CPU computes them.
+            held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
+                          ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
+                          products, routing.p, n, stream);
             if (call.cpu) {
                 kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
                                    call.cpu, n, stream);
             }
+            if (!ranges.empty()) {
+                const auto parts =
+                    exchange->collect(std::size_t(n) * selected * latent * sizeof(B), slot, stream);
+                for (std::size_t r = 1; r < peers.size(); ++r) {
+                    kernels::gather_rows(static_cast<const B*>(parts[r - 1]), products, ids,
+                                         int(ranges[r].first), int(ranges[r].second), n, stream);
+                }
+            }
             kernels::combine(l, products, share, sum, n, stream);
-        } else {
-            if (delivery) { delivery->await(stream); }
-            kernels::moe(l, table, static_cast<int*>(indices.p), share, down, tmp, products, sum,
-                         routing.p, n, stream);
         }
         linear(l.expand, sum, routed, hidden, latent, n);
     }
@@ -1061,6 +1247,16 @@ std::uint32_t Executor::prompt_step() const { return impl_->span_tokens; }
 Memory Executor::memory() const {
     auto out = impl_->memory;
     if (impl_->delivery) { out.experts = impl_->delivery->memory(); }
+    for (std::size_t r = 1; r < impl_->peers.size(); ++r) {
+        const auto m = impl_->peers[r].delivery->memory();
+        out.experts.cache_bytes += m.cache_bytes;
+        out.experts.bank_bytes += m.bank_bytes;
+        out.experts.metadata_bytes += m.metadata_bytes;
+        out.experts.pinned_bytes += m.pinned_bytes;
+        out.experts.cache_slots += m.cache_slots;
+        out.experts.banks += m.banks;
+        out.experts.lent_slots += m.lent_slots;
+    }
     return out;
 }
 
@@ -1068,14 +1264,36 @@ cudaStream_t Executor::head_stream() const { return impl_->stream; }
 
 void Executor::check_experts() const {
     if (impl_->delivery) { impl_->delivery->check(); }
+    for (std::size_t r = 1; r < impl_->peers.size(); ++r) { impl_->peers[r].delivery->check(); }
 }
 
 ExpertDeliveryStats Executor::expert_stats() const {
-    return impl_->delivery ? impl_->delivery->stats() : ExpertDeliveryStats{};
+    auto out = impl_->delivery ? impl_->delivery->stats() : ExpertDeliveryStats{};
+    for (std::size_t r = 1; r < impl_->peers.size(); ++r) {
+        out = out + impl_->peers[r].delivery->stats();
+    }
+    return out;
 }
 
 ExpertRouteCounts Executor::expert_totals() const {
-    return impl_->delivery ? impl_->delivery->totals() : ExpertRouteCounts{};
+    if (!impl_->delivery) { return {}; }
+    auto out = impl_->delivery->totals();
+    // Under expert parallelism every device's counts at its experts' places.
+    for (std::size_t r = 1; r < impl_->peers.size(); ++r) {
+        const auto first  = impl_->ranges[r].first;
+        const auto counts = impl_->peers[r].delivery->totals();
+        for (std::size_t layer = 0; layer < counts.size(); ++layer) {
+            out[layer].resize(std::max<std::size_t>(out[layer].size(), first + counts[layer].size()));
+            for (std::size_t e = 0; e < counts[layer].size(); ++e) {
+                out[layer][first + e] += counts[layer][e];
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> Executor::expert_ranges() const {
+    return impl_->ranges;
 }
 
 std::string Executor::expert_cpu_description() const {
@@ -1110,7 +1328,25 @@ void Executor::warm_up() {
         }
         CUDA_CHECK(ninfer::wait_for_stream(p.stream));
     }
-    if (p.delivery) { p.delivery->prime(options().profile ? &*options().profile : nullptr); }
+    if (!p.delivery) { return; }
+    const auto& profile = options().profile;
+    if (p.ranges.empty()) {
+        p.delivery->prime(profile ? &*profile : nullptr);
+        return;
+    }
+    // Each device's slice of the routing profile.
+    for (std::size_t r = 0; r < p.ranges.size(); ++r) {
+        std::optional<ExpertRouteCounts> slice;
+        if (profile) {
+            slice.emplace();
+            for (const auto& layer : *profile) {
+                slice->emplace_back(layer.begin() + p.ranges[r].first,
+                                    layer.begin() + p.ranges[r].second);
+            }
+        }
+        RankBinding bind(p.device, r);
+        (r ? *p.peers[r].delivery : *p.delivery).prime(slice ? &*slice : nullptr);
+    }
 }
 
 void Executor::set_media(std::uint32_t slot, const qwen3_5::PreparedPromptData& prompt) {

@@ -634,7 +634,7 @@ every layer over it (`Executor::run_tensor_segment`, `models/qwen4_exp/executor.
 
 ### Expert parallelism of the other MoE families
 
-Gemma 4, Flint, DeepSeek-V4.1-Flash and Inkling 2 keep every layer on rank 0 and divide only the
+Gemma 4, Flint, DeepSeek-V4.1-Flash, Mistral 5 Nano and Inkling 2 keep every layer on rank 0 and divide only the
 routed experts of each MoE block: rank r holds `e_{r+1} - e_r` experts of every block, a share of
 `--tensor-split`'s weights (`split_shares` over single experts). By default these are experts
 `[e_r, e_{r+1})`. With `--expert-placement hot` (Gemma 4, Flint and Inkling 2) each block's experts
@@ -672,12 +672,12 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
 - **Residency.** Gemma 4, Flint and Inkling 2 divide device-resident experts: each
   rank binds its experts' rows of every bank as a piece of its own (one row range per run of
   consecutive experts, with the matrix kernel's zero tail) and builds expert tables whose other
-  entries are null. DeepSeek-V4.1-Flash, whose experts live in
-  pinned host memory or the artifact's files, gives every rank an `ExpertDelivery` of its own over
+  entries are null. DeepSeek-V4.1-Flash and Mistral 5 Nano, whose experts live in
+  pinned host memory or the artifact's files, give every rank an `ExpertDelivery` of its own over
   its experts (tables of those alone, local ids from `moe_local_experts`): its own layer banks and
   device cache, filled over its own bus. Without `--tensor-split` the device families size the
   shares by each card's copy bandwidth within its free memory (`models::default_expert_split`).
-  DeepSeek sizes them once the deliveries are about to start, so that every rank's misses take the
+  DeepSeek and Nano size them once the deliveries are about to start, so that every rank's misses take the
   same time over its bus (`delivery_shares`): rank r's cache holds `room_r` bytes of its share
   (its free memory beside the delivery's tables and the launch reserve, 320 MiB with CUDA graphs and
   64 MiB without; rank 0's beside the model, its caches and workspace) and its bus copies the rest
@@ -693,8 +693,17 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   DeepSeek runs a prompt in spans as on one device
   ([prompt spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans)): the span's buffers stay on rank 0, every MoE
   call keeps a chunk's width, and each rank's delivery fills a block's bank once for all of the
-  span's chunks. Refused: Gemma 4's, Flint's and Inkling 2's host or disk experts, DeepSeek's
-  device experts and its CPU share (`--expert-dma-share`, `--expert-cpu-threads`).
+  span's chunks; so does Nano. Refused: Gemma 4's, Flint's and Inkling 2's host or disk experts,
+  DeepSeek's and Nano's device experts and their CPU share (`--expert-dma-share`,
+  `--expert-cpu-threads`).
+- **Mistral 5 Nano's rows.** Nano's routed experts end in a latent combine that normalizes each
+  token's weighted sum, so its ranks reply with their pairs' BF16 product rows (`[pairs][768]`, the
+  rows of other ranks' pairs left as they were) in place of a weighted part. Rank 0 sends the call's
+  latent rows and routes, computes its own pairs meanwhile, takes each rank's rows of the pairs its
+  experts hold (`gather_rows`) and runs the combine as one device does. Each pair's row comes from
+  the kernel one device runs for a call of that width (narrow below 160 pairs, grouped above), and
+  a row depends only on its pair, so every call equals one device's bit for bit at any width. Rank 0
+  keeps at least the first expert; a split that leaves it none is refused.
 
 Measured on 2x RTX 3090 (Vast, PCIe 4.0 x16, no peer access, so the mapped host transport;
 2026-10-26; `scripts/pods/serve_ab.py`, greedy, four short prompts of 256 tokens and a prompt of

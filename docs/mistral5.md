@@ -2,7 +2,8 @@
 
 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
-on one CUDA GPU. The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
+on one CUDA GPU, or with its host or disk experts divided over several
+([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
 contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
 one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
 applies. Flash 422B uses different dimensions.
@@ -34,8 +35,8 @@ on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
 copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
-CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Tensor
-parallelism and pipeline stages are unavailable for this model.
+CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Pipeline
+stages are unavailable for this model.
 A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
@@ -118,15 +119,15 @@ limit.
 | | | 64,000 | 40.9 s | 1,570 | 42.0 | — |
 | Quadro RTX 6000, 250 W | RAM | 4,096 | 5.6 s | 729 | 35.0 | 31.0 |
 | | | 64,000 | 114.6 s | 559 | 33.2 | 31.6 |
-| | Disk | 4,096 | 7.3 s | 559 | 25.7 | — |
-| | | 64,000 | 163.9 s | 390 | 24.6 | — |
+| | Disk | 4,096 | 5.6 s | 727 | 26.0 | — |
+| | | 64,000 | 132.9 s | 482 | 25.4 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 41.6 s | 99 | 15.0 | — |
 | | | 64,000 | 1,028 s | 62 | 12.6 | — |
 | | Disk | 4,096 | 41.5 s | 99 | 15.2 | — |
 | | | 64,000 | 1,028 s | 62 | 12.7 | — |
 
-The V100 and P40 rows are from the file with BF16 matrices. The P40 rows, the Quadro RTX 6000's
-disk rows and its 64,000-token rate with drafts are from BF16 cache rows, measured before E4M3 rows
+The V100 and P40 rows are from the file with BF16 matrices. The P40 rows and the Quadro RTX 6000's
+64,000-token rate with drafts are from BF16 cache rows, measured before E4M3 rows
 became the default; E4M3 rows now run as fast on these cards (1,480 against 1,490 tok/s for 4,096
 tokens on the V100, 559 against 496 tok/s for 64,000 on the Quadro RTX 6000). The time to
 the first token and the prompt rate are from the request without drafts. With RAM experts they
@@ -158,6 +159,44 @@ gets alone:
 | RTX PRO 6000 | GPU | 167.9 | 275.1 | 403.7 | 564.6 |
 | | RAM, 16 GiB GPU cache | 124.9 | 229.9 | 329.0 | 430.0 |
 | RTX 3090 | RAM, automatic GPU cache | 63.2 | 103.7 | 140.1 | 166.4 |
+
+## Expert parallelism
+
+With host or disk experts, `--tensor-parallel` divides the 512 routed experts of every layer, the
+MTP block's included, over the GPUs that `--devices` names:
+
+```bash
+ninfer "$model" --devices 0,1 --tensor-parallel --expert-residency host \
+  --prompt 'Write a Python function to sum a list.'
+```
+
+Each GPU serves one range of experts with transfer banks, a device cache and a copy stream of its
+own, and copies its misses from pinned RAM or the file. The first GPU holds the other weights, the
+context and the head. It routes each call and sends the tokens' 768-wide latent rows with their
+routes to the other GPUs, which return a BF16 product row for each of their pairs. The first GPU
+combines a token's ten rows in the order one GPU uses, so the answers are those of one GPU, bit
+for bit. The start log names each GPU's range. `--tensor-split` sets the shares; by default they
+follow each card's free memory and measured host copy speed, and a split that leaves the first GPU
+no experts is refused. `--expert-residency device`, `--expert-dma-share` and
+`--expert-cpu-threads` are refused with `--tensor-parallel`.
+
+Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
+answer is the same:
+
+| Experts | Input tokens | GPUs | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| RAM | 4,096 | 1 | 5.6 s | 735 | 35.5 | 33.0 |
+| | | 2 | 3.4 s | 1,190 | 49.0 | 47.3 |
+| | 64,000 | 1 | 113.5 s | 564 | 32.7 | — |
+| | | 2 | 80.7 s | 793 | 42.0 | — |
+| Disk | 4,096 | 1 | 5.6 s | 727 | 26.0 | — |
+| | | 2 | 3.4 s | 1,200 | 47.1 | — |
+| | 64,000 | 1 | 132.9 s | 482 | 25.4 | — |
+| | | 2 | 82.3 s | 777 | 42.6 | — |
+
+The two cards cache 31.0 GiB of experts against 9.95 GiB on one, and each copies its misses over
+its own bus. The disk rows read the file from the page cache. Two drafts decode slower than none
+on these cards, with one GPU and with two.
 
 ## Prefix reuse
 

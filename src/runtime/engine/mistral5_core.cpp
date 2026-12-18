@@ -49,8 +49,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& hybrid = options.hybrid_experts;
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
-    if (device.size() != 1 || options.tensor_parallel ||
-        (options.enable_vision && options.vision_residency != VisionResidency::Auto &&
+    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
+        throw std::invalid_argument("Mistral 5 Nano runs on one GPU, or divides its routed experts "
+                                    "over several with --tensor-parallel");
+    }
+    if (options.tensor_parallel && (options.expert_residency == ExpertResidency::Device ||
+                                    hybrid.dma_share || hybrid.cpu_threads != 0)) {
+        throw std::invalid_argument("--tensor-parallel divides Mistral 5 Nano's experts over the "
+                                    "devices from host memory or the files "
+                                    "(--expert-residency host|disk), every device copying its "
+                                    "misses (no --expert-dma-share or --expert-cpu-threads)");
+    }
+    if ((options.enable_vision && options.vision_residency != VisionResidency::Auto &&
          options.vision_residency != VisionResidency::Resident) ||
         (!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
         (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 3)) ||
@@ -59,7 +69,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         spec.draft_experts || !spec.draft_model.empty() ||
         (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
         throw std::invalid_argument(
-            "Mistral 5 Nano runs on one GPU with context lookup or up to three MTP drafts");
+            "Mistral 5 Nano runs with context lookup or up to three MTP drafts");
     }
     const float floor = spec.draft_min_p.value_or(0.0F);
     if (!(floor >= 0.0F && floor <= 1.0F) || (!mtp && floor > 0.0F)) {
@@ -152,6 +162,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};
+    run.expert_parallel    = options.tensor_parallel;
+    run.expert_split       = options.tensor_split;
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
@@ -187,6 +199,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         "Mistral 5 Nano, %u sequences, %u prompt rows%s, %.0f MiB state, %.0f MiB expert cache",
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         double(memory.experts.cache_bytes) / 1048576);
+    if (const auto ranges = instance->executor->expert_ranges(); !ranges.empty()) {
+        std::string list;
+        for (const auto& [first, last] : ranges) {
+            if (!list.empty()) { list += ", "; }
+            list += first == last ? "none"
+                                  : std::to_string(first) + "-" + std::to_string(last - 1);
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Nano: expert parallelism, routed experts by device %s, each "
+                           "served by its own delivery and cache",
+                           list.c_str());
+    }
     if (!model->banks.empty()) {
         const auto cpu = instance->executor->expert_cpu_description();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
