@@ -95,9 +95,9 @@ limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.45 s | 9,170 | 192.9 | 273.2 |
-| | | 64,000 | 6.0 s | 10,600 | 184.8 | 260.0 |
-| | | 1,000,000 | 119.2 s | 8,390 | 118.9 | 155.2 |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.40 s | 10,200 | 193.3 | 277.9 |
+| | | 64,000 | 4.9 s | 13,000 | 184.9 | 254.6 |
+| | | 1,000,000 | 101.3 s | 9,870 | 119.1 | 161.6 |
 | | RAM, 16 GiB GPU cache | 4,096 | 0.65 s | 6,250 | 130.3 | 152.4 |
 | | | 64,000 | 6.2 s | 10,300 | 120.2 | 160.3 |
 | RTX 5090, 575 W | RAM | 4,096 | 1.1 s | 3,800 | 110.8 | 127.4 |
@@ -183,7 +183,9 @@ router and the experts' latent projections, which the GPU reads faster in BF16. 
 reads the 12-bit words directly. A wider call decodes a whole matrix to BF16 and multiplies it as
 before, so either file gives the same answers. In a prompt that runs layer by layer, a layer's
 matrices are decoded once for the whole span; with the experts on the GPU, 12-bit matrices make a
-long prompt run in such spans too.
+long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
+multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
+chunks of 2048, whose routes size the transfer buffers.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. The recurrence runs in spans of 64
 tokens as one affine update. Tensor cores also score a chunk's index queries and run its

@@ -134,7 +134,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
                                              "mistral5", widths, reader.directory().expert_counts);
     }
-    const auto ceiling = std::min({2048U, options.prefill_chunk ? options.prefill_chunk : 2048U,
+    // Experts on the GPU take chunks of up to 8192 tokens: each expert then multiplies four times
+    // the rows a launch. Host and disk experts keep 2048, whose routes size the transfer buffers
+    // that would otherwise come out of the expert cache.
+    const std::uint32_t widest = model->banks.empty() ? 8192U : 2048U;
+    const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
                                    std::max(256U, options.max_context)});
     for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
         run.prefill_chunk = chunk;
