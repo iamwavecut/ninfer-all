@@ -200,15 +200,16 @@ int index_rows(int context, int n);
 template <class G>
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
-// The attention on tensor cores; false on a card without those instructions. A call of a few tokens
-// divides each token's positions, `parts` holding attention_parts values a token.
+// The attention on tensor cores; false on a card without those instructions, and on Turing for all
+// but E4M3 rows in calls of more than piece_tokens tokens. A call of a few tokens divides each
+// token's positions, `parts` holding attention_parts values a token.
 inline constexpr int attention_pieces = 16;
 template <class G>
 inline constexpr int attention_parts = attention_pieces * G::query_heads * (256 + 2);
 template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
-// The cards without attend_tiles divide the positions of calls of up to piece_tokens tokens into
+// The calls attend_tiles leaves divide the positions of calls of up to piece_tokens tokens into
 // attention_pieces; merge_pieces makes the pieces' softmaxes one.
 inline constexpr int piece_tokens = 4;
 template <class G>

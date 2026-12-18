@@ -481,7 +481,7 @@ __device__ __forceinline__ float heads_sum(float d0, float d1) {
 // room for four blocks on a Turing SM (four heads a block took 40% longer on the Quadro RTX 6000).
 constexpr int kHeads = 2;
 
-// Block (token, kHeads heads, piece), on the cards without the tensor-core kernel: the piece's
+// Block (token, kHeads heads, piece), for the calls attend_tiles leaves: the piece's
 // share of the token's positions, index_top / gridDim.y of them, for heads that share each key and
 // value row the block loads and widens. A lane holds eight consecutive dimensions; a warp takes
 // every eighth position. One piece writes the rows; more leave their value sums, largest score and

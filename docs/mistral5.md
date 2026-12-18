@@ -383,11 +383,13 @@ is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them 
 their own: its E2M1 values are FP16 values, and each input row, a token's or an intermediate one,
 becomes FP16 times the power of two that brings its largest value below 2^15. The recurrence runs
 in spans of 64 tokens as one affine update. Tensor cores also score a chunk's index queries and run
-its attention; Pascal and Volta use FP32 kernels for both steps, Turing for its attention and for
-index keys in `bf16` or `fp16` rows. Turing's FP16 tensor cores score the queries against the E4M3
-index keys of every other format: E4M3 values are FP16 values, and each query row becomes FP16
-times a power of two, as an expert's input row does. Volta and Turing multiply a wide call's BF16
-matrices and inputs as their FP16 values on the tensor cores, as other families' wide calls do there
+its attention; Pascal and Volta use FP32 kernels for both steps, Turing for index keys in `bf16` or
+`fp16` rows and for attention over rows other than `fp8`. Turing's FP16 tensor cores score the
+queries against the E4M3 index keys of every other format, and run the attention over `fp8` rows:
+E4M3 values are FP16 values, each query row becomes FP16 times a power of two, as an expert's input
+row does, and the probabilities enter in three FP16 parts that keep all their bits. Volta and
+Turing multiply a wide call's BF16 matrices and inputs as their FP16 values on the tensor cores, as
+other families' wide calls do there
 ([Volta](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)); Pascal
 multiplies them as FP32 ones in cuBLAS.
 
