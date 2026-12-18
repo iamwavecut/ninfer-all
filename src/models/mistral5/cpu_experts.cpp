@@ -65,13 +65,16 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
     }
 }
 
-CpuExperts::CpuExperts(int routes, ops::GgufCpuBackend backend)
-    : routes_(routes), backend_(ops::gguf_cpu_backend_selected(backend)) {}
+CpuExperts::CpuExperts(int latent, int width, int routes, ops::GgufCpuBackend backend)
+    : latent_(latent), width_(width), routes_(routes),
+      backend_(ops::gguf_cpu_backend_selected(backend)) {}
 
-std::size_t CpuExperts::input_bytes(int tokens) { return std::size_t(tokens) * latent * 2; }
+std::size_t CpuExperts::input_bytes(int latent, int tokens) {
+    return std::size_t(tokens) * latent * 2;
+}
 
-std::size_t CpuExperts::product_bytes(int tokens, int routes) {
-    return std::size_t(routes) * input_bytes(tokens);
+std::size_t CpuExperts::product_bytes(int latent, int tokens, int routes) {
+    return std::size_t(routes) * input_bytes(latent, tokens);
 }
 
 ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
@@ -81,6 +84,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
+    const int latent = latent_, width = width_;
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
     inputs_.resize(std::size_t(pairs / routes_) * latent);
     for (std::size_t i = 0; i < inputs_.size(); ++i) {
@@ -144,7 +148,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     phase(true);
     phase(false);
     const auto done = work.pool ? work.pool->finished() : Clock::now();
-    return {product_bytes(pairs / routes_, routes_),
+    return {product_bytes(latent, pairs / routes_, routes_),
             std::chrono::duration<double, std::micro>(done - started).count()};
 }
 

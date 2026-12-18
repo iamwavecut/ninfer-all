@@ -74,9 +74,10 @@ __global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, in
 // with it, thread v holds row v of the span's state and reads the tokens' outputs. A token's three
 // raw keys reach shared memory while the token before runs. One block an SM: without that bound
 // ptxas gives Pascal's threads 32 registers for the column and keeps the rest in local memory.
-template <bool Output>
+template <class G, bool Output>
 __global__ void __launch_bounds__(Output ? value : kColumns, 1)
     transition_kernel(Delta d, Weight a_log, Weight dt, float* states, float* maps, int n) {
+    constexpr int heads = G::heads;
     constexpr int kThreads = Output ? value : kColumns, kWords = 3 * (key / 2) / kThreads;
     __shared__ __align__(16) float ks[2][3][key];
     __shared__ __align__(16) float qs[Output ? 2 : 1][Output ? key : 4];
@@ -142,7 +143,7 @@ __global__ void __launch_bounds__(Output ? value : kColumns, 1)
     const auto run = [&](Token& z, int t) {
         const int at = t & 1;
         // The caller staged token t. Its scalars stay in this thread's registers.
-        const float decay = decay_of(__bfloat162float(z.decay), rate, bias);
+        const float decay = decay_of<G>(__bfloat162float(z.decay), rate, bias);
 #pragma unroll
         for (int i = 0; i < key; ++i) { s[i] *= decay; }
 #pragma unroll 1
@@ -226,8 +227,10 @@ __global__ void __launch_bounds__(Output ? value : kColumns, 1)
 // Block (head, strip): kStrip rows of the head's state through the spans in order, S[v] <-
 // N[v] + sum_j S[v][j] M[j]. Thread (v, g) keeps eight keys of row v. M's rows pass through shared
 // memory 32 at a time, the next ones and the next span's N already on their way.
+template <class G>
 __global__ void __launch_bounds__(kStrip* key / 8)
     pass_kernel(float* state, float* states, const float* maps, int spans) {
+    constexpr int heads = G::heads;
     constexpr int kRows = 32, kThreads = kStrip * key / 8, kPieces = key / kRows;
     constexpr int kLoads = kRows * key / 4 / kThreads;
     __shared__ __align__(16) float ss[kStrip][key];
@@ -301,29 +304,37 @@ B* convolve(B* x, Weight weights, B* past, B* edges, int n, cudaStream_t stream)
 
 } // namespace
 
+template <class G>
 std::size_t span_workspace_bytes(int n) {
     const std::size_t spans = (n + kSpan - 1) / kSpan, segments = (n + kSegment - 1) / kSegment;
-    return 256 + std::max(3 * (segments + 1) * (3072 + 9216 + 4608) * sizeof(B),
-                          spans * heads * key * (kColumns + value) * sizeof(float));
+    return 256 + std::max(std::size_t(history<G>) * (segments + 1) * sizeof(B),
+                          spans * G::heads * key * (kColumns + value) * sizeof(float));
 }
 
+template <class G>
 void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n,
                  cudaStream_t stream) {
+    constexpr int q = G::heads * key, k = 3 * q, v = 3 * G::heads * value;
     const auto base = (reinterpret_cast<std::uintptr_t>(workspace) + 255) / 256 * 256;
     B* edges        = reinterpret_cast<B*>(base);
-    edges           = convolve<3072>(d.q, l.q_conv, conv, edges, n, stream);
-    edges           = convolve<9216>(d.k, l.k_conv, conv + 3 * 3072, edges, n, stream);
-    (void)convolve<4608>(d.v, l.v_conv, conv + 3 * (3072 + 9216), edges, n, stream);
+    edges           = convolve<q>(d.q, l.q_conv, conv, edges, n, stream);
+    edges           = convolve<k>(d.k, l.k_conv, conv + 3 * q, edges, n, stream);
+    (void)convolve<v>(d.v, l.v_conv, conv + 3 * (q + k), edges, n, stream);
     const int spans = (n + kSpan - 1) / kSpan;
     auto* states    = reinterpret_cast<float*>(base);
-    auto* maps      = states + std::int64_t(spans) * state_values;
-    transition_kernel<false>
-        <<<dim3(heads, spans), kColumns, 0, stream>>>(d, l.a_log, l.dt, states, maps, n);
-    pass_kernel<<<dim3(heads, value / kStrip), kStrip * key / 8, 0, stream>>>(state, states, maps,
-                                                                              spans);
-    transition_kernel<true>
-        <<<dim3(heads, spans), value, 0, stream>>>(d, l.a_log, l.dt, states, maps, n);
+    auto* maps      = states + std::int64_t(spans) * state_values<G>;
+    transition_kernel<G, false>
+        <<<dim3(G::heads, spans), kColumns, 0, stream>>>(d, l.a_log, l.dt, states, maps, n);
+    pass_kernel<G><<<dim3(G::heads, value / kStrip), kStrip * key / 8, 0, stream>>>(
+        state, states, maps, spans);
+    transition_kernel<G, true>
+        <<<dim3(G::heads, spans), value, 0, stream>>>(d, l.a_log, l.dt, states, maps, n);
     CUDA_CHECK(cudaGetLastError());
 }
+
+template std::size_t span_workspace_bytes<Nano>(int);
+template std::size_t span_workspace_bytes<Flash>(int);
+template void delta_spans<Nano>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
+template void delta_spans<Flash>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
 
 } // namespace ninfer::models::mistral5::kernels

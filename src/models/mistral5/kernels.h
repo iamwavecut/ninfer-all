@@ -12,10 +12,12 @@
 
 namespace ninfer::models::mistral5::kernels {
 
-using B                           = __nv_bfloat16;
-inline constexpr int history      = 3 * (3072 + 9216 + 4608);
-inline constexpr int state_values = heads * key * value;
-inline constexpr int cache_width  = 256 + 256 + 128;
+// The functions that depend on the geometry take it as G (Nano or Flash, weights.h).
+using B = __nv_bfloat16;
+// The convolutions' last three rows of the queries, keys and values, and a layer's recurrent state.
+template <class G> inline constexpr int history = 3 * (G::heads * key + 3 * G::heads * (key + value));
+template <class G> inline constexpr int state_values = G::heads * key * value;
+inline constexpr int cache_width = 256 + 256 + 128;
 // The bytes a position takes in a layer's cache (kv_rows.h). A target layer rounds its keys, values
 // and index keys to E4M3 over one power of two a 128; its exact rows store them so: the codes of
 // the keys (bytes 0-255), the values (256-511) and the index keys (512-639), then each 128's power
@@ -31,10 +33,15 @@ void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
 void vision_activation(B* gate, const B* up, int count, cudaStream_t stream);
 void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream);
 void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream);
+template <class G>
 void overlay(float* streams, const B* vectors, int n, cudaStream_t stream);
+template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
+template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
+template <class G>
 void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream);
+template <class G>
 void write(float* streams, const Connection& connection, const B* update, const B* extra, int n,
            cudaStream_t stream);
 // The BF16 product of a wide call where cuBLAS multiplies no BF16 matrices (below sm_80): tiles of
@@ -55,39 +62,49 @@ void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int 
                  bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 // The `routes` experts of each token (`selected` as trained, up to most_selected with
-// --experts-per-token) by score and bias, weighted by their scores over the chosen ones; `held`
-// adds its bias to the score of each expert the device holds (expert_route_bias.h) before the
-// ranking. A call's pairs are token-major: pair p is token p / routes's.
+// --experts-per-token) by score (Flash: by logit) and bias, weighted by their scores over the
+// chosen ones; `held` adds its bias to the score of each expert the device holds
+// (expert_route_bias.h) before the ranking. A call's pairs are token-major: pair p is token
+// p / routes's.
+template <class G>
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
            cudaStream_t stream, const ExpertRouteBias& held = {});
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
+template <class G>
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
          int routes, cudaStream_t stream);
+template <class G>
 std::size_t expert_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
 // IDs number. A pair whose ID is -1 leaves its product row alone.
 // The products of a call of fewer than grouped_pairs pairs.
+template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream);
 // The products of a call, narrow or grouped by its pairs.
+template <class G>
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
+template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  int routes, cudaStream_t stream);
 // ids[i] = map[ids[i]] for the `count` IDs: a hot placement's numbering of a call's routes.
 void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
 // The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says
 // that there are any (ExpertDelivery::Call).
+template <class G>
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
                int n, int routes, cudaStream_t stream);
 // The weighted and normalized latent sum of each token's products.
+template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream);
+template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream);
@@ -104,9 +121,12 @@ struct Trail {
 };
 
 // `workspace` (span_workspace_bytes) serves the calls that run in spans (recurrence.cu).
+template <class G>
 void delta(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream);
+template <class G>
 std::size_t span_workspace_bytes(int n);
+template <class G>
 void delta_spans(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n,
                  cudaStream_t stream);
 
@@ -121,15 +141,19 @@ struct Attention {
 };
 
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
+template <class G>
 void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
                  Weight norm_h, B* paired, int n, cudaStream_t stream);
+template <class G>
 void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream);
+template <class G>
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream);
 
 // The graph reads a dynamic base. An eager call knows how many positions it can reach.
 // `a.scores` holds `rows` token rows of index_stride(limit) at a time, and `parts` the partial
 // results of a call of a few tokens (attention_parts).
+template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream);
 
@@ -139,16 +163,21 @@ inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; 
 inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
 
 int index_rows(int context, int n);
+template <class G>
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
 // The attention on tensor cores; false on a card without those instructions. A call of a few tokens
 // divides each token's positions, `parts` holding attention_parts values a token.
-inline constexpr int attention_pieces = 16, attention_parts = attention_pieces * 16 * (256 + 2);
+inline constexpr int attention_pieces = 16;
+template <class G>
+inline constexpr int attention_parts = attention_pieces * G::query_heads * (256 + 2);
+template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
 // The cards without attend_tiles divide the positions of calls of up to piece_tokens tokens into
 // attention_pieces; merge_pieces makes the pieces' softmaxes one.
 inline constexpr int piece_tokens = 4;
+template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 
 // Matrices [rows][cols] (Matrix: BF16 words, 12-bit or MXFP8) over the same BF16 input rows

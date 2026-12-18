@@ -15,13 +15,15 @@ namespace ninfer::models::mistral5 {
 
 class CpuExperts final : public ExpertCpuProducts {
 public:
-    // `routes` experts a token (kernels::route).
-    explicit CpuExperts(int routes, ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic);
+    // The experts of a model whose latent rows have `latent` values and whose experts `width` rows,
+    // `routes` of them a token (kernels::route).
+    CpuExperts(int latent, int width, int routes,
+               ops::GgufCpuBackend backend = ops::GgufCpuBackend::Automatic);
 
     // The tokens' BF16 latents [tokens][latent], what a call passes to ExpertDelivery::begin.
-    [[nodiscard]] static std::size_t input_bytes(int tokens);
+    [[nodiscard]] static std::size_t input_bytes(int latent, int tokens);
     // BF16 rows [pairs][latent] of a call; those of the GPU's pairs are left as they were.
-    [[nodiscard]] static std::size_t product_bytes(int tokens, int routes);
+    [[nodiscard]] static std::size_t product_bytes(int latent, int tokens, int routes);
 
     [[nodiscard]] bool supports(std::size_t) const override { return true; }
 
@@ -37,7 +39,7 @@ private:
         std::size_t at           = 0; // its first column of middle_ and rows_
     };
 
-    int routes_;
+    int latent_, width_, routes_;
     ops::GgufCpuBackend backend_;
     std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;

@@ -1,5 +1,5 @@
-// The sparse attention of a prompt chunk: sixteen query heads a token over one key and value head,
-// on the 2048 positions its four index heads score highest.
+// The sparse attention of a prompt chunk: G::query_heads query heads a token (16 or 32) over one key
+// and value head, on the 2048 positions its G::index_heads index heads (4 or 8) score highest.
 #include "models/mistral5/kv_rows.cuh"
 
 #include "core/device_launch.h"
@@ -31,20 +31,23 @@ __device__ __forceinline__ unsigned sortable(float f) {
 }
 
 // ---- Scores -------------------------------------------------------------------------------------
-// Block (x, y): sixteen tokens against every gridDim.x-th tile of 64 keys. The tokens' four heads
-// lie eight rows apart in shared memory, so that one thread holds all four dots of its token and
-// adds their weighted positive parts in head order. After the scores come the largest of every 32.
+// Block (x, y): sixteen tokens against every gridDim.x-th tile of 64 keys. A token's H heads lie
+// eight rows apart in shared memory, so that one thread holds all H dots of its token, in H / 2
+// row tiles of the MMAs, and adds their weighted positive parts in head order. After the scores come
+// the largest of every 32.
 constexpr int kIndexTokens = 16, kIndexKeys = 64, kIndexPitch = 136;
 
 // FP8 rows reach shared memory through registers: a thread loads its four 16-code pieces of the
 // next tile while the block scores this one, and widens them to BF16 after.
-template <bool Fp8>
+template <class G, bool Fp8>
 __global__ void __launch_bounds__(128)
     index_tc_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
                     int rows, int keys_end, int stride) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
-    static_assert(kIndexKeys == 4 * kIndexTokens);
-    __shared__ __align__(16) B ks[2][kIndexKeys][kIndexPitch]; // the queries first, then keys
+    constexpr int H = G::index_heads, M = H / 2; // heads, and row tiles a warp
+    static_assert(H * kIndexTokens <= 2 * kIndexKeys);
+    // The queries first, in both buffers' rows, then keys.
+    __shared__ __align__(16) B ks[2][kIndexKeys][kIndexPitch];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
     const int wm = warp & 1, wn = warp >> 1;
     const int t0     = first + int(blockIdx.y) * kIndexTokens;
@@ -92,30 +95,31 @@ __global__ void __launch_bounds__(128)
             *reinterpret_cast<uint4*>(to + 8) = hi;
         }
     };
-    auto& qs = ks[0];
-    for (int i = tid; i < 4 * kIndexTokens * 16; i += 128) {
-        const int row = i / 16, piece = i % 16, token = row / 32 * 8 + row % 8, h = row % 32 / 8;
-        *reinterpret_cast<uint4*>(&qs[row][8 * piece]) =
+    B* qs = &ks[0][0][0]; // [H * kIndexTokens][kIndexPitch]
+    for (int i = tid; i < H * kIndexTokens * 16; i += 128) {
+        const int row = i / 16, piece = i % 16;
+        const int token = row / (8 * H) * 8 + row % 8, h = row % (8 * H) / 8;
+        *reinterpret_cast<uint4*>(qs + row * kIndexPitch + 8 * piece) =
             token < tokens ? *reinterpret_cast<const uint4*>(
-                                 a.idx_q + (std::int64_t(4) * (t0 + token) + h) * 128 + 8 * piece)
+                                 a.idx_q + (std::int64_t(H) * (t0 + token) + h) * 128 + 8 * piece)
                            : make_uint4(0, 0, 0, 0);
     }
     const int token = 8 * wm + g;
-    float w[4];
+    float w[H];
 #    pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        w[h] = token < tokens ? get(a.idx_weight, 4 * (t0 + token) + h) : 0.f;
+    for (int h = 0; h < H; ++h) {
+        w[h] = token < tokens ? get(a.idx_weight, H * (t0 + token) + h) : 0.f;
     }
     auto* scores = a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + token) * stride;
     auto* most   = scores + keys_end;
-    unsigned q[8][2][4];
+    unsigned q[8][M][4];
     __syncthreads();
 #    pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        auto& r = q[i / 2][i % 2];
-        ldmatrix_x4(
-            r[0], r[1], r[2], r[3],
-            smem_addr(&qs[32 * wm + 16 * (i % 2) + (lane & 15)][16 * (i / 2) + 8 * (lane >> 4)]));
+    for (int i = 0; i < 8 * M; ++i) {
+        auto& r = q[i / M][i % M];
+        ldmatrix_x4(r[0], r[1], r[2], r[3],
+                    smem_addr(qs + (8 * H * wm + 16 * (i % M) + (lane & 15)) * kIndexPitch +
+                              16 * (i / M) + 8 * (lane >> 4)));
     }
     __syncthreads(); // every warp holds its queries
     int tile = blockIdx.x;
@@ -135,9 +139,9 @@ __global__ void __launch_bounds__(128)
             load(tile + gridDim.x);
         }
         const auto& keys = ks[tile / gridDim.x & 1];
-        float c[2][4][4];
+        float c[M][4][4];
 #    pragma unroll
-        for (int i = 0; i < 32; ++i) { c[i / 16][i / 4 % 4][i % 4] = 0.f; }
+        for (int i = 0; i < 16 * M; ++i) { c[i / 16][i / 4 % 4][i % 4] = 0.f; }
 #    pragma unroll
         for (int k = 0; k < 8; ++k) {
             unsigned b[4][2];
@@ -148,7 +152,7 @@ __global__ void __launch_bounds__(128)
                                            [16 * k + 8 * ((lane >> 3) & 1)]));
             }
 #    pragma unroll
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 4 * M; ++i) {
                 auto& z       = c[i / 4][i % 4];
                 const auto& u = q[k][i / 4];
                 mma_bf16(z[0], z[1], z[2], z[3], u[0], u[1], u[2], u[3], b[i % 4][0], b[i % 4][1]);
@@ -159,7 +163,7 @@ __global__ void __launch_bounds__(128)
         for (int n = 0; n < 4; ++n) {
             float z[2] = {};
 #    pragma unroll
-            for (int h = 0; h < 4; ++h) {
+            for (int h = 0; h < H; ++h) {
 #    pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     z[j] = fmaf(fmaxf(0.f, c[h / 2][n][2 * (h % 2) + j]), w[h], z[j]);
@@ -181,18 +185,19 @@ __global__ void __launch_bounds__(128)
 }
 
 // Each warp computes one index score at a time, on the cards before Ampere.
-template <bool Fp8>
+template <class G, bool Fp8>
 __global__ void index_kernel(Attention a, const void* cache, const int* position, int first,
                              int stride) {
+    constexpr int H = G::index_heads;
     int t = first + blockIdx.y, end = *position + t + 1;
     if (end <= index_top) { return; }
     int lane = threadIdx.x & 31;
-    float q[4][4], w[4]; // lane's dims lane + 32 i of the four heads' queries
+    float q[H][4], w[H]; // lane's dims lane + 32 i of the heads' queries
 #pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        w[h] = get(a.idx_weight, 4 * t + h);
+    for (int h = 0; h < H; ++h) {
+        w[h] = get(a.idx_weight, H * t + h);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (4 * t + h) * 128 + 32 * i + lane); }
+        for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (H * t + h) * 128 + 32 * i + lane); }
     }
     const RowLayout layout = row_layout(a.form);
     for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
@@ -219,7 +224,7 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
         }
         float score = 0;
 #pragma unroll
-        for (int h = 0; h < 4; ++h) {
+        for (int h = 0; h < H; ++h) {
             float dot = 0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) { dot += q[h][i] * k[i]; }
@@ -390,8 +395,9 @@ __global__ void __launch_bounds__(256)
 }
 
 // ---- Attention ----------------------------------------------------------------------------------
-// Block (token, piece), four warps: one piece of the token's 2048 positions, all of them in a wide
-// call. The sixteen query heads are the rows of the MMAs. Positions pass
+// Block (token, piece, group), four warps: one piece of the token's 2048 positions, all of them in a
+// wide call, for sixteen of its query heads (group z: heads 16 z to 16 z + 15), the rows of the
+// MMAs. Positions pass
 // through shared memory 32 at a time: warp w scores keys 8 w .. 8 w + 7 of a tile against the whole
 // query, the block shares the rows' maxima, and warp w then adds P V for dimensions 64 w ..
 // 64 w + 63 over all 32 keys. A probability enters P V in three BF16 parts, all 24 bits of it; the
@@ -401,11 +407,12 @@ constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 
 
 // Coded rows (all but BF16) pass through registers as in index_tc_kernel: tile c + 1's keys load
 // while tile c's values multiply, and its values while its keys score.
-template <KvForm F>
+template <class G, KvForm F>
 __global__ void __launch_bounds__(128, 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
+    constexpr int QH       = G::query_heads;
     constexpr bool Fp8     = F != KvForm::Bf16;
     constexpr RowLayout L  = row_layout(F);
     constexpr Coding KC = key_coding(F), VC = value_coding(F);
@@ -415,6 +422,7 @@ __global__ void __launch_bounds__(128, 2)
     __shared__ float maxima[4][16], sums[4][16];
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, end = *position + t + 1;
+    const int head0 = QH * t + 16 * int(blockIdx.z); // the block's first query row
     const int count = min(end, index_top), tiles_n = (count + kTile - 1) / kTile;
     const int begin = blockIdx.y * tiles_n / gridDim.y,
               last  = (blockIdx.y + 1) * tiles_n / gridDim.y;
@@ -493,7 +501,7 @@ __global__ void __launch_bounds__(128, 2)
         // The rk formats' keys are H k / 8: each 128 of the query turns by H / 16, in BF16.
 #    pragma unroll
         for (int i = warp; i < 32; i += 4) {
-            const B* from = a.q + std::int64_t(16 * t + i / 2) * 256 + 128 * (i % 2);
+            const B* from = a.q + std::int64_t(head0 + i / 2) * 256 + 128 * (i % 2);
             float x[4];
 #    pragma unroll
             for (int r = 0; r < 4; ++r) { x[r] = get(from, lane + 32 * r); }
@@ -508,7 +516,7 @@ __global__ void __launch_bounds__(128, 2)
 #    pragma unroll
         for (int row = warp; row < 16; row += 4) {
             *reinterpret_cast<uint4*>(&queries[row][8 * lane]) =
-                *reinterpret_cast<const uint4*>(a.q + std::int64_t(16 * t + row) * 256 + 8 * lane);
+                *reinterpret_cast<const uint4*>(a.q + std::int64_t(head0 + row) * 256 + 8 * lane);
         }
     }
     if constexpr (Fp8) { put(0); }
@@ -628,7 +636,8 @@ __global__ void __launch_bounds__(128, 2)
 #    pragma unroll
         for (int w = 0; w < 4; ++w) { total += sums[w][g + 8 * r]; }
         if (gridDim.y > 1) {
-            float* out = parts + ((t * gridDim.y + blockIdx.y) * 16 + g + 8 * r) * kPart;
+            float* out = parts + ((t * gridDim.y + blockIdx.y) * QH + head0 - QH * t + g + 8 * r) *
+                                     kPart;
             if (!warp && !tq) { out[256] = high[r], out[257] = total; }
 #    pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -638,7 +647,7 @@ __global__ void __launch_bounds__(128, 2)
             continue;
         }
         const float inv = 1.f / total;
-        B* out          = a.out + std::int64_t(16 * t + g + 8 * r) * 256 + 64 * warp + 2 * tq;
+        B* out          = a.out + std::int64_t(head0 + g + 8 * r) * 256 + 64 * warp + 2 * tq;
 #    pragma unroll
         for (int j = 0; j < 8; ++j) {
             *reinterpret_cast<unsigned*>(out + 8 * j) =
@@ -649,10 +658,12 @@ __global__ void __launch_bounds__(128, 2)
 }
 
 // Block (token, head): the pieces' softmaxes as one.
+template <class G>
 __global__ void merge_kernel(Attention a, const float* parts, int pieces) {
-    const int row = blockIdx.x * 16 + blockIdx.y, tid = threadIdx.x;
+    constexpr int QH = G::query_heads;
+    const int row = blockIdx.x * QH + blockIdx.y, tid = threadIdx.x;
     const auto part = [&](int p) {
-        return parts + ((int(blockIdx.x) * pieces + p) * 16 + int(blockIdx.y)) * kPart;
+        return parts + ((int(blockIdx.x) * pieces + p) * QH + int(blockIdx.y)) * kPart;
     };
     float high = -FLT_MAX, total = 0.f, sum = 0.f;
     for (int p = 0; p < pieces; ++p) { high = fmaxf(high, part(p)[256]); }
@@ -694,6 +705,7 @@ int index_rows(int context, int n) {
         std::min<std::int64_t>(n, std::max<std::int64_t>(128, fit / kIndexTokens * kIndexTokens)));
 }
 
+template <class G>
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows,
                       int n, cudaStream_t stream) {
     const int keys   = index_keys(limit);
@@ -706,10 +718,11 @@ void select_positions(Attention a, const void* cache, const int* position, int l
             const int y = (m + kIndexTokens - 1) / kIndexTokens;
             const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
             const auto kernel =
-                a.form != KvForm::Bf16 ? index_tc_kernel<true> : index_tc_kernel<false>;
+                a.form != KvForm::Bf16 ? index_tc_kernel<G, true> : index_tc_kernel<G, false>;
             kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
         } else {
-            const auto kernel = a.form != KvForm::Bf16 ? index_kernel<true> : index_kernel<false>;
+            const auto kernel =
+                a.form != KvForm::Bf16 ? index_kernel<G, true> : index_kernel<G, false>;
             kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(a, cache, position,
                                                                                first, stride);
         }
@@ -723,23 +736,38 @@ void select_positions(Attention a, const void* cache, const int* position, int l
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream) {
     if (!tensor_cores()) { return false; }
-    const int sms = int(ops::detail::current_device_multiprocessors(80));
-    int pieces    = 1;
-    while (pieces < attention_pieces && 2 * pieces * n <= sms) { pieces *= 2; }
+    constexpr int groups = G::query_heads / 16;
+    const int sms        = int(ops::detail::current_device_multiprocessors(80));
+    int pieces           = 1;
+    while (pieces < attention_pieces && 2 * pieces * n * groups <= sms) { pieces *= 2; }
     with_form(a.form, [&](auto form) {
-        attention_tc_kernel<form()><<<dim3(n, pieces), 128, 0, stream>>>(a, cache, position, parts);
+        attention_tc_kernel<G, form()>
+            <<<dim3(n, pieces, groups), 128, 0, stream>>>(a, cache, position, parts);
     });
-    if (pieces > 1) { merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces); }
+    if (pieces > 1) {
+        merge_kernel<G><<<dim3(n, G::query_heads), 256, 0, stream>>>(a, parts, pieces);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
 
+template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream) {
-    merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces);
+    merge_kernel<G><<<dim3(n, G::query_heads), 256, 0, stream>>>(a, parts, pieces);
     CUDA_CHECK(cudaGetLastError());
 }
+
+#define NINFER_MISTRAL5_ATTENTION(G)                                                              \
+    template void select_positions<G>(Attention, const void*, const int*, int, int, int,         \
+                                      cudaStream_t);                                             \
+    template bool attend_tiles<G>(Attention, const void*, const int*, float*, int, cudaStream_t); \
+    template void merge_pieces<G>(Attention, const float*, int, int, cudaStream_t);
+NINFER_MISTRAL5_ATTENTION(Nano)
+NINFER_MISTRAL5_ATTENTION(Flash)
+#undef NINFER_MISTRAL5_ATTENTION
 
 } // namespace ninfer::models::mistral5::kernels
