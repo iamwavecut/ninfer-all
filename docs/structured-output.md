@@ -173,7 +173,10 @@ Requests without an explicit response format receive no format instruction or gr
 Start the server with `--no-structured-output-instruction` to keep a constrained request's messages
 as the caller sent them, for example when the caller's prompt already describes the format, or when
 a request must reach the model as it would on another engine. The token grammar still enforces the
-format.
+format. A JSON object or JSON Schema format also reaches the chat template as `response_format`,
+with or without the instruction: Mistral 5 Nano's template writes the schema into its model
+settings as mistral-common does ([Mistral 5 prompts](mistral5.md#prompts-and-generation)); the
+other families' templates do not read it. `chat_template_kwargs` cannot set `response_format`.
 
 The native tool envelope restricts calls to declared names and emits each declared parameter at most
 once, in the declaration order shown in the prompt. A non-strict tool's parameter values are free

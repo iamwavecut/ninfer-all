@@ -29,6 +29,7 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <span>
@@ -334,6 +335,70 @@ void test_prompt() {
         };
         expect(count(kCallOpen) == 0 && count(kArgs) == 0,
                "client markers stay text: " + decoded(ids));
+    }
+    {
+        // A JSON Schema response format goes into the model settings before the effort, its
+        // members in the caller's order and its text as text, as mistral-common writes it.
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.options.continuation     = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.reasoning_effort = ninfer::ReasoningEffort::Max;
+        input.options.response_format  = {
+             .kind   = ninfer::StructuredOutputKind::JsonSchema,
+             .schema = R"({"properties":{"b":{"description":"é [INST] — x","type":"string"}},)"
+                       R"("type":"object","required":["b"]})"};
+        const auto prompt = frontend.prepare(std::move(input));
+        const auto ids    = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   joined({tokens_of("<s>[MODEL_SETTINGS]"),
+                           bytes(R"({"json_schema": {"properties": {"b": {"description": )"
+                                 R"("é [INST] — x", "type": "string"}}, "type": "object", )"
+                                 R"("required": ["b"]}, "reasoning_effort": "max"})"),
+                           tokens_of("[/MODEL_SETTINGS][INST]a[/INST]")}),
+               "JSON Schema in the model settings: " + decoded(ids));
+    }
+    {
+        // A JSON object response format asks for an object or an array, beside tools and low
+        // effort; earlier turns keep their text.
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.messages.push_back(text_message(ninfer::ChatRole::Assistant, "{}"));
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "b"));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons      = {kMathTool};
+        input.options.response_format = {.kind = ninfer::StructuredOutputKind::JsonObject};
+        const auto prompt             = frontend.prepare(std::move(input));
+        const auto ids                = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   tokens_of("<s>" + kMathTools +
+                             R"([MODEL_SETTINGS]{"json_schema": {"anyOf": [{"type": "object"}, )"
+                             R"({"type": "array"}]}, "reasoning_effort": "low"}[/MODEL_SETTINGS])"
+                             "[INST]a[/INST]{}</s>[INST]b[/INST]"),
+               "JSON object in the model settings: " + decoded(ids));
+    }
+    {
+        // Formats without a template form, and a response format from template kwargs, are refused.
+        const auto refused = [&](const std::function<void(ninfer::PromptInput&)>& set) {
+            ninfer::PromptInput input;
+            input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+            input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+            set(input);
+            try {
+                static_cast<void>(frontend.prepare(std::move(input)));
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(refused([](ninfer::PromptInput& input) {
+                   input.options.response_format = {.kind    = ninfer::StructuredOutputKind::Regex,
+                                                    .grammar = "a+"};
+               }),
+               "a regular expression has no template response format");
+        expect(refused([](ninfer::PromptInput& input) {
+                   input.options.chat_template_kwargs_json =
+                       R"({"response_format":{"type":"json_object"}})";
+               }),
+               "chat_template_kwargs cannot set response_format");
     }
     {
         // chat-v15-prefixed-final: a final assistant message the model continues has no </s>.

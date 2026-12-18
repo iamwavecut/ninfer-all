@@ -60,8 +60,15 @@ result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes i
 answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
 are not one JSON object, or that the output limit cuts off, stays in the content. Strict tools, a
 forced function and a response format beside tools constrain the calls with a grammar; a response
-format leaves no room for a reasoning block. The published artifact's built-in template predates
-tool calls: pass `--chat-template tools/chat_templates/mistral5.jinja`.
+format leaves no room for a reasoning block.
+
+A JSON Schema response format goes into the model settings before the reasoning effort,
+`[MODEL_SETTINGS]{"json_schema": SCHEMA, "reasoning_effort": "high"}[/MODEL_SETTINGS]`, as
+mistral-common and Mistral's vLLM fork write it; a JSON object format puts
+`{"anyOf": [{"type": "object"}, {"type": "array"}]}` there. Serving's format instruction is added
+to the system prompt as for the other families; `--no-structured-output-instruction` leaves the
+prompt as vLLM writes it. The published artifact's built-in template predates tool calls and
+response formats: pass `--chat-template tools/chat_templates/mistral5.jinja`.
 
 ```bash
 ninfer "$model" --expert-residency host --vision --vision-residency resident \

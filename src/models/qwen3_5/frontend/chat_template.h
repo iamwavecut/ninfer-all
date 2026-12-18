@@ -134,6 +134,8 @@ struct ChatRenderOptions {
     std::string chat_template_kwargs_json;
     bool add_vision_id = false;
     std::vector<std::string> tool_jsons;
+    // The template's `response_format`, an OpenAI response format object; empty for none.
+    std::string response_format_json;
     // Function whose call the generation prompt opens; the opener is written in `tool_call_syntax`.
     std::string forced_tool_name;
     // PromptOptions::open_answer: Inkling's generation prompt ends with a text block's opener.
