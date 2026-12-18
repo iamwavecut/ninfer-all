@@ -10,6 +10,8 @@ namespace ninfer::models::mistral5 {
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     bool checkpoints{}, cuda_graphs{};
+    // The target layers' rows in E4M3 (kernels.h fp8_row), else in BF16 (bf16_row).
+    bool fp8_cache = true;
     std::uint32_t image_cells{};
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> profile;

@@ -36,8 +36,11 @@ __device__ __forceinline__ unsigned sortable(float f) {
 // adds their weighted positive parts in head order. After the scores come the largest of every 32.
 constexpr int kIndexTokens = 16, kIndexKeys = 64, kIndexPitch = 136;
 
+// FP8 rows reach shared memory through registers: a thread loads its four 16-code pieces of the
+// next tile while the block scores this one, and widens them to BF16 after.
+template <bool Fp8>
 __global__ void __launch_bounds__(128)
-    index_tc_kernel(Attention a, const B* __restrict__ cache, const int* position, int first,
+    index_tc_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
                     int rows, int keys_end, int stride) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     static_assert(kIndexKeys == 4 * kIndexTokens);
@@ -53,12 +56,39 @@ __global__ void __launch_bounds__(128)
             for (int i = 0; i < kIndexKeys * 16 / 128; ++i) {
                 const int row = (i * 128 + tid) / 16, piece = tid % 16;
                 if (tile * kIndexKeys + row >= end) { continue; } // past the cache's capacity
-                const B* from =
-                    cache + std::int64_t(tile * kIndexKeys + row) * cache_width + 512 + 8 * piece;
+                const B* from = static_cast<const B*>(cache) +
+                                std::int64_t(tile * kIndexKeys + row) * cache_width + 512 + 8 * piece;
                 cp_async<16, Cache::cg>(&ks[tile / gridDim.x & 1][row][8 * piece], from);
             }
         }
         cp_commit();
+    };
+    uint4 codes[4];
+    unsigned scale[4];
+    const auto fetch = [&](int tile) {
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int piece = i * 128 + tid, key = tile * kIndexKeys + piece / 8;
+            codes[i]        = make_uint4(0, 0, 0, 0);
+            scale[i]        = 0;
+            if (key < end) {
+                const auto* row =
+                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * fp8_row;
+                codes[i] = __ldcg(reinterpret_cast<const uint4*>(row + 512 + 16 * (piece % 8)));
+                scale[i] = row[644];
+            }
+        }
+    };
+    const auto put = [&](int buffer) {
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int piece = i * 128 + tid;
+            uint4 lo, hi;
+            widen16(codes[i], scale[i], lo, hi);
+            auto* to = &ks[buffer][piece / 8][16 * (piece % 8)];
+            *reinterpret_cast<uint4*>(to)     = lo;
+            *reinterpret_cast<uint4*>(to + 8) = hi;
+        }
     };
     auto& qs = ks[0];
     for (int i = tid; i < 4 * kIndexTokens * 16; i += 128) {
@@ -87,11 +117,21 @@ __global__ void __launch_bounds__(128)
     }
     __syncthreads(); // every warp holds its queries
     int tile = blockIdx.x;
-    load(tile);
+    if constexpr (Fp8) {
+        fetch(tile);
+        put(0);
+    } else {
+        load(tile);
+    }
     for (; tile * kIndexKeys < end; tile += gridDim.x) {
-        cp_wait<0>();
-        __syncthreads(); // this tile has landed, and the one before it is read
-        load(tile + gridDim.x);
+        if constexpr (Fp8) {
+            __syncthreads(); // this tile is in place, and the one before it is read
+            fetch(tile + gridDim.x);
+        } else {
+            cp_wait<0>();
+            __syncthreads(); // this tile has landed, and the one before it is read
+            load(tile + gridDim.x);
+        }
         const auto& keys = ks[tile / gridDim.x & 1];
         float c[2][4][4];
 #    pragma unroll
@@ -133,12 +173,14 @@ __global__ void __launch_bounds__(128)
         largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
         largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
         if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
+        if constexpr (Fp8) { put((tile / gridDim.x & 1) ^ 1); }
     }
 #endif
 }
 
 // Each warp computes one index score at a time, on the cards before Ampere.
-__global__ void index_kernel(Attention a, const B* cache, const int* position, int first,
+template <bool Fp8>
+__global__ void index_kernel(Attention a, const void* cache, const int* position, int first,
                              int stride) {
     int t = first + blockIdx.y, end = *position + t + 1;
     if (end <= index_top) { return; }
@@ -148,8 +190,7 @@ __global__ void index_kernel(Attention a, const B* cache, const int* position, i
         for (int h = 0; h < 4; ++h) {
             float dot = 0;
             for (int j = lane; j < 128; j += 32) {
-                dot += get(a.idx_q, (4 * t + h) * 128 + j) *
-                       __bfloat162float(cache[std::int64_t(pos) * cache_width + 512 + j]);
+                dot += get(a.idx_q, (4 * t + h) * 128 + j) * cached<Fp8>(cache, pos, 512 + j);
             }
             score += fmaxf(0.f, warp_sum(dot)) * get(a.idx_weight, 4 * t + h);
         }
@@ -327,8 +368,11 @@ __global__ void __launch_bounds__(256)
 // merge_kernel.
 constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 + 2;
 
+// FP8 rows pass through registers as in index_tc_kernel: tile c + 1's keys load while tile c's
+// values multiply, and its values while its keys score.
+template <bool Fp8>
 __global__ void __launch_bounds__(128, 2)
-    attention_tc_kernel(Attention a, const B* __restrict__ cache, const int* position,
+    attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
     __shared__ __align__(16) B queries[16][kPitch];
@@ -348,23 +392,72 @@ __global__ void __launch_bounds__(128, 2)
             for (int row = warp; row < kTile; row += 4) {
                 const int i = c * kTile + row, p = i < count ? (top ? top[i] : i) : 0;
                 ops::cp_async_zfill<16, Cache::cg>(&tiles[part][row][8 * lane],
-                                                   cache + std::int64_t(p) * cache_width +
-                                                       256 * part + 8 * lane,
+                                                   static_cast<const B*>(cache) +
+                                                       std::int64_t(p) * cache_width + 256 * part +
+                                                       8 * lane,
                                                    i < count ? 16 : 0);
             }
         }
         cp_commit();
     };
-    stage(begin, 0);
-    stage(begin, 1);
+    // A thread's four 16-code pieces of a tile's keys (part 0) or values (1), from the rows `rows`
+    // chose; zeros past the end. The loads take no branch, so that none waits for another: a row
+    // past the end reads position 0 and discards it.
+    uint4 held[2][4];
+    unsigned scale[2][4];
+    int at[4];
+    bool live[4];
+    const auto rows = [&](int c) {
+#    pragma unroll
+        for (int k = 0; k < 4; ++k) { live[k] = false, at[k] = 0; }
+        if (c < last) {
+#    pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = c * kTile + (k * 128 + tid) / 16;
+                live[k]     = i < count;
+                at[k]       = live[k] ? (top ? top[i] : i) : 0;
+            }
+        }
+    };
+    const auto fetch = [&](int part) {
+#    pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int j    = (k * 128 + tid) % 16;
+            const auto* row = static_cast<const unsigned char*>(cache) + std::int64_t(at[k]) * fp8_row;
+            const uint4 x  = __ldcg(reinterpret_cast<const uint4*>(row + 256 * part + 16 * j));
+            const unsigned e = row[640 + 2 * part + j / 8];
+            held[part][k]  = live[k] ? x : make_uint4(0, 0, 0, 0);
+            scale[part][k] = live[k] ? e : 0U;
+        }
+    };
+    const auto put = [&](int part) {
+#    pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int piece = k * 128 + tid;
+            uint4 lo, hi;
+            widen16(held[part][k], scale[part][k], lo, hi);
+            auto* to = &tiles[part][piece / 16][16 * (piece % 16)];
+            *reinterpret_cast<uint4*>(to)     = lo;
+            *reinterpret_cast<uint4*>(to + 8) = hi;
+        }
+    };
+    if constexpr (Fp8) {
+        rows(begin);
+        fetch(0);
+        fetch(1);
+    } else {
+        stage(begin, 0);
+        stage(begin, 1);
+    }
 #    pragma unroll
     for (int row = warp; row < 16; row += 4) {
         *reinterpret_cast<uint4*>(&queries[row][8 * lane]) =
             *reinterpret_cast<const uint4*>(a.q + std::int64_t(16 * t + row) * 256 + 8 * lane);
     }
+    if constexpr (Fp8) { put(0); }
     float high[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {}, acc[8][4] = {};
     for (int c = begin; c < last; ++c) {
-        cp_wait<1>();
+        if constexpr (!Fp8) { cp_wait<1>(); }
         __syncthreads(); // the tile's keys, and the query with the first
         float score[4] = {};
 #    pragma unroll
@@ -389,7 +482,12 @@ __global__ void __launch_bounds__(128, 2)
             if (!tq) { maxima[warp][g + 8 * r] = most[r]; }
         }
         __syncthreads(); // every warp has scored its keys and shared its maxima
-        stage(c + 1, 0);
+        if constexpr (Fp8) {
+            rows(c + 1);
+            fetch(0);
+        } else {
+            stage(c + 1, 0);
+        }
         float decay[2], p[4], part[2] = {};
 #    pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -418,7 +516,11 @@ __global__ void __launch_bounds__(128, 2)
                 x -= f.x, y -= f.y;
             }
         }
-        cp_wait<1>();
+        if constexpr (Fp8) {
+            put(1);
+        } else {
+            cp_wait<1>();
+        }
         __syncthreads(); // the tile's values and its probabilities
         float z[8][4] = {};
 #    pragma unroll
@@ -450,9 +552,14 @@ __global__ void __launch_bounds__(128, 2)
             f        = __fadd_rn(__fmul_rn(f, decay[i % 4 / 2]), z[i / 4][i % 4]);
         }
         __syncthreads(); // every warp has read the values, probabilities and maxima
-        stage(c + 1, 1);
+        if constexpr (Fp8) {
+            fetch(1);
+            put(0);
+        } else {
+            stage(c + 1, 1);
+        }
     }
-    cp_wait<0>();
+    if constexpr (!Fp8) { cp_wait<0>(); }
 #    pragma unroll
     for (int r = 0; r < 2; ++r) {
         if (!tq) { sums[warp][g + 8 * r] = sum[r]; }
@@ -530,8 +637,8 @@ int index_rows(int context, int n) {
         std::min<std::int64_t>(n, std::max<std::int64_t>(128, fit / kIndexTokens * kIndexTokens)));
 }
 
-void select_positions(Attention a, const B* cache, const int* position, int limit, int rows, int n,
-                      cudaStream_t stream) {
+void select_positions(Attention a, const void* cache, const int* position, int limit, int rows,
+                      int n, cudaStream_t stream) {
     const int keys   = index_keys(limit);
     const int stride = index_stride(limit);
     const bool tiles = tensor_cores();
@@ -541,11 +648,12 @@ void select_positions(Attention a, const B* cache, const int* position, int limi
         if (tiles) {
             const int y = (m + kIndexTokens - 1) / kIndexTokens;
             const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
-            index_tc_kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m,
-                                                                     keys, stride);
+            const auto kernel = a.fp8_kv ? index_tc_kernel<true> : index_tc_kernel<false>;
+            kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
         } else {
-            index_kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(
-                a, cache, position, first, stride);
+            const auto kernel = a.fp8_kv ? index_kernel<true> : index_kernel<false>;
+            kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(a, cache, position,
+                                                                               first, stride);
         }
         const int most = tiles ? keys : 0;
         if (wide_selection()) {
@@ -557,13 +665,14 @@ void select_positions(Attention a, const B* cache, const int* position, int limi
     CUDA_CHECK(cudaGetLastError());
 }
 
-bool attend_tiles(Attention a, const B* cache, const int* position, float* parts, int n,
+bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream) {
     if (!tensor_cores()) { return false; }
     const int sms = int(ops::detail::current_device_multiprocessors(80));
     int pieces    = 1;
     while (pieces < attention_pieces && 2 * pieces * n <= sms) { pieces *= 2; }
-    attention_tc_kernel<<<dim3(n, pieces), 128, 0, stream>>>(a, cache, position, parts);
+    const auto kernel = a.fp8_kv ? attention_tc_kernel<true> : attention_tc_kernel<false>;
+    kernel<<<dim3(n, pieces), 128, 0, stream>>>(a, cache, position, parts);
     if (pieces > 1) { merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces); }
     CUDA_CHECK(cudaGetLastError());
     return true;

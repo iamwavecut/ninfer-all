@@ -1,5 +1,5 @@
 ninfer_add_op_test(ninfer_mistral5_kernels_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp"
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp" "${CMAKE_CURRENT_LIST_DIR}/test_fp8_rows.cu"
   LIBRARIES ninfer_model_runtime)
 
 ninfer_add_test(ninfer_mistral5_frontend_test NEEDS_SOURCE_DIR

@@ -14,6 +14,12 @@ using B                           = __nv_bfloat16;
 inline constexpr int history      = 3 * (3072 + 9216 + 4608);
 inline constexpr int state_values = heads * key * value;
 inline constexpr int cache_width  = 256 + 256 + 128;
+// The bytes a position takes in a layer's cache. A target layer rounds its keys, values and index
+// keys to E4M3 over one power of two a 128 and stores them so (fp8_kv): the codes of the keys
+// (bytes 0-255), the values (256-511) and the index keys (512-639), then each 128's power of two as
+// the exponent byte of an FP32 (640-644; 0 when the 128 are zero), padded to 16 bytes. The MTP
+// layer, whose keys and values are not rounded, keeps cache_width BF16 values.
+inline constexpr int fp8_row = 656, bf16_row = cache_width * 2;
 // Calls of this many pairs or more group them by expert, of this many tokens or more run the
 // recurrent mixer in spans.
 inline constexpr int grouped_pairs = 160, span_tokens = 96;
@@ -90,20 +96,21 @@ struct Attention {
     B *q, *k, *v, *idx_q, *idx_k, *idx_weight, *out;
     unsigned* scores;
     int* top;
-    bool fp8_kv = true;
+    bool fp8_kv   = true; // the cache's rows are fp8_row bytes, else bf16_row
+    bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
 };
 
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
 void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
                  Weight norm_h, B* paired, int n, cudaStream_t stream);
-void draft_cache(Attention a, B* cache, const int* position, int n, cudaStream_t stream);
+void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream);
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream);
 
 // The graph reads a dynamic base. An eager call knows how many positions it can reach.
 // `a.scores` holds `rows` token rows of index_stride(limit) at a time, and `parts` the partial
 // results of a call of a few tokens (attention_parts).
-void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
+void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream);
 
 // The score row of a context -- its keys' scores and the largest of every 32 -- and the rows a
@@ -112,12 +119,12 @@ inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; 
 inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
 
 int index_rows(int context, int n);
-void select_positions(Attention a, const B* cache, const int* position, int limit, int rows, int n,
+void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
 // The attention on tensor cores; false on a card without those instructions. A call of a few tokens
 // divides each token's positions, `parts` holding attention_parts values a token.
 inline constexpr int attention_pieces = 16, attention_parts = attention_pieces * 16 * (256 + 2);
-bool attend_tiles(Attention a, const B* cache, const int* position, float* parts, int n,
+bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
 
 // BF16 matrices [rows][cols] over the same BF16 input rows [n][cols], for a call of a few tokens
