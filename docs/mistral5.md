@@ -273,6 +273,13 @@ grid) fill the same token spans; a resumed sequence skips the images its state a
 an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache)
 holds is copied in, not encoded again.
 
+A prompt read whole from its start keeps a checkpoint only where one of its prompt steps ends (with
+host or disk experts a step is a span of several 2,048-token chunks), so a short conversation read
+whole keeps none. The next request that departs from it keeps one at the departure, rounded down to
+256 tokens, and a later request resumes there. A resumed prompt reads the rest in other chunks than
+a whole read, which round differently, so its greedy reply can differ from the reply to the same
+prompt read whole.
+
 ## Model execution
 
 The 72 entries in `hybrid_layer_pattern` describe sublayers. A mixer followed by an expert
@@ -350,6 +357,41 @@ with an L2 cache of 16 MiB or more, such a call also reads the weights of the ne
 the cache while the mixer runs. Decode steps and verifications of several requests share such calls,
 eight tokens at a time: the fixed weights are read once for all of them, and each request's
 recurrence and attention advance its own state.
+
+## Checks on a real artifact
+
+These tests skip without an artifact. The numbers below come from the MXFP4 Preview artifact
+(`NINFER_MISTRAL5_ARTIFACT`) on an RTX A6000 at its stock 300 W, with host experts unless noted.
+
+- **Wide decode.** `ninfer_mistral5_wide_decode_real_test` (`NINFER_MISTRAL5_EXPERTS=host` or
+  `disk`) runs a decode step of 9 to 16 rows. The wide rows give the same bits as the vector route
+  and as a step of 9 rows. The prompt route of the same tokens lies up to 1.59 logits away, with
+  the same top token in 6 of 8 rows, and each row lies at least 6.3 logits nearer its own sequence
+  than any other.
+- **Shared prompt passes.** `ninfer_mistral5_shared_prompt_real_test` reads four prompts in one pass
+  (6 and 29 tokens, 75 after 50, and 140 after 2,148, past the 2,048 positions the index selects),
+  then again with one prompt cut over two passes. Each prompt's logits and the next decode step
+  equal those of the prompt read alone, bit for bit, beside any other tokens. The cut prompt after
+  2,148 positions moves by 0.34 logits, within the chunk route's own spread (one chunk against two
+  of the same prompt: up to 0.59).
+- **Prompt spans.** `ninfer_mistral5_prompt_span_real_test` (`NINFER_SPAN_EXPERTS=host` or `disk`)
+  reads a prompt after 2,148 tokens as one span and chunk by chunk: the logits and the next decode
+  step are equal. With a 4 GiB expert cache (`NINFER_SPAN_CACHE_MIB=4096`), spans of 1,573 and 1,029
+  tokens copied 21,496 and 19,281 MiB of experts against 57,620 and 34,555 MiB chunk by chunk (disk
+  experts: 23,036 and 19,411 against 62,124 and 34,785). Beside the automatic cache of a 48 GB card,
+  which holds most experts, the 1,029-token span copied 3,053 against 3,589 MiB, more than the three
+  quarters the test allows, so on such a card the test needs a fixed cache.
+- **Engine routes.** `ninfer_engine_logprobs_real_test` (`NINFER_LOGPROBS_EXPERTS=host`) and
+  `ninfer_engine_session_digest_real_test` (`NINFER_DIGEST_EXPERTS=host`) pass without drafts and
+  with MTP: 201 tokens with 50 log probability records, and every session digest equal to its
+  ledger over 127 MTP rounds. After the context cache is cleared, the digest test's prompt is read
+  whole and gives its first reply again; the reply that resumed at 1,280 tokens differs from it
+  (see [Prefix reuse](#prefix-reuse)). `ninfer_engine_stop_string_real_test`
+  (`NINFER_STOP_EXPERTS=host`) needs a prompt that Nano answers after a short reasoning. On the
+  test's own prompt Nano wrote only reasoning: 2,000 tokens of it with thinking off, and all of the
+  default 240 tokens with reasoning effort none (`NINFER_STOP_THINKING=none`). With
+  `NINFER_STOP_PROMPT` set to a step-by-step arithmetic question and `NINFER_STOP_TOKENS=600`, it
+  passes without drafts and with MTP.
 
 ## Convert
 
