@@ -209,6 +209,7 @@ struct SequenceCore<Instance>::Request {
     std::uint32_t prefill_counted = 0;
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
+    runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
 };
 
 template<class Instance>
@@ -274,6 +275,11 @@ struct SequenceCore<Instance>::Impl {
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
+    // With --adaptive-mtp, the drafter's drafts a round proposes, 1..model_drafts. Each request
+    // verifies every draft its floor and budget leave: a plan that verified fewer of the drafts
+    // already made (MtpPackedPlanner) cut a lone request to none on prose, where it stopped learning
+    // its first draft's survival, and lost 1-3% on other prompts.
+    std::optional<runtime::MtpAdaptiveBatchController> mtp_controller;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -353,6 +359,11 @@ struct SequenceCore<Instance>::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+        if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
+            // Each draft is a step of the drafter's own, so the narrowest width is one.
+            mtp_controller.emplace();
+            mtp_controller->reset(model_drafts, 1);
+        }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -1150,6 +1161,11 @@ struct SequenceCore<Instance>::Impl {
             r.speculative.backend      = backend;
             r.speculative.draft_window = drafts;
             r.speculative.accepted_per_position.assign(drafts, 0);
+            if (mtp_controller) {
+                r.speculative.adaptive = true;
+                r.speculative.rounds_per_window.assign(drafts, 0);
+                r.mtp_signal.reset();
+            }
         }
         r.prefill_start        = Clock::now();
         r.progress             = r.prefill_start;
@@ -2299,8 +2315,31 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         const auto start = Clock::now();
+        // With --adaptive-mtp the drafter proposes the width the controller expects to commit the
+        // most tokens a unit of round time, 1..steps.
+        std::uint32_t window = steps;
+        if (mtp_controller && !drafting.empty()) {
+            std::vector<const runtime::MtpAdaptiveSignal*> signals;
+            std::vector<std::uint32_t> available, room;
+            std::uint64_t cohort = 1469598103934665603ULL;
+            for (const auto& request : drafting) {
+                signals.push_back(&request->mtp_signal);
+                const auto budget = request->output.model_token_budget_remaining(
+                    request->budget->remaining());
+                room.push_back(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    {static_cast<std::uint64_t>(budget),
+                     static_cast<std::uint64_t>(max_context - request->position), 1U << 20})));
+                available.push_back(std::min(steps, room.back() > 0 ? room.back() - 1U : 0U));
+                cohort = (cohort ^ (static_cast<std::uint64_t>(request->slot) << 32U |
+                                    static_cast<std::uint32_t>(
+                                        request->admitted.time_since_epoch().count()))) *
+                         1099511628211ULL;
+            }
+            window = std::clamp<std::uint32_t>(
+                mtp_controller->select(signals, available, room, cohort), 1, steps);
+        }
         if (!drafting.empty()) {
-            auto drafted = drafter_proposals(drafting, steps);
+            auto drafted = drafter_proposals(drafting, window);
             for (std::size_t j = 0; j < drafting.size(); ++j) {
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
@@ -2334,8 +2373,16 @@ struct SequenceCore<Instance>::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
+        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up, window); }
         const double step_seconds = seconds(start, Clock::now());
+        // The controller times rounds of the drafter's proposals alone: a step that ran nothing
+        // else and looked nothing up.
+        if (mtp_controller && !drafting.empty() && alone.empty() && batch.empty() &&
+            deferred.empty() &&
+            std::none_of(looked_up.begin(), looked_up.end(), [](char l) { return l != 0; })) {
+            mtp_controller->observe_execution(static_cast<std::uint32_t>(speculative.size()), window,
+                                              step_seconds);
+        }
         if (batch_gated) {
             std::size_t tokens = 0;
             for (const auto& [request, before] : gated_from) {
@@ -2457,10 +2504,10 @@ struct SequenceCore<Instance>::Impl {
     // the acceptance licenses a run of tokens on the device (the accepted drafts and a correction or
     // bonus, each the target's own keyed draw, so the output is what plain decoding samples), the
     // output policy takes what it accepts of the run, and the executor commits the tokens fed up to
-    // the last of them.
+    // the last of them. `window`: the drafts the drafter proposed this round.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<char>& looked_up) {
+                           const std::vector<char>& looked_up, std::uint32_t window) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2701,6 +2748,10 @@ struct SequenceCore<Instance>::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
+            } else if (mtp_controller) {
+                r.mtp_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
+                ++r.speculative.rounds_per_window[window - 1];
+                if (mtp_controller->transitioned()) { ++r.speculative.window_transitions; }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
