@@ -15,6 +15,9 @@ struct Options {
     // The target layers' rows (kv_rows.h); the MTP layer's are BF16.
     KvForm kv_form = KvForm::Exact;
     std::uint32_t image_cells{};
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of the same state share them in the context cache (--host-cache-sharing).
+    bool image_blocks{};
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> profile;
     // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the
@@ -120,9 +123,13 @@ public:
 
     std::uint64_t image_bytes(std::uint32_t position) const;
 
-    std::uint64_t image_stable_bytes(std::uint32_t) const { return 0; }
+    // The leading bytes of an image at `position` that every later image of the same state
+    // repeats: its whole blocks of positions.
+    std::uint64_t image_stable_bytes(std::uint32_t position) const;
 
-    std::uint32_t take_image_floor(std::uint32_t) { return 0; }
+    // The lowest position the sequence went back to since the last take or loaded image
+    // (ImageFloors).
+    std::uint32_t take_image_floor(std::uint32_t seq);
 
     Snapshot save_image(std::uint32_t seq, const Snapshot* at, std::span<std::byte* const> pages,
                         std::size_t page_bytes, std::size_t first_page = 0);

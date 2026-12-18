@@ -202,6 +202,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                            "Mistral 5 Nano");
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
+    run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_dma_share   = hybrid.dma_share;

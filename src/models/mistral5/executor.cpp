@@ -6,6 +6,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
@@ -101,6 +102,7 @@ struct Executor::Impl {
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
     std::vector<Sequence> sequences;
+    ImageFloors image_floors;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
@@ -217,6 +219,11 @@ struct Executor::Impl {
         for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
         return bytes;
     }
+    // The whole blocks of positions an image at `position` starts with.
+    std::uint32_t image_blocks(std::uint32_t position) const {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
     void* layer_cache(const Sequence& s, int state) const {
         return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * options.max_context;
     }
@@ -238,6 +245,7 @@ struct Executor::Impl {
             trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
             replays    = trail_rows < drafts;
         }
+        image_floors.assign(options.sequences);
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
             s.kv.bytes   = position_bytes() * options.max_context;
@@ -1509,8 +1517,9 @@ struct Executor::Impl {
                                    cudaMemcpyDeviceToDevice, stream));
     }
 
+    // Copies a sequence's image between the device and the host pages from page `first_page` on.
     void image(Sequence& seq, std::uint32_t at, bool saved, std::span<std::byte* const> pages,
-               std::size_t page_bytes, bool load) {
+               std::size_t page_bytes, bool load, std::size_t first_page = 0) {
         std::size_t off = 0;
         auto transfer   = [&](void* p, std::size_t bytes) {
             auto* data = static_cast<std::byte*>(p);
@@ -1520,7 +1529,9 @@ struct Executor::Impl {
                 }
                 std::byte* host = pages[off / page_bytes] + off % page_bytes;
                 const auto n    = std::min(bytes, page_bytes - off % page_bytes);
-                if (load) {
+                if (off / page_bytes < first_page) {
+                    // held already
+                } else if (load) {
                     CUDA_CHECK(cudaMemcpyAsync(data, host, n, cudaMemcpyHostToDevice, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(host, data, n, cudaMemcpyDeviceToHost, stream));
@@ -1530,10 +1541,20 @@ struct Executor::Impl {
                 bytes -= n;
             }
         };
-        transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
-        for (int i = 0; i < model.attention; ++i) {
-            transfer(layer_cache(seq, i), at * row_bytes(i));
+        // The caches' whole blocks, block after block, then their rows past them and the recurrent
+        // state: an image's leading bytes are those of every later image of the same state.
+        const std::size_t whole = std::size_t(image_blocks(at)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (int i = 0; i < model.attention; ++i) {
+                transfer(static_cast<std::byte*>(layer_cache(seq, i)) + begin * row_bytes(i),
+                         kImageBlockTokens * row_bytes(i));
+            }
         }
+        for (int i = 0; i < model.attention; ++i) {
+            transfer(static_cast<std::byte*>(layer_cache(seq, i)) + whole * row_bytes(i),
+                     (at - whole) * row_bytes(i));
+        }
+        transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
     }
 };
 
@@ -1677,6 +1698,7 @@ void Executor::reset(std::uint32_t slot) {
     s.items.clear();
     s.payloads.clear();
     s.next_image = 0;
+    impl_->image_floors.lower(slot, 0);
     CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, head_stream()));
 }
 
@@ -1788,19 +1810,27 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
     auto& s = impl_->sequences.at(slot);
     impl_->copy(s.checkpoint, s.recurrence);
     s.position = at.position;
+    impl_->image_floors.lower(slot, at.position);
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {
     return impl_->recurrent_bytes() + impl_->position_bytes() * at;
 }
 
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->position_bytes() * impl_->image_blocks(position) * kImageBlockTokens;
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t slot) {
+    return impl_->image_floors.take(slot);
+}
+
 Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
                               std::span<std::byte* const> pages, std::size_t page_bytes,
                               std::size_t first) {
-    if (first) { throw std::logic_error("A Mistral 5 image starts at its recurrent state"); }
     auto& s = impl_->sequences.at(slot);
     auto n  = at ? at->position : s.position;
-    impl_->image(s, n, at != nullptr, pages, page_bytes, false);
+    impl_->image(s, n, at != nullptr, pages, page_bytes, false, first);
     return {n};
 }
 
@@ -1810,6 +1840,7 @@ void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std:
     impl_->back(s, at.position);
     impl_->image(s, at.position, false, pages, page_bytes, true);
     s.position = at.position;
+    impl_->image_floors.loaded(slot);
 }
 
 } // namespace ninfer::models::mistral5
