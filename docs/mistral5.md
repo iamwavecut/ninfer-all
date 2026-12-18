@@ -51,7 +51,16 @@ disk experts and a 2048-token context on this card.
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
-limit. Tool calls and video are unavailable.
+limit. Video is unavailable.
+
+Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
+assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
+result is a `[TOOL_RESULTS]` block in the order of the calls. The model writes its calls after its
+answer's text; text after the calls predicts a tool result and is dropped. A call whose arguments
+are not one JSON object, or that the output limit cuts off, stays in the content. Strict tools, a
+forced function and a response format beside tools constrain the calls with a grammar; a response
+format leaves no room for a reasoning block. The published artifact's built-in template predates
+tool calls: pass `--chat-template tools/chat_templates/mistral5.jinja`.
 
 ```bash
 ninfer "$model" --expert-residency host --vision --vision-residency resident \

@@ -10,6 +10,7 @@
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/frontend/test_access.h"
@@ -1227,15 +1228,16 @@ public:
             return;
         }
         if (options.architecture == Architecture::Mistral5) {
-            mistral5 = true;
             // Like Flint, the model opens its own reasoning. The v15 control IDs are part of
-            // the tokenizer contract. Tool requests need a different grammar.
-            const auto open = tokenizer->encode("[THINK]");
-            const auto close = tokenizer->encode("[/THINK]");
-            if (open != std::vector<int>{34} || close != std::vector<int>{35}) {
-                throw std::invalid_argument("Mistral 5 needs Tekken v15 reasoning tokens");
+            // the tokenizer contract.
+            const fi::Mistral5Markers markers = fi::Mistral5Markers::from(*tokenizer);
+            if (markers.think_open != 34 || markers.think_close != 35 || markers.call_open != 9 ||
+                markers.arguments != 32) {
+                throw std::invalid_argument("Mistral 5 needs Tekken v15 control tokens");
             }
-            flint = std::make_shared<const fi::FlintMarkers>(fi::FlintMarkers{34, 35, -1});
+            mistral5 = std::make_shared<const fi::Mistral5Markers>(markers);
+            flint    = std::make_shared<const fi::FlintMarkers>(
+                fi::FlintMarkers{.think_open = 34, .think_close = 35, .call_open = 9});
             thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
                                                           "[/THINK]", 35);
             return;
@@ -1411,7 +1413,9 @@ public:
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     std::shared_ptr<const fi::GemmaMarkers> gemma; // the Gemma 4 dialect, null for Qwen
-    bool mistral5 = false;
+    // Mistral 5's control tokens; its reasoning goes through `flint`, its calls through its own
+    // decoder. Null for the other dialects.
+    std::shared_ptr<const fi::Mistral5Markers> mistral5;
     std::shared_ptr<const fi::FlintMarkers> flint; // model-initiated thought delimiters
     std::shared_ptr<const fi::DeepSeekMarkers> deepseek; // the DeepSeek dialect, null for Qwen
     std::shared_ptr<const fi::InklingMarkers> inkling;   // the Inkling dialect, null for Qwen
@@ -2142,18 +2146,19 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     text::validate_structured_output(structured);
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
-    if (strict_tools && (impl_->gemma || impl_->flint || impl_->hy4)) {
-        throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's or Inkling's "
-                                    "tool-call syntax, which " +
+    const bool flint_syntax = impl_->flint && !impl_->mistral5;
+    if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4)) {
+        throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's or "
+                                    "Mistral 5's tool-call syntax, which " +
                                     std::string(impl_->gemma   ? "Gemma 4"
-                                                : impl_->flint ? "Flint"
+                                                : flint_syntax ? "Flint"
                                                                : "Hy4-Flash") +
                                     " does not use");
     }
-    if (structured.kind != StructuredOutputKind::None && tools && impl_->flint) {
+    if (structured.kind != StructuredOutputKind::None && tools && flint_syntax) {
         throw std::invalid_argument("structured output beside tool calls needs Qwen's, "
-                                    "DeepSeek's or Inkling's tool-call syntax, which Flint does "
-                                    "not use");
+                                    "DeepSeek's, Inkling's or Mistral 5's tool-call syntax, which "
+                                    "Flint does not use");
     }
     if (structured.kind != StructuredOutputKind::None || strict_tools) {
         if (structured.kind != StructuredOutputKind::None &&
@@ -2184,17 +2189,24 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             }
         } else if (structured.kind != StructuredOutputKind::None && tools) {
             envelope.alternative_format =
-                impl_->deepseek ? fi::deepseek_structured_tool_call_format(*tools)
-                : impl_->hy4    ? fi::hy4_structured_tool_call_format(*tools)
-                : impl_->gemma  ? fi::gemma_structured_tool_call_format(*tools)
-                                : fi::structured_tool_call_format(*tools);
+                impl_->deepseek   ? fi::deepseek_structured_tool_call_format(*tools)
+                : impl_->hy4      ? fi::hy4_structured_tool_call_format(*tools)
+                : impl_->gemma    ? fi::gemma_structured_tool_call_format(*tools)
+                : impl_->mistral5 ? fi::mistral5_structured_tool_call_format(*tools)
+                                  : fi::structured_tool_call_format(*tools);
         }
         std::lock_guard lock(impl_->grammar_mutex);
-        // Qwen4 and Gemma 4 store their call markup as special tokens. The tool grammar needs
-        // their bytes to enter and leave a call. Keep them out of plain response grammars
-        // regardless of which kind of request populated the compiler cache first.
+        // Qwen4, Gemma 4 and Mistral 5 store their call markup as special tokens. The tool grammar
+        // needs their bytes to enter and leave a call (and Mistral 5's to reason before its
+        // calls). Keep them out of plain response grammars regardless of which kind of request
+        // populated the compiler cache first.
         const bool qwen        = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
         const auto call_markup = [&](std::int32_t token, std::string_view bytes) {
+            if (impl_->mistral5) {
+                return impl_->mistral5->call_markup(token) ||
+                       token == impl_->mistral5->think_open ||
+                       token == impl_->mistral5->think_close;
+            }
             return qwen ? fi::is_qwen_call_delimiter(bytes)
                         : impl_->gemma != nullptr && impl_->gemma->markup(token);
         };
@@ -2255,6 +2267,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         } else if (impl_->inkling) {
             // Inkling's call blocks can appear anywhere in the turn, with no reasoning close.
             grammar = compiler.compile_format(fi::inkling_tool_call_text_format(*tools));
+        } else if (impl_->mistral5) {
+            // The model opens its reasoning itself: the format holds it, and no envelope does.
+            grammar = compiler.compile_format(fi::mistral5_tool_call_text_format(*tools));
         } else {
             const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
                                                 : fi::tool_call_text_format(*tools);
@@ -2305,7 +2320,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
         impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
-        impl_->compact_close, impl_->hy4, reasoning_call);
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

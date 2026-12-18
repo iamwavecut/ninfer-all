@@ -6,6 +6,7 @@
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/unicode.h"
 
@@ -58,7 +59,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         return {.head = std::string(kGemmaCallOpen) + std::string(kGemmaCallHead),
                 .tail = kGemmaArgumentsOpen};
     case ToolCallSyntax::Mistral5:
-        throw std::invalid_argument("Mistral 5 tool calls are unavailable");
+        // [TOOL_CALLS] and [ARGS] are control tokens; the call's JSON arguments follow [ARGS].
+        return {.head = std::string(kMistral5CallOpen), .tail = kMistral5Arguments};
     case ToolCallSyntax::Flint:
         // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly.
         return {.head = std::string(kFlintCallOpen), .tail = {}};
@@ -604,7 +606,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
         result.model_opens_reasoning = true;
     } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
-        result.model_opens_reasoning = new_turn;
+        // A forced call's prompt ends inside the call.
+        result.model_opens_reasoning = new_turn && options.forced_tool_name.empty();
     } else if (options.tool_call_syntax == ToolCallSyntax::Flint) {
         result.model_opens_reasoning = new_turn && context.value("enable_thinking", true);
     } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {

@@ -25,11 +25,17 @@ constexpr std::string_view kHy4ThinkClose = "</think:opensource>";
 struct RoleMarker {
     std::string_view marker;
     ChatRole role;
+    // A marker directly followed by this one starts no turn of its own.
+    std::string_view unless_before = {};
 };
 
+// Mistral 5's model writes after [/INST] and after the last of a run of tool results; nothing
+// closes its turn but the next marker.
 constexpr RoleMarker kMistralRoles[] = {{"[SYSTEM_PROMPT]", ChatRole::System},
                                         {"[INST]", ChatRole::User},
-                                        {"[/INST]", ChatRole::Assistant}};
+                                        {"[/INST]", ChatRole::Assistant},
+                                        {"[TOOL_RESULTS]", ChatRole::Tool},
+                                        {"[/TOOL_RESULTS]", ChatRole::Assistant, "[TOOL_RESULTS]"}};
 constexpr RoleMarker kFlintRoles[] = {{"<|system|>", ChatRole::System},
                                       {"<|developer|>", ChatRole::Developer},
                                       {"<|user|>", ChatRole::User},
@@ -66,7 +72,16 @@ const RoleMarker* find_role(const text::TemplateOutput& output, std::span<const 
     const RoleMarker* found = nullptr;
     at                      = std::string::npos;
     for (const RoleMarker& role : roles) {
-        const std::size_t pos = find_marker(output, role.marker, begin);
+        std::size_t pos = find_marker(output, role.marker, begin);
+        while (pos != std::string::npos && !role.unless_before.empty()) {
+            const std::size_t next = pos + role.marker.size();
+            if (std::string_view(output.text).substr(next, role.unless_before.size()) !=
+                    role.unless_before ||
+                !template_bytes(output, next, next + role.unless_before.size())) {
+                break;
+            }
+            pos = find_marker(output, role.marker, next);
+        }
         if (pos < at) {
             at    = pos;
             found = &role;

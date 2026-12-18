@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/reasoning_loop.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
@@ -255,14 +256,20 @@ struct DecoderState {
 
 struct ToolCallGuard {
     std::string_view open_tag;
+    // Empty where nothing closes a call: Mistral 5's calls run to the end of the turn.
     std::string_view close_tag;
     bool respect_markdown_code = false;
 
-    [[nodiscard]] bool active() const noexcept { return !open_tag.empty() && !close_tag.empty(); }
+    [[nodiscard]] bool active() const noexcept { return !open_tag.empty(); }
 };
 
-bool is_preserved_tool_markup(bool qwen_tools, bool flint_tools, std::string_view token_bytes) {
+bool is_preserved_tool_markup(bool qwen_tools, bool flint_tools, bool mistral5_tools,
+                              std::string_view token_bytes) {
     if (qwen_tools) { return fi::is_qwen_call_delimiter(token_bytes); }
+    if (mistral5_tools) {
+        return token_bytes == fi::kMistral5CallOpen || token_bytes == fi::kMistral5Arguments ||
+               token_bytes == fi::kMistral5CallId;
+    }
     if (flint_tools) {
         return token_bytes == fi::kFlintCallOpen || token_bytes == fi::kFlintCallClose ||
                token_bytes == fi::kFlintKeyOpen || token_bytes == fi::kFlintKeyClose ||
@@ -527,6 +534,10 @@ void feed_content(DecoderState& state, std::string text, const StopPolicy& polic
             state.tool_tag_pending.clear();
             remaining.remove_prefix(tag_new);
         } else {
+            if (guard.close_tag.empty()) {
+                emit_content_unguarded(state, remaining, emitted);
+                return;
+            }
             const std::size_t old_pending = state.tool_tag_pending.size();
             std::string combined          = state.tool_tag_pending;
             combined.append(remaining);
@@ -701,12 +712,14 @@ public:
          std::shared_ptr<const fi::FlintMarkers> flint_,
          std::shared_ptr<const fi::DeepSeekMarkers> deepseek_,
          std::shared_ptr<const fi::InklingMarkers> inkling_, std::optional<TokenId> compact_close,
-         std::shared_ptr<const fi::Hy4Markers> hy4_)
+         std::shared_ptr<const fi::Hy4Markers> hy4_,
+         std::shared_ptr<const fi::Mistral5Markers> mistral5_)
         : gemma(output.raw ? nullptr : std::move(gemma_)),
           flint(output.raw ? nullptr : std::move(flint_)),
           deepseek(output.raw ? nullptr : std::move(deepseek_)),
           inkling(output.raw ? nullptr : std::move(inkling_)),
-          hy4(output.raw ? nullptr : std::move(hy4_)), tokenizer(std::move(tokenizer_)),
+          hy4(output.raw ? nullptr : std::move(hy4_)),
+          mistral5(output.raw ? nullptr : std::move(mistral5_)), tokenizer(std::move(tokenizer_)),
           policy(std::move(policy_)), thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           split_reasoning(starts_in_reasoning && !output.raw),
@@ -749,6 +762,13 @@ public:
             gemma_tools.emplace(tool_call_output_->forced_tool_name);
             tool_guard = ToolCallGuard{.open_tag              = fi::kGemmaCallOpen,
                                        .close_tag             = fi::kGemmaCallClose,
+                                       .respect_markdown_code = false};
+        } else if (flint && mistral5 && tool_call_output_ != nullptr) {
+            // Mistral 5 reasons as Flint does; its calls are control-token markup to the end of
+            // the turn, a forced call's opener already in the prompt.
+            mistral5_tools.emplace(tool_call_output_);
+            tool_guard = ToolCallGuard{.open_tag              = fi::kMistral5CallOpen,
+                                       .close_tag             = {},
                                        .respect_markdown_code = false};
         } else if (flint && tool_call_output_ != nullptr) {
             flint_tools.emplace(tool_call_output_);
@@ -794,6 +814,16 @@ public:
     // tools).
     std::shared_ptr<const fi::FlintMarkers> flint;
     std::optional<fi::FlintToolCallDecoder> flint_tools;
+    // Mistral 5's dialect: Flint's reasoning with [THINK] and [/THINK], and its
+    // `[TOOL_CALLS]NAME[ARGS]{...}` calls in the content for mistral5_tools (present when the
+    // request declared tools).
+    std::shared_ptr<const fi::Mistral5Markers> mistral5;
+    std::optional<fi::Mistral5ToolCallDecoder> mistral5_tools;
+
+    // Whether a call the model opens with flint->call_open goes to a decoder.
+    [[nodiscard]] bool flint_calls() const noexcept {
+        return flint_tools.has_value() || mistral5_tools.has_value();
+    }
     // DeepSeek's dialect: the prompt opens reasoning as Qwen's does and the model's </think>
     // token closes it, DSML tool calls stay in the content for deepseek_tools (present when the
     // request declared tools).
@@ -830,8 +860,7 @@ public:
             return token != inkling->end && token != inkling->header && !inkling->content(token);
         }
         if (flint) {
-            return token != flint->think_close &&
-                   (token != flint->call_open || !flint_tools.has_value());
+            return token != flint->think_close && (token != flint->call_open || !flint_calls());
         }
         if (gemma) {
             return token != gemma->channel_close &&
@@ -1159,12 +1188,13 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::DeepSeekMarkers> deepseek,
     std::shared_ptr<const frontend::InklingMarkers> inkling,
     std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close,
-    std::shared_ptr<const frontend::Hy4Markers> hy4, std::string_view reasoning_call)
-    : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
-                                   starts_in_reasoning, thinking,
-                                   std::move(thinking_control_tokens), std::move(tool_call_output),
-                                   std::move(gemma), std::move(flint), std::move(deepseek),
-                                   std::move(inkling), compact_close, std::move(hy4))) {
+    std::shared_ptr<const frontend::Hy4Markers> hy4, std::string_view reasoning_call,
+    std::shared_ptr<const frontend::Mistral5Markers> mistral5)
+    : impl_(std::make_unique<Impl>(
+          std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
+          std::move(thinking_control_tokens), std::move(tool_call_output), std::move(gemma),
+          std::move(flint), std::move(deepseek), std::move(inkling), compact_close, std::move(hy4),
+          std::move(mistral5))) {
     impl_->grammar = std::move(grammar);
     // Banned words alone leave the output's structure as it is without them.
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
@@ -1330,9 +1360,9 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
         }
         StopMatch match;
         const bool keep_tool_special =
-            decoded.special && is_preserved_tool_markup(impl_->qwen_tools_active,
-                                                        impl_->flint_tools.has_value(),
-                                                        decoded.bytes);
+            decoded.special &&
+            is_preserved_tool_markup(impl_->qwen_tools_active, impl_->flint_tools.has_value(),
+                                     impl_->mistral5_tools.has_value(), decoded.bytes);
         std::string_view bytes =
             !impl_->preserve_special && decoded.special && !keep_tool_special ? std::string_view{}
                                                                               : decoded.bytes;
@@ -1384,12 +1414,13 @@ OutputSession::preview_tokens(std::span<const TokenId> tokens, std::uint32_t tot
             } else if (token == markers.think_close && decoder.in_reasoning) {
                 // The close marker followed by a line break closes the channel at once.
                 bytes = std::string_view("</think>\n");
-            } else if (token == markers.call_open && decoder.in_reasoning &&
-                       impl_->flint_tools.has_value()) {
+            } else if (token == markers.call_open && decoder.in_reasoning && impl_->flint_calls()) {
                 // A call opened before </think> ends the reasoning, as Gemma's does.
                 static const std::string kCloseThenCall =
                     std::string(kReasoningClose) + std::string(fi::kFlintCallOpen);
-                bytes = kCloseThenCall;
+                static const std::string kCloseThenMistral5Call =
+                    std::string(kReasoningClose) + std::string(fi::kMistral5CallOpen);
+                bytes = impl_->mistral5_tools ? kCloseThenMistral5Call : kCloseThenCall;
             }
             if (thinking.loop != ReasoningLoopAction::Off && !thinking.loop_detected &&
                 decoder.in_reasoning && impl_->thinking_body(token)) {
@@ -2088,6 +2119,7 @@ PublishedOutput OutputSession::commit_tokens() {
         if (delta.channel == OutputChannel::Content) {
             delta.text = impl_->gemma_tools      ? impl_->gemma_tools->feed(delta.text)
                          : impl_->flint_tools    ? impl_->flint_tools->feed(delta.text)
+                         : impl_->mistral5_tools ? impl_->mistral5_tools->feed(delta.text)
                          : impl_->deepseek_tools ? impl_->deepseek_tools->feed(delta.text)
                          : impl_->inkling_tools  ? impl_->inkling_tools->feed(delta.text)
                          : impl_->hy4_tools      ? impl_->hy4_tools->feed(delta.text)
@@ -2112,6 +2144,11 @@ PublishedOutput OutputSession::commit_tokens() {
             terminal.content     = std::move(flint.content);
             terminal.tool_calls  = std::move(flint.tool_calls);
             terminal.diagnostics = flint.diagnostics;
+        } else if (impl_->mistral5_tools) {
+            auto mistral5        = impl_->mistral5_tools->finish();
+            terminal.content     = std::move(mistral5.content);
+            terminal.tool_calls  = std::move(mistral5.tool_calls);
+            terminal.diagnostics = mistral5.diagnostics;
         } else if (impl_->deepseek_tools) {
             auto deepseek        = impl_->deepseek_tools->finish();
             terminal.content     = std::move(deepseek.content);

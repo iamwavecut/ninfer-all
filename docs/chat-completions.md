@@ -167,10 +167,12 @@ Instead, a call the model opens while its thinking is open (`<tool_call>`, DeepS
 block) ends the thinking there: the call is constrained like any other, and only further calls or
 the end of the turn can follow it. A `response_format` beside tools does the same, also for
 Hy4-Flash's calls block.
-Gemma 4's, Flint's, DeepSeek-V4.1's and Inkling 2's tool calls are read by their own decoders and are not
-recovered from their reasoning. Instead, when the request declares tools, a call that Gemma 4, Flint
-or Inkling 2 opens while its reasoning is still open ends the reasoning there, as the close marker
-would, and is read as a call: Gemma 4 can open `<|tool_call>` without writing `<channel|>` first.
+Gemma 4's, Flint's, DeepSeek-V4.1's, Inkling 2's and Mistral 5 Nano's tool calls are read by their
+own decoders and are not recovered from their reasoning. Instead, when the request declares tools, a
+call that Gemma 4, Flint, Inkling 2 or Mistral 5 Nano opens while its reasoning is still open ends
+the reasoning there, as the close marker would, and is read as a call: Gemma 4 can open
+`<|tool_call>` without writing `<channel|>` first, and Mistral 5 Nano `[TOOL_CALLS]` without
+`[/THINK]`.
 Each of these models opens a call with one token. DeepSeek-V4.1 opens a calls block with several
 tokens of text, so a block inside its reasoning stays reasoning.
 
