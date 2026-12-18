@@ -94,9 +94,15 @@ one token. Each row has an extra separator, with an image end token on the last 
 default upper bound is 3025 cells per image. The processor also applies the context limit.
 Causal scoring accepts text.
 
-Without `--spec`, one request at a time with every expert on the GPU drafts two tokens a round with
-the MTP block; `--spec none` turns it off. RAM or disk experts and several requests run without
-drafts. The block pairs a token embedding with the preceding hidden state,
+Without `--spec`, one request at a time with its experts on the GPU, in RAM on Volta and newer
+cards, or on disk on those with at least 30 GiB of memory, drafts two tokens a round with the MTP
+block. With RAM or disk experts a round ends at the first draft at or below 0.5
+(`--draft-min-p 0.5`), on Turing at or below 0.8; `--spec none` turns it off. Disk experts on cards
+with less memory, RAM experts on Pascal and several requests run without drafts: a verification
+needs more experts than a step, and a smaller GPU cache misses more of them. After 4,096 tokens, with
+the file in the page cache and 256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an
+RTX 5090 and 55.6 instead of 49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their
+caches, but 42.1 instead of 44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding hidden state,
 has its own sparse attention cache, and shares the target embedding. It drafts through a Q4_0 copy
 of the output matrix that the artifact stores beside it (0.42 GiB); `--full-draft-head` takes the
 BF16 matrix instead, as an artifact without the copy does. `--spec mtp --draft-tokens N` takes one
