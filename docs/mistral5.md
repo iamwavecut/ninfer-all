@@ -131,14 +131,14 @@ limit.
 | | | 64,000 | 94.4 s | 678 | 31.5 | 32.9 |
 | | Disk | 4,096 | 4.9 s | 829 | 25.2 | — |
 | | | 64,000 | 94.6 s | 677 | 25.1 | — |
-| Tesla P40, 250 W | RAM | 4,096 | 41.6 s | 99 | 15.0 | — |
-| | | 64,000 | 1,028 s | 62 | 12.6 | — |
-| | Disk | 4,096 | 41.5 s | 99 | 15.2 | — |
-| | | 64,000 | 1,028 s | 62 | 12.7 | — |
+| Tesla P40, 250 W | RAM | 4,096 | 8.9 s | 462 | 22.0 | 21.4 |
+| | | 64,000 | 157.0 s | 408 | 21.7 | — |
+| | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
+| | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The P40 rows and the million-token row are from earlier builds, the P40 rows from the file with BF16 matrices and BF16 cache rows; E4M3 rows run as fast on
-these cards (1,480 against 1,490 tok/s for 4,096 tokens on the V100, 559 against 496 tok/s for
-64,000 on the Quadro RTX 6000). The time to the first token and the prompt rate are from the
+The million-token row is from an earlier build, the P40 rows from release 2026-12-18.8. E4M3 cache
+rows run as fast as BF16 ones on the cards before Ampere (1,480 against 1,490 tok/s for 4,096
+tokens on the V100, 559 against 496 tok/s for 64,000 on the Quadro RTX 6000). The time to the first token and the prompt rate are from the
 request without drafts. With RAM experts they depend on the bus, with disk experts on the drive and
 the system's page cache. In the disk rows the page cache already held the file; a file that has to
 come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
@@ -146,7 +146,8 @@ rows of the RTX 3090, the Tesla V100 and the Quadro RTX 6000 are medians: six ru
 took 2.4 to 2.9 s to the first token and decoded at 30.9 to 40.1 tok/s, three on the V100 2.5 to
 3.0 s and 41.7 to 48.1 tok/s, three on the Quadro RTX 6000 4.7 to 5.3 s and 24.4 to 25.7 tok/s.
 Two drafts decode slower than none on the Quadro RTX 6000 (33.4 against 35.6 tok/s after 4,096
-tokens with release 2026-12-18.5, 60.5% of the drafts accepted). Cards before Ampere have no BF16 tensor cores. The V100 multiplies
+tokens with release 2026-12-18.5, 60.5% of the drafts accepted) and on the Tesla P40 (21.4 against
+22.0 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor cores. The V100 multiplies
 a prompt's dense matrices and routed experts on its FP16 tensor cores with FP32 sums; the Quadro
 RTX 6000 multiplies the dense matrices there and the routed experts in FP32; the P40 multiplies them
 in FP32. The million-token context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
