@@ -11,6 +11,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 5070 Ti, 16 GB | Windows | Ternary Bonsai 2.5 27B PQ2_0 | a 9,329-token prompt and a 9,962-token answer with MTP 3 in a 200,000-token window | [RTX 5070 Ti: Bonsai 2.5](#rtx-5070-ti-ternary-bonsai-25) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
 | RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
+| RTX 4090, 48 GB (modified) | Windows 11 | Qwen4-35B-A3B FP8 | `--ada-fp8` against exact A16 with experts on disk, ~116K-token prompts; disk, host and device experts | [RTX 4090: Qwen4 FP8](#rtx-4090-48-gb-qwen4-35b-a3b-fp8-with-ada-fp8) |
 | RTX 4090, 24 GB | Windows | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | Qwen Code sessions with DFlash2 5 and 7 | [RTX 4090: DFlash2](#rtx-4090-qwen-code-with-dflash2) |
 | RTX 4090, 24 GB | Windows | Swift Qwen3.8 GSQ-RCO IQ3_S | agent traffic with MTP 3, four lanes and the hybrid prefix cache | [RTX 4090: MTP 3](#rtx-4090-agent-traffic-with-mtp-3-and-the-hybrid-prefix-cache) |
 | RTX 4080 and RTX 4090 | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S | Hermes Desktop | [RTX 4080 and 4090](#rtx-4080-and-rtx-4090-windows-11) |
@@ -224,6 +225,43 @@ prefill rose from 9,171.9 to 9,385.4 tok/s and mean decode from 606.0 to 616.6 t
 fell from 676.4 to 673.6 tok/s at 100K. An append to a cached 200K context took 641 and
 578 ms. All 15 pairs matched output tokens and acceptance. Sampled power averaged 425.2 and
 453.8 W with different sampling intervals.
+
+## RTX 4090 48 GB: Qwen4-35B-A3B FP8 with `--ada-fp8`
+
+Reported by @lededev in [#949](https://github.com/iamwavecut/ninfer-all/issues/949),
+17 December 2026, after [#830](https://github.com/iamwavecut/ninfer-all/pull/830). The card is a
+modified RTX 4090 with 48 GB and the E4M3 rate unlocked, so these numbers do not describe a stock
+24 GB card. Windows 11 (WDDM, the card also drives the desktop), 128 GB of RAM, release
+`2026-12-17.3` (`2fe8401`, CUDA 13.4), yyrgzn's
+[Qwen4-35B-A3B FP8](https://huggingface.co/yyrgzn/Qwen4-35B-A3B-FP8-ninfer-v3) conversion with the
+BF16 [n-gram table](https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all), and the
+release's disk recipe:
+
+```bash
+ninfer-serve Qwen4-35B-A3B-FP8-bf16src-ninfer-v3.ninfer --expert-residency disk \
+  --expert-cache-mib 30720 --kv-dtype fp8 --max-context 524288 --prefill-chunk 4096 \
+  --max-concurrency 2 --concurrent-prefill --spec mtp --draft-tokens 3 --draft-min-p 0.5 \
+  --no-cuda-graph --vision --default-reasoning-effort xhigh [--ada-fp8]
+```
+
+Each launch ran ten greedy probes at xhigh effort first (five MATH-500 and five C-Eval), then eight
+prompts of about 116K tokens built from nonce-unique chunks, so nothing was reused. The rates are
+the engine's own request lines.
+
+| Experts on disk | `--ada-fp8` (A8) | no flag (stored E4M3, exact A16) |
+|---|---:|---:|
+| Prompt, mean of 8 | 5,697 tok/s | 4,264 tok/s |
+| First token, mean | 20.5 s | 27.3 s |
+| Decode, mean of 10 probes | 144.3 tok/s | 144.4 tok/s |
+| MTP acceptance | 72.5% | 70.7% |
+
+The activation-policy line confirmed both routes (A8 kept for 322 uses with the flag, 322 demoted
+to A16 without it). Both gave the same final answer on 10 of 10 probes. The first prompt of a cold
+launch ran at 2,110 tok/s; the decode probes first warm the expert and OS caches.
+
+An earlier run read the prompts first, so its disk arm was measured cold. With `--ada-fp8` it gave
+4,110, 5,843 and 7,843 tok/s of prompt and 171.5, 172.8 and 174.4 tok/s of decode with the experts
+on disk, in host memory and on the GPU.
 
 ## RTX 4090: Qwen Code with DFlash2
 
