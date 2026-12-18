@@ -424,6 +424,7 @@ struct Executor::Impl {
         models::WeightSpans spans;
         for (const Rows& m : matrices) {
             spans.add(m.weights.data, kernels::matrix_bytes(m.weights, m.rows, m.cols));
+            if (m.weights.scales) { spans.add(m.weights.scales, std::int64_t(m.rows) * m.cols / 32); }
         }
         ahead->launch(spans, stream);
     }
@@ -467,7 +468,7 @@ struct Executor::Impl {
             for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
                                     &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
                                     &l.expand}) {
-                sum += w->coded ? w->values : 0;
+                sum += w->encoded() ? w->values : 0;
             }
             most = std::max(most, sum);
         }
@@ -492,7 +493,7 @@ struct Executor::Impl {
         return chunk;
     }
 
-    // The BF16 words of coded rows first .. first + rows - 1 of `w` for a wide call.
+    // The BF16 words of encoded rows first .. first + rows - 1 of `w` for a wide call.
     const B* words_of(const Matrix& w, int first, int rows, int cols) {
         auto* base = static_cast<B*>(words.p);
         if (!keeps_decoded) {
@@ -524,7 +525,7 @@ struct Executor::Impl {
         for (int first = 0; first < rows; first += band) {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
-            if (w.coded) { weights = words_of(w, first, count, cols); }
+            if (w.encoded()) { weights = words_of(w, first, count, cols); }
             wide_linear(weights, x,
                         static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
                         rows, count, cols, n, fp32);

@@ -238,6 +238,53 @@ struct Coded {
     }
 };
 
+// A matrix as MXFP8 rows on the device: codes over all of E4M3 but NaN (zeros, subnormals and
+// +-448 included) and exponents in [low, low + span); `m` takes their values, each exact in BF16.
+struct Mxfp8 {
+    std::unique_ptr<DeviceBuffer> device;
+    std::size_t values = 0;
+
+    Mxfp8(Array<B>& m, int low, int span) : values(m.host.size()) {
+        std::vector<unsigned char> bytes(values + values / 32);
+        for (std::size_t g = 0; g < values / 32; ++g) {
+            const int e           = low + int(rng() % unsigned(span));
+            bytes[values + g]     = static_cast<unsigned char>(e);
+            for (std::size_t j = g * 32; j < g * 32 + 32; ++j) {
+                auto c = static_cast<unsigned char>(rng() % 256);
+                if ((c & 0x7f) == 0x7f) { c ^= 1; }
+                bytes[j]       = c;
+                const int E    = c >> 3 & 15, M = c & 7;
+                const double v = (E ? (8 + M) * std::ldexp(1.0, E - 10) : M * std::ldexp(1.0, -9)) *
+                                 (c & 0x80 ? -1 : 1);
+                const auto f   = float(std::ldexp(v, e - 127));
+                m.host[j]      = B(f);
+                expect(float(m.host[j]) == f, "MXFP8 test value outside BF16");
+            }
+        }
+        m.upload();
+        device = std::make_unique<DeviceBuffer>(bytes.size());
+        device->copy_from_host(bytes.data(), bytes.size());
+    }
+
+    Matrix matrix() const {
+        const auto* p = static_cast<const unsigned char*>(device->p);
+        return {p, false, std::int64_t(values), p + values};
+    }
+};
+
+// MXFP8 rows as BF16 words, in two calls.
+void decoded8(int rows, int cols) {
+    Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
+    const Mxfp8 rows8(m, 96, 60);
+    const int first = rows / 3;
+    k::decode(rows8.matrix(), 0, first, cols, out.p(), nullptr);
+    k::decode(rows8.matrix(), first, rows - first, cols, out.p() + std::size_t(first) * cols,
+              nullptr);
+    out.load();
+    expect(std::memcmp(out.host.data(), m.host.data(), m.device.bytes) == 0,
+           "decoded MXFP8 rows differ from their BF16 values");
+}
+
 // Rows of a coded matrix as the words a wide call's products read.
 void decoded(int rows, int cols) {
     Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
@@ -252,31 +299,46 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
-// A few tokens' projections: matrices of several heights in one launch, every second one in 12 bits.
-void projections(int n, int cols, bool codes) {
+// A few tokens' projections: matrices of several heights in one launch, every second one encoded
+// (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
+void projections(int n, int cols, int form) {
     const int rows[] = {40, 4, 512, 33};
     Array<B> x(std::size_t(n) * cols);
     x.random();
-    std::vector<std::unique_ptr<Array<B>>> weights, outs;
+    std::vector<std::unique_ptr<Array<B>>> weights, outs, plain;
     std::vector<Coded> coded;
-    Array<float> wide(std::size_t(n) * rows[2]);
-    std::vector<k::Projection> list;
+    std::vector<Mxfp8> rows8;
+    Array<float> wide(std::size_t(n) * rows[2]), wide_plain(std::size_t(n) * rows[2]);
+    std::vector<k::Projection> list, words;
     for (int r : rows) {
         weights.push_back(std::make_unique<Array<B>>(std::size_t(r) * cols));
         outs.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
+        plain.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
         weights.back()->random(.1f);
         const bool fp32 = list.size() == 2;
         Matrix matrix{weights.back()->p()};
-        if (codes && list.size() % 2 == 0) {
+        if (form == 1 && list.size() % 2 == 0) {
             coded.emplace_back(*weights.back());
             matrix = {coded.back().device->p, true};
+        } else if (form == 2 && list.size() % 2 == 0) {
+            rows8.emplace_back(*weights.back(), 112, 5);
+            matrix = rows8.back().matrix();
         }
         list.push_back({matrix, fp32 ? static_cast<void*>(wide.p()) : outs.back()->p(), r, fp32});
+        words.push_back({Matrix{weights.back()->p()},
+                         fp32 ? static_cast<void*>(wide_plain.p()) : plain.back()->p(), r, fp32});
     }
     k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
+    k::project(words.data(), int(words.size()), x.p(), cols, n, nullptr);
     wide.load();
+    wide_plain.load();
+    expect(std::memcmp(wide.host.data(), wide_plain.host.data(), wide.device.bytes) == 0,
+           "encoded FP32 projections differ from their words'");
     for (std::size_t i = 0; i < list.size(); ++i) {
         outs[i]->load();
+        plain[i]->load();
+        expect(std::memcmp(outs[i]->host.data(), plain[i]->host.data(), outs[i]->device.bytes) == 0,
+               "encoded projections differ from their words'");
         for (int t = 0; t < n; ++t) {
             for (int r = 0; r < rows[i]; ++r) {
                 double z = 0;
@@ -1008,10 +1070,12 @@ int main() {
         recurrent({3, 2});
         recurrent({130, 5, 97});
         for (int n : {1, 2, 3, 7}) {
-            for (bool codes : {false, true}) { projections(n, n == 3 ? 768 : 3072, codes); }
+            for (int form : {0, 1, 2}) { projections(n, n == 3 ? 768 : 3072, form); }
         }
         decoded(1001, 3072);
         decoded(64, 12288);
+        decoded8(1001, 3072);
+        decoded8(64, 12288);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);

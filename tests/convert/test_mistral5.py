@@ -7,7 +7,8 @@ from safetensors.torch import save_file
 
 from tools.convert.coded_bf16 import decode
 from tools.artifact.formats import BF16_C12_G256
-from tools.convert.mistral5 import configure, draft_head, expert_bank, pack_mxfp4
+from tools.convert.mistral5 import (configure, draft_head, expert_bank, mxfp8_rows,
+                                    mxfp8_source, pack_mxfp4)
 from tools.convert.model import Model, Parameter
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
@@ -96,3 +97,57 @@ def test_matrices_in_12_bits():
         rows = selection.source.read_encoded(1, 3).codes.numpy()
         words = parameters[name].view(torch.int16).numpy().view(np.uint16)[1:3]
         np.testing.assert_array_equal(decode(rows, BF16_C12_G256), words)
+
+
+def e4m3_nearest(v: float) -> int:
+    """The finite E4M3 code nearest to v (clamped to +-448), ties to the even code: a search over
+    every code, independent of torch's conversion."""
+    v = min(max(v, -448.0), 448.0)
+    best = None
+    for code in range(256):
+        if code & 0x7F == 0x7F:
+            continue
+        e, m = code >> 3 & 15, code & 7
+        x = (m / 8 * 2.0 ** -6 if e == 0 else (1 + m / 8) * 2.0 ** (e - 7)) * (-1 if code & 128 else 1)
+        key = (abs(x - v), code & 1, code & 128 if v >= 0 else 128 - (code & 128))
+        if best is None or key < best[0]:
+            best = (key, code)
+    return best[1]
+
+
+def test_mxfp8_rows(tmp_path):
+    rng = np.random.default_rng(11)
+    rows, cols = 3, 256
+    weight = torch.from_numpy(rng.normal(0, .02, (rows, cols)).astype(np.float32)).to(torch.bfloat16)
+    amax = weight.float().abs().reshape(rows, -1, 32).amax(-1)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / 448)))
+    scale[0, 1] *= 2.0 ** -3  # a group past E4M3's range clamps to +-448
+    ties = torch.tensor([2.5 * 2 ** -9, -1.5 * 2 ** -9, 1.0625, -1.1875, 0.0, 2.0 ** -11])
+    weight[1, 32:38] = (ties * scale[1, 1]).to(torch.bfloat16)
+    codes, exponents = mxfp8_rows(weight, scale)
+    expected = [[e4m3_nearest(float(weight[r, c]) / float(scale[r, c // 32])) for c in range(cols)]
+                for r in range(rows)]
+    np.testing.assert_array_equal(codes.numpy(), np.array(expected, dtype=np.uint8))
+    np.testing.assert_array_equal(codes[1, 32:38].numpy(), [2, 0x82, 0x38, 0xBA, 0, 0])
+    np.testing.assert_array_equal(exponents.numpy(), torch.log2(scale).numpy().astype(np.int32) + 127)
+    path = tmp_path / "scaled.safetensors"
+    save_file({"layers.5.attention.wq.weight": weight,
+               "layers.5.attention.wq.qscale_weight": scale}, path)
+    with SafetensorsSource(path) as store:
+        source = mxfp8_source(store, "layers.5.attention.wq.weight", (rows, cols))
+        rows_read = source.read_encoded(1, 3)
+        assert rows_read.format == "mxfp8" and rows_read.packed
+        np.testing.assert_array_equal(rows_read.codes.numpy(), codes[1:].numpy())
+        np.testing.assert_array_equal(rows_read.scales.numpy(), exponents[1:].numpy())
+        decoded = (codes.view(torch.float8_e4m3fn).to(torch.float64).reshape(rows, -1, 32) *
+                   scale.to(torch.float64).unsqueeze(-1)).reshape(-1)
+        np.testing.assert_array_equal(source.values(37, 300).numpy(), decoded[37:300].numpy())
+    model = Model({"text": {"config": {}, "resources": {}}})
+    model.add(Parameter("text/layers/5/attention/wq/weight", (rows, cols), source,
+                        direct_format="mxfp8"))
+    recipe = Recipe(model)
+    configure(model, recipe)
+    ((name, (selection,)),) = recipe.selections.items()
+    assert selection.format == "mxfp8"
+    with pytest.raises(ValueError, match="powers of two"):
+        mxfp8_rows(weight, scale * 1.5)

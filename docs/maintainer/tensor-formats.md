@@ -390,9 +390,13 @@ code word `c[n,k]` and scale byte `s[n, floor(k / 32)]`:
 w_hat[n,k] = exact_e4m3fn_to_binary32(c[n,k]) * 2^(s[n, floor(k / 32)] - 127)
 ```
 
-The product is exact. Converters write `mxfp8` only where a BF16 source's every value is such a
-product (Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit; there is no
-grouped quantization into it. The supported layout is `row_split_k128_v1` with one-byte scales.
+The product is exact. Converters write `mxfp8` where a BF16 source's every value is such a product
+(Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit, and where the
+source declares the format and stores its scales: Mistral 5 Nano's BF16 matrices with a
+power-of-two `qscale_weight` for each 32 values, which Mistral's inference quantizes at load. Each
+code is then the E4M3FN value nearest to the weight divided by its scale, after a clamp to ±448,
+ties to the even code, as that inference computes it. The supported layout is `row_split_k128_v1`
+with one-byte scales.
 
 ### 3.6 GGUF block formats
 
