@@ -127,15 +127,21 @@ struct SpeculativeOptions {
     // device experts at max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
-    // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with device experts with its MTP
-    // block, kAutomaticNanoDraftTokens a round; others run without drafts. options() report the
-    // backend.
+    // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
+    // newer and with disk experts on those with at least kAutomaticNanoDiskDraftMemory bytes,
+    // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
+    // (kAutomaticNanoTuringDraftMinP on Turing); others run without drafts. options()
+    // report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
     static constexpr std::uint32_t kAutomaticNanoDraftTokens   = 2;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
     static constexpr float kAutomaticLongDraftMinP             = 0.9F;
+    static constexpr float kAutomaticNanoDraftMinP             = 0.5F;
+    static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
+    static constexpr std::size_t kAutomaticNanoDiskDraftMemory = std::size_t{30} << 30;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
