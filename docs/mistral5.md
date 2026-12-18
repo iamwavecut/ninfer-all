@@ -230,8 +230,10 @@ on these cards, with one GPU and with two.
 
 A text checkpoint includes the recurrent matrices, convolution history and the occupied
 rows of each attention and indexer cache. With MTP it also includes the previous hidden
-state and the draft cache. Each checkpoint starts with the recurrent state, so it shares
-no pages with earlier checkpoints. Image prompts bypass token-only prefix reuse.
+state and the draft cache. A prompt with images is reused where the same images (by content and
+grid) fill the same token spans; a resumed sequence skips the images its state already holds, and
+an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache)
+holds is copied in, not encoded again.
 
 ## Model execution
 
