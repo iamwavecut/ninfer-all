@@ -3,6 +3,7 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/hyper_connection/coded_bf16.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 
@@ -14,6 +15,8 @@ namespace ninfer::models::mistral5::kernels {
 namespace {
 
 constexpr int kRows = 32, kWarpRows = 4, kChunk = 256; // a block's rows, a warp's, a load's columns
+// The most input bytes a block stages in shared memory (the limit without an opt-in).
+constexpr std::size_t kStagedBytes = 48 << 10;
 
 struct Parts {
     Projection at[projection_parts];
@@ -96,8 +99,11 @@ struct Columns<Form::Mxfp8> {
 };
 
 // Warp w of a block holds four rows, each as 32 partial FP32 sums; lane l multiplies columns
-// 8 l .. 8 l + 7 of every 256, the next 256 already on their way.
-template <int N, Form F>
+// 8 l .. 8 l + 7 of every 256, the next 256 already on their way. With S the block first copies the
+// call's input rows to shared memory, where its eight warps read them: they no longer bring every
+// token's columns of the next two chunks through L1 into registers, as many bytes as the weights
+// they stream or more, and the registers this frees let two blocks share an SM (launch_projection).
+template <int N, Form F, bool S>
 __device__ __forceinline__ void project_rows(const Projection& part, int first,
                                              const B* __restrict__ x, int cols, int n) {
     const int lane = threadIdx.x & 31, chunks = cols / kChunk;
@@ -107,9 +113,10 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     const auto* w = static_cast<const unsigned char*>(part.weights.data) + first * row_bytes;
     const auto* v = reinterpret_cast<const uint4*>(x) + lane;
 
+    extern __shared__ uint4 staged[]; // S: the call's n input rows
     struct Chunk {
         Columns<F> w;
-        uint4 x[N];
+        uint4 x[S ? 1 : N]; // !S: each token's eight columns
     };
 
     const auto load = [&](Chunk& z, int c) {
@@ -124,15 +131,48 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
                 z.w.load(w, r, cols, c, lane);
             }
         }
+        if constexpr (!S) {
 #pragma unroll
-        for (int t = 0; t < N; ++t) {
-            if (t < n) { z.x[t] = v[t * (cols / 8) + 32 * c]; }
+            for (int t = 0; t < N; ++t) {
+                if (t < n) { z.x[t] = v[t * (cols / 8) + 32 * c]; }
+            }
         }
     };
     float sum[kWarpRows][N] = {};
     Chunk even{}, odd{};
     const auto add = [&](const Chunk& z, int c) {
         if (c >= chunks) { return; }
+        if constexpr (S) { // the weights first, then each token's input read once from shared memory
+            float2 wv[kWarpRows][4];
+#pragma unroll
+            for (int r = 0; r < kWarpRows; ++r) {
+                if constexpr (F == Form::Mxfp8) {
+                    z.w.values(r, wv[r]);
+                } else {
+                    const uint4 words = z.w.words(r, lane);
+                    wv[r][0] = pair_of(words.x), wv[r][1] = pair_of(words.y);
+                    wv[r][2] = pair_of(words.z), wv[r][3] = pair_of(words.w);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < N; ++t) {
+                if (t >= n) { continue; }
+                const uint4 in = staged[t * (cols / 8) + 32 * c + lane];
+                const float2 p = pair_of(in.x), q = pair_of(in.y), s = pair_of(in.z),
+                             u = pair_of(in.w);
+#pragma unroll
+                for (int r = 0; r < kWarpRows; ++r) {
+                    const float2 a = wv[r][0], b = wv[r][1], d = wv[r][2], e = wv[r][3];
+                    float f = sum[r][t];
+                    f = fmaf(a.x, p.x, f), f = fmaf(a.y, p.y, f);
+                    f = fmaf(b.x, q.x, f), f = fmaf(b.y, q.y, f);
+                    f = fmaf(d.x, s.x, f), f = fmaf(d.y, s.y, f);
+                    f = fmaf(e.x, u.x, f), f = fmaf(e.y, u.y, f);
+                    sum[r][t] = f;
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (int r = 0; r < kWarpRows; ++r) {
             float2 a, b, d, e;
@@ -159,6 +199,11 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     };
     load(even, 0);
     load(odd, 1);
+    if constexpr (S) {
+        const auto* in = reinterpret_cast<const uint4*>(x);
+        for (int i = int(threadIdx.x); i < n * cols / 8; i += int(blockDim.x)) { staged[i] = in[i]; }
+        __syncthreads();
+    }
     for (int c = 0; c < chunks; c += 2) {
         Chunk now = even;
         load(even, c + 2);
@@ -183,10 +228,11 @@ __device__ __forceinline__ void project_rows(const Projection& part, int first,
     }
 }
 
-// Block b: 32 rows of one matrix. Only a call with an MXFP8 part takes the kernel with the MXFP8
-// reader, so that BF16 and 12-bit calls run the code they run without it.
-template <int N, bool Mxfp8>
-__global__ void __launch_bounds__(256)
+// Block b: 32 rows of one matrix, M blocks an SM. Only a call with an MXFP8 part takes the kernel
+// with the MXFP8 reader, so that BF16 and 12-bit calls run the code they run without it. A block of
+// rows of one part reads one form, so all its threads reach the staging's barrier (project_rows).
+template <int N, bool Mxfp8, bool S, int M>
+__global__ void __launch_bounds__(256, M)
     project_kernel(Parts parts, const B* __restrict__ x, int cols, int n) {
     int tile = blockIdx.x, which = 0;
     while (tile >= (parts.at[which].rows + kRows - 1) / kRows) {
@@ -195,25 +241,48 @@ __global__ void __launch_bounds__(256)
     const Projection& part = parts.at[which];
     const int first        = tile * kRows + (threadIdx.x >> 5) * kWarpRows;
     if (part.weights.coded) {
-        project_rows<N, Form::Coded>(part, first, x, cols, n);
+        project_rows<N, Form::Coded, S>(part, first, x, cols, n);
     } else if (Mxfp8 && part.weights.scales) {
-        project_rows<N, Form::Mxfp8>(part, first, x, cols, n);
+        project_rows<N, Form::Mxfp8, S>(part, first, x, cols, n);
     } else {
-        project_rows<N, Form::Words>(part, first, x, cols, n);
+        project_rows<N, Form::Words, S>(part, first, x, cols, n);
     }
 }
 
+// Two to four tokens with their inputs staged (S), M blocks an SM.
+template <bool Mxfp8, int M>
+void launch_staged(const Parts& parts, int blocks, bool coded, const B* x, int cols, int n,
+                   std::size_t staged, cudaStream_t stream) {
+    if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
+        project_kernel<2, Mxfp8, true, M><<<blocks, 256, staged, stream>>>(parts, x, cols, n);
+    } else {
+        project_kernel<4, Mxfp8, true, M><<<blocks, 256, staged, stream>>>(parts, x, cols, n);
+    }
+}
+
+// Two to four tokens' inputs that fit in 48 KiB wait in shared memory; one token's columns weigh
+// too little against the weights to pay for the copy. A grid whose second wave of single blocks
+// would be at most 60% full runs as one wave of two blocks an SM, whose 128 registers a thread
+// spill a few bytes; fuller grids run faster one block an SM (RTX 3090 and Quadro RTX 6000).
 template <bool Mxfp8>
 void launch_projection(const Parts& parts, int blocks, bool coded, const B* x, int cols, int n,
                        cudaStream_t stream) {
-    if (n == 1) {
-        project_kernel<1, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
-    } else if (n == 2 && !coded) { // on Blackwell the kernel for four reads 12-bit words faster
-        project_kernel<2, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+    const std::size_t staged = std::size_t(n) * cols * sizeof(B);
+    if (n >= 2 && n <= 4 && staged <= kStagedBytes) {
+        const int sms = ops::detail::current_device_multiprocessors(0);
+        if (blocks > sms && 5 * blocks <= 8 * sms) {
+            launch_staged<Mxfp8, 2>(parts, blocks, coded, x, cols, n, staged, stream);
+        } else {
+            launch_staged<Mxfp8, 1>(parts, blocks, coded, x, cols, n, staged, stream);
+        }
+    } else if (n == 1) {
+        project_kernel<1, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+    } else if (n == 2 && !coded) {
+        project_kernel<2, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
     } else if (n <= 4) {
-        project_kernel<4, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        project_kernel<4, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
     } else {
-        project_kernel<8, Mxfp8><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
+        project_kernel<8, Mxfp8, false, 1><<<blocks, 256, 0, stream>>>(parts, x, cols, n);
     }
 }
 
