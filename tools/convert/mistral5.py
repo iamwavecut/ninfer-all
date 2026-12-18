@@ -1,4 +1,5 @@
-"""Mistral 5 Nano. Convert the consolidated Mistral checkpoint and its Tekken v15 vocabulary."""
+"""Mistral 5 Nano and Flash. Convert the consolidated Mistral checkpoint and its Tekken v15
+vocabulary."""
 
 from __future__ import annotations
 
@@ -128,7 +129,7 @@ def tekken_resources(data: dict, vocab: int):
     cfg = data["config"]
     first = cfg["default_num_special_tokens"]
     if cfg["version"] != "v15" or cfg["default_vocab_size"] != vocab or first != 1000:
-        raise ValueError("Mistral 5 Nano requires its Tekken v15 tokenizer")
+        raise ValueError("Mistral 5 requires its Tekken v15 tokenizer")
     # Use the same byte alphabet as the engine's other byte-level BPE models.
     visible = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
     escape = iter(range(256, 512))
@@ -166,16 +167,33 @@ def tekken_resources(data: dict, vocab: int):
             "generation_config.json": b'{"bos_token_id":1,"eos_token_id":2,"pad_token_id":11}'}
 
 
+# The two released geometries: hidden size, sublayers, attention and index heads, GDP heads,
+# dense MLP width, expert width and latent width. The engine compiles both.
+GEOMETRIES = {"Nano": (3072, 72, 16, 4, 24, 12288, 4096, 768),
+              "Flash": (5632, 92, 32, 8, 40, 22528, 7168, 1536)}
+
+
+def geometry(config: dict) -> str:
+    moe, gdp = config["moe"], config["gdp"]
+    shape = (config["dim"], config["n_layers"], config["n_heads"], config["dsa"]["n_heads"],
+             gdp["n_qk_heads"], config["hidden_dim"], moe["expert_hidden_dim"], moe["expert_latent_dim"])
+    name = next((n for n, g in GEOMETRIES.items() if g == shape), None)
+    if name is None or gdp["n_v_heads"] != gdp["n_qk_heads"]:
+        raise ValueError(f"Expected the Mistral 5 Nano or Flash geometry, not {shape}")
+    return name
+
+
 def build_model(store: SafetensorsSource) -> Model:
     config = json.loads((store.root / "params.json").read_text())
     pattern = config["hybrid_layer_pattern"]
     moe = config["moe"]
-    if (len(pattern) != config["n_layers"] or config["dim"] != 3072 or
+    geometry(config)
+    if (len(pattern) != config["n_layers"] or
             config["ffn_type"] != "squared_relu" or config["nope"] != "nope" or
-            moe["router_bias_space"] != "score" or not moe["shortcut_moe_pos1"] or
+            moe["router_bias_space"] not in ("score", "logit") or not moe["shortcut_moe_pos1"] or
             moe["renorm_strategy"] != "NORMALIZED_SIGMOID" or
             not config["converted"]["PackMxfp4RoutedExperts"]):
-        raise ValueError("Expected Mistral 5 Nano with score-space routing and MXFP4 experts")
+        raise ValueError("Expected Mistral 5 with sigmoid routing and MXFP4 experts")
     vocab = config["vocab_size"]
     tekken = json.loads((store.root / "tekken.json").read_bytes())
     resources = tekken_resources(tekken, vocab)
@@ -203,13 +221,16 @@ def build_model(store: SafetensorsSource) -> Model:
                                 direct_format="gguf_mxfp4", residency="experts"))
 
     # The matrices the release quantizes to MXFP8 (params.json "quantization"), each with its scales.
-    quantization = config["quantization"]
-    if (quantization["qformat_weight"], quantization["qscheme_weight"], quantization["block_size_out"],
-            quantization["block_size_in"], quantization["use_ue8m0_for_qscales"]) != (
-            "fp8_e4m3", "BLOCK", 1, 32, True):
+    # Flash has no such block: its matrices are BF16.
+    quantization = config.get("quantization")
+    if quantization and (quantization["qformat_weight"], quantization["qscheme_weight"],
+                         quantization["block_size_out"], quantization["block_size_in"],
+                         quantization["use_ue8m0_for_qscales"]) != ("fp8_e4m3", "BLOCK", 1, 32, True):
         raise ValueError("Expected MXFP8 weights with one E8M0 scale a row's 32 values")
     scaled = {name.removesuffix("qscale_weight") + "weight" for name in store.weight_map
               if name.endswith(".qscale_weight")}
+    if scaled and not quantization:
+        raise ValueError("qscale_weight tensors need params.json's quantization block")
     consumed |= {name.removesuffix("weight") + "qscale_weight" for name in scaled}
     for name in sorted(store.weight_map.keys() - consumed):
         info = store.describe(name)
@@ -240,7 +261,8 @@ def build_model(store: SafetensorsSource) -> Model:
 
 
 # The BF16 matrices that the engine reads in 12 bits a value where their blocks allow it: the head
-# and the GDP mixers' projections (the MQA, indexer query, MLP and shared-expert matrices are MXFP8).
+# and the GDP mixers' projections, and in Flash also the MQA, indexer, MLP and shared-expert matrices
+# (Nano's are MXFP8).
 # The router and the experts' latent projections stay in BF16, which the engine reads faster.
 CODED = re.compile(r"(text|mtp)/(output/weight|linear/weight|layers/\d+/("
                    r"attention/(wq|wk|wv|w_decay|w_beta|wo_gate|wo)/weight|"

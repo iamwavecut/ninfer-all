@@ -1,4 +1,4 @@
-// FP64 references over the actual BF16 inputs, at the Nano release's head and expert sizes.
+// FP64 references over the actual BF16 inputs, at both releases' head and expert sizes (G).
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "core/cpu_spin_pool.h"
@@ -69,7 +69,9 @@ void close(double actual, double expected, double abs, const char* item, double 
     }
 }
 
+template <class G>
 void wide() {
+    constexpr int hidden = G::hidden;
     Array<B> read(3), write(3), keep(3), norm(hidden), x(hidden), y(hidden), out(hidden);
     Array<float> streams(3 * hidden);
     read.random();
@@ -80,8 +82,8 @@ void wide() {
     y.random();
     streams.random();
     Connection c{read.p(), write.p(), keep.p(), norm.p()};
-    k::write(streams.p(), c, x.p(), y.p(), 1, nullptr);
-    k::read(streams.p(), read.p(), norm.p(), out.p(), 1, nullptr);
+    k::write<G>(streams.p(), c, x.p(), y.p(), 1, nullptr);
+    k::read<G>(streams.p(), read.p(), norm.p(), out.p(), 1, nullptr);
     out.load();
     std::vector<double> sum(hidden);
     for (int s = 0; s < 3; ++s) {
@@ -99,17 +101,21 @@ void wide() {
     }
 }
 
+// The first head decays far past Flash's floor (weights.h decay_floor) from a large state: under
+// the floor the state of the first token keeps e^-20 of it, which its output shows.
+template <class G>
 void recurrent(const std::vector<int>& chunks) {
+    constexpr int heads = G::heads;
     constexpr int Q = heads * key, K = 3 * Q, V = 3 * heads * value;
     const int n      = std::accumulate(chunks.begin(), chunks.end(), 0);
     const int widest = *std::max_element(chunks.begin(), chunks.end());
-    DeviceBuffer workspace(k::span_workspace_bytes(widest));
-    constexpr std::size_t kStride = k::state_values * sizeof(float) + k::history * sizeof(B);
+    DeviceBuffer workspace(k::span_workspace_bytes<G>(widest));
+    constexpr std::size_t kStride = k::state_values<G> * sizeof(float) + k::history<G> * sizeof(B);
     Array<std::byte> kept(1);
     Array<B> q(n * Q), keys(n * K), v(n * V), b(n * heads * 3), decay(n * heads),
         gate(n * heads * value), out(n * heads * value), a(heads), dt(heads), norm(heads * value),
-        hist(k::history), qc(4 * Q), kc(4 * K), vc(4 * V);
-    Array<float> s(k::state_values);
+        hist(k::history<G>), qc(4 * Q), kc(4 * K), vc(4 * V);
+    Array<float> s(k::state_values<G>);
     q.random();
     keys.random();
     v.random();
@@ -117,13 +123,53 @@ void recurrent(const std::vector<int>& chunks) {
     decay.random();
     gate.random();
     a.random();
+    a[0] = B(3.5f);
+    a.upload();
     dt.random();
+    dt[0] = B(3.f);
+    dt.upload();
     norm.random();
     hist.random();
     qc.random();
     kc.random();
     vc.random();
+    // An input whose convolution lies near a BF16 rounding midpoint, where FP32's sum may round to
+    // either neighbour, is drawn again: the oracle's rounded values are then the kernel's. The
+    // weight of the token's own input is drawn again too when it is too small to move the sum.
+    const auto settle = [&](Array<B>& x, Array<B>& w, int dim, int offset) {
+        for (bool again = true; again;) {
+            again = false;
+            for (int t = 0; t < n; ++t) {
+                for (int c = 0; c < dim; ++c) {
+                    double z = 0, size = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        const int at      = t - 3 + j;
+                        const double term = double(w[4 * c + j]) *
+                                            double(at < 0 ? hist[offset + (at + 3) * dim + c]
+                                                          : x[at * dim + c]);
+                        z += term;
+                        size += std::abs(term);
+                    }
+                    const double y = z * sigmoid(z), slack = 2e-6 * (size + std::abs(y));
+                    if (rounded(y - slack) != rounded(y + slack)) {
+                        x[t * dim + c] = B(std::uniform_real_distribution<float>(-1.f, 1.f)(rng));
+                        if (std::abs(float(w[4 * c + 3])) < .05f) {
+                            w[4 * c + 3] = B(std::uniform_real_distribution<float>(.05f, 1.f)(rng));
+                        }
+                        again = true;
+                    }
+                }
+            }
+        }
+        x.upload();
+        w.upload();
+    };
+    settle(q, qc, Q, 0);
+    settle(keys, kc, K, 3 * Q);
+    settle(v, vc, V, 3 * (Q + K));
     s.random(.01f);
+    for (int i = 0; i < key * value; ++i) { s[i] *= 1e11f; }
+    s.upload();
     Layer l{};
     l.q_conv  = qc.p();
     l.k_conv  = kc.p();
@@ -143,7 +189,7 @@ void recurrent(const std::vector<int>& chunks) {
         // The last narrow chunk also keeps the state after each of its tokens but the last.
         const bool keeps = m > 1 && m < k::span_tokens && start + m == n;
         if (keeps) { kept = Array<std::byte>(std::size_t(m - 1) * kStride); }
-        k::delta(l, d, hist.p(), s.p(), workspace.p, m,
+        k::delta<G>(l, d, hist.p(), s.p(), workspace.p, m,
                  keeps ? k::Trail{kept.p(), kStride} : k::Trail{}, nullptr);
         start += m;
     }
@@ -167,8 +213,10 @@ void recurrent(const std::vector<int>& chunks) {
     for (int t = 0; t < n; ++t) {
         for (int h = 0; h < heads; ++h) {
             int th        = t * heads + h;
-            double f      = std::exp(-std::exp(double(a[h])) *
-                                     std::log1p(std::exp(double(decay[th]) + double(dt[h]))));
+            double x = -std::exp(double(a[h])) *
+                       std::log1p(std::exp(double(decay[th]) + double(dt[h])));
+            if (G::decay_floor != 0.f) { x = std::max(x, double(G::decay_floor)); }
+            double f      = std::exp(x);
             double* block = state.data() + h * key * value;
             for (int j = 0; j < key * value; ++j) { block[j] *= f; }
             for (int r = 0; r < 3; ++r) {
@@ -203,8 +251,8 @@ void recurrent(const std::vector<int>& chunks) {
         if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
         const auto* at    = kept.host.data() + (t - kept_from) * kStride;
         const auto* after = reinterpret_cast<const float*>(at);
-        for (int i = 0; i < k::state_values; ++i) { close(after[i], state[i], 2e-5, "GDP trail"); }
-        const auto* rows = reinterpret_cast<const B*>(after + k::state_values);
+        for (int i = 0; i < k::state_values<G>; ++i) { close(after[i], state[i], 2e-5, "GDP trail"); }
+        const auto* rows = reinterpret_cast<const B*>(after + k::state_values<G>);
         for (auto [x, dim] : {std::pair{&q, Q}, {&keys, K}, {&v, V}}) {
             const int offset = x == &q ? 0 : x == &keys ? 3 * Q : 3 * (Q + K);
             for (int i = 0; i < 3 * dim; ++i) {
@@ -216,7 +264,14 @@ void recurrent(const std::vector<int>& chunks) {
         }
     }
     s.load();
-    for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], 2e-5, "GDP state"); }
+    for (int i = 0; i < k::state_values<G>; ++i) {
+        if (!(std::abs(s[i] - state[i]) <= 2e-5)) {
+            throw std::runtime_error(std::string(G::name) + " GDP state " + std::to_string(i) +
+                                     " of head " + std::to_string(i / (key * value)) + " got " +
+                                     std::to_string(s[i]) + ", expected " +
+                                     std::to_string(state[i]));
+        }
+    }
 }
 
 // A matrix's 12-bit form on the device. A few small values of each block lie below its base's range.
@@ -353,6 +408,8 @@ void projections(int n, int cols, int form) {
     }
 }
 
+// Nano ranks by sigmoid(logit) + bias, Flash by logit + bias; `routes` experts a token.
+template <class G>
 void routing(int routes) {
     Array<float> logits(2 * experts), bias(experts), w(2 * routes);
     Array<int> ids(2 * routes);
@@ -362,15 +419,18 @@ void routing(int routes) {
     }
     logits.upload();
     bias.upload();
-    k::route(logits.p(), bias.p(), ids.p(), w.p(), 2, routes, nullptr);
+    k::route<G>(logits.p(), bias.p(), ids.p(), w.p(), 2, routes, nullptr);
     ids.load();
     w.load();
     for (int t = 0; t < 2; ++t) {
         std::vector<int> order(experts);
         std::iota(order.begin(), order.end(), 0);
         auto p = [&](int i) { return sigmoid(logits[t * experts + i]); };
+        auto rank = [&](int i) {
+            return (G::logit_bias ? double(logits[t * experts + i]) : p(i)) + bias[i];
+        };
         std::stable_sort(order.begin(), order.end(),
-                         [&](int a, int b) { return p(a) + bias[a] > p(b) + bias[b]; });
+                         [&](int a, int b) { return rank(a) > rank(b); });
         double sum = 0;
         for (int j = 0; j < routes; ++j) { sum += p(order[j]); }
         for (int j = 0; j < routes; ++j) {
@@ -382,9 +442,10 @@ void routing(int routes) {
 
 // One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
 // The CPU's products of every pair, of every backend this machine has, are the GPU's bit for bit.
+template <class G>
 void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& ids, Array<B>& x,
               const Array<B>& rows, int routes) {
-    constexpr int bytes = latent * width / 32 * 17;
+    constexpr int bytes = G::latent * G::width / 32 * 17;
     std::vector<int> used(ids.host);
     std::sort(used.begin(), used.end());
     used.erase(std::unique(used.begin(), used.end()), used.end());
@@ -398,7 +459,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
         for (unsigned threads : {1U, 5U}) {
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(routes, backend);
+            CpuExperts cpu(G::latent, G::width, routes, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -445,15 +506,20 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     z.load();
     cublasDestroy(blas);
     const auto check = [&](int t, int r) {
-        double sum = 0, size = 0;
+        double sum = 0, size = 0, held = 0;
         for (int i = 0; i < cols; ++i) {
-            const double v = double(float(w[r * cols + i])) * double(float(x[t * cols + i]));
-            sum += v;
-            size += std::abs(v);
+            const double wi = double(float(w[r * cols + i])), xi = double(float(x[t * cols + i]));
+            sum += wi * xi;
+            size += std::abs(wi * xi);
+            if (half && std::abs(xi) > 65504) { held += 65504 * std::abs(wi); }
         }
         const int at = t * rows + r;
-        // FP16 keeps values below its normal range to 2^-25.
-        const double tiny = half ? 6e-8 * cols : 0;
+        // FP16 keeps values below its normal range to 2^-25. Tensor cores add products to the FP32
+        // sum by truncation (Fasi et al., "Numerical behavior of NVIDIA tensor cores", 2021), so a
+        // saturated column's 65504 |w| carried in the sum loses up to a unit in its last place a
+        // block; the check allows one for every four columns. On a Quadro RTX 6000 at 5632 columns
+        // one such product first in the sum moved it by up to 0.998 (128 units), last by 0.008.
+        const double tiny = half ? 6e-8 * cols + std::ldexp(held, -23) * ((cols + 3) / 4) : 0;
         close(fp32 ? z[at] : float(y[at]), fp32 ? sum : rounded(sum), 1e-6 * size + tiny,
               half ? "FP16 wide product" : "wide product", fp32 ? 0 : .008);
     };
@@ -467,9 +533,11 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
 // trained ten, or --experts-per-token's), from one bank or (`tabled`) through a table of expert
 // pointers, as host and disk placements reach them (on Volta, the GGUF matrix kernel's FP16
 // products).
+template <class G>
 void products(int n, int used, bool tabled = false, int routes = selected) {
-    constexpr int bytes = latent * width / 32 * 17;
-    const int pairs     = n * routes;
+    constexpr int latent = G::latent, width = G::width;
+    constexpr int bytes  = latent * width / 32 * 17;
+    const int pairs      = n * routes;
     // A tail past the last expert, as the banks keep: the GGUF decoder reads up to three bytes past
     // a row's last block.
     Array<unsigned char> up(std::size_t(used) * bytes + 64), down(std::size_t(used) * bytes + 64);
@@ -497,7 +565,7 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
     layer.w1          = up.p();
     layer.w2          = down.p();
     layer.latent_norm = norm.p();
-    DeviceBuffer workspace(k::expert_workspace_bytes(n, routes));
+    DeviceBuffer workspace(k::expert_workspace_bytes<G>(n, routes));
     Array<const void*> table(4 * experts);
     if (tabled) {
         for (int e = 0; e < used; ++e) {
@@ -506,8 +574,8 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
         }
         table.upload();
     }
-    k::moe(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
-           workspace.p, n, routes, nullptr);
+    k::moe<G>(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
+              workspace.p, n, routes, nullptr);
     mid.load();
     y.load();
     out.load();
@@ -525,10 +593,10 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
             }
             share.upload();
             ops::gguf::moe_local_experts(ids.p(), pairs, first, last, local.p(), nullptr);
-            k::expert_products(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
-                               first ? other.p() : held.p(), workspace.p, n, routes, nullptr);
+            k::expert_products<G>(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
+                                  first ? other.p() : held.p(), workspace.p, n, routes, nullptr);
         }
-        k::gather_rows(other.p(), held.p(), ids.p(), half, used, n, routes, nullptr);
+        k::gather_rows<G>(other.p(), held.p(), ids.p(), half, used, n, routes, nullptr);
         held.load();
         expect(std::memcmp(held.host.data(), y.host.data(), held.host.size() * sizeof(B)) == 0,
                "expert-parallel rows differ from one table's");
@@ -555,7 +623,7 @@ void products(int n, int used, bool tabled = false, int routes = selected) {
         const double c = rounded(t * (1 + side * 1e-6));
         return rounded(c * c);
     };
-    if (n * routes < k::grouped_pairs) { cpu_rows(up, down, ids, x, y, routes); }
+    if (n * routes < k::grouped_pairs) { cpu_rows<G>(up, down, ids, x, y, routes); }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
@@ -642,10 +710,11 @@ void fp8_row(const float* raw, const float* x, unsigned char* row) {
 
 // The DSA selection of each token's 2048 positions and the MQA over them in FP64, from the values
 // the cache holds (`cached`, cache_width a position) and the rounded index queries.
+template <class G>
 void check_attention(const std::vector<float>& cached, const std::vector<float>& query,
                      const std::vector<double>& q, Array<B>& iw, Array<int>& top, Array<B>& y,
                      int base, int n, double abs, double rel) {
-    constexpr int C = k::cache_width;
+    constexpr int C = k::cache_width, H = G::index_heads, QH = G::query_heads;
     for (int t = 0; t < n; ++t) {
         int p = base + t;
         std::vector<int> order(p + 1);
@@ -653,13 +722,13 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
         if (p >= index_top) {
             std::vector<double> score(p + 1);
             for (int i = 0; i <= p; ++i) {
-                for (int h = 0; h < 4; ++h) {
+                for (int h = 0; h < H; ++h) {
                     double dot = 0;
                     for (int j = 0; j < 128; ++j) {
-                        dot += double(query[(t * 4 + h) * 128 + j]) *
+                        dot += double(query[(t * H + h) * 128 + j]) *
                                double(cached[std::size_t(i) * C + 512 + j]);
                     }
-                    score[i] += std::max(0., dot) * float(iw[t * 4 + h]);
+                    score[i] += std::max(0., dot) * float(iw[t * H + h]);
                 }
             }
             std::stable_sort(order.begin(), order.end(),
@@ -682,12 +751,12 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
             expect(t != 1 || differ.empty(), "DSA ties keep the earliest positions");
             order = actual;
         }
-        for (int h = 0; h < 16; ++h) {
+        for (int h = 0; h < QH; ++h) {
             double z[256] = {}, sum = 0;
             for (int i : order) {
                 double dot = 0;
                 for (int j = 0; j < 256; ++j) {
-                    dot += double(q[(16 * t + h) * 256 + j]) *
+                    dot += double(q[(QH * t + h) * 256 + j]) *
                            double(cached[std::size_t(i) * C + j]);
                 }
                 double weight = std::exp(dot / 16);
@@ -697,7 +766,7 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
                 }
             }
             for (int j = 0; j < 256; ++j) {
-                close(y[(16 * t + h) * 256 + j], z[j] / sum, abs, "MQA", rel);
+                close(y[(QH * t + h) * 256 + j], z[j] / sum, abs, "MQA", rel);
             }
         }
     }
@@ -705,15 +774,16 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
 
 // `fp8`: a target layer's E4M3 rows, else BF16 rows: a target layer's under --kv-dtype bf16
 // (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
+template <class G>
 void attention(int base, int n, bool fp8, bool round_kv) {
-    constexpr int C = k::cache_width;
+    constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
     Array<int> pos(1), top(n * index_top);
     Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
-    Array<float> parts(std::size_t(n) * k::attention_parts);
+    Array<float> parts(std::size_t(n) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * row);
-    Array<B> q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128), iw(n * 4),
-        y(n * 4096);
+    Array<B> q(n * QW), keys(n * 256), v(n * 256), iq(n * H * 128), ik(n * 128), iw(n * H),
+        y(n * QW);
     pos[0] = base;
     pos.upload();
     q.random(.25f);
@@ -727,7 +797,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
     v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
     keys.upload();
     v.upload();
-    for (int i = 0; n > 1 && i < 4; ++i) { iw[4 + i] = B(0.f); }
+    for (int i = 0; n > 1 && i < H; ++i) { iw[H + i] = B(0.f); }
     iw.upload();
     // The values each position holds: earlier positions random, rounded as their layer stores them.
     std::vector<float> cached(std::size_t(end) * C);
@@ -752,7 +822,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
     k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
     a.form     = fp8 ? KvForm::Exact : KvForm::Bf16;
     a.round_kv = round_kv;
-    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    k::attend<G>(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
     top.load();
     y.load();
     cache.load();
@@ -779,7 +849,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
                std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") + " cache row of token " +
                    std::to_string(t));
     }
-    check_attention(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw, top, y,
+    check_attention<G>(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw, top, y,
                     base, n, 2e-6, .004);
 }
 
@@ -851,16 +921,17 @@ struct RowError {
 // call's by attend. Decoded on the host, each row's keys and values stay within the coding's
 // bounds of the E4M3-rounded originals, its index keys are their exact E4M3 codes, and the
 // attention over the decoded values matches the FP64 oracle.
+template <class G>
 void coded_attention(KvForm form, const char* name, int base, int n, double key_bound,
                      double value_bound) {
-    constexpr int C        = k::cache_width;
+    constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const RowLayout layout = row_layout(form);
     const int end = base + n, rows = n < 16 ? n : 32;
     Array<int> pos(1), first(1), top(n * index_top);
     Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
-    Array<float> parts(std::size_t(n) * k::attention_parts);
+    Array<float> parts(std::size_t(n) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * layout.bytes);
-    Array<B> q(n * 4096), iq(n * 512), iw(n * 4), y(n * 4096), keys(std::size_t(end) * 256),
+    Array<B> q(n * QW), iq(n * H * 128), iw(n * H), y(n * QW), keys(std::size_t(end) * 256),
         v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
     q.random(.25f);
     iq.random();
@@ -879,7 +950,7 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     first.upload();
     k::Attention early{};
     early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
-    k::draft_cache(early, cache.p(), first.p(), base, nullptr);
+    k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
     pos[0] = base;
     pos.upload();
     k::Attention a{q.p(),
@@ -892,7 +963,7 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
                    scores.p(),
                    top.p()};
     a.form = form;
-    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    k::attend<G>(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
     top.load();
     y.load();
     cache.load();
@@ -968,12 +1039,13 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
         unrotate(turned);
         for (double& z : turned) { z *= 2; }
     }
-    check_attention(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
+    check_attention<G>(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
 }
 
+template <class G>
 void draft() {
     // At a chunk boundary the first pair uses the preceding target's final row.
-    constexpr int n = 3;
+    constexpr int n = 3, hidden = G::hidden;
     Array<B> table(n * hidden), h(n * hidden), prior(hidden), we(hidden), wh(hidden),
         paired(2 * n * hidden), sum(n * hidden), out(n * hidden);
     Array<int> ids(n);
@@ -984,8 +1056,8 @@ void draft() {
     wh.random();
     ids.host = {2, 0, 1};
     ids.upload();
-    k::draft_input(ids.p(), table.p(), prior.p(), h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
-    k::residual_norm(h.p(), table.p(), table.p(), wh.p(), sum.p(), out.p(), n, nullptr);
+    k::draft_input<G>(ids.p(), table.p(), prior.p(), h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
+    k::residual_norm<G>(h.p(), table.p(), table.p(), wh.p(), sum.p(), out.p(), n, nullptr);
     out.load();
     sum.load();
     paired.load();
@@ -1071,6 +1143,51 @@ void pixtral() {
     }
 }
 
+// The kernels each geometry compiles; `wide`: Nano's widest expert call too.
+template <class G>
+void geometry(bool wide_calls) {
+    wide<G>();
+    recurrent<G>({3, 2});
+    recurrent<G>({130, 5, 97});
+    for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
+    products<G>(1, selected);
+    products<G>(6, 14);
+    products<G>(190, 14);
+    products<G>(6, 14, true);
+    products<G>(190, 14, true);
+    products<G>(wide_calls ? 2048 : 400, 40, true);
+    // --experts-per-token: fewer and more experts a token than the trained ten.
+    products<G>(1, 6, false, 4);
+    products<G>(1, most_selected + 3, false, most_selected);
+    products<G>(9, most_selected + 3, true, most_selected);
+    products<G>(12, most_selected + 3, true, most_selected);
+    products<G>(190, 14, true, 4);
+    const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
+    for (const auto [fp8, round_kv] : rows) {
+        attention<G>(100, 2, fp8, round_kv); // pieces past the positions stay empty
+        attention<G>(index_top + 500, 1, fp8, round_kv);
+        attention<G>(30000, 3, fp8, round_kv);
+        attention<G>(index_top - 1, 5, fp8, round_kv);
+        attention<G>(index_top - 20, 41, fp8, round_kv);
+        attention<G>(6000, 17, fp8, round_kv);
+        attention<G>(21003, 34, fp8, round_kv);
+    }
+    for (const auto& [form, name, key_bound, value_bound] :
+         {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
+          std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},
+          std::tuple{KvForm::Rk8v4, "rk8v4", 8e-3, .12},
+          std::tuple{KvForm::Rk4v4, "rk4v4", .13, .12},
+          std::tuple{KvForm::Rk4v4E8, "rk4v4-e8", .2, .12},
+          std::tuple{KvForm::Rk2v4E8, "rk2v4-e8", .57, .12}}) {
+        coded_attention<G>(form, name, 100, 2, key_bound, value_bound);
+        coded_attention<G>(form, name, index_top + 500, 1, key_bound, value_bound);
+        coded_attention<G>(form, name, index_top - 1, 5, key_bound, value_bound);
+        coded_attention<G>(form, name, 6000, 17, key_bound, value_bound);
+    }
+    draft<G>();
+    std::cout << G::name << " kernels passed\n";
+}
+
 } // namespace
 
 std::string fp8_rows_mismatch(); // test_fp8_rows.cu
@@ -1080,11 +1197,10 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        wide();
-        recurrent({3, 2});
-        recurrent({130, 5, 97});
         for (int n : {1, 2, 3, 7}) {
-            for (int form : {0, 1, 2}) { projections(n, n == 3 ? 768 : 3072, form); }
+            for (int form : {0, 1, 2}) {
+                projections(n, n == 3 ? 768 : n == 7 ? 5632 : 3072, form);
+            }
         }
         decoded(1001, 3072);
         decoded(64, 12288);
@@ -1094,7 +1210,9 @@ int main() {
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);
         wide_products(1152, 588, 130, false);
+        wide_products(1400, 5632, 9, true);
         if (k::fp16_products()) {
+            wide_products(1400, 5632, 9, true, true);
             wide_products(1400, 3072, 9, true, true);
             wide_products(3001, 3072, 70, false, true);
             wide_products(350, 12288, 700, false, true);
@@ -1102,45 +1220,11 @@ int main() {
             wide_products(5500, 3072, 2048, false, true);
             wide_products(700, 12288, 1500, true, true);
         }
-        for (int routes : {1, 4, selected, most_selected}) { routing(routes); }
-        products(1, selected);
-        products(6, 14);
-        products(190, 14);
-        products(6, 14, true);
-        products(190, 14, true);
-        products(2048, 40, true);
-        // --experts-per-token: fewer and more experts a token than the trained ten.
-        products(1, 6, false, 4);
-        products(1, most_selected + 3, false, most_selected);
-        products(9, most_selected + 3, true, most_selected);
-        products(12, most_selected + 3, true, most_selected);
-        products(190, 14, true, 4);
         if (const std::string why = fp8_rows_mismatch(); !why.empty()) {
             throw std::runtime_error(why);
         }
-        const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
-        for (const auto [fp8, round_kv] : rows) {
-            attention(100, 2, fp8, round_kv); // pieces past the positions stay empty
-            attention(index_top + 500, 1, fp8, round_kv);
-            attention(30000, 3, fp8, round_kv);
-            attention(index_top - 1, 5, fp8, round_kv);
-            attention(index_top - 20, 41, fp8, round_kv);
-            attention(6000, 17, fp8, round_kv);
-            attention(21003, 34, fp8, round_kv);
-        }
-        for (const auto& [form, name, key_bound, value_bound] :
-             {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
-              std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},
-              std::tuple{KvForm::Rk8v4, "rk8v4", 8e-3, .12},
-              std::tuple{KvForm::Rk4v4, "rk4v4", .13, .12},
-              std::tuple{KvForm::Rk4v4E8, "rk4v4-e8", .2, .12},
-              std::tuple{KvForm::Rk2v4E8, "rk2v4-e8", .57, .12}}) {
-            coded_attention(form, name, 100, 2, key_bound, value_bound);
-            coded_attention(form, name, index_top + 500, 1, key_bound, value_bound);
-            coded_attention(form, name, index_top - 1, 5, key_bound, value_bound);
-            coded_attention(form, name, 6000, 17, key_bound, value_bound);
-        }
-        draft();
+        geometry<Nano>(true);
+        geometry<Flash>(false);
         pixtral();
         std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";
         return 0;

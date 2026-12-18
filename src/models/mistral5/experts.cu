@@ -387,19 +387,21 @@ __global__ void __launch_bounds__(128)
 }
 
 // Block p: the CPU's row of pair p, which neither stage of the call computed.
+template <class G>
 __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, const int* missing,
                             const int* cpu) {
     const int p = blockIdx.x;
     if (!*cpu || cached[p] >= 0 || missing[p] >= 0) { return; }
-    const int i = p * (latent / 8) + threadIdx.x;
+    const int i = p * (G::latent / 8) + threadIdx.x;
     to[i]       = from[i];
 }
 
 // Block p: the row of pair p from another rank's products, where that rank holds its expert.
+template <class G>
 __global__ void gather_kernel(const uint4* from, uint4* to, const int* ids, int first, int last) {
     const int p = blockIdx.x, e = ids[p];
     if (e < first || e >= last) { return; }
-    const int i = p * (latent / 8) + threadIdx.x;
+    const int i = p * (G::latent / 8) + threadIdx.x;
     to[i]       = from[i];
 }
 
@@ -424,7 +426,9 @@ std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // Volta's part of the workspace after the routing: an FP16 plane of the pairs' inputs, then their
 // FP32 products; the down product's plane takes the up products' place.
+template <class G>
 std::size_t volta_bytes(int pairs) {
+    constexpr int latent = G::latent, width = G::width;
     const auto plane = [&](int k) {
         return round256(ops::gguf::moe_matrix_activation_bytes(k, pairs));
     };
@@ -437,9 +441,11 @@ std::size_t volta_bytes(int pairs) {
 // the blocks' values in FP16 (every E2M1 value times a scale from 2^-23 to 2^13 is exact there),
 // FP32 sums. The table's experts carry the zero tail the MXFP4 decoder reads past a row's last
 // block.
+template <class G>
 void volta_experts(const void* const* table, int count, const ops::gguf::MoeRouting& r, int slots,
                    const B* input, B* intermediate, B* products, std::byte* space, int pairs,
                    int routes, cudaStream_t stream) {
+    constexpr int latent = G::latent, width = G::width;
     const auto product = [&]<bool Up>(const void* const* experts, int rows, int k, const B* x,
                                       B* out) {
         const auto plan = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, k, false);
@@ -465,16 +471,18 @@ void volta_experts(const void* const* table, int count, const ops::gguf::MoeRout
 
 } // namespace
 
+template <class G>
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
                int n, int routes, cudaStream_t stream) {
-    take_kernel<<<n * routes, latent / 8, 0, stream>>>(
+    take_kernel<G><<<n * routes, G::latent / 8, 0, stream>>>(
         static_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), cached, missing, cpu);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  int routes, cudaStream_t stream) {
-    gather_kernel<<<n * routes, latent / 8, 0, stream>>>(
+    gather_kernel<G><<<n * routes, G::latent / 8, 0, stream>>>(
         reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), ids, first, last);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -493,9 +501,11 @@ void map_ids(int* ids, const int* map, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
                     const B* input, B* intermediate, B* products, int n, int routes,
                     cudaStream_t stream) {
+    constexpr int latent = G::latent, width = G::width;
     narrow_kernel<latent, width, true><<<dim3(width / 32, n * routes), 128, 0, stream>>>(
         l.w1, table, count, ids, input, intermediate, routes);
     narrow_kernel<width, latent, false><<<dim3(latent / 32, n * routes), 128, 0, stream>>>(
@@ -511,24 +521,27 @@ bool simt_tier() {
     return tier != ops::DeviceTier::Ampere && tier != ops::DeviceTier::Blackwell;
 }
 
+template <class G>
 std::size_t expert_workspace_bytes(int n, int routes) {
     const int pairs = n * routes;
     const std::size_t simt = simt_tier() ? std::size_t(simt_groups(pairs)) * sizeof(int2) + sizeof(int) : 0;
     return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
-           std::max(ops::current_device_volta() ? volta_bytes(pairs) : 0, round256(simt));
+           std::max(ops::current_device_volta() ? volta_bytes<G>(pairs) : 0, round256(simt));
 }
 
+template <class G>
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream) {
+    constexpr int latent = G::latent, width = G::width;
     const int pairs = n * routes;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
     const int slots = std::min(pairs, count);
     if (table && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
-        volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, routes,
-                      stream);
+        volta_experts<G>(table, count, r, slots, input, intermediate, products, space, pairs, routes,
+                         stream);
         return;
     }
     if (!simt_tier()) {
@@ -553,4 +566,16 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
     CUDA_CHECK(cudaGetLastError());
 }
 
+#define NINFER_MISTRAL5_EXPERTS(G)                                                                \
+    template void take_rows<G>(const void*, B*, const int*, const int*, const int*, int, int,     \
+                               cudaStream_t);                                                     \
+    template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
+    template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
+                                    B*, B*, int, int, cudaStream_t);                              \
+    template std::size_t expert_workspace_bytes<G>(int, int);                                     \
+    template void grouped_experts<G>(const Layer&, const void* const*, int, const int*,           \
+                                     const B*, B*, B*, void*, int, int, cudaStream_t);
+NINFER_MISTRAL5_EXPERTS(Nano)
+NINFER_MISTRAL5_EXPERTS(Flash)
+#undef NINFER_MISTRAL5_EXPERTS
 } // namespace ninfer::models::mistral5::kernels

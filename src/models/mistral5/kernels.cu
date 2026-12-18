@@ -31,8 +31,10 @@ __device__ float reduce(float x) {
     return x;
 }
 
-// Four values a load; 256 threads take the 3072 of a token in three turns.
-constexpr int kTurns = hidden / 4 / 256;
+// Four values a load; G::threads threads take the hidden row of a token in kTurns turns (Nano: 256
+// threads, three turns of 3072; Flash: 352 threads, four turns of 5632).
+template <class G>
+constexpr int kTurns = G::hidden / 4 / G::threads;
 
 __device__ __forceinline__ float4 quad(const B* x, int i) {
     const uint2 bits = reinterpret_cast<const uint2*>(x)[i];
@@ -42,30 +44,34 @@ __device__ __forceinline__ float4 quad(const B* x, int i) {
 
 // Both readers of the token embedding load a row before they use any of it, since the table may be
 // in host memory (Residency::Mapped).
+template <class G>
 __global__ void embed_kernel(const int* ids, Weight embedding, float* residual) {
+    constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const int t  = blockIdx.x;
     const B* row = static_cast<const B*>(embedding) + std::int64_t(ids[t]) * hidden;
-    float4 x[kTurns];
+    float4 x[turns];
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) { x[j] = quad(row, j * 256 + threadIdx.x); }
+    for (int j = 0; j < turns; ++j) { x[j] = quad(row, j * T + threadIdx.x); }
     auto* out = reinterpret_cast<float4*>(residual + std::int64_t(t) * 3 * hidden) + threadIdx.x;
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
 #pragma unroll
-        for (int j = 0; j < kTurns; ++j) { out[(s * kTurns + j) * 256] = x[j]; }
+        for (int j = 0; j < turns; ++j) { out[(s * turns + j) * T] = x[j]; }
     }
 }
 
+template <class G>
 __global__ void read_kernel(const float* streams, Weight logit, Weight norm, B* x) {
+    constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const auto* r =
         reinterpret_cast<const float4*>(streams + std::int64_t(blockIdx.x) * 3 * hidden);
     auto* y          = reinterpret_cast<uint2*>(x + std::int64_t(blockIdx.x) * hidden);
     const float w[3] = {sigmoid(get(logit, 0)), sigmoid(get(logit, 1)), sigmoid(get(logit, 2))};
-    float4 z[kTurns];
+    float4 z[turns];
     float sq = 0;
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i = j * 256 + threadIdx.x;
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * T + threadIdx.x;
         z[j]        = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
@@ -76,23 +82,25 @@ __global__ void read_kernel(const float* streams, Weight logit, Weight norm, B* 
     }
     const float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i    = j * 256 + threadIdx.x;
+    for (int j = 0; j < turns; ++j) {
+        const int i    = j * T + threadIdx.x;
         const float4 g = quad(static_cast<const B*>(norm), i);
         y[i]           = {pack(z[j].x * inv * g.x, z[j].y * inv * g.y),
                           pack(z[j].z * inv * g.z, z[j].w * inv * g.w)};
     }
 }
 
+template <class G>
 __global__ void write_kernel(float* r, Weight write, Weight retain, const B* update,
                              const B* extra) {
+    constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     const int s   = blockIdx.y;
     const float a = 1.f - 0.1f * sigmoid(-get(retain, s)), b = 2.f * sigmoid(get(write, s));
     const std::int64_t pos = std::int64_t(blockIdx.x) * hidden;
     auto* to               = reinterpret_cast<float4*>(r + 3 * pos + s * hidden);
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i = j * 256 + threadIdx.x;
+    for (int j = 0; j < turns; ++j) {
+        const int i = j * T + threadIdx.x;
         float4 x    = quad(update + pos, i);
         if (extra) {
             const float4 e = quad(extra + pos, i);
@@ -103,10 +111,12 @@ __global__ void write_kernel(float* r, Weight write, Weight retain, const B* upd
     }
 }
 
+constexpr int kWiden = 3; // turns of 256 values a block
+
 __global__ void widen_kernel(const B* from, float* to, int count) {
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i = (blockIdx.x * kTurns + j) * 256 + threadIdx.x;
+    for (int j = 0; j < kWiden; ++j) {
+        const int i = (blockIdx.x * kWiden + j) * 256 + threadIdx.x;
         if (i < count) { to[i] = get(from, i); }
     }
 }
@@ -148,12 +158,15 @@ __global__ void activate_kernel(B* x, int count) {
     if (i < count) { x[i] = __float2bfloat16_rn(relu2(get(x, i))); }
 }
 
-// Bias changes only the ranking. Break ties in favor of the smaller expert ID.
+// Bias changes only the ranking: of the sigmoid of a logit (Nano) or of the logit (Flash). Break
+// ties in favor of the smaller expert ID.
+template <class G>
 __global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights,
                              ExpertRouteBias held, int routes) {
     int t = blockIdx.x, i = threadIdx.x;
-    float p    = sigmoid(logits[t * experts + i]);
-    float rank = p + bias[i] + expert_route_bonus(held, i);
+    const float logit = logits[t * experts + i];
+    float p           = sigmoid(logit);
+    float rank        = (G::logit_bias ? logit : p) + bias[i] + expert_route_bonus(held, i);
     __shared__ int best[16];
     __shared__ float prob[most_selected];
     for (int k = 0; k < routes; ++k) {
@@ -178,11 +191,13 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     }
 }
 
+template <class G>
 __global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y,
                                int routes) {
+    constexpr int latent = G::latent, turns = latent / 256;
     int t = blockIdx.x;
-    float vals[3], sq = 0.f;
-    for (int j = 0; j < 3; ++j) {
+    float vals[turns], sq = 0.f;
+    for (int j = 0; j < turns; ++j) {
         int i   = j * 256 + threadIdx.x;
         float z = 0;
         for (int k = 0; k < routes; ++k) {
@@ -193,7 +208,7 @@ __global__ void combine_kernel(const B* products, const float* weights, Weight n
         sq += z * z;
     }
     float inv = rsqrtf(reduce(sq) / latent + 1e-5f);
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < turns; ++j) {
         int i             = j * 256 + threadIdx.x;
         y[t * latent + i] = __float2bfloat16_rn(vals[j] * inv * get(norm, i));
     }
@@ -231,7 +246,9 @@ __global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t
 
 // Each warp owns one complete row of the transition matrix. Decay once per
 // token, then apply the three rank-one corrections in checkpoint order.
+template <class G>
 __global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int n, Trail trail) {
+    constexpr int heads = G::heads;
     int h = blockIdx.y, j = 8 * blockIdx.x + threadIdx.x / 32, lane = threadIdx.x & 31;
     const int at = (h * value + j) * key + lane;
     state += at;
@@ -241,7 +258,9 @@ __global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int
     for (int t = 0; t < n; ++t) {
         int th      = t * heads + h;
         float a     = get(d.decay, th) + bias;
-        float decay = expf(neg * (a > 20.f ? a : log1pf(expf(a))));
+        float x     = neg * (a > 20.f ? a : log1pf(expf(a)));
+        if constexpr (G::decay_floor != 0.f) { x = fmaxf(x, G::decay_floor); }
+        float decay = expf(x);
         for (auto& x : s) { x *= decay; }
 #pragma unroll
         for (int u = 0; u < 3; ++u) {
@@ -274,12 +293,13 @@ __global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int
     for (int i = 0; i < 4; ++i) { state[i * 32] = s[i]; }
 }
 
+template <class G>
 __global__ void gate_kernel(B* out, const B* gate, Weight norm) {
     int i     = blockIdx.x * value + threadIdx.x;
     float g   = get(gate, i);
     float x   = get(out, i) * (g * sigmoid(g));
     float inv = rsqrtf(reduce(x * x) / value + 1e-5f);
-    out[i]    = __float2bfloat16_rn(x * inv * get(norm, i % (heads * value)));
+    out[i]    = __float2bfloat16_rn(x * inv * get(norm, i % (G::heads * value)));
 }
 
 __global__ void norm_kernel(const B* x, Weight w, Weight bias, B* y, int dim) {
@@ -332,15 +352,15 @@ __device__ void store_block(float x, unsigned char* codes, unsigned char* scales
     }
 }
 
-// Block (token, part): parts 0-1 the keys' 128s, 2-3 the values', 4 the index keys, 5-8 the
-// index queries' 128s, which round in place.
-template <KvForm F>
+// Block (token, part): parts 0-1 the keys' 128s, 2-3 the values', 4 the index keys, the rest the
+// index queries' 128s (one a head), which round in place.
+template <class G, KvForm F>
 __global__ void store_kernel(Attention a, void* cache, const int* position, int shift) {
     int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
     if (*position + t + shift < 0) { return; }
     float s = 0.f;
     if (part >= 5) {
-        int q      = t * 512 + (part - 5) * 128 + i;
+        int q      = (t * G::index_heads + part - 5) * 128 + i;
         a.idx_q[q] = __float2bfloat16_rn(round_fp8(get(a.idx_q, q), s));
         return;
     }
@@ -373,10 +393,11 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
     }
 }
 
+template <class G>
 void store(Attention a, void* cache, const int* position, int n, int parts, int shift,
            cudaStream_t stream) {
     with_form(a.form, [&](auto form) {
-        store_kernel<form()><<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
+        store_kernel<G, form()><<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
     });
 }
 
@@ -423,14 +444,14 @@ constexpr int kHeads = 2;
 // value row the block loads and widens. A lane holds eight consecutive dimensions; a warp takes
 // every eighth position. One piece writes the rows; more leave their value sums, largest score and
 // total in `parts` for merge_kernel. The rk formats' queries turn as their keys did.
-template <KvForm F>
+template <class G, KvForm F>
 __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void* cache,
                                                         const int* position, float* parts) {
-    constexpr int H = kHeads;
+    constexpr int H = kHeads, QH = G::query_heads;
     __shared__ float score[H][index_top]; // the turned queries, the weights, the warps' value sums
     __shared__ float warps[8][H];
     constexpr int row_bytes = row_layout(F).bytes;
-    const int t = blockIdx.x / (16 / H), head = blockIdx.x % (16 / H) * H, tid = threadIdx.x;
+    const int t = blockIdx.x / (QH / H), head = blockIdx.x % (QH / H) * H, tid = threadIdx.x;
     const int lane = tid & 31, warp = tid / 32;
     const int end = *position + t + 1, count = min(end, index_top);
     const int span = index_top / int(gridDim.y), first = int(blockIdx.y) * span;
@@ -445,7 +466,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 x[r] = get(a.q,
-                           (t * 16 + head + warp / 2) * 256 + 128 * (warp % 2) + lane + 32 * r);
+                           (t * QH + head + warp / 2) * 256 + 128 * (warp % 2) + lane + 32 * r);
             }
             ops::kv_row::hadamard128(x, lane);
 #pragma unroll
@@ -466,7 +487,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
         for (int h = 0; h < H; ++h) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                q[h][i] = get(a.q, (t * 16 + head + h) * 256 + 8 * lane + i);
+                q[h][i] = get(a.q, (t * QH + head + h) * 256 + 8 * lane + i);
             }
         }
     }
@@ -541,46 +562,51 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
         float out = 0.f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) { out += sums[(w * H + h) * 256 + tid]; }
-        const int row = t * 16 + head + h;
+        const int row = t * QH + head + h;
         if (gridDim.y == 1) {
             a.out[row * 256 + tid] = __float2bfloat16_rn(out / sum[h]);
         } else {
             float* part =
-                parts + ((t * int(gridDim.y) + int(blockIdx.y)) * 16 + head + h) * (256 + 2);
+                parts + ((t * int(gridDim.y) + int(blockIdx.y)) * QH + head + h) * (256 + 2);
             part[tid] = out;
             if (!tid) { part[256] = high[h], part[257] = sum[h]; }
         }
     }
 }
 
+template <class G>
 __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
                             Weight norm_e, Weight norm_h, B* paired) {
+    constexpr int hidden = G::hidden, T = G::threads, turns = kTurns<G>;
     int t         = blockIdx.x;
     const B* emb  = static_cast<const B*>(embedding) + std::int64_t(ids ? ids[t] : t) * hidden;
     const B* prev = t ? current + (t - 1) * hidden : prior;
     const B* x    = blockIdx.y ? prev : emb;
     const B* norm = static_cast<const B*>(blockIdx.y ? norm_h : norm_e);
-    float4 z[kTurns];
+    float4 z[turns];
     float sq = 0;
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) { z[j] = quad(x, j * 256 + threadIdx.x); }
+    for (int j = 0; j < turns; ++j) { z[j] = quad(x, j * T + threadIdx.x); }
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
+    for (int j = 0; j < turns; ++j) {
         sq += z[j].x * z[j].x + z[j].y * z[j].y + z[j].z * z[j].z + z[j].w * z[j].w;
     }
     const float inv = rsqrtf(reduce(sq) / hidden + 1e-5f);
     auto* y         = reinterpret_cast<uint2*>(paired + (2 * t + blockIdx.y) * hidden);
 #pragma unroll
-    for (int j = 0; j < kTurns; ++j) {
-        const int i    = j * 256 + threadIdx.x;
+    for (int j = 0; j < turns; ++j) {
+        const int i    = j * T + threadIdx.x;
         const float4 w = quad(norm, i);
         y[i]           = {pack(z[j].x * inv * w.x, z[j].y * inv * w.y),
                           pack(z[j].z * inv * w.z, z[j].w * inv * w.w)};
     }
 }
 
+template <class G>
 __global__ void residual_kernel(const B* residual, const B* a, const B* b, Weight norm, B* sum,
                                 B* out) {
+    constexpr int hidden = G::hidden;
+    static_assert(hidden % 256 == 0);
     const int base = blockIdx.x * hidden;
     float z[hidden / 256], sq = 0;
     for (int j = 0; j < hidden / 256; ++j) {
@@ -599,44 +625,51 @@ __global__ void residual_kernel(const B* residual, const B* a, const B* b, Weigh
 
 } // namespace
 
+template <class G>
 void draft_input(const int* ids, Weight embedding, const B* prior, const B* current, Weight norm_e,
                  Weight norm_h, B* paired, int n, cudaStream_t stream) {
-    pair_kernel<<<dim3(n, 2), 256, 0, stream>>>(ids, embedding, prior, current, norm_e, norm_h,
-                                                paired);
+    pair_kernel<G><<<dim3(n, 2), G::threads, 0, stream>>>(ids, embedding, prior, current, norm_e,
+                                                         norm_h, paired);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream) {
-    store(a, cache, position, n, 5, -1, stream);
+    store<G>(a, cache, position, n, 5, -1, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* sum, B* out, int n,
                    cudaStream_t stream) {
-    residual_kernel<<<n, 256, 0, stream>>>(residual, a, b, norm, sum, out);
+    residual_kernel<G><<<n, 256, 0, stream>>>(residual, a, b, norm, sum, out);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream) {
-    embed_kernel<<<n, 256, 0, stream>>>(tokens, embedding, streams);
+    embed_kernel<G><<<n, G::threads, 0, stream>>>(tokens, embedding, streams);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream) {
-    read_kernel<<<n, 256, 0, stream>>>(streams, logit, norm, x);
+    read_kernel<G><<<n, G::threads, 0, stream>>>(streams, logit, norm, x);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void write(float* streams, const Connection& c, const B* update, const B* extra, int n,
            cudaStream_t stream) {
-    write_kernel<<<dim3(n, 3), 256, 0, stream>>>(streams, c.write, c.retention, update, extra);
+    write_kernel<G><<<dim3(n, 3), G::threads, 0, stream>>>(streams, c.write, c.retention, update,
+                                                          extra);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, float* space, cublasHandle_t blas, cudaStream_t stream) {
     const auto widen = [&](const B* from, float* to, int count) {
-        constexpr int block = kTurns * 256;
+        constexpr int block = kWiden * 256;
         widen_kernel<<<(count + block - 1) / block, 256, 0, stream>>>(from, to, count);
     };
     const int tokens = std::min(n, product_input / cols);
@@ -710,62 +743,69 @@ void activate(B* x, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, int routes,
            cudaStream_t stream, const ExpertRouteBias& held) {
-    route_kernel<<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids, weights,
-                                            held, routes);
+    route_kernel<G><<<n, experts, 0, stream>>>(logits, static_cast<const float*>(bias), ids,
+                                               weights, held, routes);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
          int routes, cudaStream_t stream) {
-    expert_products(l, table, experts, ids, input, intermediate, products, workspace, n, routes,
-                    stream);
-    combine(l, products, weights, result, n, routes, stream);
+    expert_products<G>(l, table, experts, ids, input, intermediate, products, workspace, n, routes,
+                       stream);
+    combine<G>(l, products, weights, result, n, routes, stream);
 }
 
+template <class G>
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
                      int routes, cudaStream_t stream) {
     if (n * routes >= grouped_pairs) {
-        grouped_experts(l, table, count, ids, input, intermediate, products, workspace, n, routes,
-                        stream);
+        grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
+                           routes, stream);
     } else {
-        narrow_experts(l, table, count, ids, input, intermediate, products, n, routes, stream);
+        narrow_experts<G>(l, table, count, ids, input, intermediate, products, n, routes, stream);
     }
 }
 
+template <class G>
 void combine(const Layer& l, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream) {
-    combine_kernel<<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result, routes);
+    combine_kernel<G><<<n, 256, 0, stream>>>(products, weights, l.latent_norm, result, routes);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream) {
+    constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
     if (n >= span_tokens) {
-        delta_spans(l, d, conv, state, workspace, n, stream);
+        delta_spans<G>(l, d, conv, state, workspace, n, stream);
     } else {
         if (trail.p && n > 1) {
             int offset      = 0;
             const auto keep = [&](const B* x, int dim) {
                 history_kernel<<<dim3((dim + 1023) / 1024, 3, n - 1), 256, 0, stream>>>(
                     x, conv + offset,
-                    reinterpret_cast<B*>(trail.p + state_values * sizeof(float)) + offset,
+                    reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) + offset,
                     std::int64_t(trail.stride / sizeof(B)), dim);
                 offset += 3 * dim;
             };
-            keep(d.q, 3072);
-            keep(d.k, 9216);
-            keep(d.v, 4608);
+            keep(d.q, q);
+            keep(d.k, k);
+            keep(d.v, v);
         }
-        conv_kernel<3072><<<12, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
-        conv_kernel<9216><<<36, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * 3072, n);
-        conv_kernel<4608><<<18, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (3072 + 9216), n);
-        delta_kernel<<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
+        conv_kernel<q><<<(q + 255) / 256, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
+        conv_kernel<k><<<(k + 255) / 256, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * q, n);
+        conv_kernel<v><<<(v + 255) / 256, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (q + k), n);
+        delta_kernel<G>
+            <<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
     }
-    gate_kernel<<<n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm);
+    gate_kernel<G><<<n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -774,20 +814,21 @@ void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
-    store(a, cache, position, n, a.idx_q ? 9 : 5, 0, stream);
-    if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
-    if (!attend_tiles(a, cache, position, parts, n, stream)) {
-        // A decode or draft check: sixteen blocks, one a head, would leave the card nearly idle.
+    store<G>(a, cache, position, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
+    if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
+    if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
+        // A decode or draft check: a block a head would leave the card nearly idle.
         // The same pieces at every such width keep a token's result the same with and without
         // drafts.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
         with_form(a.form, [&](auto form) {
-            attention_kernel<form()>
-                <<<dim3(n * (16 / kHeads), pieces), 256, 0, stream>>>(a, cache, position, parts);
+            attention_kernel<G, form()><<<dim3(n * (G::query_heads / kHeads), pieces), 256, 0,
+                                          stream>>>(a, cache, position, parts);
         });
-        if (pieces > 1) { merge_pieces(a, parts, n, pieces, stream); }
+        if (pieces > 1) { merge_pieces<G>(a, parts, n, pieces, stream); }
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -868,14 +909,18 @@ __global__ void vision_simt(const B* q, const B* k, const B* v, B* out, int n) {
     for (int j = 0; j < 4; ++j) { out[base + 32 * j + lane] = __float2bfloat16_rn(z[j] / sum); }
 }
 
+template <class G>
 __global__ void overlay_kernel(float* r, const B* x) {
+    constexpr int hidden = G::hidden;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         float value = get(x, blockIdx.x * hidden + i);
         for (int s = 0; s < 3; ++s) { r[(3 * blockIdx.x + s) * hidden + i] = value; }
     }
 }
 
+template <class G>
 __global__ void save_kernel(const float* r, B* out) {
+    constexpr int hidden = G::hidden;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         out[blockIdx.x * hidden + i] = __float2bfloat16_rn(r[3 * blockIdx.x * hidden + i]);
     }
@@ -907,13 +952,39 @@ void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cu
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void overlay(float* streams, const B* vectors, int n, cudaStream_t stream) {
-    overlay_kernel<<<n, 256, 0, stream>>>(streams, vectors);
+    overlay_kernel<G><<<n, 256, 0, stream>>>(streams, vectors);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
-    save_kernel<<<n, 256, 0, stream>>>(streams, out);
+    save_kernel<G><<<n, 256, 0, stream>>>(streams, out);
     CUDA_CHECK(cudaGetLastError());
 }
+
+#define NINFER_MISTRAL5_KERNELS(G)                                                                \
+    template void draft_input<G>(const int*, Weight, const B*, const B*, Weight, Weight, B*, int, \
+                                 cudaStream_t);                                                   \
+    template void draft_cache<G>(Attention, void*, const int*, int, cudaStream_t);                \
+    template void residual_norm<G>(const B*, const B*, const B*, Weight, B*, B*, int,             \
+                                   cudaStream_t);                                                 \
+    template void embed<G>(const int*, Weight, float*, int, cudaStream_t);                        \
+    template void read<G>(const float*, Weight, Weight, B*, int, cudaStream_t);                   \
+    template void write<G>(float*, const Connection&, const B*, const B*, int, cudaStream_t);     \
+    template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
+                           const ExpertRouteBias&);                                               \
+    template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \
+                         B*, B*, B*, void*, int, int, cudaStream_t);                              \
+    template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
+                                     const B*, B*, B*, void*, int, int, cudaStream_t);            \
+    template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
+    template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
+    template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
+    template void overlay<G>(float*, const B*, int, cudaStream_t);                                \
+    template void save_embeddings<G>(const float*, B*, int, cudaStream_t);
+NINFER_MISTRAL5_KERNELS(Nano)
+NINFER_MISTRAL5_KERNELS(Flash)
+#undef NINFER_MISTRAL5_KERNELS
 } // namespace ninfer::models::mistral5::kernels

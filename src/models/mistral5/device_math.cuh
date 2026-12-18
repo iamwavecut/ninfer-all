@@ -124,10 +124,13 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-// The decay of one head for one token, from its gate and the layer's two values a head.
+// The decay of one head for one token, from its gate and the layer's two values a head: the
+// exponential of -exp(a_log) softplus(gate + dt), or of G's floor where that is higher.
+template <class G>
 __device__ __forceinline__ float decay_of(float gate, float a_log, float dt) {
-    const float a = gate + dt;
-    return expf(-expf(a_log) * (a > 20.f ? a : log1pf(expf(a))));
+    const float a = gate + dt, x = -expf(a_log) * (a > 20.f ? a : log1pf(expf(a)));
+    if constexpr (G::decay_floor != 0.f) { return expf(fmaxf(x, G::decay_floor)); }
+    return expf(x);
 }
 
 } // namespace ninfer::models::mistral5::kernels

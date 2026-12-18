@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::mistral5 {
@@ -26,6 +27,8 @@ struct Model {
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
     Matrix head{};
+    // Flash's geometry (weights.h), Nano's otherwise.
+    bool flash = false;
     bool coded = false; // some matrix is encoded (Matrix::encoded)
     // Values of the largest encoded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;
@@ -72,6 +75,10 @@ struct Model {
     ExpertOwners owners;
     std::vector<std::uint64_t> ends;
     std::vector<std::vector<Piece>> pieces;
+
+    int hidden() const { return flash ? Flash::hidden : Nano::hidden; }
+
+    std::string_view pattern() const { return flash ? Flash::pattern : Nano::pattern; }
 
     const auto& resources() const { return frontend; }
 

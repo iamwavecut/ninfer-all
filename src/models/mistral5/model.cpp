@@ -20,41 +20,57 @@ bool is_mistral5(const artifact::Reader& reader) {
                nlohmann::json::array({"Mistral5ForCausalLM"});
 }
 
-std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
-                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool draft_head, bool vision, bool stream_vision,
-                            bool host_embedding, DeviceContext& device,
-                            const StartupObserver* observer, std::span<const double> expert_split,
-                            const ExpertRouteCounts& expert_counts) {
-    const auto& c = reader.directory().component("text").config;
-    const auto& g = c.at("gdp");
-    const auto& m = c.at("moe");
-    const auto& d = c.at("dsa");
+namespace {
+
+template <class G>
+std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
+                               ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                               bool mtp, bool draft_head, bool vision, bool stream_vision,
+                               bool host_embedding, DeviceContext& device,
+                               const StartupObserver* observer,
+                               std::span<const double> expert_split,
+                               const ExpertRouteCounts& expert_counts) {
+    constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
+    constexpr const char* pattern = G::pattern;
+    constexpr int count = int(sizeof(G::pattern)) - 1;
+    // A GDP layer's query, key and value rows and its gated output's width; an attention layer's
+    // query rows and its indexer's.
+    constexpr int gdp_q = heads * key, gdp_k = 3 * gdp_q, gdp_v = 3 * heads * value,
+                  gdp_out = heads * value, attention_width = G::query_heads * 256,
+                  index_q = G::index_heads * 128;
+    const auto& c     = reader.directory().component("text").config;
+    const auto& g     = c.at("gdp");
+    const auto& m     = c.at("moe");
+    const auto& d     = c.at("dsa");
+    const auto& floor = g.at("decay").at("lower_bound");
     if (!is_mistral5(reader) || c.at("hybrid_layer_pattern") != pattern ||
-        c.at("n_layers") != sizeof(pattern) - 1 || c.at("dim") != hidden ||
-        c.at("vocab_size") != vocab || c.at("hidden_dim") != 12288 || c.at("n_heads") != 16 ||
+        c.at("n_layers") != count || c.at("dim") != hidden || c.at("vocab_size") != vocab ||
+        c.at("hidden_dim") != G::mlp || c.at("n_heads") != G::query_heads ||
         c.at("head_dim") != 256 || c.at("n_kv_heads") != 1 || c.at("nope") != "nope" ||
         c.at("norm_eps") != 1e-5 || c.at("ffn_type") != "squared_relu" ||
         c.at("squared_relu_tanh_clamp_scale") != 16 || g.at("num_householder") != 3 ||
         g.at("n_qk_heads") != heads || g.at("n_v_heads") != heads || g.at("qk_head_dim") != key ||
         g.at("v_head_dim") != value || g.at("conv_kernel_size") != 4 ||
         g.at("output_gate") != "mamba2" || g.at("decay").at("activation") != "softplus" ||
-        !g.at("decay").at("lower_bound").is_null() || d.at("topk") != index_top ||
-        d.at("head_dim") != 128 || d.at("n_heads") != 4 || d.at("rope_head_dim") != 0 ||
+        (G::decay_floor == 0.f ? !floor.is_null() : floor != G::decay_floor) ||
+        d.at("topk") != index_top || d.at("head_dim") != 128 || d.at("n_heads") != G::index_heads ||
+        d.at("rope_head_dim") != 0 ||
         m.at("expert_latent_dim") != latent || m.at("expert_hidden_dim") != width ||
         m.at("num_experts") != experts || m.at("num_experts_per_tok") != selected ||
         m.at("routed_scale") != 3.16 || m.at("num_shared_experts") != 1 ||
-        m.at("router_bias_space") != "score" || m.at("renorm_strategy") != "NORMALIZED_SIGMOID" ||
+        m.at("router_bias_space") != (G::logit_bias ? "logit" : "score") ||
+        m.at("renorm_strategy") != "NORMALIZED_SIGMOID" ||
         !m.at("expert_latent_rms_norm").get<bool>() || !m.at("shortcut_moe_pos1").get<bool>() ||
         c.at("residual").at("wide_residual").at("num_residuals") != 3 ||
         c.at("residual").at("wide_residual").at("retention").at("max_forget") != 0.1) {
-        throw artifact::ArtifactError(
-            "Expected the Mistral 5 Nano GDP, DSA and shortcut MoE configuration");
+        throw artifact::ArtifactError(std::string("Expected the ") + G::name +
+                                      " GDP, DSA and shortcut MoE configuration");
     }
     auto model        = std::make_unique<Model>();
     auto& out         = *model;
+    out.flash         = std::is_same_v<G, Flash>;
     out.placement     = placement;
-    out.identity.name = reader.directory().metadata.value("name", std::string("Mistral 5 Nano"));
+    out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
     out.identity.artifact_id = reader.artifact_id();
     artifact::Binder binder(reader);
     const auto resource = [&](std::string_view role) {
@@ -124,21 +140,20 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
-    out.layers.reserve(sizeof(pattern));
-    const int count = int(sizeof(pattern)) - 1;
+    out.layers.reserve(count + 1);
     // Expert parallelism over the devices' own experts: each rank's experts of each MoE layer, the
     // MTP layer's in plain ranges (no profile counts its routes).
     const std::size_t ranks = expert_split.size();
     std::vector<std::tuple<std::size_t, int, bool, artifact::ObjectHandle>> pieces;
     if (ranks) {
         if (placement != ExpertResidency::Device || ranks != device.size() || ranks < 2) {
-            throw std::invalid_argument("Mistral 5 Nano divides its device experts over two or "
-                                        "more devices, a share each");
+            throw std::invalid_argument("Mistral 5 divides its device experts over two or more "
+                                        "devices, a share each");
         }
         out.ends = split_shares(experts, unit_positions(experts, 1), expert_split);
         if (out.ends[1] == 0) {
             throw std::invalid_argument(
-                "Mistral 5 Nano: the first device of --tensor-split needs a share of the experts");
+                "Mistral 5: the first device of --tensor-split needs a share of the experts");
         }
         out.owners = place_experts(experts, std::size_t(std::count(pattern, pattern + count, 'E')),
                                    out.ends, expert_counts);
@@ -148,11 +163,15 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         const bool drafting = i == count;
         if (drafting) {
             const auto& config = reader.directory().component("mtp").config;
+            const bool shortcut =
+                config.contains("shortcut_moe") && config.at("shortcut_moe").is_boolean() &&
+                config.at("shortcut_moe").get<bool>();
             if (config.at("n_layers") != 1 || config.at("depth") != 3 ||
                 config.at("norm_strategy") != "megatron" || !config.at("is_moe").get<bool>() ||
                 config.at("nope") != "nope" || config.at("dsa").at("topk") != index_top ||
-                !config.at("shortcut_moe").get<bool>()) {
-                throw artifact::ArtifactError("Expected the Nano MTP block");
+                config.at("dsa").at("n_heads") != G::index_heads || shortcut != G::mtp_shortcut) {
+                throw artifact::ArtifactError(std::string("Expected the ") + G::name +
+                                              " MTP block");
             }
             component = "mtp/";
             auto& d   = out.mtp.emplace();
@@ -176,37 +195,37 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         };
         if (l.kind == '-') {
             connection(l.ffn, "ffn");
-            bind(l.up, p + "ffn/ffn/w1/weight", {12288, hidden});
-            bind(l.down, p + "ffn/ffn/w2/weight", {hidden, 12288});
+            bind(l.up, p + "ffn/ffn/w1/weight", {G::mlp, hidden});
+            bind(l.down, p + "ffn/ffn/w2/weight", {hidden, G::mlp});
             continue;
         }
         connection(l.mixer, "attention");
         const auto a = p + "attention/";
         if (l.kind == 'M') {
             l.state = out.recurrent++;
-            bind(l.q, a + "wq/weight", {3072, hidden});
-            bind(l.k, a + "wk/weight", {9216, hidden});
-            bind(l.v, a + "wv/weight", {4608, hidden});
-            bind(l.q_conv, a + "q_conv1d/weight", {3072, 4});
-            bind(l.k_conv, a + "k_conv1d/weight", {9216, 4});
-            bind(l.v_conv, a + "v_conv1d/weight", {4608, 4});
-            bind(l.decay, a + "w_decay/weight", {24, hidden});
-            bind(l.beta, a + "w_beta/weight", {72, hidden});
-            bind(l.gate, a + "wo_gate/weight", {1536, hidden});
-            bind(l.a_log, a + "decay/A_log", {24});
-            bind(l.dt, a + "decay/dt_bias", {24});
-            bind(l.o_norm, a + "o_norm/weight", {1536});
-            bind(l.out, a + "wo/weight", {hidden, 1536});
+            bind(l.q, a + "wq/weight", {gdp_q, hidden});
+            bind(l.k, a + "wk/weight", {gdp_k, hidden});
+            bind(l.v, a + "wv/weight", {gdp_v, hidden});
+            bind(l.q_conv, a + "q_conv1d/weight", {gdp_q, 4});
+            bind(l.k_conv, a + "k_conv1d/weight", {gdp_k, 4});
+            bind(l.v_conv, a + "v_conv1d/weight", {gdp_v, 4});
+            bind(l.decay, a + "w_decay/weight", {heads, hidden});
+            bind(l.beta, a + "w_beta/weight", {3 * heads, hidden});
+            bind(l.gate, a + "wo_gate/weight", {gdp_out, hidden});
+            bind(l.a_log, a + "decay/A_log", {heads});
+            bind(l.dt, a + "decay/dt_bias", {heads});
+            bind(l.o_norm, a + "o_norm/weight", {gdp_out});
+            bind(l.out, a + "wo/weight", {hidden, gdp_out});
         } else {
             l.state = out.attention++;
-            bind(l.q, a + "wq/weight", {4096, hidden});
+            bind(l.q, a + "wq/weight", {attention_width, hidden});
             bind(l.k, a + "wk/weight", {256, hidden});
             bind(l.v, a + "wv/weight", {256, hidden});
-            bind(l.out, a + "wo/weight", {hidden, 4096});
+            bind(l.out, a + "wo/weight", {hidden, attention_width});
             const auto j = a + "indexer/";
-            bind(l.idx_q, j + "wq_b/weight", {512, hidden});
+            bind(l.idx_q, j + "wq_b/weight", {index_q, hidden});
             bind(l.idx_k, j + "wk/weight", {128, hidden});
-            bind(l.idx_w, j + "weights_proj/weight", {4, hidden});
+            bind(l.idx_w, j + "weights_proj/weight", {G::index_heads, hidden});
             bind(l.idx_norm, j + "q_input_norm/weight", {hidden});
             bind(l.idx_bias, j + "q_input_norm/bias", {hidden});
             bind(l.idx_k_norm, j + "k_norm/weight", {128});
@@ -216,7 +235,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         l.bank = out.routed++;
         connection(l.ffn, "ffn");
         if (!drafting) { bind(l.shortcut, p + "shortcut_moe_reader/read_logit", {3}); }
-        bind(l.pre_norm, p + "shortcut_moe_pre_norm/weight", {hidden});
+        if (!drafting || G::mtp_shortcut) {
+            bind(l.pre_norm, p + "shortcut_moe_pre_norm/weight", {hidden});
+        }
         bind(l.router, p + "gate/weight", {experts, hidden});
         bind(l.bias, p + "router_biases", {experts}, QType::FP32);
         bind(l.compress, p + "routed_expert_down_proj/weight", {latent, hidden});
@@ -275,7 +296,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
             config.at("image_token_id") != 10 || config.at("image_break_token_id") != 12 ||
             config.at("image_end_token_id") != 13 || config.at("rope_theta") != 10000 ||
             !config.at("projector_gelu_tanh_approximate").get<bool>()) {
-            throw artifact::ArtifactError("Expected the Mistral 5 Nano Pixtral encoder");
+            throw artifact::ArtifactError("Expected the Mistral 5 Pixtral encoder");
         }
         component = "vision/";
         auto& v    = out.vision.emplace();
@@ -344,6 +365,20 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         }
     }
     return model;
+}
+
+} // namespace
+
+std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
+                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            bool mtp, bool draft_head, bool vision, bool stream_vision,
+                            bool host_embedding, DeviceContext& device,
+                            const StartupObserver* observer, std::span<const double> expert_split,
+                            const ExpertRouteCounts& expert_counts) {
+    const auto& c = reader.directory().component("text").config;
+    const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
+    return as(reader, path, placement, host_bytes, mtp, draft_head, vision, stream_vision,
+              host_embedding, device, observer, expert_split, expert_counts);
 }
 
 } // namespace ninfer::models::mistral5

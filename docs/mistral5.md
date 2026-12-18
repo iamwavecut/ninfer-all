@@ -6,7 +6,11 @@ on one CUDA GPU, or with its host or disk experts divided over several
 ([expert parallelism](#expert-parallelism)). The [v4 artifact](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all)
 contains the language model, Tekken v15 tokenizer, chat template, Pixtral image encoder and
 one multi-token prediction (MTP) block. The [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
-applies. Flash 422B uses different dimensions.
+applies. [Flash 422B-A24B Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+has the same blocks at larger dimensions (hidden 5632, 92 layers, 512 experts of width 7168, ten a
+token). The converter and the engine take its geometry from the source and the artifact, and the
+kernel test checks every Mistral 5 kernel at Flash's shapes against its oracle. No Flash artifact
+is published yet.
 
 ## Run
 
