@@ -26,6 +26,7 @@ struct FlintMarkers;
 struct DeepSeekMarkers;
 struct InklingMarkers;
 struct Hy4Markers;
+struct Mistral5Markers;
 } // namespace frontend
 class Frontend;
 
@@ -143,7 +144,8 @@ private:
                   std::shared_ptr<const text::BadWordsFilter> bad_words     = {},
                   std::optional<TokenId> compact_close                      = {},
                   std::shared_ptr<const frontend::Hy4Markers> hy4           = {},
-                  std::string_view reasoning_call                           = {});
+                  std::string_view reasoning_call                           = {},
+                  std::shared_ptr<const frontend::Mistral5Markers> mistral5 = {});
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<BadWords> bad_words_;
 
