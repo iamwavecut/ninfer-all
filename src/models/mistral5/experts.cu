@@ -326,16 +326,25 @@ __global__ void __launch_bounds__(128)
 // and every later one routed to the same expert, two at a time: a tile of the expert's weights then
 // leaves memory once a call rather than once a pair (the tokens of a verification route to many of
 // the same experts). Thread (row, quarter) holds eight of the row's 32 columns modulo 32 as FP32
-// sums of their own for each pair, which end in one fixed tree; it loads the codes of kAhead blocks
-// at a time. The CPU's rows (cpu_rows.h) are these bit for bit: every weight is exact, and each sum
-// one fused operation a column.
+// sums of their own for each pair, which end in one fixed tree. A warp's eight rows arrive kAhead
+// blocks at a time as consecutive eight-byte words in shared memory of its own, the next blocks
+// already on their way: a load then spans two or three cache lines instead of eight rows' lines.
+// 256 greedy tokens with two drafts and host experts spent 270 instead of 315 ms here on an RTX
+// 3090 and 599 instead of 795 ms on a Quadro RTX 6000, the same answers; an up product's whole row
+// and 16 blocks of a down product's at a time took 283 ms on the 3090. The CPU's rows (cpu_rows.h)
+// are these bit for bit: every weight is exact, and each sum one fused operation a column.
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y, int routes) {
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32, kTogether = 2;
-    static_assert(kSteps % kAhead == 0 && N % kTile == 0);
+    // A row's kAhead blocks: kWords eight-byte words, at kRowPitch bytes a row in shared memory (36
+    // words: the eight rows' four quarters read 32 different banks).
+    constexpr int kWords = kAhead * kBlock / 8, kRowPitch = 144, kLoads = (8 * kWords + 31) / 32;
+    static_assert(kSteps % kAhead == 0 && N % kTile == 0 && kAhead * kBlock % 8 == 0 &&
+                  kStride % 8 == 0 && kWords * 8 <= kRowPitch);
     __shared__ __align__(16) B xs[kTogether][K];
+    __shared__ __align__(16) unsigned char staged[4][8 * kRowPitch];
     __shared__ int list[grouped_pairs], members;
     const int tid = threadIdx.x, pair = blockIdx.y, pairs = int(gridDim.y), e = ids[pair];
     if (e < 0) { return; }
@@ -354,10 +363,36 @@ __global__ void __launch_bounds__(128)
         if (!tid) { members = c; }
     }
     __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31, own = (tid >> 2) & 7;
     const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
     const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
-    w += row * kStride;
+    w += std::int64_t(row - own) * kStride; // the warp's first row
+    // A lane's words of the warp's kAhead blocks: word t = 32 j + lane of the rows' 8 kWords.
+    int source[kLoads], target[kLoads];
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int t = 32 * j + lane, r = t / kWords, word = t % kWords;
+        source[j]   = t < 8 * kWords ? r * kStride + 8 * word : -1;
+        target[j]   = r * kRowPitch + 8 * word;
+    }
+    unsigned char* tile = staged[warp];
+    uint2 next[kLoads];
+    const auto fetch = [&](int first) {
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            if (source[j] >= 0) {
+                next[j] = *reinterpret_cast<const uint2*>(w + source[j] + first * kBlock);
+            }
+        }
+    };
+    const auto stash = [&] {
+#pragma unroll
+        for (int j = 0; j < kLoads; ++j) {
+            if (source[j] >= 0) { *reinterpret_cast<uint2*>(tile + target[j]) = next[j]; }
+        }
+    };
+    fetch(0);
     for (int done = 0; done < members; done += kTogether) {
         const int now = min(kTogether, members - done);
         for (int g = 0; g < now; ++g) {
@@ -368,20 +403,22 @@ __global__ void __launch_bounds__(128)
         __syncthreads();
         float acc[kTogether][2][4] = {};
         for (int first = 0; first < kSteps; first += kAhead) {
-            unsigned low[kAhead], high[kAhead], scale[kAhead];
-#pragma unroll
-            for (int i = 0; i < kAhead; ++i) {
-                const auto* block = w + (first + i) * kBlock;
-                const auto at     = reinterpret_cast<std::uintptr_t>(block + 1 + 4 * quarter);
-                low[i]            = *reinterpret_cast<const unsigned*>(at & ~std::uintptr_t(3));
-                high[i]           = *reinterpret_cast<const unsigned*>((at + 3) & ~std::uintptr_t(3));
-                scale[i]          = *block;
+            stash();
+            __syncwarp();
+            // The next blocks: this pass's, else the next pairs' first ones.
+            if (first + kAhead < kSteps) {
+                fetch(first + kAhead);
+            } else if (done + kTogether < members) {
+                fetch(0);
             }
+            const unsigned char* mine = tile + own * kRowPitch;
 #pragma unroll
             for (int i = 0; i < kAhead; ++i) {
-                const auto at        = reinterpret_cast<std::uintptr_t>(w + (first + i) * kBlock + 1);
-                const unsigned codes = __funnelshift_rc(low[i], high[i], 8 * (unsigned(at) & 3));
-                const float s        = block_scale(scale[i]);
+                const int at         = i * kBlock + 1 + 4 * quarter;
+                const unsigned low   = *reinterpret_cast<const unsigned*>(mine + (at & ~3));
+                const unsigned high  = *reinterpret_cast<const unsigned*>(mine + ((at + 3) & ~3));
+                const unsigned codes = __funnelshift_rc(low, high, 8 * unsigned(at & 3));
+                const float s        = block_scale(mine[i * kBlock]);
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     unsigned a, b;
@@ -403,6 +440,7 @@ __global__ void __launch_bounds__(128)
                     }
                 }
             }
+            __syncwarp(); // the next blocks replace these
         }
 #pragma unroll
         for (int g = 0; g < kTogether; ++g) {
