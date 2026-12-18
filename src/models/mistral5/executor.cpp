@@ -70,7 +70,7 @@ struct Executor::Impl {
     Options options;
     cudaStream_t stream;
     bool tensor_cores;
-    bool fp16; // wide calls on FP16 tensor cores (Volta)
+    bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
     Blas blas;
     std::vector<Sequence> sequences;
