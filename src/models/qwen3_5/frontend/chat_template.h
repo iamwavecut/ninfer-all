@@ -59,6 +59,9 @@ struct MediaPlaceholderByteSpec {
     text::ByteSpan bytes;
     Modality modality      = Modality::Image;
     std::size_t item_index = 0;
+    // Where the media part's rendered bytes end: after Qwen's <|vision_end|>, which closes the
+    // part behind its pad, and at the placeholder's end in templates that write it alone.
+    std::size_t part_end = 0;
 };
 
 struct MediaTokenRunByteSpec {

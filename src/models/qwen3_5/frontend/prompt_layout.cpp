@@ -141,8 +141,10 @@ PromptLayout inspect_marker_layout(const text::TemplateOutput& output,
             throw std::invalid_argument(
                 "chat template media placeholders must match input count, type and order");
         }
-        result.media_placeholders.push_back(
-            {{at, at + image_placeholder.size()}, Modality::Image, index});
+        result.media_placeholders.push_back({{at, at + image_placeholder.size()},
+                                             Modality::Image,
+                                             index,
+                                             at + image_placeholder.size()});
     }
     if (result.media_placeholders.size() != media.size()) {
         throw std::invalid_argument("chat template omitted an input media placeholder");
@@ -298,7 +300,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                 throw std::invalid_argument(
                     "chat template media placeholders must match input count, type and order");
             }
-            result.media_placeholders.push_back({{pad, pad + size}, modality, index});
+            result.media_placeholders.push_back({{pad, pad + size}, modality, index, pad + size});
             pos = pad + size;
         }
         if (result.media_placeholders.size() != media.size()) {
@@ -328,7 +330,10 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             throw std::invalid_argument(
                 "chat template media placeholders must match input count, type and order");
         }
-        result.media_placeholders.push_back({{pad, pad + token.size()}, modality, index});
+        result.media_placeholders.push_back({{pad, pad + token.size()},
+                                             modality,
+                                             index,
+                                             pad + token.size() + kVisionEnd.size()});
         pos = pad + token.size();
     }
     if (result.media_placeholders.size() != media.size()) {
