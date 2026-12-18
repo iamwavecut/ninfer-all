@@ -36,6 +36,15 @@ inline constexpr int product_weights = 4 << 20, product_input = 8 << 20, product
                      product_space = product_weights + product_input + product_output;
 void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
                  bool fp32, float* space, cublasHandle_t blas, cudaStream_t stream);
+// Whether wide calls on the current device take linear_fp16(): Volta, whose tensor cores multiply
+// FP16 and not BF16.
+bool fp16_products();
+// linear_fp32() on FP16 tensor cores (ops/linear/sm70/sm70_gemm.h): the inputs and a slab of
+// weight rows converted to FP16 in `space` (product_space floats), multiplied by cuBLAS with FP32
+// sums. Values below FP16's normal range keep its absolute precision (2^-25); inputs beyond its
+// range add back in FP32 what saturation took. Columns are even.
+void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
+                 bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 void route(const float* logits, Weight bias, int* ids, float* weights, int n, cudaStream_t stream);
 // The routed experts of n tokens: up and down products, a row a pair, and their weighted sum.

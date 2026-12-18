@@ -343,12 +343,20 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     }
 }
 
-// The wide product without BF16 tensor cores, past a tile of the weights or of the inputs.
-void wide_products(int rows, int cols, int n, bool fp32) {
+// The wide product without BF16 tensor cores, past a tile of the weights or of the inputs: in
+// FP32, or on FP16 tensor cores (`half`) with inputs beyond FP16's range.
+void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     Array<B> w(std::size_t(rows) * cols), x(std::size_t(n) * cols), y(std::size_t(n) * rows);
     Array<float> z(std::size_t(n) * rows);
     w.random();
     x.random();
+    if (half) {
+        for (int i = 0; i < 6; ++i) {
+            x.host[rng() % x.host.size()] = B((i % 2 ? -1.f : 1.f) * float(1 << 18));
+        }
+        x.host[std::size_t(n - 1) * cols] = B(float(1 << 20));
+        x.upload();
+    }
     DeviceBuffer space(k::product_space * sizeof(float));
     cublasHandle_t blas = nullptr;
     expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "no cuBLAS handle");
@@ -357,8 +365,13 @@ void wide_products(int rows, int cols, int n, bool fp32) {
     for (int first : {0, band}) {
         const int count = first ? rows - band : band;
         void* out = fp32 ? static_cast<void*>(z.p() + first) : static_cast<void*>(y.p() + first);
-        k::linear_fp32(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n, fp32,
-                       static_cast<float*>(space.p), blas, nullptr);
+        if (half) {
+            k::linear_fp16(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n,
+                           fp32, space.p, nullptr);
+        } else {
+            k::linear_fp32(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n,
+                           fp32, static_cast<float*>(space.p), blas, nullptr);
+        }
     }
     y.load();
     z.load();
@@ -371,8 +384,10 @@ void wide_products(int rows, int cols, int n, bool fp32) {
             size += std::abs(v);
         }
         const int at = t * rows + r;
-        close(fp32 ? z[at] : float(y[at]), fp32 ? sum : rounded(sum), 1e-6 * size,
-              "wide product", fp32 ? 0 : .008);
+        // FP16 keeps values below its normal range to 2^-25.
+        const double tiny = half ? 6e-8 * cols : 0;
+        close(fp32 ? z[at] : float(y[at]), fp32 ? sum : rounded(sum), 1e-6 * size + tiny,
+              half ? "FP16 wide product" : "wide product", fp32 ? 0 : .008);
     };
     for (int i = 0; i < 400; ++i) { check(int(rng() % n), int(rng() % rows)); }
     for (int t : {0, n - 1}) {
@@ -380,10 +395,15 @@ void wide_products(int rows, int cols, int n, bool fp32) {
     }
 }
 
-void products(int n, int used) {
+// The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
+// a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
+// kernel's FP16 products).
+void products(int n, int used, bool tabled = false) {
     constexpr int bytes = latent * width / 32 * 17;
     const int pairs     = n * selected;
-    Array<unsigned char> up(std::size_t(used) * bytes), down(std::size_t(used) * bytes);
+    // A tail past the last expert, as the banks keep: the GGUF decoder reads up to three bytes past
+    // a row's last block.
+    Array<unsigned char> up(std::size_t(used) * bytes + 64), down(std::size_t(used) * bytes + 64);
     Array<int> ids(pairs);
     Array<float> w(pairs);
     Array<B> x(n * latent), norm(latent), mid(pairs * width), y(pairs * latent), out(n * latent);
@@ -409,7 +429,16 @@ void products(int n, int used) {
     layer.w2          = down.p();
     layer.latent_norm = norm.p();
     DeviceBuffer workspace(k::expert_workspace_bytes(n));
-    k::moe(layer, nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(), workspace.p, n, nullptr);
+    Array<const void*> table(4 * experts);
+    if (tabled) {
+        for (int e = 0; e < used; ++e) {
+            table[e]               = up.p() + std::size_t(e) * bytes;
+            table[3 * experts + e] = down.p() + std::size_t(e) * bytes;
+        }
+        table.upload();
+    }
+    k::moe(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
+           workspace.p, n, nullptr);
     mid.load();
     y.load();
     out.load();
@@ -668,10 +697,20 @@ int main() {
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);
         wide_products(1152, 588, 130, false);
+        if (k::fp16_products()) {
+            wide_products(1400, 3072, 9, true, true);
+            wide_products(3001, 3072, 70, false, true);
+            wide_products(350, 12288, 700, false, true);
+            wide_products(1152, 588, 130, false, true);
+            wide_products(5500, 3072, 2048, false, true);
+            wide_products(700, 12288, 1500, true, true);
+        }
         routing();
         products(1, selected);
         products(6, 14);
         products(190, 14);
+        products(190, 14, true);
+        products(2048, 40, true);
         attention(index_top - 1, 5);
         attention(index_top - 20, 41);
         attention(6000, 17);

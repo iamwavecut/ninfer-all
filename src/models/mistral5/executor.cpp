@@ -70,6 +70,7 @@ struct Executor::Impl {
     Options options;
     cudaStream_t stream;
     bool tensor_cores;
+    bool fp16; // wide calls on FP16 tensor cores (Volta)
     Memory memory;
     Blas blas;
     std::vector<Sequence> sequences;
@@ -153,7 +154,8 @@ struct Executor::Impl {
 
     Impl(const Model& m, DeviceContext& device, Options opt)
         : model(m), options(std::move(opt)), stream(device.entry().stream),
-          tensor_cores(device.entry().compute_capability() >= 80), sequences(options.sequences) {
+          tensor_cores(device.entry().compute_capability() >= 80),
+          fp16(!tensor_cores && kernels::fp16_products()), sequences(options.sequences) {
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
             constexpr std::size_t kMost = std::size_t(1) << 30;
             trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
@@ -387,6 +389,10 @@ struct Executor::Impl {
     // Token t's `rows` products start at value t * stride of `out`.
     void wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
                      bool fp32) {
+        if (fp16) {
+            kernels::linear_fp16(w, x, out, stride, rows, cols, n, fp32, products32.p, stream);
+            return;
+        }
         if (!tensor_cores) {
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
