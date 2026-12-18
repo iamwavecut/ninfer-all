@@ -76,6 +76,8 @@ void expert_products(const Layer& layer, const void* const* table, int count, co
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  cudaStream_t stream);
+// ids[i] = map[ids[i]] for the `count` IDs: a hot placement's numbering of a call's routes.
+void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
 // The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says
 // that there are any (ExpertDelivery::Call).
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,

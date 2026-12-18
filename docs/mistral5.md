@@ -193,23 +193,32 @@ gets alone:
 
 ## Expert parallelism
 
-With host or disk experts, `--tensor-parallel` divides the 512 routed experts of every layer, the
-MTP block's included, over the GPUs that `--devices` names:
+`--tensor-parallel` divides the 512 routed experts of every layer, the MTP block's included, over
+the GPUs that `--devices` names. The experts stay on the GPUs (`--expert-residency device`) or in
+RAM or the files (`host`, `disk`):
 
 ```bash
 ninfer "$model" --devices 0,1 --tensor-parallel --expert-residency host \
   --prompt 'Write a Python function to sum a list.'
 ```
 
-Each GPU serves one range of experts with transfer banks, a device cache and a copy stream of its
-own, and copies its misses from pinned RAM or the file. The first GPU holds the other weights, the
-context and the head. It routes each call and sends the tokens' 768-wide latent rows with their
-routes to the other GPUs, which return a BF16 product row for each of their pairs. The first GPU
-combines a token's ten rows in the order one GPU uses, so the answers are those of one GPU, bit
-for bit. The start log names each GPU's range. `--tensor-split` sets the shares; by default they
-follow each card's free memory and measured host copy speed, and a split that leaves the first GPU
-no experts is refused. `--expert-residency device`, `--expert-dma-share` and
+With host or disk experts, each GPU serves one range of experts with transfer banks, a device cache
+and a copy stream of its own, and copies its misses from pinned RAM or the file. With device
+experts, each GPU holds its share of every layer's experts: a run of consecutive experts
+(`--expert-placement contiguous`, the default), or with `hot` each layer's most routed experts on
+the first GPU, ranked by the `--expert-profile` counts or the artifact's embedded counts. The first
+GPU holds the other weights, the context and the head. It routes each call and sends the tokens'
+768-wide latent rows with their routes to the other GPUs, which return a BF16 product row for each
+of their pairs. The first GPU combines a token's ten rows in the order one GPU uses, so the answers
+are those of one GPU, bit for bit. The start log names each GPU's experts. `--tensor-split` sets
+the shares; by default they follow each card's free memory and measured host copy speed, and a
+split that leaves the first GPU no experts is refused. `--expert-dma-share` and
 `--expert-cpu-threads` are refused with `--tensor-parallel`.
+
+Device experts take a prompt in chunks of 8,192 rows, host and disk experts in chunks of 2,048, and
+rows round with their chunk. A prompt longer than 2,048 tokens can therefore get another greedy
+answer with device experts; with `--prefill-chunk 2048` a 64,000-token prompt got the answer of
+host experts.
 
 Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
 answer is the same:
@@ -228,6 +237,29 @@ answer is the same:
 The two cards cache 31.0 GiB of experts against 9.95 GiB on one, and each copies its misses over
 its own bus. The disk rows read the file from the page cache. Two drafts decode slower than none
 on these cards, with one GPU and with two.
+
+Two RTX A6000 cards at 300 W on PCIe gen3 x16 against one of them, greedy requests with 128 new
+tokens, one run each, 2026-12-18:
+
+| Experts | Input tokens | GPUs | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| RAM | 4,096 | 1 | 1.3 s | 3,100 | 90.1 | — |
+| | | 2 | 1.2 s | 3,450 | 92.7 | — |
+| GPU | | 2 | 1.1 s | 3,710 | 151.8 | 151.4 |
+| RAM | 64,000 | 1 | 18.4 s | 3,510 | 84.5 | — |
+| | | 2 | 17.5 s | 3,690 | 89.2 | — |
+| GPU | | 2 | 15.1 s | 4,270 | 145.6 | 145.5 |
+
+With device experts, two MTP drafts did not raise the decode speed. With Vision at a 32,768-token
+context, the first A6000 used 39,390 MiB and the second 24,730 MiB; with the Vision tower in pinned
+RAM (`--vision-residency overlay`), the first used 36,484 MiB, and each image request took 94 to
+116 ms longer. `hot` placement decoded slower than `contiguous` on these cards, with the same
+answers (128 new tokens, one run each):
+
+| `--tensor-split` | `contiguous`, tok/s | `hot`, tok/s |
+|---|---:|---:|
+| default (even) | 152.7 | 139.9 |
+| `1,4` | 155.6 | 150.5 |
 
 ## Prefix reuse
 
