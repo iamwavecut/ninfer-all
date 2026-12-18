@@ -76,7 +76,7 @@ Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF)
 safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
 `qwen3_8_flash_next_q8`; a ModelOpt NVFP4 checkpoint of it converts with
 `qwen3_8_flash_next_nvfp4`, its routed experts kept as stored.
-Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash and Inkling 2 also support host/disk expert placements, with
+Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash, Inkling 2 and Mistral 5 Nano also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
 Gemma 4 26B-A4B and the dense Gemma 4 31B (`Gemma4ForCausalLM`, the text component of
@@ -131,6 +131,21 @@ context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-om
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
+Mistral 5 Nano (`Mistral5ForCausalLM`, NemoChonk Nano 95B-A7B Preview; `src/models/mistral5`,
+`runtime/engine/mistral5_core`, `docs/mistral5.md`) is a seventh explicit family, converted from
+Mistral's release (`mistral5_mxfp4`) with its MXFP4 routed experts kept as stored, the matrices the
+release scales per 32 values as MXFP8 and other dense words in 12 bits: gated delta product mixers
+and eight NoPE sparse-attention layers with an indexer on three residual streams, 512 sigmoid-routed
+experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral dialect (Tekken v15,
+the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
+chunks of 2048 tokens (spans of up to 65,536 in chunks of 8192 with device experts) with its
+attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed pages, drafts with its
+MTP block (one to three drafts; without `--spec` two while one request runs, beside a context lookup
+of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
+pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
+files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
+divide its routed experts (`--tensor-parallel`, on the devices or from host or disk). Flash
+422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
 Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
 vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
 generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),

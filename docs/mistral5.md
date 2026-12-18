@@ -341,7 +341,8 @@ one of 7,660 tokens `sk4v4` and `sk4v2` give the reply of `rk4v4`, that the docu
 
 The selection skips every 32 keys whose
 largest score is below its bound. The checkpoint specifies up to
-1,048,576 positions. Each sequence reserves its configured capacity at startup.
+1,048,576 positions. Beside an elastic expert cache a sequence's rows grow with its position
+([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
 result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on
