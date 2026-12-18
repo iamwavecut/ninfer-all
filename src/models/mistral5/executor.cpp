@@ -5,9 +5,11 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
+#include "core/vmm.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "models/inkling2/vision_kernels.h"
@@ -18,6 +20,7 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -47,10 +50,23 @@ struct Blas {
     Blas& operator=(const Blas&) = delete;
 };
 
+// A sequence's attention caches, each layer's rows for every position of the context: owned whole,
+// or, beside an elastic expert cache, a growable region whose rows are backed only as far as the
+// sequence has reached (Impl::back), so that the expert cache holds the rest of the device until
+// then.
+struct Caches {
+    DeviceBuffer owned;
+    GrowableRegion region;
+    void* p = nullptr;
+    std::size_t bytes = 0;
+    std::uint32_t backed = 0; // positions backed in every layer
+};
+
 struct Sequence {
     std::uint32_t position{};
     std::vector<std::int32_t> proposed;
-    DeviceBuffer recurrence, kv, checkpoint, image;
+    Caches kv;
+    DeviceBuffer recurrence, checkpoint, image;
     // The recurrent state after each token of the last verification but its final one, or before
     // it.
     DeviceBuffer trail;
@@ -77,6 +93,13 @@ struct Executor::Impl {
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
     Blas blas;
+    // Beside an automatic cache of host or disk experts the attention caches grow with their
+    // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
+    // back when a sequence needs more rows and takes it again when one is reset.
+    bool growing = false;
+    static constexpr std::size_t kKvHeadroom = std::size_t(256) << 20;
+    std::uint64_t kv_fixed = 0; // the bytes that do not grow
+    std::atomic<std::uint64_t> kv_backed{0};
     std::vector<Sequence> sequences;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
@@ -203,7 +226,10 @@ struct Executor::Impl {
     Impl(const Model& m, DeviceContext& context, Options opt)
         : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
           tensor_cores(device.entry().compute_capability() >= 80),
-          fp16(!tensor_cores && kernels::fp16_products()), sequences(options.sequences) {
+          fp16(!tensor_cores && kernels::fp16_products()),
+          growing(!m.banks.empty() && !options.expert_cache_bytes &&
+                  vmm::granularity(context.rank(0).device) != 0),
+          sequences(options.sequences) {
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
             constexpr std::size_t kMost = std::size_t(1) << 30;
             trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
@@ -211,12 +237,22 @@ struct Executor::Impl {
         }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
-            s.kv         = DeviceBuffer(position_bytes() * options.max_context);
+            s.kv.bytes   = position_bytes() * options.max_context;
+            if (growing) {
+                s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(0).device});
+                s.kv.p      = s.kv.region.data();
+            } else {
+                s.kv.owned = DeviceBuffer(s.kv.bytes);
+                s.kv.p     = s.kv.owned.p;
+            }
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
             if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
             memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes;
+            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes +
+                        (growing ? 0 : s.kv.bytes);
         }
-        memory.kv_backed_bytes = memory.kv_bytes;
+        memory.kv_grows = growing;
+        kv_backed       = kv_fixed;
         const std::size_t n    = options.prefill_chunk;
         auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
@@ -312,6 +348,20 @@ struct Executor::Impl {
                 peer.workspace    = DeviceBuffer(kernels::expert_workspace_bytes(int(n)));
             }
         }
+        if (growing) {
+            // The rows that grow later need their memory too: the elastic cache gives it back, but
+            // what else the device holds must leave room for all of them.
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes + kKvHeadroom;
+            if (unbacked() + keep > free) {
+                throw DeviceMemoryExhausted(
+                    "Mistral 5 Nano: " + std::to_string(unbacked() >> 20) +
+                    " MiB of attention caches and " + std::to_string(keep >> 20) +
+                    " MiB kept free need more than the " + std::to_string(free >> 20) +
+                    " MiB free beside the workspace; lower --max-concurrency or --max-context");
+            }
+        }
         if (!m.banks.empty()) {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
             std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
@@ -319,6 +369,10 @@ struct Executor::Impl {
             transport.pair_capacity = options.prefill_chunk * selected;
             transport.top_k         = selected;
             transport.cache_bytes   = options.expert_cache_bytes;
+            // A growing cache's next positions come from the headroom before the expert cache has
+            // to give memory back.
+            if (growing) { transport.keep_free_bytes += kKvHeadroom; }
+            transport.elastic = growing;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
@@ -343,6 +397,7 @@ struct Executor::Impl {
                 RankBinding bind(device, r);
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
+                peer.elastic               = false; // the caches live on the first device
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
@@ -353,6 +408,7 @@ struct Executor::Impl {
     }
 
     ~Impl() {
+        if (growing) { (void)ninfer::wait_for_stream(stream); }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
             if (!peer.stream) { continue; }
@@ -382,6 +438,77 @@ struct Executor::Impl {
             sources.push_back(std::move(layer));
         }
         return sources;
+    }
+
+    // ---- Growing caches -----------------------------------------------------------------------
+
+    // Layer i's rows of positions [0, positions) in a sequence's caches.
+    std::pair<std::size_t, std::size_t> layer_rows(int i, std::uint32_t positions) const {
+        return {position_bytes(i) * options.max_context, std::size_t(positions) * row_bytes(i)};
+    }
+
+    // Device bytes the growing caches may still take.
+    std::size_t unbacked() const {
+        std::size_t bytes = 0;
+        for (const Sequence& s : sequences) {
+            if (s.kv.region) { bytes += s.kv.region.bytes() - s.kv.region.mapped_bytes(); }
+        }
+        return bytes;
+    }
+
+    void count_backed() {
+        std::uint64_t bytes = kv_fixed;
+        for (const Sequence& s : sequences) { bytes += s.kv.region.mapped_bytes(); }
+        kv_backed.store(bytes, std::memory_order_relaxed);
+    }
+
+    // Before a call that writes or reads positions of `s` below `end`: every layer's rows are
+    // backed up to the 256-position tile that holds `end`, the expert cache giving memory back when
+    // the device keeps less than its headroom beside them. Outside capture.
+    void back(Sequence& s, std::uint32_t end) {
+        if (!growing) { return; }
+        const auto positions =
+            std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
+        if (positions <= s.kv.backed) { return; }
+        std::size_t need = 0;
+        for (int i = 0; i < model.attention; ++i) {
+            const auto [at, bytes] = layer_rows(i, positions);
+            need += s.kv.region.unmapped_bytes(at, bytes);
+        }
+        const auto apply = [&] {
+            for (int i = 0; i < model.attention; ++i) {
+                const auto [at, bytes] = layer_rows(i, positions);
+                if (!s.kv.region.map(at, bytes, stream)) { return false; }
+            }
+            return true;
+        };
+        if (need) {
+            const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes;
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (free < need + keep) { delivery->shrink_cache(need + keep - free); }
+            while (!apply()) {
+                if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+                    count_backed();
+                    throw DeviceMemoryExhausted(
+                        "Mistral 5 Nano: no device memory left to grow the attention caches to " +
+                        std::to_string(positions) + " positions");
+                }
+            }
+        }
+        s.kv.backed = positions;
+        count_backed();
+    }
+
+    // A reset sequence's rows go back to the device, and the expert cache takes what is free beyond
+    // its headroom.
+    void release(Sequence& s) {
+        if (!growing || !s.kv.backed) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        s.kv.region.unmap(0, s.kv.bytes);
+        s.kv.backed = 0;
+        count_backed();
+        delivery->grow_cache();
     }
 
     // An expert's bytes in a device slot.
@@ -1050,6 +1177,7 @@ struct Executor::Impl {
 
     void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
         auto& seq = sequences.at(slot);
+        back(seq, seq.position + std::uint32_t(steps));
         std::array<int, kSpanChunks> at{};
         for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
         auto* ids = static_cast<int*>(draft_ids.p);
@@ -1213,6 +1341,7 @@ struct Executor::Impl {
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
+        back(seq, seq.position + std::uint32_t(input.size()));
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -1259,6 +1388,9 @@ struct Executor::Impl {
                      std::uint32_t(row), verifies);
                 row += widths[first];
                 continue;
+            }
+            for (int j = 0; j < count; ++j) {
+                back(*parts[j].sequence, parts[j].sequence->position + std::uint32_t(parts[j].n));
             }
             const Tokens ids = input.subspan(row, n);
             if (row + n > kMaxLogitRows ||
@@ -1322,7 +1454,8 @@ const Options& Executor::options() const { return impl_->options; }
 std::uint32_t Executor::prompt_step() const { return impl_->span_tokens; }
 
 Memory Executor::memory() const {
-    auto out = impl_->memory;
+    auto out            = impl_->memory;
+    out.kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed);
     if (impl_->delivery) { out.experts = impl_->delivery->memory(); }
     for (std::size_t r = 1; r < impl_->peers.size(); ++r) {
         const auto m = impl_->peers[r].delivery->memory();
@@ -1443,6 +1576,7 @@ double Executor::vision_seconds(std::uint32_t slot) const {
 
 void Executor::reset(std::uint32_t slot) {
     auto& s    = impl_->sequences.at(slot);
+    impl_->release(s);
     s.position = 0;
     s.items.clear();
     s.payloads.clear();
@@ -1573,6 +1707,7 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
                           std::size_t page_bytes) {
     auto& s = impl_->sequences.at(slot);
+    impl_->back(s, at.position);
     impl_->image(s, at.position, false, pages, page_bytes, true);
     s.position = at.position;
 }

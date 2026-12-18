@@ -33,7 +33,11 @@ one or two layers' experts, and a cache sized from free memory. The 1.5 GiB toke
 stays in mapped RAM, where the GPU reads the rows it needs; `--embedding-residency device` puts it
 on the GPU. The GPU copies and runs part of the
 experts a decode step misses in the cache while CPU threads compute the others from the host
-copy, bit for bit as the GPU would. The cache starts with the experts that a recorded
+copy, bit for bit as the GPU would. Each sequence's attention and indexer rows then take device
+memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
+experts to make room for them and takes the room back when a sequence ends; the start log reports
+the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every sequence's whole
+context instead. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads. Pipeline
 stages are unavailable for this model.
