@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 namespace ninfer::models::mistral5::kernels {
 
@@ -41,11 +42,23 @@ template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
+// A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
+// when given) by its write gate.
+struct Write {
+    const Connection* connection = nullptr;
+    const B* update              = nullptr;
+    const B* extra               = nullptr;
+};
+// A read of the wide residual: the streams mixed by sigmoid(logit), normalized by `norm`, in `out`.
+struct Read {
+    Weight logit{}, norm{};
+    B* out = nullptr;
+};
+// The write (none without a connection), then up to two reads of the written streams, in one pass
+// a token: a layer's last write and the next layer's reads take one kernel.
 template <class G>
-void read(const float* streams, Weight logit, Weight norm, B* x, int n, cudaStream_t stream);
-template <class G>
-void write(float* streams, const Connection& connection, const B* update, const B* extra, int n,
-           cudaStream_t stream);
+void connect(float* streams, const Write& write, std::initializer_list<Read> reads, int n,
+             cudaStream_t stream);
 // The BF16 product of a wide call where cuBLAS multiplies no BF16 matrices (below sm_80): tiles of
 // the weights and the inputs, widened in `space` (product_space values), in FP32 SGEMMs. Token t's
 // rows start at value t * stride of `y`.

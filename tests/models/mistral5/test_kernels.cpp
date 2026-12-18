@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -48,8 +49,8 @@ struct Array {
 
     void load() { device.copy_to_host(host.data(), device.bytes); }
 
-    void random(float scale = 1.f) {
-        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(rng)); }
+    void random(float scale = 1.f, std::mt19937& from = rng) {
+        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(from)); }
         upload();
     }
 };
@@ -69,35 +70,54 @@ void close(double actual, double expected, double abs, const char* item, double 
     }
 }
 
+// A layer's write of n tokens' wide residual and two reads after it: in one connect() pass
+// (fused) or a write and then the reads. Its inputs come from a generator of its own.
 template <class G>
-void wide() {
+void wide(int n, bool fused) {
     constexpr int hidden = G::hidden;
-    Array<B> read(3), write(3), keep(3), norm(hidden), x(hidden), y(hidden), out(hidden);
-    Array<float> streams(3 * hidden);
-    read.random();
-    write.random();
-    keep.random();
-    norm.random();
-    x.random();
-    y.random();
-    streams.random();
-    Connection c{read.p(), write.p(), keep.p(), norm.p()};
-    k::write<G>(streams.p(), c, x.p(), y.p(), 1, nullptr);
-    k::read<G>(streams.p(), read.p(), norm.p(), out.p(), 1, nullptr);
-    out.load();
-    std::vector<double> sum(hidden);
-    for (int s = 0; s < 3; ++s) {
-        for (int i = 0; i < hidden; ++i) {
-            double update = double(x[i]) + double(y[i]);
-            double v      = streams[s * hidden + i] * (1 - .1 * sigmoid(-float(keep[s]))) +
-                       2 * sigmoid(write[s]) * update;
-            sum[i] += sigmoid(read[s]) * v;
-        }
+    std::mt19937 own(n);
+    Array<B> logit(3), logit2(3), write(3), keep(3), norm(hidden), norm2(hidden), x(n * hidden),
+        y(n * hidden), out(n * hidden), out2(n * hidden);
+    Array<float> streams(n * 3 * hidden);
+    for (Array<B>* a : {&logit, &logit2, &write, &keep, &norm, &norm2, &x, &y}) {
+        a->random(1.f, own);
     }
-    double rms =
-        std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
-    for (int i = 0; i < hidden; ++i) {
-        close(out[i], sum[i] / rms * float(norm[i]), 1e-5, "wide", .004);
+    streams.random(1.f, own);
+    const std::vector<float> before = streams.host;
+    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
+    const k::Write w{&c, x.p(), y.p()};
+    const k::Read first{logit.p(), norm.p(), out.p()}, second{logit2.p(), norm2.p(), out2.p()};
+    if (fused) {
+        k::connect<G>(streams.p(), w, {first, second}, n, nullptr);
+    } else {
+        k::connect<G>(streams.p(), w, {}, n, nullptr);
+        k::connect<G>(streams.p(), {}, {first, second}, n, nullptr);
+    }
+    out.load();
+    out2.load();
+    streams.load();
+    for (int t = 0; t < n; ++t) {
+        std::vector<double> v(3 * hidden);
+        for (int s = 0; s < 3; ++s) {
+            for (int i = 0; i < hidden; ++i) {
+                const int at        = t * 3 * hidden + s * hidden + i;
+                const double update = double(x[t * hidden + i]) + double(y[t * hidden + i]);
+                v[s * hidden + i]   = before[at] * (1 - .1 * sigmoid(-float(keep[s]))) +
+                                    2 * sigmoid(write[s]) * update;
+                close(streams.host[at], v[s * hidden + i], 1e-5, "wide write", 1e-6);
+            }
+        }
+        for (auto [l, g, o] : {std::tuple{&logit, &norm, &out}, std::tuple{&logit2, &norm2, &out2}}) {
+            std::vector<double> sum(hidden);
+            for (int s = 0; s < 3; ++s) {
+                for (int i = 0; i < hidden; ++i) { sum[i] += sigmoid((*l)[s]) * v[s * hidden + i]; }
+            }
+            const double rms = std::sqrt(
+                std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
+            for (int i = 0; i < hidden; ++i) {
+                close((*o)[t * hidden + i], sum[i] / rms * float((*g)[i]), 1e-5, "wide read", .004);
+            }
+        }
     }
 }
 
@@ -1146,7 +1166,9 @@ void pixtral() {
 // The kernels each geometry compiles; `wide`: Nano's widest expert call too.
 template <class G>
 void geometry(bool wide_calls) {
-    wide<G>();
+    wide<G>(1, true);
+    wide<G>(5, true);
+    wide<G>(3, false);
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
     for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
