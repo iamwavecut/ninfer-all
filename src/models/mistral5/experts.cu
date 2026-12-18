@@ -341,6 +341,63 @@ __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, con
     to[i]       = from[i];
 }
 
+// Volta's FP32 products of the pairs' rows to BF16, squared ReLU first for the up products.
+template <bool Up>
+__global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t quads) {
+    for (std::int64_t i = blockIdx.x * std::int64_t(blockDim.x) + threadIdx.x; i < quads;
+         i += std::int64_t(gridDim.x) * blockDim.x) {
+        float4 v = from[i];
+        if (Up) { v = make_float4(relu2(v.x), relu2(v.y), relu2(v.z), relu2(v.w)); }
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+        to[i] = make_uint2(*reinterpret_cast<const unsigned*>(&a),
+                           *reinterpret_cast<const unsigned*>(&b));
+    }
+}
+
+std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// Volta's part of the workspace after the routing: an FP16 plane of the pairs' inputs, then their
+// FP32 products; the down product's plane takes the up products' place.
+std::size_t volta_bytes(int pairs) {
+    const auto plane = [&](int k) {
+        return round256(ops::gguf::moe_matrix_activation_bytes(k, pairs));
+    };
+    return std::max(plane(latent) + std::size_t(pairs) * width * sizeof(float),
+                    plane(width) + std::size_t(pairs) * latent * sizeof(float));
+}
+
+// The routed experts on Volta's FP16 tensor cores through the GGUF MoE matrix kernel
+// (ggml_bridge_sm70.cuh): each pair's input in an FP16 plane with a power-of-two factor per column,
+// the blocks' values in FP16 (every E2M1 value times a scale from 2^-23 to 2^13 is exact there),
+// FP32 sums. The table's experts carry the zero tail the MXFP4 decoder reads past a row's last
+// block.
+void volta_experts(const void* const* table, const ops::gguf::MoeRouting& r, int slots,
+                   const B* input, B* intermediate, B* products, std::byte* space, int pairs,
+                   cudaStream_t stream) {
+    const auto product = [&]<bool Up>(const void* const* experts, int rows, int k, const B* x,
+                                      B* out) {
+        const auto plan = ops::gguf::moe_matrix_activation(ops::gguf::GgmlType::MXFP4, k, false);
+        ops::gguf::quantize_moe_matrix_activation(plan, x, r, pairs, Up ? selected : 1, space,
+                                                  stream);
+        auto* sums = reinterpret_cast<float*>(
+            space + round256(ops::gguf::moe_matrix_activation_bytes(k, pairs)));
+        const ops::gguf::MoeTable bank{.experts   = experts,
+                                       .row_bytes = std::int64_t(k / 32 * kBlock),
+                                       .rows      = rows,
+                                       .k         = k};
+        ops::gguf::moe_matrix_product(ops::gguf::GgmlType::MXFP4, bank, r, slots, pairs, false,
+                                      space, sums, stream);
+        const std::int64_t quads = std::int64_t(pairs) * rows / 4;
+        const int blocks         = int(std::min<std::int64_t>((quads + 255) / 256, 8192));
+        volta_round_kernel<Up><<<blocks, 256, 0, stream>>>(reinterpret_cast<const float4*>(sums),
+                                                           reinterpret_cast<uint2*>(out), quads);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    product.template operator()<true>(table, width, latent, input, intermediate);
+    product.template operator()<false>(table + 3 * experts, latent, width, intermediate, products);
+}
+
 } // namespace
 
 void take_rows(const void* rows, B* products, const int* cached, const int* missing, const int* cpu,
@@ -360,7 +417,9 @@ void narrow_experts(const Layer& l, const void* const* table, const int* ids, co
 }
 
 std::size_t expert_workspace_bytes(int n) {
-    return ops::gguf::moe_routing_bytes(experts, n * selected);
+    const int pairs = n * selected;
+    return round256(ops::gguf::moe_routing_bytes(experts, pairs)) +
+           (ops::current_device_volta() ? volta_bytes(pairs) : 0);
 }
 
 void grouped_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
@@ -368,6 +427,12 @@ void grouped_experts(const Layer& l, const void* const* table, const int* ids, c
     const int pairs = n * selected;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, experts, workspace, stream);
     const int slots = std::min(pairs, experts);
+    if (table && ops::current_device_volta()) {
+        auto* space = static_cast<std::byte*>(workspace) +
+                      round256(ops::gguf::moe_routing_bytes(experts, pairs));
+        volta_experts(table, r, slots, input, intermediate, products, space, pairs, stream);
+        return;
+    }
     const auto tier = ops::current_device_tier();
     if (tier == ops::DeviceTier::Ampere || tier == ops::DeviceTier::Blackwell) {
         grouped_kernel<latent, width, true><<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(

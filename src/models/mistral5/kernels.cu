@@ -1,6 +1,8 @@
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "ops/common/device_tier.h"
+#include "ops/linear/sm70/sm70_gemm.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -116,6 +118,30 @@ __global__ void round_kernel(const float* from, B* to, int tile, int rows) {
     const std::int64_t t = blockIdx.y;
     to[t * rows + i]     = __float2bfloat16_rn(from[t * tile + i]);
 }
+
+// BF16 pairs to FP16 pairs, saturating at +-65504.
+__global__ void half_kernel(const unsigned* from, unsigned* to, std::int64_t words) {
+    for (std::int64_t i = blockIdx.x * std::int64_t(blockDim.x) + threadIdx.x; i < words;
+         i += std::int64_t(gridDim.x) * blockDim.x) {
+        to[i] = ops::detail::sm70::bf16x2_to_f16x2(from[i]);
+    }
+}
+
+// A wide product's value of row r and token t: FP32, or rounded to BF16.
+struct Store {
+    void* y;
+    int stride;
+    bool fp32;
+
+    __device__ void operator()(int r, int t, float v) const {
+        const std::int64_t at = std::int64_t(t) * stride + r;
+        if (fp32) {
+            static_cast<float*>(y)[at] = v;
+        } else {
+            static_cast<B*>(y)[at] = __float2bfloat16_rn(v);
+        }
+    }
+};
 
 __global__ void activate_kernel(B* x, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -438,6 +464,45 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
         }
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool fp16_products() { return ops::current_device_volta(); }
+
+void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
+                 bool fp32, void* space, cudaStream_t stream) {
+    namespace sm70              = ops::detail::sm70;
+    constexpr std::size_t bytes = std::size_t(product_space) * sizeof(float);
+    const std::size_t slab      = std::size_t(sm70::slab_rows(rows, cols));
+    // A tile of tokens: its FP16 inputs and their flags, a slab of FP16 weights and the slab's FP32
+    // products fit in `space`.
+    const std::size_t token = std::size_t(cols) * sizeof(__half) + sizeof(std::uint32_t) +
+                              slab * sizeof(float);
+    int tokens = int(std::min<std::size_t>(
+        n, (bytes - slab * cols * sizeof(__half) - 1024) / token));
+    while (tokens > 1 &&
+           sm70::activation_bytes(cols, tokens) + sm70::slab_bytes(rows, cols, tokens) > bytes) {
+        --tokens;
+    }
+    auto* x16  = static_cast<__half*>(space);
+    void* rest = static_cast<std::byte*>(space) + sm70::activation_bytes(cols, tokens);
+    const auto* w = static_cast<const unsigned*>(weights);
+    const auto half = [&](int row0, int count, __half* to) {
+        const std::int64_t words = std::int64_t(count) * cols / 2;
+        const int blocks         = int(std::min<std::int64_t>((words + 255) / 256, 4096));
+        half_kernel<<<blocks, 256, 0, stream>>>(w + std::int64_t(row0) * cols / 2,
+                                                reinterpret_cast<unsigned*>(to), words);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    for (int t = 0; t < n; t += tokens) {
+        const int m  = std::min(tokens, n - t);
+        const B* xt  = x + std::int64_t(t) * cols;
+        sm70::convert_activation(xt, cols, m, x16, stream);
+        const sm70::Saturation saturation{xt, sm70::beyond_columns(x16, cols, m), cols};
+        const Store store{static_cast<std::byte*>(y) +
+                              std::int64_t(t) * stride * (fp32 ? sizeof(float) : sizeof(B)),
+                          stride, fp32};
+        sm70::product(x16, saturation, m, rows, cols, half, store, rest, stream);
+    }
 }
 
 void activate(B* x, int count, cudaStream_t stream) {

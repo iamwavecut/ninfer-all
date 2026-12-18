@@ -269,9 +269,9 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
 - **GGUF projections** keep NInfer's DP4A vector kernel up to eight columns and ggml's DP4A matrix
   kernel above (as llama.cpp does on Volta); GGUF dense projections from 65 columns take the cuBLAS
   route. The routed experts' matrix products (prompt chunks of Flash-Next, Gemma 4, Flint and
-  DeepSeek) run on the FP16 tensor cores instead of `dp4a`: each lane decodes its row's GGUF slices
-  into FP16 fragments, and the activation is an FP16 plane with one power-of-two factor per column,
-  which keeps BF16's range (`ggml_bridge_sm70.cuh`). Gemma 4 26B-A4B QAT on one Tesla V100-SXM2
+  DeepSeek, and Mistral 5 Nano's MXFP4 experts) run on the FP16 tensor cores instead of `dp4a`:
+  each lane decodes its row's GGUF slices into FP16 fragments, and the activation is an FP16 plane
+  with one power-of-two factor per column, which keeps BF16's range (`ggml_bridge_sm70.cuh`). Gemma 4 26B-A4B QAT on one Tesla V100-SXM2
   prefills a 9,705-token prompt at 3,422 tok/s against 2,499 with `dp4a` (+37%; 2026-10-27).
 - **Attention** of every KV format runs on Volta's tensor cores with FP32 accumulation. Decode and
   verification use a Volta kernel that decodes each format's keys and values to FP16 as it loads
@@ -279,9 +279,10 @@ speed, and the kernels written for Ampere everywhere else, on emulated warp prim
   as the other targets. Prompt attention gives a CTA 64 query rows of one KV head and decodes each
   32-key tile of the visible pages into shared memory once for all of them; it reads the pages
   where they are and needs no workspace.
-- **Hyper-connections and routers** of Qwen4 and Flash-Next over prompt chunks: the BF16 matrices
-  and activations are converted to FP16 in the call's workspace and multiplied by cuBLAS with FP32
-  accumulation. cuBLAS runs BF16 operands on this card without its tensor cores.
+- **Hyper-connections and routers** of Qwen4 and Flash-Next over prompt chunks, and Mistral 5
+  Nano's projections over them: the BF16 matrices and activations are converted to FP16 in the
+  call's workspace and multiplied by cuBLAS with FP32 accumulation. cuBLAS runs BF16 operands on
+  this card without its tensor cores.
 - **BF16 values beyond FP16's range.** Volta's tensor cores take FP16 operands, which saturate at
   +-65504. Where a BF16 activation of a dense projection, hyper-connection or router, or a query,
   key or value of attention over a BF16 cache, is beyond that (magnitude 2^16 or more), the
