@@ -229,6 +229,15 @@ struct ExecutionOptions {
     // (TokenLogprob::readout). At most kMaximumReadoutTokens ids, each within the model's public
     // token domain. A core without the readout leaves TokenLogprob::readout empty.
     std::vector<TokenId> readout_tokens;
+    // Teacher-forced prompt scoring: for every prompt token, its log probability given the tokens
+    // before it and the kMaximumTokenLogprobs most likely tokens at its position, under the
+    // softmax of the head's logits over the public token domain at temperature 1, with no
+    // penalties and no mask (GenerationResult::prompt_logprobs). The whole prompt runs, in chunks
+    // of the executor's logit rows: none of it is reused from the context cache, and the request
+    // leaves nothing there. requested_output_tokens may be 0, and the request then generates
+    // nothing. Text prompts only, and no branched read; Engine::scores_prompts() tells whether the
+    // Engine can.
+    bool prompt_logprobs = false;
     // False keeps the Engine's speculative drafter (--spec) off this request: a one-token request
     // drafts nothing, and the drafter's work over the prompt then stops at the deepest cache entry
     // the request publishes (its last explicit cache boundary), so the entries up to there still
@@ -739,6 +748,11 @@ struct GenerationResult {
     std::vector<TokenId> generated_token_ids;
     // One record per content token, in generation order, when the request enabled logprobs.
     std::vector<TokenLogprob> content_logprobs;
+    // One record per prompt token, in prompt order, when the request asked for prompt_logprobs.
+    // No position predicts the first token: its record holds its id and bytes, a NaN logprob and
+    // no alternatives (top ids -1). A token outside the public token domain, which the model
+    // cannot generate, has the logprob kLogprobSentinel.
+    std::vector<TokenLogprob> prompt_logprobs;
     std::string content;
     std::string reasoning;
     std::vector<GeneratedToolCall> tool_calls;

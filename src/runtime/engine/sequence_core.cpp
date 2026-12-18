@@ -48,6 +48,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -127,6 +128,10 @@ struct SequenceCore<Instance>::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as the
+    // prompt runs (read_prompt_rows).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
@@ -330,6 +335,9 @@ struct SequenceCore<Instance>::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // A scored prompt's columns (read_prompt_rows), a lane's worth of the logprob buffers at a
+    // time: each column's log-sum-exp and the BF16 logit of the token it predicts.
+    std::unique_ptr<PinnedHostBuffer> host_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
     // greedy targets, the live draft count and the tokens fed before the round, and the licensed
@@ -428,6 +436,8 @@ struct SequenceCore<Instance>::Impl {
                                                           (sizeof(std::int32_t) + sizeof(float)));
         host_logprobs =
             std::make_unique<PinnedHostBuffer>(top * (sizeof(std::int32_t) + sizeof(float)));
+        host_scores = std::make_unique<PinnedHostBuffer>(rows * width *
+                                                         (sizeof(float) + sizeof(std::uint16_t)));
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
@@ -1231,8 +1241,16 @@ struct SequenceCore<Instance>::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        // A scored prompt keeps no state on the way, and each step's columns are its records.
+        if (r.scores_prompt) { return std::min(score_step(), prompt_n - r.prefilled); }
         std::uint32_t until = prefill_state_at(r);
         return std::min(instance.executor->prompt_step(), until - r.prefilled);
+    }
+
+    // The most prompt tokens a scored prompt's step runs: every one leaves its logits.
+    [[nodiscard]] std::uint32_t score_step() const {
+        return std::min(Instance::Executor::kMaxLogitRows,
+                        instance.executor->options().prefill_chunk);
     }
 
     // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
@@ -1477,6 +1495,7 @@ struct SequenceCore<Instance>::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -1589,6 +1608,14 @@ struct SequenceCore<Instance>::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            executor.forward(r.slot, chunk, n, prefill_state_at(r));
+            read_prompt_rows(r, n);
+            end_prefill(request, n, n - 1, n);
+            return;
+        }
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
@@ -1600,8 +1627,100 @@ struct SequenceCore<Instance>::Impl {
         end_prefill(request, n, 0, 1, lengths);
     }
 
-    // A prompt without branches, whose step may share a pass with other prompts'.
-    [[nodiscard]] static bool plain_prompt(const Request& r) { return !r.branches; }
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1.
+    // A column's record is what sample() reports for a generated token under logprob_topk with
+    // the greedy config (temperature 1, no penalties, no mask), its top tokens bit for bit; a
+    // token outside its top tokens takes its logit less the column's log-sum-exp. The last column
+    // of the prompt's last step predicts the first generated token, which finish_prompt() draws.
+    // The columns go through the sampling buffers, a lane's worth (every sequence's verification
+    // columns) at a time.
+    void read_prompt_rows(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const cudaStream_t stream  = executor.head_stream();
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        if (r.prefilled == 0) {
+            runtime::RawTokenLogprob first{.id      = r.prompt_tokens.front(),
+                                           .logprob = std::numeric_limits<float>::quiet_NaN()};
+            first.top_ids.fill(-1);
+            first.top_values.fill(-std::numeric_limits<float>::infinity());
+            r.prompt_logprobs.reserve(prompt_n);
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(first));
+        }
+        const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1);
+        if (scored == 0) { return; }
+        const Tensor logits    = executor.logits(n);
+        const std::size_t lane = slots.size() * (std::size_t(drafts) + 1);
+        // One config for every column: with no penalties logprob_topk reads no draft overlay, so
+        // the score targets' plane stands in for the one a multi-column call names.
+        auto* config = static_cast<ops::SamplingConfig*>(host_sample->data());
+        *config      = ops::SamplingConfig{};
+        CUDA_CHECK(cudaMemcpyAsync(sample_config.p, config, sizeof(ops::SamplingConfig),
+                                   cudaMemcpyHostToDevice, stream));
+        const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
+        auto* host_ids            = static_cast<std::int32_t*>(host_logprobs->data());
+        auto* host_values = reinterpret_cast<float*>(host_ids + lane * kMaximumTokenLogprobs);
+        auto* host_lse    = static_cast<float*>(host_scores->data());
+        auto* host_logits = reinterpret_cast<std::uint16_t*>(host_lse + lane);
+        const Tensor flag(logprob_flag.p, DType::I32, {1});
+        for (std::size_t at = 0; at < scored; at += lane) {
+            const auto k            = static_cast<std::int32_t>(std::min(lane, scored - at));
+            const std::size_t first = r.prefilled + at + 1; // the token column `at` predicts
+            const Tensor columns =
+                logits.slice(1, static_cast<std::int32_t>(at), k).view({logits.ne[0], k, 1});
+            const Tensor overlay(score_targets.p, DType::I32, {std::max(k - 1, 1), 1});
+            Tensor ids(logprob_ids.p, DType::I32, {ops::kLogprobTopK, k, 1});
+            Tensor values(logprob_values.p, DType::FP32, {ops::kLogprobTopK, k, 1});
+            Tensor lse(logprob_lse.p, DType::FP32, {k, 1});
+            ops::logprob_topk(columns, device_config, k > 1 ? &overlay : nullptr,
+                              static_cast<std::int32_t>(domain), ids, values, lse, flag,
+                              *sample_workspace, stream);
+            const std::size_t top = std::size_t(k) * kMaximumTokenLogprobs;
+            CUDA_CHECK(cudaMemcpyAsync(host_ids, logprob_ids.p, top * sizeof(std::int32_t),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(host_values, logprob_values.p, top * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(host_lse, logprob_lse.p, std::size_t(k) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            for (std::int32_t c = 0; c < k; ++c) {
+                const TokenId token = r.prompt_tokens[first + std::size_t(c)];
+                if (token < 0 || std::uint32_t(token) >= domain) { continue; }
+                const auto* column = static_cast<const std::uint16_t*>(logits.data) +
+                                     (at + std::size_t(c)) * std::size_t(logits.ne[0]);
+                CUDA_CHECK(cudaMemcpyAsync(host_logits + c, column + token, sizeof(std::uint16_t),
+                                           cudaMemcpyDeviceToHost, stream));
+            }
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            executor.check_experts();
+            for (std::int32_t c = 0; c < k; ++c) {
+                const TokenId token = r.prompt_tokens[first + std::size_t(c)];
+                runtime::RawTokenLogprob record{.id = token, .logprob = kLogprobSentinel};
+                bool found = false;
+                for (std::size_t j = 0; j < kMaximumTokenLogprobs; ++j) {
+                    const std::size_t slot = std::size_t(c) * kMaximumTokenLogprobs + j;
+                    record.top_ids[j]      = host_ids[slot];
+                    record.top_values[j]   = host_values[slot];
+                    if (host_ids[slot] == token) {
+                        record.logprob = host_values[slot];
+                        found          = true;
+                    }
+                }
+                if (!found && token >= 0 && std::uint32_t(token) < domain) {
+                    const std::uint32_t bits = std::uint32_t(host_logits[c]) << 16U;
+                    float logit              = 0.0F;
+                    std::memcpy(&logit, &bits, sizeof(logit));
+                    record.logprob = logit - host_lse[c];
+                }
+                r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+            }
+        }
+    }
+
+    // A prompt without branches, whose step may share a pass with other prompts'. A scored prompt
+    // runs alone: its steps keep a column per token.
+    [[nodiscard]] static bool plain_prompt(const Request& r) {
+        return !r.branches && !r.scores_prompt;
+    }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
     // in prefills_before order, while they fit one prompt chunk (Executor::forward_pieces): their
@@ -1929,6 +2048,11 @@ struct SequenceCore<Instance>::Impl {
         }
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -3057,7 +3181,13 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position.
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
+                              !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&

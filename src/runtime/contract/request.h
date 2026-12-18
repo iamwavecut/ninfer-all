@@ -44,6 +44,8 @@ struct ResolvedExecutionOptions {
     // With logprobs: the token ids whose exact log probabilities the first generated token's
     // record carries (ExecutionOptions::readout_tokens).
     std::vector<TokenId> readout_tokens;
+    // ExecutionOptions::prompt_logprobs.
+    bool prompt_logprobs = false;
     // ExecutionOptions::speculative_drafting.
     bool speculative_drafting = true;
     // The prompt's last tokens that the presence and frequency penalties count as generated: the
