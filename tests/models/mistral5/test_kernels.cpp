@@ -506,15 +506,20 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     z.load();
     cublasDestroy(blas);
     const auto check = [&](int t, int r) {
-        double sum = 0, size = 0;
+        double sum = 0, size = 0, held = 0;
         for (int i = 0; i < cols; ++i) {
-            const double v = double(float(w[r * cols + i])) * double(float(x[t * cols + i]));
-            sum += v;
-            size += std::abs(v);
+            const double wi = double(float(w[r * cols + i])), xi = double(float(x[t * cols + i]));
+            sum += wi * xi;
+            size += std::abs(wi * xi);
+            if (half && std::abs(xi) > 65504) { held += 65504 * std::abs(wi); }
         }
         const int at = t * rows + r;
-        // FP16 keeps values below its normal range to 2^-25.
-        const double tiny = half ? 6e-8 * cols : 0;
+        // FP16 keeps values below its normal range to 2^-25. Tensor cores add products to the FP32
+        // sum by truncation (Fasi et al., "Numerical behavior of NVIDIA tensor cores", 2021), so a
+        // saturated column's 65504 |w| carried in the sum loses up to a unit in its last place a
+        // block; the check allows one for every four columns. On a Quadro RTX 6000 at 5632 columns
+        // one such product first in the sum moved it by up to 0.998 (128 units), last by 0.008.
+        const double tiny = half ? 6e-8 * cols + std::ldexp(held, -23) * ((cols + 3) / 4) : 0;
         close(fp32 ? z[at] : float(y[at]), fp32 ? sum : rounded(sum), 1e-6 * size + tiny,
               half ? "FP16 wide product" : "wide product", fp32 ? 0 : .008);
     };
