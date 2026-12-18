@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/expert_route_bias.h"
+#include "core/paged_kv_view.h"
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/weights.h"
 #include <cublas_v2.h>
@@ -156,6 +158,25 @@ void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* su
 template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream);
+
+// A sealed cache's lists (--kv-dtype sk4v4, sk4v2, sk2v2): each token's positions as the blocks of
+// four that hold them, index_top a token in increasing order, each with the mask of its rows that
+// it reads, and how many; and each token's position. `blocks` may be `a.top`, which it replaces.
+struct SealedLists {
+    int* blocks;
+    unsigned char* masks;
+    int* counts;
+    int* positions;
+};
+
+// attend() over a sealed cache: the layer's rows (`index`, of KvForm::Index) hold its index keys,
+// `kv` its keys and values in sealed pages and its sequence's edge store, which the call's rows
+// enter (ops::sealed::store_selected); the call's window when it has more than 64 tokens.
+// `workspace` holds the partial results of a call of a few tokens.
+template <class G>
+void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const int* position,
+                   int limit, int rows, SealedLists lists, WorkspaceArena& workspace, int n,
+                   cudaStream_t stream);
 
 // The score row of a context -- its keys' scores and the largest of every 32 -- and the rows a
 // workspace for calls of n tokens holds (attention.cu).

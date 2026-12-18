@@ -7,6 +7,7 @@
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
+#include "core/sealed_kv.h"
 #include "core/pinned_memory.h"
 #include "core/tensor_parallel.h"
 #include "core/tensor_split.h"
@@ -16,13 +17,17 @@
 #include "models/inkling2/vision_kernels.h"
 
 #include "ninfer/ops/argmax.h"
+#include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/softmax_attention/dense/sealed/sealed_attention.h"
+#include "ops/sparse_attention/sealed.h"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -76,6 +81,11 @@ struct Sequence {
     // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
     DeviceBuffer held;
     std::optional<std::uint32_t> held_at, hold_wanted;
+    // A sealed cache's edge store, Core::edge_slot a layer, the checkpoint's and, with holds, the
+    // one where the hold began. Pages [1, sealed) of every target layer are sealed, and pages
+    // [1, checkpoint_sealed) of the checkpoint's.
+    DeviceBuffer edges, checkpoint_edges, held_edges;
+    std::uint32_t sealed = 0, checkpoint_sealed = 0;
     std::vector<qwen3_5::VisionItem> items;
     std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
     std::size_t next_image = 0;
@@ -209,6 +219,17 @@ struct Core {
     // the call (`replays`), and the kept tokens run again.
     std::size_t trail_rows = 0;
     bool replays           = false;
+    // A sealed cache (KvForm::Index, docs/maintainer/sealed-kv.md): a target layer's cache holds the
+    // rows of its index keys, then the pages of its keys, then those of its values, context_rows
+    // positions each; a sequence's edge store holds each layer's first page and its last three. A
+    // call of more than kSealedKVStoreColumns tokens seals the pages it completes; the pages a
+    // narrower one completes are sealed before a later call reads past them (back()).
+    bool sealed_kv = false;
+    std::uint32_t context_rows = 0;  // a plane's positions: max_context, to whole pages if sealed
+    std::size_t key_row = 0, value_row = 0, edge_slot = 0; // a position's, a layer's edge store
+    DeviceBuffer page_table, masks, counts, list_positions, key_window, value_window;
+    DeviceBuffer branch_edges; // a sequence's edge store before its branches
+    std::unique_ptr<WorkspaceArena> sealed_space;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
     struct Part {
@@ -228,7 +249,31 @@ struct Core {
     KvForm form(int state) const {
         return model.mtp && state == model.mtp->layer.state ? KvForm::Bf16 : options.kv_form;
     }
-    std::size_t row_bytes(int state) const { return row_layout(form(state)).bytes; }
+    std::size_t row_bytes(int state) const {
+        return row_layout(form(state)).bytes +
+               (form(state) == KvForm::Index ? key_row + value_row : 0);
+    }
+    // Calls fn(offset, bytes) for each plane of layer `state`'s cache: its offset in the layer's
+    // and the bytes a position takes, of the rows and of a sealed layer's pages of keys and values.
+    template <class Fn>
+    void each_plane(int state, Fn&& fn) const {
+        if (form(state) != KvForm::Index) {
+            fn(std::size_t(0), row_bytes(state));
+            return;
+        }
+        constexpr std::size_t index = row_layout(KvForm::Index).bytes;
+        fn(std::size_t(0), index);
+        fn(index * context_rows, key_row);
+        fn((index + key_row) * context_rows, value_row);
+    }
+    // The bytes of a sequence's edge stores of the sealed layers.
+    std::size_t edge_bytes() const {
+        std::size_t bytes = 0;
+        for (int i = 0; i < model.attention; ++i) {
+            if (form(i) == KvForm::Index) { bytes += edge_slot; }
+        }
+        return bytes;
+    }
     // The bytes of a position in the caches of the layers before `state`, of all of them by default.
     std::size_t position_bytes(int state = -1) const {
         std::size_t bytes = 0;
@@ -241,7 +286,77 @@ struct Core {
     }
 
     void* layer_cache(const Sequence& s, int state) const {
-        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * options.max_context;
+        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * context_rows;
+    }
+
+    // A sealed layer's pages and edge store of `s` for a call of n tokens.
+    PagedKVLayerView sealed_view(const Sequence& s, int state, int n) const {
+        auto* base             = static_cast<std::uint8_t*>(layer_cache(s, state));
+        constexpr auto index   = std::size_t(row_layout(KvForm::Index).bytes);
+        const int pages        = int(context_rows / kPagedKVPageSize);
+        PagedKVLayerView view;
+        view.k_pages      = Tensor(base + index * context_rows, DType::U8,
+                                   {int(key_row), kPagedKVPageSize, 1, pages});
+        view.v_pages      = Tensor(base + (index + key_row) * context_rows, DType::U8,
+                                   {int(value_row), kPagedKVPageSize, 1, pages});
+        view.block_table  = Tensor(page_table.p, DType::I32, {pages});
+        view.head_dim     = 256;
+        view.num_kv_heads = 1;
+        view.storage      = options.sealed_kv;
+        auto* edges       = static_cast<std::uint8_t*>(s.edges.p) + edge_slot * state;
+        view.edges.keys       = edges;
+        view.edges.values     = edges + edge_slot / 2;
+        view.edges.slot_bytes = std::int64_t(edge_slot);
+        if (n > kSealedKVStoreColumns) {
+            view.edges.key_window   = static_cast<std::uint8_t*>(key_window.p);
+            view.edges.value_window = static_cast<std::uint8_t*>(value_window.p);
+        }
+        return view;
+    }
+
+    // Seals pages [max(1, from), end / 64) of every sealed layer of `s` from `edges`, its edge
+    // store or its checkpoint's.
+    void seal(const Sequence& s, std::uint32_t from, std::uint32_t end, const DeviceBuffer& edges) {
+        const std::uint32_t first = std::max(1U, from), last = end / kPagedKVPageSize;
+        if (!sealed_kv || first >= last) { return; }
+        constexpr auto index    = std::size_t(row_layout(KvForm::Index).bytes);
+        const auto page_bytes   = std::size_t(sealed_kv_edge_page_bytes(256));
+        std::vector<ops::SealedKVPage> pages;
+        for (int i = 0; i < model.attention; ++i) {
+            if (form(i) != KvForm::Index) { continue; }
+            auto* base       = static_cast<std::uint8_t*>(layer_cache(s, i));
+            const auto* edge = static_cast<const std::uint8_t*>(edges.p) + edge_slot * i;
+            for (std::uint32_t page = first; page < last; ++page) {
+                const std::size_t at = page_bytes * std::size_t(sealed_kv_edge_index(int(page)));
+                const std::size_t row = std::size_t(page) * kPagedKVPageSize;
+                pages.push_back({.key_edges   = edge + at,
+                                 .value_edges = edge + edge_slot / 2 + at,
+                                 .key_page    = base + index * context_rows + row * key_row,
+                                 .value_page  = base + (index + key_row) * context_rows +
+                                               row * value_row});
+            }
+        }
+        ops::kv_cache_seal(pages, options.sealed_kv, 256, 1, stream,
+                           ops::SealedKVReader::SelectedBlocks);
+    }
+
+    // Before a call of `s`: the pages its kept positions complete.
+    void seal(Sequence& s) {
+        seal(s, s.sealed, s.position, s.edges);
+        s.sealed = std::max(s.sealed, s.position / kPagedKVPageSize);
+    }
+
+    // After a call of n positions of `s` from `first`: the pages its chunks of more than
+    // kSealedKVStoreColumns tokens sealed, each the pages it completed.
+    void sealed_by(Sequence& s, std::uint32_t first, std::uint32_t n) {
+        if (!sealed_kv || !n) { return; }
+        const std::uint32_t chunk = std::min(n, options.prefill_chunk);
+        const std::uint32_t last  = (n - 1) / chunk * chunk;
+        if (n - last > std::uint32_t(kSealedKVStoreColumns)) {
+            s.sealed = (first + n) / kPagedKVPageSize;
+        } else if (last) {
+            s.sealed = std::max(s.sealed, (first + last) / kPagedKVPageSize);
+        }
     }
 
     B* last_hidden(Sequence& s) const {
@@ -256,6 +371,30 @@ struct Core {
           growing(!m.banks.empty() && !options.expert_cache_bytes &&
                   vmm::granularity(context.rank(0).device) != 0),
           sequences(options.sequences) {
+        sealed_kv    = options.kv_form == KvForm::Index;
+        context_rows = options.max_context;
+        if (sealed_kv) {
+            if (std::max(options.lookup_tokens, options.mtp_tokens) >= kSealedKVStoreColumns ||
+                options.prefill_chunk <= kSealedKVStoreColumns) {
+                throw std::invalid_argument("Mistral 5: a sealed cache takes verifications of up "
+                                            "to 64 tokens and prompt chunks of more");
+            }
+            const auto bits = [&](bool values) {
+                switch (options.sealed_kv) {
+                case KvCacheStorage::SealedK4V4: return 4;
+                case KvCacheStorage::SealedK4V2: return values ? 2 : 4;
+                case KvCacheStorage::SealedK2V2: return 2;
+                default: throw std::invalid_argument("Mistral 5: not a sealed KV format");
+                }
+            };
+            context_rows = (options.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize *
+                           kPagedKVPageSize;
+            key_row   = std::size_t(sealed_kv_row_bytes(bits(false), 256));
+            value_row = std::size_t(sealed_kv_row_bytes(bits(true), 256));
+            edge_slot = 2 * std::size_t(sealed_kv_edge_role_bytes(256, 1));
+            ops::sealed::load_selected(256, options.sealed_kv);
+            ops::sealed::load_sparse(options.sealed_kv);
+        }
         if (const std::size_t drafts = std::max(options.lookup_tokens, options.mtp_tokens)) {
             constexpr std::size_t kMost = std::size_t(1) << 30;
             trail_rows = drafts * recurrent_bytes() * options.sequences <= kMost ? drafts : 1;
@@ -264,7 +403,7 @@ struct Core {
         image_floors.assign(options.sequences);
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
-            s.kv.bytes   = position_bytes() * options.max_context;
+            s.kv.bytes   = position_bytes() * context_rows;
             if (growing) {
                 s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(0).device});
                 s.kv.p      = s.kv.region.data();
@@ -275,10 +414,18 @@ struct Core {
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
             if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
             if (options.holds) { s.held = DeviceBuffer(s.recurrence.bytes); }
-            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes +
-                               s.held.bytes;
-            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes + s.held.bytes +
-                        (growing ? 0 : s.kv.bytes);
+            if (sealed_kv) {
+                for (DeviceBuffer* edges : {&s.edges, &s.checkpoint_edges, &s.held_edges}) {
+                    if (edges == &s.held_edges && !options.holds) { continue; }
+                    *edges = DeviceBuffer(edge_slot * model.attention);
+                    CUDA_CHECK(cudaMemsetAsync(edges->p, 0, edges->bytes, stream));
+                }
+            }
+            const std::size_t fixed = s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes +
+                                      s.held.bytes + s.edges.bytes + s.checkpoint_edges.bytes +
+                                      s.held_edges.bytes;
+            memory.kv_bytes += fixed + s.kv.bytes;
+            kv_fixed += fixed + (growing ? 0 : s.kv.bytes);
         }
         memory.kv_grows = growing;
         kv_backed       = kv_fixed;
@@ -302,6 +449,24 @@ struct Core {
             reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
                                 sizeof(unsigned));
             reserve(top, n * index_top * sizeof(int));
+        }
+        if (sealed_kv) {
+            if (!top.p) { reserve(top, n * index_top * sizeof(int)); }
+            reserve(masks, n * index_top);
+            reserve(counts, n * sizeof(int));
+            reserve(list_positions, n * sizeof(int));
+            const auto window = std::size_t(sealed_kv_window_bytes(256, 1, int(n)));
+            reserve(key_window, window);
+            reserve(value_window, window);
+            std::vector<std::int32_t> identity(context_rows / kPagedKVPageSize);
+            std::iota(identity.begin(), identity.end(), 0);
+            reserve(page_table, identity.size() * sizeof(std::int32_t));
+            page_table.copy_from_host(identity.data(), page_table.bytes);
+            reserve(branch_edges, edge_slot * model.attention);
+            const std::size_t space = std::max<std::size_t>(
+                256, ops::sealed::sparse_attention_workspace_bytes(G::query_heads, int(n)));
+            sealed_space = std::make_unique<WorkspaceArena>(space);
+            memory.workspace_bytes += space;
         }
         // Three independent hidden-width slots, a latent vector and the larger of the
         // mixer, dense and routed MLP workspaces. Reuse starts at a stream boundary. The mixer
@@ -472,9 +637,13 @@ struct Core {
 
     // ---- Growing caches -----------------------------------------------------------------------
 
-    // Layer i's rows of positions [0, positions) in a sequence's caches.
-    std::pair<std::size_t, std::size_t> layer_rows(int i, std::uint32_t positions) const {
-        return {position_bytes(i) * options.max_context, std::size_t(positions) * row_bytes(i)};
+    // Calls fn(offset, bytes) for each plane of layer i's rows of positions [0, positions) in a
+    // sequence's caches.
+    template <class Fn>
+    void layer_rows(int i, std::uint32_t positions, Fn&& fn) const {
+        each_plane(i, [&](std::size_t plane, std::size_t row) {
+            fn(position_bytes(i) * context_rows + plane, std::size_t(positions) * row);
+        });
     }
 
     // Device bytes the growing caches may still take.
@@ -496,21 +665,25 @@ struct Core {
     // backed up to the 256-position tile that holds `end`, the expert cache giving memory back when
     // the device keeps less than its headroom beside them. Outside capture.
     void back(Sequence& s, std::uint32_t end) {
+        if (sealed_kv) { seal(s); }
         if (!growing) { return; }
         const auto positions =
             std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
         if (positions <= s.kv.backed) { return; }
         std::size_t need = 0;
         for (int i = 0; i < model.attention; ++i) {
-            const auto [at, bytes] = layer_rows(i, positions);
-            need += s.kv.region.unmapped_bytes(at, bytes);
+            layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
+                need += s.kv.region.unmapped_bytes(at, bytes);
+            });
         }
         const auto apply = [&] {
-            for (int i = 0; i < model.attention; ++i) {
-                const auto [at, bytes] = layer_rows(i, positions);
-                if (!s.kv.region.map(at, bytes, stream)) { return false; }
+            bool mapped = true;
+            for (int i = 0; i < model.attention && mapped; ++i) {
+                layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
+                    mapped = mapped && s.kv.region.map(at, bytes, stream);
+                });
             }
-            return true;
+            return mapped;
         };
         if (need) {
             const std::uint64_t keep = ExpertDeliveryOptions{}.keep_free_bytes;
@@ -1053,8 +1226,17 @@ struct Core {
             rows.out += row * attention_width;
             if (indexed) { rows.idx_k += row * 128; }
             if (selects) { rows.idx_weight += row * G::index_heads, rows.idx_q += row * index_q; }
-            kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit, index_rows,
-                            results, m, stream);
+            if (a.form == KvForm::Index) {
+                const kernels::SealedLists lists{
+                    static_cast<int*>(top.p), static_cast<unsigned char*>(masks.p),
+                    static_cast<int*>(counts.p), static_cast<int*>(list_positions.p)};
+                kernels::attend_sealed<G>(rows, layer_cache(*part.sequence, l.state),
+                                          sealed_view(*part.sequence, l.state, m), at, limit,
+                                          index_rows, lists, *sealed_space, m, stream);
+            } else {
+                kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit,
+                                   index_rows, results, m, stream);
+            }
         });
         linear(l.out, a.out, y, hidden, attention_width, n);
     }
@@ -1493,6 +1675,7 @@ struct Core {
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
         }
+        sealed_by(seq, seq.position, std::uint32_t(n));
         seq.position += std::uint32_t(input.size());
     }
 
@@ -1546,9 +1729,11 @@ struct Core {
 
     void copy(const DeviceBuffer& src, DeviceBuffer& dst) { copy(src, dst, src.bytes); }
 
-    // Banned words: the sequence's state now is where its hold began.
+    // Banned words: the sequence's state now is where its hold began, with a sealed cache's edge
+    // store, which holds the rows of the hold's page before it.
     void keep(Sequence& s) {
         copy(s.recurrence, s.held);
+        if (sealed_kv) { copy(s.edges, s.held_edges); }
         s.held_at = s.position;
     }
 
@@ -1581,18 +1766,27 @@ struct Core {
                 bytes -= n;
             }
         };
-        // The caches' whole blocks, block after block, then their rows past them and the recurrent
-        // state: an image's leading bytes are those of every later image of the same state.
+        // The caches' whole blocks, block after block, then their rows past them, a sealed
+        // cache's edge stores and the recurrent state: an image's leading bytes are those of every
+        // later image of the same state. A sealed layer's rows are those of each of its planes.
         const std::size_t whole = std::size_t(image_blocks(at)) * kImageBlockTokens;
-        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+        const auto rows         = [&](std::size_t begin, std::size_t count) {
             for (int i = 0; i < model.attention; ++i) {
-                transfer(static_cast<std::byte*>(layer_cache(seq, i)) + begin * row_bytes(i),
-                         kImageBlockTokens * row_bytes(i));
+                auto* base = static_cast<std::byte*>(layer_cache(seq, i));
+                each_plane(i, [&](std::size_t plane, std::size_t row) {
+                    transfer(base + plane + begin * row, count * row);
+                });
             }
+        };
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            rows(begin, kImageBlockTokens);
         }
-        for (int i = 0; i < model.attention; ++i) {
-            transfer(static_cast<std::byte*>(layer_cache(seq, i)) + whole * row_bytes(i),
-                     (at - whole) * row_bytes(i));
+        rows(whole, at - whole);
+        if (sealed_kv) {
+            auto* edges = static_cast<std::byte*>((saved ? seq.checkpoint_edges : seq.edges).p);
+            for (int i = 0; i < model.attention; ++i) {
+                if (form(i) == KvForm::Index) { transfer(edges + edge_slot * i, edge_slot); }
+            }
         }
         transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
     }
@@ -1778,6 +1972,7 @@ void Executor::reset(std::uint32_t slot) {
         auto& s = p.sequences.at(slot);
         p.release(s);
         s.position = 0;
+        s.sealed   = 0;
         s.items.clear();
         s.payloads.clear();
         s.next_image = 0;
@@ -1813,11 +2008,19 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         auto& s       = p.sequences.at(slot);
         const auto at = s.position;
         p.copy(s.recurrence, p.branch);
+        // A sealed cache's kept pages, and its edge store, which each branch finds as it was.
+        if (p.sealed_kv) {
+            p.seal(s);
+            p.copy(s.edges, p.branch_edges, s.edges.bytes);
+        }
+        const auto sealed = s.sealed;
         std::uint32_t row = 0;
         for (auto n : lengths) {
             p.step(slot, input.first(n), 1, row++);
             p.copy(p.branch, s.recurrence);
+            if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
             s.position = at;
+            s.sealed   = sealed;
             input      = input.subspan(n);
         }
     });
@@ -1907,6 +2110,8 @@ void Executor::commit(Indices slots, Indices kept) {
             } else {
                 if (midround) {
                     p.copy(s.trail, s.held, s.held.bytes, (*at - base - 1) * s.recurrence.bytes);
+                    // The edge store's rows before the hold are those it has now.
+                    if (p.sealed_kv) { p.copy(s.edges, s.held_edges); }
                     s.held_at = *at;
                 }
                 if (kept[i] < width) {
@@ -1942,6 +2147,12 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
         auto& s = p.sequences.at(slot);
         if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
         p.copy(s.held, s.recurrence);
+        if (p.sealed_kv) {
+            // Pages below the hold's hold only rows before it; the hold's page is in the edge
+            // store it began with.
+            p.copy(s.held_edges, s.edges);
+            s.sealed = std::min(s.sealed, *s.held_at / std::uint32_t(kPagedKVPageSize));
+        }
         s.position = *s.held_at;
         s.proposed.clear();
         return true;
@@ -1965,6 +2176,10 @@ void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
         auto& s     = p.sequences.at(slot);
         at.position = s.position;
         p.copy(s.recurrence, s.checkpoint);
+        if (p.sealed_kv) {
+            p.copy(s.edges, s.checkpoint_edges);
+            s.checkpoint_sealed = s.sealed;
+        }
     });
 }
 
@@ -1972,6 +2187,13 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
     (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
         p.copy(s.checkpoint, s.recurrence);
+        if (p.sealed_kv) {
+            // Pages below the checkpoint's position hold its rows: those it had sealed, and those
+            // the sequence sealed since.
+            p.copy(s.checkpoint_edges, s.edges);
+            s.sealed = std::max(s.checkpoint_sealed,
+                                std::min(s.sealed, at.position / std::uint32_t(kPagedKVPageSize)));
+        }
         s.position = at.position;
         p.image_floors.lower(slot, at.position);
     });
@@ -1979,7 +2201,7 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {
     return (*impl_)([&](auto& p) -> std::uint64_t {
-        return p.recurrent_bytes() + p.position_bytes() * at;
+        return p.recurrent_bytes() + p.position_bytes() * at + p.edge_bytes();
     });
 }
 
@@ -1999,6 +2221,13 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
     return (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
         auto n  = at ? at->position : s.position;
+        // An image holds a sealed cache's pages below its position sealed.
+        if (!at) {
+            p.seal(s);
+        } else if (p.sealed_kv) {
+            p.seal(s, std::max(s.sealed, s.checkpoint_sealed), n, s.checkpoint_edges);
+            s.checkpoint_sealed = std::max(s.checkpoint_sealed, n / std::uint32_t(kPagedKVPageSize));
+        }
         p.image(s, n, at != nullptr, pages, page_bytes, false, first);
         return Snapshot{n};
     });
@@ -2011,6 +2240,7 @@ void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std:
         p.back(s, at.position);
         p.image(s, at.position, false, pages, page_bytes, true);
         s.position = at.position;
+        s.sealed   = at.position / std::uint32_t(kPagedKVPageSize);
         p.image_floors.loaded(slot);
         s.held_at.reset();
         s.hold_wanted.reset();

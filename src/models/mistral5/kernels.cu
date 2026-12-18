@@ -1,4 +1,10 @@
 #include "models/mistral5/kv_rows.cuh"
+#include "core/arena.h"
+#include "core/paged_kv_view.h"
+#include "core/sealed_kv.h"
+#include "core/tensor.h"
+#include "ops/softmax_attention/dense/sealed/sealed_attention.h"
+#include "ops/sparse_attention/sealed.h"
 
 #include "core/device_launch.h"
 #include "ops/common/device_tier.h"
@@ -353,7 +359,8 @@ __device__ void store_block(float x, unsigned char* codes, unsigned char* scales
 }
 
 // Block (token, part): parts 0-1 the keys' 128s, 2-3 the values', 4 the index keys, the rest the
-// index queries' 128s (one a head), which round in place.
+// index queries' 128s (one a head), which round in place. Rows of the index keys alone (`Index`)
+// leave the rounded keys and values in place, for the sealed store.
 template <class G, KvForm F>
 __global__ void store_kernel(Attention a, void* cache, const int* position, int shift) {
     int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
@@ -367,6 +374,12 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
     float x = part < 4 ? get(part < 2 ? a.k : a.v, t * 256 + (part % 2) * 128 + i)
                        : (a.idx_k ? get(a.idx_k, t * 128 + i) : 0.f);
     if (part == 4 || a.round_kv) { x = round_fp8(x, s); }
+    if constexpr (F == KvForm::Index) {
+        if (part < 4) {
+            (part < 2 ? a.k : a.v)[t * 256 + (part % 2) * 128 + i] = __float2bfloat16_rn(x);
+            return;
+        }
+    }
     const std::int64_t at = *position + t + shift;
     if constexpr (F == KvForm::Bf16) {
         static_cast<B*>(cache)[at * cache_width + part * 128 + i] = __float2bfloat16_rn(x);
@@ -396,6 +409,11 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
 template <class G>
 void store(Attention a, void* cache, const int* position, int n, int parts, int shift,
            cudaStream_t stream) {
+    if (a.form == KvForm::Index) {
+        store_kernel<G, KvForm::Index>
+            <<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
+        return;
+    }
     with_form(a.form, [&](auto form) {
         store_kernel<G, form()><<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
     });
@@ -814,6 +832,111 @@ void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+// Block t: token t's positions -- its index's selection, or every one up to its own -- as the
+// blocks of four that hold them (SealedLists). A thread reads eight consecutive positions; each
+// that opens a block writes it, and every one sets its row's bit of its block's mask. The reads
+// end before the writes begin, so that the blocks may take the selection's place.
+__global__ void __launch_bounds__(256) lists_kernel(Attention a, const int* position,
+                                                    SealedLists lists) {
+    constexpr int kEach = index_top / 256;
+    __shared__ unsigned masks[index_top / 4];
+    __shared__ int warps[8];
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int end = *position + t + 1, count = min(end, index_top);
+    const int* top = end > index_top ? a.top + std::int64_t(t) * index_top : nullptr;
+    int p[kEach], before = -1;
+#pragma unroll
+    for (int k = 0; k < kEach; ++k) {
+        const int i = kEach * tid + k;
+        p[k]        = i < count ? (top ? top[i] : i) : -1;
+    }
+    if (kEach * tid > 0 && kEach * tid < count) {
+        before = top ? top[kEach * tid - 1] : kEach * tid - 1;
+    }
+    for (int i = tid; i < index_top / 4; i += 256) { masks[i] = 0; }
+    int opens = 0;
+#pragma unroll
+    for (int k = 0; k < kEach; ++k) {
+        const int prior = k ? p[k - 1] : before;
+        opens += p[k] >= 0 && (prior < 0 || prior >> 2 != p[k] >> 2);
+    }
+    // The blocks the threads before this one open.
+    int sum = opens;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int x = __shfl_up_sync(0xffffffffu, sum, d);
+        if (lane >= d) { sum += x; }
+    }
+    if (lane == 31) { warps[warp] = sum; }
+    __syncthreads();
+    int entry = sum - opens - 1;
+    for (int w = 0; w < warp; ++w) { entry += warps[w]; }
+    int* blocks = lists.blocks + std::int64_t(t) * index_top;
+#pragma unroll
+    for (int k = 0; k < kEach; ++k) {
+        if (p[k] < 0) { continue; }
+        const int prior = k ? p[k - 1] : before;
+        if (prior < 0 || prior >> 2 != p[k] >> 2) {
+            ++entry;
+            blocks[entry] = p[k] >> 2;
+        }
+        atomicOr(&masks[entry / 4], 1U << (8 * (entry % 4) + (p[k] & 3)));
+    }
+    __syncthreads();
+    int total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) { total += warps[w]; }
+    unsigned char* out = lists.masks + std::int64_t(t) * index_top;
+    for (int i = tid; i < total; i += 256) { out[i] = (masks[i / 4] >> (8 * (i % 4))) & 15U; }
+    if (tid == 0) {
+        lists.counts[t]    = total;
+        lists.positions[t] = end - 1;
+    }
+}
+
+} // namespace
+
+template <class G>
+void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const int* position,
+                   int limit, int rows, SealedLists lists, WorkspaceArena& workspace, int n,
+                   cudaStream_t stream) {
+    store<G>(a, index, position, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
+    if (limit > index_top) { select_positions<G>(a, index, position, limit, rows, n, stream); }
+    lists_kernel<<<n, 256, 0, stream>>>(a, position, lists);
+    CUDA_CHECK(cudaGetLastError());
+    ops::sealed::store_selected(Tensor(a.k, DType::BF16, {256, 1, n}),
+                                Tensor(a.v, DType::BF16, {256, 1, n}),
+                                Tensor(lists.positions, DType::I32, {n}), kv, stream);
+    const SealedKVEdges& edges = kv.edges;
+    const bool windowed        = n > kSealedKVStoreColumns;
+    const ops::sealed::SparseCache own{
+        .first       = position,
+        .key_pages   = static_cast<const std::uint8_t*>(kv.k_pages.data),
+        .value_pages = static_cast<const std::uint8_t*>(kv.v_pages.data),
+        .table       = static_cast<const std::int32_t*>(kv.block_table.data),
+        .key_store   = edges.keys + edges.slot_bytes * edges.slot,
+        .value_store = edges.values + edges.slot_bytes * edges.slot};
+    ops::sealed::sparse_attention(
+        {.q            = a.q,
+         .selected     = lists.blocks,
+         .counts       = lists.counts,
+         .masks        = lists.masks,
+         .stride       = index_top,
+         .own          = false,
+         .key_window   = windowed ? edges.key_window : nullptr,
+         .value_window = windowed ? edges.value_window : nullptr,
+         .window_pages = sealed_kv_window_pages(n),
+         .scale        = 1.f / 16.f,
+         .tokens       = n,
+         .kv_heads     = 1,
+         .group        = 16,
+         .head_groups  = G::query_heads / 16,
+         .format       = ops::sealed::format_of(kv.storage, ops::sealed::ValueOrder::Runs)},
+        std::span(&own, 1), workspace, a.out, {}, stream);
+}
+
 template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
@@ -982,6 +1105,8 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
+    template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int, int, \
+                                   SealedLists, WorkspaceArena&, int, cudaStream_t);              \
     template void overlay<G>(float*, const B*, int, cudaStream_t);                                \
     template void save_embeddings<G>(const float*, B*, int, cudaStream_t);
 NINFER_MISTRAL5_KERNELS(Nano)
