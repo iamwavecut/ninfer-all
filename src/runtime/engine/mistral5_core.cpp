@@ -11,6 +11,30 @@
 #include <set>
 
 namespace ninfer::runtime {
+namespace {
+
+// The target layers' rows for a --kv-dtype (models/mistral5/kv_rows.h). The engine stores int8,
+// mxfp8 and bf16p as the exact E4M3 rows and f16 as BF16 rows (engine.cpp).
+models::mistral5::KvForm kv_form(KvCacheStorage storage) {
+    using models::mistral5::KvForm;
+    switch (storage) {
+    case KvCacheStorage::BFloat16: return KvForm::Bf16;
+    case KvCacheStorage::Fp8E4M3Row256: return KvForm::Exact;
+    case KvCacheStorage::Fp8KeyNvfp4Value: return KvForm::K8v4;
+    case KvCacheStorage::Nvfp4Group16: return KvForm::Nvfp4;
+    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return KvForm::Rk8v4;
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value: return KvForm::Rk4v4;
+    case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return KvForm::Rk4v4E8;
+    case KvCacheStorage::RotatedE8RootKeyInt4Value: return KvForm::Rk2v4E8;
+    default: break;
+    }
+    throw std::invalid_argument(
+        "Mistral 5 Nano's attention reads the 2048 positions its index selects, one row each; "
+        "sealed pages hold rows only as whole pages. Its rows: --kv-dtype fp8 (the default), "
+        "bf16, f16, bf16p, int8, mxfp8, k8v4, nvfp4, rk8v4, rk4v4, rk4v4-e8 or rk2v4-e8");
+}
+
+} // namespace
 
 bool is_mistral5_artifact(const std::filesystem::path& path) {
     if (path.extension() != ".ninfer") { return false; }
@@ -51,11 +75,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         options.rope_yarn_factor > 1 || options.rope_scaling_factor > 1) {
         throw std::invalid_argument("Mistral 5 Nano uses NoPE with 1 to 1048576 positions");
     }
-    if (options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
-        options.kv_cache != KvCacheStorage::BFloat16) {
-        throw std::invalid_argument(
-            "Mistral 5 Nano stores its cache under --kv-dtype fp8, the default, or bf16");
-    }
+    const models::mistral5::KvForm form = kv_form(options.kv_cache);
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache || hybrid.route_bias ||
         hybrid.experts_per_token.value_or(selected) != selected ||
@@ -120,7 +140,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     Options run;
     run.max_context   = options.max_context;
-    run.fp8_cache     = options.kv_cache == KvCacheStorage::Fp8E4M3Row256;
+    run.kv_form       = form;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;

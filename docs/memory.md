@@ -102,13 +102,16 @@ under either name. The Qwen3.5 Program's attention reads BF16 keys and values fr
 `rk8v4` and `rk4v4` quantize the same visits' planes unrotated (the K and V come out of their
 convolutions clipped and RMS-normed), 16.5, about 12.75 and 8.75 KiB a token; the sliding visits'
 rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); `--loop-kv last-full` halves those visits' bytes
-in any of them, at a perplexity cost ([shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv)). No other family takes `mxfp8`. Flint keeps F16
+in any of them, at a perplexity cost ([shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv)). Mistral 5 Nano also takes `mxfp8` (its E4M3 rows); no other family does. Flint keeps F16
 without `--kv-dtype` and quantizes its 14 full-attention blocks under `int8`, `rk8v4` and `rk4v4`,
 14.4, 11.2 and 7.7 KiB a token against F16's 28, `rk4v4` with its keys Hadamard-rotated; the
 sliding blocks' rings stay F16 ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)).
 Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of two a 128 and stores
 them so under `fp8`, its default: 656 bytes a position and layer against `bf16`'s 1,280, with the
-same values ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)).
+same values; `int8`, `mxfp8` and `bf16p` store these rows, `fp16` the BF16 ones. Its `k8v4`,
+`nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` and `rk2v4-e8` code the keys and values as the other
+families do, the index keys exact, in 352 to 544 bytes; it refuses the sealed formats
+([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)).
 
 `rk8v4` is the best all-round choice: rotated INT8 keys with a packed signed int4 value plane,
 about 23% smaller than INT8 for about 0.082% perplexity, and the flattest decode curve of any

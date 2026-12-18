@@ -5,6 +5,11 @@
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
 #include "ops/coded_bf16.h"
+#include "ops/common/device_tier.h"
+#include "../../ops/kv_cache_e8_root_host.h"
+#include "../../ops/kv_cache_lloyd4_oracle.h"
+
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>
@@ -506,7 +511,9 @@ void round_fp8(float* x, int count) {
                 continue;
             }
             const double z    = std::min(448., std::abs(double(x[j + i])) / s);
-            const double step = std::exp2(std::max(-9., std::floor(std::log2(z)) - 3));
+            int e;
+            std::frexp(z, &e); // z in [2^(e - 1), 2^e)
+            const double step = std::exp2(std::max(-9, e - 4));
             x[j + i] = float(B(float(std::copysign(std::nearbyint(z / step) * step * s, x[j + i]))));
         }
     }
@@ -521,11 +528,12 @@ unsigned char e4m3(double z) {
     return sign | static_cast<unsigned char>((e + 7) << 3 | int((z / std::exp2(e) - 1) * 8));
 }
 
-// A target layer's cache row (kernels.h fp8_row) of 640 rounded values.
-void fp8_row(const float* x, unsigned char* row) {
+// A target layer's cache row (kernels.h fp8_row) of 640 values rounded (x) from `raw`, whose 128s
+// set the powers of two.
+void fp8_row(const float* raw, const float* x, unsigned char* row) {
     std::fill_n(row, k::fp8_row, 0);
     for (int part = 0; part < 5; ++part) {
-        const float s = fp8_power(x + 128 * part);
+        const float s = fp8_power(raw + 128 * part);
         std::uint32_t bits;
         std::memcpy(&bits, &s, 4);
         row[640 + part] = static_cast<unsigned char>(bits >> 23);
@@ -533,80 +541,12 @@ void fp8_row(const float* x, unsigned char* row) {
     }
 }
 
-// `fp8`: a target layer's E4M3 rows, else BF16 rows: a target layer's under --kv-dtype bf16
-// (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
-void attention(int base, int n, bool fp8, bool round_kv) {
+// The DSA selection of each token's 2048 positions and the MQA over them in FP64, from the values
+// the cache holds (`cached`, cache_width a position) and the rounded index queries.
+void check_attention(const std::vector<float>& cached, const std::vector<float>& query,
+                     const std::vector<double>& q, Array<B>& iw, Array<int>& top, Array<B>& y,
+                     int base, int n, double abs, double rel) {
     constexpr int C = k::cache_width;
-    const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
-    Array<int> pos(1), top(n * index_top);
-    Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
-    Array<float> parts(std::size_t(n) * k::attention_parts);
-    Array<unsigned char> cache(std::size_t(end) * row);
-    Array<B> q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128), iw(n * 4),
-        y(n * 4096);
-    pos[0] = base;
-    pos.upload();
-    q.random(.25f);
-    keys.random();
-    v.random();
-    iq.random();
-    ik.random();
-    iw.random();
-    // A zero 128, magnitudes below E4M3's normal range, and one that rounds to zero.
-    for (int i = 128; i < 256; ++i) { keys[i] = B(0.f); }
-    v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
-    keys.upload();
-    v.upload();
-    for (int i = 0; n > 1 && i < 4; ++i) { iw[4 + i] = B(0.f); }
-    iw.upload();
-    // The values each position holds: earlier positions random, rounded as their layer stores them.
-    std::vector<float> cached(std::size_t(end) * C);
-    for (int p = 0; p < base; ++p) {
-        float* x = &cached[std::size_t(p) * C];
-        for (int i = 0; i < C; ++i) {
-            x[i] = float(B(std::uniform_real_distribution<float>(-1.f, 1.f)(rng)));
-        }
-        if (p % 97 == 5) { std::fill_n(x + 512, 128, 0.f); }
-        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
-        if (fp8) {
-            fp8_row(x, &cache[std::size_t(p) * row]);
-        } else {
-            for (int i = 0; i < C; ++i) {
-                const B b(x[i]);
-                std::memcpy(&cache[std::size_t(p) * row + 2 * i], &b, 2);
-            }
-        }
-    }
-    cache.upload();
-    k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
-    a.fp8_kv   = fp8;
-    a.round_kv = round_kv;
-    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
-    top.load();
-    y.load();
-    cache.load();
-    std::vector<float> query(iq.host.begin(), iq.host.end());
-    round_fp8(query.data(), int(query.size()));
-    for (int t = 0; t < n; ++t) {
-        float* x = &cached[std::size_t(base + t) * C];
-        for (int i = 0; i < 256; ++i) { x[i] = float(keys[t * 256 + i]); }
-        for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[t * 256 + i]); }
-        for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[t * 128 + i]); }
-        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
-        std::vector<unsigned char> expected(row);
-        if (fp8) {
-            fp8_row(x, expected.data());
-        } else {
-            for (int i = 0; i < C; ++i) {
-                const B b(x[i]);
-                std::memcpy(&expected[2 * i], &b, 2);
-            }
-        }
-        expect(std::equal(expected.begin(), expected.end(),
-                          &cache[std::size_t(base + t) * row]),
-               std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") + " cache row of token " +
-                   std::to_string(t));
-    }
     for (int t = 0; t < n; ++t) {
         int p = base + t;
         std::vector<int> order(p + 1);
@@ -658,10 +598,278 @@ void attention(int base, int n, bool fp8, bool round_kv) {
                 }
             }
             for (int j = 0; j < 256; ++j) {
-                close(y[(16 * t + h) * 256 + j], z[j] / sum, 2e-6, "MQA", .004);
+                close(y[(16 * t + h) * 256 + j], z[j] / sum, abs, "MQA", rel);
             }
         }
     }
+}
+
+// `fp8`: a target layer's E4M3 rows, else BF16 rows: a target layer's under --kv-dtype bf16
+// (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
+void attention(int base, int n, bool fp8, bool round_kv) {
+    constexpr int C = k::cache_width;
+    const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
+    Array<int> pos(1), top(n * index_top);
+    Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
+    Array<float> parts(std::size_t(n) * k::attention_parts);
+    Array<unsigned char> cache(std::size_t(end) * row);
+    Array<B> q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128), iw(n * 4),
+        y(n * 4096);
+    pos[0] = base;
+    pos.upload();
+    q.random(.25f);
+    keys.random();
+    v.random();
+    iq.random();
+    ik.random();
+    iw.random();
+    // A zero 128, magnitudes below E4M3's normal range, and one that rounds to zero.
+    for (int i = 128; i < 256; ++i) { keys[i] = B(0.f); }
+    v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
+    keys.upload();
+    v.upload();
+    for (int i = 0; n > 1 && i < 4; ++i) { iw[4 + i] = B(0.f); }
+    iw.upload();
+    // The values each position holds: earlier positions random, rounded as their layer stores them.
+    std::vector<float> cached(std::size_t(end) * C);
+    for (int p = 0; p < base; ++p) {
+        float* x = &cached[std::size_t(p) * C];
+        for (int i = 0; i < C; ++i) {
+            x[i] = float(B(std::uniform_real_distribution<float>(-1.f, 1.f)(rng)));
+        }
+        if (p % 97 == 5) { std::fill_n(x + 512, 128, 0.f); }
+        const std::vector<float> raw(x, x + C);
+        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
+        if (fp8) {
+            fp8_row(raw.data(), x, &cache[std::size_t(p) * row]);
+        } else {
+            for (int i = 0; i < C; ++i) {
+                const B b(x[i]);
+                std::memcpy(&cache[std::size_t(p) * row + 2 * i], &b, 2);
+            }
+        }
+    }
+    cache.upload();
+    k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
+    a.form     = fp8 ? KvForm::Exact : KvForm::Bf16;
+    a.round_kv = round_kv;
+    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    top.load();
+    y.load();
+    cache.load();
+    std::vector<float> query(iq.host.begin(), iq.host.end());
+    round_fp8(query.data(), int(query.size()));
+    for (int t = 0; t < n; ++t) {
+        float* x = &cached[std::size_t(base + t) * C];
+        for (int i = 0; i < 256; ++i) { x[i] = float(keys[t * 256 + i]); }
+        for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[t * 256 + i]); }
+        for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[t * 128 + i]); }
+        const std::vector<float> raw(x, x + C);
+        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
+        std::vector<unsigned char> expected(row);
+        if (fp8) {
+            fp8_row(raw.data(), x, expected.data());
+        } else {
+            for (int i = 0; i < C; ++i) {
+                const B b(x[i]);
+                std::memcpy(&expected[2 * i], &b, 2);
+            }
+        }
+        expect(std::equal(expected.begin(), expected.end(),
+                          &cache[std::size_t(base + t) * row]),
+               std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") + " cache row of token " +
+                   std::to_string(t));
+    }
+    check_attention(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw, top, y,
+                    base, n, 2e-6, .004);
+}
+
+double half_at(const unsigned char* scales, int group) {
+    std::uint16_t bits;
+    std::memcpy(&bits, scales + 2 * group, 2);
+    __half h;
+    std::memcpy(&h, &bits, 2);
+    return __half2float(h);
+}
+
+// An E4M3 code's value.
+double e4m3_value(unsigned char code) {
+    const int e = (code >> 3) & 15, m = code & 7;
+    const double magnitude =
+        e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+    return code & 0x80 ? -magnitude : magnitude;
+}
+
+// Value d of 256 values of coding c (kv_rows.h) from their codes and scales, decoded as each
+// coding specifies.
+double coded_value(Coding c, const unsigned char* codes, const unsigned char* scales, int d) {
+    const int nibble = d % 2 ? codes[d / 2] >> 4 : codes[d / 2] & 15;
+    switch (c) {
+    case Coding::Exact: return e4m3_value(codes[d]) * std::ldexp(1.0, int(scales[d / 128]) - 127);
+    case Coding::Int8G64: return double(std::int8_t(codes[d])) * half_at(scales, d / 64);
+    case Coding::Int4G32: return double((nibble ^ 8) - 8) * half_at(scales, d / 32);
+    case Coding::Int4E8: return double((nibble ^ 8) - 8) * half_at(scales, d / 64);
+    case Coding::Lloyd4:
+        return double(test::lloyd4_code(std::uint8_t(nibble))) * half_at(scales, d / 64);
+    case Coding::Nvfp4G16: {
+        static constexpr double e2m1[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+        return (nibble & 8 ? -1 : 1) * e2m1[nibble & 7] * e4m3_value(scales[d / 16]);
+    }
+    case Coding::RootE8: {
+        const test::e8_root::Code code{codes[2 * (d / 8)], codes[2 * (d / 8) + 1]};
+        return double(test::e8_root::decode(code)[d % 8]) * half_at(scales, d / 64);
+    }
+    }
+    return 0;
+}
+
+// x = H x / 16 for each 128: the keys of an rk row, which stores H k / 8.
+void unrotate(std::vector<double>& x) {
+    for (int b = 0; b < int(x.size()); b += 128) {
+        for (int span = 1; span < 128; span *= 2) {
+            for (int i = b; i < b + 128; i += 2 * span) {
+                for (int j = i; j < i + span; ++j) {
+                    const double u = x[j], w = x[j + span];
+                    x[j] = u + w, x[j + span] = u - w;
+                }
+            }
+        }
+        for (int i = b; i < b + 128; ++i) { x[i] /= 16; }
+    }
+}
+
+// The RMS of the errors over the RMS of the reference.
+struct RowError {
+    double num = 0, den = 0;
+    void add(double got, double want) {
+        num += (got - want) * (got - want);
+        den += want * want;
+    }
+    [[nodiscard]] double rel() const { return den > 0 ? std::sqrt(num / den) : std::sqrt(num); }
+};
+
+// A target layer's coded rows (kv_rows.h): the earlier positions' rows stored by draft_cache, the
+// call's by attend. Decoded on the host, each row's keys and values stay within the coding's
+// bounds of the E4M3-rounded originals, its index keys are their exact E4M3 codes, and the
+// attention over the decoded values matches the FP64 oracle.
+void coded_attention(KvForm form, const char* name, int base, int n, double key_bound,
+                     double value_bound) {
+    constexpr int C        = k::cache_width;
+    const RowLayout layout = row_layout(form);
+    const int end = base + n, rows = n < 16 ? n : 32;
+    Array<int> pos(1), first(1), top(n * index_top);
+    Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
+    Array<float> parts(std::size_t(n) * k::attention_parts);
+    Array<unsigned char> cache(std::size_t(end) * layout.bytes);
+    Array<B> q(n * 4096), iq(n * 512), iw(n * 4), y(n * 4096), keys(std::size_t(end) * 256),
+        v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
+    q.random(.25f);
+    iq.random();
+    iw.random();
+    keys.random();
+    v.random();
+    ik.random();
+    // A zero 128, magnitudes below E4M3's normal range, a zero index 128.
+    for (int i = 128; n > 1 && i < 256; ++i) { keys[(base + 1) * 256 + i] = B(0.f); }
+    v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
+    for (int i = 0; i < 128; ++i) { ik[5 * 128 + i] = B(0.f); }
+    keys.upload();
+    v.upload();
+    ik.upload();
+    first[0] = 1;
+    first.upload();
+    k::Attention early{};
+    early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
+    k::draft_cache(early, cache.p(), first.p(), base, nullptr);
+    pos[0] = base;
+    pos.upload();
+    k::Attention a{q.p(),
+                   keys.p() + std::size_t(base) * 256,
+                   v.p() + std::size_t(base) * 256,
+                   iq.p(),
+                   ik.p() + std::size_t(base) * 128,
+                   iw.p(),
+                   y.p(),
+                   scores.p(),
+                   top.p()};
+    a.form = form;
+    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    top.load();
+    y.load();
+    cache.load();
+    // The tensor-core kernel rounds the values it decodes, turned keys and turned query to BF16.
+    const auto tier  = ninfer::ops::current_device_tier();
+    const bool tiles =
+        tier == ninfer::ops::DeviceTier::Ampere || tier == ninfer::ops::DeviceTier::Blackwell;
+    const auto read  = [&](std::vector<double>& x) {
+        if (tiles) {
+            for (double& z : x) { z = double(float(B(float(z)))); }
+        }
+    };
+    std::vector<float> cached(std::size_t(end) * C);
+    RowError ek, ev;
+    for (int p = 0; p < end; ++p) {
+        std::vector<float> x(C);
+        for (int i = 0; i < 256; ++i) { x[i] = float(keys[p * 256 + i]); }
+        for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[p * 256 + i]); }
+        for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[p * 128 + i]); }
+        const float s = fp8_power(&x[512]); // of the values before rounding, as the release's rule
+        round_fp8(x.data(), C);
+        unsigned char* row = &cache[std::size_t(p) * layout.bytes];
+        std::vector<double> kd(256), vd(256);
+        for (int d = 0; d < 256; ++d) {
+            kd[d] = coded_value(key_coding(form), row, row + layout.key_scales, d);
+            vd[d] = coded_value(value_coding(form), row + layout.values,
+                                row + layout.value_scales, d);
+        }
+        std::vector<double> kr = kd, vr = vd; // as the attention reads them
+        read(kr);
+        read(vr);
+        if (rotated(form)) { unrotate(kd), unrotate(kr); }
+        float* to = &cached[std::size_t(p) * C];
+        for (int d = 0; d < 256; ++d) {
+            ek.add(kd[d], x[d]);
+            ev.add(vd[d], x[256 + d]);
+            to[d] = float(kr[d]), to[256 + d] = float(vr[d]);
+        }
+        std::uint32_t bits;
+        std::memcpy(&bits, &s, 4);
+        std::string why;
+        if (row[layout.index_scale] != static_cast<unsigned char>(bits >> 23)) {
+            why = "exponent " + std::to_string(row[layout.index_scale]) + " against " +
+                  std::to_string(bits >> 23);
+        }
+        for (int i = 0; i < 128; ++i) {
+            const unsigned char want = s ? e4m3(x[512 + i] / s) : 0;
+            if (why.empty() && row[layout.index + i] != want) {
+                why = "code " + std::to_string(i) + " " + std::to_string(row[layout.index + i]) +
+                      " against " + std::to_string(want) + " for " +
+                      std::to_string(float(ik[p * 128 + i]));
+            }
+            to[512 + i] = x[512 + i];
+        }
+        for (int i = layout.index_scale + 1; i < layout.bytes; ++i) {
+            if (why.empty() && row[i]) { why = "pad byte " + std::to_string(i); }
+        }
+        expect(why.empty(), std::string(name) + " index keys of position " + std::to_string(p) +
+                                ": " + why);
+    }
+    std::cout << name << " rows: keys " << ek.rel() << ", values " << ev.rel() << " RMS error\n";
+    expect(ek.rel() < key_bound && ev.rel() < value_bound,
+           std::string(name) + " rows: keys " + std::to_string(ek.rel()) + ", values " +
+               std::to_string(ev.rel()));
+    std::vector<float> query(iq.host.begin(), iq.host.end());
+    round_fp8(query.data(), int(query.size()));
+    // Each 128 of the query turns by H / 16 (unrotate) for the rk rows, which store H k / 8: it
+    // attends as H / 8 of that, the query itself unless the kernel rounded it.
+    std::vector<double> turned(q.host.begin(), q.host.end());
+    if (rotated(form) && tiles) {
+        unrotate(turned);
+        read(turned);
+        unrotate(turned);
+        for (double& z : turned) { z *= 2; }
+    }
+    check_attention(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
 }
 
 void draft() {
@@ -811,6 +1019,18 @@ int main() {
             attention(index_top - 20, 41, fp8, round_kv);
             attention(6000, 17, fp8, round_kv);
             attention(21003, 34, fp8, round_kv);
+        }
+        for (const auto& [form, name, key_bound, value_bound] :
+             {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
+              std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},
+              std::tuple{KvForm::Rk8v4, "rk8v4", 8e-3, .12},
+              std::tuple{KvForm::Rk4v4, "rk4v4", .13, .12},
+              std::tuple{KvForm::Rk4v4E8, "rk4v4-e8", .2, .12},
+              std::tuple{KvForm::Rk2v4E8, "rk2v4-e8", .57, .12}}) {
+            coded_attention(form, name, 100, 2, key_bound, value_bound);
+            coded_attention(form, name, index_top + 500, 1, key_bound, value_bound);
+            coded_attention(form, name, index_top - 1, 5, key_bound, value_bound);
+            coded_attention(form, name, 6000, 17, key_bound, value_bound);
         }
         draft();
         pixtral();

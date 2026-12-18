@@ -1,6 +1,6 @@
 // The sparse attention of a prompt chunk: sixteen query heads a token over one key and value head,
 // on the 2048 positions its four index heads score highest.
-#include "models/mistral5/device_math.cuh"
+#include "models/mistral5/kv_rows.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/device_multiprocessors.h"
@@ -65,7 +65,8 @@ __global__ void __launch_bounds__(128)
     };
     uint4 codes[4];
     unsigned scale[4];
-    const auto fetch = [&](int tile) {
+    const RowLayout layout = row_layout(a.form);
+    const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int piece = i * 128 + tid, key = tile * kIndexKeys + piece / 8;
@@ -73,9 +74,10 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * fp8_row;
-                codes[i] = __ldcg(reinterpret_cast<const uint4*>(row + 512 + 16 * (piece % 8)));
-                scale[i] = row[644];
+                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                codes[i] = __ldcg(
+                    reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
+                scale[i] = row[layout.index_scale];
             }
         }
     };
@@ -192,18 +194,24 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
 #pragma unroll
         for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (4 * t + h) * 128 + 32 * i + lane); }
     }
+    const RowLayout layout = row_layout(a.form);
     for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
         float k[4];
         if constexpr (Fp8) {
-            const auto* r = static_cast<const unsigned char*>(cache) + std::int64_t(pos) * fp8_row;
-            const unsigned e = r[644];
+            const auto* r =
+                static_cast<const unsigned char*>(cache) + std::int64_t(pos) * layout.bytes;
+            const unsigned e = r[layout.index_scale];
             const float s    = fp8_scale(e);
             if (fp8_plain(e)) {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { k[i] = fp8_code(r[512 + 32 * i + lane]) * s; }
+                for (int i = 0; i < 4; ++i) {
+                    k[i] = fp8_code(r[layout.index + 32 * i + lane]) * s;
+                }
             } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) { k[i] = fp8_times(r[512 + 32 * i + lane], s); }
+                for (int i = 0; i < 4; ++i) {
+                    k[i] = fp8_times(r[layout.index + 32 * i + lane], s);
+                }
             }
         } else {
 #pragma unroll
@@ -391,13 +399,16 @@ __global__ void __launch_bounds__(256)
 // merge_kernel.
 constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 + 2;
 
-// FP8 rows pass through registers as in index_tc_kernel: tile c + 1's keys load while tile c's
-// values multiply, and its values while its keys score.
-template <bool Fp8>
+// Coded rows (all but BF16) pass through registers as in index_tc_kernel: tile c + 1's keys load
+// while tile c's values multiply, and its values while its keys score.
+template <KvForm F>
 __global__ void __launch_bounds__(128, 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
+    constexpr bool Fp8     = F != KvForm::Bf16;
+    constexpr RowLayout L  = row_layout(F);
+    constexpr Coding KC = key_coding(F), VC = value_coding(F);
     __shared__ __align__(16) B queries[16][kPitch];
     __shared__ __align__(16) B tiles[2][kTile][kPitch]; // keys, values
     __shared__ __align__(16) B probs[3][16][kProbPitch];
@@ -423,7 +434,7 @@ __global__ void __launch_bounds__(128, 2)
         }
         cp_commit();
     };
-    // A thread's four 16-code pieces of a tile's keys (part 0) or values (1), from the rows `rows`
+    // A thread's four 16-value pieces of a tile's keys (part 0) or values (1), from the rows `rows`
     // chose; zeros past the end. The loads take no branch, so that none waits for another: a row
     // past the end reads position 0 and discards it.
     uint4 held[2][4];
@@ -445,10 +456,12 @@ __global__ void __launch_bounds__(128, 2)
     const auto fetch = [&](int part) {
 #    pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int j    = (k * 128 + tid) % 16;
-            const auto* row = static_cast<const unsigned char*>(cache) + std::int64_t(at[k]) * fp8_row;
-            const uint4 x  = __ldcg(reinterpret_cast<const uint4*>(row + 256 * part + 16 * j));
-            const unsigned e = row[640 + 2 * part + j / 8];
+            const int j     = (k * 128 + tid) % 16;
+            const auto* row =
+                static_cast<const unsigned char*>(cache) + std::int64_t(at[k]) * L.bytes;
+            const uint4 x   = part ? piece_bits<VC>(row + L.values, j) : piece_bits<KC>(row, j);
+            const unsigned e = part ? piece_scale<VC>(row + L.value_scales, j)
+                                    : piece_scale<KC>(row + L.key_scales, j);
             held[part][k]  = live[k] ? x : make_uint4(0, 0, 0, 0);
             scale[part][k] = live[k] ? e : 0U;
         }
@@ -458,7 +471,11 @@ __global__ void __launch_bounds__(128, 2)
         for (int k = 0; k < 4; ++k) {
             const int piece = k * 128 + tid;
             uint4 lo, hi;
-            widen16(held[part][k], scale[part][k], lo, hi);
+            if (part) {
+                widen_piece<VC>(held[part][k], scale[part][k], lo, hi);
+            } else {
+                widen_piece<KC>(held[part][k], scale[part][k], lo, hi);
+            }
             auto* to = &tiles[part][piece / 16][16 * (piece % 16)];
             *reinterpret_cast<uint4*>(to)     = lo;
             *reinterpret_cast<uint4*>(to + 8) = hi;
@@ -472,10 +489,27 @@ __global__ void __launch_bounds__(128, 2)
         stage(begin, 0);
         stage(begin, 1);
     }
+    if constexpr (rotated(F)) {
+        // The rk formats' keys are H k / 8: each 128 of the query turns by H / 16, in BF16.
 #    pragma unroll
-    for (int row = warp; row < 16; row += 4) {
-        *reinterpret_cast<uint4*>(&queries[row][8 * lane]) =
-            *reinterpret_cast<const uint4*>(a.q + std::int64_t(16 * t + row) * 256 + 8 * lane);
+        for (int i = warp; i < 32; i += 4) {
+            const B* from = a.q + std::int64_t(16 * t + i / 2) * 256 + 128 * (i % 2);
+            float x[4];
+#    pragma unroll
+            for (int r = 0; r < 4; ++r) { x[r] = get(from, lane + 32 * r); }
+            ops::kv_row::hadamard128(x, lane);
+#    pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                queries[i / 2][128 * (i % 2) + lane + 32 * r] =
+                    __float2bfloat16_rn(x[r] * ops::kv128::kRotatedQueryScale);
+            }
+        }
+    } else {
+#    pragma unroll
+        for (int row = warp; row < 16; row += 4) {
+            *reinterpret_cast<uint4*>(&queries[row][8 * lane]) =
+                *reinterpret_cast<const uint4*>(a.q + std::int64_t(16 * t + row) * 256 + 8 * lane);
+        }
     }
     if constexpr (Fp8) { put(0); }
     float high[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {}, acc[8][4] = {};
@@ -671,10 +705,11 @@ void select_positions(Attention a, const void* cache, const int* position, int l
         if (tiles) {
             const int y = (m + kIndexTokens - 1) / kIndexTokens;
             const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
-            const auto kernel = a.fp8_kv ? index_tc_kernel<true> : index_tc_kernel<false>;
+            const auto kernel =
+                a.form != KvForm::Bf16 ? index_tc_kernel<true> : index_tc_kernel<false>;
             kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
         } else {
-            const auto kernel = a.fp8_kv ? index_kernel<true> : index_kernel<false>;
+            const auto kernel = a.form != KvForm::Bf16 ? index_kernel<true> : index_kernel<false>;
             kernel<<<dim3(std::min(512, (limit + 7) / 8), m), 256, 0, stream>>>(a, cache, position,
                                                                                first, stride);
         }
@@ -694,8 +729,9 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
     const int sms = int(ops::detail::current_device_multiprocessors(80));
     int pieces    = 1;
     while (pieces < attention_pieces && 2 * pieces * n <= sms) { pieces *= 2; }
-    const auto kernel = a.fp8_kv ? attention_tc_kernel<true> : attention_tc_kernel<false>;
-    kernel<<<dim3(n, pieces), 128, 0, stream>>>(a, cache, position, parts);
+    with_form(a.form, [&](auto form) {
+        attention_tc_kernel<form()><<<dim3(n, pieces), 128, 0, stream>>>(a, cache, position, parts);
+    });
     if (pieces > 1) { merge_kernel<<<dim3(n, 16), 256, 0, stream>>>(a, parts, pieces); }
     CUDA_CHECK(cudaGetLastError());
     return true;

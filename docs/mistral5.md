@@ -181,7 +181,13 @@ attend without tensor cores, widen the codes with integer operations, each row o
 and a call of up to four tokens divides a token's 2048 positions into 16 parts that run at the same
 time. The MTP block's cache holds
 BF16 values. These rows are `--kv-dtype fp8`, the default; `bf16` stores the same values in BF16
-rows of 1,280 bytes, and the two give the same answers. With RAM experts on the RTX 4090 and a
+rows of 1,280 bytes, and the two give the same answers. `int8`, `mxfp8` and `bf16p` store the E4M3
+rows too, and `fp16` the BF16 rows. Six formats keep a target layer's keys and values in fewer
+bits, with a loss, and its index keys exact: `k8v4` (E4M3 keys, NVFP4 values, 544 bytes), `nvfp4`
+(432 bytes), `rk8v4` (Hadamard-rotated INT8 keys, INT4 values, 544 bytes), `rk4v4` (rotated 4-bit
+Lloyd-Max keys, 416 bytes), `rk4v4-e8` (416 bytes) and `rk2v4-e8` (352 bytes). Their effect on
+answers is not measured. The attention reads the 2048 positions the indexer selects, one row each,
+so the sealed formats, which hold rows only as whole pages, are refused. With RAM experts on the RTX 4090 and a
 context of 1,048,576 positions, the smaller rows leave the expert cache 6.26 GiB against 1.66: the
 64,000-token prompt runs at 5,760 tok/s against 4,390 and decodes at 73.0 tok/s against 69.7. With
 the experts on the PRO 6000's GPU, `bf16` decodes 0.4–0.7% faster (193.3 against 192.0 tok/s at

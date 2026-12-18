@@ -1,4 +1,4 @@
-#include "models/mistral5/device_math.cuh"
+#include "models/mistral5/kv_rows.cuh"
 
 #include "core/device_launch.h"
 #include "ops/common/device_tier.h"
@@ -306,10 +306,37 @@ __device__ float round_fp8(float x, float& s) {
     return copysignf(nearbyintf(z / step) * step * s, x);
 }
 
+// One 128 of a plane of coding C, whose codes and scales begin at `codes` and `scales` (kv_rows.h):
+// thread i holds value i; the rk formats' keys turn by H / 8 first (row128.h).
+template <Coding C>
+__device__ void store_block(float x, unsigned char* codes, unsigned char* scales, bool rotate) {
+    if constexpr (C != Coding::Exact) {
+        constexpr auto E = engine_coding(C);
+        __shared__ float values[128], scratch[128];
+        const int i      = threadIdx.x;
+        values[i]        = x;
+        __syncthreads();
+        if (i < 32) {
+            float v[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) { v[r] = values[i + 32 * r]; }
+            if (rotate) {
+                ops::kv_row::hadamard128(v, i);
+#pragma unroll
+                for (int r = 0; r < 4; ++r) { v[r] *= ops::kv128::kRotatedRowScale; }
+            }
+            ops::kv_row::encode_block<E, 4>(v, codes, scales, scratch, i);
+        }
+    }
+}
+
+// Block (token, part): parts 0-1 the keys' 128s, 2-3 the values', 4 the index keys, 5-8 the
+// index queries' 128s, which round in place.
+template <KvForm F>
 __global__ void store_kernel(Attention a, void* cache, const int* position, int shift) {
     int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
     if (*position + t + shift < 0) { return; }
-    float s;
+    float s = 0.f;
     if (part >= 5) {
         int q      = t * 512 + (part - 5) * 128 + i;
         a.idx_q[q] = __float2bfloat16_rn(round_fp8(get(a.idx_q, q), s));
@@ -317,52 +344,65 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
     }
     float x = part < 4 ? get(part < 2 ? a.k : a.v, t * 256 + (part % 2) * 128 + i)
                        : (a.idx_k ? get(a.idx_k, t * 128 + i) : 0.f);
+    if (part == 4 || a.round_kv) { x = round_fp8(x, s); }
     const std::int64_t at = *position + t + shift;
-    if (!a.fp8_kv) {
-        static_cast<B*>(cache)[at * cache_width + part * 128 + i] =
-            __float2bfloat16_rn(part == 4 || a.round_kv ? round_fp8(x, s) : x);
-        return;
+    if constexpr (F == KvForm::Bf16) {
+        static_cast<B*>(cache)[at * cache_width + part * 128 + i] = __float2bfloat16_rn(x);
+    } else {
+        constexpr RowLayout L = row_layout(F);
+        constexpr Coding KC = key_coding(F), VC = value_coding(F);
+        auto* row           = static_cast<unsigned char*>(cache) + at * L.bytes;
+        const int half      = part % 2;
+        const Coding c      = part < 2 ? KC : part < 4 ? VC : Coding::Exact;
+        if (c == Coding::Exact) {
+            const int code  = part < 2 ? 128 * part : part < 4 ? L.values + 128 * half : L.index;
+            const int scale = part < 2 ? L.key_scales + part
+                                       : part < 4 ? L.value_scales + half : L.index_scale;
+            row[code + i] = s ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3) : 0;
+            if (!i) { row[scale] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
+        } else if (part < 2) {
+            store_block<KC>(x, row + half * code_bytes(KC) / 2,
+                            row + L.key_scales + half * scale_bytes(KC) / 2, rotated(F));
+        } else {
+            store_block<VC>(x, row + L.values + half * code_bytes(VC) / 2,
+                            row + L.value_scales + half * scale_bytes(VC) / 2, false);
+        }
+        if (part == 4 && i < L.bytes - L.index_scale - 1) { row[L.index_scale + 1 + i] = 0; }
     }
-    const float r = round_fp8(x, s);
-    auto* row     = static_cast<unsigned char*>(cache) + at * fp8_row;
-    row[part * 128 + i] = s ? __nv_cvt_float_to_fp8(r / s, __NV_SATFINITE, __NV_E4M3) : 0;
-    if (!i) { row[640 + part] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
-    if (!part && i < fp8_row - 645) { row[645 + i] = 0; }
 }
 
-// Eight consecutive cache values at `p` (8-byte aligned), widened: E4M3 codes times the power of two
-// of exponent byte `e`, or BF16 values.
-template <bool Fp8>
-__device__ __forceinline__ void widen8(const unsigned char* p, unsigned e, float* v) {
-    if constexpr (Fp8) {
-        const uint2 c = *reinterpret_cast<const uint2*>(p);
-        if (fp8_plain(e)) {
-            const float s = fp8_scale120(e);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                v[i] = fp8_bits(((i < 4 ? c.x : c.y) >> (8 * (i % 4))) & 0xffU) * s;
-            }
-        } else {
-            const float s = fp8_scale(e);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                v[i] = fp8_times(((i < 4 ? c.x : c.y) >> (8 * (i % 4))) & 0xffU, s);
-            }
-        }
-    } else {
-        const uint4 c        = *reinterpret_cast<const uint4*>(p);
+void store(Attention a, void* cache, const int* position, int n, int parts, int shift,
+           cudaStream_t stream) {
+    with_form(a.form, [&](auto form) {
+        store_kernel<form()><<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
+    });
+}
+
+// Chunk `lane` (values 8 lane .. 8 lane + 7) of a row's keys (Part 0) or values (1), widened to
+// FP32: BF16 values, or the codes of the form's coding with their scales (chunk_values).
+template <KvForm F, int Part>
+__device__ __forceinline__ void widen8(const unsigned char* r, int lane, float (&v)[8]) {
+    if constexpr (F == KvForm::Bf16) {
+        const uint4 c        = *reinterpret_cast<const uint4*>(r + 2 * (256 * Part + 8 * lane));
         const unsigned w[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             v[2 * i]     = __uint_as_float(w[i] << 16);
             v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000U);
         }
+    } else {
+        constexpr RowLayout L = row_layout(F);
+        if constexpr (Part) {
+            chunk_values<value_coding(F)>(r + L.values, r + L.value_scales, lane, v);
+        } else {
+            chunk_values<key_coding(F)>(r, r + L.key_scales, lane, v);
+        }
     }
 }
 
-// The warp sums of two values a lane, head 0's landing in lanes 0-15 and head 1's in 16-31: each lane
-// keeps its half's head before the butterfly of one value, so both sums take warp_sum's order with
-// half the shuffles of two warp_sums.
+// The warp sums of two values a lane, head 0's landing in lanes 0-15 and head 1's in 16-31: each
+// lane keeps its half's head before the butterfly of one value, so both sums take warp_sum's order
+// with half the shuffles of two warp_sums.
 __device__ __forceinline__ float heads_sum(float d0, float d1) {
     const bool up = threadIdx.x & 16;
     float k       = up ? d1 : d0;
@@ -376,18 +416,18 @@ __device__ __forceinline__ float heads_sum(float d0, float d1) {
 // room for four blocks on a Turing SM (four heads a block took 40% longer on the Quadro RTX 6000).
 constexpr int kHeads = 2;
 
-// Block (token, kHeads heads, piece), on the cards without the tensor-core kernel: the piece's share
-// of the token's positions, index_top / gridDim.y of them, for heads that share each key and value
-// row the block loads and widens. A lane holds eight consecutive dimensions; a warp takes every
-// eighth position. One piece writes the rows; more leave their value sums, largest score and total
-// in `parts` for merge_kernel.
-template <bool Fp8>
+// Block (token, kHeads heads, piece), on the cards without the tensor-core kernel: the piece's
+// share of the token's positions, index_top / gridDim.y of them, for heads that share each key and
+// value row the block loads and widens. A lane holds eight consecutive dimensions; a warp takes
+// every eighth position. One piece writes the rows; more leave their value sums, largest score and
+// total in `parts` for merge_kernel. The rk formats' queries turn as their keys did.
+template <KvForm F>
 __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void* cache,
                                                         const int* position, float* parts) {
     constexpr int H = kHeads;
-    __shared__ float score[H][index_top]; // the weights, then the warps' value sums
+    __shared__ float score[H][index_top]; // the turned queries, the weights, the warps' value sums
     __shared__ float warps[8][H];
-    constexpr int bytes = Fp8 ? 1 : 2, row_bytes = Fp8 ? fp8_row : bf16_row;
+    constexpr int row_bytes = row_layout(F).bytes;
     const int t = blockIdx.x / (16 / H), head = blockIdx.x % (16 / H) * H, tid = threadIdx.x;
     const int lane = tid & 31, warp = tid / 32;
     const int end = *position + t + 1, count = min(end, index_top);
@@ -396,16 +436,44 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     const int* top = a.top + t * index_top;
     const auto* base = static_cast<const unsigned char*>(cache);
     float q[H][8], high[H], sum[H], mine = -FLT_MAX;
+    if constexpr (rotated(F)) {
+        float* turned = &score[0][0]; // [head][256]
+        if (warp < 2 * H) {
+            float x[4];
 #pragma unroll
-    for (int h = 0; h < H; ++h) {
-        high[h] = -FLT_MAX, sum[h] = 0.f;
+            for (int r = 0; r < 4; ++r) {
+                x[r] = get(a.q,
+                           (t * 16 + head + warp / 2) * 256 + 128 * (warp % 2) + lane + 32 * r);
+            }
+            ops::kv_row::hadamard128(x, lane);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { q[h][i] = get(a.q, (t * 16 + head + h) * 256 + 8 * lane + i); }
+            for (int r = 0; r < 4; ++r) {
+                turned[256 * (warp / 2) + 128 * (warp % 2) + lane + 32 * r] =
+                    x[r] * ops::kv128::kRotatedQueryScale;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { q[h][i] = turned[256 * h + 8 * lane + i]; }
+        }
+        __syncthreads(); // every warp has its queries before the scores take their place
+    } else {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q[h][i] = get(a.q, (t * 16 + head + h) * 256 + 8 * lane + i);
+            }
+        }
     }
+#pragma unroll
+    for (int h = 0; h < H; ++h) { high[h] = -FLT_MAX, sum[h] = 0.f; }
     for (int p = first + warp; p < last; p += 8) {
         const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
         float k[8];
-        widen8<Fp8>(r + 8 * lane * bytes, Fp8 ? r[640 + lane / 16] : 0U, k);
+        widen8<F, 0>(r, lane, k);
         float dot[H];
 #pragma unroll
         for (int h = 0; h < H; ++h) {
@@ -450,7 +518,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     for (int p = first + warp; p < last; p += 8) {
         const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
         float v[8];
-        widen8<Fp8>(r + (256 + 8 * lane) * bytes, Fp8 ? r[642 + lane / 16] : 0U, v);
+        widen8<F, 1>(r, lane, v);
 #pragma unroll
         for (int h = 0; h < H; ++h) {
             const float w = score[h][p - first];
@@ -537,7 +605,7 @@ void draft_input(const int* ids, Weight embedding, const B* prior, const B* curr
 }
 
 void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream) {
-    store_kernel<<<dim3(n, 5), 128, 0, stream>>>(a, cache, position, -1);
+    store(a, cache, position, n, 5, -1, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -696,14 +764,17 @@ void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaSt
 
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
-    store_kernel<<<dim3(n, a.idx_q ? 9 : 5), 128, 0, stream>>>(a, cache, position, 0);
+    store(a, cache, position, n, a.idx_q ? 9 : 5, 0, stream);
     if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles(a, cache, position, parts, n, stream)) {
         // A decode or draft check: sixteen blocks, one a head, would leave the card nearly idle.
-        // The same pieces at every such width keep a token's result the same with and without drafts.
+        // The same pieces at every such width keep a token's result the same with and without
+        // drafts.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
-        const auto kernel = a.fp8_kv ? attention_kernel<true> : attention_kernel<false>;
-        kernel<<<dim3(n * (16 / kHeads), pieces), 256, 0, stream>>>(a, cache, position, parts);
+        with_form(a.form, [&](auto form) {
+            attention_kernel<form()>
+                <<<dim3(n * (16 / kHeads), pieces), 256, 0, stream>>>(a, cache, position, parts);
+        });
         if (pieces > 1) { merge_pieces(a, parts, n, pieces, stream); }
     }
     CUDA_CHECK(cudaGetLastError());

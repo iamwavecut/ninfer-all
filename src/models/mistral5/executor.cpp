@@ -146,14 +146,12 @@ struct Executor::Impl {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
     }
 
-    // The target layers keep their caches in E4M3 rows (--kv-dtype fp8) or BF16 ones (bf16); the MTP
-    // layer, whose keys and values are not rounded, in BF16 rows after them.
-    bool fp8_cache(int state) const {
-        return options.fp8_cache && (!model.mtp || state != model.mtp->layer.state);
+    // The target layers keep their caches in the rows of --kv-dtype (kv_rows.h); the MTP layer,
+    // whose keys and values are not rounded, in BF16 rows after them.
+    KvForm form(int state) const {
+        return model.mtp && state == model.mtp->layer.state ? KvForm::Bf16 : options.kv_form;
     }
-    std::size_t row_bytes(int state) const {
-        return fp8_cache(state) ? kernels::fp8_row : kernels::bf16_row;
-    }
+    std::size_t row_bytes(int state) const { return row_layout(form(state)).bytes; }
     // The bytes of a position in the caches of the layers before `state`, of all of them by default.
     std::size_t position_bytes(int state = -1) const {
         std::size_t bytes = 0;
@@ -596,7 +594,7 @@ struct Executor::Impl {
             return;
         }
         kernels::Attention a{};
-        a.fp8_kv           = fp8_cache(l.state);
+        a.form             = form(l.state);
         a.round_kv         = !model.mtp || &l != &model.mtp->layer;
         const bool indexed = options.max_context > index_top,
                    selects = indexed && limit > index_top;
@@ -725,7 +723,7 @@ struct Executor::Impl {
         linear(d.linear, tmp, projected, hidden, 2 * hidden, n);
         kernels::residual_norm(projected, nullptr, nullptr, l.mixer.norm, nullptr, tmp, n, stream);
         kernels::Attention a{};
-        a.fp8_kv   = false;
+        a.form     = KvForm::Bf16;
         a.round_kv = false;
         a.k        = projected;
         a.v      = a.k + n * 256;

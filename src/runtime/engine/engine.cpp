@@ -203,27 +203,40 @@ EngineOptions with_family_attention(EngineOptions options) {
     // Qwen3.5 Program's attention reads BF16.
     if (options.kv_cache == KvCacheStorage::Float16 && !own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Qwen4ForCausalLM, Gemma 4, Flint "
-            "and Inkling 2 artifacts");
+            "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Qwen4ForCausalLM, Gemma 4, Flint, "
+            "Inkling 2 and Mistral 5 Nano artifacts");
     }
     // Inkling 2's release trained with an MXFP8 KV cache, so without --kv-dtype the family stores
-    // MXFP8; no other family implements it. Flint and DeepSeek-V4.1 keep one cache of their own,
-    // which a caller's quantized default (ninfer-perplexity's int8) must not refuse.
+    // MXFP8; Mistral 5 Nano's E4M3 rows hold the same values. Flint and DeepSeek-V4.1 keep one
+    // cache of their own, which a caller's quantized default (ninfer-perplexity's int8) must not
+    // refuse.
     const bool inkling2 = runtime::is_inkling2_artifact(options.artifact_path);
     if (inkling2 && options.kv_cache_automatic) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
     // Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of two a 128, so its
-    // fp8 rows hold them without loss in about half of BF16's bytes.
+    // fp8 rows hold them without loss in about half of BF16's bytes: int8, mxfp8 and bf16p, which
+    // would hold them in more bytes or with a loss, store those rows, and f16 the BF16 rows, which
+    // the report then names. Its other formats are its own (mistral5_core.cpp).
     const bool mistral5 = runtime::is_mistral5_artifact(options.artifact_path);
-    if (options.kv_cache_automatic && mistral5) { options.kv_cache = KvCacheStorage::Fp8E4M3Row256; }
+    if (mistral5) {
+        switch (options.kv_cache_automatic ? KvCacheStorage::Fp8E4M3Row256 : options.kv_cache) {
+        case KvCacheStorage::Fp8E4M3Row256:
+        case KvCacheStorage::Int8Group64:
+        case KvCacheStorage::Mxfp8:
+        case KvCacheStorage::Bf16Packed: options.kv_cache = KvCacheStorage::Fp8E4M3Row256; break;
+        case KvCacheStorage::Float16: options.kv_cache = KvCacheStorage::BFloat16; break;
+        default: break;
+        }
+    }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
                                        runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
-    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2) {
-        throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling2ForCausalLM artifacts");
+    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2 && !mistral5) {
+        throw std::invalid_argument(
+            "--kv-dtype mxfp8 applies to Inkling2ForCausalLM and Mistral 5 Nano artifacts");
     }
     // Only Inkling 2 runs layers more than once a token.
     if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
