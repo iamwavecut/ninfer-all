@@ -74,13 +74,17 @@ downloaded earlier has one without tool calls and response formats: download the
 pass `--chat-template tools/chat_templates/mistral5.jinja`.
 
 ```bash
-ninfer "$model" --expert-residency host --vision --vision-residency resident \
+ninfer "$model" --expert-residency host --vision \
   --vision-max-merged 128 --messages examples/cli/messages/image_natural.json
 ninfer "$model" --expert-residency host --spec mtp --draft-tokens 2 \
   --prompt 'Write a Python function to sum a list.'
 ```
 
-The resident 30-layer image encoder adds 3.1 GiB of weights and image workspace. It uses
+The 30-layer image encoder holds 3.05 GiB of BF16 weights. With `--vision-residency resident` they
+stay on the GPU. With `overlay` (the default when the routed experts are in RAM or on disk) its
+blocks stay in pinned host memory and pass through two 104 MiB device slots, one block copied while
+the one before it computes; only the patch embedding, the merger and the projector (about 0.1 GiB)
+stay on the GPU, and the encoder's answers are the same. `cpu` is refused. It uses
 14-pixel patches, two-dimensional rotary positions and a learned 2 × 2 merger. One cell takes
 one token. Each row has an extra separator, with an image end token on the last row. The
 default upper bound is 3025 cells per image. The processor also applies the context limit.
