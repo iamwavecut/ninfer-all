@@ -6,6 +6,7 @@
 #include "cuda_availability.h"
 #include "ops/coded_bf16.h"
 #include "ops/common/device_tier.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 
@@ -447,6 +448,28 @@ void products(int n, int used, bool tabled = false) {
     mid.load();
     y.load();
     out.load();
+    if (tabled) {
+        // Expert parallelism: two devices' shares of the experts, each through a table of its own
+        // experts that its local IDs number, give the rows of the whole table bit for bit.
+        const int half = used / 2;
+        Array<int> local(pairs);
+        Array<B> held(pairs * latent), other(pairs * latent);
+        for (const auto [first, last] : {std::pair{0, half}, std::pair{half, used}}) {
+            Array<const void*> share(4 * (last - first));
+            for (int e = first; e < last; ++e) {
+                share[e - first]                     = table[e];
+                share[3 * (last - first) + e - first] = table[3 * experts + e];
+            }
+            share.upload();
+            ops::gguf::moe_local_experts(ids.p(), pairs, first, last, local.p(), nullptr);
+            k::expert_products(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
+                               first ? other.p() : held.p(), workspace.p, n, nullptr);
+        }
+        k::gather_rows(other.p(), held.p(), ids.p(), half, used, n, nullptr);
+        held.load();
+        expect(std::memcmp(held.host.data(), y.host.data(), held.host.size() * sizeof(B)) == 0,
+               "expert-parallel rows differ from one table's");
+    }
     const double mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
     auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input) {
         double z = 0;
@@ -1005,6 +1028,7 @@ int main() {
         products(1, selected);
         products(6, 14);
         products(190, 14);
+        products(6, 14, true);
         products(190, 14, true);
         products(2048, 40, true);
         if (const std::string why = fp8_rows_mismatch(); !why.empty()) {

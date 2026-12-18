@@ -43,7 +43,7 @@ __device__ __forceinline__ void codes_bf16(unsigned codes, int shift, unsigned& 
 // ahead; the pairs' inputs arrive with cp.async.
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(kWarps * 32, 2)
-    grouped_kernel(Weight base, const void* const* table, const int* __restrict__ bounds,
+    grouped_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                    const int* __restrict__ sorted, const int* __restrict__ active,
                    const int* __restrict__ active_count, const B* __restrict__ x,
                    B* __restrict__ y) {
@@ -58,7 +58,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int wm = warp & 1, wn = warp >> 1, row0 = blockIdx.x * kRows;
     const int own = tid >> 2, quarter = tid & 3;
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * experts + e])
+    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += (row0 + own) * kStride + 1 + 4 * quarter;
 
@@ -191,7 +191,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 // multiplying columns [8 l, 8 l + 8) of every 256. A row's codes are decoded once for its pairs.
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128)
-    grouped_simt_kernel(Weight base, const void* const* table, const int* __restrict__ bounds,
+    grouped_simt_kernel(Weight base, const void* const* table, int count, const int* __restrict__ bounds,
                         const int* __restrict__ sorted, const int* __restrict__ active,
                         const int* __restrict__ active_count, const B* __restrict__ x,
                         B* __restrict__ y) {
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(128)
     __shared__ __align__(16) B xs[kGroup][kPiece];
     const int e = active[blockIdx.y], begin = bounds[e], end = bounds[e + 1];
     const int tid = threadIdx.x, lane = tid & 31, row0 = blockIdx.x * 8 + 2 * (tid >> 5);
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * experts + e])
+    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += row0 * kStride + lane / 4 * kBlock;
     const int byte = 1 + 8 * (lane & 1), shift = lane & 2 ? 4 : 0;
@@ -276,7 +276,7 @@ __global__ void __launch_bounds__(128)
 // each sum one fused operation a column.
 template <int K, int N, bool Up>
 __global__ void __launch_bounds__(128)
-    narrow_kernel(Weight base, const void* const* table, const int* __restrict__ ids,
+    narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y) {
     constexpr int kSteps = K / kCols, kStride = kSteps * kBlock, kAhead = 8, kTile = 32;
     static_assert(kSteps % kAhead == 0 && N % kTile == 0);
@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(128)
     const int row = blockIdx.x * kTile + (tid >> 2), quarter = tid & 3;
     const auto* from =
         reinterpret_cast<const uint2*>(x + std::int64_t(Up ? pair / selected : pair) * K);
-    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * experts + e])
+    const auto* w = table ? static_cast<const unsigned char*>(table[(Up ? 0 : 3) * count + e])
                           : static_cast<const unsigned char*>(base) + std::int64_t(e) * N * kStride;
     w += row * kStride;
     for (int i = tid; i < K / 4; i += 128) {
@@ -341,6 +341,14 @@ __global__ void take_kernel(const uint4* from, uint4* to, const int* cached, con
     to[i]       = from[i];
 }
 
+// Block p: the row of pair p from another rank's products, where that rank holds its expert.
+__global__ void gather_kernel(const uint4* from, uint4* to, const int* ids, int first, int last) {
+    const int p = blockIdx.x, e = ids[p];
+    if (e < first || e >= last) { return; }
+    const int i = p * (latent / 8) + threadIdx.x;
+    to[i]       = from[i];
+}
+
 // Volta's FP32 products of the pairs' rows to BF16, squared ReLU first for the up products.
 template <bool Up>
 __global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t quads) {
@@ -372,7 +380,7 @@ std::size_t volta_bytes(int pairs) {
 // the blocks' values in FP16 (every E2M1 value times a scale from 2^-23 to 2^13 is exact there),
 // FP32 sums. The table's experts carry the zero tail the MXFP4 decoder reads past a row's last
 // block.
-void volta_experts(const void* const* table, const ops::gguf::MoeRouting& r, int slots,
+void volta_experts(const void* const* table, int count, const ops::gguf::MoeRouting& r, int slots,
                    const B* input, B* intermediate, B* products, std::byte* space, int pairs,
                    cudaStream_t stream) {
     const auto product = [&]<bool Up>(const void* const* experts, int rows, int k, const B* x,
@@ -395,7 +403,7 @@ void volta_experts(const void* const* table, const ops::gguf::MoeRouting& r, int
         CUDA_CHECK(cudaGetLastError());
     };
     product.template operator()<true>(table, width, latent, input, intermediate);
-    product.template operator()<false>(table + 3 * experts, latent, width, intermediate, products);
+    product.template operator()<false>(table + 3 * count, latent, width, intermediate, products);
 }
 
 } // namespace
@@ -407,12 +415,19 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
     CUDA_CHECK(cudaGetLastError());
 }
 
-void narrow_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
-                    B* intermediate, B* products, int n, cudaStream_t stream) {
+void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
+                 cudaStream_t stream) {
+    gather_kernel<<<n * selected, latent / 8, 0, stream>>>(
+        reinterpret_cast<const uint4*>(rows), reinterpret_cast<uint4*>(products), ids, first, last);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void narrow_experts(const Layer& l, const void* const* table, int count, const int* ids,
+                    const B* input, B* intermediate, B* products, int n, cudaStream_t stream) {
     narrow_kernel<latent, width, true>
-        <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, ids, input, intermediate);
+        <<<dim3(width / 32, n * selected), 128, 0, stream>>>(l.w1, table, count, ids, input, intermediate);
     narrow_kernel<width, latent, false><<<dim3(latent / 32, n * selected), 128, 0, stream>>>(
-        l.w2, table, ids, intermediate, products);
+        l.w2, table, count, ids, intermediate, products);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -422,29 +437,30 @@ std::size_t expert_workspace_bytes(int n) {
            (ops::current_device_volta() ? volta_bytes(pairs) : 0);
 }
 
-void grouped_experts(const Layer& l, const void* const* table, const int* ids, const B* input,
-                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream) {
+void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
+                     const B* input, B* intermediate, B* products, void* workspace, int n,
+                     cudaStream_t stream) {
     const int pairs = n * selected;
-    const auto r    = ops::gguf::moe_sort_routes(ids, pairs, experts, workspace, stream);
-    const int slots = std::min(pairs, experts);
+    const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
+    const int slots = std::min(pairs, count);
     if (table && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));
-        volta_experts(table, r, slots, input, intermediate, products, space, pairs, stream);
+        volta_experts(table, count, r, slots, input, intermediate, products, space, pairs, stream);
         return;
     }
     const auto tier = ops::current_device_tier();
     if (tier == ops::DeviceTier::Ampere || tier == ops::DeviceTier::Blackwell) {
         grouped_kernel<latent, width, true><<<dim3(width / kRows, slots), kWarps * 32, 0, stream>>>(
-            l.w1, table, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
+            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
         grouped_kernel<width, latent, false>
             <<<dim3(latent / kRows, slots), kWarps * 32, 0, stream>>>(
-                l.w2, table, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
+                l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
     } else {
         grouped_simt_kernel<latent, width, true><<<dim3(width / 8, slots), 128, 0, stream>>>(
-            l.w1, table, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
+            l.w1, table, count, r.bounds, r.sorted, r.active, r.active_count, input, intermediate);
         grouped_simt_kernel<width, latent, false><<<dim3(latent / 8, slots), 128, 0, stream>>>(
-            l.w2, table, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
+            l.w2, table, count, r.bounds, r.sorted, r.active, r.active_count, intermediate, products);
     }
     CUDA_CHECK(cudaGetLastError());
 }

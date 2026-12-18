@@ -21,6 +21,12 @@ struct Options {
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
     ExpertDiskReads disk{};
+    // Expert parallelism over every device of the context (--tensor-parallel, host or disk
+    // experts): each device serves a contiguous share of every layer's routed experts from a
+    // delivery and cache of its own, the shares in proportion to `expert_split` or, when it is
+    // empty, to each device's room and bus speed.
+    bool expert_parallel{};
+    std::vector<double> expert_split;
 };
 
 struct Memory {
@@ -51,6 +57,8 @@ public:
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description
+    // Each device's experts [first, last) under expert parallelism; empty otherwise.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> expert_ranges() const;
 
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
