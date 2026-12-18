@@ -295,32 +295,43 @@ __global__ void norm_kernel(const B* x, Weight w, Weight bias, B* y, int dim) {
     }
 }
 
-// One shared power of two per 128 elements. Round to E4M3, then keep
-// the exactly representable result in the BF16 cache on every GPU tier.
-__device__ float round_fp8(float x) {
+// One shared power of two `s` per 128 elements. Round to E4M3 times s: exactly an E4M3 code times
+// s, and a BF16 value.
+__device__ float round_fp8(float x, float& s) {
     unsigned bits = __float_as_uint(reduce<true>(fabsf(x)) / 448.f);
-    float s       = __uint_as_float((bits + 0x7fffffU) & 0x7f800000U);
+    s             = __uint_as_float((bits + 0x7fffffU) & 0x7f800000U);
     if (!s) { return 0.f; }
     float z    = fminf(448.f, fabsf(x) / s);
     float step = fmaxf(0x1p-9f, __uint_as_float(__float_as_uint(z) & 0x7f800000U) * .125f);
     return copysignf(nearbyintf(z / step) * step * s, x);
 }
 
-__global__ void store_kernel(Attention a, B* cache, const int* position, int shift) {
+__global__ void store_kernel(Attention a, void* cache, const int* position, int shift) {
     int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
     if (*position + t + shift < 0) { return; }
+    float s;
     if (part >= 5) {
         int q      = t * 512 + (part - 5) * 128 + i;
-        a.idx_q[q] = __float2bfloat16_rn(round_fp8(get(a.idx_q, q)));
+        a.idx_q[q] = __float2bfloat16_rn(round_fp8(get(a.idx_q, q), s));
         return;
     }
     float x = part < 4 ? get(part < 2 ? a.k : a.v, t * 256 + (part % 2) * 128 + i)
                        : (a.idx_k ? get(a.idx_k, t * 128 + i) : 0.f);
-    cache[(*position + t + shift) * cache_width + part * 128 + i] =
-        __float2bfloat16_rn(part == 4 || a.fp8_kv ? round_fp8(x) : x);
+    const std::int64_t at = *position + t + shift;
+    if (!a.fp8_kv) {
+        static_cast<B*>(cache)[at * cache_width + part * 128 + i] =
+            __float2bfloat16_rn(part == 4 || a.round_kv ? round_fp8(x, s) : x);
+        return;
+    }
+    const float r = round_fp8(x, s);
+    auto* row     = static_cast<unsigned char*>(cache) + at * fp8_row;
+    row[part * 128 + i] = s ? __nv_cvt_float_to_fp8(r / s, __NV_SATFINITE, __NV_E4M3) : 0;
+    if (!i) { row[640 + part] = static_cast<unsigned char>(__float_as_uint(s) >> 23); }
+    if (!part && i < fp8_row - 645) { row[645 + i] = 0; }
 }
 
-__global__ void attention_kernel(Attention a, const B* cache, const int* position) {
+template <bool Fp8>
+__global__ void attention_kernel(Attention a, const void* cache, const int* position) {
     __shared__ float score[index_top];
     int row = blockIdx.x, t = row / 16, tid = threadIdx.x;
     int end = *position + t + 1, count = min(end, index_top);
@@ -330,9 +341,9 @@ __global__ void attention_kernel(Attention a, const B* cache, const int* positio
     for (int j = 0; j < 8; ++j) { q[j] = get(a.q, row * 256 + j * 32 + lane); }
     float high = -FLT_MAX;
     for (int p = tid / 32; p < count; p += 8) {
-        const B* k = cache + (end > index_top ? top[p] : p) * cache_width;
-        float dot  = 0;
-        for (int j = 0; j < 8; ++j) { dot += q[j] * get(k, j * 32 + lane); }
+        const int at = end > index_top ? top[p] : p;
+        float dot    = 0;
+        for (int j = 0; j < 8; ++j) { dot += q[j] * cached<Fp8>(cache, at, j * 32 + lane); }
         float z = warp_sum(dot) * (1.f / 16.f);
         if (!lane) { score[p] = z; }
         high = fmaxf(high, z);
@@ -348,7 +359,7 @@ __global__ void attention_kernel(Attention a, const B* cache, const int* positio
     float out = 0;
     for (int p = 0; p < count; ++p) {
         int pos = end > index_top ? top[p] : p;
-        out += score[p] * get(cache, pos * cache_width + 256 + tid);
+        out += score[p] * cached<Fp8>(cache, pos, 256 + tid);
     }
     a.out[row * 256 + tid] = __float2bfloat16_rn(out / sum);
 }
@@ -406,7 +417,7 @@ void draft_input(const int* ids, Weight embedding, const B* prior, const B* curr
     CUDA_CHECK(cudaGetLastError());
 }
 
-void draft_cache(Attention a, B* cache, const int* position, int n, cudaStream_t stream) {
+void draft_cache(Attention a, void* cache, const int* position, int n, cudaStream_t stream) {
     store_kernel<<<dim3(n, 5), 128, 0, stream>>>(a, cache, position, -1);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -564,12 +575,16 @@ void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
-void attend(Attention a, B* cache, const int* position, int limit, int rows, float* parts, int n,
+void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
     store_kernel<<<dim3(n, a.idx_q ? 9 : 5), 128, 0, stream>>>(a, cache, position, 0);
     if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles(a, cache, position, parts, n, stream)) {
-        attention_kernel<<<n * 16, 256, 0, stream>>>(a, cache, position);
+        if (a.fp8_kv) {
+            attention_kernel<true><<<n * 16, 256, 0, stream>>>(a, cache, position);
+        } else {
+            attention_kernel<false><<<n * 16, 256, 0, stream>>>(a, cache, position);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

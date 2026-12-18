@@ -132,8 +132,8 @@ page cache already held the file; a file that has to come from the drive reads a
 speed. Cards before Ampere have no BF16 tensor cores. The V100 multiplies a prompt's dense
 matrices and routed experts on its FP16 tensor cores with FP32 sums; the Quadro RTX 6000 multiplies
 the dense matrices there and the routed experts in FP32; the P40 multiplies them in FP32. The
-million-token context takes 10.1 GiB of GPU memory,
-11.4 GiB with MTP. A longer answer decodes faster with RAM experts, because the GPU cache follows
+million-token context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
+`--kv-dtype bf16`). A longer answer decodes faster with RAM experts, because the GPU cache follows
 its routes: 256 tokens after the 64,000-token prompt on the RTX 5090 run at 107.7 tok/s, and at
 141.3 tok/s with two drafts.
 
@@ -171,7 +171,15 @@ sublayers. A gated delta product with three Householder updates per head retains
 matrix and three samples of each causal convolution. A NoPE attention layer has 16 query
 heads and one shared key/value head. It reads all keys through position 2048, then uses
 a four-head indexer to select 2048 causal keys. The KV cache and index use E4M3 rounding
-in groups of 128, with the rounded values held in BF16. The selection skips every 32 keys whose
+in groups of 128. The eight attention layers store the E4M3 codes of a position's keys, values and
+index keys with one power of two a 128, 656 bytes: the rounded values without loss, in about half
+the bytes of BF16. The attention widens them to BF16 as it loads them. The MTP block's cache holds
+BF16 values. These rows are `--kv-dtype fp8`, the default; `bf16` stores the same values in BF16
+rows of 1,280 bytes, and the two give the same answers. With RAM experts on the RTX 4090 and a
+context of 1,048,576 positions, the smaller rows leave the expert cache 6.26 GiB against 1.66: the
+64,000-token prompt runs at 5,760 tok/s against 4,390 and decodes at 73.0 tok/s against 69.7. With
+the experts on the PRO 6000's GPU, `bf16` decodes 0.4–0.7% faster (193.3 against 192.0 tok/s at
+4,096 tokens, 185.0 against 184.2 at 64,000). The selection skips every 32 keys whose
 largest score is below its bound. The checkpoint specifies up to
 1,048,576 positions. Each sequence reserves its configured capacity at startup.
 

@@ -59,7 +59,6 @@ struct Sequence {
     bool timed             = false;
 };
 
-constexpr std::size_t cache_stride = kernels::cache_width * sizeof(B);
 constexpr std::size_t state_stride =
     kernels::state_values * sizeof(float) + kernels::history * sizeof(B);
 
@@ -147,6 +146,24 @@ struct Executor::Impl {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
     }
 
+    // The target layers keep their caches in E4M3 rows (--kv-dtype fp8) or BF16 ones (bf16); the MTP
+    // layer, whose keys and values are not rounded, in BF16 rows after them.
+    bool fp8_cache(int state) const {
+        return options.fp8_cache && (!model.mtp || state != model.mtp->layer.state);
+    }
+    std::size_t row_bytes(int state) const {
+        return fp8_cache(state) ? kernels::fp8_row : kernels::bf16_row;
+    }
+    // The bytes of a position in the caches of the layers before `state`, of all of them by default.
+    std::size_t position_bytes(int state = -1) const {
+        std::size_t bytes = 0;
+        for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
+        return bytes;
+    }
+    void* layer_cache(const Sequence& s, int state) const {
+        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * options.max_context;
+    }
+
     B* last_hidden(Sequence& s) const {
         return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.p) +
                                     model.recurrent * state_stride);
@@ -163,7 +180,7 @@ struct Executor::Impl {
         }
         for (auto& s : sequences) {
             s.recurrence = DeviceBuffer(recurrent_bytes());
-            s.kv         = DeviceBuffer(cache_stride * options.max_context * m.attention);
+            s.kv         = DeviceBuffer(position_bytes() * options.max_context);
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
             if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
             memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes;
@@ -579,7 +596,8 @@ struct Executor::Impl {
             return;
         }
         kernels::Attention a{};
-        a.fp8_kv           = !model.mtp || &l != &model.mtp->layer;
+        a.fp8_kv           = fp8_cache(l.state);
+        a.round_kv         = !model.mtp || &l != &model.mtp->layer;
         const bool indexed = options.max_context > index_top,
                    selects = indexed && limit > index_top;
         a.q                = project(l.q, 4096);
@@ -610,9 +628,8 @@ struct Executor::Impl {
             rows.q += row * 4096, rows.k += row * 256, rows.v += row * 256, rows.out += row * 4096;
             if (indexed) { rows.idx_k += row * 128; }
             if (selects) { rows.idx_weight += row * 4, rows.idx_q += row * 512; }
-            auto* kv = static_cast<B*>(part.sequence->kv.p) +
-                       std::size_t(l.state) * options.max_context * kernels::cache_width;
-            kernels::attend(rows, kv, at, limit, index_rows, results, m, stream);
+            kernels::attend(rows, layer_cache(*part.sequence, l.state), at, limit, index_rows,
+                            results, m, stream);
         });
         linear(l.out, a.out, y, hidden, 4096, n);
     }
@@ -708,8 +725,9 @@ struct Executor::Impl {
         linear(d.linear, tmp, projected, hidden, 2 * hidden, n);
         kernels::residual_norm(projected, nullptr, nullptr, l.mixer.norm, nullptr, tmp, n, stream);
         kernels::Attention a{};
-        a.fp8_kv = false;
-        a.k      = projected;
+        a.fp8_kv   = false;
+        a.round_kv = false;
+        a.k        = projected;
         a.v      = a.k + n * 256;
         linear(l.k, tmp, a.k, 256, hidden, n);
         linear(l.v, tmp, a.v, 256, hidden, n);
@@ -718,9 +736,7 @@ struct Executor::Impl {
             linear(l.idx_k, tmp, a.idx_k, 128, hidden, n);
             kernels::norm(a.idx_k, l.idx_k_norm, l.idx_k_bias, a.idx_k, 128, n, stream);
         }
-        auto* kv = static_cast<B*>(seq.kv.p) +
-                   std::size_t(l.state) * options.max_context * kernels::cache_width;
-        kernels::draft_cache(a, kv, at, n, stream);
+        kernels::draft_cache(a, layer_cache(seq, l.state), at, n, stream);
     }
 
     // Draft step j of `seq`, whose position is in cell j; `limit` is the context after it.
@@ -1030,8 +1046,7 @@ struct Executor::Impl {
         };
         transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
         for (int i = 0; i < model.attention; ++i) {
-            transfer(static_cast<std::byte*>(seq.kv.p) + i * cache_stride * options.max_context,
-                     at * cache_stride);
+            transfer(layer_cache(seq, i), at * row_bytes(i));
         }
     }
 };
@@ -1231,7 +1246,7 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t at) const {
-    return impl_->recurrent_bytes() + impl_->model.attention * cache_stride * at;
+    return impl_->recurrent_bytes() + impl_->position_bytes() * at;
 }
 
 Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,

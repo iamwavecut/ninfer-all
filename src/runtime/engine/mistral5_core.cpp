@@ -51,8 +51,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         options.rope_yarn_factor > 1 || options.rope_scaling_factor > 1) {
         throw std::invalid_argument("Mistral 5 Nano uses NoPE with 1 to 1048576 positions");
     }
-    if (options.kv_cache != KvCacheStorage::BFloat16) {
-        throw std::invalid_argument("Mistral 5 Nano requires --kv-dtype bf16");
+    if (options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+        options.kv_cache != KvCacheStorage::BFloat16) {
+        throw std::invalid_argument(
+            "Mistral 5 Nano stores its cache under --kv-dtype fp8, the default, or bf16");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache || hybrid.route_bias ||
@@ -118,6 +120,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     Options run;
     run.max_context   = options.max_context;
+    run.fp8_cache     = options.kv_cache == KvCacheStorage::Fp8E4M3Row256;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
     run.mtp_tokens    = spec.draft_tokens;

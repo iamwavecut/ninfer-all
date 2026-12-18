@@ -483,14 +483,67 @@ void products(int n, int used, bool tabled = false) {
     }
 }
 
-void attention(int base, int n) {
+// The power of two at or above a 128's largest magnitude over 448, in FP32; 0 for zeros.
+float fp8_power(const float* x) {
+    float most = 0;
+    for (int i = 0; i < 128; ++i) { most = std::max(most, std::abs(x[i])); }
+    const float q = most / 448.f;
+    std::uint32_t bits;
+    std::memcpy(&bits, &q, 4);
+    bits = (bits + 0x7fffffU) & 0x7f800000U;
+    float s;
+    std::memcpy(&s, &bits, 4);
+    return s;
+}
+
+// Each 128 rounded to E4M3 times its power of two, as BF16 values.
+void round_fp8(float* x, int count) {
+    for (int j = 0; j < count; j += 128) {
+        const double s = fp8_power(x + j);
+        for (int i = 0; i < 128; ++i) {
+            if (!s) {
+                x[j + i] = 0.f;
+                continue;
+            }
+            const double z    = std::min(448., std::abs(double(x[j + i])) / s);
+            const double step = std::exp2(std::max(-9., std::floor(std::log2(z)) - 3));
+            x[j + i] = float(B(float(std::copysign(std::nearbyint(z / step) * step * s, x[j + i]))));
+        }
+    }
+}
+
+// The E4M3 code of z, which E4M3 represents exactly.
+unsigned char e4m3(double z) {
+    const unsigned char sign = std::signbit(z) ? 0x80 : 0;
+    z                        = std::abs(z);
+    if (z < 0x1p-6) { return sign | static_cast<unsigned char>(z * 512); }
+    const int e = int(std::floor(std::log2(z)));
+    return sign | static_cast<unsigned char>((e + 7) << 3 | int((z / std::exp2(e) - 1) * 8));
+}
+
+// A target layer's cache row (kernels.h fp8_row) of 640 rounded values.
+void fp8_row(const float* x, unsigned char* row) {
+    std::fill_n(row, k::fp8_row, 0);
+    for (int part = 0; part < 5; ++part) {
+        const float s = fp8_power(x + 128 * part);
+        std::uint32_t bits;
+        std::memcpy(&bits, &s, 4);
+        row[640 + part] = static_cast<unsigned char>(bits >> 23);
+        for (int i = 0; s && i < 128; ++i) { row[128 * part + i] = e4m3(x[128 * part + i] / s); }
+    }
+}
+
+// `fp8`: a target layer's E4M3 rows, else BF16 rows: a target layer's under --kv-dtype bf16
+// (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
+void attention(int base, int n, bool fp8, bool round_kv) {
     constexpr int C = k::cache_width;
-    const int end = base + n, rows = n < 16 ? n : 32;
+    const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
     Array<int> pos(1), top(n * index_top);
     Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
     Array<float> parts(std::size_t(n) * k::attention_parts);
-    Array<B> cache(end * C), q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128),
-        iw(n * 4), y(n * 4096);
+    Array<unsigned char> cache(std::size_t(end) * row);
+    Array<B> q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128), iw(n * 4),
+        y(n * 4096);
     pos[0] = base;
     pos.upload();
     q.random(.25f);
@@ -499,34 +552,63 @@ void attention(int base, int n) {
     iq.random();
     ik.random();
     iw.random();
-    cache.random();
+    // A zero 128, magnitudes below E4M3's normal range, and one that rounds to zero.
+    for (int i = 128; i < 256; ++i) { keys[i] = B(0.f); }
+    v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
+    keys.upload();
+    v.upload();
     for (int i = 0; i < 4; ++i) { iw[4 + i] = B(0.f); }
     iw.upload();
+    // The values each position holds: earlier positions random, rounded as their layer stores them.
+    std::vector<float> cached(std::size_t(end) * C);
+    for (int p = 0; p < base; ++p) {
+        float* x = &cached[std::size_t(p) * C];
+        for (int i = 0; i < C; ++i) {
+            x[i] = float(B(std::uniform_real_distribution<float>(-1.f, 1.f)(rng)));
+        }
+        if (p % 97 == 5) { std::fill_n(x + 512, 128, 0.f); }
+        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
+        if (fp8) {
+            fp8_row(x, &cache[std::size_t(p) * row]);
+        } else {
+            for (int i = 0; i < C; ++i) {
+                const B b(x[i]);
+                std::memcpy(&cache[std::size_t(p) * row + 2 * i], &b, 2);
+            }
+        }
+    }
+    cache.upload();
     k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
+    a.fp8_kv   = fp8;
+    a.round_kv = round_kv;
     k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
     top.load();
     y.load();
-    auto fp8 = [](Array<B>& x) {
-        for (std::size_t j = 0; j < x.host.size(); j += 128) {
-            double max = 0;
-            for (int i = 0; i < 128; ++i) { max = std::max(max, std::abs(double(x.host[j + i]))); }
-            double s = std::exp2(std::ceil(std::log2(max / 448.)));
-            for (int i = 0; i < 128; ++i) {
-                double z      = double(x.host[j + i]) / s;
-                double step   = std::exp2(std::max(-9., std::floor(std::log2(std::abs(z))) - 3));
-                x.host[j + i] = B(float(std::nearbyint(z / step) * step * s));
+    cache.load();
+    std::vector<float> query(iq.host.begin(), iq.host.end());
+    round_fp8(query.data(), int(query.size()));
+    for (int t = 0; t < n; ++t) {
+        float* x = &cached[std::size_t(base + t) * C];
+        for (int i = 0; i < 256; ++i) { x[i] = float(keys[t * 256 + i]); }
+        for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[t * 256 + i]); }
+        for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[t * 128 + i]); }
+        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
+        std::vector<unsigned char> expected(row);
+        if (fp8) {
+            fp8_row(x, expected.data());
+        } else {
+            for (int i = 0; i < C; ++i) {
+                const B b(x[i]);
+                std::memcpy(&expected[2 * i], &b, 2);
             }
         }
-    };
-    fp8(keys);
-    fp8(v);
-    fp8(iq);
-    fp8(ik);
+        expect(std::equal(expected.begin(), expected.end(),
+                          &cache[std::size_t(base + t) * row]),
+               std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") + " cache row of token " +
+                   std::to_string(t));
+    }
     for (int t = 0; t < n; ++t) {
         int p = base + t;
-        std::copy_n(&keys[t * 256], 256, &cache[p * C]);
-        std::copy_n(&v[t * 256], 256, &cache[p * C + 256]);
-        std::copy_n(&ik[t * 128], 128, &cache[p * C + 512]);
         std::vector<int> order(p + 1);
         std::iota(order.begin(), order.end(), 0);
         if (p >= index_top) {
@@ -535,7 +617,8 @@ void attention(int base, int n) {
                 for (int h = 0; h < 4; ++h) {
                     double dot = 0;
                     for (int j = 0; j < 128; ++j) {
-                        dot += double(iq[(t * 4 + h) * 128 + j]) * double(cache[i * C + 512 + j]);
+                        dot += double(query[(t * 4 + h) * 128 + j]) *
+                               double(cached[std::size_t(i) * C + 512 + j]);
                     }
                     score[i] += std::max(0., dot) * float(iw[t * 4 + h]);
                 }
@@ -565,11 +648,14 @@ void attention(int base, int n) {
             for (int i : order) {
                 double dot = 0;
                 for (int j = 0; j < 256; ++j) {
-                    dot += double(q[(16 * t + h) * 256 + j]) * double(cache[i * C + j]);
+                    dot += double(q[(16 * t + h) * 256 + j]) *
+                           double(cached[std::size_t(i) * C + j]);
                 }
                 double weight = std::exp(dot / 16);
                 sum += weight;
-                for (int j = 0; j < 256; ++j) { z[j] += weight * double(cache[i * C + 256 + j]); }
+                for (int j = 0; j < 256; ++j) {
+                    z[j] += weight * double(cached[std::size_t(i) * C + 256 + j]);
+                }
             }
             for (int j = 0; j < 256; ++j) {
                 close(y[(16 * t + h) * 256 + j], z[j] / sum, 2e-6, "MQA", .004);
@@ -680,6 +766,8 @@ void pixtral() {
 
 } // namespace
 
+std::string fp8_rows_mismatch(); // test_fp8_rows.cu
+
 int main() {
     int devices = 0;
     auto err    = cudaGetDeviceCount(&devices);
@@ -711,10 +799,16 @@ int main() {
         products(190, 14);
         products(190, 14, true);
         products(2048, 40, true);
-        attention(index_top - 1, 5);
-        attention(index_top - 20, 41);
-        attention(6000, 17);
-        attention(21003, 34);
+        if (const std::string why = fp8_rows_mismatch(); !why.empty()) {
+            throw std::runtime_error(why);
+        }
+        const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
+        for (const auto [fp8, round_kv] : rows) {
+            attention(index_top - 1, 5, fp8, round_kv);
+            attention(index_top - 20, 41, fp8, round_kv);
+            attention(6000, 17, fp8, round_kv);
+            attention(21003, 34, fp8, round_kv);
+        }
         draft();
         pixtral();
         std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";

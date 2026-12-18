@@ -6,6 +6,9 @@
 #include "models/mistral5/kernels.h"
 #include "ops/common/pre_sm80.cuh"
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
 #include <cfloat>
 
 namespace ninfer::models::mistral5::kernels {
@@ -23,6 +26,74 @@ __device__ __forceinline__ float2 pair_of(unsigned bits) {
 __device__ __forceinline__ unsigned pack(float a, float b) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const unsigned*>(&v);
+}
+
+// A cache code (fp8_row) times its 128's power of two, as the BF16 cache held it.
+__device__ __forceinline__ float fp8_scale(unsigned exponent) { return __uint_as_float(exponent << 23); }
+
+__device__ __forceinline__ float2 fp8_pair(unsigned codes) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(codes), __NV_E4M3);
+    return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+
+__device__ __forceinline__ float fp8_value(const unsigned char* row, int i) {
+    const __half_raw h = __nv_cvt_fp8_to_halfraw(row[i], __NV_E4M3);
+    const float v      = __half2float(*reinterpret_cast<const __half*>(&h)) * fp8_scale(row[640 + i / 128]);
+    return __bfloat162float(__float2bfloat16_rn(v));
+}
+
+// Value d of position p's cache row: keys from 0, values from 256, index keys from 512.
+template <bool Fp8>
+__device__ __forceinline__ float cached(const void* cache, int p, int d) {
+    if constexpr (Fp8) {
+        return fp8_value(static_cast<const unsigned char*>(cache) + std::int64_t(p) * fp8_row, d);
+    } else {
+        return __bfloat162float(static_cast<const B*>(cache)[std::int64_t(p) * cache_width + d]);
+    }
+}
+
+struct Widened {
+    uint4 lo, hi;
+};
+
+// widen16's 128s of another power of two, out of line: the FP32 products, as the BF16 cache
+// rounded them.
+static __device__ __noinline__ Widened widen16_rare(uint4 codes, unsigned e) {
+    const unsigned w[4] = {codes.x, codes.y, codes.z, codes.w};
+    const float s       = fp8_scale(e);
+    unsigned out[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float2 f = fp8_pair(w[j / 2] >> (16 * (j % 2)) & 0xffffU);
+        out[j]         = pack(f.x * s, f.y * s);
+    }
+    return {make_uint4(out[0], out[1], out[2], out[3]), make_uint4(out[4], out[5], out[6], out[7])};
+}
+
+// Sixteen codes of one 128 times its power of two, whose exponent byte is `e` (fp8_row), as BF16
+// pairs: lo the first eight values. A code's sign and seven other bits moved into a BF16 make its
+// value times 2^-120 (E4M3's subnormals BF16 ones), and one BF16 product by 2^(e - 7) makes that the
+// code times 2^(e - 127) without rounding while the product is a normal BF16 (10 <= e <= 134). A
+// 128 of another power of two takes widen16_rare.
+__device__ __forceinline__ void widen16(uint4 codes, unsigned e, uint4& lo, uint4& hi) {
+    if (e - 10U > 124U) {
+        const Widened r = widen16_rare(codes, e);
+        lo = r.lo, hi = r.hi;
+        return;
+    }
+    const unsigned w[4] = {codes.x, codes.y, codes.z, codes.w};
+    const unsigned f = (e + 120U) << 7, pair = f | f << 16;
+    const __nv_bfloat162 factor = *reinterpret_cast<const __nv_bfloat162*>(&pair);
+    unsigned out[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned l    = __byte_perm(w[j / 2], 0U, j % 2 ? 0x3424U : 0x1404U); // codes << 8
+        const unsigned bits = (l & 0x80008000U) | (l >> 4 & 0x07f007f0U);
+        const __nv_bfloat162 v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&bits), factor);
+        out[j] = *reinterpret_cast<const unsigned*>(&v);
+    }
+    lo = make_uint4(out[0], out[1], out[2], out[3]);
+    hi = make_uint4(out[4], out[5], out[6], out[7]);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {

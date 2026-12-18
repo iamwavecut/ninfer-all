@@ -213,8 +213,11 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (inkling2 && options.kv_cache_automatic) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
-    if (options.kv_cache_automatic && (runtime::is_mistral5_artifact(options.artifact_path) ||
-                                       runtime::is_flint_artifact(options.artifact_path) ||
+    // Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of two a 128, so its
+    // fp8 rows hold them without loss in about half of BF16's bytes.
+    const bool mistral5 = runtime::is_mistral5_artifact(options.artifact_path);
+    if (options.kv_cache_automatic && mistral5) { options.kv_cache = KvCacheStorage::Fp8E4M3Row256; }
+    if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
                                        runtime::is_deepseek_v41_artifact(options.artifact_path) ||
                                        runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
