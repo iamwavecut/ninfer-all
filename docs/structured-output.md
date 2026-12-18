@@ -285,6 +285,7 @@ stops it, and it continues with another token. How each family goes back:
 | Flint | The rings keep 768 positions for a window of 513; full-attention rows are kept by position. No state is copied. | 255 positions less a round's drafts. |
 | DeepSeek-V4.1 | The window rings and compressor tails are copied when the hold begins and restored; compressed rows are kept by position. | Any distance. With `--structured-output` and the context cache off, the copies take two more copies of each sequence's window rings (5.3 MiB each), as the context cache's checkpoints do. A hold that begins inside a speculative round is copied as the round commits, with no extra pass. |
 | Inkling 2 | The rings and the convolution and recurrent-head histories keep the last 32 positions. No state is copied. | 29 positions less a round's drafts. |
+| Mistral 5 Nano | The recurrent state is copied when the hold begins, into a buffer of its size that `--structured-output` allocates for each sequence, and restored; attention rows are kept by position. | Any distance. The buffer takes a sequence's recurrent state (27 MiB). A hold that begins inside a speculative round is copied from the round's per-token states as it commits; where the round keeps only the state before it (drafts × sequences × that state above 1 GiB), the commit runs the kept tokens again in two parts. |
 
 The kept logits take one BF16 row of the vocabulary a sequence (0.5 MiB for Gemma 4). Bans hold at
 every speculative position: each column of a verification round masks after the drafts before it,

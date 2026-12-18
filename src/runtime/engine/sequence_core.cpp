@@ -2011,6 +2011,11 @@ struct SequenceCore<Instance>::Impl {
             bytes, cudaMemcpyDeviceToDevice, instance.executor->head_stream()));
         r.words_fed     = slots[r.slot].fed.size() + (committed ? 0 : 1) + index;
         r.words_purpose = draws.purpose;
+        // An executor that keeps no rings keeps the state where the hold begins (or will, when
+        // the round commits).
+        if constexpr (requires { instance.executor->hold(r.slot, 0u); }) {
+            instance.executor->hold(r.slot, static_cast<std::uint32_t>(*r.words_fed));
+        }
     }
 
     // Banned words: takes the request back to the state before generated token `words_rewind`,

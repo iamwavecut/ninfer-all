@@ -72,6 +72,10 @@ struct Sequence {
     // The recurrent state after each token of the last verification but its final one, or before
     // it.
     DeviceBuffer trail;
+    // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
+    // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
+    DeviceBuffer held;
+    std::optional<std::uint32_t> held_at, hold_wanted;
     std::vector<qwen3_5::VisionItem> items;
     std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
     std::size_t next_image = 0;
@@ -270,8 +274,10 @@ struct Core {
             }
             s.checkpoint = DeviceBuffer(s.recurrence.bytes);
             if (trail_rows) { s.trail = DeviceBuffer(trail_rows * s.recurrence.bytes); }
-            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes;
-            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes +
+            if (options.holds) { s.held = DeviceBuffer(s.recurrence.bytes); }
+            memory.kv_bytes += s.recurrence.bytes + s.kv.bytes + s.checkpoint.bytes + s.trail.bytes +
+                               s.held.bytes;
+            kv_fixed += s.recurrence.bytes + s.checkpoint.bytes + s.trail.bytes + s.held.bytes +
                         (growing ? 0 : s.kv.bytes);
         }
         memory.kv_grows = growing;
@@ -1540,6 +1546,12 @@ struct Core {
 
     void copy(const DeviceBuffer& src, DeviceBuffer& dst) { copy(src, dst, src.bytes); }
 
+    // Banned words: the sequence's state now is where its hold began.
+    void keep(Sequence& s) {
+        copy(s.recurrence, s.held);
+        s.held_at = s.position;
+    }
+
     void copy(const DeviceBuffer& src, DeviceBuffer& dst, std::size_t bytes, std::size_t from = 0) {
         CUDA_CHECK(cudaMemcpyAsync(dst.p, static_cast<const std::byte*>(src.p) + from, bytes,
                                    cudaMemcpyDeviceToDevice, stream));
@@ -1770,6 +1782,8 @@ void Executor::reset(std::uint32_t slot) {
         s.payloads.clear();
         s.next_image = 0;
         p.image_floors.lower(slot, 0);
+        s.held_at.reset();
+        s.hold_wanted.reset();
         CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, p.stream));
     });
 }
@@ -1868,24 +1882,83 @@ void Executor::verify(Indices slots, Tokens input, Indices widths) {
 void Executor::commit(Indices slots, Indices kept) {
     (*impl_)([&](auto& p) {
         for (std::size_t i = 0; i < slots.size(); ++i) {
-            auto& s = p.sequences.at(slots[i]);
-            if (kept[i] < s.proposed.size()) {
-                if (p.replays) {
-                    s.position -= std::uint32_t(s.proposed.size());
-                    p.copy(s.trail, s.recurrence, s.recurrence.bytes);
-                    if (kept[i]) { p.step(slots[i], Tokens(s.proposed).first(kept[i]), 0); }
-                } else if (kept[i]) {
-                    s.position -= std::uint32_t(s.proposed.size()) - kept[i];
+            auto& s                  = p.sequences.at(slots[i]);
+            const auto width         = std::uint32_t(s.proposed.size());
+            const std::uint32_t base = s.position - width, end = base + kept[i];
+            // A banned word's hold that begins inside the kept tokens: the state after its first
+            // `*at - base` of them.
+            const auto at       = std::exchange(s.hold_wanted, std::nullopt);
+            const bool inside   = at && *at > base && *at <= end;
+            const bool midround = inside && *at < end;
+            if (p.replays && (kept[i] < width || midround)) {
+                // The trail keeps the state before the round: the kept tokens run again, in two
+                // parts around a hold among them.
+                s.position = base;
+                p.copy(s.trail, s.recurrence, s.recurrence.bytes);
+                std::uint32_t done = 0;
+                if (midround) {
+                    done = *at - base;
+                    p.step(slots[i], Tokens(s.proposed).first(done), 0);
+                    p.keep(s);
+                }
+                if (kept[i] > done) {
+                    p.step(slots[i], Tokens(s.proposed).subspan(done, kept[i] - done), 0);
+                }
+            } else {
+                if (midround) {
+                    p.copy(s.trail, s.held, s.held.bytes, (*at - base - 1) * s.recurrence.bytes);
+                    s.held_at = *at;
+                }
+                if (kept[i] < width) {
+                    if (!kept[i]) { throw std::logic_error("A Mistral 5 round keeps its first token"); }
+                    s.position = end;
                     p.copy(s.trail, s.recurrence, s.recurrence.bytes,
                            (kept[i] - 1) * s.recurrence.bytes);
-                } else {
-                    throw std::logic_error("A Mistral 5 round keeps its first token");
                 }
             }
+            if (inside && !midround) { p.keep(s); }
             s.proposed.clear();
         }
     });
 }
+
+void Executor::hold(std::uint32_t slot, std::uint32_t at) {
+    (*impl_)([&](auto& p) {
+        auto& s = p.sequences.at(slot);
+        s.held_at.reset();
+        s.hold_wanted.reset();
+        if (!s.held.p) { return; }
+        if (s.proposed.empty()) {
+            if (at == s.position) { p.keep(s); }
+        } else if (at > s.position - s.proposed.size() && at <= s.position) {
+            s.hold_wanted = at;
+        }
+    });
+}
+
+bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
+    if (n == 0) { return true; }
+    return (*impl_)([&](auto& p) {
+        auto& s = p.sequences.at(slot);
+        if (!s.held_at || n > s.position || s.position - n != *s.held_at) { return false; }
+        p.copy(s.held, s.recurrence);
+        s.position = *s.held_at;
+        s.proposed.clear();
+        return true;
+    });
+}
+
+std::uint32_t Executor::rewind_reach(std::uint32_t slot, std::uint32_t position) const {
+    return (*impl_)([&](auto& p) -> std::uint32_t {
+        const auto& s = p.sequences.at(slot);
+        // hold() keeps the state wherever the sequence stands when a hold begins, so a hold may
+        // begin at its position or later; an earlier one only where hold() kept it.
+        const bool keeps = s.held.p != nullptr && (position >= s.position || s.held_at == position ||
+                                                   s.hold_wanted == position);
+        return keeps ? p.options.max_context : 0;
+    });
+}
+
 
 void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
     (*impl_)([&](auto& p) {
@@ -1939,6 +2012,8 @@ void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std:
         p.image(s, at.position, false, pages, page_bytes, true);
         s.position = at.position;
         p.image_floors.loaded(slot);
+        s.held_at.reset();
+        s.hold_wanted.reset();
     });
 }
 

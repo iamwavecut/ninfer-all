@@ -208,6 +208,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
+    run.holds = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
