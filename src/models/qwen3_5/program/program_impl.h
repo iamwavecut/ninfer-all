@@ -619,6 +619,9 @@ struct RequestControl {
     std::shared_ptr<const std::vector<runtime::ReadBranch>> branches;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
+    // The request's place in the Program's order of requests: the batch gate's identity of a lone
+    // request.
+    std::uint64_t serial = 0;
     // Adaptive MTP: how far this request's drafts survive.
     MtpAdaptiveSignal mtp_signal;
     // Adaptive MTP with a masked drafter: what this request's rounds commit at either width.
@@ -1114,6 +1117,8 @@ public:
     std::optional<MaskedWidthController> masked_controller;
     // Under MTP: whether a round of that many rows drafts or runs as an ordinary round.
     runtime::BatchSpeculationGate batch_gate;
+    // The serial of the last request started.
+    std::uint64_t request_serials = 0;
     TokenId* host_tokens = nullptr;
     // The round's logprob records, [row, column]; a returned round's span points here until the
     // Engine commits it. The host copy of the device gather lands in logprobs_host, and
