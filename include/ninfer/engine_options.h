@@ -738,6 +738,9 @@ struct EngineOptions {
     bool wddm_evictable_budget         = false;
     ModelSuspendOptions suspend;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
+    // True when `--kv-capacity` was explicitly passed by the caller (distinguishes an explicit
+    // pooled budget on sequence-slot models from the CLI's default policy).
+    bool kv_capacity_explicit          = false;
     KvHostTier kv_host_tier;
     std::uint32_t max_concurrency      = 1;
     // --max-concurrency auto (Qwen3.5-core generation): max_concurrency is the most requests, and

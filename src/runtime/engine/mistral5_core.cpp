@@ -205,6 +205,22 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.sealed_kv     = options.kv_cache;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
+    if (options.kv_capacity_explicit && options.max_concurrency > 1) {
+        if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
+            run.kv_pool_auto           = true;
+            run.kv_pool_headroom_bytes = options.kv_capacity.automatic_headroom_bytes;
+        } else {
+            if (options.kv_capacity.explicit_tokens < options.max_context) {
+                throw std::invalid_argument(
+                    "Mistral 5: --kv-capacity must be at least --max-context");
+            }
+            const std::uint64_t full =
+                static_cast<std::uint64_t>(options.max_context) * options.max_concurrency;
+            if (static_cast<std::uint64_t>(options.kv_capacity.explicit_tokens) < full) {
+                run.kv_pool_tokens = options.kv_capacity.explicit_tokens;
+            }
+        }
+    }
     run.mtp_tokens    = spec.draft_tokens;
     run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                            "Mistral 5");
@@ -254,12 +270,17 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto step              = instance->executor->prompt_step();
     const std::string spans =
         step > run.prefill_chunk ? " layer by layer in spans of " + std::to_string(step) : "";
+    const std::string pool_note =
+        memory.kv_pool_tokens > 0
+            ? " (pooled " + std::to_string(memory.kv_pool_tokens) + " tokens across " +
+                  std::to_string(run.sequences) + " sequences)"
+            : "";
     publish_diagnostic(
         options.diagnostic_observer, DiagnosticLevel::Info,
-        "Mistral 5, %u sequences, %u prompt rows%s, %.0f MiB state%s, %.0f MiB expert cache",
+        "Mistral 5, %u sequences, %u prompt rows%s, %.0f MiB state%s%s, %.0f MiB expert cache",
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
-        double(memory.experts.cache_bytes) / 1048576);
+        pool_note.c_str(), double(memory.experts.cache_bytes) / 1048576);
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "

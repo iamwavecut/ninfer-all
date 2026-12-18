@@ -1,5 +1,6 @@
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/kv_pool_policy.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -210,6 +211,18 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    // Dynamic KV pool (--kv-capacity < slots * max_context): a preempted request returns to the
+    // front of `pending` without emitting a second stream_start. Decoding requests record the
+    // tokens/media materialized before preemption (and GPU penalty/deferred-logit state when set)
+    // so resumption restores from host RAM or falls back to recomputing `preempt_fed` cleanly.
+    bool stream_started     = false;
+    bool preempted          = false;
+    bool resuming_recompute = false;
+    bool pool_wait_logged   = false;
+    std::vector<TokenId> preempt_fed;
+    std::vector<MediaMark> preempt_media;
+    std::vector<std::int32_t> preempt_token_counts;
+    std::vector<std::uint16_t> preempt_saved_logits;
 };
 
 template<class Instance>
@@ -247,6 +260,7 @@ struct SequenceCore<Instance>::Impl {
     Instance& instance;
     DeviceContext& device;
     const std::uint32_t max_context;
+    const std::uint32_t kv_pool_tokens;
     const KvCacheStorage kv_cache;
     const std::size_t max_outstanding;
     const std::chrono::milliseconds pending_timeout;
@@ -271,7 +285,9 @@ struct SequenceCore<Instance>::Impl {
     std::size_t outstanding = 0;
     bool stopping           = false;
     bool failed             = false;
+    bool admit_blocked      = false;
     std::uint64_t next_id   = 1;
+    std::uint64_t kv_pool_preemptions = 0;
 
     // Whether a step of that many requests, all drafting, runs a round or a plain step.
     runtime::BatchSpeculationGate batch_gate;
@@ -341,8 +357,17 @@ struct SequenceCore<Instance>::Impl {
 
     std::thread worker;
 
+    static std::uint32_t executor_kv_pool_tokens(const Instance& i) noexcept {
+        if constexpr (requires { i.executor->kv_pool_tokens(); }) {
+            return i.executor->kv_pool_tokens();
+        } else {
+            return 0;
+        }
+    }
+
     Impl(Instance& i, DeviceContext& d, const EngineOptions& options)
-        : instance(i), device(d), max_context(options.max_context), kv_cache(options.kv_cache),
+        : instance(i), device(d), max_context(options.max_context),
+          kv_pool_tokens(executor_kv_pool_tokens(i)), kv_cache(options.kv_cache),
           max_outstanding(std::size_t(options.max_concurrency) + options.max_pending_requests),
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
@@ -709,7 +734,7 @@ struct SequenceCore<Instance>::Impl {
                 // Every active request waits for its grammar mask.
                 std::unique_lock lock(queue_mutex);
                 queue_cv.wait_for(lock, std::chrono::milliseconds(1),
-                                  [&] { return stopping || !pending.empty(); });
+                                  [&] { return stopping || (!pending.empty() && !admit_blocked); });
             }
         }
     }
@@ -944,30 +969,37 @@ struct SequenceCore<Instance>::Impl {
 
     // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
     // the store, unless the store already holds that prefix or it is too short to be worth it.
-    void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
+    // When `force` is true (KV pool preemption), bypasses length thresholds and admits with
+    // `ImageAdmission::Required`, returning whether the image is present in the store afterwards.
+    bool store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
-                     PrefixReusePath path) {
-        if (!store.enabled()) { return; }
-        const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
-                              path == PrefixReusePath::PrivateLongAnchor;
-        if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
-                     : tokens.size() < kMinStoredTokens) {
-            return;
+                     PrefixReusePath path, bool force = false) {
+        if (!store.enabled() || tokens.empty()) { return false; }
+        if (!force) {
+            const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
+                                  path == PrefixReusePath::PrivateLongAnchor;
+            if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
+                         : tokens.size() < kMinStoredTokens) {
+                return false;
+            }
         }
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
-        if (position != tokens.size()) { return; } // the state holds other tokens
+        if (position != tokens.size()) { return false; } // the state holds other tokens
         store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
-            });
-        if (!bytes) { return; }
-        std::lock_guard lock(stats_mutex);
-        stats.state_d2h_count += 1;
-        stats.state_d2h_bytes += *bytes;
-        stats.host_kv_occupied_bytes = store.host_used();
+            },
+            force ? ImageAdmission::Required : ImageAdmission::BestEffort);
+        if (bytes) {
+            std::lock_guard lock(stats_mutex);
+            stats.state_d2h_count += 1;
+            stats.state_d2h_bytes += *bytes;
+            stats.host_kv_occupied_bytes = store.host_used();
+        }
+        return store.index(tokens, media).has_value();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -1005,6 +1037,15 @@ struct SequenceCore<Instance>::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        if (kv_pool_tokens > 0) {
+            const auto snap = kv_pool_snapshot();
+            std::uint64_t active_next = 0;
+            for (const auto& st : snap) {
+                if (st.active) { active_next += st.next_step_tokens; }
+            }
+            evict_idle_slots_for_pool(active_next + tokens.size(), s);
+            instance.executor->reset(s);
+        }
         if (!restore_stored(s, tokens, media)) { return false; }
         Slot& slot  = slots[s];
         slot.fed    = tokens;
@@ -1013,6 +1054,295 @@ struct SequenceCore<Instance>::Impl {
         slot.anchor_media.clear();
         slot.disposable = false;
         return true;
+    }
+
+    // ---- Dynamic KV pool accounting, idle eviction, and preemption ----------------------------
+
+    [[nodiscard]] std::uint32_t slot_backed_tokens(std::uint32_t s) const noexcept {
+        if constexpr (requires { instance.executor->backed_tokens(0U); }) {
+            return instance.executor->backed_tokens(s);
+        } else {
+            (void)s;
+            return 0;
+        }
+    }
+
+    [[nodiscard]] static std::uint64_t max_branch_tokens(const Request& r) noexcept {
+        if (!r.branches) { return 0; }
+        std::uint64_t longest = 0;
+        for (const auto& branch : *r.branches) {
+            longest = std::max<std::uint64_t>(longest, branch.tokens.size());
+        }
+        return longest;
+    }
+
+    [[nodiscard]] static std::uint64_t align_kv_tile(std::uint64_t tokens) noexcept {
+        return tokens == 0 ? 0 : ((tokens + 255ULL) / 256ULL) * 256ULL;
+    }
+
+    [[nodiscard]] std::uint64_t request_pool_need(const Request& r) const noexcept {
+        const std::uint64_t cap = std::min<std::uint64_t>(max_context, kv_pool_tokens);
+        if (r.preempted && !r.preempt_fed.empty()) {
+            const std::uint64_t step_grow =
+                std::max<std::uint64_t>(std::max<std::size_t>(r.feed.size(), 1), drafts + 1ULL);
+            const std::uint64_t rem = r.budget ? r.budget->remaining() : 64ULL;
+            const std::uint64_t cushion =
+                std::max<std::uint64_t>(step_grow, std::min<std::uint64_t>(rem, 64ULL));
+            return std::min<std::uint64_t>(cap, align_kv_tile(r.preempt_fed.size()) + cushion);
+        }
+        const std::uint64_t base = r.prompt_tokens.size() + max_branch_tokens(r);
+        return std::min<std::uint64_t>(cap, align_kv_tile(base));
+    }
+
+    [[nodiscard]] std::vector<KvPoolSlotState> kv_pool_snapshot() const {
+        std::vector<KvPoolSlotState> snap;
+        snap.reserve(slots.size());
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            const Slot& slot          = slots[s];
+            const std::uint64_t backed =
+                std::max<std::uint64_t>(slot.fed.size(), slot_backed_tokens(s));
+            KvPoolSlotState st;
+            st.slot            = s;
+            st.last_used       = slot.last_used;
+            st.resident_tokens = backed;
+            if (const auto& req = slot.request) {
+                const Request& r   = *req;
+                st.active          = true;
+                st.request_id      = r.id;
+                st.eligible_victim = !r.awaiting_sample && !r.words_fed && !r.branches;
+                if (r.decoding) {
+                    const std::uint64_t step_grow =
+                        r.awaiting_sample
+                            ? 0ULL
+                            : std::max<std::uint64_t>(
+                                  std::max<std::size_t>(r.feed.size(), 1),
+                                  speculates(r) ? std::uint64_t(drafts) + 1ULL : 1ULL);
+                    const std::uint64_t next = std::min<std::uint64_t>(
+                        max_context, std::uint64_t(r.position) + step_grow);
+                    st.next_step_tokens = std::max(backed, next);
+                    st.reserved_tokens  = st.next_step_tokens;
+                } else if (r.resuming_recompute) {
+                    const std::uint64_t next = std::min<std::uint64_t>(
+                        max_context, std::uint64_t(r.prefilled) + prefill_step_tokens(r));
+                    const std::uint64_t step_grow =
+                        std::max<std::uint64_t>(std::max<std::size_t>(r.feed.size(), 1),
+                                                drafts + 1ULL);
+                    st.next_step_tokens = std::max(backed, next);
+                    st.reserved_tokens  = std::max(
+                        backed,
+                        std::min<std::uint64_t>(max_context, r.preempt_fed.size() + step_grow));
+                } else {
+                    const std::uint64_t chunk_next =
+                        r.branches && r.prefilled == r.prompt_tokens.size()
+                            ? std::uint64_t(r.prompt_tokens.size()) +
+                                  instance.executor->options().prefill_chunk
+                            : std::uint64_t(r.prefilled) + prefill_step_tokens(r);
+                    st.next_step_tokens =
+                        std::max(backed, std::min<std::uint64_t>(max_context, chunk_next));
+                    st.reserved_tokens = std::max(
+                        backed, std::min<std::uint64_t>(
+                                    max_context, r.prompt_tokens.size() + max_branch_tokens(r)));
+                }
+            }
+            snap.push_back(st);
+        }
+        return snap;
+    }
+
+    void evict_idle_slots_for_pool(std::uint64_t target_active,
+                                   std::optional<std::uint32_t> skip_slot) {
+        if (kv_pool_tokens == 0) { return; }
+        const auto snap  = kv_pool_snapshot();
+        const auto evict = idle_slots_to_evict_for_kv_pool(kv_pool_tokens, snap, target_active,
+                                                           skip_slot);
+        for (const std::uint32_t s : evict) {
+            if (reuse_prefixes && !slots[s].fed.empty()) { retire(s); }
+            clear_session(s);
+        }
+    }
+
+    // Longest stored image that is a prefix of `tokens` with matching `media` (up to `tokens.size()`).
+    [[nodiscard]] std::pair<std::size_t, std::uint32_t>
+    find_stored_prefix(const std::vector<TokenId>& tokens,
+                       const std::vector<MediaMark>& media) const {
+        return store.best([&](const typename Store::Image& image) -> std::uint32_t {
+            if (image.tokens.empty() || image.tokens.size() > tokens.size() ||
+                !std::equal(image.tokens.begin(), image.tokens.end(), tokens.begin())) {
+                return 0;
+            }
+            std::size_t marks = 0;
+            while (marks < media.size() && media[marks].begin < image.tokens.size()) { ++marks; }
+            if (marks != image.media.size() ||
+                !std::equal(image.media.begin(), image.media.end(), media.begin())) {
+                return 0;
+            }
+            return static_cast<std::uint32_t>(image.tokens.size());
+        });
+    }
+
+    void restore_preempted_device_state(Request& r) {
+        const cudaStream_t stream = instance.executor->head_stream();
+        bool copied               = false;
+        if (r.penalties && !r.preempt_token_counts.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::int32_t*>(token_counts.p) + std::size_t(r.slot) * domain,
+                r.preempt_token_counts.data(), std::size_t(domain) * sizeof(std::int32_t),
+                cudaMemcpyHostToDevice, stream));
+            copied = true;
+        }
+        if (r.awaiting_sample && !r.preempt_saved_logits.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::uint16_t*>(saved_logits.p) + std::size_t(r.slot) * vocab_rows,
+                r.preempt_saved_logits.data(), vocab_rows * sizeof(std::uint16_t),
+                cudaMemcpyHostToDevice, stream));
+            copied = true;
+        }
+        if (copied) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+        r.preempt_token_counts.clear();
+        r.preempt_saved_logits.clear();
+    }
+
+    void preempt_slot(std::uint32_t victim) {
+        Slot& slot                       = slots.at(victim);
+        std::shared_ptr<Request> request = slot.request;
+        if (!request) { return; }
+        Request& r = *request;
+        const std::uint32_t held_tokens = static_cast<std::uint32_t>(slot.fed.size());
+        bool stored_in_host             = false;
+        if (!slot.fed.empty()) {
+            stored_in_host = store_image(victim, slot.fed, slot.media, nullptr,
+                                         PrefixReusePath::PrivateEndpoint, /*force=*/true);
+        }
+        if (r.decoding) {
+            const cudaStream_t stream = instance.executor->head_stream();
+            bool copied               = false;
+            if (r.penalties) {
+                r.preempt_token_counts.resize(domain);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    r.preempt_token_counts.data(),
+                    static_cast<const std::int32_t*>(token_counts.p) + std::size_t(victim) * domain,
+                    std::size_t(domain) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+                copied = true;
+            }
+            if (r.awaiting_sample) {
+                r.preempt_saved_logits.resize(vocab_rows);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    r.preempt_saved_logits.data(),
+                    static_cast<const std::uint16_t*>(saved_logits.p) +
+                        std::size_t(victim) * vocab_rows,
+                    vocab_rows * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
+                copied = true;
+            }
+            if (copied) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+            r.preempt_fed   = slot.fed;
+            r.preempt_media = slot.media;
+            r.decoding      = false;
+        } else {
+            r.prefilled  = 0;
+            r.reused     = 0;
+            r.branch_fed = 0;
+        }
+        if (r.words_fed) {
+            r.words_fed.reset();
+            r.words_rewind.reset();
+            r.output.allow_bad_words_rewind(false);
+        }
+        r.lookup_index.reset();
+        r.resuming_recompute = false;
+        r.preempted          = true;
+        r.pool_wait_logged   = false;
+        clear_session(victim);
+        slot.request = nullptr;
+        {
+            std::lock_guard lock(queue_mutex);
+            pending.push_front(request);
+        }
+        ++kv_pool_preemptions;
+        publish_diagnostic(
+            diagnostics, DiagnosticLevel::Info,
+            "Mistral 5 KV pool: preempted request %llu from slot %u (%u tokens, host_image=%s, "
+            "pool=%u)",
+            static_cast<unsigned long long>(r.id), victim, held_tokens,
+            stored_in_host ? "saved" : "recompute", kv_pool_tokens);
+    }
+
+    void resume_preempted(const std::shared_ptr<Request>& request, std::uint32_t s) {
+        Request& r     = *request;
+        Slot& slot     = slots[s];
+        auto& executor = *instance.executor;
+        if (reuse_prefixes && !slot.fed.empty()) { retire(s); }
+        clear_session(s);
+        r.slot          = s;
+        slot.request    = request;
+        slot.last_used  = ++use_clock;
+        slot.disposable = r.disposable;
+        r.progress      = Clock::now();
+        r.preempted     = false;
+        // Fast path: restore full decoding state directly from pinned host RAM. Leave executor
+        // media empty since all prompt images are already materialized in the restored state.
+        if (store.enabled() && restore_stored(s, r.preempt_fed, r.preempt_media)) {
+            slot.fed   = std::move(r.preempt_fed);
+            slot.media = std::move(r.preempt_media);
+            r.preempt_fed.clear();
+            r.preempt_media.clear();
+            r.position = static_cast<std::uint32_t>(slot.fed.size());
+            restore_preempted_device_state(r);
+            r.resuming_recompute = false;
+            r.decoding           = true;
+            if (r.constrained && !r.mask &&
+                (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
+                schedule_mask(r);
+            }
+            publish_diagnostic(
+                diagnostics, DiagnosticLevel::Info,
+                "Mistral 5 KV pool: resumed request %llu on slot %u (%u tokens, fast host restore)",
+                static_cast<unsigned long long>(r.id), s, r.position);
+            return;
+        }
+        // Fallback path: host image unavailable or evicted; reuse longest available stored prefix
+        // (if any) and recompute the remainder of `preempt_fed` without re-sampling.
+        std::uint32_t reused = 0;
+        if (store.enabled()) {
+            const auto [image, from_store] = find_stored_prefix(r.preempt_fed, r.preempt_media);
+            if (from_store > 0) {
+                auto tokens = store.images()[image].tokens;
+                auto media  = store.images()[image].media;
+                if (restore_stored(s, tokens, media)) {
+                    slot.fed   = std::move(tokens);
+                    slot.media = std::move(media);
+                    reused     = from_store;
+                }
+            }
+        }
+        if (reused < r.prompt_tokens.size()) {
+            if constexpr (requires {
+                    executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+                }) {
+                executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+            }
+        }
+        r.prefilled          = reused;
+        r.resuming_recompute = true;
+        r.decoding           = false;
+        publish_diagnostic(
+            diagnostics, DiagnosticLevel::Info,
+            "Mistral 5 KV pool: resuming request %llu on slot %u via recompute (%u/%zu tokens from "
+            "host cache)",
+            static_cast<unsigned long long>(r.id), s, reused, r.preempt_fed.size());
+    }
+
+    void ensure_kv_pool_for_step() {
+        if (kv_pool_tokens == 0) { return; }
+        auto snap                 = kv_pool_snapshot();
+        std::uint64_t active_next = 0;
+        for (const auto& s : snap) {
+            if (s.active) { active_next += s.next_step_tokens; }
+        }
+        evict_idle_slots_for_pool(active_next, std::nullopt);
+        while (auto victim = select_kv_pool_preemption_victim(kv_pool_tokens, snap)) {
+            preempt_slot(*victim);
+            snap = kv_pool_snapshot();
+        }
     }
 
     // Sequence `s` holds nothing.
@@ -1043,40 +1373,101 @@ struct SequenceCore<Instance>::Impl {
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit() {
-        bool moved = false;
+        bool moved    = false;
+        admit_blocked = false;
         for (;;) {
             std::optional<std::uint32_t> best;
             std::shared_ptr<Request> request;
+            std::uint64_t pool_target = 0;
+            const auto snap = kv_pool_tokens > 0 ? kv_pool_snapshot()
+                                                 : std::vector<KvPoolSlotState>{};
             {
                 std::lock_guard lock(queue_mutex);
                 if (pending.empty()) { return moved; }
-                for (std::uint32_t s = 0; s < slots.size(); ++s) {
-                    if (slots[s].request) { continue; }
-                    if (!best) {
-                        best = s;
-                        continue;
+                const auto& head = pending.front();
+                if (!head->preempted && Clock::now() > head->deadline) {
+                    request = std::move(pending.front());
+                    pending.pop_front();
+                    moved = true;
+                } else if (head->preempted && head->cancelled.load(std::memory_order_acquire)) {
+                    request = std::move(pending.front());
+                    pending.pop_front();
+                    moved = true;
+                } else {
+                    const bool resume_decode = head->preempted && !head->preempt_fed.empty();
+                    for (std::uint32_t s = 0; s < slots.size(); ++s) {
+                        if (slots[s].request) { continue; }
+                        if (!best) {
+                            best = s;
+                            continue;
+                        }
+                        if (resume_decode) {
+                            const bool s_empty = slots[s].fed.empty() && slot_backed_tokens(s) == 0;
+                            const bool b_empty =
+                                slots[*best].fed.empty() && slot_backed_tokens(*best) == 0;
+                            if (s_empty != b_empty) {
+                                if (s_empty) { best = s; }
+                            } else if (slots[s].last_used < slots[*best].last_used) {
+                                best = s;
+                            }
+                            continue;
+                        }
+                        const Request& prompt = *head;
+                        const auto candidate  = reuse(slots[s], prompt);
+                        const auto current    = reuse(slots[*best], prompt);
+                        if (candidate > current ||
+                            (candidate == current &&
+                             slots[s].last_used < slots[*best].last_used)) {
+                            best = s;
+                        }
                     }
-                    const Request& prompt = *pending.front();
-                    const auto candidate  = reuse(slots[s], prompt);
-                    const auto current   = reuse(slots[*best], prompt);
-                    if (candidate > current ||
-                        (candidate == current && slots[s].last_used < slots[*best].last_used)) {
-                        best = s;
+                    if (!best) { return moved; }
+                    if (kv_pool_tokens > 0 &&
+                        (resume_decode || head->prompt_tokens.size() <= max_context)) {
+                        const std::uint64_t need = request_pool_need(*head);
+                        if (!can_admit_into_kv_pool(kv_pool_tokens, max_context, snap, need)) {
+                            if (!head->pool_wait_logged) {
+                                head->pool_wait_logged = true;
+                                publish_diagnostic(
+                                    diagnostics, DiagnosticLevel::Info,
+                                    "Mistral 5 KV pool: request %llu queued (%llu tokens needed, "
+                                    "pool=%u)",
+                                    static_cast<unsigned long long>(head->id),
+                                    static_cast<unsigned long long>(need), kv_pool_tokens);
+                            }
+                            admit_blocked = true;
+                            return moved;
+                        }
+                        std::uint64_t active_reserve = 0;
+                        for (const auto& st : snap) {
+                            if (st.active) { active_reserve += st.reserved_tokens; }
+                        }
+                        pool_target = active_reserve + need;
                     }
+                    request = std::move(pending.front());
+                    pending.pop_front();
+                    moved = true;
                 }
-                if (!best) { return moved; }
-                request = std::move(pending.front());
-                pending.pop_front();
-                moved = true;
             }
-            if (Clock::now() > request->deadline) {
-                complete(request, std::make_exception_ptr(
-                                      RequestError(RequestErrorKind::QueueTimeout,
-                                                   "inference request expired in the queue")));
+            if (!best) {
+                if (request->preempted) {
+                    finish_now(request, FinishReason::Cancelled);
+                } else {
+                    complete(request, std::make_exception_ptr(
+                                          RequestError(RequestErrorKind::QueueTimeout,
+                                                       "inference request expired in the queue")));
+                }
                 continue;
             }
+            if (kv_pool_tokens > 0 && pool_target > 0) {
+                evict_idle_slots_for_pool(pool_target, *best);
+            }
             try {
-                begin(request, *best);
+                if (request->preempted && !request->preempt_fed.empty()) {
+                    resume_preempted(request, *best);
+                } else {
+                    begin(request, *best);
+                }
             } catch (...) { fail(request, std::current_exception()); }
         }
     }
@@ -1092,22 +1483,27 @@ struct SequenceCore<Instance>::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
-        r.admitted           = Clock::now();
+        r.preempted = false;
+        if (r.admitted == Clock::time_point{}) { r.admitted = Clock::now(); }
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
-            const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
-            const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
+            const bool slot_oversized =
+                kv_pool_tokens > 0 && slot_backed_tokens(s) > prompt_n + 256U;
+            const std::uint32_t live = slot_oversized ? 0 : prefix_reuse(slot.fed, slot.media, r);
+            const std::uint32_t anchored =
+                slot_oversized ? 0 : prefix_reuse(slot.anchor, slot.anchor_media, r);
             const auto [image, from_store] = find_stored(r);
             // A prompt that departs from what the sequence read after its last prompt (a reply the
             // template renders otherwise, a regenerated one) resumes where it departs, the
             // sequence taken back there, when its rings still hold that position's window: the
             // closure of the last prompt, which the anchor at the default boundary would compute
             // again, and the reply's tokens the prompt keeps.
-            const std::uint32_t departs = live == 0 ? departure(slot.fed, slot.media, r) : 0;
+            const std::uint32_t departs =
+                (live == 0 && !slot_oversized) ? departure(slot.fed, slot.media, r) : 0;
             if (departs > std::max(anchored, from_store) &&
                 executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
                 shorten(slot, departs);
@@ -1118,6 +1514,7 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
+                if (kv_pool_tokens > 0) { executor.reset(s); }
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
                 if (restore_stored(s, tokens, media)) {
                     forget(slot);
@@ -1156,7 +1553,7 @@ struct SequenceCore<Instance>::Impl {
         r.seen_publication = store.publication();
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
-        if (drafts > 0) {
+        if (drafts > 0 && !r.speculative.enabled) {
             r.speculative.enabled      = true;
             r.speculative.backend      = backend;
             r.speculative.draft_window = drafts;
@@ -1167,15 +1564,17 @@ struct SequenceCore<Instance>::Impl {
                 r.mtp_signal.reset();
             }
         }
-        r.prefill_start        = Clock::now();
-        r.progress             = r.prefill_start;
-        r.constrained          = r.output.grammar_state() != nullptr;
-        if (r.constrained) { schedule_mask(r); } // the first token's, while the prompt prefills
+        const auto now = Clock::now();
+        if (r.prefill_start == Clock::time_point{}) { r.prefill_start = now; }
+        r.progress    = now;
+        r.constrained = r.output.grammar_state() != nullptr;
+        if (r.constrained && !r.mask) { schedule_mask(r); } // the first token's, while the prompt prefills
         {
             std::lock_guard lock(stats_mutex);
             stats.reused_prompt_tokens += reused;
         }
-        if (r.consumer_mode == OutputConsumerMode::Streaming) {
+        if (r.consumer_mode == OutputConsumerMode::Streaming && !r.stream_started) {
+            r.stream_started = true;
             {
                 std::lock_guard lock(r.mutex);
                 r.stream_start =
@@ -1189,7 +1588,9 @@ struct SequenceCore<Instance>::Impl {
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
         const auto priority = [](const Request& r) {
-            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
+            const std::size_t total =
+                r.resuming_recompute ? r.preempt_fed.size() : r.prompt_tokens.size();
+            return PrefillPriority::prompt(total, r.prefilled, r.id);
         };
         return priority(a) < priority(b);
     }
@@ -1197,6 +1598,7 @@ struct SequenceCore<Instance>::Impl {
     // One prompt chunk or one decode round; false when there was nothing to run (every active
     // request waits for its grammar mask).
     bool step() {
+        ensure_kv_pool_for_step();
         std::shared_ptr<Request> prefilling;
         bool decoding = false;
         for (const Slot& slot : slots) {
@@ -1224,6 +1626,10 @@ struct SequenceCore<Instance>::Impl {
     // The prompt tokens the request's next prefill step computes: with host or disk experts the
     // device cache lacks, a span of several chunks (Executor::prompt_step).
     [[nodiscard]] std::uint32_t prefill_step_tokens(const Request& r) const {
+        if (r.resuming_recompute) {
+            const auto target = static_cast<std::uint32_t>(r.preempt_fed.size());
+            return std::min(instance.executor->prompt_step(), target - r.prefilled);
+        }
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         if (r.branches && r.prefilled == prompt_n) {
             const std::size_t left =
@@ -1502,13 +1908,15 @@ struct SequenceCore<Instance>::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        Slot& held = slots.at(r.slot);
-        if (reuse_prefixes && !r.reusable) { forget(held); }
-        held.request = nullptr;
-        // The session the sequence keeps, which /slots lists under this slot.
-        if (!held.fed.empty()) {
-            result.slot           = static_cast<std::int32_t>(r.slot);
-            result.session_digest = session_digest(held.fed);
+        if (r.slot < slots.size() && slots[r.slot].request == request) {
+            Slot& held = slots.at(r.slot);
+            if (reuse_prefixes && !r.reusable) { forget(held); }
+            held.request = nullptr;
+            // The session the sequence keeps, which /slots lists under this slot.
+            if (!held.fed.empty()) {
+                result.slot           = static_cast<std::int32_t>(r.slot);
+                result.session_digest = session_digest(held.fed);
+            }
         }
         complete(request, std::move(result));
     }
@@ -1539,6 +1947,11 @@ struct SequenceCore<Instance>::Impl {
         if (r.cancelled.load(std::memory_order_acquire)) {
             finish_now(request, FinishReason::Cancelled);
             return std::nullopt;
+        }
+        if (r.resuming_recompute) {
+            const std::uint32_t n = prefill_step_tokens(r);
+            if (n == 0) { throw std::logic_error("An empty recompute prefill step"); }
+            return n;
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.reused &&
             r.seen_publication != store.publication()) {
@@ -1578,8 +1991,14 @@ struct SequenceCore<Instance>::Impl {
 
     // Runs the request's next `n` prompt tokens alone, then ends the step.
     void feed_prompt(const std::shared_ptr<Request>& request, std::uint32_t n) {
-        Request& r          = *request;
-        auto& executor      = *instance.executor;
+        Request& r     = *request;
+        auto& executor = *instance.executor;
+        if (r.resuming_recompute) {
+            const auto chunk = std::span<const TokenId>(r.preempt_fed).subspan(r.prefilled, n);
+            executor.forward(r.slot, chunk, 0U, static_cast<std::uint32_t>(r.preempt_fed.size()));
+            end_recompute(request, n);
+            return;
+        }
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
         // A branched read's last chunk takes the first branches into its pass when the first fits
@@ -1600,8 +2019,39 @@ struct SequenceCore<Instance>::Impl {
         end_prefill(request, n, 0, 1, lengths);
     }
 
+    void end_recompute(const std::shared_ptr<Request>& request, std::uint32_t n) {
+        Request& r       = *request;
+        Slot& slot       = slots[r.slot];
+        const auto chunk = std::span<const TokenId>(r.preempt_fed).subspan(r.prefilled, n);
+        slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
+        for (const MediaMark& mark : r.preempt_media) {
+            if (mark.begin >= r.prefilled && mark.begin < r.prefilled + n) {
+                slot.media.push_back(mark);
+            }
+        }
+        r.prefilled += n;
+        r.progress = Clock::now();
+        if (r.prefilled < r.preempt_fed.size()) { return; }
+        r.preempt_fed.clear();
+        r.preempt_media.clear();
+        r.position = static_cast<std::uint32_t>(slot.fed.size());
+        restore_preempted_device_state(r);
+        r.resuming_recompute = false;
+        r.decoding           = true;
+        if (r.constrained && !r.mask &&
+            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
+            schedule_mask(r);
+        }
+        publish_diagnostic(diagnostics, DiagnosticLevel::Info,
+                           "Mistral 5 KV pool: finished recompute resume for request %llu on slot "
+                           "%u (%u tokens)",
+                           static_cast<unsigned long long>(r.id), r.slot, r.position);
+    }
+
     // A prompt without branches, whose step may share a pass with other prompts'.
-    [[nodiscard]] static bool plain_prompt(const Request& r) { return !r.branches; }
+    [[nodiscard]] static bool plain_prompt(const Request& r) {
+        return !r.branches && !r.resuming_recompute;
+    }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
     // in prefills_before order, while they fit one prompt chunk (Executor::forward_pieces): their

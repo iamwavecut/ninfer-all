@@ -45,7 +45,16 @@ the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every
 context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next
-pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded
+pages; a start that cannot keep it reports the memory it lacks. When serving multiple concurrent
+sequences with growing caches, `--kv-capacity N` (with `N` between `--max-context` and
+`--max-concurrency * --max-context`, or `--kv-capacity auto`) pools the attention KV budget across
+all slots instead of requiring worst-case VRAM for every slot simultaneously (for example,
+`--max-concurrency 4 --max-context 1048576 --kv-capacity 1048576` serves one 1M-token request, four
+262K-token requests, or any mix within the 1M-token pool). When combined active demand reaches the
+pool ceiling, new requests wait in the queue and idle slots are evicted LRU first; if active
+generations grow past the pool ceiling, the newest active request is checkpointed to pinned host RAM
+(when the context cache is enabled) and resumed transparently once room frees. Omitting
+`--kv-capacity` preserves the default per-sequence reservation. The cache starts with the experts that a recorded
 [routing profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then follows the request's own routes; Nano's halves every expert's count each
 four decode passes. `--expert-dma-share auto` (the default) splits them by measured
 CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the threads.
