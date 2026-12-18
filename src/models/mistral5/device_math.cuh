@@ -36,10 +36,30 @@ __device__ __forceinline__ float2 fp8_pair(unsigned codes) {
     return __half22float2(*reinterpret_cast<const __half2*>(&h));
 }
 
+// A cache code's value without the FP8 conversion, which the cards before Ada run as a software
+// routine: its sign and seven other bits moved into a float make the value times 2^-120 (E4M3's
+// subnormals the float's), and 2^120 makes it exact.
+__device__ __forceinline__ float fp8_bits(unsigned code) {
+    return __uint_as_float((code & 0x80U) << 24 | (code & 0x7fU) << 20);
+}
+__device__ __forceinline__ float fp8_code(unsigned code) { return fp8_bits(code) * 0x1p120f; }
+
+// A code times its 128's power of two (fp8_scale), as the BF16 cache held it.
+__device__ __forceinline__ float fp8_times(unsigned code, float scale) {
+    return __bfloat162float(__float2bfloat16_rn(fp8_code(code) * scale));
+}
+
+// Whether a code times the power of two of exponent byte `e` is a BF16 value as it stands, with
+// nothing for fp8_times' rounding to do: the codes are multiples of 2^-9 with four significant bits,
+// so a power of 2^-124 or more (e >= 3) keeps the product on BF16's grid, and e == 0 is a zero 128.
+__device__ __forceinline__ bool fp8_plain(unsigned e) { return e == 0 || (e >= 3 && e < 135); }
+// For such an exponent byte: its power of two times 2^120, which turns fp8_bits into the value with
+// one exact multiplication (below 2^135 no product reaches infinity).
+__device__ __forceinline__ float fp8_scale120(unsigned e) {
+    return e ? __uint_as_float((e + 120) << 23) : 0.f;
+}
 __device__ __forceinline__ float fp8_value(const unsigned char* row, int i) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw(row[i], __NV_E4M3);
-    const float v      = __half2float(*reinterpret_cast<const __half*>(&h)) * fp8_scale(row[640 + i / 128]);
-    return __bfloat162float(__float2bfloat16_rn(v));
+    return fp8_times(row[i], fp8_scale(row[640 + i / 128]));
 }
 
 // Value d of position p's cache row: keys from 0, values from 256, index keys from 512.

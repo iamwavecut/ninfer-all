@@ -330,38 +330,157 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
     if (!part && i < fp8_row - 645) { row[645 + i] = 0; }
 }
 
+// Eight consecutive cache values at `p` (8-byte aligned), widened: E4M3 codes times the power of two
+// of exponent byte `e`, or BF16 values.
 template <bool Fp8>
-__global__ void attention_kernel(Attention a, const void* cache, const int* position) {
-    __shared__ float score[index_top];
-    int row = blockIdx.x, t = row / 16, tid = threadIdx.x;
-    int end = *position + t + 1, count = min(end, index_top);
+__device__ __forceinline__ void widen8(const unsigned char* p, unsigned e, float* v) {
+    if constexpr (Fp8) {
+        const uint2 c = *reinterpret_cast<const uint2*>(p);
+        if (fp8_plain(e)) {
+            const float s = fp8_scale120(e);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = fp8_bits(((i < 4 ? c.x : c.y) >> (8 * (i % 4))) & 0xffU) * s;
+            }
+        } else {
+            const float s = fp8_scale(e);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = fp8_times(((i < 4 ? c.x : c.y) >> (8 * (i % 4))) & 0xffU, s);
+            }
+        }
+    } else {
+        const uint4 c        = *reinterpret_cast<const uint4*>(p);
+        const unsigned w[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i]     = __uint_as_float(w[i] << 16);
+            v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000U);
+        }
+    }
+}
+
+// The warp sums of two values a lane, head 0's landing in lanes 0-15 and head 1's in 16-31: each lane
+// keeps its half's head before the butterfly of one value, so both sums take warp_sum's order with
+// half the shuffles of two warp_sums.
+__device__ __forceinline__ float heads_sum(float d0, float d1) {
+    const bool up = threadIdx.x & 16;
+    float k       = up ? d1 : d0;
+    k += __shfl_xor_sync(0xffffffff, up ? d0 : d1, 16);
+#pragma unroll
+    for (int i = 8; i; i >>= 1) { k += __shfl_xor_sync(0xffffffff, k, i); }
+    return k;
+}
+
+// Heads a block of attention_kernel: two share each row it widens, and its 16 KiB of weights leave
+// room for four blocks on a Turing SM (four heads a block took 40% longer on the Quadro RTX 6000).
+constexpr int kHeads = 2;
+
+// Block (token, kHeads heads, piece), on the cards without the tensor-core kernel: the piece's share
+// of the token's positions, index_top / gridDim.y of them, for heads that share each key and value
+// row the block loads and widens. A lane holds eight consecutive dimensions; a warp takes every
+// eighth position. One piece writes the rows; more leave their value sums, largest score and total
+// in `parts` for merge_kernel.
+template <bool Fp8>
+__global__ void __launch_bounds__(256) attention_kernel(Attention a, const void* cache,
+                                                        const int* position, float* parts) {
+    constexpr int H = kHeads;
+    __shared__ float score[H][index_top]; // the weights, then the warps' value sums
+    __shared__ float warps[8][H];
+    constexpr int bytes = Fp8 ? 1 : 2, row_bytes = Fp8 ? fp8_row : bf16_row;
+    const int t = blockIdx.x / (16 / H), head = blockIdx.x % (16 / H) * H, tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid / 32;
+    const int end = *position + t + 1, count = min(end, index_top);
+    const int span = index_top / int(gridDim.y), first = int(blockIdx.y) * span;
+    const int last = min(count, first + span);
     const int* top = a.top + t * index_top;
-    int lane       = tid & 31;
-    float q[8];
-    for (int j = 0; j < 8; ++j) { q[j] = get(a.q, row * 256 + j * 32 + lane); }
-    float high = -FLT_MAX;
-    for (int p = tid / 32; p < count; p += 8) {
-        const int at = end > index_top ? top[p] : p;
-        float dot    = 0;
-        for (int j = 0; j < 8; ++j) { dot += q[j] * cached<Fp8>(cache, at, j * 32 + lane); }
-        float z = warp_sum(dot) * (1.f / 16.f);
-        if (!lane) { score[p] = z; }
-        high = fmaxf(high, z);
+    const auto* base = static_cast<const unsigned char*>(cache);
+    float q[H][8], high[H], sum[H], mine = -FLT_MAX;
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        high[h] = -FLT_MAX, sum[h] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { q[h][i] = get(a.q, (t * 16 + head + h) * 256 + 8 * lane + i); }
     }
-    high      = reduce<true>(high);
-    float sum = 0;
-    for (int p = tid; p < count; p += 256) {
-        float w  = expf(score[p] - high);
-        score[p] = w;
-        sum += w;
+    for (int p = first + warp; p < last; p += 8) {
+        const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
+        float k[8];
+        widen8<Fp8>(r + 8 * lane * bytes, Fp8 ? r[640 + lane / 16] : 0U, k);
+        float dot[H];
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            dot[h] = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { dot[h] += q[h][i] * k[i]; }
+        }
+        const float z = heads_sum(dot[0], dot[1]) * (1.f / 16.f);
+        if (!(lane % 16)) { score[lane / 16][p - first] = z; }
+        mine = fmaxf(mine, z);
     }
-    sum       = reduce(sum);
-    float out = 0;
-    for (int p = 0; p < count; ++p) {
-        int pos = end > index_top ? top[p] : p;
-        out += score[p] * cached<Fp8>(cache, pos, 256 + tid);
+    if (!(lane % 16)) { warps[warp][lane / 16] = mine; }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { high[h] = fmaxf(high[h], warps[w][h]); }
     }
-    a.out[row * 256 + tid] = __float2bfloat16_rn(out / sum);
+    __syncthreads(); // every warp has read the maxima
+    for (int p = first + tid; p < last; p += 256) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float w    = expf(score[h][p - first] - high[h]);
+            score[h][p - first] = w;
+            sum[h] += w;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) { sum[h] = warp_sum(sum[h]); }
+    if (!lane) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) { warps[warp][h] = sum[h]; }
+    }
+    __syncthreads(); // the weights and the warps' totals are in place
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        sum[h] = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { sum[h] += warps[w][h]; }
+    }
+    float acc[H][8] = {};
+    for (int p = first + warp; p < last; p += 8) {
+        const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
+        float v[8];
+        widen8<Fp8>(r + (256 + 8 * lane) * bytes, Fp8 ? r[642 + lane / 16] : 0U, v);
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float w = score[h][p - first];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { acc[h][i] += w * v[i]; }
+        }
+    }
+    __syncthreads(); // every warp has read the weights
+    float* sums = &score[0][0]; // [warp][head][256]
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { sums[(warp * H + h) * 256 + 8 * lane + i] = acc[h][i]; }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+        float out = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { out += sums[(w * H + h) * 256 + tid]; }
+        const int row = t * 16 + head + h;
+        if (gridDim.y == 1) {
+            a.out[row * 256 + tid] = __float2bfloat16_rn(out / sum[h]);
+        } else {
+            float* part =
+                parts + ((t * int(gridDim.y) + int(blockIdx.y)) * 16 + head + h) * (256 + 2);
+            part[tid] = out;
+            if (!tid) { part[256] = high[h], part[257] = sum[h]; }
+        }
+    }
 }
 
 __global__ void pair_kernel(const int* ids, Weight embedding, const B* prior, const B* current,
@@ -580,11 +699,12 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
     store_kernel<<<dim3(n, a.idx_q ? 9 : 5), 128, 0, stream>>>(a, cache, position, 0);
     if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles(a, cache, position, parts, n, stream)) {
-        if (a.fp8_kv) {
-            attention_kernel<true><<<n * 16, 256, 0, stream>>>(a, cache, position);
-        } else {
-            attention_kernel<false><<<n * 16, 256, 0, stream>>>(a, cache, position);
-        }
+        // A decode or draft check: sixteen blocks, one a head, would leave the card nearly idle.
+        // The same pieces at every such width keep a token's result the same with and without drafts.
+        const int pieces  = n <= piece_tokens ? attention_pieces : 1;
+        const auto kernel = a.fp8_kv ? attention_kernel<true> : attention_kernel<false>;
+        kernel<<<dim3(n * (16 / kHeads), pieces), 256, 0, stream>>>(a, cache, position, parts);
+        if (pieces > 1) { merge_pieces(a, parts, n, pieces, stream); }
     }
     CUDA_CHECK(cudaGetLastError());
 }

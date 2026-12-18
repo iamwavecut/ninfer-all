@@ -126,6 +126,10 @@ void select_positions(Attention a, const void* cache, const int* position, int l
 inline constexpr int attention_pieces = 16, attention_parts = attention_pieces * 16 * (256 + 2);
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);
+// The cards without attend_tiles divide the positions of calls of up to piece_tokens tokens into
+// attention_pieces; merge_pieces makes the pieces' softmaxes one.
+inline constexpr int piece_tokens = 4;
+void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream);
 
 // BF16 matrices [rows][cols] over the same BF16 input rows [n][cols], for a call of a few tokens
 // (projection.cu); out[n][rows], BF16 or FP32.
