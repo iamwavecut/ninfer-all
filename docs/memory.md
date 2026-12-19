@@ -189,12 +189,12 @@ Sequences with host experts on an RTX 4090 that did not start before:
 |---|---:|---:|---:|---:|---:|
 | Flint UD-Q4_K_XL, F16 KV | 8 | 131,072 | 29,698 MiB | 21,689 MiB | 668,416 |
 | Gemma 4 26B-A4B, BF16 KV | 8 | 262,144 | 24,530 MiB | 22,023 MiB | 1,521,152 |
-| DeepSeek-V4.1-Flash Coder IQ2_XXS | 32 | 1,048,576 | 28,975 MiB | 17,176 MiB | 13,467,648 |
-| DeepSeek-V4.1-Flash Coder IQ2_XXS | 64 | 1,048,576 | 57,950 MiB | 17,569 MiB | 12,520,448 |
+| DeepSeek-V4.1-Flash Coder IQ2_XXS, Engram IQ4_NL table | 32 | 1,048,576 | 28,975 MiB | 17,569 MiB | 13,338,112 |
+| DeepSeek-V4.1-Flash Coder IQ2_XXS, Engram IQ4_NL table | 64 | 1,048,576 | 57,950 MiB | 17,569 MiB | 12,390,912 |
 | Inkling 2 Mini UD-IQ1_M, MXFP8 KV | 8 | 262,144 | 37,095 MiB | 22,517 MiB | 1,039,360 |
 
-Eight greedy requests at once gave the same answers as each request alone, except one of
-DeepSeek-V4.1's eight, which also differs where its sequences do not share. The pool
+Eight greedy requests at once gave the same answers as each request alone, on DeepSeek-V4.1 with
+8, 32 and 64 sequences. The pool
 of the same room is slower where the experts live off the device, because it takes its pages from
 the expert cache at startup: Mistral 5 Nano's eight sequences of 1,048,576 positions decoded
 87.6 tok/s after a 4,169-token prompt while sharing, 73.5 with a pool of one context (5,248 MiB)
