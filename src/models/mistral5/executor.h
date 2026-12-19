@@ -52,7 +52,8 @@ struct Options {
     float expert_route_bias = 0.0F;
     bool expert_route_bias_prompts{};
     // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
-    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
+    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs, and its routed experts in E4M3 or
+    // int8 (grouped_experts).
     bool fast_prefill{};
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.

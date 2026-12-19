@@ -848,6 +848,11 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
                         intermediate, products, n, routes, stream);
         return;
     }
+    if (fast && ops::current_device_tier() == ops::DeviceTier::Ampere) {
+        i8_experts<G>(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
+                      intermediate, products, n, routes, stream);
+        return;
+    }
     if (table && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));

@@ -134,6 +134,13 @@ void e4m3_experts(const Layer& layer, const void* const* table, int count, const
                   const int* sorted, const int* active, const int* active_count, int slots,
                   const B* input, B* intermediate, B* products, int n, int routes,
                   cudaStream_t stream);
+// grouped_experts' route for `fast` on the other cards of the Ampere tier (experts_i8.cu): int8
+// products, the pairs grouped as e4m3_experts takes them.
+template <class G>
+void i8_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                const int* sorted, const int* active, const int* active_count, int slots,
+                const B* input, B* intermediate, B* products, int n, int routes,
+                cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;

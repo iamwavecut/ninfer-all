@@ -164,7 +164,8 @@ struct Core {
     std::int64_t rounded_end = 0;
     int q8_band              = 0;
     bool integer_layers      = false;
-    // --fast-prefill: a prompt's grouped expert calls in E4M3 where the card has its tensor cores.
+    // --fast-prefill: a prompt's grouped expert calls in E4M3 where the card has its tensor cores,
+    // in int8 on the other cards of the Ampere tier.
     bool fast_experts = false;
     static constexpr std::size_t kPlaneBytes = std::size_t(64) << 20;
     static constexpr std::int64_t rounded_bytes(std::int64_t values) {
