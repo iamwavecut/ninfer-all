@@ -321,7 +321,8 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         lease                            = lease_model(request.model, req, &request.generation);
         request.model                    = lease.model();
         if (request.generation.prompt_logprobs && !lease.service().scores_prompts()) {
-            bad_request("echo with logprobs scores the prompt, which this model does not support",
+            bad_request("echo with logprobs scores the prompt, which needs a server started with "
+                        "--prompt-logprobs",
                         "logprobs", "prompt_logprobs_not_supported");
         }
     } catch (const ApiException& exception) {

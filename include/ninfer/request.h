@@ -232,11 +232,11 @@ struct ExecutionOptions {
     // Teacher-forced prompt scoring: for every prompt token, its log probability given the tokens
     // before it and the kMaximumTokenLogprobs most likely tokens at its position, under the
     // softmax of the head's logits over the public token domain at temperature 1, with no
-    // penalties and no mask (GenerationResult::prompt_logprobs). The whole prompt runs, in chunks
-    // of the executor's logit rows: none of it is reused from the context cache, and the request
+    // penalties and no mask (GenerationResult::prompt_logprobs). The whole prompt runs, in steps
+    // that keep each token's logits: none of it comes from the context cache, and the request
     // leaves nothing there. requested_output_tokens may be 0, and the request then generates
-    // nothing. Text prompts only, and no branched read; Engine::scores_prompts() tells whether the
-    // Engine can.
+    // nothing. Text prompts only, and no branched read. Needs an Engine started with
+    // EngineOptions::prompt_logprobs (Engine::scores_prompts()).
     bool prompt_logprobs = false;
     // False keeps the Engine's speculative drafter (--spec) off this request: a one-token request
     // drafts nothing, and the drafter's work over the prompt then stops at the deepest cache entry

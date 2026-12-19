@@ -42,6 +42,9 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.max_concurrency      = 3;
     options.max_pending_requests = 3;
     options.structured_output    = true;
+    // NINFER_LOGPROBS_PROMPT=0 starts the Engine without prompt scoring, which then refuses it.
+    const char* scoring    = std::getenv("NINFER_LOGPROBS_PROMPT");
+    options.prompt_logprobs = scoring == nullptr || std::string_view(scoring) != "0";
     if (const char* devices = std::getenv("NINFER_LOGPROBS_DEVICES"); devices && *devices) {
         const std::string list(devices);
         for (std::size_t begin = 0; begin < list.size();) {

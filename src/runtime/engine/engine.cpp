@@ -719,7 +719,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         resolved.execution.post_thinking_sampling->gumbel = gumbel;
     }
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
-    resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
+    // A scored prompt runs whole: none of it may come from the context cache.
+    resolved.execution.allow_prefix_reuse =
+        options.execution.allow_prefix_reuse && !options.execution.prompt_logprobs;
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.structured_output       = std::move(options.execution.structured_output);
     resolved.execution.bad_words = text::normalize_bad_words(options.execution.bad_words);
@@ -1802,7 +1804,8 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 context_capacity_error(entry.summary.prompt_tokens, impl_->options.max_context));
         }
         if (entry.options.execution.prompt_logprobs && !scores_prompts()) {
-            throw std::invalid_argument("this Engine does not score prompts (prompt_logprobs)");
+            throw std::invalid_argument(
+                "this Engine does not score prompts (prompt_logprobs needs --prompt-logprobs)");
         }
         resolved.push_back(std::move(entry));
     }
@@ -1978,6 +1981,11 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
         impl_->core);
 }
 
+bool Engine::scores_prompts() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->options.purpose == EnginePurpose::Generation && impl_->options.prompt_logprobs;
+}
+
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
@@ -1986,11 +1994,6 @@ bool Engine::runs_branches() const {
         return true;
     }
     return impl_->active->program->runs_branched_reads();
-}
-
-bool Engine::scores_prompts() const {
-    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->options.purpose == EnginePurpose::Generation && impl_->mistral5 != nullptr;
 }
 
 bool Engine::read_endpoints_need_drafting() const {

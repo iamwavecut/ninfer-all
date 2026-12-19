@@ -895,6 +895,9 @@ struct PrefillProgress {
     std::optional<CaptureOffer> capture;
     // A completed branched read: one record per branch, in branch order.
     std::vector<runtime::RawTokenLogprob> branches;
+    // A scored prompt's records since its previous step, in prompt order
+    // (ExecutionOptions::prompt_logprobs).
+    std::vector<runtime::RawTokenLogprob> prompt_logprobs;
 };
 
 // One sequence's share of a shared prefill pass (Program::prefill_batch_unit).

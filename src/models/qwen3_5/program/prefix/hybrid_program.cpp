@@ -231,6 +231,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     quote->sampling                    = plan.sampling;
     quote->grammar                     = plan.grammar;
     quote->logprobs                    = plan.logprobs;
+    quote->prompt_logprobs             = plan.prompt_logprobs;
     quote->readout_tokens              = plan.readout_tokens;
     quote->penalized_prompt_tokens     = plan.penalized_prompt_tokens;
     quote->branches                    = plan.branches;
@@ -959,6 +960,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         ensure_sequence_kv_mapped(sequence, n, backend_materialized);
         request.grammar  = quote.grammar;
         request.logprobs = quote.logprobs;
+        request.prompt_logprobs = quote.prompt_logprobs;
+        request.prompt_records.clear();
+        request.prompt_scored = 0;
         request.readout_tokens = quote.readout_tokens;
         request.branches       = quote.branches;
         install_sampling(

@@ -173,6 +173,10 @@ void controls() {
     expect(refusal(R"({"prompt": "x", "logprobs": 1, "stream": true})",
                    TextCompletionDialect::OpenAI) == "logprobs_stream_not_supported",
            "logprobs on a stream are refused");
+    const auto streamed =
+        parse(R"({"prompt": "x", "logprobs": 0, "stream": true})", TextCompletionDialect::OpenAI);
+    expect(!streamed.response.logprobs && !streamed.generation.logprobs,
+           "logprobs 0 on a stream asks for nothing");
 
     const auto plain = parse(R"({"prompt": "x", "echo": true})", TextCompletionDialect::OpenAI);
     expect(!plain.response.logprobs && !plain.generation.logprobs &&

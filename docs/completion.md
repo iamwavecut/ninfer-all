@@ -1,6 +1,6 @@
 # Text completion and reranking
 
-Send a raw prompt, score one, count tokens or rank documents.
+Send a raw prompt, count tokens or rank documents.
 
 [Return to HTTP serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)
 
@@ -53,11 +53,21 @@ resolved to), `has_new_line`, `truncated` (always false: NInfer never shifts the
 ids, which the chunks do not carry, come in that last object's `tokens`. There is no `[DONE]`.
 
 `/v1/completions` adds OpenAI's `echo` (the prompt text precedes the completion, and opens the
-stream), `logprobs` ([below](#prompt-log-probabilities)) and `stream_options.include_usage`,
-accepts `n` and `best_of` only at 1, and refuses a non-empty `suffix` (fill-in-the-middle,
-`suffix_not_supported`). Its response is a `text_completion` object with `choices[0].text` and
-`finish_reason` (`stop` or `length`), `usage`, and llama.cpp's `timings`; a stream ends with the
-finish chunk, the usage chunk when asked for, and `[DONE]`.
+stream) and `stream_options.include_usage`, accepts `n` and `best_of` only at 1, and refuses a
+non-empty `suffix` (fill-in-the-middle, `suffix_not_supported`). Its response is a
+`text_completion` object with `choices[0].text` and `finish_reason` (`stop` or `length`), `usage`,
+and llama.cpp's `timings`; a stream ends with the finish chunk, the usage chunk when asked for, and
+`[DONE]`.
+
+`logprobs` (0 to 20) adds OpenAI's legacy `choices[0].logprobs`: each generated token's text,
+log probability, that many most likely alternatives with the token itself, and its offset in the
+returned text; vLLM's `return_tokens_as_token_ids` names each token `token_id:<id>`. A stream
+accepts only `logprobs: 0` and returns no logprobs object. With `echo`, on a server started with
+`--prompt-logprobs`, the prompt's tokens come first, scored teacher-forced: the first has `null`
+for its log probability and alternatives, and `max_tokens: 0` returns the prompt's records alone.
+Such a prompt runs whole in steps of 256 tokens and neither resumes from nor enters the context
+cache; every model family scores prompts. Without the option a server refuses `echo` with
+`logprobs` (`prompt_logprobs_not_supported`).
 
 The context cache retains a raw request's state at its end, so a prompt that continues an earlier
 prompt and its completion (a client resending the conversation with the next turn) resumes from
@@ -74,36 +84,6 @@ The tokenizer endpoints answer from the host, so they do not wake a sleeping mod
 | `POST /tokenize` | `content`; `parse_special` (default true: special-token text encodes as that token); `with_pieces`; `add_special` (accepted; Qwen checkpoints add no BOS) | `{"tokens": [ids]}`, or `[{"id", "piece"}]` with `with_pieces`, a piece that is not whole UTF-8 given as its bytes |
 | `POST /detokenize` | `tokens` | `{"content": text}`, special tokens included |
 | `POST /apply-template` | a Chat Completions body | `{"prompt": text}`: the prompt the request renders to, the assistant opener included |
-
-## Prompt log probabilities
-
-`logprobs` (`0..20`) asks `/v1/completions` for OpenAI's legacy `choices[0].logprobs`: `tokens`,
-`token_logprobs`, `top_logprobs` (each token's `logprobs` most likely alternatives and the token
-itself, so up to `logprobs + 1`, keyed by their text) and `text_offset` (in characters of the
-returned text). Without `echo` they cover the generated tokens, as [Chat
-Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#token-log-probabilities)
-reports them, on every model family. With `echo` the prompt's tokens come first, scored
-teacher-forced: each token's log probability given the tokens before it, the first token's `null`
-(no position predicts it). This is the form lm-evaluation-harness's `local-completions` and
-vLLM's `echo` read: `max_tokens: 0` scores the prompt alone, `max_tokens: 1` adds the token the
-prompt predicts.
-
-```bash
-curl http://127.0.0.1:8080/v1/completions -d '{"prompt": "The capital of France is Paris",
-  "echo": true, "logprobs": 5, "max_tokens": 0}'
-```
-
-A scored prompt's values are the model's own: the softmax of the head's logits over the vocabulary
-at temperature 1, with no penalties and no mask, whatever the request samples with. A token among
-the 20 most likely has the bits a generated token's record would carry from the same logits; one
-outside them takes its logit less the position's log-sum-exp. The prompt runs whole, none of it
-from the context cache, in steps of up to 256 tokens that each keep every token's logits, and
-leaves no session behind; it may hold up to `--max-context` tokens. A token whose text another
-alternative shares is told apart by vLLM's `return_tokens_as_token_ids: true`, which names every
-token `token_id:<id>`. [Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation)
-scores prompts; the other families refuse `echo` with `logprobs`
-(`prompt_logprobs_not_supported`). `logprobs` on a streamed completion is refused
-(`logprobs_stream_not_supported`).
 
 ## Rerank
 

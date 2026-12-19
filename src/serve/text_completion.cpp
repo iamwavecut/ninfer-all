@@ -292,16 +292,20 @@ void parse_openai_controls(const Json& body, TextCompletionRequest& output) {
     }
     output.response.echo = optional_bool(body, "echo", false);
     // OpenAI's logprobs: every generated token's log probability with that many alternatives, and
-    // with echo every prompt token's as well, the prompt scored teacher-forced.
+    // with echo every prompt token's as well, the prompt scored teacher-forced. A stream carries
+    // no logprobs object: it accepts 0, which asks for no alternatives, and refuses more.
     if (const std::optional<int> logprobs = optional_int(body, "logprobs")) {
         const int most = static_cast<int>(ninfer::kMaximumTokenLogprobs);
         if (*logprobs < 0 || *logprobs > most) {
             bad_request("logprobs must be in [0," + std::to_string(most) + "]", "logprobs");
         }
-        if (output.response.stream) {
+        if (output.response.stream && *logprobs != 0) {
             bad_request("logprobs are returned by a completion that is not streamed",
                         "logprobs", "logprobs_stream_not_supported");
         }
+    }
+    if (const std::optional<int> logprobs = optional_int(body, "logprobs");
+        logprobs && !output.response.stream) {
         output.response.logprobs          = *logprobs;
         output.generation.logprobs        = true;
         output.generation.top_logprobs    = *logprobs;

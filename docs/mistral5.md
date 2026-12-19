@@ -71,9 +71,7 @@ disk experts and a 2048-token context on this card.
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
 or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
 low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
-limit. Video is unavailable. `/v1/completions` with `echo` and `logprobs` scores a text prompt
-teacher-forced ([prompt log probabilities](https://iamwavecut.github.io/ninfer-all/docs/completion.html#prompt-log-probabilities)),
-which the other families refuse.
+limit. Video is unavailable.
 
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each
@@ -481,11 +479,6 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   default 240 tokens with reasoning effort none (`NINFER_STOP_THINKING=none`). With
   `NINFER_STOP_PROMPT` set to a step-by-step arithmetic question and `NINFER_STOP_TOKENS=600`, it
   passes without drafts and with MTP.
-- **Prompt scoring.** `ninfer_engine_logprobs_real_test` also reads its greedy reply back after the
-  prompt with [prompt scoring](https://iamwavecut.github.io/ninfer-all/docs/completion.html#prompt-log-probabilities).
-  On an RTX 3090 with host experts, without drafts and with MTP, 200 of the 201 positions have the
-  decoded token on top, all 174 whose top token leads by more than one nat, and the answer's log
-  probabilities lie 3.5e-5 from the decode's on average (at most 7.7e-4).
 
 ## Flash 422B-A24B
 
