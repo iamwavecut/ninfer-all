@@ -145,61 +145,66 @@ lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-token
 ## Measurements
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
-the MXFP4 file with 12-bit dense matrices and release 2026-12-18.5. The context is 65,536 tokens, and 1,048,576 for the
-million-token document. The CLI summary gives both rates. Every card ran at its default power
-limit.
+the MXFP4 file with 12-bit dense matrices and release 2026-12-19.3. The context is 65,536 tokens,
+and 1,048,576 for the million-token document. The CLI summary gives both rates. Every card ran at
+its default power limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.40 s | 10,300 | 191.9 | 275.4 |
-| | | 64,000 | 4.9 s | 13,100 | 183.8 | 252.9 |
-| | | 1,000,000 | 101.3 s | 9,870 | 119.1 | 161.6 |
-| | RAM, 44.6 GiB GPU cache | 4,096 | 0.44 s | 9,390 | 163.8 | 220.3 |
-| | | 64,000 | 6.3 s | 10,200 | 159.3 | 236.2 |
-| RTX 5090, 575 W | RAM | 4,096 | 0.64 s | 6,440 | 138.1 | 171.4 |
-| | | 64,000 | 7.3 s | 8,770 | 134.6 | 180.2 |
-| | Disk | 4,096 | 1.9 s | 2,130 | 89.6 | — |
-| | | 64,000 | 7.9 s | 8,110 | 95.7 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 81.8 | 101.5 |
-| | | 64,000 | 11.0 s | 5,810 | 78.6 | 89.9 |
-| | Disk | 4,096 | 1.7 s | 2,470 | 41.9 | — |
-| | | 64,000 | 11.0 s | 5,810 | 41.6 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.6 s | 2,610 | 71.4 | 79.5 |
-| | | 64,000 | 21.9 s | 2,920 | 69.0 | 72.2 |
-| | Disk | 4,096 | 2.6 s | 1,580 | 40.2 | — |
-| | | 64,000 | 22.4 s | 2,860 | 40.6 | — |
-| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.6 s | 1,600 | 57.3 | 64.1 |
-| | | 64,000 | 39.3 s | 1,630 | 54.4 | 55.8 |
-| | Disk | 4,096 | 2.5 s | 1,650 | 46.8 | — |
-| | | 64,000 | 39.3 s | 1,630 | 45.9 | — |
-| Quadro RTX 6000, 250 W | RAM | 4,096 | 3.8 s | 1,070 | 35.0 | 33.4 |
-| | | 64,000 | 94.4 s | 678 | 31.5 | 32.9 |
-| | Disk | 4,096 | 4.9 s | 829 | 25.2 | — |
-| | | 64,000 | 94.6 s | 677 | 25.1 | — |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.39 s | 10,600 | 221.3 | 300.0 |
+| | | 64,000 | 4.4 s | 14,500 | 212.2 | 318.1 |
+| | | 1,000,000 | 91.7 s | 10,900 | 146.6 | 191.6 |
+| | RAM, 44.6 GiB GPU cache | 4,096 | 0.42 s | 9,860 | 184.8 | 245.8 |
+| | | 64,000 | 5.7 s | 11,200 | 174.8 | 272.7 |
+| | Disk | 4,096 | 0.42 s | 9,790 | 182.9 | — |
+| | | 64,000 | 5.7 s | 11,200 | 178.5 | — |
+| RTX 5090, 575 W | RAM | 4,096 | 0.54 s | 7,650 | 169.0 | 210.9 |
+| | | 64,000 | 6.6 s | 9,760 | 167.8 | 218.9 |
+| | Disk | 4,096 | 1.4 s | 3,010 | 107.6 | — |
+| | | 64,000 | 6.7 s | 9,520 | 113.8 | — |
+| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,970 | 88.7 | 107.0 |
+| | | 64,000 | 9.7 s | 6,590 | 87.0 | 107.5 |
+| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
+| | | 64,000 | 10.4 s | 6,150 | 50.6 | — |
+| A100 PCIe 40 GB, 250 W | RAM | 4,096 | 0.84 s | 4,850 | 103.1 | 126.5 |
+| | | 64,000 | 11.5 s | 5,560 | 99.8 | 142.4 |
+| | Disk | 4,096 | 1.1 s | 3,770 | 86.8 | — |
+| | | 64,000 | 11.6 s | 5,540 | 89.0 | — |
+| RTX 3090, 350 W | RAM | 4,096 | 1.5 s | 2,740 | 77.3 | 89.5 |
+| | | 64,000 | 19.3 s | 3,310 | 76.4 | 97.8 |
+| | Disk | 4,096 | 2.7 s | 1,530 | 44.3 | — |
+| | | 64,000 | 20.1 s | 3,190 | 43.4 | — |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.5 s | 1,650 | 64.6 | 73.0 |
+| | | 64,000 | 37.2 s | 1,720 | 64.3 | 79.2 |
+| | Disk | 4,096 | 2.4 s | 1,690 | 50.7 | — |
+| | | 64,000 | 37.2 s | 1,720 | 49.0 | — |
+| Quadro RTX 6000, 250 W | RAM | 4,096 | 3.7 s | 1,100 | 43.0 | 53.1 |
+| | | 64,000 | 30.5 s | 2,100 | 44.9 | 53.2 |
+| | Disk | 4,096 | 3.9 s | 1,060 | 32.6 | — |
+| | | 64,000 | 30.6 s | 2,090 | 33.9 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 8.9 s | 462 | 22.0 | 21.4 |
 | | | 64,000 | 157.0 s | 408 | 21.7 | — |
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The million-token row is from an earlier build, the P40 rows from release 2026-12-18.8, the RTX 3090
-and Tesla V100 rows from release 2026-12-18.12. E4M3 cache
-rows run as fast as BF16 ones on the cards before Ampere (1,480 against 1,490 tok/s for 4,096
-tokens on the V100, 559 against 496 tok/s for 64,000 on the Quadro RTX 6000). The time to the first token and the prompt rate are from the
-request without drafts. With RAM experts they depend on the bus, with disk experts on the drive and
-the system's page cache. In the disk rows the page cache already held the file; a file that has to
-come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
-rows of the RTX 3090, the Tesla V100 and the Quadro RTX 6000 are medians: six runs on the RTX 3090
-took 2.5 to 4.7 s to the first token and decoded at 38.7 to 40.6 tok/s, three on the V100 2.5 to
-3.9 s and 38.9 to 48.0 tok/s, three on the Quadro RTX 6000 4.7 to 5.3 s and 24.4 to 25.7 tok/s.
-Two drafts decode slower than none on the Quadro RTX 6000 (33.4 against 35.6 tok/s after 4,096
-tokens with release 2026-12-18.5, 60.5% of the drafts accepted) and on the Tesla P40 (21.4 against
-22.0 tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16
-tensor cores. The V100 and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts
-on their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The million-token
-context takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with
-`--kv-dtype bf16`). A longer answer decodes faster with RAM experts, because the GPU cache follows
-its routes: 256 tokens after the 64,000-token prompt on the RTX 3090 run at 67.9 tok/s, and at
-81.2 tok/s with two drafts.
+The P40 rows are from release 2026-12-18.8. The cache format changes the prompt rate on the cards
+before Ampere: with `--kv-dtype bf16` a 64,000-token prompt reads at 1,860 tok/s on the V100 against
+1,720 with E4M3, and at 1,420 tok/s on the Quadro RTX 6000 against 2,100, whose FP16 tensor cores
+attend over E4M3 rows; at 4,096 tokens and in decode the two formats differ by less than 4%. The
+time to the first token and the prompt rate are from the request without drafts. With RAM experts
+they depend on the bus, with disk experts on the drive and the system's page cache; a file that has
+to come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
+rows are medians of three runs: 1.4 to 1.9 s to the first token and 106.0 to 108.4 tok/s on the RTX
+5090, 2.3 to 2.4 s and 45.3 to 49.3 tok/s on the RTX 4090, 1.1 s and 85.7 to 89.3 tok/s on the A100,
+2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 48.1 to 52.9 tok/s on the V100, 3.6
+to 9.5 s and 31.5 to 32.9 tok/s on the Quadro RTX 6000; the PRO 6000's three runs differed by less
+than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0 tok/s, 59.4%
+accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor cores. The V100
+and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts on their FP16 tensor
+cores with FP32 sums; the P40 multiplies them in FP32. The million-token context takes 5.18 GiB of
+GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256 new tokens after
+the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and at 94.6 tok/s with
+two drafts.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 

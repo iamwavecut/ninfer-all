@@ -177,7 +177,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
-| ✅ | A100 (PCIe, SXM4) | 80 / 40 GB | Data center | ✓ | Bonsai 2.5, Inkling 2 Mini |
+| ✅ | A100 (PCIe, SXM4) | 80 / 40 GB | Data center | ✓ | Bonsai 2.5, Inkling 2 Mini, Mistral 5 Nano |
 | ⬜ | A800 | 80 / 40 GB | Data center | | |
 | ⬜ | A30 | 24 GB | Data center | | |
 | ⬜ | CMP 170HX | 8 GB | CMP | ✓ | |
