@@ -76,8 +76,10 @@ and its own incomplete block, so most of a long context's KV sits unread at each
 with device experts on one GPU, where every position's KV would leave less than 320 MiB beside the
 sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging
 copy and the prompt span, at least 32,768, or 16,384 under the memory conditions below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
-GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each token of a
-verification window). Before each decode or verification call's attention, a kernel looks up every
+GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each query one call
+reads it with: each token of a verification window, and eight on one GPU with GGUF experts on the
+device and no loop adapter, where passes of more than eight tokens, a run of a control span's tokens
+included, keep a decode step's bits by reading it eight queries a call). Before each decode or verification call's attention, a kernel looks up every
 block the queries read, claims the missing ones, gives each a pool slot by a CLOCK sweep (a slot the
 call uses is never taken), copies them across the bus from the host copy and re-points the table;
 the blocks the call wrote are copied again when it reads them, so no slot holds bytes older than the
