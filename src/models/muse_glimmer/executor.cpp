@@ -1,0 +1,2189 @@
+#include "models/muse_glimmer/executor.h"
+
+#include "core/decode_graph.h"
+#include "core/device_buffer.h"
+#include "core/device_wait.h"
+#include "core/image_blocks.h"
+#include "core/paged_kv_page.h"
+#include "core/pdl_scope.h"
+#include "core/pinned_memory.h"
+#include "core/qtype.h"
+#include "core/weight_view.h"
+#include "models/dspine/runtime.h"
+#include "models/muse_glimmer/kernels.h"
+#include "models/muse_glimmer/vision.h"
+#include "models/muse_glimmer/vision_kernels.h"
+#include "models/sealed_sequences.h"
+#include "ninfer/ops/batch_rows.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/weight_input.h"
+#include "ops/kv_cache/row128_rotate.h"
+#include "ops/linear/gguf/ggml_fattn.h"
+
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ninfer::models::muse_glimmer {
+namespace {
+
+namespace gguf = ops::gguf;
+
+constexpr std::size_t kAlign = 256;
+
+std::size_t round_up(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
+
+const float* fp32(const Model& model, WeightId id, std::int32_t count) {
+    const Tensor tensor = weight_tensor(model.weight(id).view, {count});
+    if (tensor.dtype != DType::FP32) {
+        throw std::invalid_argument(model.weight(id).name + " must be stored as fp32");
+    }
+    return static_cast<const float*>(tensor.data);
+}
+
+// The projection of `ids`, rows of one stored parent when there are several; `a16` keeps its
+// activations BF16 whatever its recipe permits.
+ops::SingleProjectionWeight projection(const Model& model, std::initializer_list<WeightId> ids,
+                                       bool a16 = false) {
+    std::vector<ops::WeightInput> inputs;
+    for (const WeightId id : ids) { inputs.push_back(model.input(id)); }
+    if (inputs.size() > 1 && !ops::joins(inputs)) {
+        throw std::invalid_argument("muse_glimmer: projection parts are not one stored parent");
+    }
+    ops::SingleProjectionWeight w =
+        inputs.size() == 1 ? ops::prepare_linear_weight(inputs.front())
+                           : ops::prepare_linear_weight(std::span<const ops::WeightInput>(inputs));
+    if (a16) { w.policy = ops::LinearPolicy::A16Only; }
+    return w;
+}
+
+// --nvfp4-w4a8-int: an NVFP4 projection of whole 128-row tiles and 64-value groups runs on the
+// int8 tensor cores at every width.
+void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
+    if (w.weight.qtype == QType::NVFP4 && w.weight.n % 128 == 0 && w.weight.k % 64 == 0) {
+        w.policy = ops::LinearPolicy::AllowNvfp4Int8;
+    }
+}
+
+// A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
+// KV heads), `position_bytes` a position, zeroed.
+struct KvArea {
+    DeviceBuffer owned;
+    void* p = nullptr;
+    std::size_t bytes = 0, row_bytes = 0, position_bytes = 0;
+    int rows = 0;
+
+    KvArea() = default;
+    KvArea(std::size_t owners, int rows_per_owner, std::size_t row, std::size_t position)
+        : bytes(owners * std::size_t(rows_per_owner) * row), row_bytes(row),
+          position_bytes(position), rows(rows_per_owner) {
+        owned = DeviceBuffer(bytes);
+        owned.fill(0);
+        p = owned.p;
+    }
+};
+
+struct LayerPlan {
+    bool full = false;
+    ops::SingleProjectionWeight qkvg, output, gate_up, down;
+    const float *input_norm = nullptr, *post_attention_norm = nullptr, *ffn_norm = nullptr,
+                *post_ffn_norm = nullptr;
+    // The ablation's directions (null: none in this sublayer) and strengths.
+    const float *attention_direction = nullptr, *mlp_direction = nullptr;
+    float attention_strength = 0.0f, mlp_strength = 0.0f;
+    // The F16 K and V caches: [sequences][kv heads][slots][D]. A quantized run's full block
+    // (kv_format.h) stores its rows' codes and scales instead, K then V, each [sequences][kv
+    // heads][slots][bytes of a row], seen by the kernels through k_plane and v_plane. A sealed
+    // run's keeps its pages in k_codes and v_codes, a row a sequence, beside its edge store
+    // (models/sealed_sequences.h).
+    KvArea k, v;
+    KvArea k_codes, k_scales, v_codes, v_scales;
+    KvPlaneView k_plane, v_plane;
+    DeviceBuffer edges;
+    int slots = 0, ring = 0;
+    std::int64_t seq_stride = 0, head_stride = 0; // elements of a cache (and of its staging)
+    // The checkpoint of every sequence's rings, or of its edge store in a sealed full block
+    // (snapshot()), allocated with the cache: K, then V.
+    std::vector<DeviceBuffer> checkpoint;
+};
+
+// Graph keys: a decode step's rows, kVerifyKey + a verification's rows, kSealedVerifyKey + the
+// rows of a sealed run's verification of several sequences (each a call of its own).
+constexpr std::uint32_t kVerifyKey       = 1000;
+constexpr std::uint32_t kSealedVerifyKey = 2000;
+
+struct GraphEntry {
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    bool warmed = false; // ran once eagerly, so every kernel is loaded before the capture
+};
+
+} // namespace
+
+struct Executor::Impl {
+    const Model& model;
+    DeviceContext& device;
+    ExecutorOptions options;
+    const TextConfig& config;
+    cudaStream_t stream = nullptr;
+    int hidden = 0, query_heads = 0, kv_heads = 0, head_dim = 0, vocab = 0, padded_vocab = 0,
+        ring = 0, global_slots = 0, window = 0, width = 0, qkvg_rows = 0;
+    // A prompt chunk's sliding-window attention needs the window before it and the chunk itself:
+    // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
+    // (staging_k/v), while each sequence keeps only its last `ring` (the window) positions.
+    int prefill_ring = 0;
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
+    DeviceBuffer staging_k, staging_v;
+    KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
+    // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
+    // sequence's full-attention keys and values, [kv heads][global_slots][D], decoded from a
+    // block's planes up to the chunk's end (the chunk's own rows after they are stored), the
+    // staging that a block after it decodes into again. Decode rows go through the workspace.
+    KvFormat kv;
+    KvArea full_stage_k, full_stage_v;
+    DeviceBuffer d_identity; // 0, 1, ...: a decode call's row r takes staging slot r
+    // A sealed run's full blocks (kv.sealed()): their calls, and 0, kv_heads, 2 kv_heads, ...: the
+    // slots that lay a call's staged keys and values out row by row.
+    models::SealedSequences sealed;
+    DeviceBuffer d_row_slots;
+    float eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.0f, multiplier = 1.0f, cap = 1.0f;
+    std::vector<LayerPlan> layers;
+    kernels::Nvfp4Rows embedding;
+    ops::SingleProjectionWeight head;
+    const float* final_norm = nullptr;
+    DeviceBuffer inv_freq;
+    std::vector<std::uint32_t> positions;
+    // The position at which each sequence's rings last came from a prompt, a checkpoint or an
+    // image: they hold the window before it and what the sequence wrote since (rewind()).
+    std::vector<std::uint32_t> ring_floor;
+    ImageFloors image_floors;
+    // Device staging: tokens, positions, sequences for up to max(prefill_chunk, decode rows). A
+    // branch pass's rows: d_slots, the position whose cache slot each takes; d_starts, its
+    // branch's first row.
+    DeviceBuffer d_tokens, d_positions, d_sequences, d_slots, d_starts;
+    std::unique_ptr<PinnedHostBuffer> h_staging;
+    // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
+    // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
+    std::unique_ptr<CudaCompletionEvent> staged;
+    DeviceBuffer logits_bf16;
+    std::unique_ptr<WorkspaceArena> workspace;
+    std::size_t workspace_bytes = 0;
+    std::uint64_t kv_bytes      = 0;
+    int decode_splits_full = 1, decode_splits_sliding = 1;
+    std::map<std::uint32_t, GraphEntry> graphs;
+    std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
+    // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
+    // taps of the rows it computes; a sequence's kept rows go into its lane. spine_tap_after[li]:
+    // the tap block li's output is (the next block's input); spine_final_tap: the final-normed
+    // rows' tap; -1 where the drafter reads none.
+    std::unique_ptr<dspine::Runtime> spine;
+    std::vector<int> spine_tap_after;
+    int spine_final_tap = -1;
+    // Media (ExecutorOptions::image_cells, frame_cells): the vision tower with its workspace, one
+    // group's patches and its rows, which one sequence's group (`rows_owner`) holds; each
+    // sequence's items, their payloads, the first not wholly behind its prompt passes, and the
+    // events that time its encodes.
+    struct Media {
+        std::vector<qwen3_5::VisionItem> items;
+        std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
+        std::size_t next = 0;
+        std::optional<CudaEventTimer> timer;
+        bool timed      = false;
+        double prior_ms = 0;
+    };
+    struct RowsOwner {
+        std::uint32_t sequence = ~0U;
+        std::size_t item = 0, unit = 0;
+    };
+    std::unique_ptr<VisionTower> tower;
+    std::unique_ptr<WorkspaceArena> vision_workspace;
+    DeviceBuffer media_patches, media_rows;
+    std::size_t media_patch_bytes = 0, media_row_bytes = 0, vision_workspace_bytes = 0;
+    std::uint32_t media_rows_capacity = 0;
+    int video_pool = 1;
+    std::size_t patch_features = 0;
+    RowsOwner rows_owner;
+    std::vector<Media> media;
+
+    Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
+        : model(m), device(d), options(o), config(m.config()) {
+        if (options.sequences == 0 || options.prefill_chunk == 0 || options.max_context == 0) {
+            throw std::invalid_argument("muse_glimmer executor: invalid options");
+        }
+        if (device.size() != 1) {
+            throw std::invalid_argument("Muse Glimmer runs on one device");
+        }
+        if (options.max_context > config.max_position_embeddings) {
+            throw std::invalid_argument("muse_glimmer executor: a context past the model's " +
+                                        std::to_string(config.max_position_embeddings) +
+                                        " positions");
+        }
+        if (options.draft_tokens > kMaxDrafts || options.lookup_tokens > kMaxDrafts) {
+            throw std::invalid_argument("muse_glimmer executor: at most " +
+                                        std::to_string(kMaxDrafts) + " drafts a round");
+        }
+        if (options.dflash2 &&
+            (!model.dflash2() || options.draft_tokens == 0 ||
+             options.draft_tokens + 1 > model.dflash2_config()->block_size)) {
+            throw std::invalid_argument("muse_glimmer executor: DFlash2 drafting needs the "
+                                        "artifact's drafter and 1 to its block less one drafts a "
+                                        "round");
+        }
+        if (!options.dflash2 && options.draft_tokens != 0) {
+            throw std::invalid_argument("muse_glimmer executor: drafts need the DFlash2 drafter");
+        }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
+        stream        = device.stream;
+        kv            = kv_format(options.kv_cache);
+        hidden        = int(config.hidden_size);
+        query_heads   = int(config.num_attention_heads);
+        kv_heads      = int(config.num_key_value_heads);
+        head_dim      = int(config.head_dim);
+        vocab         = int(config.vocab_size);
+        padded_vocab  = int(config.padded_vocab_size);
+        window        = int(config.sliding_window);
+        width         = int(config.intermediate_size);
+        qkvg_rows     = 2 * (query_heads + kv_heads) * head_dim;
+        eps           = config.rms_norm_eps;
+        post_eps      = config.post_norm_eps;
+        q_scale       = config.qk_scale_factor;
+        multiplier    = config.output_multiplier;
+        cap           = config.final_logit_softcapping;
+        options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
+        // A verification writes a round's drafts past the window before keeping only some: the
+        // ring holds them without overwriting a key the window still needs.
+        ring         = int(round_up(config.sliding_window + verify_drafts, 256));
+        prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
+        global_slots = int(round_up(options.max_context + 1, 256));
+        positions.assign(options.sequences, 0);
+        ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
+        const auto& w = model.weights();
+        {
+            // Rows gathered, never multiplied: the stored matrix itself, without an input use.
+            const Weight table = native_weight(model.weight(w.token_embedding).view);
+            if (table.n != padded_vocab || table.k != hidden || table.qtype != QType::NVFP4 ||
+                table.scales == nullptr || !(table.weight_scale_divisor > 0)) {
+                throw std::invalid_argument("muse_glimmer: the token table must be NVFP4 [" +
+                                            std::to_string(padded_vocab) + ", " +
+                                            std::to_string(hidden) + "]");
+            }
+            embedding.codes           = static_cast<const std::uint8_t*>(table.qdata);
+            embedding.scales          = static_cast<const std::uint8_t*>(table.scales);
+            embedding.rows            = table.n;
+            embedding.k               = table.k;
+            embedding.inverse_divisor = 1.0f / table.weight_scale_divisor;
+        }
+        head       = projection(model, {w.output_head}, true);
+        final_norm = fp32(model, w.final_norm, hidden);
+        if (head.weight.n != padded_vocab || head.weight.k != hidden) {
+            throw std::invalid_argument("muse_glimmer: the head must be [" +
+                                        std::to_string(padded_vocab) + ", " +
+                                        std::to_string(hidden) + "]");
+        }
+        {
+            // The rotation of the sliding-window blocks, as the reference computes it in FP32.
+            std::vector<float> freq(head_dim / 2);
+            for (std::size_t i = 0; i < freq.size(); ++i) {
+                freq[i] = float(1.0 / std::pow(double(config.rope_theta),
+                                               double(2 * i) / double(head_dim)));
+            }
+            inv_freq = DeviceBuffer(freq.size() * 4);
+            inv_freq.copy_from_host(freq.data(), freq.size() * 4);
+        }
+        const int sequences       = int(options.sequences);
+        const std::size_t row_f16 = std::size_t(head_dim) * sizeof(__half);
+        if (kv.sealed()) {
+            sealed = models::SealedSequences(kv.storage, geometry(), sequences, global_slots);
+        }
+        {
+            // The caches are sized up front for every sequence's whole context: refuse with the
+            // numbers rather than fail inside an allocation. Counted here: what grows with the
+            // context or the sequences; the reserve covers the rest of the workspace, the CUDA
+            // graphs (some captured while serving) and a margin.
+            std::size_t needed = 0;
+            const std::size_t f16_row = 2 * row_f16, full_row = full_row_bytes();
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                const std::size_t heads  = std::size_t(kv_heads) * std::size_t(sequences);
+                const std::size_t copies = options.checkpoints ? 2 : 1;
+                needed += config.full_attention[i] ? std::size_t(global_slots) * full_row * heads
+                                                   : copies * std::size_t(ring) * f16_row * heads;
+                if (config.full_attention[i] && kv.sealed()) {
+                    needed += copies * models::SealedSequences::edge_bytes(geometry()) *
+                              std::size_t(sequences);
+                }
+            }
+            needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
+            if (!kv.sealed()) { needed += std::size_t(options.prefill_chunk) * global_slots * 2; }
+            if (kv.quantized()) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
+            if (options.dflash2) {
+                needed += dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
+                                                         DType::FP32, spine_options());
+            }
+            plan_vision();
+            needed += vision_workspace_bytes + media_patch_bytes + media_row_bytes;
+            std::size_t free_bytes = 0, total_bytes = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            const std::size_t reserve = start_reserve();
+            if (needed + reserve > free_bytes) {
+                throw InsufficientMemory(
+                    "Muse Glimmer: the KV cache, checkpoints, prompt buffers and drafter state of " +
+                    std::to_string(sequences) + " sequence(s) of " +
+                    std::to_string(options.max_context) + " tokens need " +
+                    std::to_string(needed >> 20) + " MiB beside " + std::to_string(reserve >> 20) +
+                    " MiB for the workspace and CUDA graphs, and " +
+                    std::to_string(free_bytes >> 20) +
+                    " MiB are free after the weights; lower --max-concurrency or --max-context");
+            }
+        }
+        const auto* ablation        = model.ablation() ? &*model.ablation() : nullptr;
+        const auto* ablation_config = model.ablation_config() ? &*model.ablation_config() : nullptr;
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            const LayerWeights& lw = w.layers[i];
+            LayerPlan p;
+            p.full    = config.full_attention[i];
+            p.qkvg    = projection(model, {lw.query, lw.key, lw.value, lw.gate});
+            p.output  = projection(model, {lw.output});
+            p.gate_up = projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
+            p.down    = projection(model, {lw.mlp_down}, !options.nvfp4_a4);
+            if (options.nvfp4_int8) {
+                for (auto* w : {&p.qkvg, &p.output, &p.gate_up, &p.down}) { route_nvfp4_int8(*w); }
+            }
+            if (p.qkvg.weight.n != qkvg_rows || p.output.weight.n != hidden ||
+                p.gate_up.weight.n != 2 * width || p.down.weight.n != hidden) {
+                throw std::invalid_argument("muse_glimmer: block " + std::to_string(i) +
+                                            "'s projections do not have the config's shapes");
+            }
+            p.input_norm          = fp32(model, lw.input_norm, hidden);
+            p.post_attention_norm = fp32(model, lw.post_attention_norm, hidden);
+            p.ffn_norm            = fp32(model, lw.ffn_norm, hidden);
+            p.post_ffn_norm       = fp32(model, lw.post_ffn_norm, hidden);
+            if (ablation != nullptr) {
+                p.attention_strength = ablation_config->attention_strength[i];
+                p.mlp_strength       = ablation_config->mlp_strength[i];
+                if (p.attention_strength != 0.0f) {
+                    p.attention_direction = fp32(model, ablation->attention[i], hidden);
+                }
+                if (p.mlp_strength != 0.0f) {
+                    p.mlp_direction = fp32(model, ablation->mlp[i], hidden);
+                }
+            }
+            p.slots       = p.full ? global_slots : ring;
+            p.ring        = p.full ? 0 : ring;
+            p.head_stride = std::int64_t(p.slots) * head_dim;
+            p.seq_stride  = p.head_stride * kv_heads;
+            if (p.full && kv.quantized()) {
+                // A row per (sequence, KV head) in each of the four areas, as the F16 caches.
+                const auto plane = [&](KvArea& codes, KvArea& scales, KvCoding coding,
+                                       bool rotated) {
+                    const std::size_t code = kv_code_bytes(coding), scale = kv_scale_bytes(coding);
+                    codes  = KvArea(std::size_t(sequences), kv_heads, std::size_t(p.slots) * code,
+                                    code);
+                    scales = KvArea(std::size_t(sequences), kv_heads,
+                                    std::size_t(p.slots) * scale, scale);
+                    kv_bytes += codes.bytes + scales.bytes;
+                    KvPlaneView view;
+                    view.codes      = static_cast<std::uint8_t*>(codes.p);
+                    view.scales     = static_cast<std::uint8_t*>(scales.p);
+                    view.code_row   = std::int64_t(code);
+                    view.scale_row  = std::int64_t(scale);
+                    view.code_head  = std::int64_t(codes.row_bytes);
+                    view.scale_head = std::int64_t(scales.row_bytes);
+                    view.code_seq   = view.code_head * kv_heads;
+                    view.scale_seq  = view.scale_head * kv_heads;
+                    view.coding     = coding;
+                    view.rotated    = rotated;
+                    return view;
+                };
+                p.k_plane = plane(p.k_codes, p.k_scales, kv.key, kv.rotated_keys);
+                p.v_plane = plane(p.v_codes, p.v_scales, kv.value, false);
+            } else if (p.full && kv.sealed()) {
+                for (const bool values : {false, true}) {
+                    KvArea& area = values ? p.v_codes : p.k_codes;
+                    area         = KvArea(std::size_t(sequences), 1, sealed.sequence_bytes(values),
+                                          sealed.position_bytes(values));
+                    kv_bytes += area.bytes;
+                }
+                p.edges = DeviceBuffer(sealed.edge_bytes() * std::size_t(sequences));
+                p.edges.fill(0);
+                kv_bytes += p.edges.bytes;
+            } else {
+                for (KvArea* area : {&p.k, &p.v}) {
+                    *area = KvArea(std::size_t(sequences), kv_heads,
+                                   std::size_t(p.head_stride) * sizeof(__half), row_f16);
+                    kv_bytes += area->bytes;
+                }
+            }
+            if (options.checkpoints) {
+                // Sized up front with the cache, so a configuration that cannot hold them is
+                // refused at startup instead of failing a request's first checkpoint.
+                for (const auto& rings : ring_buffers(p, 0)) {
+                    p.checkpoint.emplace_back(rings.second * std::size_t(sequences));
+                    kv_bytes += p.checkpoint.back().bytes;
+                }
+            }
+            layers.push_back(std::move(p));
+        }
+        {
+            const std::size_t staging = std::size_t(prefill_ring) * kv_heads * row_f16;
+            staging_k = DeviceBuffer(staging);
+            staging_v = DeviceBuffer(staging);
+            staging_k.fill(0);
+            staging_v.fill(0);
+            kv_bytes += 2 * staging;
+            if (!kv.sealed()) {
+                mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
+                                   std::size_t(options.prefill_chunk) * 2);
+            }
+            if (kv.quantized()) {
+                for (KvArea* area : {&full_stage_k, &full_stage_v}) {
+                    *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
+                }
+            }
+            std::vector<std::int32_t> identity(ops::kMaximumDecodeRows);
+            std::iota(identity.begin(), identity.end(), 0);
+            d_identity = DeviceBuffer(identity.size() * 4);
+            d_identity.copy_from_host(identity.data(), identity.size() * 4);
+            if (kv.sealed()) {
+                std::vector<std::int32_t> slots(
+                    std::max<std::size_t>(options.prefill_chunk, ops::kMaximumDecodeRows));
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    slots[i] = std::int32_t(i) * kv_heads;
+                }
+                d_row_slots = DeviceBuffer(slots.size() * 4);
+                d_row_slots.copy_from_host(slots.data(), slots.size() * 4);
+            }
+        }
+        const int sms = device.multiprocessor_count();
+        // Upper bounds: a step uses as many as its keys fill (a tile of 16 each), so the sliding
+        // window's 2049 keys take 16 splits of eight tiles and a long full-attention context fills
+        // a wave of the kernel.
+        decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
+        decode_splits_sliding = 16;
+        const std::size_t rows = staging_rows();
+        d_tokens    = DeviceBuffer(rows * 4);
+        d_positions = DeviceBuffer(rows * 4);
+        d_sequences = DeviceBuffer(rows * 4);
+        d_slots     = DeviceBuffer(rows * 4);
+        d_starts    = DeviceBuffer(rows * 4);
+        h_staging   = std::make_unique<PinnedHostBuffer>(kStagingRegions * rows * 4);
+        staged      = std::make_unique<CudaCompletionEvent>(device);
+        logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
+        workspace_bytes = plan_workspace();
+        {
+            std::size_t free_bytes = 0, total_bytes = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+            if (workspace_bytes + launch_reserve() > free_bytes) {
+                throw InsufficientMemory(
+                    "Muse Glimmer: the workspace of " + std::to_string(workspace_bytes >> 20) +
+                    " MiB and " + std::to_string(launch_reserve() >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading need more than the " +
+                    std::to_string(free_bytes >> 20) +
+                    " MiB free after the caches; lower --max-concurrency, --max-context or "
+                    "--prefill-chunk");
+            }
+        }
+        workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
+        if (options.dflash2) { make_spine(); }
+        if (tower) {
+            vision_workspace = std::make_unique<WorkspaceArena>(vision_workspace_bytes);
+            media_patches    = DeviceBuffer(media_patch_bytes);
+            media_rows       = DeviceBuffer(media_row_bytes);
+            for (Media& m : media) { m.timer.emplace(device, stream); }
+        }
+    }
+
+    ~Impl() { ninfer::wait_for_stream(stream); }
+
+    // ---- Media ------------------------------------------------------------------------------------
+
+    // The vision tower and its buffers' sizes, when the model holds it and the options admit media:
+    // the patches of the largest image (image_cells rows of 2 x 2 patches) or video group
+    // (frame_cells rows of 2 x 2 pooled 2 x 2 patches), and its rows.
+    void plan_vision() {
+        media.resize(options.sequences);
+        if (!model.vision() || (options.image_cells == 0 && options.frame_cells == 0)) { return; }
+        const VisionConfig& vc = *model.vision_config();
+        video_pool = int(std::lround(std::sqrt(double(vc.video_compression_ratio))));
+        if (video_pool < 1 || std::uint32_t(video_pool * video_pool) != vc.video_compression_ratio ||
+            vc.text_hidden_size != std::uint32_t(hidden)) {
+            throw std::invalid_argument("muse_glimmer: the vision tower's video pooling or width "
+                                        "does not match the implemented geometry");
+        }
+        const std::uint32_t cell = vc.merge_size * vc.merge_size;
+        const std::uint32_t patches =
+            std::max(options.image_cells * cell,
+                     options.frame_cells * cell * std::uint32_t(video_pool * video_pool));
+        media_rows_capacity = std::max(options.image_cells, options.frame_cells);
+        patch_features = std::size_t(3) * vc.patch_temporal * vc.patch_size * vc.patch_size;
+        tower = std::make_unique<VisionTower>(model, patches, options.nvfp4_a4,
+                                              options.nvfp4_int8);
+        vision_workspace_bytes = round_up(tower->workspace_bytes(), kAlign);
+        media_patch_bytes      = round_up(std::size_t(patches) * patch_features * 2, kAlign);
+        media_row_bytes = round_up(std::size_t(media_rows_capacity) * std::size_t(hidden) * 2, kAlign);
+    }
+
+    void set_media(std::uint32_t s, const qwen3_5::PreparedPromptData& prompt) {
+        Media& m = media.at(s);
+        if (!prompt.vision_items.empty() && !tower) {
+            throw std::invalid_argument("Muse Glimmer: this engine runs without its vision tower; "
+                                        "start it with --vision to read images and video");
+        }
+        if (prompt.media_payloads.size() < prompt.vision_items.size()) {
+            throw std::invalid_argument("Muse Glimmer: a media item without its patches");
+        }
+        m.items    = prompt.vision_items;
+        m.payloads = prompt.media_payloads;
+        m.next     = 0;
+        m.timed    = false;
+        m.prior_ms = 0;
+        if (rows_owner.sequence == s) { rows_owner = {}; }
+    }
+
+    void clear_media(std::uint32_t s) {
+        Media& m = media.at(s);
+        m.items.clear();
+        m.payloads.clear();
+        m.next = 0;
+        if (rows_owner.sequence == s) { rows_owner = {}; }
+    }
+
+    [[nodiscard]] double vision_seconds(std::uint32_t s) const {
+        const Media& m = media.at(s);
+        if (!m.timed) { return 0.0; }
+        return (m.prior_ms + m.timer->elapsed_ms()) / 1000.0;
+    }
+
+    // Unit `u` of the sequence's item `index` (an image, or a video's pair of frames u) encoded into
+    // media_rows: from the cache of encoded media when it holds them, else by the tower, and then
+    // kept there.
+    const __nv_bfloat16* unit_rows(std::uint32_t s, std::size_t index, std::size_t u) {
+        auto* out = static_cast<__nv_bfloat16*>(media_rows.p);
+        if (rows_owner.sequence == s && rows_owner.item == index && rows_owner.unit == u) {
+            return out;
+        }
+        const Media& m                               = media[s];
+        const qwen3_5::VisionItem& item              = m.items[index];
+        const qwen3_5::PreparedMediaPayload& payload = *m.payloads.at(index);
+        const bool video  = item.modality == qwen3_5::PromptModality::Video;
+        const int gh      = item.grid.height, gw = item.grid.width;
+        const int pool    = video ? video_pool : 1;
+        const std::size_t units = video ? std::size_t(std::max(item.grid.temporal, 0)) : 1;
+        const std::size_t unit_values = std::size_t(std::max(gh, 0)) * std::size_t(std::max(gw, 0)) *
+                                        patch_features;
+        const auto data = payload.span();
+        if (gh <= 0 || gw <= 0 || gh % (2 * pool) != 0 || gw % (2 * pool) != 0 ||
+            item.token_spans.size() != units || u >= units ||
+            std::size_t(gh) * std::size_t(gw) > tower->max_patches() ||
+            item.token_spans[u].count != VisionTower::rows(gh, gw, pool) ||
+            VisionTower::rows(gh, gw, pool) > media_rows_capacity ||
+            data.size() != units * unit_values) {
+            throw std::invalid_argument("Muse Glimmer: invalid media item");
+        }
+        const std::uint32_t rows   = VisionTower::rows(gh, gw, pool);
+        const std::size_t elements = std::size_t(rows) * std::size_t(hidden);
+        const auto& cache          = options.embeddings;
+        const auto key   = cache.key(item, payload, u * unit_values, rows, std::uint64_t(hidden));
+        const bool keyed = cache.cache != nullptr && key.elements() == elements;
+        rows_owner       = {};
+        if (keyed) {
+            if (const auto hit = cache.cache->lookup(key); hit && hit.elements == elements) {
+                CUDA_CHECK(cudaMemcpyAsync(out, hit.span().data(), hit.span().size_bytes(),
+                                           cudaMemcpyHostToDevice, stream));
+                // The lease keeps the cached rows until the copy has read them.
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                rows_owner = {s, index, u};
+                return out;
+            }
+        }
+        // A pageable source: the call returns once its bytes are staged.
+        CUDA_CHECK(cudaMemcpyAsync(media_patches.p, data.data() + u * unit_values,
+                                   unit_values * 2, cudaMemcpyHostToDevice, stream));
+        tower->encode(static_cast<const __nv_bfloat16*>(media_patches.p), gh, gw, pool, out,
+                      *vision_workspace, stream);
+        if (keyed) {
+            (void)cache.cache->capture(key, [&](std::span<std::uint16_t> output) {
+                CUDA_CHECK(cudaMemcpyAsync(output.data(), out, output.size_bytes(),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+            });
+        }
+        rows_owner = {s, index, u};
+        return out;
+    }
+
+    // The media rows of the sequence's positions [from, from + n) in place of their embeddings in
+    // h (FP32 [n][hidden]); items wholly before them are in the sequence's state.
+    void inject(std::uint32_t s, std::uint32_t from_position, int n, float* h) {
+        Media& m = media[s];
+        const std::size_t from = from_position, until = from + std::size_t(n);
+        bool started = false;
+        while (m.next < m.items.size()) {
+            const qwen3_5::VisionItem& item = m.items[m.next];
+            if (item.token_spans.empty() || item.token_spans.front().begin >= until) { break; }
+            for (std::size_t u = 0; u < item.token_spans.size(); ++u) {
+                const qwen3_5::TokenSpan span = item.token_spans[u];
+                const std::size_t start = std::max(from, span.begin);
+                const std::size_t end   = std::min(until, span.begin + span.count);
+                if (start >= end) { continue; }
+                if (!started) {
+                    // One event pair per sequence: read it before it times another stretch.
+                    if (m.timed) {
+                        CUDA_CHECK(ninfer::wait_for_stream(stream));
+                        m.prior_ms += m.timer->elapsed_ms();
+                    }
+                    m.timer->start();
+                    started = true;
+                }
+                const __nv_bfloat16* rows = unit_rows(s, m.next, u);
+                vision_kernels::overlay(h + (start - from) * std::size_t(hidden),
+                                        rows + (start - span.begin) * std::size_t(hidden),
+                                        int(end - start), hidden, stream);
+            }
+            const qwen3_5::TokenSpan last = item.token_spans.back();
+            if (last.begin + last.count > until) { break; }
+            m.payloads[m.next].reset();
+            if (rows_owner.sequence == s && rows_owner.item == m.next) { rows_owner = {}; }
+            ++m.next;
+        }
+        if (started) {
+            m.timer->record_stop();
+            m.timed = true;
+        }
+    }
+    Impl(const Impl&)            = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    // ---- Drafter ----------------------------------------------------------------------------------
+
+    // The drafter's state: a lane per sequence and one per checkpoint; a prompt chunk's kept rows
+    // (the last window of them) or a decode or verification call's rows of taps; and proposals
+    // for up to eight sequences at once, which a decode step of more rows commits eight at a time.
+    static constexpr std::uint32_t kSpineRows = 8;
+    [[nodiscard]] dspine::RuntimeOptions spine_options() const {
+        const std::uint32_t ring_window = model.dflash2_config()->sliding_window;
+        dspine::RuntimeOptions o;
+        o.sequences       = options.sequences;
+        o.kept_states     = options.checkpoints ? 1 : 0;
+        o.max_context     = options.max_context;
+        o.draft_tokens    = options.draft_tokens;
+        o.draft_rows      = std::min(options.sequences, kSpineRows);
+        o.commit_rows     = std::min(options.sequences, kSpineRows);
+        o.feature_columns = std::max<std::uint32_t>(std::min(options.prefill_chunk, ring_window),
+                                                    std::uint32_t(decode_rows()));
+        const auto columns = static_cast<std::int32_t>(o.draft_tokens * o.draft_rows);
+        o.head_bytes       = round_up(std::size_t(columns) * padded_vocab * 4, kAlign) +
+                       linear_bytes(head, std::max(columns, 1)) + kAlign;
+        o.cuda_graphs = options.cuda_graphs;
+        return o;
+    }
+
+    // The drafter reads the target's token rows as the table holds them (before the embedding's
+    // norm, as the release's drafter embeds them) and its head's logits linear in the hidden rows
+    // (times output_multiplier, before the soft cap). Its vocabulary is the head's scored rows:
+    // the padding rows past them are zero, and no token of a sequence reaches them.
+    void make_spine() {
+        dspine::Target target;
+        target.hidden = std::uint32_t(hidden);
+        target.vocab  = std::uint32_t(vocab);
+        target.layers = config.num_hidden_layers;
+        target.domain = static_cast<std::int32_t>(model.resources().public_token_count);
+        target.logits = DType::FP32;
+        target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
+            kernels::embed(embedding, static_cast<const std::int32_t*>(ids.data), ids.ne[0], eps,
+                           nullptr, static_cast<__nv_bfloat16*>(rows.data), on);
+        };
+        target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
+                             cudaStream_t on) {
+            const int n = x.ne[1];
+            auto scope  = work.scope();
+            auto* plane =
+                static_cast<float*>(work.alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
+            Tensor out(plane, DType::FP32, {padded_vocab, n});
+            ops::linear(x, head.weight, out, head.policy, work, on);
+            kernels::scale_logits(plane, padded_vocab, vocab, n, multiplier,
+                                  static_cast<float*>(logits.data), logits.ne[0], on);
+        };
+        spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),
+                                                  std::move(target), spine_options());
+        // Target layer v is block v's input, the output of the block before it; the last one,
+        // num_hidden_layers, the final norm's rows.
+        spine_tap_after.assign(layers.size(), -1);
+        for (std::size_t v = 1; v < layers.size(); ++v) {
+            spine_tap_after[v - 1] = spine->tap_of(std::uint32_t(v));
+        }
+        spine_final_tap = spine->tap_of(std::uint32_t(layers.size()));
+        if (spine->tap_of(0) >= 0) {
+            throw std::invalid_argument("muse_glimmer DFlash2: a tap of the token rows");
+        }
+    }
+
+    // Tap `tap` of the drafter (none when negative): rows [first, first + n) of FP32 rows [T][H]
+    // into feature columns [0, n).
+    void store_tap(int tap, const float* rows, int first, int n) {
+        if (!spine || tap < 0 || n <= 0) { return; }
+        spine->store_tap(std::uint32_t(tap),
+                         Tensor(const_cast<float*>(rows) + std::int64_t(first) * hidden,
+                                DType::FP32, {hidden, n}),
+                         0, stream);
+    }
+
+    // ---- Sizes ------------------------------------------------------------------------------------
+
+    // The startup check's room for the workspace and the CUDA graphs: 1.5 GiB at the full
+    // 2048-token chunk; a narrower chunk keeps 512 MiB and then checks the planned workspace with
+    // launch_reserve() beside it.
+    static constexpr std::uint32_t kFullChunk   = 2048;
+    static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
+    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
+    [[nodiscard]] std::size_t launch_reserve() const {
+        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
+    }
+    [[nodiscard]] std::size_t start_reserve() const {
+        return options.prefill_chunk >= kFullChunk ? std::size_t(1536) << 20
+                                                   : std::size_t(512) << 20;
+    }
+
+    // Bytes of one (sequence, KV head)'s position in a full block: K and V.
+    [[nodiscard]] std::size_t full_row_bytes() const {
+        if (kv.sealed()) {
+            return (models::SealedSequences::position_bytes(kv.storage, geometry(), false) +
+                    models::SealedSequences::position_bytes(kv.storage, geometry(), true)) /
+                   std::size_t(kv_heads);
+        }
+        if (!kv.quantized()) { return 2 * std::size_t(head_dim) * sizeof(__half); }
+        return std::size_t(kv_code_bytes(kv.key) + kv_scale_bytes(kv.key) +
+                           kv_code_bytes(kv.value) + kv_scale_bytes(kv.value));
+    }
+
+    [[nodiscard]] ops::AttentionHeadGeometry geometry() const {
+        return {.head_dim = head_dim, .query_heads = query_heads, .kv_heads = kv_heads};
+    }
+
+    // A full block's areas, by position: the F16 caches, the quantized planes or the sealed pages;
+    // none for a sliding block.
+    [[nodiscard]] std::vector<const KvArea*> full_areas(const LayerPlan& p) const {
+        if (!p.full) { return {}; }
+        if (kv.sealed()) { return {&p.k_codes, &p.v_codes}; }
+        if (!kv.quantized()) { return {&p.k, &p.v}; }
+        return {&p.k_codes, &p.k_scales, &p.v_codes, &p.v_scales};
+    }
+
+    static constexpr std::size_t kStagingRegions = 5;
+    static constexpr int kHeadRows = 64;  // head columns per FP32 plane pass
+    static constexpr int kMlpRows  = 512; // tokens per FP32 [gate; up] plane
+
+    // Rows of a decode or verification call: a decode step of every sequence (up to
+    // ops::kMaximumDecodeRows), a verification of one sequence's anchor and drafts, or of up to
+    // three sequences' anchors and one draft each.
+    [[nodiscard]] int decode_rows() const {
+        return std::min<int>(ops::kMaximumDecodeRows,
+                             std::max<int>({int(options.sequences), int(verify_drafts) + 1,
+                                            verify_drafts > 0
+                                                ? 2 * std::min<int>(int(options.sequences), 3)
+                                                : 1}));
+    }
+
+    // Rows the staging buffers hold: a prompt chunk's tokens or a decode call's rows.
+    [[nodiscard]] std::size_t staging_rows() const {
+        return std::max<std::size_t>(options.prefill_chunk, std::size_t(decode_rows()));
+    }
+
+    [[nodiscard]] static std::size_t linear_bytes(const ops::SingleProjectionWeight& w,
+                                                  int columns) {
+        return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
+                                                    w.policy, 1, std::max(columns, 1));
+    }
+
+    std::size_t plan_workspace() const {
+        // Every row-proportional buffer at the widest call: a prompt chunk or a decode call.
+        const std::size_t t        = std::max<std::size_t>(options.prefill_chunk, decode_rows());
+        const std::size_t h        = hidden;
+        const std::size_t q_floats = std::size_t(query_heads) * head_dim;
+        const std::size_t mlp_rows = std::min<std::size_t>(t, kMlpRows);
+        std::size_t bytes          = 0;
+        const auto add             = [&](std::size_t n) { bytes += round_up(n, kAlign); };
+        add(t * h * 4);                         // residual
+        add(t * h * 2);                         // normalized input
+        add(t * h * 2);                         // MLP input
+        add(t * h * 4);                         // final-normed FP32 rows (the drafter's tap)
+        add(t * std::size_t(qkvg_rows) * 4);    // [Q; K; V; gate] FP32
+        add(t * q_floats * 4);                  // q
+        add(t * q_floats * 4);                  // attention out FP32
+        add(t * q_floats * 2);                  // gated attention BF16
+        add(t * h * 4);                         // a sublayer's output
+        add(mlp_rows * 2 * std::size_t(width) * 4); // [gate; up] FP32
+        add(t * std::size_t(width) * 2);        // SwiGLU BF16
+        add(t * std::size_t(prefill_ring) * 2); // sliding-window mask
+        add(t * 2 * 4);                         // its attention windows
+        add(t * 2 * 4);                         // the full-attention mask's windows
+        add(gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, int(t)));
+        add(std::size_t(kHeadRows) * padded_vocab * 4); // head FP32 plane
+        std::size_t linear = 0;
+        {
+            const LayerPlan& p = layers.front();
+            linear = std::max({linear_bytes(p.qkvg, int(t)), linear_bytes(p.output, int(t)),
+                               linear_bytes(p.gate_up, int(mlp_rows)), linear_bytes(p.down, int(t)),
+                               linear_bytes(head, kHeadRows)});
+        }
+        add(linear);
+        if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
+            add(std::size_t(decode_rows()) * 2 * kv_heads * head_dim * sizeof(__half));
+        }
+        if (kv.sealed()) { // a pass's staged rows and its attention
+            add(t * 2 * kv_heads * head_dim * sizeof(__half));
+            add(std::max(sealed.workspace_bytes(1, int(t)),
+                         sealed.workspace_bytes(decode_rows(), 1)));
+        }
+        add(kernels::decode_attention_workspace_floats(
+                decode_rows(), query_heads, std::max(decode_splits_full, decode_splits_sliding)) *
+            4);
+        return bytes + (std::size_t(16) << 20);
+    }
+
+    // ---- KV storage -------------------------------------------------------------------------------
+
+    // Stores F16 rows [src_first, src_first + rows) of a block's staging (head stride
+    // src_head_stride) into its planes: slot dst_first + r of `sequence`, or with `slots` and
+    // `sequences` (a decode call) row r's.
+    void store_rows(const LayerPlan& p, const __half* k, const __half* v,
+                    std::int64_t src_head_stride, int src_first, int rows, int dst_first,
+                    int sequence, const std::int32_t* slots, const std::int32_t* sequences) {
+        for (const auto& [src, plane] : {std::pair{k, p.k_plane}, std::pair{v, p.v_plane}}) {
+            kernels::KvStoreArgs store;
+            store.src             = src;
+            store.src_head_stride = src_head_stride;
+            store.src_first       = src_first;
+            store.dst_slots       = slots;
+            store.dst_first       = dst_first;
+            store.sequences       = sequences;
+            store.sequence        = sequence;
+            store.rows            = rows;
+            store.heads           = kv_heads;
+            store.dst             = plane;
+            kernels::kv_store(store, stream);
+        }
+    }
+
+    [[nodiscard]] static models::SealedSequences::Layer sealed_layer(const LayerPlan& p) {
+        return {.keys   = static_cast<std::uint8_t*>(p.k_codes.p),
+                .values = static_cast<std::uint8_t*>(p.v_codes.p),
+                .edges  = static_cast<std::uint8_t*>(p.edges.p)};
+    }
+
+    // Seals the pages that `sequence`'s rows [first, end) completed, once a decode step or a
+    // verification's kept rows are the sequence's.
+    void seal_rows(std::uint32_t sequence, std::uint32_t first, std::uint32_t end) {
+        if (!kv.sealed() || first / kPagedKVPageSize == end / kPagedKVPageSize) { return; }
+        std::vector<models::SealedSequences::Layer> full;
+        for (const LayerPlan& p : layers) {
+            if (p.full) { full.push_back(sealed_layer(p)); }
+        }
+        sealed.seal(full, sequence, first, end, stream);
+    }
+
+    // A call of `rows` rows over a sealed full block: queries [rows][query heads][D] in FP32 and
+    // the staged keys and values [rows][KV heads][D] in F16.
+    [[nodiscard]] models::SealedSequences::Call sealed_call(float* q, __half* k, __half* v,
+                                                            int call_width, int batch) const {
+        models::SealedSequences::Call call;
+        call.queries = Tensor(q, DType::FP32, {head_dim, query_heads, call_width, batch});
+        call.keys    = Tensor(k, DType::FP16, {head_dim, kv_heads, call_width, batch});
+        call.values  = Tensor(v, DType::FP16, {head_dim, kv_heads, call_width, batch});
+        call.width   = call_width;
+        call.batch   = batch;
+        call.scale   = 1.0f / std::sqrt(float(head_dim));
+        return call;
+    }
+
+    // ---- Staging and products ---------------------------------------------------------------------
+
+    // Tokens, positions, and when given sequences, a branch pass's slots and branch starts, to the
+    // device.
+    void stage(std::span<const std::int32_t> a, std::span<const std::int32_t> b,
+               std::span<const std::int32_t> c, std::span<const std::int32_t> g = {},
+               std::span<const std::int32_t> k = {}) {
+        staged->synchronize();
+        auto* host             = static_cast<std::int32_t*>(h_staging->data());
+        const std::size_t rows = staging_rows();
+        if (a.size() > rows || b.size() > rows || c.size() > rows || g.size() > rows ||
+            k.size() > rows) {
+            throw std::invalid_argument("muse_glimmer executor: staging overflow");
+        }
+        std::copy(a.begin(), a.end(), host);
+        std::copy(b.begin(), b.end(), host + rows);
+        std::copy(c.begin(), c.end(), host + 2 * rows);
+        std::copy(g.begin(), g.end(), host + 3 * rows);
+        std::copy(k.begin(), k.end(), host + 4 * rows);
+        CUDA_CHECK(cudaMemcpyAsync(d_tokens.p, host, a.size() * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_positions.p, host + rows, b.size() * 4,
+                                   cudaMemcpyHostToDevice, stream));
+        if (!c.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(d_sequences.p, host + 2 * rows, c.size() * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        if (!g.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(d_slots.p, host + 3 * rows, g.size() * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        if (!k.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(d_starts.p, host + 4 * rows, k.size() * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        staged->record(stream);
+    }
+
+    // The staged tokens' rows, normalized (the embedding's weightless norm), into FP32 h [T][H].
+    void embed(int tokens, float* h) {
+        kernels::embed(embedding, static_cast<const std::int32_t*>(d_tokens.p), tokens, eps, h,
+                       nullptr, stream);
+    }
+
+    // out FP32 [T][N] = w x for BF16 rows x [T][K].
+    void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t) {
+        const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
+        Tensor o(out, DType::FP32, {w.weight.n, t});
+        ops::linear(in, w.weight, o, w.policy, *workspace, stream);
+    }
+
+    // The attention sublayer's output y (FP32 [T][H]) into the residual: the ablation, the post
+    // norm, and the MLP's normalized input.
+    void attention_tail(const LayerPlan& p, float* h, const float* y, int t,
+                        __nv_bfloat16* mlp_x) {
+        kernels::TailArgs a;
+        a.h         = h;
+        a.y         = y;
+        a.hidden    = hidden;
+        a.tokens    = t;
+        a.direction = p.attention_direction;
+        a.strength  = p.attention_strength;
+        a.post_norm = p.post_attention_norm;
+        a.post_eps  = post_eps;
+        a.next_norm = p.ffn_norm;
+        a.next_eps  = eps;
+        a.next_out  = mlp_x;
+        kernels::tail(a, stream);
+    }
+
+    // The MLP of rows mlp_x into the residual, and the next block's normalized input (`next_out`,
+    // and with `next_f32` FP32 too): its [gate; up] product in planes of kMlpRows tokens, SwiGLU,
+    // the down product over every row, the ablation and the post norm.
+    void mlp(const LayerPlan& p, float* h, const __nv_bfloat16* mlp_x, int t,
+             const float* next_norm, __nv_bfloat16* next_out, float* next_f32) {
+        auto scope = workspace->scope();
+        auto* mid  = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(t) * width * 2).data);
+        {
+            auto plane_scope = workspace->scope();
+            const int rows   = std::min(t, kMlpRows);
+            auto* gate_up    = static_cast<float*>(
+                workspace->alloc_bytes(std::size_t(rows) * 2 * width * 4).data);
+            for (int at = 0; at < t; at += kMlpRows) {
+                const int n = std::min(kMlpRows, t - at);
+                project(mlp_x + std::int64_t(at) * hidden, p.gate_up, gate_up, n);
+                kernels::swiglu(gate_up, n, width, mid + std::int64_t(at) * width, stream);
+            }
+        }
+        auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+        project(mid, p.down, y, t);
+        kernels::TailArgs a;
+        a.h         = h;
+        a.y         = y;
+        a.hidden    = hidden;
+        a.tokens    = t;
+        a.direction = p.mlp_direction;
+        a.strength  = p.mlp_strength;
+        a.post_norm = p.post_ffn_norm;
+        a.post_eps  = post_eps;
+        a.next_norm = next_norm;
+        a.next_eps  = eps;
+        a.next_out  = next_out;
+        a.next_f32  = next_f32;
+        kernels::tail(a, stream);
+    }
+
+    // The o-projection of the gated attention rows (BF16 [T][Hq D]) and the block's rest: the MLP
+    // and the next block's input (x; after the last block the final-normed rows, and into
+    // final_f32 when the drafter reads them).
+    void block_rest(std::size_t li, float* h, const __nv_bfloat16* gated, int t, __nv_bfloat16* x,
+                    __nv_bfloat16* mlp_x, float* final_f32) {
+        const LayerPlan& p = layers[li];
+        {
+            auto scope = workspace->scope();
+            auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+            project(gated, p.output, y, t);
+            attention_tail(p, h, y, t, mlp_x);
+        }
+        const bool last = li + 1 == layers.size();
+        mlp(p, h, mlp_x, t, last ? final_norm : layers[li + 1].input_norm, x,
+            last ? final_f32 : nullptr);
+    }
+
+    // The head of `rows` final-normed rows x into logits_bf16 columns [first, first + rows).
+    void head_logits(const __nv_bfloat16* rows_x, int rows, int first) {
+        for (int at = 0; at < rows; at += kHeadRows) {
+            const int n = std::min(kHeadRows, rows - at);
+            auto scope  = workspace->scope();
+            auto* plane = static_cast<float*>(
+                workspace->alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
+            project(rows_x + std::int64_t(at) * hidden, head, plane, n);
+            kernels::softcap(plane, padded_vocab, vocab, n, multiplier, cap,
+                             static_cast<__nv_bfloat16*>(logits_bf16.p) +
+                                 std::int64_t(first + at) * vocab,
+                             stream);
+        }
+    }
+
+    // ---- Prompt chunks ----------------------------------------------------------------------------
+
+    // One sequence's rows in a prompt pass: its first position, its first row and its rows in the
+    // pass, the logit rows its last rows leave, and (set by pass()) its full-attention slots and
+    // where its rows of the full-attention mask begin, in halves.
+    struct PassPiece {
+        std::uint32_t sequence = 0;
+        std::uint32_t first    = 0;
+        int row                = 0;
+        int t                  = 0;
+        int logit_rows         = 0;
+        int full_slots         = 0;
+        std::size_t mask_at    = 0;
+        std::uint32_t state_at = 0;
+    };
+
+    // With `branches` (forward_branches): the chunk is those branches' tokens one after another,
+    // each continuing the sequence at its position, and `logit_rows` is their count. With `shared`
+    // (forward_prompt_branches) the chunk's first `shared` tokens continue the sequence ahead of
+    // the branches, which continue it from there; the sequence keeps those rows and stops there.
+    void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                 std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
+                 std::uint32_t shared = 0, std::uint32_t state_at = 0) {
+        const int t = int(tokens.size());
+        if (sequence >= options.sequences || t <= 0 || std::uint32_t(t) > options.prefill_chunk ||
+            logit_rows > std::min<std::uint32_t>(t, kMaxLogitRows) ||
+            (logit_rows == 0 && !branches.empty())) {
+            throw std::invalid_argument("muse_glimmer forward: invalid call");
+        }
+        if (!branches.empty() &&
+            (logit_rows != branches.size() || shared >= std::uint32_t(t) ||
+             std::accumulate(branches.begin(), branches.end(), std::uint64_t{0}) !=
+                 std::uint64_t(t) - shared ||
+             std::find(branches.begin(), branches.end(), 0U) != branches.end())) {
+            throw std::invalid_argument("muse_glimmer forward_branches: invalid branches");
+        }
+        std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
+                                                .first      = positions[sequence],
+                                                .t          = t,
+                                                .logit_rows = int(logit_rows),
+                                                .state_at   = state_at}};
+        pass(pieces, tokens, branches, shared);
+    }
+
+    void forward_pieces(std::span<const PromptPiece> in) {
+        if (in.empty() || in.size() > options.sequences) {
+            throw std::invalid_argument("muse_glimmer forward_pieces: invalid call");
+        }
+        if (spine) {
+            throw std::logic_error("muse_glimmer forward_pieces: a drafter's pass is one "
+                                   "sequence's");
+        }
+        std::vector<PassPiece> pieces;
+        std::vector<std::int32_t> tokens;
+        std::vector<char> seen(options.sequences, 0);
+        for (const PromptPiece& piece : in) {
+            if (piece.sequence >= options.sequences || seen[piece.sequence] != 0 ||
+                piece.tokens.empty()) {
+                throw std::invalid_argument("muse_glimmer forward_pieces: invalid piece");
+            }
+            seen[piece.sequence] = 1;
+            pieces.push_back(PassPiece{.sequence   = piece.sequence,
+                                       .first      = positions[piece.sequence],
+                                       .row        = int(tokens.size()),
+                                       .t          = int(piece.tokens.size()),
+                                       .logit_rows = piece.logits ? 1 : 0});
+            tokens.insert(tokens.end(), piece.tokens.begin(), piece.tokens.end());
+        }
+        if (tokens.size() > options.prefill_chunk) {
+            throw std::invalid_argument("muse_glimmer forward_pieces: more tokens than a prompt "
+                                        "chunk");
+        }
+        pass(pieces, tokens, {}, 0);
+    }
+
+    // Executor::score: chunks of one head call's rows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take) {
+        const ScoreRows rows{.take = &take, .first = first_row};
+        models::score_chunks(tokens, std::min(options.prefill_chunk, kMaxLogitRows), rows,
+                             [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                                 forward(sequence, part, logit_rows);
+                                 return row_logits(part.size());
+                             });
+    }
+
+    // The first `rows` logit rows.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
+    }
+
+    // The attention windows of a pass's masks (gguf::flash_attention_windows), each piece's at
+    // twice its first row: the sliding ring's and the full-attention prefix's.
+    struct Windows {
+        int* ring = nullptr;
+        int* full = nullptr;
+    };
+
+    Windows attention_windows(std::span<const PassPiece> pieces, int t, const __half* mask_ring,
+                              const __half* mask_full) {
+        Windows w;
+        w.ring = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
+        if (mask_full != nullptr) {
+            w.full = static_cast<int*>(workspace->alloc_bytes(std::size_t(t) * 2 * 4).data);
+        }
+        for (const PassPiece& pc : pieces) {
+            gguf::flash_attention_windows(head_dim, mask_ring + std::size_t(pc.row) * prefill_ring,
+                                          prefill_ring, pc.t, prefill_ring,
+                                          w.ring + 2 * std::size_t(pc.row), stream);
+            if (mask_full == nullptr) { continue; }
+            gguf::flash_attention_windows(head_dim, mask_full + pc.mask_at, pc.full_slots, pc.t,
+                                          pc.full_slots, w.full + 2 * std::size_t(pc.row), stream);
+        }
+        return w;
+    }
+
+    // A prompt piece's rows over its sequence's sealed cache: the rows it keeps in one call, then
+    // each branch's in its own, which continues the sequence from them. `out` is null in a pass
+    // that stores its rows alone.
+    void sealed_piece(const LayerPlan& p, const PassPiece& pc, float* q, __half* k, __half* v,
+                      const std::int32_t* d_pos, std::span<const std::uint32_t> branches,
+                      std::uint32_t shared, __nv_bfloat16* out) {
+        const auto run = [&](int row, int call_width, bool branch) {
+            if (call_width == 0) { return; }
+            auto call      = sealed_call(q + std::int64_t(row) * query_heads * head_dim,
+                                         k + std::int64_t(row) * kv_heads * head_dim,
+                                         v + std::int64_t(row) * kv_heads * head_dim, call_width, 1);
+            call.positions = d_pos + row;
+            call.sequences = static_cast<const std::int32_t*>(d_identity.p) + pc.sequence;
+            call.branch    = branch;
+            call.out = out == nullptr ? nullptr : out + std::int64_t(row) * query_heads * head_dim;
+            const auto layer = sealed_layer(p);
+            sealed.attend(layer, call, *workspace, stream);
+            if (!branch && call_width <= kPagedKVPageSize) {
+                const std::uint32_t first = pc.first + std::uint32_t(row);
+                sealed.seal({&layer, 1}, pc.sequence, first, first + std::uint32_t(call_width),
+                            stream);
+            }
+        };
+        int row = branches.empty() ? pc.t : int(shared);
+        run(0, row, false);
+        for (const std::uint32_t branch_width : branches) {
+            run(row, int(branch_width), true);
+            row += int(branch_width);
+        }
+    }
+
+    // Block `li` of a prompt pass over the rows of `pieces` (t in all, at h and x), with the masks
+    // and positions pass() staged for them: its keys, values and attention piece by piece, then
+    // the rest over every row, and the drafter's taps of rows [tap_first, tap_first + tap_rows).
+    // False when it was a last full block that only wrote its keys and values (`kv_only`, no
+    // logits, and no drafter tap of its output).
+    bool run_block(std::size_t li, std::span<const PassPiece> pieces, int t, float* h,
+                   __nv_bfloat16* x, __nv_bfloat16* mlp_x, float* final_f32, __half* mask_ring,
+                   __half* mask_full, const Windows& windows, int widest,
+                   const std::int32_t* d_pos, bool kv_only, bool last_tap,
+                   std::span<const std::uint32_t> branches, std::uint32_t shared, int tap_first,
+                   int tap_rows) {
+        const bool branching            = !branches.empty();
+        const int q_floats              = query_heads * head_dim;
+        const std::int64_t stage_stride = std::int64_t(prefill_ring) * head_dim;
+        const LayerPlan& p = layers[li];
+        auto layer_scope   = workspace->scope();
+        auto* qkvg =
+            static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * qkvg_rows * 4).data);
+        project(x, p.qkvg, qkvg, t);
+        auto* q = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
+        const bool quantized = p.full && kv.quantized();
+        const bool seals     = p.full && kv.sealed();
+        const bool attends   = !(kv_only && p.full && li + 1 == layers.size() && !last_tap);
+        float* attn          = nullptr;
+        void* fa_space       = nullptr;
+        std::size_t fa_bytes = 0;
+        // The gated attention rows, BF16; a sealed block attends into them, then gates in place.
+        __nv_bfloat16* gated = nullptr;
+        // A sealed block's staged rows.
+        __half* sealed_rows = nullptr;
+        if (attends) {
+            gated = static_cast<__nv_bfloat16*>(
+                workspace->alloc_bytes(std::size_t(t) * q_floats * 2).data);
+        }
+        if (seals) {
+            sealed_rows = static_cast<__half*>(
+                workspace->alloc_bytes(std::size_t(t) * 2 * kv_heads * head_dim * sizeof(__half))
+                    .data);
+        } else if (attends) {
+            attn = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
+            fa_bytes =
+                gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, widest);
+            // Pascal's flash attention keeps no stream-k partials: its workspace is empty.
+            if (fa_bytes != 0) { fa_space = workspace->alloc_bytes(fa_bytes).data; }
+        }
+        for (const PassPiece& pc : pieces) {
+            const int first = int(pc.first);
+            kernels::QkvArgs qa;
+            qa.qkvg        = qkvg + std::int64_t(pc.row) * qkvg_rows;
+            qa.tokens      = pc.t;
+            qa.query_heads = query_heads;
+            qa.kv_heads    = kv_heads;
+            qa.eps         = eps;
+            qa.q_scale     = q_scale;
+            qa.positions   = d_pos + pc.row;
+            qa.inv_freq    = p.full ? nullptr : static_cast<const float*>(inv_freq.p);
+            qa.q_out       = q + std::int64_t(pc.row) * q_floats;
+            qa.sequence    = int(pc.sequence);
+            qa.slots       = branching ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
+            // A sliding block attends over the staging ring: the window before the piece first
+            // comes over from the sequence's ring, the piece's keys land there, and the window
+            // that ends the piece goes back. A full block's keys and values land in the
+            // sequence's cache, or a quantized one's in the F16 staging, from which they go into
+            // its planes.
+            const std::int64_t seq_offset =
+                quantized ? 0 : std::int64_t(pc.sequence) * p.seq_stride;
+            const __half* full_k = quantized ? static_cast<const __half*>(full_stage_k.p)
+                                             : static_cast<const __half*>(p.k.p) + seq_offset;
+            const __half* full_v = quantized ? static_cast<const __half*>(full_stage_v.p)
+                                             : static_cast<const __half*>(p.v.p) + seq_offset;
+            if (seals) {
+                const std::int64_t kv_floats = std::int64_t(kv_heads) * head_dim;
+                __half* k                    = sealed_rows + std::int64_t(pc.row) * kv_floats;
+                __half* v                    = k + std::int64_t(t) * kv_floats;
+                qa.k_cache                   = k;
+                qa.v_cache                   = v;
+                qa.sequence                  = 0;
+                qa.head_stride               = head_dim;
+                qa.slots                     = static_cast<const std::int32_t*>(d_row_slots.p);
+                kernels::qkv_post(qa, stream);
+                sealed_piece(p, pc, qa.q_out, k, v, d_pos + pc.row, branches, shared,
+                             attends ? gated + std::int64_t(pc.row) * q_floats : nullptr);
+                continue;
+            }
+            kernels::RingCopyArgs keep;
+            keep.kv_heads = kv_heads;
+            keep.head_dim = head_dim;
+            if (!p.full) {
+                keep.src_k           = static_cast<const __half*>(p.k.p) + seq_offset;
+                keep.src_v           = static_cast<const __half*>(p.v.p) + seq_offset;
+                keep.dst_k           = static_cast<__half*>(staging_k.p);
+                keep.dst_v           = static_cast<__half*>(staging_v.p);
+                keep.src_head_stride = p.head_stride;
+                keep.dst_head_stride = stage_stride;
+                keep.src_ring        = p.ring;
+                keep.dst_ring        = prefill_ring;
+                keep.begin           = std::max(0, first - window);
+                keep.end             = first;
+                kernels::ring_copy(keep, stream);
+                qa.k_cache     = static_cast<__half*>(staging_k.p);
+                qa.v_cache     = static_cast<__half*>(staging_v.p);
+                qa.sequence    = 0;
+                qa.head_stride = stage_stride;
+                qa.ring        = prefill_ring;
+            } else {
+                // full_k and full_v start at the sequence's rows (or the staging's), so the
+                // kernel adds no sequence offset.
+                qa.k_cache     = const_cast<__half*>(full_k);
+                qa.v_cache     = const_cast<__half*>(full_v);
+                qa.sequence    = 0;
+                qa.seq_stride  = 0;
+                qa.head_stride = p.head_stride;
+            }
+            kernels::qkv_post(qa, stream);
+            if (quantized) {
+                // The piece's rows into the planes (slot = position, a branch pass's too), then
+                // every row up to the piece's end back into the staging as the planes hold them.
+                store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
+                           int(pc.sequence), nullptr, nullptr);
+                for (const auto& [plane, dst] :
+                     {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
+                    if (!attends) { break; }
+                    kernels::KvLoadArgs load;
+                    load.src             = plane;
+                    load.sequence        = int(pc.sequence);
+                    load.begin           = 0;
+                    load.end             = first + pc.t;
+                    load.heads           = kv_heads;
+                    load.dst             = const_cast<__half*>(dst);
+                    load.dst_head_stride = p.head_stride;
+                    kernels::kv_load(load, stream);
+                }
+            }
+            if (!attends) { continue; }
+            float* piece_q = q + std::int64_t(pc.row) * q_floats;
+            if (quantized && p.k_plane.rotated) {
+                ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
+            }
+            gguf::FlashAttentionArgs fa;
+            fa.head_dim       = head_dim;
+            fa.query_heads    = query_heads;
+            fa.kv_heads       = kv_heads;
+            fa.tokens         = pc.t;
+            fa.q              = piece_q;
+            fa.q_token_stride = q_floats;
+            fa.k = p.full ? full_k : static_cast<const __half*>(staging_k.p);
+            fa.v = p.full ? full_v : static_cast<const __half*>(staging_v.p);
+            fa.row_bytes  = std::int64_t(head_dim) * 2;
+            fa.head_bytes = (p.full ? p.head_stride : stage_stride) * 2;
+            fa.slots      = p.full ? pc.full_slots : prefill_ring;
+            fa.mask       = p.full ? mask_full + pc.mask_at
+                                   : mask_ring + std::size_t(pc.row) * prefill_ring;
+            fa.mask_row_halves = fa.slots;
+            fa.windows = (p.full ? windows.full : windows.ring) + 2 * std::size_t(pc.row);
+            fa.out     = attn + std::int64_t(pc.row) * q_floats;
+            fa.scale   = 1.0f / std::sqrt(float(head_dim));
+            gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+            // The window that ends the sequence's rows of the piece goes back: all of them, or a
+            // branch pass's shared rows (the branches' rows lie past them, later in the ring).
+            const int kept = first + (branching ? int(shared) : pc.t);
+            if (!p.full && kept > first) {
+                kernels::RingCopyArgs back = keep;
+                std::swap(back.src_head_stride, back.dst_head_stride);
+                std::swap(back.src_ring, back.dst_ring);
+                back.src_k = static_cast<const __half*>(staging_k.p);
+                back.src_v = static_cast<const __half*>(staging_v.p);
+                back.dst_k = static_cast<__half*>(p.k.p) + seq_offset;
+                back.dst_v = static_cast<__half*>(p.v.p) + seq_offset;
+                back.begin = std::max(0, kept - window);
+                back.end   = kept;
+                kernels::ring_copy(back, stream);
+            }
+        }
+        if (!attends) { return false; }
+        kernels::GateArgs g;
+        g.attn        = attn;
+        g.attn_bf16   = seals ? gated : nullptr;
+        g.qkvg        = qkvg;
+        g.qkvg_stride = qkvg_rows;
+        g.gate        = (query_heads + 2 * kv_heads) * head_dim;
+        g.width       = q_floats;
+        g.tokens      = t;
+        g.out         = gated;
+        kernels::gate(g, stream);
+        block_rest(li, h, gated, t, x, mlp_x, final_f32);
+        store_tap(spine ? spine_tap_after[li] : -1, h, tap_first, tap_rows);
+        return true;
+    }
+
+    // A prompt pass over the rows of `pieces` (one sequence each, consecutive rows in `tokens`):
+    // the products, norms and MLPs run over all its rows at once, the keys, values and attention
+    // of each piece over its own sequence. Branches come with one piece.
+    void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
+              std::span<const std::uint32_t> branches, std::uint32_t shared) {
+        const int t = int(tokens.size());
+        // No logits: a full last block only writes its keys and values (Executor::forward),
+        // unless the drafter reads its output.
+        const bool kv_only   = std::all_of(pieces.begin(), pieces.end(),
+                                           [](const PassPiece& pc) { return pc.logit_rows == 0; });
+        const bool branching = !branches.empty();
+        const bool several   = pieces.size() > 1;
+        for (const PassPiece& pc : pieces) {
+            if (pc.first + std::uint32_t(pc.t) > options.max_context) {
+                throw std::invalid_argument("muse_glimmer forward: context capacity exceeded");
+            }
+        }
+        std::vector<std::int32_t> pos(t);
+        for (const PassPiece& pc : pieces) {
+            for (int i = 0; i < pc.t; ++i) { pos[pc.row + i] = std::int32_t(pc.first) + i; }
+        }
+        // A branch pass: each branch row rotates at its branch's position, and takes the cache
+        // slot of its place in the chunk (`slots`, the positions a plain chunk has); `starts` its
+        // branch's first row, for the masks. The shared rows keep their own positions.
+        std::vector<std::int32_t> slots, starts;
+        if (branching) {
+            const std::uint32_t first = pieces.front().first;
+            slots                     = pos;
+            starts.resize(t);
+            for (std::size_t b = 0, row = shared; b < branches.size(); row += branches[b++]) {
+                for (std::uint32_t j = 0; j < branches[b]; ++j) {
+                    pos[row + j]    = std::int32_t(first + shared + j);
+                    starts[row + j] = std::int32_t(row);
+                }
+            }
+        }
+        stage(tokens, pos, {}, slots, starts);
+        const auto* d_branch_starts =
+            branching ? static_cast<const std::int32_t*>(d_starts.p) : nullptr;
+        const auto* d_pos = static_cast<const std::int32_t*>(d_positions.p);
+        workspace->reset();
+        auto scope = workspace->scope();
+        auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
+        embed(t, h);
+        if (tower) {
+            // Branch rows continue the sequence with proposed tokens: only a chunk's shared rows
+            // can be a prompt's media.
+            for (const PassPiece& pc : pieces) {
+                const int rows = branching ? int(shared) : pc.t;
+                if (rows > 0) {
+                    inject(pc.sequence, pc.first, rows, h + std::size_t(pc.row) * hidden);
+                }
+            }
+        }
+        // Masks: each piece's sliding ring (its rows of mask_ring) and full-attention prefix (its
+        // rows of mask_full, one after another).
+        auto* mask_ring = static_cast<__half*>(
+            workspace->alloc_bytes(std::size_t(t) * prefill_ring * 2).data);
+        auto* mask_full     = static_cast<__half*>(this->mask_full.p);
+        std::size_t mask_at = 0;
+        int widest          = 0;
+        for (PassPiece& pc : pieces) {
+            pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
+            pc.mask_at    = mask_at;
+            mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
+            widest = std::max(widest, pc.t);
+            kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
+                                int(pc.first), prefill_ring, window, stream, d_branch_starts,
+                                int(shared));
+            if (mask_full == nullptr) { continue; }
+            kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
+                                stream, d_branch_starts, int(shared));
+        }
+        const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
+        // Each block's normalized input rows; after the last block, the final-normed rows.
+        auto* x = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
+        auto* mlp_x = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
+        kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps, x, nullptr, stream);
+        // The drafter's taps of the rows the sequence keeps (a branch pass's shared rows), those
+        // within its window before `state_at` (or the end of the kept rows): earlier positions
+        // leave the ring before any checkpoint or draft reads them.
+        const int kept_rows = branching ? int(shared) : t;
+        const std::int64_t tap_end =
+            pieces.front().state_at == 0 ? std::int64_t(pieces.front().first) + kept_rows
+                                         : std::int64_t(pieces.front().state_at);
+        const int tap_first =
+            !spine ? kept_rows
+                   : int(std::clamp<std::int64_t>(tap_end - std::int64_t(spine->window()) -
+                                                      std::int64_t(pieces.front().first),
+                                                  0, kept_rows));
+        const int tap_rows  = kept_rows - tap_first;
+        const bool last_tap = spine && tap_rows > 0 && spine_final_tap >= 0;
+        float* final_f32    = last_tap ? static_cast<float*>(
+                                          workspace->alloc_bytes(std::size_t(t) * hidden * 4).data)
+                                       : nullptr;
+        bool finished = true;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            if (!run_block(li, pieces, t, h, x, mlp_x, final_f32, mask_ring, mask_full, windows,
+                           widest, d_pos, kv_only, last_tap, branches, shared, tap_first,
+                           tap_rows)) {
+                finished = false;
+                break;
+            }
+        }
+        if (finished && last_tap) { store_tap(spine_final_tap, final_f32, tap_first, tap_rows); }
+        if (spine && tap_rows > 0) {
+            spine->commit(spine->lane(pieces.front().sequence),
+                          pieces.front().first + std::uint32_t(tap_first), 0,
+                          std::uint32_t(tap_rows), stream);
+        }
+        if (branching) {
+            // Each branch's last row to the front, in branch order; a branch's last row lies at or
+            // past its index, so no copy overwrites a later one's source. The sequence ends after
+            // its shared rows, its window there.
+            const PassPiece& pc = pieces.front();
+            std::size_t row     = shared;
+            for (std::size_t b = 0; b < branches.size(); ++b) {
+                row += branches[b];
+                if (row - 1 == b) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(x + std::int64_t(b) * hidden,
+                                           x + std::int64_t(row - 1) * hidden,
+                                           std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice,
+                                           stream));
+            }
+            head_logits(x, pc.logit_rows, 0);
+            positions[pc.sequence]  = pc.first + shared;
+            ring_floor[pc.sequence] = pc.first + shared;
+            return;
+        }
+        if (!kv_only && !several) {
+            const PassPiece& pc = pieces.front();
+            head_logits(x + std::int64_t(t - pc.logit_rows) * hidden, pc.logit_rows, 0);
+        } else if (!kv_only) {
+            // Each logit piece's last row to the front, in piece order; a piece's last row lies at
+            // or past its index, so no copy overwrites a later one's source.
+            int column = 0;
+            for (const PassPiece& pc : pieces) {
+                if (pc.logit_rows == 0) { continue; }
+                const int row = pc.row + pc.t - 1;
+                if (row != column) {
+                    CUDA_CHECK(cudaMemcpyAsync(x + std::int64_t(column) * hidden,
+                                               x + std::int64_t(row) * hidden,
+                                               std::size_t(hidden) * 2, cudaMemcpyDeviceToDevice,
+                                               stream));
+                }
+                ++column;
+            }
+            head_logits(x, column, 0);
+        }
+        for (const PassPiece& pc : pieces) {
+            positions[pc.sequence]  = pc.first + std::uint32_t(pc.t);
+            ring_floor[pc.sequence] = pc.first + std::uint32_t(pc.t);
+        }
+    }
+
+    // ---- Decode -----------------------------------------------------------------------------------
+
+    // A decode call's gated attention over the F16 caches or the quantized planes.
+    void decode_planes(const LayerPlan& p, const float* q, const float* qkvg, int b,
+                       __nv_bfloat16* out) {
+        auto scope       = workspace->scope();
+        const int splits = p.full ? decode_splits_full : decode_splits_sliding;
+        kernels::DecodeAttentionArgs da;
+        da.q           = q;
+        da.k_cache     = static_cast<const __half*>(p.k.p);
+        da.v_cache     = static_cast<const __half*>(p.v.p);
+        da.k_plane     = p.k_plane;
+        da.v_plane     = p.v_plane;
+        da.seq_stride  = p.seq_stride;
+        da.head_stride = p.head_stride;
+        da.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
+        da.positions   = static_cast<const std::int32_t*>(d_positions.p);
+        da.batch       = b;
+        da.query_heads = query_heads;
+        da.kv_heads    = kv_heads;
+        da.ring        = p.ring;
+        da.window      = window;
+        da.splits      = splits;
+        da.scale       = 1.0f / std::sqrt(float(head_dim));
+        da.gate        = qkvg + (query_heads + 2 * kv_heads) * head_dim;
+        da.gate_stride = qkvg_rows;
+        da.partial     = static_cast<float*>(
+            workspace
+                ->alloc_bytes(kernels::decode_attention_workspace_floats(b, query_heads, splits) *
+                              4)
+                .data);
+        da.out = out;
+        kernels::decode_attention(da, stream);
+    }
+
+    // One token per row; tokens, positions and sequences already staged on the device. With
+    // `keep` (a decode step) each row's drafter taps go into its sequence's lane; a verification
+    // keeps them for commit(). With `one` the rows are one sequence's consecutive positions,
+    // which a sealed block reads in one call over its pages.
+    void decode_body(int b, bool keep, bool one = false) {
+        workspace->reset();
+        auto scope = workspace->scope();
+        auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
+        embed(b, h);
+        auto* x = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(b) * hidden * 2).data);
+        auto* mlp_x = static_cast<__nv_bfloat16*>(
+            workspace->alloc_bytes(std::size_t(b) * hidden * 2).data);
+        float* final_f32 =
+            spine && spine_final_tap >= 0
+                ? static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data)
+                : nullptr;
+        kernels::rms_norm(h, layers.front().input_norm, hidden, b, eps, x, nullptr, stream);
+        const int q_floats = query_heads * head_dim;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const LayerPlan& p = layers[li];
+            auto layer_scope   = workspace->scope();
+            auto* qkvg =
+                static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * qkvg_rows * 4).data);
+            project(x, p.qkvg, qkvg, b);
+            auto* q =
+                static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * q_floats * 4).data);
+            kernels::QkvArgs qa;
+            qa.qkvg        = qkvg;
+            qa.tokens      = b;
+            qa.query_heads = query_heads;
+            qa.kv_heads    = kv_heads;
+            qa.eps         = eps;
+            qa.q_scale     = q_scale;
+            qa.positions   = static_cast<const std::int32_t*>(d_positions.p);
+            qa.inv_freq    = p.full ? nullptr : static_cast<const float*>(inv_freq.p);
+            qa.q_out       = q;
+            qa.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
+            const bool quantized = p.full && kv.quantized();
+            const bool seals     = p.full && kv.sealed();
+            if (seals || quantized) {
+                // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D],
+                // a quantized block's [KV heads][r][D], then into the planes at its sequence and
+                // position.
+                auto* rows = static_cast<__half*>(
+                    workspace
+                        ->alloc_bytes(std::size_t(b) * 2 * kv_heads * head_dim * sizeof(__half))
+                        .data);
+                qa.k_cache     = rows;
+                qa.v_cache     = rows + std::int64_t(b) * kv_heads * head_dim;
+                qa.sequences   = nullptr;
+                qa.sequence    = 0;
+                qa.seq_stride  = 0;
+                qa.head_stride = seals ? head_dim : std::int64_t(b) * head_dim;
+                qa.ring        = 0;
+                qa.slots       = static_cast<const std::int32_t*>(seals ? d_row_slots.p
+                                                                         : d_identity.p);
+            } else {
+                qa.k_cache     = static_cast<__half*>(p.k.p);
+                qa.v_cache     = static_cast<__half*>(p.v.p);
+                qa.seq_stride  = p.seq_stride;
+                qa.head_stride = p.head_stride;
+                qa.ring        = p.ring;
+            }
+            kernels::qkv_post(qa, stream);
+            if (quantized) {
+                store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
+                           static_cast<const std::int32_t*>(d_positions.p),
+                           static_cast<const std::int32_t*>(d_sequences.p));
+                if (p.k_plane.rotated) {
+                    ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
+                }
+            }
+            auto* gated = static_cast<__nv_bfloat16*>(
+                workspace->alloc_bytes(std::size_t(b) * q_floats * 2).data);
+            if (seals) {
+                auto call      = sealed_call(q, qa.k_cache, qa.v_cache, one ? b : 1, one ? 1 : b);
+                call.positions = static_cast<const std::int32_t*>(d_positions.p);
+                call.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+                call.out       = gated;
+                sealed.attend(sealed_layer(p), call, *workspace, stream);
+                kernels::GateArgs g;
+                g.attn_bf16   = gated;
+                g.qkvg        = qkvg;
+                g.qkvg_stride = qkvg_rows;
+                g.gate        = (query_heads + 2 * kv_heads) * head_dim;
+                g.width       = q_floats;
+                g.tokens      = b;
+                g.out         = gated;
+                kernels::gate(g, stream);
+            } else {
+                decode_planes(p, q, qkvg, b, gated);
+            }
+            block_rest(li, h, gated, b, x, mlp_x, final_f32);
+            store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
+        }
+        if (final_f32 != nullptr) { store_tap(spine_final_tap, final_f32, 0, b); }
+        head_logits(x, b, 0);
+        if (spine && keep) {
+            // At most commit_rows rows a call.
+            const int step = int(std::min(options.sequences, kSpineRows));
+            for (int at = 0; at < b; at += step) {
+                const int n = std::min(step, b - at);
+                spine->commit_rows(
+                    Tensor(static_cast<std::int32_t*>(d_sequences.p) + at, DType::I32, {n}),
+                    Tensor(static_cast<std::int32_t*>(d_positions.p) + at, DType::I32, {n}),
+                    std::uint32_t(at), stream);
+            }
+        }
+    }
+
+    // Runs `body` from the graph of `key`: eagerly the first time, so every kernel is loaded
+    // before the capture, then captured and replayed.
+    template <typename Body>
+    void run_graph(std::uint32_t key, Body&& body) {
+        if (!options.cuda_graphs) {
+            body();
+            return;
+        }
+        GraphEntry& entry = graphs[key];
+        if (!entry.warmed) {
+            body();
+            entry.warmed = true;
+            return;
+        }
+        if (!entry.executable.ready()) {
+            // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
+            // launches become programmatic dependents on an sm_90+ device.
+            entry.definition.capture(stream, [&] {
+                const pdl::ArchScope dependents;
+                body();
+            });
+            entry.executable.instantiate(entry.definition);
+        }
+        entry.executable.launch(stream);
+    }
+
+    void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens) {
+        const int b = int(sequences.size());
+        if (b <= 0 || std::uint32_t(b) > options.sequences || tokens.size() != sequences.size() ||
+            b > ops::kMaximumDecodeRows) {
+            throw std::invalid_argument("muse_glimmer decode: invalid batch");
+        }
+        std::vector<std::int32_t> pos(b), seq(b);
+        for (int i = 0; i < b; ++i) {
+            if (sequences[i] >= options.sequences) {
+                throw std::invalid_argument("muse_glimmer decode: invalid sequence");
+            }
+            if (positions[sequences[i]] + 1 > options.max_context) {
+                throw std::invalid_argument("muse_glimmer decode: context capacity exceeded");
+            }
+            pos[i] = std::int32_t(positions[sequences[i]]);
+            seq[i] = std::int32_t(sequences[i]);
+        }
+        stage(tokens, pos, seq);
+        run_graph(std::uint32_t(b), [&] { decode_body(b, true); });
+        for (int i = 0; i < b; ++i) {
+            const std::uint32_t at = positions[sequences[i]]++;
+            seal_rows(sequences[i], at, at + 1);
+        }
+    }
+
+    // ---- Speculative rounds -----------------------------------------------------------------------
+
+    void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                std::span<const std::uint32_t> widths = {}) {
+        const int n = int(sequences.size());
+        if (verify_drafts == 0 || n <= 0 ||
+            (widths.empty() && tokens.size() % sequences.size() != 0) ||
+            (!widths.empty() && widths.size() != sequences.size())) {
+            throw std::invalid_argument("muse_glimmer verify: invalid call");
+        }
+        std::vector<std::uint32_t> row_widths(widths.begin(), widths.end());
+        if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
+        int rows = 0;
+        for (const std::uint32_t w : row_widths) {
+            if (w < 1 || w > verify_drafts + 1) {
+                throw std::invalid_argument("muse_glimmer verify: invalid width");
+            }
+            rows += int(w);
+        }
+        if (std::size_t(rows) != tokens.size() || rows > decode_rows()) {
+            throw std::invalid_argument("muse_glimmer verify: invalid width");
+        }
+        std::vector<std::int32_t> pos(rows), seq(rows);
+        for (int j = 0, at = 0; j < n; ++j) {
+            const std::uint32_t s = sequences[j];
+            if (s >= options.sequences ||
+                std::count(sequences.begin(), sequences.begin() + j, s) != 0) {
+                throw std::invalid_argument("muse_glimmer verify: invalid sequence");
+            }
+            if (positions[s] + row_widths[j] > options.max_context) {
+                throw std::invalid_argument("muse_glimmer verify: context capacity exceeded");
+            }
+            for (std::uint32_t i = 0; i < row_widths[j]; ++i, ++at) {
+                pos[at] = std::int32_t(positions[s] + i);
+                seq[at] = std::int32_t(s);
+            }
+        }
+        stage(tokens, pos, seq);
+        const bool one = n == 1;
+        run_graph((one || !kv.sealed() ? kVerifyKey : kSealedVerifyKey) + std::uint32_t(rows),
+                  [&] { decode_body(rows, false, one); });
+        verify_widths = std::move(row_widths);
+    }
+
+    void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept) {
+        if (kept.size() != sequences.size() || verify_widths.size() != sequences.size()) {
+            throw std::invalid_argument("muse_glimmer commit: invalid call");
+        }
+        for (std::size_t j = 0; j < sequences.size(); ++j) {
+            const std::uint32_t s = sequences[j];
+            if (s >= options.sequences || kept[j] < 1 || kept[j] > verify_widths[j]) {
+                throw std::invalid_argument("muse_glimmer commit: invalid row");
+            }
+        }
+        // The verification left each sequence's taps at its rows' columns, in call order.
+        for (std::size_t j = 0, column = 0; j < sequences.size(); column += verify_widths[j++]) {
+            const std::uint32_t s = sequences[j];
+            if (spine) {
+                spine->commit(spine->lane(s), positions[s], std::uint32_t(column), kept[j],
+                              stream);
+            }
+            seal_rows(s, positions[s], positions[s] + kept[j]);
+            positions[s] += kept[j];
+        }
+        verify_widths.clear();
+    }
+
+    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence) {
+        if (!spine) { throw std::logic_error("muse_glimmer: an executor without a drafter"); }
+        std::vector<std::uint32_t> lanes, at;
+        for (std::size_t j = 0; j < sequences.size(); ++j) {
+            const std::uint32_t s = sequences[j];
+            if (s >= options.sequences ||
+                std::count(sequences.begin(), sequences.begin() + std::ptrdiff_t(j), s) != 0) {
+                throw std::invalid_argument("muse_glimmer draft: invalid sequence");
+            }
+            lanes.push_back(spine->lane(s));
+            at.push_back(positions[s]);
+        }
+        spine->draft(lanes, anchors, at, k, drafts, confidence, stream);
+    }
+
+    void warm_up() {
+        // The prompt route once (kernels load at first launch), then each decode batch's graph and
+        // each verification width's. The drafter drafts at every width once.
+        if (spine) { spine->prepare(stream); }
+        const std::vector<std::int32_t> prompt(std::min<std::uint32_t>(options.prefill_chunk, 16),
+                                               2);
+        forward(0, prompt, 1);
+        if (spine) {
+            const std::uint32_t s      = 0;
+            const std::int32_t anchor = 2;
+            for (std::uint32_t k = 1; k <= options.draft_tokens; ++k) {
+                std::vector<std::int32_t> drafts(k);
+                std::vector<float> confidence(k);
+                draft({&s, 1}, {&anchor, 1}, k, drafts, confidence);
+            }
+        }
+        positions[0] = 0;
+        std::vector<std::uint32_t> sequences;
+        std::vector<std::int32_t> tokens;
+        for (std::uint32_t b = 1; b <= std::min<std::uint32_t>(options.sequences, 8); ++b) {
+            sequences.push_back(b - 1);
+            tokens.push_back(2);
+            for (int pass = 0; pass < 2; ++pass) { // eagerly, then captured
+                decode(sequences, tokens);
+                for (const std::uint32_t s : sequences) { positions[s] = 0; }
+            }
+        }
+        if (verify_drafts > 0) {
+            const std::uint32_t s = 0;
+            std::vector<std::int32_t> row(verify_drafts + 1, 2);
+            for (int pass = 0; pass < 2; ++pass) {
+                verify({&s, 1}, row);
+                const std::uint32_t one = 1;
+                commit({&s, 1}, {&one, 1});
+                positions[0] = 0;
+            }
+        }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+    }
+
+    // ---- Checkpoints, images and rewinds ----------------------------------------------------------
+
+    // What a block holds of one sequence beside rows by position, (start, bytes) of K and V: a
+    // sliding block's rings or a sealed full block's edge store; nothing for another full block.
+    std::vector<std::pair<std::uint8_t*, std::size_t>> ring_buffers(const LayerPlan& p,
+                                                                    std::uint32_t sequence) const {
+        if (p.full && !kv.sealed()) { return {}; }
+        if (p.full) {
+            const std::size_t bytes = sealed.edge_bytes() / 2;
+            auto* edges = static_cast<std::uint8_t*>(p.edges.p) + 2 * bytes * sequence;
+            return {{edges, bytes}, {edges + bytes, bytes}};
+        }
+        const std::size_t bytes = std::size_t(p.seq_stride) * sizeof(__half);
+        return {{static_cast<std::uint8_t*>(p.k.p) + sequence * bytes, bytes},
+                {static_cast<std::uint8_t*>(p.v.p) + sequence * bytes, bytes}};
+    }
+
+    void copy_rings(std::uint32_t sequence, bool save) {
+        if (!options.checkpoints) {
+            throw std::logic_error("muse_glimmer: an executor without checkpoints");
+        }
+        if (spine) {
+            const std::uint32_t live = spine->lane(sequence), kept = spine->lane(sequence, 1);
+            spine->copy_lane(save ? live : kept, save ? kept : live, stream);
+        }
+        for (const LayerPlan& p : layers) {
+            const auto rings = ring_buffers(p, sequence);
+            for (std::size_t i = 0; i < rings.size(); ++i) {
+                auto* kept =
+                    static_cast<std::uint8_t*>(p.checkpoint[i].p) + sequence * rings[i].second;
+                CUDA_CHECK(cudaMemcpyAsync(save ? kept : rings[i].first,
+                                           save ? rings[i].first : kept, rings[i].second,
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+    }
+
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The full-attention rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
+        std::uint64_t bytes = 0;
+        for (const LayerPlan& p : layers) {
+            if (p.full) { bytes += std::uint64_t(kv_heads) * tokens * full_row_bytes(); }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = full_bytes(position);
+        for (const LayerPlan& p : layers) {
+            for (const auto& rings : ring_buffers(p, 0)) { bytes += rings.second; }
+        }
+        return bytes + (spine ? spine->image_bytes(position) : 0);
+    }
+
+    // Copies a sequence's image between the device and the host pages from page `first_page` on:
+    // its blocks, then the rings (from or to its checkpoint with `checkpoint`) and the
+    // full-attention rows past them below `position`.
+    void copy_image(std::uint32_t sequence, std::uint32_t position,
+                    std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
+                    bool checkpoint, std::size_t first_page = 0) {
+        if (page_bytes == 0 ||
+            pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
+            throw std::invalid_argument("muse_glimmer image: pages do not hold the image");
+        }
+        std::size_t at  = 0;
+        const auto copy = [&](std::uint8_t* device_bytes, std::size_t bytes) {
+            while (bytes > 0) {
+                const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
+                std::byte* host           = pages[at / page_bytes] + at % page_bytes;
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
+                    CUDA_CHECK(cudaMemcpyAsync(host, device_bytes, in_page,
+                                               cudaMemcpyDeviceToHost, stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(device_bytes, host, in_page,
+                                               cudaMemcpyHostToDevice, stream));
+                }
+                device_bytes += in_page;
+                bytes -= in_page;
+                at += in_page;
+            }
+        };
+        // Each head's positions [begin, end) of a full-attention layer, area by area (F16 K and V,
+        // the planes' codes and scales, or the sealed pages of every head).
+        const auto full = [&](const LayerPlan& p, std::size_t begin, std::size_t end) {
+            for (const KvArea* area : full_areas(p)) {
+                auto* base = static_cast<std::uint8_t*>(area->p) +
+                             std::size_t(sequence) * area->rows * area->row_bytes +
+                             begin * area->position_bytes;
+                for (int h = 0; h < area->rows; ++h) {
+                    copy(base + h * area->row_bytes, (end - begin) * area->position_bytes);
+                }
+            }
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (const LayerPlan& p : layers) {
+                if (p.full) { full(p, begin, begin + kImageBlockTokens); }
+            }
+        }
+        for (const LayerPlan& p : layers) {
+            if (p.full) { full(p, whole, position); }
+            const auto rings = ring_buffers(p, sequence);
+            for (std::size_t i = 0; i < rings.size(); ++i) {
+                std::uint8_t* device_bytes =
+                    checkpoint ? static_cast<std::uint8_t*>(p.checkpoint[i].p) +
+                                     sequence * rings[i].second
+                               : rings[i].first;
+                copy(device_bytes, rings[i].second);
+            }
+        }
+        if (spine) {
+            spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy);
+        }
+    }
+
+    SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
+        const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
+        return {position};
+    }
+
+    void load_image(std::uint32_t sequence, const SequenceImage& image,
+                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+        if (image.position > options.max_context) {
+            throw std::invalid_argument("muse_glimmer load_image: invalid image");
+        }
+        copy_image(sequence, image.position, pages, page_bytes, false, false);
+        positions.at(sequence) = image.position;
+        image_floors.loaded(sequence);
+        ring_floor.at(sequence) = image.position;
+    }
+
+    void snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
+        copy_rings(sequence, true);
+        out.position = positions[sequence];
+    }
+
+    void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
+        copy_rings(sequence, false);
+        positions[sequence] = from.position;
+        image_floors.lower(sequence, from.position);
+        ring_floor[sequence] = from.position;
+    }
+
+    // A position's window lies in the rings while the sequence has written fewer positions past
+    // it than the rings hold beyond the window and a round's drafts, and the rings held the window
+    // before it when they last came whole. The full-attention rows are kept by position; a sealed
+    // cache's edge store holds fewer than the rings.
+    [[nodiscard]] std::int64_t rewind_slack() const {
+        const std::int64_t rings = std::int64_t(ring) - window - std::int64_t(verify_drafts);
+        return kv.sealed() ? std::min<std::int64_t>(
+                                 rings, models::SealedSequences::rewind_reach(verify_drafts))
+                           : rings;
+    }
+
+    std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+        if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
+        return std::uint32_t(std::max<std::int64_t>(0, rewind_slack()));
+    }
+
+    bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
+        const std::uint32_t at = positions.at(sequence);
+        if (tokens > at || at - tokens < ring_floor[sequence] ||
+            std::int64_t(tokens) > rewind_slack()) {
+            return false;
+        }
+        positions[sequence] = at - tokens;
+        image_floors.lower(sequence, at - tokens);
+        return true;
+    }
+};
+
+Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options)
+    : impl_(std::make_unique<Impl>(model, device, options)) {}
+
+Executor::~Executor() = default;
+
+const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
+
+ExecutorMemory Executor::memory() const noexcept {
+    return ExecutorMemory{.kv_bytes        = impl_->kv_bytes,
+                          .kv_backed_bytes = impl_->kv_bytes,
+                          .kv_grows        = false,
+                          .workspace_bytes = impl_->workspace_bytes + impl_->mask_full.bytes +
+                                             impl_->full_stage_k.bytes + impl_->full_stage_v.bytes,
+                          .drafter_bytes   = impl_->spine ? impl_->spine->device_bytes() : 0,
+                          .vision_encode_bytes =
+                              impl_->tower ? impl_->vision_workspace_bytes +
+                                                 impl_->media_patch_bytes + impl_->media_row_bytes
+                                           : 0};
+}
+
+std::uint64_t Executor::image_bytes(std::uint32_t position) const {
+    return impl_->image_bytes(position);
+}
+
+SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
+}
+
+void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
+                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+    impl_->load_image(sequence, image, pages, page_bytes);
+}
+
+void Executor::reset(std::uint32_t sequence) {
+    impl_->positions.at(sequence) = 0;
+    impl_->image_floors.lower(sequence, 0);
+    impl_->ring_floor.at(sequence) = 0;
+    impl_->clear_media(sequence);
+}
+
+void Executor::set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt) {
+    impl_->set_media(sequence, prompt);
+}
+
+double Executor::vision_seconds(std::uint32_t sequence) const {
+    return impl_->vision_seconds(sequence);
+}
+
+std::uint32_t Executor::position(std::uint32_t sequence) const {
+    return impl_->positions.at(sequence);
+}
+
+void Executor::warm_up() { impl_->warm_up(); }
+
+std::uint32_t Executor::prompt_step() const noexcept { return impl_->options.prefill_chunk; }
+
+void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                       std::uint32_t logit_rows, std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, {}, 0, state_at);
+}
+
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    impl_->score(sequence, tokens, first_row, take);
+}
+
+void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                                std::span<const std::uint32_t> lengths) {
+    impl_->forward(sequence, tokens, static_cast<std::uint32_t>(lengths.size()), lengths);
+}
+
+void Executor::forward_prompt_branches(std::uint32_t sequence,
+                                       std::span<const std::int32_t> prompt,
+                                       std::span<const std::int32_t> tokens,
+                                       std::span<const std::uint32_t> lengths) {
+    std::vector<std::int32_t> chunk(prompt.begin(), prompt.end());
+    chunk.insert(chunk.end(), tokens.begin(), tokens.end());
+    impl_->forward(sequence, chunk, static_cast<std::uint32_t>(lengths.size()), lengths,
+                   static_cast<std::uint32_t>(prompt.size()));
+}
+
+void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
+    impl_->forward_pieces(pieces);
+}
+
+bool Executor::shares_prompt_passes() const noexcept { return !impl_->spine; }
+
+void Executor::decode(std::span<const std::uint32_t> sequences,
+                      std::span<const std::int32_t> tokens) {
+    impl_->decode(sequences, tokens);
+}
+
+Tensor Executor::logits(std::uint32_t rows) const {
+    if (rows == 0 || rows > kMaxLogitRows) {
+        throw std::invalid_argument("muse_glimmer logits: invalid row count");
+    }
+    return Tensor(impl_->logits_bf16.p, DType::BF16,
+                  {impl_->vocab, static_cast<std::int32_t>(rows)});
+}
+
+cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
+
+std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
+
+void Executor::verify(std::span<const std::uint32_t> sequences,
+                      std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {
+    impl_->verify(sequences, tokens, widths);
+}
+
+void Executor::commit(std::span<const std::uint32_t> sequences,
+                      std::span<const std::uint32_t> kept) {
+    impl_->commit(sequences, kept);
+}
+
+void Executor::draft(std::span<const std::uint32_t> sequences,
+                     std::span<const std::int32_t> anchors, std::uint32_t k,
+                     std::span<std::int32_t> drafts, std::span<float> confidence) {
+    impl_->draft(sequences, anchors, k, drafts, confidence);
+}
+
+void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
+    impl_->snapshot(sequence, out);
+}
+
+void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
+    impl_->restore(sequence, from);
+}
+
+std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+    return impl_->rewind_reach(sequence, position);
+}
+
+bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->rewind(sequence, tokens);
+}
+
+} // namespace ninfer::models::muse_glimmer

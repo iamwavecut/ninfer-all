@@ -27,8 +27,8 @@ each [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.htm
 stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget, split
 65/25/10 across Main KV, Backend KV and StateImages (85/15 without a backend); the least recently
 used page goes first. The files are sparse until written, and a torn page fails its CRC and reads as
-a miss. Gemma 4, Flint, Mistral 5 Nano, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next keep a disk tier
-of their own ([below](#context-cache-of-the-other-families)).
+a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
+Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
 
 With `--disk-kv-restore`, a request with no resident prefix looks for the longest frontier `E` on
 disk whose StateImage and KV chain match its own prompt, is admitted as reusing `E`, and has `[0, E)`
@@ -49,8 +49,8 @@ against Windows headers but has not been run.
 
 ## Context cache of the other families
 
-Gemma 4, Flint, Mistral 5 Nano, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next (with
-[dense Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)) keep a context cache of their own: images of a sequence's whole state
+Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
+Qwen3.8-Flash-Next (with [dense Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)) keep a context cache of their own: images of a sequence's whole state
 in pinned host memory, within
 `--host-kv-mib` (or `--host-cache-mib`, 8 GiB by default). A sequence's state goes to an image
 before another request takes the sequence, and so does the state where the frontend marks a prefix

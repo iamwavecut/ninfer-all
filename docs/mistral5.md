@@ -53,10 +53,13 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
 stages are unavailable for this model.
-A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
+A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
-streams take 36 KB a token.
+streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
+chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
+for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
+in chunks of 2048, and an RTX 3090 after 17.5 instead of 19.6 s.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
 for text, text with three MTP drafts, and images with up to 128 cells. The GPU weights
@@ -176,37 +179,38 @@ its default power limit.
 | | | 64,000 | 19.3 s | 3,310 | 76.4 | 97.8 |
 | | Disk | 4,096 | 2.7 s | 1,530 | 44.3 | — |
 | | | 64,000 | 20.1 s | 3,190 | 43.4 | — |
-| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.5 s | 1,650 | 64.6 | 73.0 |
-| | | 64,000 | 37.2 s | 1,720 | 64.3 | 79.2 |
-| | Disk | 4,096 | 2.4 s | 1,690 | 50.7 | — |
-| | | 64,000 | 37.2 s | 1,720 | 49.0 | — |
-| Quadro RTX 6000, 250 W | RAM | 4,096 | 3.7 s | 1,100 | 43.0 | 53.1 |
-| | | 64,000 | 30.5 s | 2,100 | 44.9 | 53.2 |
-| | Disk | 4,096 | 3.9 s | 1,060 | 32.6 | — |
-| | | 64,000 | 30.6 s | 2,090 | 33.9 | — |
+| Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.4 s | 1,690 | 64.8 | 78.7 |
+| | | 64,000 | 24.5 s | 2,610 | 63.7 | 80.4 |
+| | Disk | 4,096 | 2.4 s | 1,740 | 52.6 | — |
+| | | 64,000 | 24.5 s | 2,610 | 51.5 | — |
+| Quadro RTX 6000, 260 W | RAM | 4,096 | 3.2 s | 1,290 | 53.1 | 63.2 |
+| | | 64,000 | 26.6 s | 2,410 | 53.3 | 63.7 |
+| | Disk | 4,096 | 3.2 s | 1,300 | 35.2 | — |
+| | | 64,000 | 26.8 s | 2,390 | 35.4 | — |
 | Tesla P40, 250 W | RAM | 4,096 | 8.9 s | 462 | 22.0 | 21.4 |
 | | | 64,000 | 157.0 s | 408 | 21.7 | — |
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The P40 rows are from release 2026-12-18.8. The cache format changes the prompt rate on the cards
-before Ampere: with `--kv-dtype bf16` a 64,000-token prompt reads at 1,860 tok/s on the V100 against
-1,720 with E4M3, and at 1,420 tok/s on the Quadro RTX 6000 against 2,100, whose FP16 tensor cores
-attend over E4M3 rows; at 4,096 tokens and in decode the two formats differ by less than 4%. The
-time to the first token and the prompt rate are from the request without drafts. With RAM experts
-they depend on the bus, with disk experts on the drive and the system's page cache; a file that has
-to come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
-rows are medians of three runs: 1.4 to 1.9 s to the first token and 106.0 to 108.4 tok/s on the RTX
-5090, 2.3 to 2.4 s and 45.3 to 49.3 tok/s on the RTX 4090, 1.1 s and 85.7 to 89.3 tok/s on the A100,
-2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 48.1 to 52.9 tok/s on the V100, 3.6
-to 9.5 s and 31.5 to 32.9 tok/s on the Quadro RTX 6000; the PRO 6000's three runs differed by less
-than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0 tok/s, 59.4%
-accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor cores. The V100
-and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts on their FP16 tensor
-cores with FP32 sums; the P40 multiplies them in FP32. The million-token context takes 5.18 GiB of
-GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256 new tokens after
-the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and at 94.6 tok/s with
-two drafts.
+The V100 and Quadro RTX 6000 rows are from release 2026-12-19.6, the P40 rows from release
+2026-12-18.8. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
+FP16 tensor cores score E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a
+64,000-token prompt reads at 1,920 tok/s on the V100 against 2,610 with E4M3, and at 1,630 tok/s on
+the Quadro RTX 6000 against 2,410; at 4,096 tokens and in decode the two formats differ by less than
+4%. The time to the first token and the prompt rate are from the request without drafts. With RAM
+experts they depend on the bus, with disk experts on the drive and the system's page cache; a file
+that has to come from the drive reads at the drive's speed. Disk rows vary between runs. The
+4,096-token disk rows are medians of three runs: 1.4 to 1.9 s to the first token and 106.0 to 108.4
+tok/s on the RTX 5090, 2.3 to 2.4 s and 45.3 to 49.3 tok/s on the RTX 4090, 1.1 s and 85.7 to 89.3
+tok/s on the A100, 2.5 to 6.4 s and 42.9 to 45.3 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
+on the V100, 3.1 to 3.2 s and 34.6 to 36.7 tok/s on the Quadro RTX 6000; the PRO 6000's three runs
+differed by less than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0
+tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor
+cores. The V100 and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts on
+their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The million-token context
+takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256
+new tokens after the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and
+at 94.6 tok/s with two drafts.
 
 Drafts a round on the PRO 6000 with the experts on the GPU, 256 new tokens; every answer is the same:
 
@@ -251,10 +255,10 @@ the shares; by default they follow each card's free memory and measured host cop
 split that leaves the first GPU no experts is refused. `--expert-dma-share` and
 `--expert-cpu-threads` are refused with `--tensor-parallel`.
 
-Device experts take a prompt in chunks of 8,192 rows, host and disk experts in chunks of 2,048, and
-rows round with their chunk. A prompt longer than 2,048 tokens can therefore get another greedy
-answer with device experts; with `--prefill-chunk 2048` a 64,000-token prompt got the answer of
-host experts.
+Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
+so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the
+same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
+6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
 Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
 answer is the same:
@@ -310,7 +314,7 @@ an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/do
 holds is copied in, not encoded again.
 
 A prompt read whole from its start keeps a checkpoint only where one of its prompt steps ends (with
-host or disk experts a step is a span of several 2,048-token chunks), so a short conversation read
+host or disk experts a step is a span of several 8,192-token chunks), so a short conversation read
 whole keeps none. The next request that departs from it keeps one at the departure, rounded down to
 256 tokens, and a later request resumes there. A resumed prompt reads the rest in other chunks than
 a whole read, which round differently, so its greedy reply can differ from the reply to the same
@@ -384,12 +388,13 @@ Answers differ from those of a file with the 112 matrices' BF16 words. With RAM 
 decodes 71.2 tok/s instead of 67.0 after 4,096 tokens and 69.3 instead of 66.4 after 64,000, and
 the perplexity of the quick corpus is 4.3613 instead of 4.3629.
 The router and the experts' latent projections stay BF16, which the GPU reads faster. A call of up
-to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 and
-multiplies it as before, so both calls multiply by the same weights. In a prompt that runs layer by
+to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
+and Turing, whose wide calls multiply FP16 values, on to those) and multiplies it as before, so
+both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
 matrices make a long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
-multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
-chunks of 2048, whose routes size the transfer buffers.
+multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts take
+the same chunks.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
 multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input
@@ -399,8 +404,8 @@ becomes FP16 times the power of two that brings its largest value below 2^15. Th
 token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
 from shared memory, and a token's three updates need the state only through its three keys' dot
 products, whose coupling comes from the keys' inner products computed beforehand. Tensor cores also score a chunk's index queries and run
-its attention; Pascal and Volta use FP32 kernels for both steps, Turing for index keys in `bf16` or
-`fp16` rows and for attention over rows other than `fp8`. Turing's FP16 tensor cores score the
+its attention; Pascal uses FP32 kernels for both steps, Volta and Turing for index keys in `bf16`
+or `fp16` rows and for attention over rows other than `fp8`. Their FP16 tensor cores score the
 queries against the E4M3 index keys of every other format, and run the attention over `fp8` rows:
 E4M3 values are FP16 values, each query row becomes FP16 times a power of two, as an expert's input
 row does, and the probabilities enter in three FP16 parts that keep all their bits. Volta and

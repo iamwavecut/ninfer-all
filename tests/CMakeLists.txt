@@ -17,6 +17,7 @@ include(models/hy4_flash/tests.cmake)
 include(models/dexter/tests.cmake)
 include(models/dspine/tests.cmake)
 include(models/dflash/tests.cmake)
+include(models/muse_glimmer/tests.cmake)
 include(ops/tests.cmake)
 
 ninfer_finalize_bundle(ninfer_tests)

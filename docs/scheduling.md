@@ -55,7 +55,7 @@ these passes as `shared_prefill_passes`. Requests that arrive together share the
 the others arrive. A branched read, the decision and rerank endpoints' reads of one request, runs
 its state's last chunk and its branches as blocks of these passes, up to 64 blocks a pass.
 
-Gemma 4, Flint, Inkling 2, DeepSeek-V4.1 and Mistral 5 Nano share prompt passes too. The prompt step of the
+Gemma 4, Flint, Inkling 2, DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer share prompt passes too. The prompt step of the
 request with the shortest remaining prompt takes the next steps of other text prompts that are
 prefilling, shortest remaining first, while they fit `--prefill-chunk` tokens together; a step that
 does not end its prompt may take the room that is left, 64 tokens at least. Every layer's products,
@@ -65,7 +65,7 @@ tokens of a burst of short prompts come after one pass instead of one pass and i
 each. Each prompt keeps its own keys, values, windows, recurrent states and Engram history. A row's
 arithmetic follows the width of its pass, as in a decode step of several requests, so a prompt in a
 shared pass and the same prompt alone may round differently. A prompt runs alone when it has media
-or branches, when the model drafts with a DSpine drafter (on Inkling 2 also a DFlash2 drafter), for
+or branches, when the model drafts with a DSpine drafter (on Inkling 2 and Muse Glimmer also a DFlash2 drafter), for
 a prompt span of host or disk experts (a step of several chunks run block by block), on
 DeepSeek-V4.1 for a step in which its prefill tail skips rows of blocks 21 to 39 (the early
 chunks of a long prompt), and when a prompt it could start from the stored prefix of a prompt in

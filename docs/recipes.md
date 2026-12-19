@@ -405,6 +405,22 @@ ninfer-serve --config configs/nemochonk-nano-host.ini
 With less RAM, append `--expert-residency disk`. See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
 For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all), download `NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-ninferall-v4.ninfer` from it and use `configs/nemochonk-nano-uncensored-host.ini`.
 
+## Muse Glimmer 1.5
+
+Meta's NVFP4 weights with the vision tower and the DFlash2 drafter as one artifact
+([Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html)); its 20.3 GiB of weights with the tower and the drafter need a 24 GB card.
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
+  --local-dir models
+
+# One request over a 128K-token context with images and DFlash2 drafts: 1.38 GiB of an
+# RTX 3090 stay free.
+ninfer-serve --config configs/muse-glimmer.ini
+```
+
+For [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
+
 ## Flint
 
 Unsloth's UD-Q4_K_XL GGUF as one artifact ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html)); 23.4 GiB of weights fit a 32 GB card.

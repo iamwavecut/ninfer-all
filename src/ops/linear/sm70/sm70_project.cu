@@ -97,6 +97,7 @@ void project(const Activation& x, const Weight& w, std::span<const Destination> 
     }
     const auto dequantize = [&](std::int32_t row0, std::int32_t count, __half* dst) {
         dequantize_rows(w, row0, count, dst, stream);
+        return static_cast<const __half*>(dst);
     };
     by_pass(x, stream,
             [&](const __half* x16, const Saturation& saturation, std::int32_t first,

@@ -31,7 +31,7 @@ void launch_flash_d(const Tensor& q, const Tensor& k, const Tensor& v,
     CUDA_CHECK(cudaGetLastError());
 }
 
-// The head dimension (64, 72 or 128) is q's first extent; the public entries validated it.
+// The head dimension (64, 72, 96 or 128) is q's first extent; the public entries validated it.
 template <int Br, int Bc>
 void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
                   const PackedAttentionTile* tiles, std::int32_t uniform_segment_length,
@@ -43,6 +43,10 @@ void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v,
         return;
     case 72:
         launch_flash_d<72, Br, Bc>(q, k, v, tiles, uniform_segment_length, query_tiles, out,
+                                   stream);
+        return;
+    case 96:
+        launch_flash_d<96, Br, Bc>(q, k, v, tiles, uniform_segment_length, query_tiles, out,
                                    stream);
         return;
     case 128:

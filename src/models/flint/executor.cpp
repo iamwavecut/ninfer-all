@@ -897,6 +897,7 @@ struct Executor::Impl {
             transport.cpu.threads       = options.expert_cpu_threads;
         }
         for (const auto& source : sources) { delivered_experts += source.experts.size(); }
+        transport.residents = expert_residents(model.storage_stats().device_bytes(0));
         delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                     std::move(sources), transport);
         // Aliases 0 to 2 (gate, up, gate_up) point into the gate/up blob, 3 into the down blob.
@@ -2366,7 +2367,8 @@ struct Executor::Impl {
                 workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
             fa_bytes = gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads,
                                                              widest);
-            fa_space = workspace->alloc_bytes(fa_bytes).data;
+            // Pascal's flash attention keeps no stream-k partials: its workspace is empty.
+            if (fa_bytes != 0) { fa_space = workspace->alloc_bytes(fa_bytes).data; }
         }
         for (const PassPiece& pc : pieces) {
             const int first = int(pc.first);

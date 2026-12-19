@@ -140,8 +140,11 @@ struct SpeculativeOptions {
     // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
-    // (draft_confidence), unless lookup_ngram is set; others run without drafts. options() report
-    // the backend.
+    // (draft_confidence), unless lookup_ngram is set; Muse Glimmer at max_concurrency 1 with its
+    // DFlash2 drafter, kAutomaticDFlash2Tokens a round verified through the first draft at or below
+    // kAutomaticDFlash2MinP, beside a context lookup of kAutomaticLookupNgram tokens unless
+    // lookup_ngram is set, or without the drafter by that lookup alone; others run without drafts.
+    // options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
@@ -749,7 +752,7 @@ struct EngineOptions {
     // Prompt tokens per prefill chunk; 0 is automatic: 1024, or 4096 for a native Qwen3.5-family MoE
     // whose routed experts live in host memory or files (each chunk carries the whole expert bank
     // across the bus once). Gemma 4 and Flint choose their own chunk; Mistral 5 Nano takes 8192
-    // with its experts on the GPU and 2048 with host or disk experts; DeepSeek-V4.1-Flash takes
+    // wherever its experts are; DeepSeek-V4.1-Flash takes
     // 2048 by default and at most 4096, and the widest of 2048, 1024 and 512 below that where the
     // device lacks room for its workspace.
     std::uint32_t prefill_chunk        = 0;

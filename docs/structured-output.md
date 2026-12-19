@@ -18,11 +18,11 @@ that needs them: the next token's mask, or in a speculative round one mask per d
 filled in parallel. Speculation is automatic: a constrained request verifies drafts (MTP,
 DFlash/DFlash2, a context lookup) while its masks take at most 4 ms, which the verification
 hides, and decodes without drafts while they cost more, resuming once they are cheap again.
-A costly mask holds only its own request. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next run the decode step
+A costly mask holds only its own request. The other families' Engines run the decode step
 without it: the row keeps its logits and samples once the mask is ready, while the other requests
 go on. The Qwen3.5 family computes such a request's next mask after each of its tokens and leaves
 the request out of decode rounds until the mask is ready. A mask over 5 s fails its request with
-an explicit error, and so does a Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 or Flash-Next decoding request without a token for 120 s
+an explicit error, and so does a decoding request of another family without a token for 120 s
 ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#structured-output)). A generated token the grammar does not admit, which the
 masks should have excluded, fails its own request with an internal error (HTTP 500) and leaves
 the others running; in the Qwen3.5 family it still fails the whole engine when it arrives while
@@ -182,8 +182,9 @@ The native tool envelope restricts calls to declared names and emits each declar
 once, in the declaration order shown in the prompt. A non-strict tool's parameter values are free
 text; delimiter spellings that would make Qwen XML ambiguous are excluded. Every family but Flint
 writes these calls in its own markup: DeepSeek-V4.1's DSML, Inkling 2's and Hy4-Flash's call
-blocks, Mistral 5 Nano's `[TOOL_CALLS]NAME[ARGS]{...}`, whose arguments are any JSON object, and
-Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`, whose arguments are free text. When
+blocks, Muse Glimmer's ATEM blocks, Mistral 5 Nano's `[TOOL_CALLS]NAME[ARGS]{...}`, whose
+arguments are any JSON object, and Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`, whose
+arguments are free text. When
 `tool_choice` forced a call, the turn is that call and any further calls, and the response format
 does not apply to it.
 
@@ -202,7 +203,11 @@ strict calls hold the JSON its call blocks carry, `{"name":NAME,"args":{...}}` w
 under the schema; beside a response format its call blocks come before the text block that holds
 the response, or the turn holds call blocks and no text block. Mistral 5 Nano's strict calls hold
 the JSON object after `[ARGS]` under the schema; beside a response format the turn is the response
-or the calls, without a reasoning block. Gemma 4, Hy4-Flash and
+or the calls, without a reasoning block. Muse Glimmer's strict calls hold each parameter as its
+template writes it (`<atem:parameter name="NAME">`, the value, `</atem:parameter>`), a string value
+raw and any other value JSON, under the schema; beside a response format its reasoning, commentary
+and call messages come before the `to=user` message that holds the response, or the turn holds
+calls and no `to=user` message. Gemma 4, Hy4-Flash and
 Flint refuse strict tools with HTTP 400, as their own tool-call markup has no grammar for a
 schema's arguments here; Flint also refuses a response format beside tools. Without
 `--structured-output`, Chat Completions treats `strict` as the advisory flag OpenAI-compatible

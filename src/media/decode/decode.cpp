@@ -525,6 +525,26 @@ std::vector<int> sample_indices(int total, double source_fps, double target_fps,
         }
         return indices;
     }
+    if (spacing == FrameSpacing::Groups) {
+        std::vector<int> indices;
+        if (total <= min_frames) {
+            for (int i = 0; i < total; ++i) { indices.push_back(i); }
+            return indices;
+        }
+        int count = static_cast<int>(static_cast<double>(total) * target_fps / source_fps);
+        count     = std::min({std::max(count, min_frames), max_frames, total});
+        count     = std::max(min_frames, count / min_frames * min_frames);
+        if (count == 1) { return {0}; }
+        // torch.linspace in float64: the first half from the start, the rest back from the end.
+        const double end  = static_cast<double>(total - 1);
+        const double step = end / static_cast<double>(count - 1);
+        indices.resize(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const double value = i < count / 2 ? step * i : end - step * (count - i - 1);
+            indices[static_cast<std::size_t>(i)] = static_cast<int>(value);
+        }
+        return indices;
+    }
     int count = static_cast<int>(static_cast<double>(total) / source_fps * target_fps);
     count     = std::min({std::max(count, min_frames), max_frames, total});
     std::vector<int> indices(static_cast<std::size_t>(count));

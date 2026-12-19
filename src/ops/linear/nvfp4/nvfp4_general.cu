@@ -8,9 +8,10 @@ namespace ninfer::ops::detail {
 namespace {
 using namespace unified;
 
-// The [5120,17408] table's A16 schedules without its compile-time K: a tensor-parallel rank's
-// share of a projection, whose rows and K come from the operands. Its GEMV and SIMT routes need a
-// static K, so T = 1..8 take the first sliced-K schedule.
+// The [5120,17408] table's A16 schedules without its compile-time K: a geometry no table names (a
+// tensor-parallel rank's share of a projection, a model's own shapes), whose rows and K come from
+// the operands. Its GEMV and SIMT routes need a static K, so T = 1..8 take the first sliced-K
+// schedule unless StaticK below knows the K.
 using Sliced8  = Nvfp4SlicedInstance<8, 4, 2>;
 using Sliced16 = Nvfp4SlicedInstance<16, 4, 2>;
 using Sliced32 = Nvfp4SlicedInstance<32, 4, 1>;
@@ -26,11 +27,54 @@ static_assert(kNvfp4ShareUnits.columns % Sliced8::kBlockK == 0 &&
               kNvfp4ShareUnits.columns % Mma128::kBlockK == 0 &&
               kNvfp4ShareUnits.columns % MmaWide::kBlockK == 0);
 
+// Decode widths at a K the schedules know at compile time: Muse Glimmer's 6,656 (its q, k, v and
+// gate rows, gate and up, the head), 4,096 (attention output) and 19,968 (down), whose projections
+// all run here (their geometries have no table row, and they write FP32). T = 1 takes a GEMV and
+// T = 2 the two-token SIMT kernel, each reading a code once for every token instead of padding
+// the sliced-K MMA's 8-token tile; T = 3..8 the sliced-K MMA with K known. Each K's GEMV is the
+// fastest of ten schedules in a microbenchmark on an RTX 3090: a 128-row tile split over fewer
+// rows a CTA where K is long and the rows few.
+template <int K, class Gemv>
+struct StaticK {
+    static constexpr int kK = K;
+    using GemvRoute         = Nvfp4ScheduleInstance<Gemv, K>;
+    using Simt2Route        = Nvfp4ScheduleInstance<
+               Nvfp4A16SimtSchedule<4, 1, 2, 16, 2, 1, Nvfp4SimtActivationAccess::TokenPacked,
+                                    Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Streaming, 1,
+                                    Nvfp4SimtBlockOrder::RowsContiguous, 1>,
+               K, 2, true>;
+    using SlicedRoute = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2>, K>;
+};
+using K4096  = StaticK<4096, Nvfp4A16GemvSchedule<4, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw,
+                                                  Nvfp4CodeCache::Streaming, 4>>;
+using K6656  = StaticK<6656, Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw,
+                                                  Nvfp4CodeCache::Streaming, 4>>;
+using K19968 = StaticK<19968, Nvfp4A16GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::StagedRaw,
+                                                   Nvfp4CodeCache::Streaming, 8>>;
+
+template <class Routes, class Output>
+bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stream) {
+    if (p.k != Routes::kK || p.tokens > 8) return false;
+    const LinearIdentityEpilogue epilogue{};
+    if (p.tokens == 1) {
+        launch_nvfp4_a16_gemv<typename Routes::GemvRoute>(p, output, epilogue, stream);
+    } else if (p.tokens == 2) {
+        launch_nvfp4_a16_simt<typename Routes::Simt2Route>(p, output, epilogue, stream);
+    } else {
+        launch_nvfp4_a16_sliced_k_mma<typename Routes::SlicedRoute>(p, output, epilogue, stream);
+    }
+    return true;
+}
+
 template <class Output>
 void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream) {
     const auto p     = nvfp4_a16_operands(x, w);
     const int tokens = x.ne[1];
     const LinearIdentityEpilogue epilogue{};
+    if (launch_static_k<K6656>(p, output, stream) || launch_static_k<K4096>(p, output, stream) ||
+        launch_static_k<K19968>(p, output, stream)) {
+        return;
+    }
     if (tokens <= 8) return launch_nvfp4_a16_sliced_k_mma<Sliced8>(p, output, epilogue, stream);
     if (tokens <= 16) return launch_nvfp4_a16_sliced_k_mma<Sliced16>(p, output, epilogue, stream);
     if (tokens <= 32) return launch_nvfp4_a16_sliced_k_mma<Sliced32>(p, output, epilogue, stream);

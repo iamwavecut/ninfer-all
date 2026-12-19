@@ -15,7 +15,7 @@ measurements are Qwen3.8-27B (`groupwise-int`) on one RTX 3090, perplexity from
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: the MTP layer's routed experts in the text layers' formats | none scored (drafts are verified); acceptance 61.2% → 60.6% | about −350 MiB, two rungs of context |
 | `--gdn-state-fp16` | GDN recurrent state stored as FP16 between steps, computed in FP32 | no perplexity change; per-step state drift at most 0.34% | halves every StateImage (27B: 147 → 74.5 MiB); +2% aggregate decode at eight lanes |
 | `--prefill-cublas` | wide prefill GEMMs as int8 weights with one scale per row through cuBLAS | +0.156% (+0.072% with `--no-prefill-cublas-projections`) | prefill 43-83% faster; workspace 155.6 → 661.2 MiB at chunk 4096 |
-| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, none at 4,096; workspace +0.19 GiB |
+| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, 22% on a Tesla P40, none at 4,096; workspace +0.19 GiB |
 | `--mlp-a8-decode` | MLP gate/up at 16-32 verify columns with int8 activations | oracle bound 0.008-0.037 relative L2; perplexity cannot see it | +1.3% aggregate decode at eight lanes |
 | `--no-prefill-a8` | returns full prefill tiles to their A16 routes | the integer routes cost +0.004% | the integer routes prefill 49-67% faster |
 
@@ -127,6 +127,12 @@ power limit, the first token from the CLI's prompt rate:
 
 Two runs of each with an earlier build of the change, whose workspace was 0.33 GiB larger, gave
 the same 64,000-token rates within 1.5% and 0.4% lower ones at 4,096 tokens.
+
+A Tesla P40 (250 W), which multiplies a prompt's matrices in FP32 by default, ran the same request
+twice each with disk experts (its host had 31 GB of RAM) and a lab build of the change: a
+64,000-token prompt read at 537 tok/s both times instead of 440 and 439, the first token after 119
+s instead of 146 s, and a 4,096-token prompt at 336 and 309 tok/s instead of 292 and 313, with 4.82
+GiB of workspace instead of 4.64.
 
 The cards that keep their routes, measured with the integer kernels forced on (the same request,
 every answer the same). The A100 and the V100 ran a lab build with CUDA 12.9 twice each, and the

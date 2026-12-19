@@ -68,12 +68,16 @@ void linear_fp32(Weight weights, const B* x, void* y, int stride, int rows, int 
 // Whether wide calls on the current device take linear_fp16(): Volta and Turing, whose tensor cores
 // multiply FP16 and not BF16.
 bool fp16_products();
+// BF16 values to FP16 in place, saturating at +-65504, as linear_fp16() converts its weights: a
+// matrix decoded once for several wide calls. `values` is even.
+void to_half(B* words, std::int64_t values, cudaStream_t stream);
 // linear_fp32() on FP16 tensor cores (ops/linear/sm70/sm70_gemm.h): the inputs and a slab of
-// weight rows converted to FP16 in `space` (product_space floats), multiplied by cuBLAS with FP32
-// sums. Values below FP16's normal range keep its absolute precision (2^-25); inputs beyond its
-// range add back in FP32 what saturation took. Columns are even.
-void linear_fp16(Weight weights, const B* x, void* y, int stride, int rows, int cols, int n,
-                 bool fp32, void* space, cudaStream_t stream);
+// weight rows converted to FP16 in `space` (product_space floats), or the weights as to_half() left
+// them (`half_weights`), multiplied by cuBLAS with FP32 sums. Values below FP16's normal range keep
+// its absolute precision (2^-25); inputs beyond its range add back in FP32 what saturation took.
+// Columns are even.
+void linear_fp16(Weight weights, bool half_weights, const B* x, void* y, int stride, int rows,
+                 int cols, int n, bool fp32, void* space, cudaStream_t stream);
 void activate(B* x, int count, cudaStream_t stream);
 // The `routes` experts of each token (`selected` as trained, up to most_selected with
 // --experts-per-token) by score (Flash: by logit) and bias, weighted by their scores over the

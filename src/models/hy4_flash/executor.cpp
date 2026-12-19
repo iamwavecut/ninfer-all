@@ -726,6 +726,7 @@ struct Executor::Impl {
                 }
                 d_cpu_input_buf = alloc(cpu_experts->input_bytes());
             }
+            dopts.residents = expert_residents(model.storage_stats().device_bytes(0));
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
         }

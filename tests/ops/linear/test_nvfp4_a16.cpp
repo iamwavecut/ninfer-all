@@ -61,6 +61,39 @@ int run_nvfp4_a16() {
     return failures;
 }
 
+// Muse Glimmer's projections, which no table row names, on the runtime-shape route: a GEMV at one
+// token, the two-token SIMT kernel and the sliced-K MMA with K known at compile time up to 8, the
+// runtime-K schedules past it. Its q, k, v and gate rows, the attention output, gate and up, and
+// down into FP32, as the model writes them, and the attention output into BF16 as well.
+int run_nvfp4_a16_static_k() {
+    std::vector<Invocation> invocations;
+    for (int t : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33, 65, 129}) invocations.push_back({t});
+    for (int t : {1, 2, 8}) {
+        invocations.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
+    }
+    struct Projection {
+        std::int32_t n;
+        std::int32_t k;
+        std::uint32_t seed;
+        DType out;
+    };
+    int failures = 0;
+    for (const Projection projection :
+         {Projection{8704, 6656, 751U, DType::FP32}, Projection{6656, 4096, 753U, DType::FP32},
+          Projection{39936, 6656, 755U, DType::FP32}, Projection{6656, 19968, 757U, DType::FP32},
+          Projection{6656, 4096, 759U, DType::BF16}}) {
+        failures += run_shape("NVFP4_A16 static K", ActivationCompute::A16, make_nvfp4_weight,
+                              {projection.n, projection.k, projection.seed,
+                               Comparison::SampledRows, true, invocations,
+                               ActivationSigns::Centered, projection.out});
+    }
+    // A SwiGLU product into the down projection: every activation of one sign.
+    failures += run_shape("NVFP4_A16 static K", ActivationCompute::A16, make_nvfp4_weight,
+                          {6656, 19968, 761U, Comparison::SampledRows, false, invocations,
+                           ActivationSigns::Biased, DType::FP32});
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -69,7 +102,7 @@ int main() {
         return 77;
     }
     try {
-        int failures = run_nvfp4_a16();
+        int failures = run_nvfp4_a16() + run_nvfp4_a16_static_k();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " NVFP4_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
