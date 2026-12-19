@@ -2671,7 +2671,8 @@ struct Executor::Impl {
                 workspace->alloc_bytes(std::size_t(t) * q_floats * 4).data);
             fa_bytes = gguf::flash_attention_workspace_bytes(p.head_dim, query_heads,
                                                              p.kv_heads, widest);
-            fa_space = workspace->alloc_bytes(fa_bytes).data;
+            // Pascal's flash attention keeps no stream-k partials: its workspace is empty.
+            if (fa_bytes != 0) { fa_space = workspace->alloc_bytes(fa_bytes).data; }
         }
         for (const PassPiece& pc : pieces) {
             const int first = int(pc.first);
