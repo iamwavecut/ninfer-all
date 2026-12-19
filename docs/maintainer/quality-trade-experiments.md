@@ -141,9 +141,9 @@ runs agreed within 1%:
 | Quadro RTX 6000, 250 W | 4,096 | 3.4 s, 1,190 tok/s | 3.4 s, 1,190 tok/s |
 | | 64,000 | 40.7 s, 1,570 tok/s | 41.3 s, 1,550 tok/s |
 
-The Quadro RTX 6000 rows are means: two runs of each at 4,096 tokens with the change's build (CUDA
-13.4), four of each at 64,000 in the order default, integer, integer, default, twice, with the lab
-build. That card slowed itself as it heated to 82 °C: the 64,000-token runs went from 2,080 to
+The Quadro RTX 6000 rows are means: two runs of each at 4,096 tokens with the release build that
+still took the integer kernels on Turing (CUDA 13.4), four of each at 64,000 in the order default,
+integer, integer, default, twice, with the lab build. That card slowed itself as it heated to 82 °C: the 64,000-token runs went from 2,080 to
 1,390 tok/s whatever their route, and the rates of neighbouring runs differed by 1 to 3%.
 
 `ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361188 without the option and
