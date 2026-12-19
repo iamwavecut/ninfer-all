@@ -377,8 +377,8 @@ void i8_experts(const Layer& l, const void* const* table, int count, const int* 
     auto* codes             = reinterpret_cast<signed char*>(middle + pairs * width);
     auto* scales            = reinterpret_cast<float*>(codes + std::size_t(n) * latent);
     auto* middle_scales     = scales + n;
-    constexpr auto up       = i8_grouped_kernel<latent, width, true, 128>;
-    constexpr auto down     = i8_grouped_kernel<width, latent, false, 64>;
+    static constexpr auto up   = i8_grouped_kernel<latent, width, true, 128>;
+    static constexpr auto down = i8_grouped_kernel<width, latent, false, 64>;
     constexpr int up_bytes = i8_stage_bytes<128>(), down_bytes = i8_stage_bytes<64>();
     static const bool attributes = [] {
         CUDA_CHECK(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
