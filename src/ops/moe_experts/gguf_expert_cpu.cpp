@@ -451,11 +451,13 @@ void geglu_scalar(const float* gate, const float* up, std::size_t count, std::ui
 }
 
 void clamped_swiglu_scalar(const float* gate, const float* up, std::size_t count, float scale,
-                           float limit, std::uint16_t* out) {
-    const auto bf16r = [](float v) { return std::bit_cast<float>(std::uint32_t(float_to_bf16(v)) << 16); };
+                           float limit, bool bf16_inputs, std::uint16_t* out) {
+    const auto in = [bf16_inputs](float v) {
+        return bf16_inputs ? std::bit_cast<float>(std::uint32_t(float_to_bf16(v)) << 16) : v;
+    };
     for (std::size_t i = 0; i < count; ++i) {
-        const float g = std::min(bf16r(gate[i] * scale), limit);
-        const float u = std::min(std::max(bf16r(up[i] * scale), -limit), limit);
+        const float g = std::min(in(gate[i] * scale), limit);
+        const float u = std::min(std::max(in(up[i] * scale), -limit), limit);
         out[i]        = float_to_bf16(portable_silu(g) * u);
     }
 }
@@ -813,14 +815,14 @@ void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, 
 }
 
 void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_t count, float scale,
-                                  float limit, std::uint16_t* out,
+                                  float limit, bool bf16_inputs, std::uint16_t* out,
                                   [[maybe_unused]] GgufCpuBackend backend) {
 #if defined(NINFER_CPU_EXPERT_X86)
     if (gguf_cpu_backend_avx2(backend)) {
-        return gguf_cpu_detail::clamped_swiglu_avx2(gate, up, count, scale, limit, out);
+        return gguf_cpu_detail::clamped_swiglu_avx2(gate, up, count, scale, limit, bf16_inputs, out);
     }
 #endif
-    gguf_cpu_detail::clamped_swiglu_scalar(gate, up, count, scale, limit, out);
+    gguf_cpu_detail::clamped_swiglu_scalar(gate, up, count, scale, limit, bf16_inputs, out);
 }
 
 } // namespace ninfer::ops
