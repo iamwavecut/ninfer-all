@@ -335,6 +335,17 @@ against 112.8 and 208.6 against 203.0, the prompt rate unchanged on both (4,097 
 against 302.2 and 274.7 against 274.4 on an RTX 5090, the text unchanged; eight K-warps a CTA or
 one CTA an SM were slower on all three cards, by up to 60% in a microbenchmark.
 
+Both sliced-K routes with K known stage two 16-row tiles a CTA, at two CTAs an SM, and load each
+k-step's activation fragments once for both tiles; every row's sums keep their order, so the
+output is unchanged. With 4, 8 and 15 drafts a round (same document and tokens), they decode at
+106.3, 109.8 and 104.1 against 95.4, 96.2 and 86.8 tok/s on an RTX 3090, 157.4, 180.3 and 186.4
+against 152.7, 181.4 and 178.1 on an RTX 4090, and 275.7, 309.1 and 290.2 against 271.2, 303.6 and
+274.6 on an RTX 5090, the text unchanged. Three stages a CTA with one row tile were slower than two
+row tiles in eight of the nine runs, by up to 19%. Four row tiles decoded at about half the rate on
+the RTX 3090 and 23 to 35% slower on the RTX 4090; on the RTX 5090 they were 6% slower to 9%
+faster, the fastest at 15 drafts. Other K-warp counts were 4% slower to 4% faster and changed the
+sums' order.
+
 ### Fast prefill
 
 `--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
