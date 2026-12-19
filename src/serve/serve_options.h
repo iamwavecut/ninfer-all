@@ -55,7 +55,6 @@ struct ServeOptions {
     std::uint32_t request_log_keep     = 4;
     std::uint32_t max_context          = 8192;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
-    bool kv_capacity_explicit          = false;
     std::optional<std::size_t> kv_headroom_mib;
     KvHostTier kv_host_tier;           // --kv-host-mib
     std::uint32_t max_concurrency      = 1;

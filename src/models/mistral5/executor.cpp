@@ -126,7 +126,6 @@ struct Core {
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset.
     bool growing = false;
-    std::uint32_t pool_tokens = 0; // resolved shared token budget across sequences (0: unpooled)
     static constexpr std::size_t kKvHeadroom = std::size_t(256) << 20;
     // What the device keeps free beside the planned memory, as the other own families do: room for
     // the CUDA graphs where this run captures them, else for the kernels CUDA loads at their first
@@ -581,85 +580,20 @@ struct Core {
             }
             plan_place();
         }
-        if ((options.kv_pool_tokens > 0 || options.kv_pool_auto) && !growing) {
-            throw std::invalid_argument(
-                "Mistral 5: pooled --kv-capacity below max-concurrency * max-context requires "
-                "growing attention caches (--expert-residency host|disk with --expert-cache-mib "
-                "auto)");
-        }
         {
             // The rows that grow later need their memory too (the elastic cache gives it back,
             // but what else the device holds must leave room for all of them), and the device
-            // keeps launch_reserve() free beside the workspace, with every expert on it too. When
-            // pooled (--kv-capacity N|auto), SequenceCore enforces that active + retained slots
-            // stay within `pool_tokens` tokens, so startup only needs room for `pool_tokens` plus
-            // worst-case VMM tile/granule rounding across `options.sequences` slots.
+            // keeps launch_reserve() free beside the workspace, with every expert on it too.
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            const std::uint64_t keep       = launch_reserve() + (growing ? kKvHeadroom : 0);
-            const std::size_t all_unbacked = unbacked();
-            std::size_t required           = all_unbacked;
-            if (growing && options.sequences > 1 &&
-                (options.kv_pool_auto || options.kv_pool_tokens > 0)) {
-                const std::size_t gran  = vmm::granularity(device.rank(0).device);
-                const std::size_t pos_b = position_bytes();
-                std::size_t kv_planes   = 0;
-                for (int i = 0; i < model.attention; ++i) {
-                    each_plane(i, [&](std::size_t, std::size_t) { ++kv_planes; });
-                }
-                const std::size_t vmm_slack =
-                    static_cast<std::size_t>(options.sequences - 1) * 256U * pos_b +
-                    static_cast<std::size_t>(options.sequences) * kv_planes * gran;
-                const std::uint64_t full_tokens =
-                    static_cast<std::uint64_t>(options.max_context) * options.sequences;
-                if (options.kv_pool_auto) {
-                    const std::size_t floor = keep + options.kv_pool_headroom_bytes + vmm_slack;
-                    const std::uint64_t raw =
-                        free > floor ? static_cast<std::uint64_t>((free - floor) / pos_b) : 0;
-                    if (raw < options.max_context) {
-                        const std::size_t min_need =
-                            std::min(all_unbacked,
-                                     static_cast<std::size_t>(options.max_context) * pos_b +
-                                         vmm_slack);
-                        throw DeviceMemoryExhausted(
-                            "Mistral 5: " + std::to_string(min_need >> 20) +
-                            " MiB of pooled attention caches (1x max-context) and " +
-                            std::to_string((keep + options.kv_pool_headroom_bytes) >> 20) +
-                            " MiB kept free need more than the " + std::to_string(free >> 20) +
-                            " MiB free beside the workspace; lower --max-context or "
-                            "--kv-headroom-mib");
-                    }
-                    if (raw < full_tokens) {
-                        const std::uint64_t aligned = (raw / 256ULL) * 256ULL;
-                        pool_tokens = static_cast<std::uint32_t>(
-                            std::max<std::uint64_t>(options.max_context, aligned));
-                        required = std::min(
-                            all_unbacked, static_cast<std::size_t>(pool_tokens) * pos_b + vmm_slack);
-                    }
-                } else {
-                    if (options.kv_pool_tokens < options.max_context) {
-                        throw std::invalid_argument(
-                            "Mistral 5: --kv-capacity must be at least --max-context");
-                    }
-                    if (static_cast<std::uint64_t>(options.kv_pool_tokens) < full_tokens) {
-                        pool_tokens = options.kv_pool_tokens;
-                        required    = std::min(
-                            all_unbacked, static_cast<std::size_t>(pool_tokens) * pos_b + vmm_slack);
-                    }
-                }
-            }
-            if (required + keep > free) {
+            const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
+            if (unbacked() + keep > free) {
                 throw DeviceMemoryExhausted(
-                    "Mistral 5: " + std::to_string(required >> 20) +
+                    "Mistral 5: " + std::to_string(unbacked() >> 20) +
                     " MiB of growing attention caches and " + std::to_string(keep >> 20) +
                     " MiB kept free for CUDA graphs and kernel loading need more than the " +
                     std::to_string(free >> 20) +
-                    " MiB free beside the workspace; lower --max-concurrency, --max-context or "
-                    "--kv-capacity");
-            }
-            if (pool_tokens > 0) {
-                memory.kv_pool_tokens = pool_tokens;
-                memory.kv_bytes       = kv_fixed + required;
+                    " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
         }
         if (!m.banks.empty()) {
@@ -1995,14 +1929,6 @@ const Options& Executor::options() const {
 
 std::uint32_t Executor::prompt_step() const {
     return (*impl_)([](auto& p) { return p.span_tokens; });
-}
-
-std::uint32_t Executor::kv_pool_tokens() const {
-    return (*impl_)([](auto& p) { return p.pool_tokens; });
-}
-
-std::uint32_t Executor::backed_tokens(std::uint32_t slot) const {
-    return (*impl_)([&](auto& p) { return p.growing ? p.sequences.at(slot).kv.backed : 0U; });
 }
 
 Memory Executor::memory() const {

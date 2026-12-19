@@ -29,7 +29,6 @@ struct Options {
     std::uint32_t max_new        = 128;
     std::uint32_t max_context    = 2048;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
-    bool kv_capacity_explicit    = false;
     KvHostTier kv_host_tier;     // --kv-host-mib
     std::uint32_t prefill_chunk  = 0; // 0: the Engine's automatic chunk
     int device                   = 0;

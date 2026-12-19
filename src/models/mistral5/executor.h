@@ -22,11 +22,6 @@ struct Options {
     // layers keep their keys and values in sealed pages of `sealed_kv` (core/sealed_kv.h).
     KvForm kv_form = KvForm::Exact;
     KvCacheStorage sealed_kv = KvCacheStorage::SealedK4V4;
-    // Shared active KV budget across all `sequences` when pooled (--kv-capacity N|auto below
-    // sequences * max_context); 0 leaves each sequence with an unpooled full max_context budget.
-    std::uint32_t kv_pool_tokens{};
-    bool kv_pool_auto{};
-    std::size_t kv_pool_headroom_bytes{};
     std::uint32_t image_cells{};
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).
@@ -65,7 +60,6 @@ struct Memory {
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.
     std::uint64_t vision_encode_bytes{}, vision_window_bytes{}, vision_pinned_bytes{};
     bool kv_grows{};
-    std::uint32_t kv_pool_tokens{}; // 0 when unpooled; resolved shared token budget across sequences
     ExpertDeliveryMemory experts;
 };
 
@@ -97,10 +91,6 @@ public:
 
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
-    // Resolved shared KV token budget across all sequences (0 when unpooled).
-    std::uint32_t kv_pool_tokens() const;
-    // Positions currently backed in device memory for `sequence` (0 when not growing).
-    std::uint32_t backed_tokens(std::uint32_t sequence) const;
 
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.

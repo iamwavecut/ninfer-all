@@ -855,7 +855,6 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     recorder.finish(arguments.size());
     if (recorder.splitting()) { return options; }
 
-    options.kv_capacity_explicit = kv_capacity_explicit;
     if (!kv_capacity_explicit) {
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_context);
     }

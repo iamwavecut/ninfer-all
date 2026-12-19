@@ -152,13 +152,10 @@ template <class Impl>
     return tokens;
 }
 
-// The positions the slots' device KV holds (MemorySummary::kv_capacity): the pooled token budget
-// when pooled across sequences, otherwise each sequence's full max_context window.
+// The positions the slots' device KV holds (MemorySummary::kv_capacity): each sequence keeps a
+// cache of its own for max_context positions.
 template <class Impl>
 [[nodiscard]] std::uint32_t device_kv_capacity(const Impl& impl) {
-    if constexpr (requires { impl.kv_pool_tokens; }) {
-        if (impl.kv_pool_tokens > 0) { return impl.kv_pool_tokens; }
-    }
     const std::uint64_t tokens = std::uint64_t(impl.max_context) * impl.slots.size();
     return static_cast<std::uint32_t>(
         std::min<std::uint64_t>(tokens, std::numeric_limits<std::uint32_t>::max()));

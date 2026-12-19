@@ -2145,7 +2145,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
-    options.kv_capacity_explicit = kv_capacity_explicit;
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
         // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
