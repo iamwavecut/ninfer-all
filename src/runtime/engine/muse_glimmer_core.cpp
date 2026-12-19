@@ -98,10 +98,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer takes no rotation scaling: its full-attention "
                                     "blocks have no rotary positions");
     }
-    // The tower's weights stay on the device: no CPU encoder, no streaming from pinned memory.
-    if (options.enable_vision && options.vision_residency != VisionResidency::Resident) {
-        throw std::invalid_argument("Muse Glimmer's vision tower stays on the GPU: "
-                                    "--vision-residency resident");
+    // The tower runs on the GPU, its block matrices on the device or streamed from pinned host
+    // memory (--vision-residency overlay).
+    if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
+        throw std::invalid_argument("Muse Glimmer's vision tower runs on the GPU "
+                                    "(--vision-residency resident|overlay)");
     }
     const mg::KvFormat kv = mg::kv_format(options.kv_cache);
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
@@ -117,6 +118,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     mg::LoadOptions load{.artifact       = options.artifact_path,
                          .vision         = options.enable_vision,
+                         .vision_overlay = options.enable_vision &&
+                                           options.vision_residency == VisionResidency::Overlay,
                          .dflash2        = dflash2,
                          .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
@@ -233,7 +236,15 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                        double(memory.workspace_bytes) / 1048576.0,
                        load.host_embedding ? ", token table in mapped host memory" : "",
                        model->ablation() ? ", the artifact's ablation applied" : "");
-    if (memory.vision_encode_bytes != 0) {
+    if (memory.vision_encode_bytes != 0 && memory.vision_window_bytes != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: vision tower blocks in pinned memory (%.0f MiB), "
+                           "streamed through a %.0f MiB window; images up to %u rows and video "
+                           "frame pairs up to %u; encode workspace %.0f MiB",
+                           double(memory.vision_pinned_bytes) / 1048576.0,
+                           double(memory.vision_window_bytes) / 1048576.0, image_cells,
+                           frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
+    } else if (memory.vision_encode_bytes != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: vision tower resident, images up to %u rows and video "
                            "frame pairs up to %u; encode workspace %.0f MiB",

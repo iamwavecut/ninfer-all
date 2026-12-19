@@ -71,6 +71,9 @@ struct LoadOptions {
     std::filesystem::path artifact;
     // Binds the artifact's vision tower (its `vision` component).
     bool vision = false;
+    // Keeps the tower's block matrices (attention, fc1 and fc2) in pinned host memory, which the
+    // tower copies to a device window a block at a time (--vision-residency overlay).
+    bool vision_overlay = false;
     // Binds the artifact's DFlash2 drafter (its `dflash2` component).
     bool dflash2 = false;
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
@@ -107,6 +110,8 @@ public:
         return vision_config_;
     }
     [[nodiscard]] const std::optional<VisionWeights>& vision() const noexcept { return vision_; }
+    // The tower's block matrices are in pinned host memory (LoadOptions::vision_overlay).
+    [[nodiscard]] bool vision_overlay() const noexcept { return vision_overlay_; }
 
     // The DFlash2 drafter's config and device operands (LoadOptions::dflash2).
     [[nodiscard]] const std::optional<dflash2::Config>& dflash2_config() const noexcept {
@@ -138,6 +143,7 @@ private:
     InstanceInfo info_;
     std::optional<VisionConfig> vision_config_;
     std::optional<VisionWeights> vision_;
+    bool vision_overlay_ = false;
     std::optional<dflash2::Config> dflash2_config_;
     std::optional<dflash2::Operands> dflash2_;
     std::optional<AblationConfig> ablation_config_;

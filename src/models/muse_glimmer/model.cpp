@@ -146,6 +146,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const std::uint64_t merged = vc.out_hidden_size, adapter = vc.projector_hidden_size;
         const std::string v = "vision/";
         VisionWeights& vw  = vision.emplace();
+        // Overlaid, a block's matrices reach the device as the tower comes to them (vision.h).
+        const auto residency = options.vision_overlay ? artifact::Residency::Pinned
+                                                      : artifact::Residency::Device;
+        const auto block = [&](const std::string& name, artifact::Shape shape,
+                               const std::string& input) {
+            return b.parameter(name, std::move(shape), {input}, {}, residency);
+        };
         const auto fp32    = [&](const std::string& name, std::uint64_t n) {
             return b.direct(name, {n}, QType::FP32);
         };
@@ -163,17 +170,17 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             l.norm1_bias   = fp32(p + "norm1/bias", vh);
             l.norm2_weight = fp32(p + "norm2/weight", vh);
             l.norm2_bias   = fp32(p + "norm2/bias", vh);
-            l.query        = b.parameter(a + "query", {vh, vh}, {p + "attention_input"});
-            l.key          = b.parameter(a + "key", {vh, vh}, {p + "attention_input"});
-            l.value        = b.parameter(a + "value", {vh, vh}, {p + "attention_input"});
-            l.output       = b.parameter(a + "output", {vh, vh}, {a + "output_input"});
+            l.query        = block(a + "query", {vh, vh}, p + "attention_input");
+            l.key          = block(a + "key", {vh, vh}, p + "attention_input");
+            l.value        = block(a + "value", {vh, vh}, p + "attention_input");
+            l.output       = block(a + "output", {vh, vh}, a + "output_input");
             l.query_bias   = fp32(a + "query_bias", vh);
             l.key_bias     = fp32(a + "key_bias", vh);
             l.value_bias   = fp32(a + "value_bias", vh);
             l.output_bias  = fp32(a + "output_bias", vh);
-            l.fc1          = b.parameter(p + "mlp/fc1", {inner, vh}, {p + "mlp_input"});
+            l.fc1          = block(p + "mlp/fc1", {inner, vh}, p + "mlp_input");
             l.fc1_bias     = fp32(p + "mlp/fc1_bias", inner);
-            l.fc2          = b.parameter(p + "mlp/fc2", {vh, inner}, {p + "mlp_product"});
+            l.fc2          = block(p + "mlp/fc2", {vh, inner}, p + "mlp_product");
             l.fc2_bias     = fp32(p + "mlp/fc2_bias", vh);
             vw.layers.push_back(l);
         }
@@ -276,6 +283,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                   std::move(info), std::move(backing)));
     model->vision_config_   = std::move(vision_config);
     model->vision_          = std::move(vision);
+    model->vision_overlay_  = model->vision_.has_value() && options.vision_overlay;
     model->ablation_config_ = std::move(ablation_config);
     model->ablation_        = std::move(ablation);
     if (dflash2_ids) {

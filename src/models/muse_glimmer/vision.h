@@ -16,6 +16,10 @@
 // which ops::linear multiplies; fc1 is NVFP4 and the patch projection, the adapter and the
 // projection BF16, which ops::linear multiplies as stored. The attention runs in the dense flash
 // Op (16 heads of 96, no score matrix), the windows as its segments.
+//
+// The block matrices are resident on the device, or (Model::vision_overlay) they stay in pinned
+// host memory and pass through a window of two device slots: block i's go to slot i % 2 on a copy
+// stream while block i - 1 computes from the other. The arithmetic is the same either way.
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
@@ -37,11 +41,17 @@ public:
     // `nvfp4_a4`: fc1 may take NVFP4 activations where its recipe permits them; `nvfp4_int8`: it
     // takes int8 activations on the int8 tensor cores instead (--nvfp4-w4a8-int).
     VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4, bool nvfp4_int8);
+    ~VisionTower();
+    VisionTower(const VisionTower&)            = delete;
+    VisionTower& operator=(const VisionTower&) = delete;
 
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
     [[nodiscard]] std::uint32_t max_patches() const noexcept { return max_patches_; }
     // The workspace one encode() of up to max_patches patches takes.
     [[nodiscard]] std::size_t workspace_bytes() const;
+    // Overlaid: the window's device bytes (two slots) and the block matrices' pinned host bytes.
+    [[nodiscard]] std::size_t window_bytes() const noexcept { return 2 * slot_bytes_; }
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept { return pinned_bytes_; }
     // The rows a group of grid_h x grid_w patches gives, pooled pool x pool (a video's: 2).
     [[nodiscard]] static std::uint32_t rows(int grid_h, int grid_w, int pool) noexcept {
         return std::uint32_t(grid_h / (2 * pool)) * std::uint32_t(grid_w / (2 * pool));
@@ -71,6 +81,15 @@ private:
         bool full = false;
     };
 
+    // A stored object of a block's matrix that an overlaid tower copies to the block's slot.
+    struct Copy {
+        const void* source = nullptr; // pinned host
+        std::size_t offset = 0, bytes = 0;
+    };
+
+    // Overlaid: block i's matrices to slot i % 2 once the slot's last block has run.
+    void upload(std::size_t i) const;
+
     // out FP32 [tokens][w.n] = w x for BF16 rows x [tokens][w.k].
     void linear(const __nv_bfloat16* x, int tokens, const ops::SingleProjectionWeight& w,
                 float* out, WorkspaceArena& workspace, cudaStream_t stream) const;
@@ -88,9 +107,15 @@ private:
     const __nv_bfloat16* position_table_ = nullptr;
     const float *ln_pre_weight_ = nullptr, *ln_pre_bias_ = nullptr, *ln_post_weight_ = nullptr,
                 *ln_post_bias_ = nullptr;
-    std::vector<Layer> layers_;
+    std::vector<Layer> layers_; // overlaid, block i's matrices address slot i % 2
     float text_eps_ = 1e-5f;
     DeviceBuffer inv_freq_; // [head_dim / 4]
+    // The overlay window.
+    std::vector<std::vector<Copy>> copies_; // per block
+    DeviceBuffer slots_[2];
+    std::size_t slot_bytes_ = 0, pinned_bytes_ = 0;
+    cudaStream_t copy_stream_ = nullptr;
+    cudaEvent_t copied_[2]    = {}, used_[2] = {};
 };
 
 } // namespace ninfer::models::muse_glimmer

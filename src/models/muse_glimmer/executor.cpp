@@ -2192,7 +2192,9 @@ ExecutorMemory Executor::memory() const noexcept {
                           .vision_encode_bytes =
                               impl_->tower ? impl_->vision_workspace_bytes +
                                                  impl_->media_patch_bytes + impl_->media_row_bytes
-                                           : 0};
+                                           : 0,
+                          .vision_window_bytes = impl_->tower ? impl_->tower->window_bytes() : 0,
+                          .vision_pinned_bytes = impl_->tower ? impl_->tower->pinned_bytes() : 0};
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t position) const {

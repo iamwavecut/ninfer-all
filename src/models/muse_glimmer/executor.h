@@ -103,8 +103,9 @@ struct ExecutorMemory {
     std::uint64_t workspace_bytes = 0;
     // The DFlash2 drafter's ring, features and workspace (its weights are the model's).
     std::uint64_t drafter_bytes = 0;
-    // The vision tower's workspace, one group's patches and rows (0: no media); its weights stay
-    // resident, never streamed.
+    // The vision tower's workspace, one group's patches and rows (0: no media); overlaid
+    // (Model::vision_overlay), its window's two slots on the device and its block matrices in
+    // pinned host memory.
     std::uint64_t vision_encode_bytes = 0;
     std::uint64_t vision_window_bytes = 0;
     std::uint64_t vision_pinned_bytes = 0;
