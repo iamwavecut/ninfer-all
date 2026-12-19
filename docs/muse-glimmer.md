@@ -30,10 +30,11 @@ ninfer "$model" --max-context 8192 --reasoning-effort low --max-new 200 \
 ninfer-serve "$model" --port 8080
 ```
 
-On a 24 GB RTX 3090 the weights take 20.5 GiB of the device with the vision tower and the
-drafter (2.6 GiB of them the drafter's). With one sequence, an F16 cache of 65,536 tokens leaves
-2.44 GiB free, one of 131,072 tokens (`configs/muse-glimmer.ini`) 1.38 GiB, and `--kv-dtype sk4v4`
-at 131,072 tokens 3.08 GiB (`--memory-plan`).
+On a 24 GB RTX 3090 the weights take 20.3 GiB of the device with the vision tower and the
+drafter (2.4 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
+memory). With one sequence, an F16 cache of 65,536 tokens leaves 2.64 GiB free, one of 131,072
+tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.29 GiB
+(`--memory-plan`).
 
 ## What runs
 
