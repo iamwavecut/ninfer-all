@@ -1,5 +1,11 @@
 #pragma once
 
+// PTQ1_0's products of 2 to 20 q8 activation columns on the integer tensor cores (sm_80 and newer;
+// ggml_bridge_ptq1.cuh's lane-per-block kernel takes one column, and up to eight on the older
+// targets). Low-SM Ampere GPUs (sm_86, <= 48 SMs such as RTX 3060) take the sm_86-tuned D=2/Tiles=2
+// register-ring (NT=1) and 2-CTA/SM SMEM-ring (NT>=2) specializations; Ada (sm_89), Blackwell
+// (sm_120), RTX 3090, and sm_80 keep the original specializations with identical encoded SASS.
+
 #include "ggml_bridge_ptq1.cuh"
 
 namespace ninfer::ops::gguf::detail::ptq1::tc {
@@ -30,9 +36,53 @@ inline constexpr int kMaxColumnTiles = 3;
 inline constexpr int kMaxColumns     = 20;
 static_assert(kMaxColumns <= 8 * kMaxColumnTiles);
 
-// Next signed {-1, 0, 1} digit of each byte in `w`: folding +0x7F007F00u into the multiply-by-3
-// IMAD leaves the low remainder bytes untouched (0x7F <= d + 0x7F <= 0x81, never carries into bit
-// 16 or bit 32) and cuts to_signed from ADD+XOR down to a single XOR 0x80808080u.
+struct Words {
+    std::uint32_t own, side, tail;
+};
+
+__device__ __forceinline__ Words load_words(const std::uint8_t* row, int block, int c, int h) {
+    const auto* w = reinterpret_cast<const unsigned int*>(row + std::int64_t(block) * kBlockBytes);
+    return {__ldg(w + c), __ldg(w + 4 + h), __ldg(w + 6)};
+}
+
+// Original decode() preserved for sm_89 / sm_120 / sm_80 / RTX 3090 (keeps Tiles=1 at 81 regs = 3 CTAs/SM).
+__device__ __forceinline__ void decode(const Words& w, int h, int o, std::uint32_t (&a)[4],
+                                       std::uint32_t (&b)[4]) {
+    Walk own = start(w.own);
+    a[0]     = next(own);
+    b[0]     = next(own);
+    a[1]     = next(own);
+    b[1]     = next(own);
+    a[2]     = next<true>(own);
+    Walk side              = start(w.side);
+    const std::uint32_t x0 = next(side);
+    const std::uint32_t x1 = next(side);
+    const std::uint32_t x2 = next(side);
+    const std::uint32_t x3 = next(side);
+    const std::uint32_t x4 = next<true>(side);
+    const std::uint32_t q  = (__byte_perm(w.tail, 0, 0x4140) * (h != 0 ? 9u : 1u)) & 0x00FF00FFu;
+    const std::uint32_t p0 = q * 3u;
+    const std::uint32_t p1 = (p0 & 0x00FF00FFu) * 3u;
+    const std::uint32_t qh = __byte_perm(p0, p1, 0x7531);
+    b[2]                   = o != 0 ? x1 : x0;
+    a[3]                   = o != 0 ? x3 : x2;
+    b[3]                   = o != 0 ? qh : x4;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        a[s] = std::uint32_t(to_signed(a[s]));
+        b[s] = std::uint32_t(to_signed(b[s]));
+    }
+}
+
+__device__ __forceinline__ float block_scale(const Words& w) {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(w.tail >> 16)));
+}
+
+__device__ __forceinline__ float block_scale_tail(std::uint32_t tail) {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(tail >> 16)));
+}
+
+// Fast algebraic decode helpers for sm_86 specializations (-22% INT32 ops, bit-identical).
 template <bool Last = false>
 __device__ __forceinline__ std::uint32_t next_signed(Walk& w) {
     const std::uint32_t lo = w.lo * 3u + 0x7F007F00u;
@@ -44,8 +94,6 @@ __device__ __forceinline__ std::uint32_t next_signed(Walk& w) {
     return __byte_perm(lo, hi, 0x7531) ^ 0x80808080u;
 }
 
-// Emit the current signed digit and advance two base-3 steps (* 9 mod 256; 255 * 9 = 2295 < 2^16,
-// zero inter-lane carry) so lanes with o=0 only emit digits {0, 2, 4} and o=1 only {1, 3}.
 __device__ __forceinline__ std::uint32_t next_signed_step9(Walk& w) {
     const std::uint32_t lo = w.lo * 3u + 0x7F007F00u;
     const std::uint32_t hi = w.hi * 3u + 0x7F007F00u;
@@ -61,8 +109,6 @@ __device__ __forceinline__ Walk start_side(std::uint32_t word, std::uint32_t m0)
     return s;
 }
 
-// Unified slice-3 second half: digit 4 of `side` (when o == 0, `side` holds r2; * 9 -> r4) or the
-// two qh bytes' digits {0, 1} / {2, 3} (when o == 1; 255 * 27 = 6885 < 2^16, zero carry).
 __device__ __forceinline__ std::uint32_t decode_b3(const Walk& side, std::uint32_t tail, int o,
                                                    std::uint32_t mx, std::uint32_t my) {
     const std::uint32_t q  = __byte_perm(tail, 0, 0x4140);
@@ -73,36 +119,21 @@ __device__ __forceinline__ std::uint32_t decode_b3(const Walk& side, std::uint32
     return __byte_perm(x * 3u + 0x7F007F00u, y * 3u + 0x7F007F00u, 0x7531) ^ 0x80808080u;
 }
 
-struct Words {
-    std::uint32_t own, side, tail;
-};
-
-__device__ __forceinline__ Words load_words(const std::uint8_t* row, int block, int c, int h) {
-    const auto* w = reinterpret_cast<const unsigned int*>(row + std::int64_t(block) * kBlockBytes);
-    return {__ldg(w + c), __ldg(w + 4 + h), __ldg(w + 6)};
-}
-
 __device__ __forceinline__ void decode_fast(const Words& w, int o, std::uint32_t m0,
                                             std::uint32_t mx, std::uint32_t my,
                                             std::uint32_t (&a)[4], std::uint32_t (&b)[4]) {
-    Walk own = start(w.own);
-    a[0]     = next_signed(own);
-    b[0]     = next_signed(own);
-    a[1]     = next_signed(own);
-    b[1]     = next_signed(own);
-    a[2]     = next_signed<true>(own);
+    Walk own  = start(w.own);
+    a[0]      = next_signed(own);
+    b[0]      = next_signed(own);
+    a[1]      = next_signed(own);
+    b[1]      = next_signed(own);
+    a[2]      = next_signed<true>(own);
     Walk side = start_side(w.side, m0);
     b[2]      = next_signed_step9(side);
     a[3]      = next_signed<true>(side);
     b[3]      = decode_b3(side, w.tail, o, mx, my);
 }
 
-__device__ __forceinline__ float block_scale(std::uint32_t tail) {
-    return __half2float(__ushort_as_half(static_cast<unsigned short>(tail >> 16)));
-}
-
-// One warp's staged weights for one 16-row tile (used by NT >= 2 to stay within 128 regs = 2
-// CTAs/SM without spilling).
 struct StageTile {
     std::uint32_t own[2][8][4];
     std::uint32_t extra[2][8][4];
@@ -213,7 +244,7 @@ __device__ __forceinline__ void step_slice(const VecArgs& p, int columns, int sl
         }
 
         if constexpr (S == 3) {
-            const float d0 = block_scale(tail0), d1 = block_scale(tail1);
+            const float d0 = block_scale_tail(tail0), d1 = block_scale_tail(tail1);
 #pragma unroll
             for (int n = 0; n < NT; ++n) {
                 acc[t][n][0] = fmaf(d0, part[t][n][0], acc[t][n][0]);
@@ -229,11 +260,170 @@ __device__ __forceinline__ void step_slice(const VecArgs& p, int columns, int sl
     return fused ? (rows + 15) / 16 : (rows + 16 * tiles - 1) / (16 * tiles);
 }
 
-// Register-ring path for NT == 1: zero SMEM staging or syncwarp overhead in the inner loop, with
-// the fast algebraic decode (-22% INT32 ops).
-template <bool Fused, int D, int kTiles>
-__device__ __forceinline__ void product_reg(const VecArgs& p, int group, int columns) {
+// Original product() preserved unchanged for sm_89 / sm_120 / sm_80 / RTX 3090.
+template <int NT, bool Fused, int D, int kTiles>
+__device__ __forceinline__ void product(const VecArgs& p, int group, int columns) {
     static_assert(!Fused || kTiles == 2, "a fused group is a gate tile and its up tile");
+    __shared__ float partial[kWarps][kTiles][NT][32][4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, c = lane & 3, h = c >> 1, o = c & 1;
+    const int nb     = p.k / kBlockValues;
+    const int slices = p.k / 32;
+    const int first  = int(std::int64_t(warp) * nb / kWarps);
+    const int last   = int(std::int64_t(warp + 1) * nb / kWarps);
+
+    const std::uint8_t* row[kTiles][2];
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int at;
+            if constexpr (Fused) {
+                at = min(16 * group + g + 8 * r, p.rows - 1) + t * p.rows;
+            } else {
+                at = min(16 * kTiles * group + 16 * t + g + 8 * r, p.rows - 1);
+            }
+            row[t][r] = p.weight + std::int64_t(at) * p.row_bytes;
+        }
+    }
+    const int off_a[4] = {4 * c, 32 + 4 * c, 64 + 4 * c, 96 + 8 * o + 4 * h};
+    const int off_b[4] = {16 + 4 * c, 48 + 4 * c, 80 + 8 * o + 4 * h, 112 + 8 * o + 4 * h};
+    const std::int8_t* bq[NT];
+    const half2* sd[NT][2];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        bq[n] = p.qs + std::int64_t(min(8 * n + g, columns - 1)) * p.k;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            sd[n][j] = p.ds + std::int64_t(min(8 * n + 2 * c + j, columns - 1)) * slices;
+        }
+    }
+
+    float acc[kTiles][NT][4];
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { acc[t][n][i] = 0.0f; }
+        }
+    }
+    Words ring[D][kTiles][2];
+#pragma unroll
+    for (int q = 0; q < D; ++q) {
+        if (first + q < last) {
+#pragma unroll
+            for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) { ring[q][t][r] = load_words(row[t][r], first + q, c, h); }
+            }
+        }
+    }
+    ninfer::pdl::arch_enter();
+    for (int b0 = first; b0 < last; b0 += D) {
+#pragma unroll
+        for (int q = 0; q < D; ++q) {
+            const int b = b0 + q;
+            if (b >= last) { break; }
+            Words cur[kTiles][2];
+#pragma unroll
+            for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) { cur[t][r] = ring[q][t][r]; }
+            }
+            if (b + D < last) {
+#pragma unroll
+                for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) { ring[q][t][r] = load_words(row[t][r], b + D, c, h); }
+                }
+            }
+            std::uint32_t xa[NT][4], xb[NT][4];
+            float dx[NT][2][4];
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const std::int8_t* at = bq[n] + kBlockValues * b;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    xa[n][s] = __ldg(reinterpret_cast<const unsigned int*>(at + off_a[s]));
+                    xb[n][s] = __ldg(reinterpret_cast<const unsigned int*>(at + off_b[s]));
+                }
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(sd[n][j] + 4 * b));
+                    dx[n][j][0]   = __low2float(*reinterpret_cast<const half2*>(&v.x));
+                    dx[n][j][1]   = __low2float(*reinterpret_cast<const half2*>(&v.y));
+                    dx[n][j][2]   = __low2float(*reinterpret_cast<const half2*>(&v.z));
+                    dx[n][j][3]   = __low2float(*reinterpret_cast<const half2*>(&v.w));
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < kTiles; ++t) {
+                std::uint32_t a0[4], a1[4], a2[4], a3[4];
+                decode(cur[t][0], h, o, a0, a2);
+                decode(cur[t][1], h, o, a1, a3);
+                const float d0 = block_scale(cur[t][0]), d1 = block_scale(cur[t][1]);
+#pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        int q4[4] = {0, 0, 0, 0};
+                        mma(q4, a0[s], a1[s], a2[s], a3[s], xa[n][s], xb[n][s]);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            part[i] = fmaf(float(q4[i]), dx[n][i & 1][s], part[i]);
+                        }
+                    }
+                    acc[t][n][0] = fmaf(d0, part[0], acc[t][n][0]);
+                    acc[t][n][1] = fmaf(d0, part[1], acc[t][n][1]);
+                    acc[t][n][2] = fmaf(d1, part[2], acc[t][n][2]);
+                    acc[t][n][3] = fmaf(d1, part[3], acc[t][n][3]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kTiles; ++t) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { partial[warp][t][n][lane][i] = acc[t][n][i]; }
+        }
+    }
+    __syncthreads();
+    constexpr int kOutputs = (Fused ? 1 : kTiles) * NT * 32 * 4;
+    for (int e = threadIdx.x; e < kOutputs; e += kThreads) {
+        const int i   = e & 3;
+        const int ln  = (e >> 2) & 31;
+        const int n   = (e >> 7) % NT;
+        const int t   = (e >> 7) / NT;
+        const int col = 8 * n + 2 * (ln & 3) + (i & 1);
+        const int r   = (ln >> 2) + 8 * (i >> 1);
+        if (col >= columns) { continue; }
+        float x = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) { x += partial[w][t][n][ln][i]; }
+        if constexpr (Fused) {
+            const int out_row = 16 * group + r;
+            if (out_row >= p.rows) { continue; }
+            float up = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) { up += partial[w][1][n][ln][i]; }
+            vec_store(p.out, out_row, col, vec_gate(x, p.out.activation) * up);
+        } else {
+            const int out_row = 16 * kTiles * group + 16 * t + r;
+            if (out_row >= p.rows) { continue; }
+            vec_store(p.out, out_row, col, x);
+        }
+    }
+}
+
+// Low-SM sm_86 NT=1 register-ring path (D=2, Tiles=2, fast algebraic decode, 128 regs = 2 CTAs/SM).
+template <bool Fused>
+__device__ __forceinline__ void product_reg_sm86(const VecArgs& p, int group, int columns) {
+    constexpr int kTiles = 2;
+    constexpr int D      = 2;
     __shared__ float partial[kWarps][kTiles][32][4];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, c = lane & 3, h = c >> 1, o = c & 1;
@@ -256,14 +446,14 @@ __device__ __forceinline__ void product_reg(const VecArgs& p, int group, int col
             row[t][r] = p.weight + std::int64_t(at) * p.row_bytes;
         }
     }
-    const int off_a[4]       = {4 * c, 32 + 4 * c, 64 + 4 * c, 96 + 8 * o + 4 * h};
-    const int off_b[4]       = {16 + 4 * c, 48 + 4 * c, 80 + 8 * o + 4 * h, 112 + 8 * o + 4 * h};
-    const std::int8_t* bq    = p.qs + std::int64_t(min(g, columns - 1)) * p.k;
-    const half2* sd[2]       = {p.ds + std::int64_t(min(2 * c, columns - 1)) * slices,
-                                p.ds + std::int64_t(min(2 * c + 1, columns - 1)) * slices};
-    const std::uint32_t m0   = o != 0 ? 3u : 1u;
-    const std::uint32_t mx   = o != 0 ? (h != 0 ? 9u : 1u) : 9u;
-    const std::uint32_t my   = o != 0 ? (h != 0 ? 27u : 3u) : 9u;
+    const int off_a[4]     = {4 * c, 32 + 4 * c, 64 + 4 * c, 96 + 8 * o + 4 * h};
+    const int off_b[4]     = {16 + 4 * c, 48 + 4 * c, 80 + 8 * o + 4 * h, 112 + 8 * o + 4 * h};
+    const std::int8_t* bq  = p.qs + std::int64_t(min(g, columns - 1)) * p.k;
+    const half2* sd[2]     = {p.ds + std::int64_t(min(2 * c, columns - 1)) * slices,
+                              p.ds + std::int64_t(min(2 * c + 1, columns - 1)) * slices};
+    const std::uint32_t m0 = o != 0 ? 3u : 1u;
+    const std::uint32_t mx = o != 0 ? (h != 0 ? 9u : 1u) : 9u;
+    const std::uint32_t my = o != 0 ? (h != 0 ? 27u : 3u) : 9u;
 
     float acc[kTiles][4];
 #pragma unroll
@@ -322,7 +512,7 @@ __device__ __forceinline__ void product_reg(const VecArgs& p, int group, int col
                 std::uint32_t a0[4], a1[4], a2[4], a3[4];
                 decode_fast(cur[t][0], o, m0, mx, my, a0, a2);
                 decode_fast(cur[t][1], o, m0, mx, my, a1, a3);
-                const float d0 = block_scale(cur[t][0].tail), d1 = block_scale(cur[t][1].tail);
+                const float d0 = block_scale(cur[t][0]), d1 = block_scale(cur[t][1]);
                 float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
@@ -372,11 +562,10 @@ __device__ __forceinline__ void product_reg(const VecArgs& p, int group, int col
     }
 }
 
-// SMEM-staged path for NT >= 2: reuses partial's SMEM to drop NT=2 from 167/213 regs (1 CTA/SM)
-// to 126 regs (2 CTAs/SM, 0 spills).
-template <int NT, bool Fused, int kTiles>
-__device__ __forceinline__ void product_smem(const VecArgs& p, int group, int columns) {
-    static_assert(!Fused || kTiles == 2, "a fused group is a gate tile and its up tile");
+// Low-SM sm_86 NT>=2 SMEM-staged path (126 regs = 2 CTAs/SM at NT=2, 0 spills).
+template <int NT, bool Fused>
+__device__ __forceinline__ void product_smem_sm86(const VecArgs& p, int group, int columns) {
+    constexpr int kTiles = 2;
     union Shared {
         StageTile ring[kWarps][kStages][kTiles];
         float partial[kWarps][kTiles][NT][32][4];
@@ -516,8 +705,29 @@ __device__ __forceinline__ void product_smem(const VecArgs& p, int group, int co
 }
 
 template <int NT, bool Fused, int D, int Tiles>
-__launch_bounds__(kThreads, NT == 1 ? (D <= 2 ? 2 : 1) : (NT == 2 ? 2 : 1)) __global__ void kernel(
-    VecJobs p, int columns) {
+__launch_bounds__(kThreads, NT == 1 && D <= 2 ? 2 : 1) __global__ void kernel(VecJobs p,
+                                                                              int columns) {
+    const int b = blockIdx.x;
+    int j       = 0;
+#pragma unroll
+    for (int i = 1; i < kMaxVecJobs; ++i) {
+        if (i < p.count && b >= p.first[i]) { j = i; }
+    }
+    VecArgs job = p.job[0];
+    int first   = p.first[0];
+#pragma unroll
+    for (int i = 1; i < kMaxVecJobs; ++i) {
+        if (i == j) {
+            job   = p.job[i];
+            first = p.first[i];
+        }
+    }
+    product<NT, Fused, D, Tiles>(job, b - first, columns);
+}
+
+template <int NT, bool Fused>
+__launch_bounds__(kThreads, NT <= 2 ? 2 : 1) __global__ void kernel_sm86(VecJobs p, int columns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
     const int b = blockIdx.x;
     int j       = 0;
 #pragma unroll
@@ -534,10 +744,14 @@ __launch_bounds__(kThreads, NT == 1 ? (D <= 2 ? 2 : 1) : (NT == 2 ? 2 : 1)) __gl
         }
     }
     if constexpr (NT == 1) {
-        product_reg<Fused, D, Tiles>(job, b - first, columns);
+        product_reg_sm86<Fused>(job, b - first, columns);
     } else {
-        product_smem<NT, Fused, Tiles>(job, b - first, columns);
+        product_smem_sm86<NT, Fused>(job, b - first, columns);
     }
+#else
+    (void)p;
+    (void)columns;
+#endif
 }
 
 template <int NT, bool Fused, int D, int Tiles>
@@ -553,26 +767,38 @@ void launch(const VecJobs& args, int columns, cudaStream_t stream) {
     check(cudaGetLastError(), "ptq1 tensor-core product launch");
 }
 
+template <int NT, bool Fused>
+void launch_sm86(const VecJobs& args, int columns, cudaStream_t stream) {
+    VecJobs part  = args;
+    part.first[0] = 0;
+    for (int i = 0; i < part.count; ++i) {
+        part.job[i].prefetch = false;
+        part.first[i + 1]    = part.first[i] + groups(part.job[i].rows, Fused, 2);
+    }
+    ninfer::pdl::launch_arch(part.first[part.count], kThreads, 0, stream,
+                             kernel_sm86<NT, Fused>, part, columns);
+    check(cudaGetLastError(), "ptq1 tensor-core product launch");
+}
+
 template <int NT>
 void launch_form(const VecJobs& args, int columns, bool fused, cudaStream_t stream) {
-    const auto& dev = device_facts();
-    if (fused) {
+    if (use_sm86_staged()) {
+        if (fused) { return launch_sm86<NT, true>(args, columns, stream); }
         if constexpr (NT == 1) {
-            if (dev.cc == 860 && dev.sm_count <= 48) {
-                return launch<1, true, 2, 2>(args, columns, stream);
+            int total_t2 = 0;
+            for (int i = 0; i < args.count; ++i) { total_t2 += groups(args.job[i].rows, false, 2); }
+            if (total_t2 >= 4 * device_facts().sm_count) {
+                return launch_sm86<1, false>(args, columns, stream);
             }
-            return launch<1, true, 4, 2>(args, columns, stream);
+            return launch<1, false, 2, 1>(args, columns, stream);
         }
+        return launch_sm86<NT, false>(args, columns, stream);
+    }
+    if (fused) {
+        if constexpr (NT <= 2) { return launch<NT, true, 4, 2>(args, columns, stream); }
         return launch<NT, true, 2, 2>(args, columns, stream);
     }
-    if constexpr (NT == 1) {
-        int total_t2 = 0;
-        for (int i = 0; i < args.count; ++i) { total_t2 += groups(args.job[i].rows, false, 2); }
-        if (total_t2 >= 4 * dev.sm_count) {
-            return launch<1, false, 2, 2>(args, columns, stream);
-        }
-        return launch<1, false, 2, 1>(args, columns, stream);
-    }
+    if constexpr (NT == 1) { return launch<1, false, 2, 1>(args, columns, stream); }
     return launch<NT, false, 2, 2>(args, columns, stream);
 }
 
