@@ -259,6 +259,29 @@ shortest prompt is one chunk, which only crosses more cards as their number grow
 drafts two cards read the two long prompts at 2,337 and 2,433 tok/s (27B), 9,645 and 9,568
 (35B-A3B), and 8,499 and 8,539 (Qwen4-35B-A3B).
 
+## Measured with free slots on four RTX 3060s
+
+With one active request and six free slots, a pending admission check used to end the prompt
+step after its first chunk even when the queue was empty. Checking for a waiting request lets
+the stages overlap. With only one slot the same request already used the whole pipeline.
+
+Qwen3.8-27B on four 170 W RTX 3060s without peer access, Linux, CUDA 13.1. The two builds
+differ only in the admission check. Each cell is one request to `/v1/completions` with a fresh
+token prefix, no cache hits and 16 greedy output tokens. Both builds used `--devices 0,1,2,3`,
+`--max-context 131072`, `--kv-dtype int8`, `--spec none` and the slot count below as
+`--max-concurrency`. Rates are prompt tokens per second. Times cover the prompt.
+
+| Slots | Prompt tokens | Before (tok/s) | After (tok/s) | Before (s) | After (s) |
+|---:|---:|---:|---:|---:|---:|
+| 7 | 24,000 | 633 | 1,690 | 37.92 | 14.20 |
+| 7 | 43,000 | 606 | 1,727 | 70.93 | 24.91 |
+| 7 | 127,000 | 496 | 1,430 | 256.08 | 88.79 |
+| 1 | 24,000 | 1,670 | 1,672 | 14.37 | 14.35 |
+
+The response text matched byte for byte in all four pairs. With seven slots, generation
+rates for the three lengths were 19.37, 18.69 and 16.12 tok/s before the change and
+19.36, 18.69 and 16.11 tok/s after it.
+
 ## Measured on two real GPUs (2026-09-21)
 
 Rented Linux boxes, CUDA 12.8 build, Qwen3.6-27B groupwise-int (the pinned Hugging Face artifact),
