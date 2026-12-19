@@ -191,6 +191,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.fast_prefill   = options.fast_prefill && int8_prompts && !options.nvfp4_w4a16 &&
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
+    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.image_cells   = image_cells;
     executor.frame_cells   = frame_cells;
     executor.embeddings =

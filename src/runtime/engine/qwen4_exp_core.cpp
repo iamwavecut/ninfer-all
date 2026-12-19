@@ -576,7 +576,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
-        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
+        !options.kv_resident_positions && !options.kv_page_budget_mib &&
+        options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
@@ -610,7 +611,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
-                          device.size() == 1 && !chosen_drafts;
+                          device.size() == 1 && !chosen_drafts && !options.kv_page_budget_mib;
     const std::uint32_t context_positions =
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
@@ -637,7 +638,41 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             }
         }
     };
+    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the device,
+    // or a streamed layer's pinned host copies). A store of one sequence's max_context measures a
+    // page; where the budget keeps every sequence's own context, there is no store.
+    const std::uint64_t page_budget = std::uint64_t(options.kv_page_budget_mib) << 20;
+    if (page_budget != 0) {
+        if (executor.sequences < 2 || device.size() != 1) {
+            throw std::invalid_argument("--kv-page-budget: " + family +
+                                        " shares its context store among two or more sequences "
+                                        "on one device");
+        }
+        executor.context_capacity = context_positions;
+    }
     build_executor();
+    if (page_budget != 0) {
+        const auto memory = instance->executor->memory();
+        const std::uint64_t stored = memory.streamed_kv ? memory.host_kv_bytes : memory.kv_bytes;
+        const std::uint64_t page   = stored / std::max<std::uint32_t>(memory.context_pages, 1);
+        const std::uint64_t one    = context_positions / kPagedKVPageSize;
+        const std::uint64_t held   = page != 0 ? page_budget / page : 0;
+        if (held < one) {
+            throw std::invalid_argument(
+                "--kv-page-budget: one " + family + " sequence of --max-context positions needs " +
+                std::to_string(((one * page) + (1ULL << 20) - 1) >> 20) +
+                " MiB of the context store; the budget holds " +
+                std::to_string(held * kPagedKVPageSize) + " positions");
+        }
+        const std::uint32_t capacity =
+            held >= one * executor.sequences ? 0 : std::uint32_t(held * kPagedKVPageSize);
+        if (capacity != executor.context_capacity) {
+            instance->executor.reset();
+            device.synchronize();
+            executor.context_capacity = capacity;
+            build_executor();
+        }
+    }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.

@@ -71,6 +71,11 @@ for text, text with three MTP drafts, and images with up to 128 cells. The GPU w
 took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request with
 disk experts and a 2048-token context on this card.
 
+`ninfer-serve --kv-page-budget N` keeps the attention layers' rows of every sequence in one pool of
+N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+With host or disk experts the pool takes the place of the growing rows and of the shared room
+above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
+
 ## Prompts and generation
 
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)

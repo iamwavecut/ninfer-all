@@ -76,6 +76,9 @@ struct ExecutorOptions {
     std::uint32_t vision_max_patches = 0;
     // The caches' storage (kv_format.h); BFloat16 and Float16 select the F16 cache.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // full-attention rows (0: none; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     std::optional<std::uint64_t> expert_cache_bytes;
@@ -135,6 +138,11 @@ struct ExecutorMemory {
     // bytes backed now, of kv_bytes at most.
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // A device vision tower: the scratch of one encode within workspace_bytes, and the device bytes
     // the tower owns beside the model's weights (the streamed window and its resident copies).
@@ -172,8 +180,18 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows).
-    void reset(std::uint32_t sequence);
+    // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
+    // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();

@@ -301,6 +301,8 @@ and prefix checkpoints read and copy the same planes.
 
 Per sequence, by format: the sliding blocks' rings (twice that with the context cache's checkpoint)
 and the full-attention values per context token. The shared buffers above come on top.
+`ninfer-serve --kv-page-budget N` puts every sequence's full-attention values in one pool of N MiB
+instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
 | `--kv-dtype` | rings, plain | rings, `--spec mtp` | full-attention values per token |
 |---|---:|---:|---:|

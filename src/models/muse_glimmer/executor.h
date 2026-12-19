@@ -72,6 +72,9 @@ struct ExecutorOptions {
     bool fast_prefill = false;
     // The full-attention blocks' KV storage (kv_format.h).
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // full-attention rows (0: each sequence owns rows for its whole context; --kv-page-budget).
+    std::uint64_t kv_page_budget_bytes = 0;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with
     // either, the model's vision tower encodes the prompts' media.
     std::uint32_t image_cells = 0;
@@ -91,6 +94,11 @@ struct ExecutorMemory {
     std::uint64_t kv_bytes        = 0;
     std::uint64_t kv_backed_bytes = 0;
     bool kv_grows                 = false;
+    // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
+    // sequence holds with the whole pool.
+    std::uint32_t kv_pages          = 0;
+    std::uint64_t kv_page_bytes     = 0;
+    std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;
     // The DFlash2 drafter's ring, features and workspace (its weights are the model's).
     std::uint64_t drafter_bytes = 0;
@@ -126,7 +134,18 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
-    void reset(std::uint32_t sequence);
+    // The sequence holds nothing; with the shared KV page pool its pages go back unless
+    // `keep_pages`.
+    void reset(std::uint32_t sequence, bool keep_pages = false);
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
+    // Admission runs on the engine thread and grants a request its positions before any work on its
+    // sequence; reserve_pages() is false when the pool lacks the pages.
+    [[nodiscard]] bool paged_kv() const noexcept;
+    [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
+    [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
     // The sequence's prompt media: its items and their patches, encoded as its prompt chunks reach
     // their placeholder tokens (items wholly before the sequence's position are in its state).
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);

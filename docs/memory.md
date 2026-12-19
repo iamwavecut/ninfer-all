@@ -169,6 +169,57 @@ requests at `--max-context 40960`. It does not probe allocations or resize the p
 The single-request CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 
+### Shared KV page pool
+
+The families with an Engine core of their own give each sequence a KV cache sized for
+`--max-context`, so `--max-concurrency 8` holds eight whole contexts even when most requests use a
+fraction of one. `ninfer-serve --kv-page-budget N` puts those caches in one pool of N MiB of device
+memory instead; the default, zero, keeps separate caches. Qwen3.5-family models already share a
+paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#kv-capacity) sizes.
+
+| Family | KV in the pool |
+|---|---|
+| Gemma 4 | the full-attention layers' values |
+| Flint, Muse Glimmer | the full-attention blocks' keys and values |
+| Mistral 5 Nano | the attention layers' rows |
+| DeepSeek-V4.1 | the compressed rows |
+| Hy4-Flash | the sparse layers' latent KV and pooled index keys |
+| Inkling 2 | the full-attention visits' quantized planes ([details](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool)) |
+| Flash-Next, Qwen4 | the pages of the shared context store |
+
+Window rings, recurrent and convolution states, checkpoints and workspace stay with each sequence.
+The kernels read the pooled rows at the same addresses as separate caches, so the arithmetic and
+the output of a batch do not change.
+
+The pool takes its whole budget from the device at startup, in granules of the CUDA virtual-memory
+granularity (2 MiB), and maps them behind the caches as requests need them. Before a request
+starts, the engine grants it the positions of its prompt, its effective output limit and one
+speculative round's drafts, at most `--max-context`, and keeps them until the request ends; a
+finished request keeps only the positions it wrote, for prefix reuse. When a grant does not fit
+beside the busy requests' grants, idle sequences give their pages back, least recently used first,
+after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) takes
+their prefix when it is on. If that is not enough, the request waits in arrival order and
+[`--pending-timeout-ms`](https://iamwavecut.github.io/ninfer-all/docs/serving.html) applies. A
+smaller output limit lets more requests run together.
+
+Each cache row a sequence writes holds at least one granule, so a short request takes more than its
+positions: a Muse Glimmer sequence in BF16 holds at least 104 MiB (13 full blocks, four rows each),
+and a whole 65,536-token context takes 884 MiB of pages for its 832 MiB of positions. One whole
+sequence of `--max-context` positions must fit; startup refuses a smaller budget and names the MiB
+it needs. The pool replaces the
+elastic growth of separate caches, and with host or disk experts the expert cache is sized beside
+it. A [sealed](#sealed-kv) KV is refused except on Inkling 2.
+
+```sh
+ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --max-context 65536 \
+  --max-concurrency 8 --kv-page-budget 2048
+```
+
+Flash-Next and Qwen4 keep their sparse-attention KV in pages of 64 positions already. With a
+budget, their sequences share one context store of the pages N MiB hold (on the device, or for
+streamed layers in pinned host memory) instead of a context each; a budget that holds every
+sequence's whole context keeps the contexts apart. This needs two or more sequences on one GPU.
+
 ### Memory plan
 
 `ninfer-serve MODEL [options] --memory-plan` answers whether a configuration fits before a start:

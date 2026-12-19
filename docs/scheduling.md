@@ -183,6 +183,12 @@ decode-round boundary, so a client that asks for far more output than it generat
 the prefix cache out of the pool. When the pool cannot extend the window, idle retained cache
 owners are released least recently used first; if that is not enough, a request is parked.
 
+The families with an Engine core of their own reserve one `--max-context` cache per sequence unless
+`ninfer-serve --kv-page-budget N` puts the caches in one pool. There, admission grants a request
+its prompt, effective output and one speculative round's drafts before it starts, idle sequences
+give their pages back least recently used first, and a request that still does not fit waits in
+arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+
 ### No waiting requests
 
 `--max-pending-requests 0` makes the capacity for generation requests, and the separate one for token

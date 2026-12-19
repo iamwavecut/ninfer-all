@@ -481,7 +481,7 @@ and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 
 `ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
 keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
-caches. Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
+caches. The other families' pools are in [Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool). Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
 `nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
 
 ```sh

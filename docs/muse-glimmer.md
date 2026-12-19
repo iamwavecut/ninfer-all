@@ -187,7 +187,9 @@ or a `--kv-dtype` format of the engine's row codings, per token:
 The full-attention layers have no rotary positions, so their keys can be rotated, as Flint's.
 `sk4v4`, `sk4v2` and `sk2v2` keep
 [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) beside an F16 edge. `bf16p` is refused: it packs BF16
-values, and the cache holds F16 ones, which it would not keep.
+values, and the cache holds F16 ones, which it would not keep. With `ninfer-serve --kv-page-budget N`
+the full-attention layers' caches of every sequence share one pool of N MiB instead of one
+`--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
 The formats keep the prompt rate, and sealed pages decode faster. After a 64,000-token document
 without drafts on an RTX 3090:

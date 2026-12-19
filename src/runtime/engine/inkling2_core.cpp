@@ -36,6 +36,7 @@
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -1516,7 +1517,19 @@ struct Inkling2Core::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        auto& executor = *instance.executor;
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, s, n)) {
+                throw std::invalid_argument("the KV page pool has no room for the session beside "
+                                            "the running requests");
+            }
+            grant_pages(s, n);
+        }
         if (!restore_stored(s, tokens, media)) { return false; }
+        if (executor.paged_kv()) {
+            executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         Slot& slot = slots[s];
         slot.fed   = tokens;
         slot.media = media;
@@ -1552,40 +1565,28 @@ struct Inkling2Core::Impl {
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
-    // A speculative round can write beyond the last returned token. Cover that round too.
-    std::uint32_t grant(const Request& r) const {
-        const auto prompt = std::uint32_t(r.prompt_tokens.size());
-        const auto output = effective_output_capacity(r.options.execution.requested_output_tokens,
-                                                      max_context, prompt);
-        return std::uint32_t(std::min<std::uint64_t>(std::uint64_t(max_context) + 1,
-                                                     std::uint64_t(prompt) + output + drafts));
+    // The positions request `r` can write (runtime/engine/kv_page_pool.h).
+    [[nodiscard]] std::uint32_t grant(const Request& r) const {
+        return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                      r.options.execution.requested_output_tokens, max_context,
+                                      drafts);
     }
 
-    // Only busy lanes have irrevocable leases. An idle lane can move to the prefix store.
-    bool fits(const Request& r) const {
-        const auto& executor = *instance.executor;
-        const auto pages     = executor.memory().kv_pages;
-        std::uint64_t needed = (std::uint64_t(grant(r)) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        for (std::uint32_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].request) { needed += executor.held_pages(i); }
-        }
-        return needed <= pages;
+    // Idle sequence `s` gives its KV pages back, what it holds going to the store first.
+    void release(std::uint32_t s) {
+        if (reuse_prefixes) { retire(s); }
+        clear_session(s);
     }
 
-    // Called after dropping queue_mutex. Retire only enough idle lanes to honor the grant.
-    void grant_pages(std::uint32_t s, const Request& r) {
-        auto& executor = *instance.executor;
-        const auto tokens = grant(r);
-        while (!executor.reserve_pages(s, tokens)) {
-            std::optional<std::uint32_t> victim;
-            for (std::uint32_t i = 0; i < slots.size(); ++i) {
-                if (i == s || slots[i].request || executor.held_pages(i) == 0) { continue; }
-                if (!victim || slots[i].last_used < slots[*victim].last_used) { victim = i; }
-            }
-            if (!victim) { throw std::logic_error("Inkling 2: inconsistent KV page grant"); }
-            if (reuse_prefixes) { retire(*victim); }
-            clear_session(*victim);
-        }
+    // Whether the head of the queue fits beside the busy sequences' grants.
+    [[nodiscard]] bool fits(std::uint32_t s, const Request& r) const {
+        return runtime::kv_pages_fit(*instance.executor, slots, s, grant(r));
+    }
+
+    // Called after dropping queue_mutex: idle sequences give their pages back as the grant needs.
+    void grant_pages(std::uint32_t s, std::uint32_t tokens) {
+        runtime::grant_kv_pages(*instance.executor, slots, s, tokens,
+                                [&](std::uint32_t i) { release(i); });
     }
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
@@ -1613,7 +1614,7 @@ struct Inkling2Core::Impl {
                 }
                 if (!best) { return moved; }
                 if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
-                    !fits(*pending.front())) {
+                    !fits(*best, *pending.front())) {
                     return moved;
                 }
                 request = std::move(pending.front());
@@ -1643,7 +1644,7 @@ struct Inkling2Core::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
-        if (executor.paged_kv()) { grant_pages(s, r); }
+        if (executor.paged_kv()) { grant_pages(s, grant(r)); }
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -3533,6 +3534,14 @@ struct Inkling2Core::Impl {
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
+        if (executor.paged_kv()) {
+            const auto n = static_cast<std::uint32_t>(tokens.size());
+            if (!runtime::kv_pages_fit(executor, slots, 0, n)) {
+                throw std::invalid_argument("score: the KV page pool cannot hold the window beside "
+                                            "the running requests");
+            }
+            grant_pages(0, n);
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);

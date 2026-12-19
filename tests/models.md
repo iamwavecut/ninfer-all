@@ -340,6 +340,24 @@ NINFER_FIRST_TOKEN_ARTIFACT=$PWD/out/inkling2.ninfer \
   ctest --test-dir build -R ninfer_engine_first_token_real_test --output-on-failure
 ```
 
+## Shared KV page pool
+
+`ninfer_engine_kv_page_pool_real_test` checks `--kv-page-budget` on a real model of a family with an
+Engine core of its own: startup refuses a budget of one page and names the MiB of one whole
+sequence; four greedy requests submitted together give the same tokens with separate caches and
+with a pool of four whole sequences; with a pool of one whole sequence, each request alone gives the
+tokens it gives alone with separate caches, also the first again after the others took its pages
+back; and eight requests at once all finish (the test prints how many tokens agree with the
+requests alone, with no criterion: the batches differ). `NINFER_KV_POOL_ARTIFACT` names the
+artifact, and the test is skipped without it; `NINFER_KV_POOL_CONTEXT` sets `--max-context` (8192),
+`NINFER_KV_POOL_TOKENS` each reply's limit (96), `NINFER_KV_POOL_KV` a `--kv-dtype` name,
+`NINFER_KV_POOL_EXPERTS` `host` or `disk`, and `NINFER_KV_POOL_NGRAM_TABLE` a table or `off`:
+
+```bash
+NINFER_KV_POOL_ARTIFACT=$PWD/out/muse-glimmer.ninfer ctest --test-dir build \
+  -R ninfer_engine_kv_page_pool_real_test --output-on-failure
+```
+
 ## Excluded words
 
 `ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two

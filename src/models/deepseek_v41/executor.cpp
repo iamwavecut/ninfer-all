@@ -16,6 +16,7 @@
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
+#include "models/kv_page_pool.h"
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
 #include "ninfer/ops/batch_rows.h"
@@ -188,9 +189,13 @@ struct KvArea {
 
     KvArea() = default;
     KvArea(std::size_t owners, std::size_t row, std::size_t entry, std::size_t per, bool growing,
-           int device)
+           int device, const KvPagePool* pool = nullptr)
         : bytes(owners * row), row_bytes(row), entry_bytes(entry), ratio(per), backed(owners, 0) {
-        if (growing) {
+        if (pool != nullptr) {
+            // The shared KV page pool's granules, as far as each owner's grant reaches.
+            region = GrowableRegion(bytes, pool->region_options());
+            p      = region.data();
+        } else if (growing) {
             region = GrowableRegion(bytes, {.device = device});
             p      = region.data();
         } else {
@@ -356,6 +361,9 @@ struct Executor::Impl {
     std::atomic<std::uint64_t> kv_backed{0};
     std::uint64_t kv_fixed = 0, kv_bytes = 0;
     std::uint64_t drafter_expert_bytes = 0; // see ExecutorMemory
+    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the compressed caches,
+    // which give their granules back to it before it goes. It takes the place of growing caches.
+    std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
     // The CPU's share of missing experts; it outlives the delivery that calls it.
     std::unique_ptr<CpuExperts> cpu_experts;
@@ -554,7 +562,8 @@ struct Executor::Impl {
         const bool rank0_has_experts =
             expert_ranges.empty() || expert_ranges[0].second > expert_ranges[0].first;
         growing = !model.expert_banks().empty() && rank0_has_experts &&
-                  !options.expert_cache_bytes && vmm::granularity(device_id) != 0;
+                  !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
+                  vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
         streams     = int(config.hc_mult);
         heads       = int(config.num_attention_heads);
@@ -620,8 +629,12 @@ struct Executor::Impl {
             // numbers rather than fail inside an allocation. Every visit keeps a window ring.
             std::size_t needed = visits.size() * (options.checkpoints ? 2 : 1) *
                                  std::size_t(sequences) * kRingBytes;
+            const std::size_t granule = vmm::granularity(device_id);
+            if (options.kv_page_budget_bytes != 0 && granule != 0) {
+                needed += options.kv_page_budget_bytes / granule * granule;
+            }
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-                if (config.kv_source[i]) {
+                if (config.kv_source[i] && options.kv_page_budget_bytes == 0) {
                     const std::size_t rows = options.max_context / config.compress_ratios[i];
                     needed += std::size_t(sequences) * rows * kCompressedRowBytes;
                 }
@@ -652,7 +665,12 @@ struct Executor::Impl {
                     std::to_string(needed >> 20) + " MiB beside " + std::to_string(reserve >> 20) +
                     " MiB for the workspace and CUDA graphs, and " +
                     std::to_string(free_bytes >> 20) +
-                    " MiB are free after the weights; lower --max-concurrency or --max-context");
+                    " MiB are free after the weights; lower --max-concurrency, --max-context or "
+                    "--kv-page-budget");
+            }
+            if (options.kv_page_budget_bytes != 0) {
+                pages = std::make_unique<KvPagePool>(options.kv_page_budget_bytes, device_id,
+                                                     options.sequences, 256);
             }
         }
         const std::size_t ring_bytes = kRingBytes;
@@ -724,7 +742,7 @@ struct Executor::Impl {
                 p.rows = int(options.max_context / std::uint32_t(p.ratio));
                 const auto area = [&](int entry) {
                     return KvArea(std::size_t(sequences), std::size_t(p.rows) * entry, std::size_t(entry),
-                                  std::size_t(p.ratio), growing, device_id);
+                                  std::size_t(p.ratio), growing, device_id, pages.get());
                 };
                 p.latents    = area(kernels::kLatentRowBytes);
                 p.keys       = area(kernels::kKeyRowBytes);
@@ -775,6 +793,20 @@ struct Executor::Impl {
         kv_fixed = kv_bytes;
         if (growing) {
             for (KvArea* area : sequence_areas) { kv_fixed -= area->bytes; }
+        }
+        if (pages) {
+            // Each sequence's row of every compressed cache, now that they hold their places.
+            for (KvArea* area : sequence_areas) {
+                kv_fixed -= area->bytes;
+                for (std::uint32_t o = 0; o < options.sequences; ++o) {
+                    pages->add_compressed(o, area->region, std::size_t(o) * area->row_bytes,
+                                          area->entry_bytes, std::uint32_t(area->ratio),
+                                          area->row_bytes);
+                }
+            }
+            pages->require_sequence("DeepSeek-V4.1");
+            kv_fixed += std::uint64_t(pages->pages()) * pages->page_bytes();
+            kv_bytes = kv_fixed;
         }
         kv_backed = kv_fixed;
         decode_splits = std::clamp(2 * sms / (heads / 16), 1, 40);
@@ -2058,6 +2090,7 @@ struct Executor::Impl {
     // ---- Growing caches -------------------------------------------------------------------------
 
     [[nodiscard]] std::size_t unbacked() const {
+        if (pages) { return 0; } // the pool's granules exist from the start
         std::size_t bytes = 0;
         for (const KvArea* area : sequence_areas) {
             if (area->region) { bytes += area->region.bytes() - area->region.mapped_bytes(); }
@@ -2111,6 +2144,14 @@ struct Executor::Impl {
     // are backed up to the 256-position tile that holds `end`, the expert cache giving memory back
     // when the device keeps less than launch_reserve() beside them. Outside capture.
     void back(std::uint32_t sequence, std::uint32_t end) {
+        if (pages) {
+            if (!pages->reserve(sequence, end, stream)) {
+                throw InsufficientMemory("DeepSeek-V4.1: the KV page pool has no pages left for " +
+                                         std::to_string(end) + " positions of sequence " +
+                                         std::to_string(sequence) + "; raise --kv-page-budget");
+            }
+            return;
+        }
         if (!growing) { return; }
         const auto upto = std::uint32_t(std::min<std::size_t>(round_up(end, 256), options.max_context));
         std::size_t need = 0;
@@ -2167,11 +2208,23 @@ struct Executor::Impl {
     }
 
     void release(std::uint32_t sequence) {
+        if (pages) {
+            trim_pages(sequence, 0);
+            return;
+        }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (KvArea* area : sequence_areas) { trim(*area, sequence, 0); }
         count_backed();
         delivery->grow_cache();
+    }
+
+    // The pages of `sequence` past `tokens` (never past its own position) go back to the pool
+    // once the stream has finished with them.
+    void trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+        if (!pages) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        pages->trim(sequence, std::max(tokens, positions.at(sequence)));
     }
 
     ~Impl() {
@@ -4877,7 +4930,14 @@ struct Executor::Impl {
             }
         }
         reset_state(0);
-        const std::uint32_t batches = std::min<std::uint32_t>(options.sequences, 8);
+        std::uint32_t batches = std::min<std::uint32_t>(options.sequences, 8);
+        if (pages) {
+            // With the KV page pool, only the batches whose sequences it holds at once; the others
+            // capture while serving.
+            std::uint32_t held = 0;
+            while (held < batches && pages->reserve(held, verify_drafts + 2, stream)) { ++held; }
+            batches = std::max<std::uint32_t>(held, 1);
+        }
         // A verification's graph is keyed by its rows: one (sequences, width) shape for each.
         std::vector<std::pair<std::uint32_t, std::uint32_t>> rounds;
         for (std::uint32_t rows = 1; verify_drafts > 0 && rows <= 8; ++rows) {
@@ -4916,6 +4976,10 @@ struct Executor::Impl {
                 }
                 reset_state(0);
             }
+        }
+        if (pages) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
         }
         if (delivery || !expert_peers.empty()) {
             if (delivery) {
@@ -5099,6 +5163,9 @@ ExecutorMemory Executor::memory() const noexcept {
     return ExecutorMemory{.kv_bytes        = impl_->kv_bytes,
                           .kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed),
                           .kv_grows        = impl_->growing,
+                          .kv_pages          = impl_->pages ? impl_->pages->pages() : 0,
+                          .kv_page_bytes     = impl_->pages ? impl_->pages->page_bytes() : 0,
+                          .kv_page_positions = impl_->pages ? impl_->pages->positions(0) : 0,
                           .workspace_bytes = impl_->workspace_bytes,
                           .span_borrow_bytes = impl_->span_borrow_bytes,
                           .engram_resident_bytes = impl_->engram ? impl_->engram->resident_bytes() : 0,
@@ -5132,10 +5199,33 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     impl_->load_image(sequence, image, pages, page_bytes);
 }
 
-void Executor::reset(std::uint32_t sequence) {
+void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->reset_state(sequence);
-    impl_->release(sequence);
+    if (!keep_pages) { impl_->release(sequence); }
 }
+
+bool Executor::paged_kv() const noexcept { return impl_->pages != nullptr; }
+
+std::uint32_t Executor::kv_pool_pages() const noexcept {
+    return impl_->pages ? impl_->pages->pages() : 0;
+}
+
+std::uint32_t Executor::pages_for(std::uint32_t sequence, std::uint32_t tokens) const {
+    return impl_->pages->pages_for(sequence, tokens);
+}
+
+std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
+    return impl_->pages ? impl_->pages->held(sequence) : 0;
+}
+
+bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    return impl_->pages->reserve(sequence, tokens, impl_->stream);
+}
+
+void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
+    impl_->trim_pages(sequence, tokens);
+}
+
 
 std::uint32_t Executor::position(std::uint32_t sequence) const { return impl_->positions.at(sequence); }
 
