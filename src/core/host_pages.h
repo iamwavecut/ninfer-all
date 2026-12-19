@@ -3,11 +3,24 @@
 #include "core/pinned_memory.h"
 
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <vector>
 
 namespace ninfer {
+
+// Whether the IOMMU translates the DMA of the PCI device at `device`, a /sys/bus/pci/devices entry:
+// its group's type is DMA or DMA-FQ. False without an IOMMU group and in identity (passthrough)
+// mode.
+[[nodiscard]] bool iommu_translates_dma(const std::filesystem::path& device);
+
+// Whether the IOMMU translates the DMA of a visible CUDA device, read once (Linux; false elsewhere).
+// A device copy from 4 KiB pages then translates every page: a 128 MiB registered buffer copied to
+// an RTX 3090 behind DMA-FQ at 13.06 GB/s, and from huge pages at 24.49 GB/s (#1034). Behind an
+// identity IOMMU both copied at 26.3 GB/s, and huge pages only delayed the start: 51.2 GiB of
+// Flash-Next host experts loaded in 19.3 s against 13.8 s, the kernel compacting memory for them.
+[[nodiscard]] bool dma_translated_devices();
 
 // Large page-locked host memory: ordinary anonymous pages, faulted in on several threads (by the
 // writers that fill them, or by pin() itself), then registered with every device context at once.
@@ -15,7 +28,9 @@ namespace ninfer {
 // locks it on one thread (16 GiB on a Threadripper 3960X: 10.5 s for cudaHostAlloc, 2.9 s for an
 // 8-thread first touch and cudaHostRegister), and is released faster. A first touch cannot fail
 // cleanly, so a block larger than the memory the host still has available is refused before it is
-// mapped. The pages start zeroed.
+// mapped. The pages start zeroed. On Linux, where the IOMMU translates a visible device's DMA,
+// the block asks for transparent huge pages before its first touch (dma_translated_devices); a
+// block from allocate_mapped always does.
 class HostPages {
 public:
     explicit HostPages(std::size_t bytes);
