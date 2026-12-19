@@ -30,6 +30,20 @@ __device__ __forceinline__ unsigned sortable(float f) {
     return u ^ ((u & 0x80000000U) ? ~0U : 0x80000000U);
 }
 
+// Volta's m8n8k4 product with FP32 sums, in the 70 image only.
+__device__ __forceinline__ void hmma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
+                                        unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]),
+          "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+    (void)c, (void)a0, (void)a1, (void)b0, (void)b1;
+#endif
+}
+
 // ---- Scores -------------------------------------------------------------------------------------
 // Block (x, y): sixteen tokens against every gridDim.x-th tile of 64 keys. A token's H heads lie
 // eight rows apart in shared memory, so that one thread holds all H dots of its token, in H / 2
@@ -354,6 +368,199 @@ __global__ void __launch_bounds__(128)
         largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 1));
         largest = max(largest, __shfl_xor_sync(0xffffffff, largest, 2));
         if (token < tokens && !(lane & 3)) { most[2 * tile + wn] = largest; }
+        put(buffer ^ 1);
+    }
+#endif
+}
+
+// Volta's FP16 tensor cores score FP8 index keys with index_f16_kernel's operands, as m8n8k4
+// products: the four quad pairs of a warp take a head each and share the key fragment, so that one
+// product covers the warp's eight tokens times eight keys for four heads. A lane holds its query
+// row of each four heads in registers, all 128 dimensions (PTX layouts: A row (lane % 4) + 4 h and
+// B column (lane % 4) + 4 h with k 0..3, accumulator i at row (lane & 1) + (i & 2) + 4 h, column
+// (i & 4) + (lane & 2) + (i & 1), h = lane / 16). The heads' weighted sum leaves the quad pairs in
+// two exchanges, each of which keeps half of a lane's keys.
+template <class G>
+__global__ void __launch_bounds__(128)
+    index_hmma_kernel(Attention a, const void* __restrict__ cache, const int* position, int first,
+                      int rows, int keys_end, int stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int H = G::index_heads, P = H / 4; // passes of four heads
+    static_assert(H % 4 == 0);
+    __shared__ __align__(16) __half ks[2][kIndexKeys][kIndexPitch];
+    __shared__ float column[2][kIndexKeys];
+    __shared__ int factors[kIndexTokens][H];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp & 1, wn = warp >> 1, qp = lane >> 2 & 3, hl = lane >> 4;
+    const int t0     = first + int(blockIdx.y) * kIndexTokens;
+    const int tokens = min(kIndexTokens, rows - int(blockIdx.y) * kIndexTokens);
+    const int end    = *position + t0 + tokens; // of the last token
+    // The lane's query rows: token ta of the block, head 4 p + qp.
+    const int ta = 8 * wm + (lane & 3) + 4 * hl;
+    unsigned q[P][32][2];
+#    pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int h = 4 * p + qp;
+        const B* row =
+            ta < tokens ? a.idx_q + (std::int64_t(H) * (t0 + ta) + h) * 128 : nullptr;
+        unsigned high = 0;
+        if (row) {
+#    pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const uint4 v       = *reinterpret_cast<const uint4*>(row + 8 * i);
+                const unsigned u[4] = {v.x, v.y, v.z, v.w};
+#    pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    high = max(high, max(u[j] & 0x7fffU, u[j] >> 16 & 0x7fffU));
+                }
+            }
+        }
+        const int f = high ? min(141 - int(high >> 7), 127) : 0;
+        if (wn == 0) { factors[ta][h] = f; }
+        const float factor = __uint_as_float(unsigned(f + 127) << 23);
+#    pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const uint4 v =
+                row ? *reinterpret_cast<const uint4*>(row + 8 * i) : make_uint4(0, 0, 0, 0);
+            const unsigned u[4] = {v.x, v.y, v.z, v.w};
+#    pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const __half2 pair = __floats2half2_rn(__uint_as_float(u[j] << 16) * factor,
+                                                       __uint_as_float(u[j] & ~0xffffU) * factor);
+                q[p][2 * i + j / 2][j % 2] = *reinterpret_cast<const unsigned*>(&pair);
+            }
+        }
+    }
+    uint4 codes[4];
+    unsigned scale[4];
+    const RowLayout layout = row_layout(a.form);
+    const auto fetch       = [&](int tile) {
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int piece = i * 128 + tid, key = tile * kIndexKeys + piece / 8;
+            codes[i]        = make_uint4(0, 0, 0, 0);
+            scale[i]        = 0;
+            if (key < end) {
+                const auto* row =
+                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                codes[i] = __ldcg(
+                    reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
+                scale[i] = row[layout.index_scale];
+            }
+        }
+    };
+    const auto put = [&](int buffer) {
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int piece     = i * 128 + tid;
+            const unsigned w[4] = {codes[i].x, codes[i].y, codes[i].z, codes[i].w};
+            unsigned out[8];
+#    pragma unroll
+            for (int j = 0; j < 8; ++j) { // two codes, each shifted left by 8, then moved
+                const unsigned l = __byte_perm(w[j / 2], 0U, j % 2 ? 0x3424U : 0x1404U);
+                out[j]           = (l & 0x80008000U) | (l >> 1 & 0x3f803f80U);
+            }
+            auto* to = &ks[buffer][piece / 8][16 * (piece % 8)];
+            *reinterpret_cast<uint4*>(to)     = make_uint4(out[0], out[1], out[2], out[3]);
+            *reinterpret_cast<uint4*>(to + 8) = make_uint4(out[4], out[5], out[6], out[7]);
+            if (piece % 8 == 0) {
+                const unsigned e = scale[i];
+                column[buffer][piece / 8] =
+                    e ? __uint_as_float(unsigned(min(int(e) + 8, 254)) << 23) : 0.f;
+            }
+        }
+    };
+    __syncthreads(); // the factors are in place
+    // The lane's accumulator rows: tokens r0 and r0 + 2 of the block.
+    const int r0 = 8 * wm + (lane & 1) + 4 * hl;
+    float w[P][2];
+#    pragma unroll
+    for (int p = 0; p < P; ++p) {
+#    pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int token = r0 + 2 * r, h = 4 * p + qp;
+            w[p][r]         = 0.f;
+            if (token < tokens) {
+                w[p][r] = ldexpf(get(a.idx_weight, H * (t0 + token) + h), -factors[token][h]);
+            }
+        }
+    }
+    int tile = blockIdx.x;
+    fetch(tile);
+    put(0);
+    for (; tile * kIndexKeys < end; tile += gridDim.x) {
+        __syncthreads(); // this tile is in place, and the one before it is read
+        fetch(tile + gridDim.x);
+        const int buffer = tile / gridDim.x & 1;
+        // The lane's key of each eight: 32 wn + 8 j + (lane & 3) + 4 hl.
+        const __half* keys = &ks[buffer][32 * wn + (lane & 3) + 4 * hl][0];
+        float c[P][4][8];
+#    pragma unroll
+        for (int i = 0; i < 32 * P; ++i) { c[i / 32][i / 8 % 4][i % 8] = 0.f; }
+#    pragma unroll
+        for (int s = 0; s < 32; s += 2) {
+#    pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 b = *reinterpret_cast<const uint4*>(keys + 8 * j * kIndexPitch + 4 * s);
+#    pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    hmma884(c[p][j], q[p][s][0], q[p][s][1], b.x, b.y);
+                    hmma884(c[p][j], q[p][s + 1][0], q[p][s + 1][1], b.z, b.w);
+                }
+            }
+        }
+        float v[4][8]; // the quad pair's heads, weighted
+#    pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[j][i] = 0.f;
+#    pragma unroll
+                for (int p = 0; p < P; ++p) {
+                    v[j][i] = fmaf(fmaxf(0.f, c[p][j][i]), w[p][i >> 1 & 1], v[j][i]);
+                }
+            }
+        }
+        // Lane bit 3 keeps keys 16 (qp >> 1) .. + 15 of the warp's 32, bit 2 then eight of those.
+        const bool up = qp & 2, low = qp & 1;
+        float u[2][8], z[8];
+#    pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#    pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float keep = up ? v[2 + j][i] : v[j][i], give = up ? v[j][i] : v[2 + j][i];
+                u[j][i]          = keep + __shfl_xor_sync(0xffffffff, give, 8);
+            }
+        }
+#    pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float keep = low ? u[1][i] : u[0][i], give = low ? u[0][i] : u[1][i];
+            z[i]             = keep + __shfl_xor_sync(0xffffffff, give, 4);
+        }
+        unsigned largest[2] = {0, 0}; // of the warp's 32 keys, tokens r0 and r0 + 2
+#    pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            const int col = 32 * wn + 8 * qp + (i & 4) + (lane & 2), r = i >> 1 & 1;
+            const uint2 x = make_uint2(sortable(z[i] * column[buffer][col]),
+                                       sortable(z[i + 1] * column[buffer][col + 1]));
+            largest[r]    = max(largest[r], max(x.x, x.y));
+            if (r0 + 2 * r < tokens) {
+                *reinterpret_cast<uint2*>(
+                    a.scores + std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
+                    tile * kIndexKeys + col) = x;
+            }
+        }
+#    pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#    pragma unroll
+            for (int m = 2; m <= 8; m *= 2) {
+                largest[r] = max(largest[r], __shfl_xor_sync(0xffffffff, largest[r], m));
+            }
+            if (r0 + 2 * r < tokens && !(lane & 14)) {
+                a.scores[std::int64_t(int(blockIdx.y) * kIndexTokens + r0 + 2 * r) * stride +
+                         keys_end + 2 * tile + wn] = largest[r];
+            }
+        }
         put(buffer ^ 1);
     }
 #endif
@@ -1138,6 +1345,11 @@ bool f16_index(KvForm form) {
     return form != KvForm::Bf16 && ops::current_device_tier() == ops::DeviceTier::Turing;
 }
 
+// FP8 index keys on Volta's FP16 tensor cores (index_hmma_kernel).
+bool hmma_index(KvForm form) {
+    return form != KvForm::Bf16 && ops::current_device_tier() == ops::DeviceTier::Volta;
+}
+
 // E4M3 rows on Turing's FP16 tensor cores (attention_f16_kernel), in calls of more than
 // piece_tokens tokens; the narrower ones keep attention_kernel's pieces.
 bool f16_attention(KvForm form, int n) {
@@ -1176,14 +1388,16 @@ void select_positions(Attention a, const void* cache, const int* position, int l
     const int keys   = index_keys(limit);
     const int stride = index_stride(limit);
     const bool f16   = f16_index(a.form);
-    const bool tiles = tensor_cores() || f16;
+    const bool hmma  = hmma_index(a.form);
+    const bool tiles = tensor_cores() || f16 || hmma;
     const int sms    = int(ops::detail::current_device_multiprocessors(80));
     for (int first = 0; first < n; first += rows) {
         const int m = std::min(n - first, rows);
         if (tiles) {
             const int y = (m + kIndexTokens - 1) / kIndexTokens;
             const int x = std::clamp((4 * sms + y - 1) / y, 1, keys / kIndexKeys);
-            const auto kernel = f16                      ? index_f16_kernel<G>
+            const auto kernel = hmma                     ? index_hmma_kernel<G>
+                                : f16                    ? index_f16_kernel<G>
                                 : a.form != KvForm::Bf16 ? index_tc_kernel<G, true>
                                                          : index_tc_kernel<G, false>;
             kernel<<<dim3(x, y), 128, 0, stream>>>(a, cache, position, first, m, keys, stride);
