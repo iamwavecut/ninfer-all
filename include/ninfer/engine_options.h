@@ -140,10 +140,11 @@ struct SpeculativeOptions {
     // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 at max_concurrency 1 on Volta and
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
-    // (draft_confidence), unless lookup_ngram is set; Muse Glimmer at max_concurrency 1 with its
-    // DFlash2 drafter, kAutomaticDFlash2Tokens a round with every draft verified, beside a context
-    // lookup of kAutomaticLookupNgram tokens unless
-    // lookup_ngram is set, or without the drafter by that lookup alone; others run without drafts.
+    // (draft_confidence), unless lookup_ngram is set; Muse Glimmer with its DFlash2 drafter at
+    // max_concurrency 1 or 2. One request on a single Ampere or newer GPU uses up to
+    // kAutomaticMuseDFlash2Tokens drafts, other cases up to kAutomaticDFlash2Tokens. At
+    // max_concurrency 1 a lookup of kAutomaticLookupNgram tokens runs beside the drafter
+    // unless lookup_ngram is set, or alone without the drafter. Others run without drafts.
     // options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
@@ -155,8 +156,9 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
     static constexpr std::size_t kAutomaticNanoDiskDraftMemory = std::size_t{30} << 30;
     static constexpr std::uint32_t kAutomaticNanoHostDraftConcurrency = 2;
-    static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
-    static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens = 5;
+    static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
+    static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
+    static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens       = 5;
     // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).
     static constexpr std::uint32_t kDefaultNgramDraftTokens = 15;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;

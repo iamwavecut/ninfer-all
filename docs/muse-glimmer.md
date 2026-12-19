@@ -129,18 +129,42 @@ takes the head's logits as the release's drafter computes them, without the targ
 output_multiplier and soft cap. A round drafts a block of up to 15 tokens in one pass, and the
 target verifies them in one call.
 
-Without `--spec`, one request at a time (`--max-concurrency 1`) drafts with DFlash2: 4 tokens a
-round, every one verified, beside a context lookup of 8 tokens (`--lookup-ngram 8`) that proposes
-where the reply repeats its context. An artifact without the drafter drafts by the lookup alone.
-`--spec dflash2 --draft-tokens N` takes 1 to 15 drafts; `--spec none` turns drafting off. At
-`--max-concurrency 2` the Engine chooses DFlash2 without the lookup; above 2 it chooses no
-drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`. The requests share
-their prompt passes with the drafter. N clients at once, each asking four questions in turn with
+Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
+Ampere or newer GPU and 4 on older GPUs or across devices. The target checks every proposal
+without a confidence cutoff. A context lookup of 8 tokens (`--lookup-ngram 8`) proposes where
+the reply repeats its context. It runs alone if the artifact has no drafter. At
+`--max-concurrency 2` the Engine uses 4 drafts without the lookup. Above 2 it chooses no drafter.
+The drafter's block size minus one limits the number of drafts in all cases.
+
+Use `--spec dflash2 --draft-tokens N` for 1 to 15 drafts, or `--spec none` to turn drafting off.
+To restore the previous single-request setting, use `--spec dflash2 --draft-tokens 4 --lookup-ngram 8`.
+Seven proposals and the current token fit the eight-row verification kernel. Wider rounds can
+save more steps on predictable code but cost more on prose.
+
+The table compares 4 and 7 drafts with the same lookup and no cutoff. Each cell gives decode
+tok/s for 4 → 7 drafts on Linux with the NVFP4 artifact, F16 KV and an 8,192-token context.
+Each request started a fresh process. The C++ queue and story used `--no-thinking`, the recurrence
+and summary used high reasoning effort. All generated 512 greedy tokens except the last column
+(384 tokens at temperature 0.7, seed 7).
+
+| GPU | C++ queue | Recurrence | 4,097-token summary | Story | Sampled story |
+|---|---:|---:|---:|---:|---:|
+| RTX 3090, 390 W | 164.9 → 200.5 | 143.4 → 171.3 | 116.4 → 120.9 | 64.6 → 62.9 | 69.2 → 67.2 |
+| RTX 4090, 450 W | 197.8 → 256.6 | 172.6 → 227.4 | 142.6 → 154.0 | 83.7 → 84.2 | 75.3 → 74.9 |
+| RTX 5090, 600 W | 301.2 → 402.8 | 342.7 → 422.2 | 263.8 → 279.4 | 149.6 → 147.5 | 140.6 → 129.5 |
+
+These are single observations with the 2026-12-19.10 binaries (CUDA 12.9 on the first two
+cards, 13.4 on the third). The 5090 queue baseline is a repeat after a first run at 105.7 tok/s.
+On the 4090 the summary completed four times with 7 drafts at 153.7–154.7 tok/s. A repeat with
+4 drafts failed with a CUDA memory access error. Separate runs with a 0.7 cutoff at 7, 8 and
+12 drafts also failed on that document. The cause is unresolved. Output text can vary with width.
+
+Concurrent requests share their prompt passes with the drafter. N clients at once, each asking four questions in turn with
 512 greedy tokens an answer, decoded at 93.0 tok/s in all with 4 drafts a round against 76.0
 without drafts at N 2, 117.7 against 122.2 at 4 and 217.7 against 224.1 at 8 on an RTX 3090, and
 at 150.4 against 101.7, 192.9 against 201.1 and 377.9 against 391.7 on an RTX 4090.
 
-After a 4,097-token document, 512 greedy tokens decode at 131.6 tok/s with the default against
+After a 4,097-token document, 512 greedy tokens decode at 131.6 tok/s with 4 drafts and lookup against
 46.3 without drafts on an RTX 3090 (383 drafts accepted in 97 rounds), at 219.4 against 57.8 on an
 RTX 4090 and at 379.6 against 98.3 on an RTX 5090. Before the selector took the unscaled logits,
 the default with the 0.7 floor decoded at 108.7, 163.2 and 286.5 tok/s, and 4 DFlash2 drafts
@@ -153,16 +177,16 @@ in 54 rounds and decode at 330.3 tok/s, against 243.5 before.
 A longer draft can pay off when the assistant predicts most of a code block. For example, try
 `--spec dflash2 --draft-tokens 15 --draft-min-p 0` for one greedy request. On an RTX 3090 the
 assistant supplied 466 of 512 tokens in 40 rounds for a C++ queue with `--no-thinking`, up from
-406 in 100 rounds with the default. On a document summary it supplied 370 in 108 rounds with
+406 in 100 rounds with 4 drafts and lookup. On a document summary it supplied 370 in 108 rounds with
 15 drafts, but checking those wider rounds cost more time than it saved.
 
 Decode rates in tok/s, one run per cell, on a 350 W RTX 3090 with the NVFP4 artifact, Linux,
 CUDA 13.1, F16 KV and `--temperature 0`. The two explicit widths use the command above with
-the indicated draft count. The default also uses context lookup. The first three requests use
+the indicated draft count. The 4 + lookup column adds context lookup. The first three requests use
 `--reasoning-effort high` and an 8,192-token context. The rest use `--no-thinking` and 32,768.
 A dash marks an unmeasured combination.
 
-| Request | Input / output tokens | No drafts | Default | 4 drafts | 15 drafts |
+| Request | Input / output tokens | No drafts | 4 + lookup | 4 drafts | 15 drafts |
 |---|---:|---:|---:|---:|---:|
 | C++ blocking queue, thinking | 204 / 512 | 48.1 | 105.4 | 103.3 | 124.4 |
 | Arithmetic recurrence, thinking | 222 / 512 | 47.9 | 133.7 | 127.1 | 188.0 |
@@ -322,13 +346,13 @@ Each row is one greedy `ninfer` request with a document of the given length and 
 (`--max-context 65536 --temperature 0`), on the base artifact with the build that added the family
 (2026-12-19), except the RTX 4090 and RTX 3090 rows: a later build of the same day with
 `--fast-prefill`. Every card ran at its default power limit. The first token and the prompt rate are
-from the request without drafts. The last column is the default drafting
+from the request without drafts. The last column uses 4 drafts with context lookup
 ([Drafting](#drafting)), measured with a later build of the same day; the Tesla V100 and Quadro RTX
 6000 values are from the earlier default, which verified the drafts through the first at or below
 0.7 (`--draft-min-p 0.7`) and gave the selector the head's logits times output_multiplier, and so
-are the comparisons below that name the default drafting.
+are the comparisons below that name 4 drafts with lookup.
 
-| Card | Matrices | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafting, tok/s |
+| Card | Matrices | Input tokens | First token | Prompt tok/s | Decode tok/s | 4 + lookup, tok/s |
 |---|---|---:|---:|---:|---:|---:|
 | RTX 5090, 600 W | W4A4 MLPs (default) | 4,097 | 0.42 s | 9,800 | 117.1 | 267.9 |
 | | | 64,000 | 8.0 s | 7,970 | 109.0 | 234.5 |
@@ -354,7 +378,7 @@ than the default in both.
 
 The Tesla V100 (CUDA 12.9) and Quadro RTX 6000 (CUDA 13.4) rows are from a later build of the same
 code in which Volta and Turing widen NVFP4 weights with FP16 arithmetic, bit for bit as before.
-Without it the V100 decoded the 4,097-token document at 7.9 tok/s (14.8 with the default drafting)
+Without it the V100 decoded the 4,097-token document at 7.9 tok/s (14.8 with 4 drafts and lookup)
 and the Quadro reached its first token in 45.4 s, with the same text. A Tesla P40 (`sm_61`, CUDA
 12.9) answers and runs the 4,097-token document with and without drafts; its host held the clocks
 below their defaults, so it has no row.
@@ -363,8 +387,8 @@ below their defaults, so it has no row.
 GPU holds 13.9 GiB of weights instead of 14.6 GiB and has 0.7 GiB more free after startup. The text
 is the same, and every rate stays within 0.6% of the device table's. On an RTX 5090 (575 W) the
 4,097-token document prefills at 9,380 against 9,390 tok/s and decodes at 116.0 tok/s with either
-table, the 64,000-token one at 7,530 against 7,570 and 107.1 against 107.2 tok/s, and the default
-drafting decodes at 205.6 against 204.8 tok/s. On an RTX 3090 (350 W): 1,400 against 1,390 and
+table, the 64,000-token one at 7,530 against 7,570 and 107.1 against 107.2 tok/s, and 4 drafts
+with lookup decode at 205.6 against 204.8 tok/s. On an RTX 3090 (350 W): 1,400 against 1,390 and
 54.5 against 54.2 tok/s, 1,280 against 1,290 and 49.0 tok/s with either table, and 84.1 against
 83.8 tok/s.
 
@@ -372,7 +396,7 @@ One-token steps and drafted verifications of up to 16 rows at Muse Glimmer's K (
 19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, the
 sliced-K MMA with K known for 3 to 8, and its 16-token tile with K known for 9 to 16. Against the
 sliced-K MMA with K read at run time, which they replaced, the RTX 3090 decodes at 55.9 against
-31.5 tok/s without drafts and 83.3 against 62.7 with the default drafting; the RTX 5090 at 117.1
+31.5 tok/s without drafts and 83.3 against 62.7 with 4 drafts and lookup; the RTX 5090 at 117.1
 against 112.8 and 208.6 against 203.0, the prompt rate unchanged on both (4,097 tokens). With 8 and
 15 DFlash2 drafts a round (`--spec dflash2 --draft-tokens 8` or `15`, 512 greedy tokens after the
 4,097-token document), the 16-token tile with K known decodes at 94.6 against 93.7 and 86.3 against
@@ -437,6 +461,6 @@ them as its `ablation` component beside Meta's NVFP4 weights, and the engine com
 o − s v (v · o) of each sublayer's output o before its post norm, in FP32.
 
 The ablation costs no measurable speed: after the 4,097-token document the Uncensored artifact
-decodes at 55.6 tok/s without drafts and 81.8 with the default drafting on the RTX 3090 (55.8 and
+decodes at 55.6 tok/s without drafts and 81.8 with 4 drafts and lookup on the RTX 3090 (55.8 and
 83.3 for the base). Its mean NLL is within 0.0016 of the FP64 reference with the same edit
 ([above](#numerical-checks)).

@@ -374,23 +374,24 @@ EngineOptions with_family_speculation(EngineOptions options) {
         return options;
     }
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
-        // Muse Glimmer drafts with the DFlash2 drafter its artifact carries while it serves up to
-        // two requests at once, and serving one verifies a context lookup beside it; without the
-        // drafter it drafts by context lookup alone, one request at a time. Every draft is verified:
-        // after a 4,097-token document, 512 greedy tokens decoded at 131.6 tok/s against 131.5 with
-        // the 0.7 floor that the other DFlash2 defaults take (RTX 3090), 219.4 against 215.0 (RTX
-        // 4090) and 379.6 against 372.9 (RTX 5090). Several requests share their prompt passes with
-        // the drafter: N clients each asking four questions in turn, 512 greedy tokens each, decoded
-        // at 93.0 tok/s in all with 4 drafts a round against 76.0 without drafts at N 2, 117.7 against
-        // 122.2 at 4 and 217.7 against 224.1 at 8 (RTX 3090); 150.4 against 101.7, 192.9 against
-        // 201.1 and 377.9 against 391.7 (RTX 4090).
+        // A single request already reserves seven lookup drafts. On Ampere and newer,
+        // seven DFlash2 drafts plus the anchor fit the same eight-row verification tile.
+        // Two requests share their prompt passes with the drafter and keep four drafts each.
         if (options.max_concurrency > 2) { return options; }
         if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
         }
-        if (artifact::Reader(options.artifact_path).directory().components.contains("dflash2")) {
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        if (const auto it = components.find("dflash2"); it != components.end()) {
+            const bool wide  = options.max_concurrency == 1 && options.devices.size() <= 1 &&
+                               !options.tensor_parallel && head_compute_major(options) >= 8;
+            const auto width = wide ? SpeculativeOptions::kAutomaticMuseDFlash2Tokens
+                                    : SpeculativeOptions::kAutomaticDFlash2Tokens;
+            // Leave malformed blocks to the model's config validation.
+            const auto block         = it->second.config.value("block_size", 0U);
             speculative.backend      = SpeculativeBackend::DFlash2;
-            speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
+            speculative.draft_tokens = block > 1 ? std::min(width, block - 1) : width;
         }
         return options;
     }
