@@ -1893,6 +1893,8 @@ struct Core {
         const int n = int(std::min(options.prefill_chunk, options.max_context - 1));
         if (!delivery) {
             const int from = std::min(int(options.max_context) - n, 2 * index_top);
+            // Warmup starts past position zero, before any request has been granted KV pages.
+            if (pages) { back(sequences.front(), std::uint32_t(from + n)); }
             CUDA_CHECK(cudaMemsetAsync(tokens.p, 0, n * sizeof(int), stream));
             CUDA_CHECK(
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));

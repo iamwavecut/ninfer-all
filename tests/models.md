@@ -358,6 +358,17 @@ NINFER_KV_POOL_ARTIFACT=$PWD/out/muse-glimmer.ninfer ctest --test-dir build \
   -R ninfer_engine_kv_page_pool_real_test --output-on-failure
 ```
 
+For Mistral 5 Nano with the experts on two GPUs, set
+`NINFER_KV_POOL_TENSOR_SPLIT` to the relative weights of the visible devices starting at
+device zero. Leave `NINFER_KV_POOL_EXPERTS` unset. A 16384-token context lets the warmup
+prompt start at a nonzero offset and extend beyond one 8192-token chunk of KV rows.
+
+```bash
+NINFER_KV_POOL_ARTIFACT=$PWD/out/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  NINFER_KV_POOL_CONTEXT=16384 NINFER_KV_POOL_TENSOR_SPLIT=37,63 \
+  ctest --test-dir build -R '^ninfer_engine_kv_page_pool_real_test$' --output-on-failure
+```
+
 ## Excluded words
 
 `ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two
