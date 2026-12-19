@@ -241,10 +241,21 @@ lookup of 8).
 | | | 64,000 | 74.5 s | 859 | 50.7 | 74.0 |
 | | `--nvfp4-w4a8-int` | 4,097 | 3.4 s | 1,210 | 59.7 | 93.8 |
 | | | 64,000 | 57.6 s | 1,110 | 53.8 | — |
+| Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 | 39.3 |
+| | | 64,000 | 62.9 s | 1,020 | 20.3 | 36.6 |
+| Quadro RTX 6000, 250 W | W4A16 (default) | 4,097 | 15.7 s | 260 | 28.0 | 32.2 |
+| | | 64,000 | 254.1 s | 252 | 25.8 | 27.8 |
 
 On the RTX 3090 the int8 tensor cores take 23% off the time to the first token and add 6 to 7% to
 the decode rate, for +0.027% perplexity ([above](#numerical-checks)); on the RTX 5090 they are
 slower than the default in both.
+
+The Tesla V100 (CUDA 12.9) and Quadro RTX 6000 (CUDA 13.4) rows are from a later build of the same
+code in which Volta and Turing widen NVFP4 weights with FP16 arithmetic, bit for bit as before.
+Without it the V100 decoded the 4,097-token document at 7.9 tok/s (14.8 with the default drafting)
+and the Quadro reached its first token in 45.4 s, with the same text. A Tesla P40 (`sm_61`, CUDA
+12.9) answers and runs the 4,097-token document with and without drafts; its host held the clocks
+below their defaults, so it has no row.
 
 One-token steps and drafted verifications of up to 8 rows at Muse Glimmer's K (4,096, 6,656 and
 19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, and
