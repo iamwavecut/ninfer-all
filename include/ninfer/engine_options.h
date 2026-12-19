@@ -852,6 +852,11 @@ struct EngineOptions {
     // quality trade on top of prefill_a8 -- hence off by default. Its dequantise pass is
     // weight-sized, so it wants a large prefill_chunk to amortise; the two belong together.
     bool prefill_cublas                    = false;
+    // Lossy prompt routes a family offers past its defaults, off by default (--fast-prefill).
+    // Mistral 5: a prompt's dense products of its text layers (not the router's) run on the MMQ
+    // integer kernels, the weights rounded to Q8_0 and the inputs to Q8_1, on every card but
+    // Volta; decode is unchanged. docs/maintainer/quality-trade-experiments.md has the cost.
+    bool fast_prefill                      = false;
     // Extends prefill_cublas to the attention and GDN input projections, which hold about a fifth
     // of the linear parameters. Worth +13% prefill for +0.071% perplexity on top of what the route
     // already costs, the GDN half carrying nearly all of both. Separable because that is a

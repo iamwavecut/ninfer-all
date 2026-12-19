@@ -373,6 +373,9 @@ std::string usage_text(const char* argv0) {
            "  --nvfp4-w4a16                 on a native-FP4 card, run NVFP4 weights on the\n"
            "                                dequantising A16 routes instead of W4A4 (no-op\n"
            "                                elsewhere; wins over --nvfp4-w4a8-int)\n"
+           "  --fast-prefill                lossy prompt routes past the defaults (Mistral 5:\n"
+           "                                dense products in int8 on the MMQ kernels);\n"
+           "                                decode is unchanged. Off by default\n"
            "  --prefill-cublas              hand wide prefill GEMMs to cuBLAS: a large\n"
            "                                prefill speedup for a small perplexity cost;\n"
            "                                wants a larger --prefill-chunk\n"
@@ -687,6 +690,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                     : std::optional(parse_u32(text, "mtp-attention-window", true));
         } else if (product::switch_option(arg, "prefill-cublas",
                                           [&](bool on) { options.prefill_cublas = on; })) {
+        } else if (product::switch_option(arg, "fast-prefill",
+                                          [&](bool on) { options.fast_prefill = on; })) {
         } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) {
                        options.prefill_cublas_projections = on;
                    })) {

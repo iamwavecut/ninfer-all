@@ -19,6 +19,7 @@
 #include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
@@ -146,6 +147,19 @@ struct Core {
     std::vector<std::pair<Weight, std::int64_t>> decoded;
     std::int64_t decoded_end = 0;
     bool keeps_decoded       = false;
+    // --fast-prefill: a prompt's wide products of the text layers' matrices with BF16 outputs (not
+    // the router's FP32 ones) in integer arithmetic on the MMQ kernels, the weights rounded to
+    // ggml Q8_0 rows (`rounded`, each matrix once a layer) and the inputs to Q8_1. The products of
+    // a band of q8_band rows pass through an FP32 plane.
+    DeviceBuffer q8_weights, q8_input, q8_plane, q8_fixup;
+    std::vector<std::pair<Weight, std::int64_t>> rounded;
+    std::int64_t rounded_end = 0;
+    int q8_band              = 0;
+    bool integer_layers      = false;
+    static constexpr std::size_t kPlaneBytes = std::size_t(64) << 20;
+    static constexpr std::int64_t rounded_bytes(std::int64_t values) {
+        return (values / 32 * 34 + 255) / 256 * 256;
+    }
     // A wide call multiplies the head a band of rows at a time, either form, so that a 12-bit head
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
@@ -446,6 +460,25 @@ struct Core {
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
+        if (options.fast_prefill && integer_dense()) {
+            std::int64_t most = 0;
+            for (const Layer& l : model.layers) {
+                std::int64_t sum = 0;
+                for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate,
+                                        &l.idx_q, &l.idx_k, &l.idx_w, &l.up, &l.down, &l.compress,
+                                        &l.expand}) {
+                    sum += *w ? rounded_bytes(w->values) : 0;
+                }
+                most = std::max(most, sum);
+            }
+            constexpr int widest =
+                std::max({hidden, gdp_out, attention_width, G::mlp, width, latent});
+            q8_band = std::max(128, int(kPlaneBytes / (n * sizeof(float))) / 128 * 128);
+            reserve(q8_weights, std::size_t(most));
+            reserve(q8_input, ops::gguf::matrix_activation_bytes(widest, int(n)));
+            reserve(q8_plane, std::size_t(q8_band) * n * sizeof(float));
+            reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
+        }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
@@ -908,11 +941,61 @@ struct Core {
         return base + decoded.back().second;
     }
 
+    // Whether the device runs --fast-prefill's dense products: not Volta, whose FP16 tensor cores
+    // outrun its integer dot products.
+    static bool integer_dense() {
+        return !ops::current_device_volta() &&
+               ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
+    }
+
+    // The Q8_0 rows of matrix `w`, rounded at its first wide call of the layer.
+    const void* rounded_of(const Matrix& w, int rows, int cols) {
+        auto* base = static_cast<std::byte*>(q8_weights.p);
+        for (const auto& [data, at] : rounded) {
+            if (data == w.data) { return base + at; }
+        }
+        const std::int64_t values = std::int64_t(rows) * cols, bytes = rounded_bytes(values);
+        if (rounded_end + bytes > std::int64_t(q8_weights.bytes)) {
+            rounded.clear();
+            rounded_end = 0;
+        }
+        const B* words = w.encoded() ? words_of(w, 0, rows, cols) : static_cast<const B*>(w.data);
+        kernels::round_q8_0(words, values, base + rounded_end, stream);
+        rounded.emplace_back(w.data, rounded_end);
+        rounded_end += bytes;
+        return base + rounded.back().second;
+    }
+
+    // --fast-prefill's product of a text layer's matrix: Q8_0 weights and Q8_1 inputs, chunk by
+    // chunk of tokens and band by band of rows.
+    void integer_linear(const Matrix& w, const B* x, B* out, int rows, int cols, int n) {
+        using ops::gguf::GgmlType;
+        const auto* weights          = static_cast<const std::byte*>(rounded_of(w, rows, cols));
+        const std::int64_t row_bytes = cols / 32 * 34;
+        const int columns            = int(options.prefill_chunk);
+        for (int first = 0; first < n; first += columns) {
+            const int m = std::min(columns, n - first);
+            ops::gguf::quantize_matrix_activation(GgmlType::Q8_0, x + std::int64_t(first) * cols,
+                                                  cols, m, nullptr, q8_input.p, stream);
+            for (int row = 0; row < rows; row += q8_band) {
+                ops::gguf::matrix_product_bf16(
+                    GgmlType::Q8_0, weights + row * row_bytes, row_bytes,
+                    std::min(q8_band, rows - row), cols, q8_input.p, m,
+                    out + std::int64_t(first) * rows + row, rows,
+                    static_cast<float*>(q8_plane.p), q8_fixup.p, stream);
+            }
+        }
+    }
+
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                 bool fp32 = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
+            return;
+        }
+        if (integer_layers && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
+            integer_linear(w, x, static_cast<B*>(out), rows, cols, n);
             return;
         }
         const int band = &w == &model.head ? kHeadRows : rows;
@@ -1593,17 +1676,21 @@ struct Core {
             }
             if (!carries) { connect(residual, {}, n); }
         };
-        keeps_decoded = model.coded && n > chunk;
+        keeps_decoded  = model.coded && n > chunk;
+        integer_layers = options.fast_prefill && prompting && q8_weights.p;
         for (const Layer& l : model.layers) {
             decoded.clear();
             decoded_end = 0;
+            rounded.clear();
+            rounded_end = 0;
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row);
                 layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                       limit - n + row + m);
             }
         }
-        keeps_decoded = false;
+        keeps_decoded  = false;
+        integer_layers = false;
         for (int row = 0; row < n; row += chunk) {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;

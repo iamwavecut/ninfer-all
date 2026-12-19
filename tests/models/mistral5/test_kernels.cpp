@@ -377,6 +377,33 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
+// BF16 rows as ggml Q8_0 blocks for --fast-prefill, byte for byte as ggml's reference rounds them
+// (a zero block's scale is zero), against the codes the bridge's dequantizer reads back.
+void q8_rows(int values) {
+    Array<B> x(values);
+    x.random(3.f);
+    for (int i = 64; i < 96; ++i) { x[i] = B(0.f); }
+    x[100] = B(-1e-30f);
+    x.upload();
+    Array<unsigned char> out(std::size_t(values) / 32 * 34);
+    k::round_q8_0(x.p(), values, out.p(), nullptr);
+    out.load();
+    for (int b = 0; b < values / 32; ++b) {
+        float most = 0;
+        for (int j = 0; j < 32; ++j) { most = std::max(most, std::abs(float(x[b * 32 + j]))); }
+        const float d = most / 127.F, inv = d != 0.F ? 1.F / d : 0.F;
+        unsigned char want[34];
+        const __half scale = __float2half_rn(d);
+        std::memcpy(want, &scale, 2);
+        for (int j = 0; j < 32; ++j) {
+            want[2 + j] = static_cast<unsigned char>(
+                static_cast<signed char>(std::round(float(x[b * 32 + j]) * inv)));
+        }
+        expect(std::memcmp(want, out.host.data() + std::size_t(b) * 34, 34) == 0,
+               "Q8_0 block " + std::to_string(b) + " differs from ggml's rounding");
+    }
+}
+
 // A few tokens' projections: matrices of several heights in one launch, every second one encoded
 // (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
 void projections(int n, int cols, int form) {
@@ -1232,6 +1259,7 @@ int main() {
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
+        q8_rows(4096 * 33);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);
