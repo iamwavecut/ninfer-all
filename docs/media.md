@@ -134,11 +134,13 @@ and log probabilities were the same with the cache off and on:
 | DeepSeek-V4.1 Coder, resident | 0.266 | 0.205 → 0.000 | 0.244 → 0.037 | 0.304 → 0.000 |
 | Mistral 5 Nano, resident | 0.505 | 0.494 → 0.001 | 0.604 → 0.109 | 0.760 → 0.004 |
 | Mistral 5 Nano, overlay | 0.518 | 0.499 → 0.001 | 0.629 → 0.131 | 0.789 → 0.004 |
+| Muse Glimmer 1.5 30B, resident | 0.680 | 0.610 → 0.002 | 0.758 → 0.152 | 1.001 → 0.005 |
 
 DeepSeek-V4.1 (the 1017 Coder, IQ2_XXS) ran with host experts and without its Engram table.
 Mistral 5 Nano ran with host experts; its tower encodes the 1,280x960 image to 1,610 tokens. Its
 replies, 24 tokens of reasoning, were the same with the cache off and on; its responses carried
-no log probabilities.
+no log probabilities. Muse Glimmer's tower encodes the 1,280x960 image to 1,530 tokens in 50
+blocks of width 1,536.
 
 On CPU threads an image costs seconds, and a repeated one nothing: 4.46 s against 0.00 s for
 Qwen3.6-35B-A3B's 256-token one.

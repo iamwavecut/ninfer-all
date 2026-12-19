@@ -30,7 +30,10 @@ ninfer "$model" --max-context 8192 --reasoning-effort low --max-new 200 \
 ninfer-serve "$model" --port 8080
 ```
 
-<<RUN MEMORY>>
+On a 24 GB RTX 3090 the weights take 20.5 GiB of the device with the vision tower and the
+drafter (2.6 GiB of them the drafter's). With one sequence, an F16 cache of 65,536 tokens leaves
+2.44 GiB free, one of 131,072 tokens (`configs/muse-glimmer.ini`) 1.38 GiB, and `--kv-dtype sk4v4`
+at 131,072 tokens 3.08 GiB (`--memory-plan`).
 
 ## What runs
 
@@ -44,11 +47,14 @@ ninfer-serve "$model" --port 8080
   without a gain before the first block; the untied head's logits are capped,
   20 tanh(0.196 W x / 20), over 202,048 tokens.
 - **The weights stay Meta's NVFP4.** Every text matrix keeps its E2M1 codes, E4M3 scales and FP32
-  multiplier as stored: the MLPs take NVFP4 activations scaled by their calibrated input scales
-  (W4A4) where the card's route quantizes activations, the attention and the head BF16 activations
-  (W4A16); a token's row of the table is decoded from its codes as it is read. The token table and
-  the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
-  activation BF16.
+  multiplier as stored. A card with FP4 tensor cores (the `120a` build on an RTX 50-series or RTX
+  PRO 6000 Blackwell card) gives the MLPs NVFP4 activations scaled by their calibrated input scales
+  (W4A4) and the attention and the head BF16 activations (W4A16); every other card runs every
+  matrix W4A16. A token's row of the table is decoded from its codes as it is read. The token table
+  and the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
+  activation BF16 on any card; `--nvfp4-w4a8-int` runs the blocks' and the vision tower's NVFP4
+  matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
+  ([measurements](#measurements)).
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
   its own, a block per sequence, KV head and key split, with the gate in its merge.
@@ -118,15 +124,26 @@ round, verified through the first draft at or below 0.7 (`--draft-min-p 0.7`), b
 lookup of 8 tokens (`--lookup-ngram 8`) that proposes where the reply repeats its context. An
 artifact without the drafter drafts by the lookup alone. `--spec dflash2 --draft-tokens N` takes 1
 to 15 drafts; `--spec none` turns drafting off. Several requests decode without drafts.
-<<DRAFTING MEASUREMENTS>>
+
+After a 4,097-token document, 128 greedy tokens decode at 83.3 tok/s with the default against
+55.8 without drafts on an RTX 3090 (56 of the 72 drafts accepted in 40 DFlash2 rounds), and at
+208.6 against 117.1 tok/s on an RTX 5090 ([measurements](#measurements)). Longer drafts cost more
+than they gain on the RTX 3090: 8 a round decode at 60.6 tok/s (59 of 270 accepted), 15 at
+51.3 tok/s (58 of 483), the lookup alone at 74.5 tok/s (30 of 35 in 5 rounds).
+
+A drafted round verifies its rows with other kernels than a one-token step, and their sums run in
+another order, so a greedy reply with drafts can part from one without where two tokens' logits
+round to the same value. On the RTX 3090 the Uncensored artifact's summary of that document reads
+"across" without drafts and "for" with them, at a logprob gap of 0 between the two; the 5090's
+first answer token, "N" or "The", has a gap of 0 too.
 
 ## Images and video
 
 The 50-block vision tower runs on the GPU from its stored formats: the attention and fc2
 matrices MXFP8 (decoded to BF16 rows in the workspace), fc1 NVFP4, the rest BF16. It takes 14-pixel
 patches of two frames at a time (an image's frame twice), with a 2D rotation and a bilinear table of
-positions, window attention in 32 × 32 windows and full attention in some blocks, then merges 2 × 2
-patches into one prompt position. An image is resized to at most 4,096 positions (a quarter at low
+positions, window attention in 32 × 32 windows and full attention in some blocks (both in the
+engine's flash attention Op, head width 96), then merges 2 × 2 patches into one prompt position. An image is resized to at most 4,096 positions (a quarter at low
 detail, `detail: "low"`); `--vision-max-merged N` lowers the bound. A video samples 2 frames a
 second, at most 600, and averages 2 × 2 patches of each pair of frames, so a pair takes at most 256
 positions, fewer when the clip would fill more than three quarters of the context. The tower stays
@@ -136,7 +153,9 @@ on the GPU: `--vision-residency overlay` and `cpu` are refused. Causal scoring a
 ninfer "$model" --vision --messages examples/cli/messages/image_natural.json
 ```
 
-<<VISION MEASUREMENTS>>
+On an RTX 3090 a 1,280 × 960 image (1,530 prompt positions) takes 0.68 s through the tower, and
+0.002 s when the server meets it again in its
+[vision embedding cache](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache).
 
 ## KV cache
 
@@ -149,15 +168,90 @@ Hadamard rotation, over the same values). The full-attention layers have no rota
 their keys can be rotated, as Flint's. `sk4v4`, `sk4v2` and `sk2v2` keep
 [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) beside an F16 edge. `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`,
 `rk2v4-e8`, `bf16p` and `mxfp8` are refused.
-<<KV MEASUREMENTS>>
+
+The formats keep the prompt rate, and sealed pages decode faster. After a 64,000-token document
+without drafts on an RTX 3090:
+
+| `--kv-dtype` | Prompt tok/s | Decode tok/s | Same 128 greedy tokens as F16 |
+|---|---:|---:|---|
+| `bf16` (F16) | 859 | 50.7 | — |
+| `int8` | 858 | 50.1 | yes |
+| `rk8v4` | 858 | 50.2 | yes |
+| `rk4v4` | 858 | 50.2 | no |
+| `sk4v4` | 850 | 54.6 | no |
+
+Over 80 greedy tokens of a 2,600-token prompt and four short ones (`ninfer_muse_engine_real_test`),
+`int8` keeps 72 of F16's tokens on the RTX 3090 and 80 on an RTX 5090, `rk8v4` 55 on both,
+`rk4v4` 52 on both, `sk4v4` 80 and 72. On 2,309 scored tokens of WikiText the mean NLL is 1.753163
+with F16, 1.749543 with `int8` and 1.762782 with `rk4v4` (RTX 5090).
 
 ## Numerical checks
 
-<<CHECKS>>
+`tools/reference/muse_glimmer.py` runs the text model in FP64 from the stored NVFP4 words, with the
+MLP inputs rounded to NVFP4 as the W4A4 routes round them (`--a4`) or not, and the ablation where
+given. On the first 2,310 tokens of the perplexity corpus's `wikitext/00.txt` (2,309 scored) the
+engine's mean NLL (`ninfer-perplexity`) stays within 0.13% of it:
+
+| Matrices | Card | FP64 reference | Engine | Difference |
+|---|---|---:|---:|---:|
+| W4A16 | RTX 5090 (`--nvfp4-w4a16`) | 1.740011 | 1.741242 | +0.0012 |
+| W4A4 MLPs | RTX 5090 | 1.750818 | 1.753163 | +0.0023 |
+| W4A4 MLPs, Uncensored | RTX 5090 | 1.758232 | 1.759850 | +0.0016 |
+
+On the perplexity corpus's 250,744-token quick set (4,096-token windows, stride 2,048) an RTX 3090
+scores 4.49367 (W4A16) and 4.49488 with `--nvfp4-w4a8-int` (+0.027%).
+
+The vision tower runs against `tools/reference/muse_glimmer_vision.py`, an FP64 tower from the same
+stored words. Some rows of a real image turn by tens of degrees under any BF16 rounding of the
+tower's inputs, the release's BF16 tower's included; the reference's two probes, FP64 runs with
+every product's inputs rounded to BF16 or jittered by as much, mark them. On a 54 × 36 patch grid (486 rows), the 227 well-conditioned rows
+keep a cosine of 0.999222 or more and a relative RMS error of 0.0092; the 259 others' worst cosine
+is 0.547412 against the probes' 0.513488, and all rows' relative RMS error 0.0998 against the
+probes' 0.1021. A video's first two frames (44 × 24 patches, 66 rows after the 2 × 2 pool) keep
+0.999846 and 0.0095 on 33 rows, 0.990646 (probe 0.982383) on the other 33, and 0.0378 (probe
+0.0408) over all.
+
+The Ops' own tests (`ninfer_muse_kernels_test`, `ninfer_muse_vision_kernels_test`, the decode
+schedules with a static K in `ninfer_linear_nvfp4_a16_test` at 1 to 129 tokens and in CUDA Graph
+replays) pass against FP32 or FP64 oracles; `compute-sanitizer` racecheck and synccheck report no
+hazards in the family's kernels, the tower's and the flash attention Op's. The Engine test
+(`ninfer_muse_engine_real_test`) passes on an RTX 3090 and an RTX 5090: the KV formats above, prefix
+reuse (167 of 175 prompt tokens reused, the same tokens), DFlash2 (87 of 137 drafts accepted in 35
+rounds) and automatic drafting with the same tokens as plain decoding, the lookup alone (41 of 49
+accepted), Gumbel sampling
+with the same tokens for a seed, a thinking budget, plain, strict and forced tool calls, an image
+twice (the same tokens from the prepared-image cache), a video and the Uncensored artifact.
 
 ## Measurements
 
-<<MEASUREMENTS>>
+Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens
+(`--max-context 65536 --temperature 0`), on the base artifact with the build that added the family
+(2026-12-19). Every card ran at its default power limit. The first token and the prompt rate are
+from the request without drafts; the last column is the default drafting (DFlash2, 4 drafts, and a
+lookup of 8).
+
+| Card | Matrices | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafting, tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 5090, 600 W | W4A4 MLPs (default) | 4,097 | 0.42 s | 9,800 | 117.1 | 208.6 |
+| | | 64,000 | 8.0 s | 7,970 | 109.0 | 175.1 |
+| | `--nvfp4-w4a16` | 4,097 | 1.1 s | 3,590 | 116.4 | — |
+| | `--nvfp4-w4a8-int` | 4,097 | 1.0 s | 3,910 | 111.4 | — |
+| | | 64,000 | 17.7 s | 3,620 | 103.9 | — |
+| RTX 3090, 390 W | W4A16 (default) | 4,097 | 4.4 s | 927 | 55.8 | 83.3 |
+| | | 64,000 | 74.5 s | 859 | 50.7 | 74.0 |
+| | `--nvfp4-w4a8-int` | 4,097 | 3.4 s | 1,210 | 59.7 | 93.8 |
+| | | 64,000 | 57.6 s | 1,110 | 53.8 | — |
+
+On the RTX 3090 the int8 tensor cores take 23% off the time to the first token and add 6 to 7% to
+the decode rate, for +0.027% perplexity ([above](#numerical-checks)); on the RTX 5090 they are
+slower than the default in both.
+
+One-token steps and drafted verifications of up to 8 rows at Muse Glimmer's K (4,096, 6,656 and
+19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, and
+the sliced-K MMA with K known for 3 to 8. Against the sliced-K MMA with K read at run time, which
+they replaced, the RTX 3090 decodes at 55.9 against 31.5 tok/s without drafts and 83.3 against
+62.7 with the default drafting; the RTX 5090 at 117.1 against 112.8 and 208.6 against 203.0, the
+prompt rate unchanged on both (4,097 tokens).
 
 ## Convert
 
@@ -189,4 +283,8 @@ directional ablation (abliteration): for each layer's attention and MLP a unit v
 strength s. Its release applies them at run time to the BF16 model. The Uncensored artifact stores
 them as its `ablation` component beside Meta's NVFP4 weights, and the engine computes
 o − s v (v · o) of each sublayer's output o before its post norm, in FP32.
-<<ABLATION MEASUREMENTS>>
+
+The ablation costs no measurable speed: after the 4,097-token document the Uncensored artifact
+decodes at 55.6 tok/s without drafts and 81.8 with the default drafting on the RTX 3090 (55.8 and
+83.3 for the base). Its mean NLL is within 0.0016 of the FP64 reference with the same edit
+([above](#numerical-checks)).
