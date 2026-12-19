@@ -358,7 +358,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dw.context_norm    = vector("dspark/context_norm", {h});
         dw.final_norm      = vector("dspark/final_norm", {h});
         dw.mask_embedding  = vector("dspark/mask_embedding", {h});
-        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16);
+        // A step reads one row of the Markov embedding, its predecessor's: the embedding stays in
+        // mapped host memory. The output is read for all 16,384 candidates a step and stays on
+        // the device.
+        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16,
+                                      artifact::Residency::Mapped);
         dw.joint           = vector("dspark/joint", {3 * rank, 2 * rank + 2 * h});
         dw.joint_bias      = vector("dspark/joint_bias", {3 * rank});
         dw.markov_out      = b.direct("dspark/markov_out", {vocab, rank}, QType::BF16);
