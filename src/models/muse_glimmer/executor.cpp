@@ -121,6 +121,10 @@ struct LayerPlan {
 constexpr std::uint32_t kVerifyKey       = 1000;
 constexpr std::uint32_t kSealedVerifyKey = 2000;
 
+// The positions a sequence can take back beyond a round's drafts: its rings hold this many past
+// the window (rewind_slack()).
+constexpr std::uint32_t kRewindSlack = 64;
+
 struct GraphEntry {
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
@@ -139,7 +143,8 @@ struct Executor::Impl {
         ring = 0, global_slots = 0, window = 0, width = 0, qkvg_rows = 0;
     // A prompt chunk's sliding-window attention needs the window before it and the chunk itself:
     // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
-    // (staging_k/v), while each sequence keeps only its last `ring` (the window) positions.
+    // (staging_k/v), while each sequence keeps only its last `ring` positions (the window, a
+    // round's drafts and kRewindSlack).
     int prefill_ring = 0;
     // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
     std::uint32_t verify_drafts = 0;
@@ -261,8 +266,9 @@ struct Executor::Impl {
         cap           = config.final_logit_softcapping;
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
         // A verification writes a round's drafts past the window before keeping only some: the
-        // ring holds them without overwriting a key the window still needs.
-        ring         = int(round_up(config.sliding_window + verify_drafts, 256));
+        // ring holds them without overwriting a key the window still needs, and kRewindSlack
+        // positions more, which rewind() can take back (a banned word, a turn's tail).
+        ring         = int(round_up(config.sliding_window + verify_drafts + kRewindSlack, 16));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
