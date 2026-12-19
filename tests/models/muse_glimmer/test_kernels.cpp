@@ -14,11 +14,13 @@
 //  - build_mask of a prompt chunk (linear, ring) and of a branch pass; ring_copy between rings.
 //  - decode_attention over the F16 cache (linear and ring, one to 128 splits, short and long
 //    contexts, two sequences, a verification's consecutive rows) and over the quantized planes
-//    (int8, rk8v4, rk4v4 with rotated keys) against an FP64 attention over the host decode of the
-//    stored codes and scales, gated; refused over a ring.
+//    (int8, rk8v4, rk4v4, rk4v4-e8 and rk2v4-e8 with rotated keys, fp8, nvfp4, k8v4, mxfp8)
+//    against an FP64 attention over the host decode of the stored codes and scales, gated;
+//    refused over a ring.
 //  - kv_store and kv_load: codes near the F16 rows they encode (rotated: H x / 8), other slots
 //    untouched; kv_load's halves equal to the host decode rounded to F16.
 
+#include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
 #include "core/device_buffer.h"
@@ -40,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -721,18 +724,41 @@ double half_at(const std::uint8_t* scales, int group) {
     return __half2float(h);
 }
 
-// One plane row's represented values from its codes and stored FP16 scales.
+// An E4M3 code's value.
+double e4m3_value(std::uint8_t code) {
+    const int e = (code >> 3) & 15, m = code & 7;
+    const double magnitude =
+        e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+    return (code & 0x80) != 0 ? -magnitude : magnitude;
+}
+
+// One plane row's represented values from its codes and stored scales, decoded as each coding
+// specifies (ops/kv_cache/kv_row.h).
 std::vector<double> decode_row(KvCoding coding, const std::uint8_t* codes,
                                const std::uint8_t* scales) {
+    static constexpr double kE2m1[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
     std::vector<double> x(kD);
     for (int d = 0; d < kD; ++d) {
         const int nibble = d % 2 != 0 ? codes[d / 2] >> 4 : codes[d / 2] & 15;
         switch (coding) {
         case KvCoding::Int8G64: x[d] = double(std::int8_t(codes[d])) * half_at(scales, d / 64); break;
         case KvCoding::Int4G32: x[d] = double((nibble ^ 8) - 8) * half_at(scales, d / 32); break;
+        case KvCoding::Int4E8: x[d] = double((nibble ^ 8) - 8) * half_at(scales, d / 64); break;
         case KvCoding::Lloyd4:
             x[d] = double(test::lloyd4_code(std::uint8_t(nibble))) * half_at(scales, d / 64);
             break;
+        case KvCoding::Fp8Row: x[d] = e4m3_value(codes[d]) * half_at(scales, 0); break;
+        case KvCoding::Mxfp8:
+            x[d] = e4m3_value(codes[d]) * std::ldexp(1.0, int(scales[d / 32]) - 127);
+            break;
+        case KvCoding::Nvfp4G16:
+            x[d] = ((nibble & 8) != 0 ? -1 : 1) * kE2m1[nibble & 7] * e4m3_value(scales[d / 16]);
+            break;
+        case KvCoding::RootE8: {
+            const test::e8_root::Code code{codes[2 * (d / 8)], codes[2 * (d / 8) + 1]};
+            x[d] = double(test::e8_root::decode(code)[d % 8]) * half_at(scales, d / 64);
+            break;
+        }
         default: throw std::logic_error("not a Muse Glimmer plane coding");
         }
     }
@@ -848,7 +874,7 @@ std::vector<__half> fill_plane(Plane& plane, float sigma, int first, std::mt1993
 void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng) {
     Plane plane(coding, 2, 300, rotated);
     std::vector<bool> written;
-    const auto rows = fill_plane(plane, coding == KvCoding::Lloyd4 ? 1.5f : 1.0f, 40, rng, written);
+    const auto rows = fill_plane(plane, rotated ? 1.5f : 1.0f, 40, rng, written);
     const HostPlane host(plane);
     double num_ = 0, den = 0;
     std::size_t untouched = 0, unwritten = 0;
@@ -1019,13 +1045,28 @@ int main() {
         store_case("int8", KvCoding::Int8G64, false, 8.0e-3, rng);
         store_case("Int4G32", KvCoding::Int4G32, false, 1.1e-1, rng);
         store_case("Lloyd4 rotated", KvCoding::Lloyd4, true, 1.2e-1, rng);
-        load_case("int8", KvCoding::Int8G64, rng);
-        load_case("Int4G32", KvCoding::Int4G32, rng);
-        load_case("Lloyd4", KvCoding::Lloyd4, rng);
+        store_case("Fp8Row", KvCoding::Fp8Row, false, 6.0e-2, rng);
+        store_case("Mxfp8", KvCoding::Mxfp8, false, 6.0e-2, rng);
+        store_case("Nvfp4G16", KvCoding::Nvfp4G16, false, 1.5e-1, rng);
+        store_case("Int4E8 rotated", KvCoding::Int4E8, true, 2.0e-1, rng);
+        store_case("RootE8 rotated", KvCoding::RootE8, true, 5.7e-1, rng);
+        for (const auto& [name, coding] :
+             {std::pair{"int8", KvCoding::Int8G64}, std::pair{"Int4G32", KvCoding::Int4G32},
+              std::pair{"Lloyd4", KvCoding::Lloyd4}, std::pair{"Fp8Row", KvCoding::Fp8Row},
+              std::pair{"Mxfp8", KvCoding::Mxfp8}, std::pair{"Nvfp4G16", KvCoding::Nvfp4G16},
+              std::pair{"Int4E8", KvCoding::Int4E8}, std::pair{"RootE8", KvCoding::RootE8}}) {
+            load_case(name, coding, rng);
+        }
         for (const auto& [name, key, value, rotated] :
              {std::tuple{"int8", KvCoding::Int8G64, KvCoding::Int8G64, false},
               std::tuple{"rk8v4", KvCoding::Int8G64, KvCoding::Int4G32, false},
-              std::tuple{"rk4v4", KvCoding::Lloyd4, KvCoding::Int4G32, true}}) {
+              std::tuple{"rk4v4", KvCoding::Lloyd4, KvCoding::Int4G32, true},
+              std::tuple{"fp8", KvCoding::Fp8Row, KvCoding::Fp8Row, false},
+              std::tuple{"nvfp4", KvCoding::Nvfp4G16, KvCoding::Nvfp4G16, false},
+              std::tuple{"k8v4", KvCoding::Fp8Row, KvCoding::Nvfp4G16, false},
+              std::tuple{"mxfp8", KvCoding::Mxfp8, KvCoding::Mxfp8, false},
+              std::tuple{"rk4v4-e8", KvCoding::Int4E8, KvCoding::Int4G32, true},
+              std::tuple{"rk2v4-e8", KvCoding::RootE8, KvCoding::Int4G32, true}}) {
             plane_attention_case(name, key, value, rotated, {0, 900}, {0, 1}, 1, rng);
             plane_attention_case(name, key, value, rotated, {40, 1999}, {1, 0}, 64, rng);
             plane_attention_case(name, key, value, rotated, {1200, 1201, 1202, 1203}, {0, 0, 0, 0},

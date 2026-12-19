@@ -100,14 +100,17 @@ F16 caches under either name. The Qwen3.5 Program's attention reads BF16 keys an
 `fp16`. Inkling 2 stores its eight full-attention visits in MXFP8 without `--kv-dtype`
 (`mxfp8`, the format its release trained with, 16.5 KiB a token against F16's 32); its `int8`,
 `rk8v4` and `rk4v4` quantize the same visits' planes unrotated (the K and V come out of their
-convolutions clipped and RMS-normed), 16.5, about 12.75 and 8.75 KiB a token; the sliding visits'
-rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); `--loop-kv last-full` halves those visits' bytes
-in any of them, at a perplexity cost ([shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv)). Mistral 5 Nano also takes `mxfp8` (its E4M3 rows); no other family does. Flint keeps F16
+convolutions clipped and RMS-normed), 16.5, about 12.75 and 8.75 KiB a token, and so do its `fp8`,
+`k8v4`, `nvfp4`, `rk4v4-e8` and `rk2v4-e8`, 16.25, 12.6, 9, 8.75 and 6.75 KiB a token; the sliding
+visits' rings stay F16 ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); `--loop-kv last-full` halves those visits' bytes
+in any of them, at a perplexity cost ([shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv)). Mistral 5 Nano (its E4M3 rows), Flint and Muse Glimmer also take `mxfp8`. Flint keeps F16
 without `--kv-dtype` and quantizes its 14 full-attention blocks under `int8`, `rk8v4` and `rk4v4`,
-14.4, 11.2 and 7.7 KiB a token against F16's 28, `rk4v4` with its keys Hadamard-rotated; the
-sliding blocks' rings stay F16 ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)).
+14.4, 11.2 and 7.7 KiB a token against F16's 28, and under `fp8`, `mxfp8`, `k8v4`, `nvfp4`,
+`rk4v4-e8` and `rk2v4-e8`, 14.2, 14.4, 11.0, 7.9, 7.7 and 5.9 KiB a token, `rk4v4` and the E8 keys
+Hadamard-rotated; the sliding blocks' rings stay F16 ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)).
 Muse Glimmer quantizes its 13 full-attention blocks the same way, 6.7, 5.2 and 3.6 KiB a token
-against F16's 13, and its sliding blocks' rings stay F16 too
+against F16's 13, and also under `fp8`, `mxfp8`, `k8v4`, `nvfp4`, `rk4v4-e8` and `rk2v4-e8`, 6.6,
+6.7, 5.1, 3.7, 3.6 and 2.7 KiB a token; its sliding blocks' rings stay F16 too
 ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)).
 Mistral 5 Nano rounds its keys, values and index keys to E4M3 over a power of two a 128 and stores
 them so under `fp8`, its default: 656 bytes a position and layer against `bf16`'s 1,280, with the

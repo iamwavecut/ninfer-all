@@ -255,9 +255,8 @@ tokenization, the chat template, output parsing and the serving protocols.
 Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `--draft-confidence`,
 rotation scaling (the attention has no rotation), video, pipeline stages, and of
 the context cache the shared paged KV pool; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
-`--kv-dtype` formats, MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, F16 (`bf16` or `fp16`) and the
-[sealed](#sealed-pages) `sk4v4`, `sk4v2` and `sk2v2` are built ([KV cache](#kv-cache)); `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`, `rk2v4-e8` and `bf16p` are not,
-for the reasons [Flint's KV cache](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) lists. DSpark drafts for one request at a
+`--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
+values, and the cache holds F16 ones. DSpark drafts for one request at a
 time; with several requests decoding, each decodes a token a step.
 
 ## Converting
@@ -423,7 +422,11 @@ quantize MXFP8 with; the stored codes and scales equal that rule bit for bit
 keys, values as packed int4 over one scale per 32) and `rk4v4` (4-bit Lloyd-Max keys over the same
 values) store the same visits unrotated: the K and V come out of their convolutions clipped and
 RMS-normed, and rotating the keys as [Flint's](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache) `rk4v4` does raised the mean NLL
-over 67,977 tokens (`rk8v4` 1.784842 against 1.784735, `rk4v4` 1.785690 against 1.785611). Whatever
+over 67,977 tokens (`rk8v4` 1.784842 against 1.784735, `rk4v4` 1.785690 against 1.785611). So do
+`fp8` (E4M3 keys and values over one FP16 scale a row, 16.25 KiB a token), `k8v4` (those E4M3 keys
+over NVFP4 values: E2M1 codes over an E4M3 scale per 16, 12.6 KiB), `nvfp4` (NVFP4 keys and values,
+9 KiB), `rk4v4-e8` (E8-lattice INT4 keys over the int4 values, 8.75 KiB) and `rk2v4-e8` (E8
+root-code keys, 2 bits a value, over the same values, 6.75 KiB), their keys unrotated too. Whatever
 the format, the windowed visits' rings of 1,024 positions, the convolution histories and a DSpark
 drafter's caches stay F16: rounding the rings to MXFP8 as well raised the mean NLL (+0.029% over
 67,977 tokens and +0.091% over 9,718, against +0.024% and +0.015% for the full visits alone) and
@@ -460,8 +463,8 @@ and 4.9 KiB, and a sequence state holds 4 MiB of INT8 rows beside them.
 
 `ninfer-serve --kv-page-budget N` reserves up to N MiB of device memory for the full-attention
 keys, values and scales of all Inkling 2 sequences together. The default, zero, keeps separate
-caches. Use the pool with MXFP8 (the default), `int8`, `rk8v4` or `rk4v4`. F16 requires separate
-caches. The pool uses the same quantization and attention arithmetic as the separate caches.
+caches. Use the pool with a quantized format: MXFP8 (the default), `int8`, `rk8v4`, `rk4v4`, `fp8`,
+`nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`. F16 requires separate caches. The pool uses the same quantization and attention arithmetic as the separate caches.
 
 ```sh
 ninfer-serve Inkling-2-Mini-UD-IQ4_XS.ninfer --max-context 131072 --max-concurrency 8 \

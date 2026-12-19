@@ -167,12 +167,24 @@ with the context, and a sequence can go back over those 64 positions (a banned w
 that departs from the tokens the last one read; see
 [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-words)). The 13
 full-attention layers keep every position, 13 KiB a token in F16 (`bf16`, the default, or `fp16`),
-or a `--kv-dtype` format of the engine's row codings: `int8` (int8 keys and values in groups of
-64), `rk8v4` (int8 keys over int4 values in groups of 32) or `rk4v4` (Lloyd-Max 4-bit keys after a
-Hadamard rotation, over the same values). The full-attention layers have no rotary positions, so
-their keys can be rotated, as Flint's. `sk4v4`, `sk4v2` and `sk2v2` keep
-[sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) beside an F16 edge. `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`,
-`rk2v4-e8`, `bf16p` and `mxfp8` are refused.
+or a `--kv-dtype` format of the engine's row codings, per token:
+
+| `--kv-dtype` | Keys | Values | KiB a token |
+|---|---|---|---:|
+| `int8` | int8, an FP16 scale per 64 | as the keys | 6.7 |
+| `fp8` | E4M3, an FP16 scale a row | as the keys | 6.6 |
+| `mxfp8` | E4M3, a power-of-two scale per 32 | as the keys | 6.7 |
+| `rk8v4` | int8, an FP16 scale per 64 | int4, an FP16 scale per 32 | 5.2 |
+| `k8v4` | E4M3, an FP16 scale a row | NVFP4: E2M1, an E4M3 scale per 16 | 5.1 |
+| `nvfp4` | NVFP4 | NVFP4 | 3.7 |
+| `rk4v4` | Lloyd-Max 4-bit after a Hadamard rotation | int4 | 3.6 |
+| `rk4v4-e8` | the nearest E8-lattice point's 4-bit codes after a rotation | int4 | 3.6 |
+| `rk2v4-e8` | an E8 root code, 2 bits a value, after a rotation | int4 | 2.7 |
+
+The full-attention layers have no rotary positions, so their keys can be rotated, as Flint's.
+`sk4v4`, `sk4v2` and `sk2v2` keep
+[sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) beside an F16 edge. `bf16p` is refused: it packs BF16
+values, and the cache holds F16 ones, which it would not keep.
 
 The formats keep the prompt rate, and sealed pages decode faster. After a 64,000-token document
 without drafts on an RTX 3090:
