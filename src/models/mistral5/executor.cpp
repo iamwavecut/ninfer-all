@@ -141,8 +141,9 @@ struct Core {
     ImageFloors image_floors;
     DeviceBuffer products32; // linear_fp32()'s, on a card without tensor cores for BF16
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
-    // the head's rows. In a span of several chunks the coded matrices of the layer that runs stay
-    // there after its first chunk (`decoded`, their offsets), so each is decoded once a span.
+    // the head's rows; FP16 ones on a card whose wide calls take linear_fp16() (`fp16`). In a span
+    // of several chunks the coded matrices of the layer that runs stay there after its first chunk
+    // (`decoded`, their offsets), so each is decoded and converted once a span.
     DeviceBuffer words;
     std::vector<std::pair<Weight, std::int64_t>> decoded;
     std::int64_t decoded_end = 0;
@@ -920,22 +921,27 @@ struct Core {
         return chunk;
     }
 
-    // The BF16 words of encoded rows first .. first + rows - 1 of `w` for a wide call.
+    // The words of encoded rows first .. first + rows - 1 of `w` for a wide call: BF16, or FP16
+    // where wide calls take linear_fp16() (`fp16`, which leaves --fast-prefill's rounding off).
     const B* words_of(const Matrix& w, int first, int rows, int cols) {
-        auto* base = static_cast<B*>(words.p);
+        auto* base                = static_cast<B*>(words.p);
+        const std::int64_t values = std::int64_t(rows) * cols;
+        const auto decode         = [&](B* to) {
+            kernels::decode(w, first, rows, cols, to, stream);
+            if (fp16) { kernels::to_half(to, values, stream); }
+        };
         if (!keeps_decoded) {
-            kernels::decode(w, first, rows, cols, base, stream);
+            decode(base);
             return base;
         }
         for (const auto& [data, at] : decoded) {
             if (data == w.data) { return base + at; }
         }
-        const std::int64_t values = std::int64_t(rows) * cols;
         if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words.bytes)) {
             decoded.clear();
             decoded_end = 0;
         }
-        kernels::decode(w, first, rows, cols, base + decoded_end, stream);
+        decode(base + decoded_end);
         decoded.emplace_back(w.data, decoded_end);
         decoded_end += values;
         return base + decoded.back().second;
@@ -1004,17 +1010,19 @@ struct Core {
             const int count = std::min(band, rows - first);
             Weight weights  = static_cast<const B*>(w.data) + std::int64_t(first) * cols;
             if (w.encoded()) { weights = words_of(w, first, count, cols); }
-            wide_linear(weights, x,
+            wide_linear(weights, w.encoded(), x,
                         static_cast<std::byte*>(out) + first * (fp32 ? sizeof(float) : sizeof(B)),
                         rows, count, cols, n, fp32);
         }
     }
 
-    // Token t's `rows` products start at value t * stride of `out`.
-    void wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
-                     bool fp32) {
+    // Token t's `rows` products start at value t * stride of `out`. `decoded_words`: w comes from
+    // words_of(), in FP16 where fp16 holds.
+    void wide_linear(Weight w, bool decoded_words, const B* x, void* out, int stride, int rows,
+                     int cols, int n, bool fp32) {
         if (fp16) {
-            kernels::linear_fp16(w, x, out, stride, rows, cols, n, fp32, products32.p, stream);
+            kernels::linear_fp16(w, decoded_words, x, out, stride, rows, cols, n, fp32,
+                                 products32.p, stream);
             return;
         }
         if (!tensor_cores) {
