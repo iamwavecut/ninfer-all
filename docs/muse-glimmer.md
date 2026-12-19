@@ -51,7 +51,9 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   multiplier as stored. A card with FP4 tensor cores (the `120a` build on an RTX 50-series or RTX
   PRO 6000 Blackwell card) gives the MLPs NVFP4 activations scaled by their calibrated input scales
   (W4A4) and the attention and the head BF16 activations (W4A16); every other card runs every
-  matrix W4A16. A token's row of the table is decoded from its codes as it is read. The token table
+  matrix W4A16. A token's row of the table is decoded from its codes as it is read; `--embedding-residency host`
+  keeps the table's 722 MiB in pinned host memory mapped into the GPU, which reads the rows over
+  the bus, and the default keeps it on the device ([measurements](#measurements)). The token table
   and the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
   activation BF16 on any card; `--nvfp4-w4a8-int` runs the blocks' and the vision tower's NVFP4
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
@@ -294,6 +296,15 @@ Without it the V100 decoded the 4,097-token document at 7.9 tok/s (14.8 with the
 and the Quadro reached its first token in 45.4 s, with the same text. A Tesla P40 (`sm_61`, CUDA
 12.9) answers and runs the 4,097-token document with and without drafts; its host held the clocks
 below their defaults, so it has no row.
+
+`--embedding-residency host` leaves the token table's 722 MiB to the KV cache and the drafter: the
+GPU holds 13.9 GiB of weights instead of 14.6 GiB and has 0.7 GiB more free after startup. The text
+is the same, and every rate stays within 0.6% of the device table's. On an RTX 5090 (575 W) the
+4,097-token document prefills at 9,380 against 9,390 tok/s and decodes at 116.0 tok/s with either
+table, the 64,000-token one at 7,530 against 7,570 and 107.1 against 107.2 tok/s, and the default
+drafting decodes at 205.6 against 204.8 tok/s. On an RTX 3090 (350 W): 1,400 against 1,390 and
+54.5 against 54.2 tok/s, 1,280 against 1,290 and 49.0 tok/s with either table, and 84.1 against
+83.8 tok/s.
 
 One-token steps and drafted verifications of up to 8 rows at Muse Glimmer's K (4,096, 6,656 and
 19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, and

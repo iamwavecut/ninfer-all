@@ -101,10 +101,10 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     return options;
 }
 
-// The host token embedding is a load placement of Qwen3.5, of Flash-Next's family and of Mistral 5
-// Nano; the other families bind their own tables on the device, which `auto` selects for them and
-// for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts, whose device cache takes
-// the memory.
+// The host token embedding is a load placement of Qwen3.5, of Flash-Next's family, of Mistral 5
+// Nano and of Muse Glimmer; the other families bind their own tables on the device, which `auto`
+// selects for them and for Flash-Next. Nano's 1.5 GiB table goes beside its host or disk experts,
+// whose device cache takes the memory.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
@@ -112,11 +112,12 @@ EngineOptions with_family_embedding(EngineOptions options) {
     }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     const bool mistral5   = runtime::is_mistral5_artifact(options.artifact_path);
+    const bool muse       = runtime::is_muse_glimmer_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
-        if (flash_next || mistral5) { return options; }
+        if (flash_next || mistral5 || muse) { return options; }
         throw std::invalid_argument(
             "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen3.8-Flash-Next's family and Mistral 5 Nano");
+            "Qwen3.8-Flash-Next's family, Mistral 5 Nano and Muse Glimmer");
     }
     options.embedding_residency =
         mistral5 && options.expert_residency != ExpertResidency::Device ? EmbeddingResidency::Host

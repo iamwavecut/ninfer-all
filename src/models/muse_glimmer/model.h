@@ -76,6 +76,9 @@ struct LoadOptions {
     // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
     // release's model from an artifact that carries one (the real-artifact tests compare both).
     bool ablation = true;
+    // Keeps the NVFP4 token table in pinned host memory mapped into the device, which the gathers
+    // read in place over the bus (--embedding-residency host), instead of in device memory.
+    bool host_embedding = false;
 };
 
 class Model {

@@ -109,8 +109,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     }
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    mg::LoadOptions load{
-        .artifact = options.artifact_path, .vision = options.enable_vision, .dflash2 = dflash2};
+    mg::LoadOptions load{.artifact       = options.artifact_path,
+                         .vision         = options.enable_vision,
+                         .dflash2        = dflash2,
+                         .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
     materialize.complete();
@@ -210,12 +212,13 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     const auto memory            = instance->executor->memory();
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "Muse Glimmer: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB, "
-                       "workspace %.0f MiB%s",
+                       "workspace %.0f MiB%s%s",
                        executor.sequences, executor.prefill_chunk,
                        kv.quantized() || kv.sealed() ? models::kv_storage_name(options.kv_cache)
                                                      : "F16",
                        double(memory.kv_bytes) / 1048576.0,
                        double(memory.workspace_bytes) / 1048576.0,
+                       load.host_embedding ? ", token table in mapped host memory" : "",
                        model->ablation() ? ", the artifact's ablation applied" : "");
     if (memory.vision_encode_bytes != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
