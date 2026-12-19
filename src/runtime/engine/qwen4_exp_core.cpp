@@ -495,11 +495,12 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         options.vision_residency =
             load.vision_overlay ? VisionResidency::Overlay : VisionResidency::Resident;
     }
-    // The shared slots run without CUDA Graphs and copy each call's misses through the stream
-    // pool: they decode faster only where the automatic cache holds under half of the routed
-    // experts, and per-layer staging is faster where it holds more (docs/flash-experts.md). The
-    // cache's room is what the device has left beside the other weights, the requests' context and
-    // the step's buffers.
+    // The shared slots copy each call's misses through the stream pool and replay the decode
+    // graphs as disk experts do. They read prompts more slowly than per-layer staging at every
+    // cache size; after answers of a few hundred tokens staging finishes first where the automatic
+    // cache holds half of the routed experts or more (docs/flash-experts.md). The cache's room is
+    // what the device has left beside the other weights, the requests' context and the step's
+    // buffers.
     if (stream_candidate) {
         std::uint64_t free = 0;
         {

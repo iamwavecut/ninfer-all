@@ -228,6 +228,22 @@ Every answer was the same. A short prompt right after a long one reads the exper
 displaced again, so with evicted pages it took 2 s longer, where the long prompt before it took 42
 to 61 s less.
 
+On one GPU with GGUF experts, excluding latent experts, prompt chunks can share a call to a
+layer's experts. A span with a call of at least 256 tokens can prefetch the next layer into
+slots outside the current call. The extra workspace returns to the expert cache between spans.
+
+On an RTX 4090, Qwen4-35B-A3B UD-IQ4_XS with its IQ4_NL table, disk experts, a 70,000-token
+context, one request and no drafts, these were the prompt and decode rates in tok/s for 256
+generated tokens. Each pair compares the graph build with separate chunks to the same build
+with grouping and prefetch. A second process held the indicated device memory. The 63,180-token
+request reused 3,584 prompt tokens. One run per case, same output text.
+
+| Memory held | 4,150 prompt | Decode | 63,180 prompt | Decode |
+|---|---:|---:|---:|---:|
+| 14,500 MiB | 2,789 → 4,004 | 92.8 → 86.9 | 5,754 → 9,184 | 74.1 → 76.5 |
+| 9,600 MiB | 2,840 → 4,679 | 179.6 → 147.7 | 6,128 → 8,577 | 146.5 → 151.4 |
+| 0 MiB | 2,960 → 4,348 | 220.7 → 224.1 | 7,234 → 9,076 | 208.9 → 211.1 |
+
 A request that is cancelled during a span ends with it.
 
 ## Host experts that do not all fit
@@ -256,24 +272,28 @@ of the routed experts: the room is what the device has left beside the other wei
 requests' context and 2,608 MiB for the step's buffers. The pinned projections still copy from RAM.
 This path requires one GPU, concurrency one, automatic cache size and no forced graph,
 explicit routing profile or recording, mapped misses, tail skip, route bias or prefill buffer
-count. Look for `shared stream slots` at startup. It avoids per-layer staging and CUDA Graphs. To keep
+count. Look for `shared stream slots` at startup. It avoids per-layer staging; its decode steps,
+verifications and draft chains replay CUDA graphs as disk experts' do
+([execution](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution)). To keep
 per-layer staging for this case, set `--expert-prefill-buffers 2`. A numeric cache limit also keeps
 per-layer staging. On an RTX 4090 with 5,824 MiB of the 17,168 MiB of experts pinned and MTP drafts,
-256 tokens after a 4,150- and a 64,057-token prompt (prompt / decode tok/s, one run each; another
-process held device memory to shrink the cache; the cache column is staging's):
+256 tokens after a 4,150- and a 63,180-token prompt (prompt / decode tok/s, one run each; another
+process held device memory to shrink the cache; the cache column is staging's; at the first two
+sizes a lab build forced the shared slots, which the engine does not choose there):
 
 | Expert cache | Shared slots, 4k | Staging, 4k | Shared slots, 64k | Staging, 64k |
 |---|---|---|---|---|
-| 17,204 MiB, every expert | 3,100 / 291.4 | 4,929 / 373.4 | 5,619 / 190.4 | 9,658 / 262.5 |
-| 15,724 MiB | 3,589 / 289.7 | 4,971 / 324.3 | 6,935 / 176.1 | 10,220 / 244.8 |
-| 12,734 MiB | 3,561 / 282.3 | 5,095 / 265.2 | 6,923 / 165.3 | 10,326 / 208.4 |
-| 10,718 MiB | 3,533 / 269.9 | 5,107 / 236.2 | 6,808 / 158.1 | 10,123 / 189.7 |
-| 9,137 MiB | 3,507 / 247.8 | 5,118 / 211.0 | 6,639 / 145.9 | 10,062 / 160.9 |
-| 6,333 MiB | 3,327 / 190.1 | 4,789 / 157.9 | 6,712 / 118.1 | 9,845 / 103.2 |
+| 17,204 MiB, every expert | 3,544 / 326.6 | 5,032 / 371.4 | 7,140 / 244.3 | 10,013 / 254.9 |
+| 12,734 MiB | 3,534 / 314.5 | 5,038 / 268.8 | 6,568 / 219.1 | 10,128 / 229.3 |
+| 9,137 MiB | 3,517 / 270.9 | 5,020 / 213.7 | 6,485 / 185.9 | 10,150 / 179.1 |
+| 6,333 MiB | 3,432 / 201.1 | 4,707 / 158.1 | 6,298 / 140.7 | 9,921 / 120.1 |
+| 4,304 MiB | 3,296 / 141.7 | 4,603 / 112.8 | 6,254 / 99.3 | 8,379 / 78.4 |
 
-The shared slots read prompts 30 to 42% more slowly at every size. They decode faster after the
-short prompt until the cache holds about three quarters of the experts, and after the long one
-only where it holds less than half.
+The shared slots read prompts 25 to 37% more slowly at every size. They decode faster after the
+short prompt where the cache holds three quarters of the experts or less, and after the long one
+where it holds about half or less. The same 4,150-token prompt sent again, read from the context
+cache, decoded 303.8 tok/s from the shared slots against 325.2 from staging with 9,137 MiB, and
+146.5 against 140.9 with 4,304 MiB.
 
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
 the prompt buffers work as above. One of them is copied from the locked block, or read from the
