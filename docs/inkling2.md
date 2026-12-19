@@ -242,8 +242,10 @@ tokenization, the chat template, output parsing and the serving protocols.
   patch merging and a two-layer projector, up to 4,096 positions an image (fewer with
   `--vision-max-merged`). Its matrices are BF16 or, from a Q8_0 mmproj, the GGUF's blocks, which
   the tower decodes to BF16 rows before each product; cuBLAS multiplies BF16 inputs into FP32
-  results either way. They stay on the GPU or, with host or disk experts (`--vision-residency
-  overlay`), in pinned host memory through two device slots.
+  results either way. The attention runs in the dense flash kernel without a score matrix: on an
+  RTX 3090 a 1,280x960 image took 0.13 s, against 0.26 s with cuBLAS products around a separate
+  softmax. The matrices stay on the GPU or, with host or disk experts
+  (`--vision-residency overlay`), in pinned host memory through two device slots.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
   artifact's files, with a device cache and a CPU share of decode misses
   ([below](#expert-residency)). Several GPUs divide the routed experts on the devices (`--devices
