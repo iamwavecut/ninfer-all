@@ -249,6 +249,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     if (text.dense() && (options.expert_cache_bytes ||
                          options.hybrid_experts.dma_share ||
                          options.hybrid_experts.host_bytes ||
+                         options.hybrid_experts.locked_bytes ||
                          options.hybrid_experts.cpu_threads != 0 ||
                          options.hybrid_experts.mapped_misses ||
                          options.hybrid_experts.tail_skip_rank != 0 ||
@@ -444,6 +445,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         experts.routing_profile.empty() && experts.record_profile.empty() &&
         options.cuda_graph_mode != CudaGraphMode::On;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.expert_locked_bytes = options.hybrid_experts.locked_bytes;
     load.expert_pinning    = {options.hybrid_experts.routing_profile, options.expert_cache_bytes};
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;

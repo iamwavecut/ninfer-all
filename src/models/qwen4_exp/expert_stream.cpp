@@ -9,6 +9,7 @@
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/read_pool.h"
+#include "core/stream_copy.h"
 #include "core/weight.h"
 
 #include <algorithm>
@@ -150,6 +151,7 @@ struct Read {
     std::uint64_t offset   = 0;
     std::byte* destination = nullptr;
     std::size_t bytes      = 0;
+    const std::byte* source = nullptr; // ExpertLocation::locked: copied from there, not read
 };
 
 struct Slot {
@@ -347,8 +349,17 @@ struct ExpertStream::Impl {
                            first > own_bytes ? first - own_bytes : 0, shared_slot,
                            widest_shared_call));
         }
-        // Every serving rank reads directly, or none does.
-        if (disk.direct != ExpertDirect::Off && !on_rank.empty()) {
+        // Every serving rank reads directly, or none does; experts in the locked block pass through
+        // host staging, so with any there none does.
+        bool locked = false;
+        for (const Layer& layer : layers) {
+            for (const auto& projection : layer.spec.experts) {
+                for (const ExpertLocation& location : projection) {
+                    locked = locked || location.locked != nullptr;
+                }
+            }
+        }
+        if (disk.direct != ExpertDirect::Off && !on_rank.empty() && !locked) {
             std::vector<std::filesystem::path> all = paths;
             const auto mirror                      = expert_mirror_files(paths, disk.mirror);
             all.insert(all.end(), mirror.begin(), mirror.end());
@@ -657,7 +668,11 @@ struct ExpertStream::Impl {
             } else {
                 reads.run(batch_reads.size(), [&](std::size_t i) {
                     const Read& read = batch_reads[i];
-                    read.file->read(read.offset, read.destination, read.bytes);
+                    if (read.source != nullptr) {
+                        stream_copy(read.destination, read.source, read.bytes);
+                    } else {
+                        read.file->read(read.offset, read.destination, read.bytes);
+                    }
                 });
             }
         } catch (const FileReadError&) {
@@ -891,8 +906,23 @@ struct ExpertStream::Impl {
                         static_cast<std::size_t>(location.bytes + location.scale_bytes);
                     std::byte* buffer = stage(region, layer.spec.rank, stream);
                     std::uint64_t at   = 0;
+                    if (location.locked != nullptr) {
+                        // The locked block holds the codes, and a row-scaled FP8 expert's scales.
+                        if (location.scale_bytes != 0 && !location.locked_scales) {
+                            throw std::invalid_argument("expert stream: missing locked FP8 scales");
+                        }
+                        batch_reads.push_back({nullptr, 0, buffer,
+                                               static_cast<std::size_t>(location.bytes),
+                                               location.locked});
+                        if (location.scale_bytes != 0) {
+                            batch_reads.push_back(
+                                {nullptr, 0, buffer + location.bytes,
+                                 static_cast<std::size_t>(location.scale_bytes),
+                                 location.locked_scales});
+                        }
+                    }
                     for (const auto& run : location.runs) {
-                        if (run.bytes == 0) { continue; }
+                        if (run.bytes == 0 || location.locked != nullptr) { continue; }
                         const auto& copies =
                             mirror_files.empty() || expert_mirror_copy(run.offset) == 0
                                 ? files
@@ -905,7 +935,7 @@ struct ExpertStream::Impl {
                     // out of it carries both into the slot.
                     std::uint64_t scale_at = location.bytes;
                     for (const auto& run : location.scale_runs) {
-                        if (run.bytes == 0) { continue; }
+                        if (run.bytes == 0 || location.locked != nullptr) { continue; }
                         const auto& copies =
                             mirror_files.empty() || expert_mirror_copy(run.offset) == 0
                                 ? files

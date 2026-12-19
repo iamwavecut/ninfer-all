@@ -947,7 +947,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             artifact::MaterializeOptions{
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
-                .files_after_bytes = options.hybrid_experts.host_bytes});
+                .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.

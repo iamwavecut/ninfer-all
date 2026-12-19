@@ -249,6 +249,54 @@ void pinned_or_files(DeviceContext& device) {
             "a piece past its object's end was accepted");
     }
     {
+        // The pieces the pinned block leaves go to the locked block, in the same order, while they
+        // fit MaterializeOptions::locked_after_bytes and the available memory: ordinary host
+        // memory that holds their stored bytes. Without pieces it holds whole objects.
+        Reader reader(fixture.entry);
+        Binder binder(reader);
+        (void)binder.parameter("row", {1, 130}, Residency::PinnedOrFiles);
+        const auto divisors = reader.find("divisors");
+        const auto q5       = reader.find("q5");
+        binder.require_pinned(divisors, true);
+        auto plan          = std::move(binder).finish();
+        const auto stored  = [&](ObjectHandle object, std::size_t begin) {
+            return fixture.payload.begin() +
+                   std::ptrdiff_t(reader.directory().tensor(object).offset + begin);
+        };
+        plan.pinned_pieces = {{q5, 128, 256}, {divisors, 0, 8}, {q5, 384, 144}, {q5, 0, 128}};
+        // A piece costs its bytes and an alignment's 64 of the budget.
+        auto one = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                               {.files_after_bytes = 300, .locked_after_bytes = 144 + 64});
+        const auto* tail = one.locked_bytes(q5, 384, 144);
+        require(tail && !one.locked_bytes(q5, 0, 128) && !one.locked_bytes(q5, 128, 256) &&
+                    one.pinned_bytes(q5, 128, 256) && !one.pinned_bytes(q5, 384, 144),
+                "the locked block did not take the next piece the pinned block left");
+        require(std::equal(tail, tail + 144, stored(q5, 384)) && !page_locked(tail) &&
+                    one.locked_bytes(q5, 400, 128) == tail + 16 && !one.locked_bytes(q5, 400, 129),
+                "a locked piece does not hold its stored bytes in ordinary memory");
+        require(one.stats().locked_bytes == 144 && one.stats().files_bytes == 528 + 8 - 264,
+                "the locked bytes are not counted among those the pinned block left");
+        auto both = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300});
+        const auto* head = both.locked_bytes(q5, 0, 128);
+        require(head && std::equal(head, head + 128, stored(q5, 0)) &&
+                    both.locked_bytes(q5, 384, 144) && both.stats().locked_bytes == 272,
+                "the available memory did not hold every piece the pinned block left");
+        auto none = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300, .locked_after_bytes = 0});
+        require(!none.locked_bytes(q5, 0, 128) && !none.locked_bytes(q5, 384, 144) &&
+                    none.stats().locked_bytes == 0,
+                "a zero locked budget held pieces");
+        plan.pinned_pieces.clear();
+        auto whole = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                 {.files_after_bytes = 0});
+        const auto* object = whole.locked_bytes(q5, 0, 528);
+        require(object && std::equal(object, object + 528, stored(q5, 0)) &&
+                    whole.locked_bytes(divisors, 0, 8) && !whole.pinned(q5) &&
+                    whole.stats().locked_bytes == 536 && whole.stats().files_bytes == 536,
+                "the locked block did not hold the whole objects the pinned block left");
+    }
+    {
         constexpr std::size_t kPart = 64 << 10;
         HostPages pages(3 * kPart);
         for (std::size_t i = 0; i < pages.size(); i += 4096) { pages.data()[i] = std::byte(i >> 12); }

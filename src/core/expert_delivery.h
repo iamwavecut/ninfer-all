@@ -23,6 +23,9 @@ struct RankContext;
 struct ExpertExtent {
     std::size_t file = 0;
     std::uint64_t offset = 0, bytes = 0;
+    // The extent's bytes in ordinary host memory (MaterializedArtifact::locked_bytes): staged copies
+    // and the CPU take them from there instead of reading the file. Null: read from the file.
+    const std::byte* memory = nullptr;
 };
 struct ExpertBlob {
     const void* pinned = nullptr;

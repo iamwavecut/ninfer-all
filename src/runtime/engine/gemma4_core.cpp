@@ -212,6 +212,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                      .vision    = vision,
                                      .experts   = options.expert_residency,
                                      .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                     .expert_locked_bytes = options.hybrid_experts.locked_bytes,
                                      .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes}};
     if (dspine) { load.dspine = speculative.draft_model; }
     if (dflash) { load.dflash = spec; }

@@ -230,6 +230,14 @@ end the block. The block registers in parts of about 1 GiB, and a part the host 
 gives up to 4 GiB of the parts before it back for what startup pins later. The startup line names
 the pinned and the unpinned amount and what ended the block.
 
+The experts the pinned block leaves go, in the same order, to a second block of ordinary host
+memory while the available memory past the pinned block, less 4 GiB, holds them
+(`--expert-locked-mib N` caps it, `0` leaves them all in the files). The engine locks it (`mlock`,
+`VirtualLock`) where the host allows, so it is not paged out; WDDM does not charge it. A miss on
+such an expert is copied from that memory into the staging buffers instead of read from the files,
+and the CPU share computes it in place. The startup line names the locked amount, or memory the host
+would not lock.
+
 For Qwen4-35B-A3B GGUF with only some experts pinned, an explicit `--expert-dma-share 1`
 can use the same shared slots as disk residency. The pinned projections still copy from RAM.
 This path requires one GPU, concurrency one, automatic cache size and no forced graph,
@@ -239,22 +247,25 @@ This can speed up decode and slow down long prompts. To keep per-layer staging f
 set `--expert-prefill-buffers 2`. A numeric cache limit also keeps per-layer staging.
 
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
-the prompt buffers work as above. One of them is read from the artifact's files, through the OS
-page cache, when a call needs it and no cache slot holds it. The expert profile
+the prompt buffers work as above. One of them is copied from the locked block, or read from the
+artifact's files through the OS page cache past it, when a call needs it and no cache slot holds it. The expert profile
 (`--expert-profile`, embedded v4 counts or the built-in counts) keeps such reads rare: the block takes first the most
 routed experts past those the device cache will hold, since a miss falls on them, then the cached
 ones, and the rarest stay in the files. Without a profile the block holds the first experts in the
 artifact's order. The results equal a run with every expert pinned and a disk run. Qwen3.8-Flash-Next
-UD-IQ3_XXS with its IQ4_NL table on an RTX 3090 (350 W, PCIe 4.0 x16, 24 GB, automatic cache, MTP
-with three drafts, one run each, equal tokens):
+UD-IQ3_XXS with its IQ4_NL table on an RTX 3090 (350 W, PCIe 4.0 x16, 24 GB, EPYC 7B12, automatic
+cache, DFlash2 with four drafts, equal tokens), prompt then decode speed; the two partial rows are
+the medians of three runs, the others one run:
 
-| Experts | 14,839-token prompt, then 256 tokens | 3,208-token prompt, then 384 tokens |
+| Experts | 4,139-token prompt, then 256 tokens | 64,046-token prompt, then 256 tokens |
 |---|---|---|
-| all pinned, 47,963 MiB | 2,837 tok/s, 90.4 tok/s | 1,606 tok/s, 91.1 tok/s |
-| 27,000 MiB pinned, the rest in the files | 2,815 tok/s, 60.2 tok/s | 1,284 tok/s, 62.9 tok/s |
-| `--expert-residency disk` | 1,444 tok/s, 32.2 tok/s | 713 tok/s, 35.4 tok/s |
+| all pinned, 47,963 MiB | 2,134 tok/s, 79.7 tok/s | 2,824 tok/s, 76.3 tok/s |
+| 27,000 MiB pinned, the rest in host memory | 1,676 tok/s, 69.7 tok/s | 2,815 tok/s, 73.6 tok/s |
+| 27,000 MiB pinned, the rest in the files (`--expert-locked-mib 0`) | 1,647 tok/s, 61.6 tok/s | 2,789 tok/s, 59.0 tok/s |
+| `--expert-residency disk` | 642 tok/s, 34.1 tok/s | 1,806 tok/s, 30.4 tok/s |
 
-The host held the files in its page cache; a file read from the drive takes longer.
+The host's container did not allow the lock, so the block stayed ordinary memory; the host held the
+files in its page cache, and a file read from the drive takes longer.
 
 `--expert-misses mapped` and `--expert-cache-mib 0` are refused, as the GPU cannot read an expert
 in a file. Native (non-GGUF) host banks register per layer and are not divided this way.

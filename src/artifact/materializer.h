@@ -108,6 +108,11 @@ struct MaterializationPlan {
 // platform reports what that segment can still lock (pinnable_host_memory_bytes).
 inline constexpr std::uint64_t kPinnedHeadroomBytes = 4ULL << 30;
 
+// Kept free of the host's available memory by the locked block of host experts the pinned block
+// does not hold (MaterializeOptions::locked_after_bytes), for what startup and requests allocate
+// after the weights.
+inline constexpr std::uint64_t kLockedHeadroomBytes = 4ULL << 30;
+
 // What ended the pinned block of Residency::PinnedOrFiles objects.
 enum class PinnedBlockEnd : std::uint8_t {
     Complete,  // it holds every such object, or there is none
@@ -136,6 +141,10 @@ struct MaterializationStats {
     // Residency::PinnedOrFiles objects the pinned block does not hold, which stay in the files.
     std::uint64_t files_bytes           = 0;
     std::size_t files_object_count      = 0;
+    // Of files_bytes, those the locked block holds in host memory, and whether the host refused to
+    // lock its pages, which it may then page out.
+    std::uint64_t locked_bytes          = 0;
+    bool locked_pageable                = false;
     PinnedBlockEnd pinned_block_end     = PinnedBlockEnd::Complete;
     std::uint64_t pinned_block_limit_bytes = 0; // the memory figure that ended it, if any
     std::size_t mapped_object_count     = 0;
@@ -155,6 +164,13 @@ struct MaterializeOptions {
     // segment can still lock: the host's available memory and its first refusal still end the
     // block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes.
     std::optional<std::uint64_t> files_after_bytes;
+    // Of the Residency::PinnedOrFiles objects (or MaterializationPlan::pinned_pieces) the pinned
+    // block leaves, the next ones in the same order are read into a block of ordinary pages, locked
+    // in physical memory where the host allows (MaterializedArtifact::locked_bytes), while they fit
+    // this many bytes (--expert-locked-mib) and the host's available memory beyond the pinned block
+    // less kLockedHeadroomBytes; readers copy them from there instead of the artifact's files.
+    // Unset: within that memory alone. 0: none.
+    std::optional<std::uint64_t> locked_after_bytes;
     // Appended to the refusal when a device's weights need more than its free memory: what the
     // caller's options could keep off that device (its routed experts, for example).
     std::string device_shortage_hint;
@@ -182,6 +198,11 @@ public:
     [[nodiscard]] const std::byte* pinned_bytes(ObjectHandle handle, std::uint64_t begin,
                                                 std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::span<const std::byte> pinned_block() const noexcept;
+    // Where the locked block holds `bytes` of the object's stored bytes from `begin` on: ordinary
+    // host memory, which the CPU reads in place and copies to pinned memory for a device; null when
+    // it does not hold them.
+    [[nodiscard]] const std::byte* locked_bytes(ObjectHandle handle, std::uint64_t begin,
+                                                std::uint64_t bytes) const noexcept;
     // Device address for a subrange within a single registration of the pinned host block.
     // nullptr means the input is not in that block; crossing registration boundaries is rejected.
     [[nodiscard]] const void* pinned_device_alias(const void* data, std::size_t bytes) const;
@@ -254,6 +275,12 @@ private:
         const std::byte* data = nullptr;
     };
     std::vector<HeldPiece> held_pieces_; // by object, then by begin
+    std::unique_ptr<HostPages> locked_;
+    std::vector<HeldPiece> locked_pieces_; // by object, then by begin
+    // The piece of `pieces` (by object, then by begin) that holds the range; null without one.
+    [[nodiscard]] static const std::byte* held_at(const std::vector<HeldPiece>& pieces,
+                                                  ObjectHandle handle, std::uint64_t begin,
+                                                  std::uint64_t bytes) noexcept;
     // Never released by a model suspend: a captured graph keeps reading it at the same address.
     std::unique_ptr<HostPages> mapped_;
     std::vector<ObjectStorage> objects_;

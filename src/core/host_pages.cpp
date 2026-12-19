@@ -22,6 +22,7 @@
 #    include <windows.h>
 #else
 #    include <sys/mman.h>
+#    include <sys/resource.h>
 #    include <unistd.h>
 #endif
 
@@ -201,6 +202,31 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
     }
     bytes_ = pinned;
     return pinned;
+}
+
+bool HostPages::lock() noexcept {
+    if (data_ == nullptr || bytes_ == 0) { return false; }
+#ifdef _WIN32
+    // VirtualLock holds at most the working set's minimum, less a few pages.
+    const HANDLE process = GetCurrentProcess();
+    SIZE_T minimum = 0, maximum = 0;
+    if (!GetProcessWorkingSetSize(process, &minimum, &maximum)) { return false; }
+    constexpr SIZE_T kSlack = SIZE_T{64} << 20;
+    if (!SetProcessWorkingSetSize(process, minimum + bytes_ + kSlack, maximum + bytes_ + kSlack)) {
+        return false;
+    }
+    if (VirtualLock(data_, bytes_)) { return true; }
+    (void)SetProcessWorkingSetSize(process, minimum, maximum);
+    return false;
+#else
+    rlimit limit{};
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        (void)setrlimit(RLIMIT_MEMLOCK, &limit);
+    }
+    return mlock(data_, bytes_) == 0;
+#endif
 }
 
 const HostPages::RegistrationRange& HostPages::range_at(std::size_t offset) const {

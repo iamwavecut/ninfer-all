@@ -535,6 +535,12 @@ struct HybridExpertOptions {
     // half of Windows' memory) less 4 GiB. A value replaces that segment estimate; the available
     // memory and the first part the host refuses still end the block.
     std::optional<std::uint64_t> host_bytes;
+    // Host experts the pinned block does not hold: at most this many bytes of them, the next in
+    // the same order, are read at startup into ordinary host memory, locked where the host allows,
+    // where the CPU computes them in place and copies to the GPU start; the rest are read from the
+    // artifact's files. Unset (default): as many as the host's available memory past the pinned
+    // block less 4 GiB holds. 0: none.
+    std::optional<std::uint64_t> locked_bytes;
 };
 
 // The n-gram table of Qwen3.8-Flash-Next's per-layer embedding or DeepSeek-V4.1-Flash's Engram: the

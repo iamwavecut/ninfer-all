@@ -293,7 +293,7 @@ struct ExpertMisses::Impl {
     std::vector<FileCopy> file_copies;
     // The layer's experts the request put into cache slots whose bytes are still to be read.
     std::vector<std::int32_t> file_admissions;
-    // Whether a layer has both pinned experts and experts in the files.
+    // Whether some disk expert lies in host memory, in the pinned or the locked block.
     bool partly_pinned = false;
 
     // CPU work of one request.
@@ -364,7 +364,8 @@ struct ExpertMisses::Impl {
                     throw std::invalid_argument("expert misses: host and device alias counts differ");
                 }
                 for (const auto& location : p.located) {
-                    partly_pinned       = partly_pinned || location.pinned != nullptr;
+                    partly_pinned       = partly_pinned || location.pinned != nullptr ||
+                                    location.locked != nullptr;
                     std::uint64_t cover = 0;
                     for (const auto& run : location.runs) {
                         cover += direct_cover(run.offset, run.bytes);
@@ -670,6 +671,14 @@ struct ExpertMisses::Impl {
                                      bool kernel) {
         if (projection.located.empty()) { return host_expert_source(projection, expert, kernel); }
         return kernel ? held_device(projection, expert) : held(projection, expert);
+    }
+
+    // The bytes of one projection of `expert` that the CPU reads in place: pinned, or in the locked
+    // block (ExpertLocation::locked); null for an expert only the files hold.
+    static const void* cpu_source(const MissLayer::Projection& projection, std::int32_t expert) {
+        if (const void* pinned = pinned_source(projection, expert, false)) { return pinned; }
+        return projection.located.empty() ? nullptr
+                                          : projection.located[std::size_t(expert)].locked;
     }
 
     // Queues `bytes` from `source` (or zeros without one) to `target` on the rank's copy stream: a
@@ -1113,9 +1122,10 @@ struct ExpertMisses::Impl {
             if (const void* pinned = pinned_source(p, e, kernel)) {
                 queue_copy(rank, kernel, at, pinned, std::uint64_t(p.expert_bytes),
                            cudaMemcpyHostToDevice);
-            } else if (!rank.window || !fetch_direct(rank, kernel, p, e, at)) {
+            } else if (!rank.window || cpu_source(p, e) != nullptr ||
+                       !fetch_direct(rank, kernel, p, e, at)) {
                 // A request that filled the window reads the rest of its experts into the file
-                // staging.
+                // staging, and one the locked block holds is copied there.
                 file_copies.push_back({at, fetch(p, e, file_staging, file_used),
                                        std::uint64_t(p.expert_bytes)});
             }
@@ -1297,7 +1307,7 @@ struct ExpertMisses::Impl {
                 cpu_work_done += ExpertSplit::cpu_work(expert_megabytes(layer), int(job.pairs.size()));
                 for (int k = 0; k < 3; ++k) {
                     const auto& proj = layer.projections[std::size_t(k)];
-                    const void* bytes = pinned_source(proj, job.expert, false);
+                    const void* bytes = cpu_source(proj, job.expert);
                     if (bytes == nullptr) {
                         bytes = fetch(proj, job.expert, file_staging, file_used);
                     }
@@ -1550,7 +1560,7 @@ struct ExpertMisses::Impl {
                 return entry.first > ops::kGgufMoeVectorPairs ||
                        std::any_of(layer.projections.begin(), layer.projections.end(),
                                    [&](const auto& p) {
-                                       return pinned_source(p, entry.second, false) == nullptr;
+                                       return cpu_source(p, entry.second) == nullptr;
                                    });
             };
             const std::size_t large = std::size_t(
@@ -1677,7 +1687,7 @@ struct ExpertMisses::Impl {
                 work += ExpertSplit::cpu_work(expert_megabytes(layer), int(job.pairs.size()));
                 for (int k = 0; k < 3; ++k) {
                     job.bytes[std::size_t(k)] = static_cast<const std::uint8_t*>(
-                        pinned_source(layer.projections[std::size_t(k)], job.expert, false));
+                        cpu_source(layer.projections[std::size_t(k)], job.expert));
                 }
             }
             const double microseconds = compute(layer, rank, tokens, issue, false);

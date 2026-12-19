@@ -8,6 +8,7 @@
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/pinned_block.h"
 #include "runtime/engine/weight_values.h"
 
 #include <algorithm>
@@ -165,8 +166,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         }
     }
     auto model = load(reader, options.artifact_path, options.expert_residency, hybrid.host_bytes,
-                      mtp, draft_head, options.enable_vision, stream_vision, host_embedding, device,
-                      &options.startup_observer, split, counts);
+                      hybrid.locked_bytes, mtp, draft_head, options.enable_vision, stream_vision,
+                      host_embedding, device, &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
     const auto free_bytes = [] {
@@ -258,6 +259,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "
+                           "artifact's files%s",
+                           double(stored.pinned_bytes) / 1048576,
+                           double(stored.files_bytes) / 1048576,
+                           pinned_block_end_note(stored).c_str());
+    }
     if (memory.vision_window_bytes) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5: image encoder blocks in pinned memory (%.0f MiB), "

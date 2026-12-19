@@ -182,6 +182,9 @@ EngineOptions with_expert_options(EngineOptions options) {
     if (hybrid.host_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-host-mib requires --expert-residency host");
     }
+    if (hybrid.locked_bytes && options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("--expert-locked-mib requires --expert-residency host");
+    }
     return options;
 }
 
