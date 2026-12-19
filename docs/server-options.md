@@ -1239,7 +1239,7 @@ Apply a loaded graft to requests that state none; `"graft": ""` opts out.
 
 `--lora FNAME[,FNAME...]` · **Default** none
 
-Load llama.cpp [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove a residual direction, at scale 1; repeatable, at most 8.
+Load llama.cpp [LoRA adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors) that remove residual directions, at scale 1; repeatable, at most 8.
 
 #### `--lora-scaled`
 

@@ -74,7 +74,8 @@ the catalog in place of the default hybrid prefix cache.
 
 Qwen3.5-core models read two kinds of llama.cpp residual edits: control vectors, which every request
 runs with, and LoRA adapters that remove one direction from the residual, which each request scales.
-The other families refuse both at startup.
+Mistral 5 reads LoRA adapters that remove up to four directions at each site
+([below](#lora-adapters-on-mistral-5)). The other families refuse both at startup.
 
 ```bash
 ninfer-serve model.ninfer --lora-scaled abliterate.gguf:0 \
@@ -100,6 +101,7 @@ differently from llama.cpp. Startup refuses a rank above one, a `lora_b` that di
 any other projection (`attn_q`, the MoE experts and so on) and activated LoRA, naming the tensor.
 At most 8 adapters load, and their edits add up. A PEFT adapter of any rank merges into an artifact
 at [conversion](https://iamwavecut.github.io/ninfer-all/docs/custom-conversion.html#merge-a-lora-adapter).
+Qwen3.5-core models run only this rank-one form.
 
 A request scales the adapters with llama.cpp's `lora` field on every API:
 `"lora": [{"id": 0, "scale": 1.5}]`. `id` is the adapter's position in the `--lora` and
@@ -117,9 +119,33 @@ first 64-token block for a request with a nonzero scale, so such a request reuse
 Direct grafts (`softprompt_kv`, `direct_kv`) do not load beside adapters or control vectors, because
 their stored state comes from the unedited model; `prefill_kv` grafts do. MTP and DFlash drafters
 run unedited: the output stays the steered model's, because the target verifies every draft, but
-the acceptance rate can fall.
+the acceptance rate can fall. Mistral 5's MTP block runs unedited as well.
 
 Each adapter site is one more kernel per step. On an RTX 3090 with Ternary Bonsai 2 27B, a request
 with AtomicChat's abliteration adapter at scale 1 decodes at 83.9 tok/s against the plain model's
 90.9 (−7.8%) and prefills 1.4% slower; adapters loaded at scale 0 cost 1.8% of decode, and a
 control vector on one layer 0.1%.
+
+### LoRA adapters on Mistral 5
+
+A Mistral 5 adapter (`general.architecture` `nemochonk`) may remove up to four orthogonal directions
+at each site, and each site its own. A site is a decoder layer's (llama.cpp's `blk.N`: a mixer and
+the FFN after it) `attn_output`, `ffn_down` (a dense FFN) or `ffn_down_shexp` (a MoE block's
+shared expert). The rows b_e of a site's `lora_b` must be orthogonal; the site's write o becomes
+o - s * sum_e f_e b̂_e (b̂_e^T o), with s the request's scale, b̂_e the unit row and
+f_e = alpha / rank * |b_e|^2 (|b_e|^2 without `adapter.lora.alpha`). That is what llama.cpp computes
+when the adapter's `lora_a` is -B^T W. As above, NInfer does not read `lora_a`. Startup refuses the
+routed experts' sites (`ffn_down_exps`, `ffn_up_exps`, `ffn_latent_*`), `token_embd`, a rank
+above four, rows that are not orthogonal and a site the layer lacks, naming the tensor. An edit
+W' = W - B diag(s) B^T W of each writer, with B orthonormal, is such an adapter with
+`lora_b = -B diag(sqrt(s))`, `lora_a = diag(sqrt(s)) B^T W` and alpha equal to the rank.
+
+The removal runs in the residual write of each edited site, in FP32, on the dense or shared-expert
+output before the routed experts' sum joins it, for each token by its own request's scales:
+requests with different scales decode in one batch. A sequence's state and each stored image keep
+the cache identity of the scales they were computed with, in host memory, the disk tier, the
+prefix cache file and session files, and a request resumes only from a state of its own identity.
+A request whose scales are all 0 computes what the model without adapters computes, bit for bit,
+and shares its cache. On an RTX 3090 and an RTX 3060 (host experts, MTP 2), Mistral 5 Nano with a
+rank-3 refusal adapter on 50 sites decoded 400 greedy tokens at 150.6 to 155.5 tok/s at scale 1
+and 153.7 to 158.6 tok/s at scale 0, within the runs' spread.
