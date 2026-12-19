@@ -109,10 +109,11 @@ scale) when the layer first needs it, and each input row to Q8_1, and run on the
 that the GGUF families' prompts use. A long prompt that runs layer by layer rounds a layer's
 matrices once for the whole span. The router's FP32 products, the latent expand projection (768
 inputs, not whole groups of 512), the head, the MTP block, the vision tower and every decode or
-verification call keep their routes, as does the Tesla V100, which has no integer tensor cores and
-keeps its FP16 ones (not measured). The rounded matrices of one layer, the Q8_1 inputs and an FP32
-plane of 64 MiB take 0.19 GiB more workspace (4.57 → 4.76 GiB), which an elastic expert cache gives
-up.
+verification call keep their routes. So do Volta and Turing cards, which multiply a prompt's
+matrices on their FP16 tensor cores, and the A100 class (sm_80), whose BF16 tensor cores sum in FP32
+at their full rate; on each the integer kernels were not faster (table below). The rounded matrices
+of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19 GiB more workspace (4.57 → 4.76
+GiB), which an elastic expert cache gives up.
 
 One `ninfer` request with 16 new tokens, RAM experts, a 65,536-token context and the card's default
 power limit, the first token from the CLI's prompt rate:
@@ -126,6 +127,24 @@ power limit, the first token from the CLI's prompt rate:
 
 Two runs of each with an earlier build of the change, whose workspace was 0.33 GiB larger, gave
 the same 64,000-token rates within 1.5% and 0.4% lower ones at 4,096 tokens.
+
+The cards that keep their routes, measured with the integer kernels forced on (the same request,
+every answer the same). The A100 and the V100 ran a lab build with CUDA 12.9 twice each, and the
+runs agreed within 1%:
+
+| Card | Input tokens | Default | Integer kernels |
+|---|---:|---:|---:|
+| A100 PCIe 40 GB, 250 W | 4,096 | 0.84 s, 4,900 tok/s | 0.96 s, 4,270 tok/s |
+| | 64,000 | 11.5 s, 5,560 tok/s | 14.6 s, 4,380 tok/s |
+| Tesla V100 SXM2 32 GB, 300 W | 4,096 | 2.6 s, 1,580 tok/s | 2.7 s, 1,520 tok/s |
+| | 64,000 | 37.4 s, 1,710 tok/s | 42.1 s, 1,520 tok/s |
+| Quadro RTX 6000, 250 W | 4,096 | 3.4 s, 1,190 tok/s | 3.4 s, 1,190 tok/s |
+| | 64,000 | 40.7 s, 1,570 tok/s | 41.3 s, 1,550 tok/s |
+
+The Quadro RTX 6000 rows are means: two runs of each at 4,096 tokens with the change's build (CUDA
+13.4), four of each at 64,000 in the order default, integer, integer, default, twice, with the lab
+build. That card slowed itself as it heated to 82 °C: the 64,000-token runs went from 2,080 to
+1,390 tok/s whatever their route, and the rates of neighbouring runs differed by 1 to 3%.
 
 `ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361188 without the option and
 4.359620 with it; each domain is 0.03-0.04% lower (`english_reference` 5.9019 → 5.8998, the long

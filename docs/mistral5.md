@@ -403,7 +403,8 @@ other families' wide calls do there
 multiplies them as FP32 ones in cuBLAS. With
 [`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
 and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
-the inputs to Q8_1 and run on the GGUF families' integer kernels, on every card but Volta
+the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
+which keep their FP16 tensor cores, and the A100 class (sm_80), which keeps its BF16 ones
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
