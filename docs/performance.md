@@ -107,14 +107,32 @@ available, touches the new pages in parallel and registers the block for all dev
 It uses `cudaHostAlloc` for smaller blocks and when the mapping, registration or address
 check fails. A late refusal incurs the first touch before the retry.
 
-Other pinned blocks, the routed experts in host memory among them, request huge pages only
-where the IOMMU translates a visible device's DMA (`iommu_group/type` `DMA` or `DMA-FQ`).
+Other pinned blocks, the routed experts in host memory among them, request huge pages where
+the IOMMU translates a visible device's DMA (`iommu_group/type` `DMA` or `DMA-FQ`).
 There a device copy walks the block page by page: a 128 MiB registered buffer copied to an
 RTX 3090 at 13.06 GB/s from 4 KiB pages and at 24.49 GB/s from huge pages (an i7-12700,
 issue #1034). On a RunPod host with the IOMMU in identity mode (2x EPYC 7H12, RTX 3090,
 PCIe 4.0 x16), both copied at 26.3 GB/s, and huge pages delayed the start: Flash-Next's
 51.2 GiB of host weights took 19.3 s instead of 13.8 s while the kernel compacted memory for
 them, with prompt and decode speeds within 5% at 4,096 and 65,017 tokens.
+
+Behind an identity IOMMU a block requests huge pages only over the part that three quarters of
+the free huge blocks cover (`/proc/buddyinfo`), counted on the NUMA nodes its threads may run
+on, each node as many as the node with the fewest. Where those counts cannot be read (a Vast.ai
+container refused `/proc/buddyinfo`), it requests none. On a RunPod host with an identity IOMMU (2x EPYC 7763,
+RTX 4090, PCIe 4.0 x16), the first node held 111 GiB in free huge blocks and the second none:
+
+| Qwen4-35B-A3B, `--expert-residency host` | Before | Huge pages over free blocks |
+|---|---|---|
+| Server on the first node: weights ready (19.3 GiB) | 3.4–3.5 s | 1.5 s |
+| Server on the first node: engine ready | 6.6–6.7 s | 4.7–4.8 s |
+| Server on both nodes, which asks for none: weights ready | 3.8–3.9 s | 3.7–3.9 s |
+
+Each cell spans four starts on the first node and two on both, in alternating order; the
+answers were identical, and the prompt (3,481–3,778 tok/s) and decode (343–362 tok/s) of a
+4,150-token prompt stayed within one spread. A 16 GiB block touched from the second node's
+CPUs took 1.23 and 8.88 s with huge pages against 1.55 and 1.56 s without, while the kernel
+compacted memory for them.
 
 On the RTX 3090 above, Qwen4-35B-A3B pins 3,630 MiB of streamed sparse-attention KV.
 The contributor measured parallel first touch and registration without the huge-page hint
