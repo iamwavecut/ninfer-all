@@ -14,11 +14,11 @@
 #include "core/vmm.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
-#include "models/inkling2/vision_kernels.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/softmax_attention.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
@@ -201,8 +201,7 @@ struct Core {
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
     std::unique_ptr<PinnedHostBuffer> drafted; // the drafts and then their log-probabilities
-    DeviceBuffer pixels, vision_scores, vision_prob;
-    static constexpr int tile = 64;
+    DeviceBuffer pixels;
     // A streamed tower's window (Model::Vision::streamed): block i's matrices go to slot i % 2 on
     // `copy` while block i - 1 computes from the other.
     struct Window {
@@ -487,12 +486,8 @@ struct Core {
             const std::size_t cells = options.image_cells;
             // Patches, residual and projected activations share storage over disjoint lifetimes.
             reserve(pixels, 4 * cells * 8 * 2048 * sizeof(B));
-            if (tensor_cores) {
-                reserve(vision_scores, 4 * cells * 16 * tile * sizeof(float));
-                reserve(vision_prob, 4 * cells * 16 * tile * sizeof(B));
-            }
             if (m.mtp) { reserve(image_input, n * hidden * sizeof(B)); }
-            memory.vision_encode_bytes = pixels.bytes + vision_scores.bytes + vision_prob.bytes;
+            memory.vision_encode_bytes = pixels.bytes;
             for (auto& seq : sequences) {
                 reserve(seq.image, cells * hidden * sizeof(B));
                 seq.vision_timer.emplace(device, stream);
@@ -959,27 +954,15 @@ struct Core {
         for (const auto& p : parts) { linear(p.weights, x, p.out, p.rows, cols, n, p.fp32); }
     }
 
+    // The tower's attention: every patch of the image attends all n patches in 16 heads of 128,
+    // in the dense flash Op, without a score matrix.
     void vision_attention(B* q, B* k, B* v, B* out, int n) {
-        if (!tensor_cores) {
-            kernels::vision_attention_simt(q, k, v, out, n, stream);
-            return;
-        }
-        constexpr int h = 2048, d = 128;
-        const float scale = 1.f / std::sqrt(float(d)), one = 1.f, zero = 0.f;
-        auto* score = static_cast<float*>(vision_scores.p);
-        auto* prob  = static_cast<B*>(vision_prob.p);
-        for (int first = 0; first < n; first += tile) {
-            int m = std::min(n - first, tile);
-            check_blas(cublasGemmStridedBatchedEx(
-                blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, d, &scale, k, CUDA_R_16BF, h, d,
-                q + first * h, CUDA_R_16BF, h, d, &zero, score, CUDA_R_32F, n, n * m, 16,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-            inkling2::vision_kernels::softmax_rows(score, 16 * m, n, prob, stream);
-            check_blas(cublasGemmStridedBatchedEx(blas.handle, CUBLAS_OP_N, CUBLAS_OP_N, d, m, n,
-                                                  &one, v, CUDA_R_16BF, h, d, prob, CUDA_R_16BF, n,
-                                                  n * m, &zero, out + first * h, CUDA_R_16BF, h, d,
-                                                  16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-        }
+        constexpr int d = 128, heads = 16;
+        const auto heads_of = [&](B* p) { return Tensor(p, DType::BF16, {d, heads, n}); };
+        const Tensor tq = heads_of(q), tk = heads_of(k), tv = heads_of(v);
+        Tensor attended = heads_of(out);
+        ops::packed_softmax_attention(tq, tk, tv, {d, heads, heads}, 1.f / std::sqrt(float(d)), n,
+                                      attended, stream);
     }
 
     using Block = Model::Vision::Block;
