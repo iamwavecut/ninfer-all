@@ -172,8 +172,6 @@ public:
                                  std::span<const std::uint32_t> lengths);
     // Prompt tokens of several sequences in one pass.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Not with the drafter, whose pass keeps one sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;

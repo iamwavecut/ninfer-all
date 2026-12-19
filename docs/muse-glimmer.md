@@ -127,10 +127,14 @@ target verifies them in one call.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) drafts with DFlash2: 4 tokens a
 round, every one verified, beside a context lookup of 8 tokens (`--lookup-ngram 8`) that proposes
-where the reply repeats its context. An
-artifact without the drafter drafts by the lookup alone. `--spec dflash2 --draft-tokens N` takes 1
-to 15 drafts; `--spec none` turns drafting off. With `--max-concurrency` above 1 the Engine chooses
-no drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`.
+where the reply repeats its context. An artifact without the drafter drafts by the lookup alone.
+`--spec dflash2 --draft-tokens N` takes 1 to 15 drafts; `--spec none` turns drafting off. At
+`--max-concurrency 2` the Engine chooses DFlash2 without the lookup; above 2 it chooses no
+drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`. The requests share
+their prompt passes with the drafter. N clients at once, each asking four questions in turn with
+512 greedy tokens an answer, decoded at 93.0 tok/s in all with 4 drafts a round against 76.0
+without drafts at N 2, 117.7 against 122.2 at 4 and 217.7 against 224.1 at 8 on an RTX 3090, and
+at 150.4 against 101.7, 192.9 against 201.1 and 377.9 against 391.7 on an RTX 4090.
 
 After a 4,097-token document, 512 greedy tokens decode at 131.6 tok/s with the default against
 46.3 without drafts on an RTX 3090 (383 drafts accepted in 97 rounds), at 219.4 against 57.8 on an

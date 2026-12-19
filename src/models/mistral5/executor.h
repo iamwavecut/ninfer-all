@@ -142,8 +142,6 @@ public:
                                  std::span<const std::int32_t> tokens,
                                  std::span<const std::uint32_t> lengths);
 
-    bool shares_prompt_passes() const { return true; }
-
     void forward_pieces(std::span<const Piece> pieces);
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     Tensor logits(std::uint32_t rows) const;

@@ -703,9 +703,9 @@ struct Executor::Impl {
     }
 
     // The DSpine drafter's state: a lane per sequence and one per checkpoint; a prompt chunk's
-    // kept rows (the last window of them) or a decode or verification call's rows of taps; and
-    // proposals for up to eight sequences at once, which a decode step of more rows commits eight
-    // at a time.
+    // kept rows (the last window of them; with several sequences, every row of a pass of their
+    // pieces) or a decode or verification call's rows of taps; and proposals for up to eight
+    // sequences at once, which a decode step of more rows commits eight at a time.
     static constexpr std::uint32_t kSpineRows = 8;
     [[nodiscard]] dspine::RuntimeOptions spine_options() const {
         const dspine::Config& c     = model.dspine()->config();
@@ -717,8 +717,9 @@ struct Executor::Impl {
         o.draft_tokens    = options.draft_tokens;
         o.draft_rows      = std::min(options.sequences, kSpineRows);
         o.commit_rows     = std::min(options.sequences, kSpineRows);
-        o.feature_columns = std::max<std::uint32_t>(std::min(options.prefill_chunk, window),
-                                                    std::uint32_t(decode_rows()));
+        o.feature_columns = std::max<std::uint32_t>(
+            options.sequences > 1 ? options.prefill_chunk : std::min(options.prefill_chunk, window),
+            std::uint32_t(decode_rows()));
         const ops::detail::GgufShape shape{head.qtype, head.n, head.k};
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
             {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows));
@@ -2270,9 +2271,6 @@ struct Executor::Impl {
         if (in.empty() || in.size() > options.sequences) {
             throw std::invalid_argument("flint forward_pieces: invalid call");
         }
-        if (spine) {
-            throw std::logic_error("flint forward_pieces: a DSpine drafter's pass is one sequence's");
-        }
         std::vector<PassPiece> pieces;
         std::vector<std::int32_t> tokens;
         std::vector<char> seen(options.sequences, 0);
@@ -2735,20 +2733,21 @@ struct Executor::Impl {
         if (q8) { xq = alloc_q8(hidden, t); }
         kernels::rms_norm(h, layers.front().input_norm, hidden, t, eps,
                           q8 ? nullptr : static_cast<__nv_bfloat16*>(x.data), stream, xq.rows);
-        // The drafter's taps of the rows the sequence keeps (a branch pass's shared rows), those
+        // The drafter's taps of the rows each piece keeps (a branch pass's shared rows), those
         // within its window before `state_at` (or the end of the kept rows): earlier positions
-        // leave the ring before any checkpoint or draft reads them.
+        // leave the ring before any checkpoint or draft reads them. The pass stores one run of
+        // rows, from the first piece's first tap on, and commits each piece's part to its lane.
+        const auto kept_of = [&](const PassPiece& pc) { return branching ? int(shared) : pc.t; };
+        const auto tap_from = [&](const PassPiece& pc) {
+            const int kept = kept_of(pc);
+            if (!spine) { return kept; }
+            const std::int64_t end = pc.state_at == 0 ? std::int64_t(pc.first) + kept
+                                                      : std::int64_t(pc.state_at);
+            return int(std::clamp<std::int64_t>(
+                end - std::int64_t(spine->window()) - std::int64_t(pc.first), 0, kept));
+        };
         const int kept_rows = branching ? int(shared) : t;
-        const std::int64_t tap_end =
-            pieces.front().state_at == 0
-                ? std::int64_t(pieces.front().first) + kept_rows
-                : std::int64_t(pieces.front().state_at);
-        const int tap_first =
-            !spine
-                ? kept_rows
-                : int(std::clamp<std::int64_t>(
-                      tap_end - std::int64_t(spine->window()) - std::int64_t(pieces.front().first),
-                      0, kept_rows));
+        const int tap_first = spine ? pieces.front().row + tap_from(pieces.front()) : kept_rows;
         const int tap_rows  = kept_rows - tap_first;
         const bool last_tap =
             spine && tap_rows > 0 && spine->tap_of(std::uint32_t(layers.size() - 1)) >= 0;
@@ -2760,9 +2759,12 @@ struct Executor::Impl {
             }
         }
         if (tap_rows > 0) {
-            spine->commit(spine->lane(pieces.front().sequence),
-                          pieces.front().first + std::uint32_t(tap_first), 0,
-                          std::uint32_t(tap_rows), stream);
+            for (const PassPiece& pc : pieces) {
+                const int from = tap_from(pc);
+                spine->commit(spine->lane(pc.sequence), pc.first + std::uint32_t(from),
+                              std::uint32_t(pc.row + from - tap_first),
+                              std::uint32_t(kept_of(pc) - from), stream);
+            }
         }
         auto* rows = static_cast<__nv_bfloat16*>(x.data);
         if (branching) {
@@ -3498,7 +3500,6 @@ void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 
-bool Executor::shares_prompt_passes() const noexcept { return !impl_->spine; }
 void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                      std::size_t first_row, const LogitRows& take) {
     impl_->score(sequence, tokens, first_row, take);

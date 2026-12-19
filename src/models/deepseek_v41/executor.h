@@ -304,9 +304,6 @@ public:
     // arithmetic follows the call's width, as in a decode step of several sequences. Leaves one
     // logit column per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine drafter, whose taps keep one sequence's
-    // rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // Whether a prompt call of `tokens` at the sequence's next positions (with its last row's
     // logits, before the kept state at `state_at`, as in PromptPiece) runs every row through the
     // decoder blocks: always without a prefill tail, and under one where the tail's rows reach the

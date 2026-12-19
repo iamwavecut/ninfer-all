@@ -1626,8 +1626,6 @@ void Executor::forward_pieces(std::span<const PromptPiece> pieces) {
     }
 }
 
-bool Executor::shares_prompt_passes() const noexcept { return true; }
-
 void Executor::decode(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens) {
     if (sequences.empty() || sequences.size() != tokens.size()) {
