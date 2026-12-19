@@ -101,9 +101,9 @@ layer first needs it, and each input row to Q8_1, and run on the integer MMQ ker
 families' prompts use. A long prompt that runs layer by layer rounds a layer's matrices once for the
 whole span. The router's FP32 products, the latent expand projection (768 inputs, not whole groups
 of 512), the head, the MTP block, the vision tower and every decode or verification call keep their
-routes, as does the Tesla V100, whose FP16 tensor cores outrun its integer dot products. The rounded
-matrices of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19 GiB more workspace
-(4.57 → 4.76 GiB), which an elastic expert cache gives up.
+routes, as does the Tesla V100, which has no integer tensor cores and keeps its FP16 ones (not
+measured). The rounded matrices of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19
+GiB more workspace (4.57 → 4.76 GiB), which an elastic expert cache gives up.
 
 One `ninfer` request with 16 new tokens, RAM experts, a 65,536-token context and the card's default
 power limit, the first token from the CLI's prompt rate:
@@ -121,7 +121,7 @@ the same 64,000-token rates within 1.5% and 0.4% lower ones at 4,096 tokens.
 `ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361188 without the option and
 4.359620 with it; each domain is 0.03-0.04% lower (`english_reference` 5.9019 → 5.8998, the long
 English text 7.1673 → 7.1648, `chinese_reference` 4.5416 → 4.5396, `ninfer_code` 1.75423 →
-1.75372). Its 4,096-token windows round each layer's weights again for every window: it scored 604
+1.75372). Its 4,096-token windows round each layer's weights again for every window: it scored 607
 tok/s against 623.
 
 The routed experts keep BF16 inputs. Int8 inputs through the GGUF MXFP4 kernels took a 64,000-token

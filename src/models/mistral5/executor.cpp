@@ -941,8 +941,8 @@ struct Core {
         return base + decoded.back().second;
     }
 
-    // Whether the device runs --fast-prefill's dense products: not Volta, whose FP16 tensor cores
-    // outrun its integer dot products.
+    // Whether the device runs --fast-prefill's dense products: not Volta, which has no integer
+    // tensor cores and keeps its FP16 ones (not measured).
     static bool integer_dense() {
         return !ops::current_device_volta() &&
                ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
