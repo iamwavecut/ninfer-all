@@ -74,7 +74,7 @@ the catalog in place of the default hybrid prefix cache.
 
 Qwen3.5-core models read two kinds of llama.cpp residual edits: control vectors, which every request
 runs with, and LoRA adapters that remove one direction from the residual, which each request scales.
-Gemma 4, Flint, Inkling 2, Qwen3.8-Flash-Next and DeepSeek-V4.1 refuse both at startup.
+The other families refuse both at startup.
 
 ```bash
 ninfer-serve model.ninfer --lora-scaled abliterate.gguf:0 \
