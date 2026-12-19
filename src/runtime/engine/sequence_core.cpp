@@ -2,6 +2,7 @@
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/kv_page_pool.h"
+#include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
@@ -1055,23 +1056,15 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The sequences may share their attention caches' room: the pages of a KV page pool
-    // (--kv-page-budget, runtime/engine/kv_page_pool.h), or Mistral 5's growing caches beside an
-    // elastic expert cache (Executor::shared_bytes), as Qwen3.8-Flash-Next's share their
-    // sparse-attention KV. A request holds the rows of its prompt and output while it runs, and an
-    // idle sequence keeps its rows until a request needs them.
+    // (--kv-page-budget, runtime/engine/kv_page_pool.h), or Flint's and Mistral 5's growing caches
+    // beside an elastic expert cache (Executor::shared_bytes, runtime/engine/shared_context.h), as
+    // Qwen3.8-Flash-Next's share their sparse-attention KV. A request holds the rows of its prompt
+    // and output while it runs, and an idle sequence keeps its rows until a request needs them.
     static constexpr bool kSharesContext = requires(const Instance& i) {
         i.executor->shared_bytes();
         i.executor->context_bytes(0U);
         i.executor->backed_positions(0U);
     };
-
-    [[nodiscard]] std::uint64_t shared_bytes() const {
-        if constexpr (kSharesContext) {
-            return instance.executor->shared_bytes();
-        } else {
-            return 0;
-        }
-    }
 
     // The positions request `r` holds while it runs: its prompt, its output and a speculative
     // round past them (a read's branches, up to max_context).
@@ -1084,32 +1077,18 @@ struct SequenceCore<Instance>::Impl {
             std::min<std::uint64_t>(max_context, std::uint64_t(prompt_n) + output + drafts + 2));
     }
 
-    // The bytes sequence `s` holds of the shared room with `positions` of its own: those its caches
-    // are backed to, and while a request runs on it, those of the request's grant.
-    [[nodiscard]] std::uint64_t held_bytes(std::uint32_t s, std::uint32_t positions = 0) const {
-        if constexpr (kSharesContext) {
-            const auto& executor = *instance.executor;
-            positions            = std::max(positions, executor.backed_positions(s));
-            if (slots[s].request) { positions = std::max(positions, context_grant(*slots[s].request)); }
-            return executor.context_bytes(positions);
-        } else {
-            return 0;
-        }
-    }
-
     // Whether sequence `s` can hold request `r`'s rows beside those of the running requests, the
     // idle sequences giving theirs back (hold_context). Always true where nothing is shared.
     [[nodiscard]] bool context_fits(const Request& r, std::uint32_t s) const {
         if (instance.executor->paged_kv()) {
             return runtime::kv_pages_fit(*instance.executor, slots, s, context_grant(r));
         }
-        const std::uint64_t room = shared_bytes();
-        if (room == 0) { return true; }
-        std::uint64_t held = held_bytes(s, context_grant(r));
-        for (std::uint32_t t = 0; t < slots.size(); ++t) {
-            if (t != s && slots[t].request) { held += held_bytes(t); }
+        if constexpr (kSharesContext) {
+            return runtime::shared_context_fits(*instance.executor, slots, s, context_grant(r),
+                                                [&](const Request& q) { return context_grant(q); });
+        } else {
+            return true;
         }
-        return held <= room;
     }
 
     // Gives sequence `s` room for its first `positions` positions, taking it from the idle
@@ -1125,24 +1104,11 @@ struct SequenceCore<Instance>::Impl {
                                     [&](std::uint32_t i) { release(i); });
             return;
         }
-        const std::uint64_t room = shared_bytes();
-        if (room == 0) { return; }
-        for (;;) {
-            std::uint64_t held = held_bytes(s, positions);
-            std::optional<std::uint32_t> victim;
-            for (std::uint32_t t = 0; t < slots.size(); ++t) {
-                if (t == s) { continue; }
-                const std::uint64_t bytes = held_bytes(t);
-                held += bytes;
-                if (slots[t].request || bytes == 0) { continue; }
-                if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
-            }
-            if (held <= room) { return; }
-            if (!victim) {
-                throw RequestError(RequestErrorKind::Overloaded,
-                                   "the sequences' shared attention caches have no room left");
-            }
-            release(*victim);
+        if constexpr (kSharesContext) {
+            runtime::hold_shared_context(
+                *instance.executor, slots, s, positions,
+                [&](const Request& q) { return context_grant(q); },
+                [&](std::uint32_t i) { release(i); });
         }
     }
 

@@ -34,6 +34,7 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/kv_page_pool.h"
+#include "runtime/engine/shared_context.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -311,15 +312,31 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     // their prompt steps are spans of several chunks run block by block (Executor::prompt_step),
     // each chunk computing the bits it would alone. A device without room for that chunk's
     // workspace (a 16 GB card) takes the widest of 1024 and 512 that fits.
-    for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
-        executor.prefill_chunk = chunk;
-        try {
-            instance->executor =
-                std::make_unique<models::gemma4::Executor>(*model, device, executor);
-            break;
-        } catch (const models::gemma4::InsufficientMemory&) {
-            if (chunk == 512) { throw; }
+    // Where the sequences' growing value planes do not all reach max_context even at the narrowest
+    // chunk, they share the room there is (ExecutorOptions::share_context): a request waits for the
+    // rows of its prompt and output. Drafts the Engine chose go first (Engine::construct); a KV page
+    // pool (--kv-page-budget) takes the place of the growing caches.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (executor.share_context = false;; executor.share_context = true) {
+        for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
+            executor.prefill_chunk = chunk;
+            try {
+                instance->executor =
+                    std::make_unique<models::gemma4::Executor>(*model, device, executor);
+                break;
+            } catch (const models::gemma4::InsufficientMemory& error) {
+                if (chunk != 512) { continue; }
+                if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
+                    model->expert_banks().empty() || executor.expert_cache_bytes ||
+                    executor.kv_page_budget_bytes) {
+                    throw;
+                }
+                unshared = error.what();
+            }
         }
+        if (instance->executor) { break; }
     }
     if (vision == models::gemma4::VisionPlacement::Host) {
         instance->cpu_vision = std::make_unique<models::gemma4::CpuVisionTower>(*model);
@@ -348,6 +365,14 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Gemma 4: %u sequences of %u positions do not fit (%s); they share the "
+                           "full-attention caches of %u positions, and a request waits for the "
+                           "rows of its prompt and output",
+                           executor.sequences, executor.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1435,14 +1460,14 @@ struct Gemma4Core::Impl {
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
         auto& executor = *instance.executor;
-        if (executor.paged_kv()) {
-            const auto n = static_cast<std::uint32_t>(tokens.size());
-            if (!runtime::kv_pages_fit(executor, slots, s, n)) {
-                throw std::invalid_argument("the KV page pool has no room for the session beside "
-                                            "the running requests");
-            }
-            runtime::grant_kv_pages(executor, slots, s, n, [&](std::uint32_t i) { release(i); });
+        const auto n   = static_cast<std::uint32_t>(tokens.size());
+        if (!context_fits(s, n)) {
+            throw std::invalid_argument(std::string(executor.paged_kv()
+                                                        ? "the KV page pool"
+                                                        : "the shared attention caches") +
+                                        " has no room for the session beside the running requests");
         }
+        hold_context(s, n);
         if (!restore_stored(s, tokens, media)) { return false; }
         if (executor.paged_kv()) {
             executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
@@ -1473,6 +1498,32 @@ struct Gemma4Core::Impl {
         return runtime::kv_page_grant(static_cast<std::uint32_t>(r.prompt_tokens.size()),
                                       r.options.execution.requested_output_tokens, max_context,
                                       verify_drafts);
+    }
+
+    // The sequences may share their attention caches' room: the pages of a KV page pool
+    // (--kv-page-budget, runtime/engine/kv_page_pool.h), or the full blocks' growing value planes
+    // beside an elastic expert cache (Executor::shared_bytes, runtime/engine/shared_context.h). A
+    // request holds the rows of its grant while it runs, and an idle sequence keeps its rows until a
+    // grant needs them. Whether sequence `s` can hold `positions` beside the running requests'
+    // grants, the idle sequences giving theirs back; always true where nothing is shared.
+    [[nodiscard]] bool context_fits(std::uint32_t s, std::uint32_t positions) const {
+        const auto& executor = *instance.executor;
+        if (executor.paged_kv()) { return runtime::kv_pages_fit(executor, slots, s, positions); }
+        return runtime::shared_context_fits(executor, slots, s, positions,
+                                            [&](const Request& q) { return grant(q); });
+    }
+
+    // Gives sequence `s` room for its first `positions` positions, taking it from the idle
+    // sequences, the least recently used first: what each holds goes to the store before its rows.
+    void hold_context(std::uint32_t s, std::uint32_t positions) {
+        auto& executor  = *instance.executor;
+        const auto give = [&](std::uint32_t i) { release(i); };
+        if (executor.paged_kv()) {
+            runtime::grant_kv_pages(executor, slots, s, positions, give);
+            return;
+        }
+        runtime::hold_shared_context(executor, slots, s, positions,
+                                     [&](const Request& q) { return grant(q); }, give);
     }
 
     static void forget(Slot& slot) {
@@ -1519,9 +1570,8 @@ struct Gemma4Core::Impl {
                     }
                 }
                 if (!best) { return moved; }
-                if (instance.executor->paged_kv() && Clock::now() <= pending.front()->deadline &&
-                    !runtime::kv_pages_fit(*instance.executor, slots, *best,
-                                           grant(*pending.front()))) {
+                if (Clock::now() <= pending.front()->deadline &&
+                    !context_fits(*best, grant(*pending.front()))) {
                     return moved;
                 }
                 request = std::move(pending.front());
@@ -1551,10 +1601,7 @@ struct Gemma4Core::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
-        if (executor.paged_kv()) {
-            runtime::grant_kv_pages(executor, slots, s, grant(r),
-                                    [&](std::uint32_t i) { release(i); });
-        }
+        hold_context(s, grant(r));
         r.admitted           = Clock::now();
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -3428,13 +3475,13 @@ struct Gemma4Core::Impl {
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
-        if (executor.paged_kv()) {
-            const auto n = static_cast<std::uint32_t>(tokens.size());
-            if (!runtime::kv_pages_fit(executor, slots, 0, n)) {
-                throw std::invalid_argument("score: the KV page pool cannot hold the window beside "
-                                            "the running requests");
-            }
-            runtime::grant_kv_pages(executor, slots, 0, n, [&](std::uint32_t i) { release(i); });
+        if (const auto n = static_cast<std::uint32_t>(tokens.size()); !context_fits(0, n)) {
+            throw std::invalid_argument(std::string("score: ") +
+                                        (executor.paged_kv() ? "the KV page pool"
+                                                             : "the shared attention caches") +
+                                        " cannot hold the window beside the running requests");
+        } else {
+            hold_context(0, n);
         }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,

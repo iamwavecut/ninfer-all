@@ -100,6 +100,10 @@ struct ExecutorOptions {
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // compressed rows (0: none; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' compressed caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context = false;
     // One checkpoint of every sequence's rings and tails (snapshot/restore) and one held state
     // (hold/restore_hold), allocated with the caches.
     bool checkpoints = true;
@@ -241,6 +245,16 @@ public:
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' compressed caches share (ExecutorOptions::share_context): a
+    // request holds context_bytes() of its prompt and output in them while it runs
+    // (runtime/engine/shared_context.h). 0 where every sequence has room for max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's compressed caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s compressed caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     // Whether the loop adapter's LoopCD-Hidden corrects the sequence's tokens from its next pass on
     // (off for a request with thinking off, docs/looped-qwen.md); on at startup. A state computed
     // one way serves only prompts that run the same way: snapshots and images record it

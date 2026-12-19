@@ -79,6 +79,10 @@ struct ExecutorOptions {
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: none; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention value planes cannot all
+    // reach max_context, they share the room the device has (Executor::shared_bytes) when it holds
+    // one whole context; otherwise such a run does not start.
+    bool share_context = false;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     std::optional<std::uint64_t> expert_cache_bytes;
@@ -192,6 +196,17 @@ public:
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention value planes share
+    // (ExecutorOptions::share_context): a request holds context_bytes() of its prompt and output in
+    // them while it runs (runtime/engine/shared_context.h). 0 where every sequence has room for
+    // max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention value planes take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention value planes are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     // Loads the kernels every route reaches, and captures the decode graphs.
     void warm_up();

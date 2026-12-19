@@ -225,6 +225,9 @@ struct Executor::Impl {
     std::vector<KvArea*> sequence_areas, chunk_areas;
     std::atomic<std::uint64_t> kv_backed{0};
     std::uint64_t kv_fixed = 0; // the caches' bytes that do not grow
+    // Where the sequences' full-attention value planes cannot all reach max_context, the device bytes
+    // they share (ExecutorOptions::share_context); 0 otherwise.
+    std::uint64_t shared = 0;
     static constexpr int kKvRows = ops::kMaximumDecodeRows;
     float eps = 1e-6f;
     // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the full blocks' value
@@ -476,9 +479,11 @@ struct Executor::Impl {
                 const std::size_t heads = config.layer_kv_heads(i);
                 // Sliding rings also hold a checkpoint each; a full block stores V only.
                 if (full) {
+                    // Sequences that share their value planes' room need one whole context of
+                    // them (ExecutorOptions::share_context).
                     needed += pooled ? 0
                                      : slots * heads * plane_row_bytes(kv.full, d) *
-                                           std::size_t(sequences);
+                                           std::size_t(sharing() ? 1 : sequences);
                     // A prompt chunk's derived keys, and with a quantized cache its values, in F16.
                     chunk_bytes = std::max(chunk_bytes, (kv.quantized() ? 2 : 1) * slots * heads * d * 2);
                 } else {
@@ -838,13 +843,13 @@ struct Executor::Impl {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
             if (options.prefill_chunk < kFullChunk &&
-                workspace_bytes + launch_reserve() + unbacked() > free_bytes) {
+                workspace_bytes + launch_reserve() + growable() > free_bytes) {
                 // The destructor does not run for a constructor that throws.
                 if (media_begin != nullptr) { cudaEventDestroy(media_begin); }
                 if (media_end != nullptr) { cudaEventDestroy(media_end); }
                 throw InsufficientMemory(
                     "Gemma 4: the workspace of " + std::to_string(workspace_bytes >> 20) +
-                    " MiB, " + std::to_string(unbacked() >> 20) +
+                    " MiB, " + std::to_string(growable() >> 20) +
                     " MiB for the growing caches and " + std::to_string(launch_reserve() >> 20) +
                     " MiB kept free for CUDA graphs and kernel loading need more than the " +
                     std::to_string(free_bytes >> 20) +
@@ -866,12 +871,27 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const auto cache = options.expert_cache_bytes.value_or(0);
             // The caches that grow later need their memory too: the elastic cache gives it back.
+            // Where the sequences' value planes cannot all reach max_context, they share the room
+            // there is beside the headroom, the prompt chunk's areas and a span's borrowed rows,
+            // when it holds one sequence's whole context: the Engine core admits a request when the
+            // rows of its prompt and output fit beside the running requests'
+            // (runtime/engine/shared_context.h).
             if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-                throw InsufficientMemory("Gemma 4: expert delivery needs " +
-                    std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
-                    std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
-                    std::to_string(launch_reserve() >> 20) +
-                    " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
+                const std::uint64_t kept = bank + metadata + cache + launch_reserve() +
+                                           kKvHeadroom + chunk_unbacked() +
+                                           (span_borrow ? span_buffers(span_tokens) : 0);
+                if (sharing() && free > kept &&
+                    context_bytes(std::uint32_t(global_slots)) <= free - kept) {
+                    shared   = free - kept;
+                    kv_bytes = kv_fixed + derived_keys.bytes + full_values.bytes + shared;
+                } else {
+                    throw InsufficientMemory("Gemma 4: expert delivery needs " +
+                        std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
+                        std::to_string(growable() >> 20) + " MiB for the growing caches and " +
+                        std::to_string(launch_reserve() >> 20) +
+                        " MiB kept free for CUDA graphs and kernel loading after workspace "
+                        "allocation; lower --max-concurrency or --max-context");
+                }
             }
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * config.top_k_experts;
@@ -951,6 +971,72 @@ struct Executor::Impl {
             for (const KvArea* area : *list) {
                 if (area->region) { bytes += area->region.bytes() - area->region.mapped_bytes(); }
             }
+        }
+        return bytes;
+    }
+
+    // Beside an elastic expert cache, whether the sequences may share their value planes' room
+    // (ExecutorOptions::share_context).
+    [[nodiscard]] bool sharing() const {
+        return growing && options.share_context && options.sequences > 1;
+    }
+
+    // Device bytes the prompt chunk's growing areas may still take.
+    [[nodiscard]] std::size_t chunk_unbacked() const {
+        std::size_t bytes = 0;
+        for (const KvArea* area : chunk_areas) {
+            if (area->region) { bytes += area->region.bytes() - area->region.mapped_bytes(); }
+        }
+        return bytes;
+    }
+
+    // Device bytes the growing caches may still take beside the expert cache: all of them, or where
+    // the sequences share their room, the chunk's areas and one sequence's whole context.
+    [[nodiscard]] std::size_t growable() const {
+        if (!sharing()) { return unbacked(); }
+        return std::min<std::size_t>(unbacked(),
+                                     chunk_unbacked() + context_bytes(std::uint32_t(global_slots)));
+    }
+
+    // The device bytes a sequence's value planes take backed to `positions`, to the 256-position
+    // tile that holds them as back() maps them (all global_slots at most): the granules its rows reach, each once, for the
+    // sequence whose rows reach the most.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const {
+        if (!growing || positions == 0) { return 0; }
+        const auto tile =
+            std::min<std::uint32_t>(std::uint32_t(global_slots), std::uint32_t(round_up(positions, 256)));
+        std::uint64_t most = 0;
+        for (std::uint32_t o = 0; o < options.sequences; ++o) {
+            std::uint64_t bytes = 0;
+            for (const KvArea* area : sequence_areas) { bytes += reach(*area, o, tile); }
+            most = std::max(most, bytes);
+        }
+        return most;
+    }
+
+    // The granules of `a` that `owner`'s rows reach up to `positions`, as bytes.
+    [[nodiscard]] static std::uint64_t reach(const KvArea& a, std::size_t owner,
+                                             std::uint32_t positions) {
+        if (!a.region) { return 0; }
+        const std::size_t g = a.region.granule(), n = std::size_t(positions) * a.position_bytes;
+        std::uint64_t granules = 0;
+        std::size_t next       = 0; // the first granule not counted yet
+        for (int r = 0; r < a.rows; ++r) {
+            const std::size_t lo = (owner * a.rows + r) * a.row_bytes;
+            const std::size_t first = std::max(lo / g, next), last = (lo + n + g - 1) / g;
+            if (last > first) {
+                granules += last - first;
+                next = last;
+            }
+        }
+        return granules * g;
+    }
+
+    // One position of one sequence in every full block's value planes.
+    [[nodiscard]] std::uint64_t context_position_bytes() const {
+        std::uint64_t bytes = 0;
+        for (const KvArea* area : sequence_areas) {
+            bytes += std::uint64_t(area->rows) * area->position_bytes;
         }
         return bytes;
     }
@@ -1151,7 +1237,7 @@ struct Executor::Impl {
         const std::uint64_t bank = expert_bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = plan_workspace() + launch_reserve() + unbacked() +
+        const std::uint64_t fixed = plan_workspace() + launch_reserve() + growable() +
                                     (growing ? kKvHeadroom : 0) + delivery_metadata() +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed + 2 * bank) { return 0; }
@@ -4073,6 +4159,25 @@ ExecutorMemory Executor::memory() const noexcept {
                                                                     impl_->spine_embed.bytes
                                                               : 0,
                           .experts = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+}
+
+std::uint64_t Executor::shared_bytes() const noexcept { return impl_->shared; }
+
+std::uint32_t Executor::shared_positions() const noexcept {
+    const Impl& p = *impl_;
+    if (p.shared == 0) { return 0; }
+    const std::uint64_t whole = std::uint64_t(p.options.max_context) * p.options.sequences;
+    const std::uint64_t held  = p.shared / p.context_position_bytes() / 256 * 256;
+    return static_cast<std::uint32_t>(std::min(whole, held));
+}
+
+std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
+    return impl_->context_bytes(positions);
+}
+
+std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
+    const auto& areas = impl_->sequence_areas;
+    return areas.empty() ? 0 : areas.front()->backed.at(sequence);
 }
 
 std::uint64_t Executor::image_bytes(std::uint32_t position) const {

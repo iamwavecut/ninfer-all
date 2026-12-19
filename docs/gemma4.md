@@ -336,7 +336,9 @@ checkpoints, the prompt chunk's derived keys, F16 values and full-attention mask
 for the rest of the workspace and the CUDA graphs. A card without that room (a 16 GB one with the
 assistant or the vision tower) prefills in 1,024- or 512-token chunks instead: the check then keeps
 512 MiB, and the chunk's planned workspace with 320 MiB for the CUDA graphs beside it (256 MiB for
-kernel loading when the graphs are off) must fit what the caches leave.
+kernel loading when the graphs are off) must fit what the caches leave. With host or disk experts
+the full-attention values grow with the sequences, and sequences whose whole contexts do not all fit
+share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)): eight of 262,144 positions start on an RTX 4090.
 
 ### Quality and speed
 
