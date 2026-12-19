@@ -408,7 +408,7 @@ For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7
 ## Muse Glimmer 1.5
 
 Meta's NVFP4 weights with the vision tower and the DFlash2 drafter as one artifact
-([Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html)); its 20.5 GiB of weights with the tower and the drafter need a 24 GB card.
+([Muse Glimmer 1.5](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html)); its 20.3 GiB of weights with the tower and the drafter need a 24 GB card.
 
 ```bash
 hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
