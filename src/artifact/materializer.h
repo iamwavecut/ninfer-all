@@ -140,6 +140,11 @@ struct MaterializationStats {
     std::uint64_t device_capacity_bytes = 0; // primary device (rank 0)
     // The weight arena of every rank, the primary device's first; one entry on one device.
     std::vector<std::uint64_t> device_capacity_by_rank;
+    // The weight arena of `rank`.
+    [[nodiscard]] std::uint64_t device_bytes(std::size_t rank) const noexcept {
+        return rank < device_capacity_by_rank.size() ? device_capacity_by_rank[rank]
+                                                     : (rank == 0 ? device_capacity_bytes : 0);
+    }
     std::uint64_t retained_host_bytes   = 0;
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t pinned_bytes          = 0; // pinned and mapped blocks plus registered Host objects

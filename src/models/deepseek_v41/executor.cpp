@@ -1562,6 +1562,7 @@ struct Executor::Impl {
                 transport.cpu.balance       = !options.expert_dma_share;
                 transport.cpu.threads       = options.expert_cpu_threads;
             }
+            transport.residents = expert_residents(model.storage_stats().device_bytes(0));
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(sources), transport);
         }
@@ -1588,6 +1589,7 @@ struct Executor::Impl {
             // The delivery serves the calls on the rank's expert-parallel stream.
             RankContext rank         = device.rank(r);
             rank.stream              = expert_peers[r].stream;
+            peer.residents           = expert_residents(model.storage_stats().device_bytes(r));
             expert_peers[r].delivery = std::make_unique<ExpertDelivery>(
                 rank, model.expert_files(), delivery_sources(begin, end), peer);
         }

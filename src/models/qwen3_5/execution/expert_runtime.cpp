@@ -55,6 +55,7 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
         options.elastic = elastic_;
         options.disk            = disk;
         options.device_waits    = device_waits;
+        options.residents       = expert_residents(model.storage_stats().device_bytes(rank));
         const bool computes = std::any_of(cpu_layers[rank].begin(), cpu_layers[rank].end(),
                                           ops::detail::SparseMoeStreamCpu::computes);
         // One device only: every stage's delivery would start its own CPU pool.
