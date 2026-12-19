@@ -237,4 +237,8 @@ inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, i
 
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
 
+// out <- `values` BF16 values (a whole number of 32-value blocks) as ggml Q8_0 blocks of 34 bytes,
+// for --fast-prefill's integer products.
+void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream);
+
 } // namespace ninfer::models::mistral5::kernels

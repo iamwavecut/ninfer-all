@@ -86,6 +86,7 @@ struct Options {
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8        = false;
     bool prefill_cublas = false;
+    bool fast_prefill   = false;
     bool prefill_cublas_projections = true;
 
     bool raw_output      = false;

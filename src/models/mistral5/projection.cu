@@ -5,6 +5,7 @@
 #include "core/device_launch.h"
 #include "ops/hyper_connection/coded_bf16.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -345,6 +346,36 @@ void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStr
     mxfp8_words<<<unsigned((eights + 255) / 256), 256, 0, stream>>>(
         codes, static_cast<const unsigned char*>(matrix.scales) + std::int64_t(first) * cols / 32,
         eights, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+// ggml's Q8_0 rounding, a warp a 32-value block: the block's largest magnitude over 127 as the
+// binary16 scale, each value times the FP32 scale's reciprocal rounded half away from zero.
+__global__ void round_q8_0_kernel(const B* x, std::int64_t blocks, unsigned char* out) {
+    const std::int64_t block = (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+    if (block >= blocks) { return; }
+    const int lane = int(threadIdx.x % 32);
+    const float v  = __bfloat162float(x[block * 32 + lane]);
+    float most     = fabsf(v);
+    for (int o = 16; o; o /= 2) { most = fmaxf(most, __shfl_xor_sync(~0U, most, o)); }
+    const float d   = most / 127.F;
+    const float inv = d != 0.F ? 1.F / d : 0.F;
+    unsigned char* q = out + block * 34;
+    if (lane == 0) { *reinterpret_cast<__half*>(q) = __float2half_rn(d); }
+    reinterpret_cast<signed char*>(q + 2)[lane] = static_cast<signed char>(roundf(v * inv));
+}
+
+} // namespace
+
+void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream) {
+    const std::int64_t blocks = values / 32;
+    if (values % 32 || blocks == 0) {
+        throw std::logic_error("Mistral 5: Q8_0 rows need whole 32-value blocks");
+    }
+    round_q8_0_kernel<<<unsigned((blocks + 7) / 8), 256, 0, stream>>>(
+        x, blocks, static_cast<unsigned char*>(out));
     CUDA_CHECK(cudaGetLastError());
 }
 

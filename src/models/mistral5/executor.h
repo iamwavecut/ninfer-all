@@ -47,6 +47,9 @@ struct Options {
     // with expert_route_bias_prompts in prompt calls too.
     float expert_route_bias = 0.0F;
     bool expert_route_bias_prompts{};
+    // --fast-prefill (lossy): a prompt's dense products of the text layers' matrices run on the
+    // MMQ integer kernels, Q8_0 weights against Q8_1 inputs.
+    bool fast_prefill{};
 };
 
 struct Memory {

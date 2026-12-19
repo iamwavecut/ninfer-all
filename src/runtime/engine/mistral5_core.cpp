@@ -223,6 +223,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                                        options);
     run.expert_route_bias  = hybrid.route_bias;
     run.expert_route_bias_prompts = hybrid.route_bias_prompts;
+    run.fast_prefill              = options.fast_prefill;
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),

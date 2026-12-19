@@ -400,7 +400,11 @@ row does, and the probabilities enter in three FP16 parts that keep all their bi
 Turing multiply a wide call's BF16 matrices and inputs as their FP16 values on the tensor cores, as
 other families' wide calls do there
 ([Volta](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)); Pascal
-multiplies them as FP32 ones in cuBLAS.
+multiplies them as FP32 ones in cuBLAS. With
+[`--fast-prefill`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--fast-prefill), lossy
+and off by default, a prompt's products of the text layers' matrices round the weights to Q8_0 and
+the inputs to Q8_1 and run on the GGUF families' integer kernels, on every card but Volta
+([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 A call of up to eight tokens multiplies the matrices that share an input in one kernel. On a card
 with an L2 cache of 16 MiB or more, such a call also reads the weights of the next projections into
