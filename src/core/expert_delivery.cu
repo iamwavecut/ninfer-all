@@ -446,6 +446,10 @@ struct ExpertDelivery::Impl {
     std::vector<FileRead> batch_reads;
     struct StagedCopy { std::byte* target; const std::uint8_t* source; std::size_t bytes; };
     std::vector<StagedCopy> batch_copies;
+    // A decode call's CPU share: its experts' file reads, which the call's last staged reads take
+    // along (compute_cpu), and their part of that submission's time once read.
+    std::vector<FileRead>* share_reads = nullptr;
+    double share_read_us = -1;
     std::unique_ptr<FileReadPool> files; // the artifact's, then a drive mirror's
     std::size_t artifact_files = 0; // with a drive mirror, the artifact's file count
     std::vector<FileRead> striped_reads;
@@ -1320,7 +1324,10 @@ struct ExpertDelivery::Impl {
 
     // `stream` takes the copies of the functions that flush pieces and reads: `copies`, or
     // `ahead_copies` for the next layer's bank.
-    void flush_reads(cudaStream_t stream) {
+    // With `share`, the CPU share's reads join this submission after the staged ones: they overlap
+    // the copies' reads instead of starting when the last copy is queued, and share_read_us takes
+    // their part of its time by bytes.
+    void flush_reads(cudaStream_t stream, std::vector<FileRead>* share = nullptr) {
         if (batch_reads.empty() && direct_reads.empty()) { return; }
         CUDA_CHECK(ninfer::wait_for_event(copied[half]));
         if (direct) {
@@ -1330,14 +1337,28 @@ struct ExpertDelivery::Impl {
             }
         } else {
             // Copy i takes the bytes of read i, and leaves while the later reads are under way.
+            const std::size_t staged = batch_reads.size();
+            double staged_bytes = 0, share_bytes = 0;
+            if (share != nullptr) {
+                for (const auto& read : batch_reads) { staged_bytes += double(read.destination.size()); }
+                for (const auto& read : *share) { share_bytes += double(read.destination.size()); }
+                batch_reads.insert(batch_reads.end(), share->begin(), share->end());
+            }
+            const auto reading = std::chrono::steady_clock::now();
             try {
                 read_now(batch_reads, [&](std::size_t i) {
+                    if (i >= staged) { return; } // the CPU share's bytes
                     const auto& copy = batch_copies[i];
                     transfer(stream, copy.target, copy.source, copy.bytes, cudaMemcpyHostToDevice);
                 });
             } catch (...) {
                 record(copied[half], stream); // the copies that left still read this half
                 throw;
+            }
+            if (share != nullptr) {
+                share_read_us = std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - reading).count() *
+                                share_bytes / (staged_bytes + share_bytes);
             }
         }
         record(copied[half], stream);
@@ -1407,7 +1428,7 @@ struct ExpertDelivery::Impl {
             }
             delta.copied_bytes += piece.bytes;
         }
-        flush_reads(stream);
+        flush_reads(stream, direct ? nullptr : share_reads);
         for (const auto& [target, bytes] : zeroes) { zero(stream, target, bytes); }
         launch(stream); // the CPU's products and file reads that follow overlap the copies
         pieces.clear();
@@ -1744,7 +1765,8 @@ struct ExpertDelivery::Impl {
 
     // The CPU's products of `cpu` for the served call of `pairs` pairs after this thread issues
     // the call's copies (`issue`): the products' setup (the activation's repacking, the jobs'
-    // buffers) and a disk expert's reads would otherwise delay every copy of the call. Then its
+    // buffers) would otherwise delay every copy of the call. A disk expert's reads join the
+    // copies' last reads (flush_reads), or follow the copies where no read is staged. Then its
     // missing ids without the CPU's pairs, its products and flag for the device.
     void compute_cpu(std::size_t li, const std::vector<std::int32_t>& cpu, std::uint32_t pairs,
                      const std::uint32_t* needed, ExpertDeliveryStats& delta,
@@ -1798,9 +1820,17 @@ struct ExpertDelivery::Impl {
                 }
             }
         }
-        issue();
-        double read_us = 0;
-        if (!reads.empty()) {
+        share_reads   = reads.empty() ? nullptr : &reads;
+        share_read_us = -1;
+        try {
+            issue();
+        } catch (...) {
+            share_reads = nullptr;
+            throw;
+        }
+        share_reads = nullptr;
+        double read_us = share_read_us < 0 ? 0 : share_read_us;
+        if (!reads.empty() && share_read_us < 0) { // no staged reads took them along
             const auto reading = std::chrono::steady_clock::now();
             read_now(reads);
             read_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
@@ -2013,6 +2043,7 @@ struct ExpertDelivery::Impl {
         step("serving, copies by kernel: reading the misses, queuing their copies, the CPU share",
              "serving, copies by the copy engine: reading the misses, issuing their copies, the "
              "CPU share");
+        share_read_us = -1;
         if (layer.cpu && host_flag) {
             compute_cpu(li, cpu, request.width, needed, delta, issue);
         } else {
@@ -2035,7 +2066,11 @@ struct ExpertDelivery::Impl {
         if (timed) {
             float milliseconds = 0;
             CUDA_CHECK(cudaEventElapsedTime(&milliseconds, copies_begun, copies_done));
-            split.copied(double(delta.copied_bytes - copied_before) / 1e6, 1e3 * double(milliseconds));
+            // The CPU share's reads that joined the last copies' submission delayed them: their
+            // part of it counts on the CPU's line, not the copies'.
+            const double copy_us = 1e3 * double(milliseconds);
+            split.copied(double(delta.copied_bytes - copied_before) / 1e6,
+                         std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
         }
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();

@@ -28,6 +28,18 @@ were slower on the RTX 5090. Qwen3.8-Flash-Next has readers
 of its own, also with several threads. The reads are ordinary positioned reads, which containers
 allow.
 
+A decode or verification call's CPU share (`--expert-dma-share`) reads its experts in the same
+submission as the call's last copies, so its reads overlap theirs instead of starting after the last
+copy leaves; the automatic share counts their part of that submission's time, by bytes, as the
+CPU's. With the file in the page cache, Mistral 5 Nano then decoded at 74.8 to 76.7 tok/s after
+4,096 tokens and 77.7 to 80.8 after 64,000 instead of 72.3 to 73.6 and 74.8 to 76.9 on an RTX 4090,
+at 129.1 to 134.4 and 139.9 to 140.8 instead of 128.7 to 131.9 and 131.6 to 132.2 on an RTX 5090
+(177.5 to 178.7 and 185.8 to 187.4 instead of 157.2 to 157.7 and 173.5 to 173.6 with MTP), and at
+55.0 to 55.2 and 54.9 to 57.6 instead of 51.1 to 51.8 and 53.2 to 54.6 on an RTX 3090 with an EPYC
+7B12; with a 4 GiB cache on the RTX 5090, Gemma 4 26B-A4B kept its rate (109.2 to 110.8 tok/s after
+4,782 tokens) and Qwen3.6-35B-A3B decoded at 104.6 to 106.8 and 71.3 to 73.6 instead of 101.5 to
+106.2 and 68.6 to 70.5. The first token came as soon.
+
 They go through the operating system's page cache, and NInfer keeps no other copy in RAM. The first
 read of an expert takes the drive's time. Later reads copy it from RAM for as long as the system
 keeps the file there, so free RAM of the artifact's size brings disk experts closest to
