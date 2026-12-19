@@ -43,7 +43,7 @@ static_assert(kHostPage % kKvStreamPageTokens == 0);
 struct Plane {
     const unsigned char* host = nullptr;
     unsigned char* pool       = nullptr;
-    int words                 = 0; // 8-byte words of one block's rows of one head
+    int block_bytes           = 0; // one block's rows of one head
     int row_bytes             = 0;
 };
 
@@ -233,34 +233,58 @@ __global__ void __launch_bounds__(kResolveThreads)
     }
 }
 
-// Copy k of the last resolve: block b's rows of every head and plane, from its host page into
-// its slot, in 8-byte words.
+// One Word of copy k of the last resolve: word `rest` of block b's rows of every plane and head,
+// from its host page into its slot.
+template <typename Word>
+__device__ __forceinline__ void copy_word(const KvStreamMap& m, const Planes& planes, int k,
+                                          int rest) {
+    constexpr int kWord = static_cast<int>(sizeof(Word));
+    int a               = 0;
+    while (rest >= planes.plane[a].block_bytes / kWord * planes.heads) {
+        rest -= planes.plane[a].block_bytes / kWord * planes.heads;
+        ++a;
+    }
+    const Plane& plane   = planes.plane[a];
+    const int words      = plane.block_bytes / kWord;
+    const int head       = rest / words;
+    const int word       = rest - head * words;
+    const long long b    = m.copy_block[k];
+    const long long slot = m.copy_slot[k];
+    const auto logical   = b / kBlocksPerPage;
+    const long long page = planes.table ? planes.table[logical] : logical;
+    const int within     = static_cast<int>(b % kBlocksPerPage) * kKvStreamPageTokens;
+    const long long source = ((page * planes.heads + head) * kHostPage + within) * plane.row_bytes;
+    const long long target = ((slot * planes.heads + head) * kKvStreamPageTokens) * plane.row_bytes;
+    reinterpret_cast<Word*>(plane.pool + target)[word] =
+        reinterpret_cast<const Word*>(plane.host + source)[word];
+}
+
+// The copies of the last resolve: block b's rows of every head and plane, from its host page into
+// its slot. Fewer copies than CTAs (a decode call's one or two written blocks) spread one Word a
+// thread over the whole grid, so that all their reads cross the bus at once; more take one CTA a
+// copy in 8-byte words, which read a bus-bound run of many F16 blocks faster than 16-byte words.
+template <typename Word>
 __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Planes planes) {
     const int copies = m.control[2];
-    int per_block    = 0;
-    for (int a = 0; a < planes.count; ++a) per_block += planes.plane[a].words * planes.heads;
-    for (int k = blockIdx.x; k < copies; k += gridDim.x) {
-        const long long b    = m.copy_block[k];
-        const long long slot = m.copy_slot[k];
-        const auto logical = b / kBlocksPerPage;
-        const long long page = planes.table ? planes.table[logical] : logical;
-        const int within     = static_cast<int>(b % kBlocksPerPage) * kKvStreamPageTokens;
-        for (int i = threadIdx.x; i < per_block; i += blockDim.x) {
-            int rest = i, a = 0;
-            while (rest >= planes.plane[a].words * planes.heads) {
-                rest -= planes.plane[a].words * planes.heads;
-                ++a;
-            }
-            const Plane& plane = planes.plane[a];
-            const int head     = rest / plane.words;
-            const int word     = rest % plane.words;
-            const long long source =
-                ((page * planes.heads + head) * kHostPage + within) * plane.row_bytes;
-            const long long target =
-                ((slot * planes.heads + head) * kKvStreamPageTokens) * plane.row_bytes;
-            reinterpret_cast<uint2*>(plane.pool + target)[word] =
-                reinterpret_cast<const uint2*>(plane.host + source)[word];
+    if (copies < static_cast<int>(gridDim.x)) {
+        constexpr int kWord = static_cast<int>(sizeof(Word));
+        int per_block       = 0;
+        for (int a = 0; a < planes.count; ++a) {
+            per_block += planes.plane[a].block_bytes / kWord * planes.heads;
         }
+        const int total  = copies * per_block;
+        const int stride = static_cast<int>(gridDim.x * blockDim.x);
+        for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < total;
+             i += stride) {
+            const int k = i / per_block;
+            copy_word<Word>(m, planes, k, i - k * per_block);
+        }
+        return;
+    }
+    int per_block = 0;
+    for (int a = 0; a < planes.count; ++a) per_block += planes.plane[a].block_bytes / 8 * planes.heads;
+    for (int k = blockIdx.x; k < copies; k += gridDim.x) {
+        for (int i = threadIdx.x; i < per_block; i += blockDim.x) copy_word<uint2>(m, planes, k, i);
     }
 }
 
@@ -397,7 +421,7 @@ Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
         require(row_bytes * kKvStreamPageTokens % 8 == 0, "a block's rows must be whole words");
         out.plane[out.count++] = Plane{static_cast<const unsigned char*>(h.data),
                                        static_cast<unsigned char*>(p.data),
-                                       row_bytes * kKvStreamPageTokens / 8, row_bytes};
+                                       row_bytes * kKvStreamPageTokens, row_bytes};
     };
     plane(host.k_pages, pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype);
     plane(host.v_pages, pool.v_pages, layout.value.data_leading_extent, layout.value.data_dtype);
@@ -523,7 +547,19 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
         static_cast<const int*>(counts.data), tokens);
     CUDA_CHECK(cudaGetLastError());
-    copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    // 16-byte words where every block's rows of a head start on one: rows of a multiple of 4 bytes.
+    bool wide = true;
+    for (int a = 0; a < planes.count; ++a) {
+        const Plane& plane = planes.plane[a];
+        wide = wide && plane.row_bytes % 4 == 0 &&
+               reinterpret_cast<std::uintptr_t>(plane.host) % 16 == 0 &&
+               reinterpret_cast<std::uintptr_t>(plane.pool) % 16 == 0;
+    }
+    if (wide) {
+        copy_kernel<uint4><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    } else {
+        copy_kernel<uint2><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
