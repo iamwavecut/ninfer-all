@@ -181,6 +181,7 @@ int resident_preload(DeviceContext& device, bool disk, const std::filesystem::pa
     options.pair_capacity = kPairs;
     options.cache_bytes   = 64ULL << 20;
     options.staging_bytes = 512ULL << 10; // force reuse of both halves inside one layer
+    options.direct_bytes  = 512ULL << 10;
     options.disk          = disk_reads;
     options.suspendable   = !disk && vmm::granularity(device.device) != 0;
     Fixture fixture(disk, path);
@@ -307,6 +308,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     options.pair_capacity = kPairs;
     options.cache_bytes = cache;
     options.staging_bytes = 4096; // exercise repeated DMA half reuse inside one blob
+    options.direct_bytes  = 4096;
     options.suspendable = true;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
@@ -406,6 +408,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer wide(kPairs * 4), narrow(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -545,6 +548,7 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
     options.pair_capacity = kPairs;
     options.cache_bytes   = 3 * kLayers * (kGu + kDown + 2 * kTail + 512);
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.tier.every    = 1; // a round at every pass
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     const int slots = int(delivery.memory().cache_slots) / kLayers;
@@ -622,6 +626,7 @@ int failure_control(DeviceContext& device, const std::filesystem::path& path, bo
     options.pair_capacity = kPairs;
     options.cache_bytes = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -950,6 +955,7 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 64ULL << 20; // every expert
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.suspendable   = true;
     options.elastic       = true;
     options.lend_banks    = false; // the banks serve every miss the cache's slots do not hold
@@ -1062,6 +1068,7 @@ int lent_banks(DeviceContext& device, bool disk, const std::filesystem::path& pa
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.direct_bytes  = 4096;
     options.suspendable   = true;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);

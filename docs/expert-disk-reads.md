@@ -14,7 +14,17 @@ Both options require `--expert-residency disk`; startup refuses `--expert-mirror
 ## How the experts are read
 
 Eight threads read a call's missing experts into pinned host memory, up to 512 KiB at a time, and
-each expert leaves for the GPU as soon as its own bytes have arrived. Qwen3.8-Flash-Next has readers
+each expert leaves for the GPU as soon as its own bytes have arrived. The threads fill one of two 8
+MiB halves of that memory while the GPU copies the experts of the other. With the file in the page
+cache and no drafts, halves of 64 MiB took 2.03 to 2.05 and 9.39 to 9.40 s to the first token of
+4,096 and 64,000 tokens of Mistral 5 Nano on an RTX 4090 against 1.87 to 1.88 and 9.23 to 9.25 s,
+1.33 to 1.77 and 6.66 to 6.70 s against 0.97 to 1.03 and 6.28 to 6.35 s on an RTX 5090, and 0.60 to
+0.69 and 6.52 to 6.57 s against 0.46 to 0.49 and 5.88 to 5.89 s for 4,782 and 72,014 tokens of Gemma
+4 26B-A4B with a 4 GiB cache on the RTX 5090, and Nano's 2.89 to 3.06 and 19.13 to 19.44 s against
+2.46 to 2.49 and 18.94 to 18.97 s on an RTX 3090 with an EPYC 7B12; decode kept its rate. Halves of
+4 MiB were slower on the RTX 4090 (2.00 to 2.01 and 9.38 to 9.39 s), about as fast on the RTX
+5090 and slightly faster on the RTX 3090 (2.34 to 2.37 and 18.73 to 18.78 s); halves of 2 and 1 MiB
+were slower on the RTX 5090. Qwen3.8-Flash-Next has readers
 of its own, also with several threads. The reads are ordinary positioned reads, which containers
 allow.
 
