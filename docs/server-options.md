@@ -925,7 +925,7 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 **Default** graphs on, including Flash-Next host and disk experts under WDDM. See `--cuda-graph` for exceptions.
 
-Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Mistral 5 Nano then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
+Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano and Muse Glimmer then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 
 #### `--cuda-graph`
 
@@ -1378,10 +1378,9 @@ A thinking request samples its reasoning and its answer with one preset. Post-th
 switches the device sampler once, at the first decode round after the model closes its reasoning
 block, to a second preset: the thinking preset with temperature `0.2`. A model that opens its
 reasoning itself (Inkling 2, and Flint and Gemma 4 while thinking is on) switches when it closes its
-first reasoning block, or at its first answer byte when it answers without reasoning. Gemma 4,
-Flint, Inkling 2, DeepSeek-V4.1 and Qwen3.8-Flash-Next decode such a request without drafts until
-the switch; on the other models, tokens that a speculative round accepts together with the close
-keep the reasoning sampler. It is off by default. The server enables
+first reasoning block, or at its first answer byte when it answers without reasoning. The other
+families decode such a request without drafts until the switch; on the Qwen3.5-core models, tokens
+that a speculative round accepts together with the close keep the reasoning sampler. It is off by default. The server enables
 it for every thinking request with `--post-thinking` or any `--post-thinking-*` override; a single
 request enables it with a `post_thinking` object on Chat Completions, Responses or Messages:
 

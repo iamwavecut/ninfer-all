@@ -123,7 +123,8 @@ Without `--spec`, one request at a time (`--max-concurrency 1`) drafts with DFla
 round, verified through the first draft at or below 0.7 (`--draft-min-p 0.7`), beside a context
 lookup of 8 tokens (`--lookup-ngram 8`) that proposes where the reply repeats its context. An
 artifact without the drafter drafts by the lookup alone. `--spec dflash2 --draft-tokens N` takes 1
-to 15 drafts; `--spec none` turns drafting off. Several requests decode without drafts.
+to 15 drafts; `--spec none` turns drafting off. With `--max-concurrency` above 1 the Engine chooses
+no drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`.
 
 After a 4,097-token document, 128 greedy tokens decode at 83.3 tok/s with the default against
 55.8 without drafts on an RTX 3090 (56 of the 72 drafts accepted in 40 DFlash2 rounds), and at
