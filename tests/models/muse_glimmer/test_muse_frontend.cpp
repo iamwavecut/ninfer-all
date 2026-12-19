@@ -249,7 +249,7 @@ fi::ChatRenderOptions render_options(const OrderedJson& item) {
 
 const OrderedJson& case_named(const OrderedJson& cases, std::string_view name) {
     for (const OrderedJson& item : cases) {
-        if (item.at("name") == name) { return item; }
+        if (item.at("name").get_ref<const std::string&>() == name) { return item; }
     }
     throw std::runtime_error("no chat case " + std::string(name));
 }
