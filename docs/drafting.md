@@ -10,13 +10,17 @@ The [default drafter](https://iamwavecut.github.io/ninfer-all/docs/options.html#
 Use `--spec none` for a baseline without drafts. For the Qwen3.5 family, select MTP, the 35B-A3B DFlash or the Qwen3.8-27B
 DFlash2 backend with one to fifteen draft positions. Only one backend can be enabled per Engine.
 Drafts go through the artifact's optimized proposal head when it stores one: a vocabulary shortlist
-(131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step, for the memory
-of that matrix (0.3 GiB with the 27B GSQ-RCO IQ3_S artifact). The converter takes the most frequent
-tokens of its ranking and 1,024 Russian ones that ranking holds too few of
-(`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds 99.61% of
-the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat (99.72%).
-Artifacts converted before this change keep the shortlist without them. `--lm-head-draft` requires the
-proposal head and `--full-draft-head` keeps the full output head; both need a selected backend.
+(131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step. Where those rows
+are the output head's own GGUF rows (any block type but PTQ1_0, as in the 27B GSQ-RCO IQ3_S and
+Qwen4-35B-A3B's GGUF conversions), the drafts read them from the output head and the copy stays in
+the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (Bonsai 2's
+PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6` or `--tensor-parallel`). The
+converter takes the most frequent tokens of its ranking and 1,024 Russian ones that ranking holds
+too few of (`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds
+99.61% of the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat
+(99.72%). Artifacts converted before this change keep the shortlist without them. `--lm-head-draft`
+requires the proposal head and `--full-draft-head` keeps the full output head; both need a selected
+backend.
 Both masked-draft backends may be combined with `--vision`:
 
 ```bash

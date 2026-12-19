@@ -120,21 +120,27 @@ The artifacts carry Meta's
 [DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) as
 their `dflash2` component: five sliding-window layers over the anchor token and 15 mask positions,
 a grouped convolution around each branch, a context ring projected from the target's hidden states
-after its layers 1, 13, 25, 37 and 49, the target's head and a candidate selector. A round drafts
-a block of up to 15 tokens in one pass, and the target verifies them in one call.
+after its layers 1, 13, 25, 37 and 49, the target's head and a candidate selector. The selector
+takes the head's logits as the release's drafter computes them, without the target's
+output_multiplier and soft cap. A round drafts a block of up to 15 tokens in one pass, and the
+target verifies them in one call.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) drafts with DFlash2: 4 tokens a
-round, verified through the first draft at or below 0.7 (`--draft-min-p 0.7`), beside a context
-lookup of 8 tokens (`--lookup-ngram 8`) that proposes where the reply repeats its context. An
+round, every one verified, beside a context lookup of 8 tokens (`--lookup-ngram 8`) that proposes
+where the reply repeats its context. An
 artifact without the drafter drafts by the lookup alone. `--spec dflash2 --draft-tokens N` takes 1
 to 15 drafts; `--spec none` turns drafting off. With `--max-concurrency` above 1 the Engine chooses
 no drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`.
 
-After a 4,097-token document, 128 greedy tokens decode at 83.3 tok/s with the default against
-55.8 without drafts on an RTX 3090 (56 of the 72 drafts accepted in 40 DFlash2 rounds), and at
-208.6 against 117.1 tok/s on an RTX 5090 ([measurements](#measurements)). Longer drafts cost more
-than they gain on the RTX 3090: 8 a round decode at 60.6 tok/s (59 of 270 accepted), 15 at
-51.3 tok/s (58 of 483), the lookup alone at 74.5 tok/s (30 of 35 in 5 rounds).
+After a 4,097-token document, 512 greedy tokens decode at 131.6 tok/s with the default against
+46.3 without drafts on an RTX 3090 (383 drafts accepted in 97 rounds), at 219.4 against 57.8 on an
+RTX 4090 and at 379.6 against 98.3 on an RTX 5090. Before the selector took the unscaled logits,
+the default with the 0.7 floor decoded at 108.7, 163.2 and 286.5 tok/s, and 4 DFlash2 drafts
+without the lookup at 83.6, 136.9 and 245.7 against 94.9, 152.6 and 272.3 now. Longer drafts gain
+little on the RTX 3090, whose verification of more rows costs more: 8 a round decode at
+94.2 tok/s (373 accepted in 105 rounds), 15 at 85.3 (381 in 97); on the RTX 4090 at 180.2 and
+177.0 tok/s. A reasoning prompt drafts deeper: 15 drafts a round on the RTX 4090 accept 426 tokens
+in 54 rounds and decode at 330.3 tok/s, against 243.5 before.
 
 A drafted round verifies its rows with other kernels than a one-token step, and their sums run in
 another order, so a greedy reply with drafts can part from one without where two tokens' logits
@@ -271,22 +277,25 @@ Each row is one greedy `ninfer` request with a document of the given length and 
 (`--max-context 65536 --temperature 0`), on the base artifact with the build that added the family
 (2026-12-19), except the RTX 4090 and RTX 3090 rows: a later build of the same day with
 `--fast-prefill`. Every card ran at its default power limit. The first token and the prompt rate are
-from the request without drafts; the last column is the default drafting (DFlash2, 4 drafts, and a
-lookup of 8).
+from the request without drafts. The last column is the default drafting
+([Drafting](#drafting)), measured with a later build of the same day; the Tesla V100 and Quadro RTX
+6000 values are from the earlier default, which verified the drafts through the first at or below
+0.7 (`--draft-min-p 0.7`) and gave the selector the head's logits times output_multiplier, and so
+are the comparisons below that name the default drafting.
 
 | Card | Matrices | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafting, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX 5090, 600 W | W4A4 MLPs (default) | 4,097 | 0.42 s | 9,800 | 117.1 | 208.6 |
-| | | 64,000 | 8.0 s | 7,970 | 109.0 | 175.1 |
+| RTX 5090, 600 W | W4A4 MLPs (default) | 4,097 | 0.42 s | 9,800 | 117.1 | 267.9 |
+| | | 64,000 | 8.0 s | 7,970 | 109.0 | 234.5 |
 | | `--nvfp4-w4a16` | 4,097 | 1.1 s | 3,590 | 116.4 | — |
 | | `--nvfp4-w4a8-int` | 4,097 | 1.0 s | 3,910 | 111.4 | — |
 | | | 64,000 | 17.7 s | 3,620 | 103.9 | — |
-| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 | 120.1 |
-| | | 64,000 | 28.9 s | 2,210 | 65.0 | 107.0 |
-| | `--fast-prefill` | 4,097 | 1.3 s | 3,050 | 68.1 | 122.6 |
-| | | 64,000 | 22.7 s | 2,820 | 65.0 | 115.7 |
-| RTX 3090, 350 W | W4A16 (default) | 4,097 | 2.9 s | 1,400 | 54.6 | 83.8 |
-| | | 64,000 | 49.6 s | 1,290 | 49.2 | — |
+| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 | 152.6 |
+| | | 64,000 | 28.9 s | 2,210 | 65.0 | 143.2 |
+| | `--fast-prefill` | 4,097 | 1.3 s | 3,050 | 68.1 | 152.6 |
+| | | 64,000 | 22.7 s | 2,820 | 65.0 | 158.1 |
+| RTX 3090, 350 W | W4A16 (default) | 4,097 | 2.9 s | 1,400 | 54.6 | 96.5 |
+| | | 64,000 | 49.6 s | 1,290 | 49.2 | 99.6 |
 | | `--nvfp4-w4a8-int` | 4,097 | 3.1 s | 1,340 | 59.9 | — |
 | | | 64,000 | 52.7 s | 1,210 | 53.6 | — |
 | Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 | 39.3 |

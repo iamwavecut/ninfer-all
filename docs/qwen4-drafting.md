@@ -305,7 +305,8 @@ drafts at the floor 0.5, 14 prompts of 400 tokens, one greedy and one sampled pa
 | before, automatic MTP | 450.2 | 459.9 | 417.6 | 444.4 | 545.8 | 416.4 | 446.7 |
 | now, automatic MTP | 535.7 | 552.7 | 500.4 | 522.4 | 619.5 | 508.7 | 528.3 |
 
-The proposal head takes 178 MiB more device memory. Under tensor parallelism, which has no rows of
+The proposal head took 178 MiB more device memory; the drafts now read its rows from the output
+head, whose GGUF rows they are, and the copy stays in the file. Under tensor parallelism, which has no rows of
 the text's tokens, the drafts keep the whole head unless `--lm-head-draft` asks for the proposal
 head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on prose. A drafter
 attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached

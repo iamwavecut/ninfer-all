@@ -3,6 +3,7 @@
 #include "artifact/binder.h"
 #include "core/qtype.h"
 #include "models/expert_pinning.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -224,9 +225,14 @@ bind_attention_shares(Bindings& bindings, const TextConfig& config, const std::s
                                       const std::string& component);
 void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& config,
                   const TextConfig& target);
-[[nodiscard]] ProposalWeights bind_proposal(Bindings& bindings, const artifact::Proposal& proposal,
-                                            const TextConfig& target, const LoadOptions& options,
-                                            std::uint32_t public_tokens);
+// The proposal head the drafts project through: the stored one, or, given the text head `head`,
+// that head's rows when the stored proposal is a copy of them (`check` reads which rows) and
+// neither tensor parallelism nor a load-time transcode of the head (--lm-head-q4/q6) applies.
+[[nodiscard]] ProposalWeights bind_proposal(
+    Bindings& bindings, const artifact::Proposal& proposal, const TextConfig& target,
+    const LoadOptions& options, std::uint32_t public_tokens,
+    std::optional<WeightId> head = std::nullopt,
+    models::ProposalRowCheck check = models::ProposalRowCheck::Sampled);
 // --lm-head-q4/q6, --embedding-q4/q6 and --mtp-experts-q4: validate the combination and request
 // the load-time transcodes on the selected parameters.
 void apply_storage_trades(Bindings& bindings, const Config& config, const ModelWeights& weights,

@@ -167,8 +167,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         if (!proposal) {
             throw artifact::ArtifactError("selected proposal head is absent from artifact");
         }
-        out->weights.proposal = loading::bind_proposal(bindings, *proposal, text, options,
-                                                       out->resources.public_token_count);
+        out->weights.proposal = loading::bind_proposal(
+            bindings, *proposal, text, options, out->resources.public_token_count,
+            out->weights.text.output_head, models::ProposalRowCheck::Every);
         if (out->config.draft && out->config.draft->dflash2) {
             const auto domain =
                 proposal->indexed ? proposal->rows : out->resources.public_token_count;
@@ -198,9 +199,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     for (const WeightId share : head_shares.shares) {
         head_shares.uses.push_back(bindings.use(share, "text/final_hidden"));
     }
+    // Drafts that read the text head's rows (a proposal head stored as a copy of them) read it
+    // through the head's own use: the head declares no drafter input beside a proposal head.
+    const bool head_rows = out->weights.proposal && out->weights.proposal->head_rows;
+    const auto draft_input = [&](std::string_view component) {
+        return head_rows ? std::string("text/final_hidden")
+                         : std::string(component) + "/final_hidden";
+    };
     if (out->weights.mtp) {
         out->weights.mtp->output_head_use =
-            bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+            bindings.use(out->weights.mtp->output_head, draft_input("mtp"));
         // Drafts without a proposal head project the output head's shares through MTP's input.
         if (!out->weights.proposal && !head_shares.shares.empty()) {
             auto& drafts = out->weights.mtp->output_head_shares;
@@ -212,9 +220,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         }
     }
     if (out->weights.draft) {
-        out->weights.draft->output_head_use =
-            bindings.use(out->weights.draft->output_head,
-                         std::string(options.speculative_component()) + "/final_hidden");
+        out->weights.draft->output_head_use = bindings.use(
+            out->weights.draft->output_head, draft_input(options.speculative_component()));
     }
     out->activation_tally = bindings.policy_tally();
     out->pending          = std::move(bindings.weights);
@@ -316,10 +323,11 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
     if (options.proposal_enabled() && proposal) {
         // Sized only: plan_load checks the head's rows against the tokenizer's public tokens.
         const std::size_t first = bindings.weights.size();
-        const ProposalWeights bound = loading::bind_proposal(
-            bindings, *proposal, text, options, std::numeric_limits<std::uint32_t>::max());
+        const ProposalWeights bound =
+            loading::bind_proposal(bindings, *proposal, text, options,
+                                   std::numeric_limits<std::uint32_t>::max(), weights.output_head);
         if (proposal_head != nullptr) {
-            *proposal_head = parameter_bytes(reader, bindings, bound.head);
+            *proposal_head = bound.head_rows ? 0 : parameter_bytes(reader, bindings, bound.head);
         }
         out += bound_since(first);
     }

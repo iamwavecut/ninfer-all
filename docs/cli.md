@@ -125,7 +125,8 @@ GPU residency is frozen when the Engine starts
   Qwen3.8-Flash-Next, Qwen4-35B-A3B, Muse Glimmer) load only the selected speculative backend;
 - `--spec dspine --draft-model PATH` loads that drafter artifact on the device of the model's head
   and derives its head-write table from the head;
-- a speculative backend loads the artifact's optimized proposal head when it stores one, unless
+- a speculative backend loads the artifact's optimized proposal head when it stores one, or reads
+  its rows from the output head where they are that head's own GGUF rows, unless
   `--full-draft-head` keeps the drafts on the full output head and omits it;
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
 - `--vision` loads the weights, expands the one Program workspace for Vision encode/handoff, and
