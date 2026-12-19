@@ -106,6 +106,7 @@ constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 // weights leave room for the requests' whole context and for this much beside it at hidden 2048,
 // which the widest prompt step, the recurrent states with their snapshots, the graphs and the
 // margins take (Qwen4-35B-A3B with MTP and Vision: 2,223 MiB on an RTX 4090, and 384 of margin).
+// The shared-slot choice for partly pinned A3B experts keeps the same room beside the weights.
 constexpr std::uint64_t kVisionRoom = 2608ULL << 20;
 
 // Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
@@ -437,11 +438,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
-    // A3B with part of its banks in files and an explicit all-GPU split decodes
-    // faster from shared slots. Keep per-layer staging for CPU products, explicit
-    // profiles and buffer policies. A small explicit cap may not hold a stream call.
+    // A3B with part of its banks in files and an explicit all-GPU split may take the shared slots
+    // (below). Keep per-layer staging for CPU products, explicit profiles and buffer policies. A
+    // small explicit cap may not hold a stream call.
     const auto& experts = options.hybrid_experts;
-    load.stream_partial =
+    const bool stream_candidate =
         load.experts == ExpertResidency::Host && text.hidden_size == 2048 &&
         text.num_experts == 256 && device.size() == 1 && options.max_concurrency == 1 &&
         experts.dma_share == 1.0F && !options.expert_cache_bytes && !experts.mapped_misses &&
@@ -487,6 +488,22 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         load.vision_overlay = needed > free;
         options.vision_residency =
             load.vision_overlay ? VisionResidency::Overlay : VisionResidency::Resident;
+    }
+    // The shared slots run without CUDA Graphs and copy each call's misses through the stream
+    // pool: they decode faster only where the automatic cache holds under half of the routed
+    // experts, and per-layer staging is faster where it holds more (docs/flash-experts.md). The
+    // cache's room is what the device has left beside the other weights, the requests' context and
+    // the step's buffers.
+    if (stream_candidate) {
+        std::uint64_t free = 0;
+        {
+            RankBinding bind(device, 0);
+            free = device.free_bytes();
+        }
+        const std::uint64_t routed = models::qwen4_exp::routed_expert_bytes(reader, load);
+        const std::uint64_t fixed  = models::qwen4_exp::weight_bytes(reader, load) - routed +
+                                    context_bytes(text, options, mtp) + kVisionRoom;
+        load.stream_partial = 2 * (free > fixed ? free - fixed : 0) < routed;
     }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::qwen4_exp::load_model(reader, load, device, &options.startup_observer,

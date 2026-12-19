@@ -1389,6 +1389,12 @@ std::uint64_t weight_bytes(const artifact::Reader& reader, const LoadOptions& op
            });
 }
 
+std::uint64_t routed_expert_bytes(const artifact::Reader& reader, const LoadOptions& options) {
+    return models::stored_bytes(reader, [&](std::string_view name) {
+        return loads(options, name) && name.find("/moe/experts/") != std::string_view::npos;
+    });
+}
+
 std::vector<double> default_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed) {
