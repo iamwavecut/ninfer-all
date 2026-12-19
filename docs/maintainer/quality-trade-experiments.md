@@ -97,10 +97,11 @@ kernel's measurements and rejected variants are in the header of
 `--fast-prefill` turns on the lossy prompt routes a family offers beyond its defaults. A
 Qwen3.5-core model takes `--prefill-cublas` with its projections, at that option's cost (above):
 Qwen3.8-27B on an RTX 3090 with the default chunks prefilled 4,235 tokens at 2,290 tok/s instead of
-1,640 and 68,622 at 1,520 instead of 1,220, with 368.2 MiB of workspace instead of 150.8. The GGUF
-families (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and the Flash-Next family's GGUF conversions)
-already round a prompt's inputs to Q8_1; they and Dexter keep their routes. So do the Flash-Next
-family's NVFP4 experts, whose int8 route (`--nvfp4-w4a8-int`) changes decode too.
+1,640 and 68,622 at 1,520 instead of 1,220, with 368.2 MiB of workspace instead of 150.8, and scored
+the same perplexity as `--prefill-cublas` (4.352095, `--quick`). The GGUF families (Gemma 4, Flint,
+DeepSeek-V4.1, Inkling 2 and the Flash-Next family's GGUF conversions) already round a prompt's
+inputs to Q8_1; they and Dexter keep their routes. So do the Flash-Next family's NVFP4 experts,
+whose int8 route (`--nvfp4-w4a8-int`) changes decode too.
 
 In Mistral 5 Nano, and in Flash, which runs the same code, a prompt call's products of the text
 layers' matrices with BF16 outputs round each matrix to ggml Q8_0 blocks (32 int8 values and an FP16
