@@ -2648,17 +2648,18 @@ private:
                                                   std::uint32_t chunks, std::uint32_t overlap,
                                                   Clock::time_point started) {
         if (request.cancelled.load(std::memory_order_acquire)) { return false; }
-        if (admission_check_pending_.load(std::memory_order_acquire) && !materializing_ &&
-            std::any_of(slots_.begin(), slots_.begin() + max_concurrency_,
-                        [](const auto& slot) { return slot == nullptr; })) {
-            return false;
-        }
-        bool waiting = (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
+        bool queued;
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_) { return false; }
-            waiting = waiting || !pending_.empty();
+            queued = !pending_.empty();
         }
+        if (scheduler_.yield_prefill_for_admission(
+                queued, admission_check_pending_.load(std::memory_order_acquire),
+                materializing_.has_value(), std::span(slots_).first(max_concurrency_))) {
+            return false;
+        }
+        const bool waiting = queued || (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
         return chunks < kOverlappedChunksPerStage * overlap ||
                (!waiting && Clock::now() - started < kOverlappedStepTime);
     }

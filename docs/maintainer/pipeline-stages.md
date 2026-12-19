@@ -127,7 +127,8 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
   slots of every tap's link.
 - **When a step ends.** The Engine asks after each chunk whether the step goes on
   (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
-  waiting request that a free lane can take, or a cancellation, ends it at the next chunk. Other
+  waiting request that a free lane can take, or a cancellation, ends it at the next chunk.
+  An admission check with an empty queue leaves the pipeline running even with free lanes. Other
   prompts and a full Engine's queue let it run four chunks a stage, which keeps about four fifths of
   the gain. While another request generates, a step stays one chunk, so that the stream waits for
   one chunk between its tokens as on one device. Where a checkpoint is captured, the stages drain.
