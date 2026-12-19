@@ -153,11 +153,18 @@ struct Executor::Impl {
     ExecutorOptions options;
     const TextConfig& config;
     cudaStream_t stream = nullptr;
-    // Set while a prompt pass runs under fast_prefill (PromptRoutes): project() takes its routes.
+    // Set while a prompt pass of more than kNarrowPassRows rows runs under fast_prefill
+    // (PromptRoutes): project() takes its routes. A narrower pass (the span that closes the
+    // reasoning, a short turn) keeps the default routes: the int8 kernel pads its token tile to 128
+    // columns, and an RTX 4090 ran passes of 16 to 64 rows slower on it than on the default route
+    // (docs/muse-glimmer.md#fast-prefill).
+    static constexpr int kNarrowPassRows = 64;
     bool prompt_routes = false;
     struct PromptRoutes {
         Impl& impl;
-        explicit PromptRoutes(Impl& i) : impl(i) { impl.prompt_routes = impl.options.fast_prefill; }
+        PromptRoutes(Impl& i, int rows) : impl(i) {
+            impl.prompt_routes = impl.options.fast_prefill && rows > kNarrowPassRows;
+        }
         ~PromptRoutes() { impl.prompt_routes = false; }
         PromptRoutes(const PromptRoutes&)            = delete;
         PromptRoutes& operator=(const PromptRoutes&) = delete;
@@ -1466,8 +1473,8 @@ struct Executor::Impl {
     // of each piece over its own sequence. Branches come with one piece.
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
               std::span<const std::uint32_t> branches, std::uint32_t shared) {
-        const PromptRoutes routes(*this);
         const int t = int(tokens.size());
+        const PromptRoutes routes(*this, t);
         // No logits: a full last block only writes its keys and values (Executor::forward),
         // unless the drafter reads its output.
         const bool kv_only   = std::all_of(pieces.begin(), pieces.end(),
@@ -1924,13 +1931,20 @@ struct Executor::Impl {
     }
 
     void warm_up() {
-        // The prompt route once (kernels load at first launch), then each decode batch's graph and
-        // each verification width's. The drafter drafts at every width once. With the KV page pool
-        // only the batches whose sequences it holds at once; the others capture while serving.
+        // The prompt route once (kernels load at first launch), under fast_prefill also a pass wide
+        // enough for its int8 route, then each decode batch's graph and each verification width's.
+        // The drafter drafts at every width once. With the KV page pool only the batches whose
+        // sequences it holds at once; the others capture while serving.
         if (spine) { spine->prepare(stream); }
         const std::vector<std::int32_t> prompt(std::min<std::uint32_t>(options.prefill_chunk, 16),
                                                2);
         forward(0, prompt, 1);
+        if (options.fast_prefill) {
+            positions[0] = 0;
+            const std::vector<std::int32_t> wide(
+                std::min<std::uint32_t>(options.prefill_chunk, kNarrowPassRows + 1), 2);
+            forward(0, wide, 1);
+        }
         if (spine) {
             const std::uint32_t s      = 0;
             const std::int32_t anchor = 2;

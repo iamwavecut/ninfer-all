@@ -281,10 +281,10 @@ lookup of 8).
 | | `--nvfp4-w4a16` | 4,097 | 1.1 s | 3,590 | 116.4 | — |
 | | `--nvfp4-w4a8-int` | 4,097 | 1.0 s | 3,910 | 111.4 | — |
 | | | 64,000 | 17.7 s | 3,620 | 103.9 | — |
-| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 | — |
-| | | 64,000 | 28.9 s | 2,220 | 65.0 | — |
-| | `--fast-prefill` | 4,097 | 1.3 s | 3,060 | 67.2 | — |
-| | | 64,000 | 22.7 s | 2,820 | 64.1 | — |
+| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 | 120.1 |
+| | | 64,000 | 28.9 s | 2,210 | 65.0 | 107.0 |
+| | `--fast-prefill` | 4,097 | 1.3 s | 3,050 | 68.1 | 122.6 |
+| | | 64,000 | 22.7 s | 2,820 | 65.0 | 115.7 |
 | RTX 3090, 350 W | W4A16 (default) | 4,097 | 2.9 s | 1,400 | 54.6 | 83.8 |
 | | | 64,000 | 49.6 s | 1,290 | 49.2 | — |
 | | `--nvfp4-w4a8-int` | 4,097 | 3.1 s | 1,340 | 59.9 | — |
@@ -326,7 +326,11 @@ prompt rate unchanged on both (4,097 tokens).
 `--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
 tensor cores, as `--nvfp4-w4a8-int` runs every pass, and leaves decode, verification and the head
 on their routes: an RTX 4090 reached the first token of the 64,000-token document in 22.7 s
-instead of 28.9 s (table above), with 44 MiB more workspace. Over 63,260 tokens of WikiText the
+instead of 28.9 s (table above), with 44 MiB more workspace. A pass of 64 rows or fewer, such as
+the span that closes the reasoning or a short turn, keeps the default routes: the int8 kernel pads
+its token tile to 128 columns, and on the RTX 4090 a pass of 16 rows took 55.8 ms on it against
+22.9 ms, of 64 rows 64.6 ms against 61.0 ms, and of 80 rows 58.5 ms against 83.1 ms (one
+perplexity window a pass). Over 63,260 tokens of WikiText the
 mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes: on an RTX 3090
 the int8 prompt passes took 52.7 s against the default's 49.6 s (three runs each, within 1%), and
 Blackwell's W4A4 MLPs are faster than both ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
