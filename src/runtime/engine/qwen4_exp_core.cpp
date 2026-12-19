@@ -14,6 +14,7 @@
 #include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "models/proposal_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
@@ -458,6 +459,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                              options.vision_residency == VisionResidency::Overlay;
     load.mtp          = mtp;
     load.proposal     = proposal;
+    // A proposal head that is the head's own rows is read from the head: its copy stays in the file.
+    load.proposal_head_rows =
+        proposal && models::proposal_reads_head(reader,
+                                                dflash2 ? "dflash2/final_hidden" : "mtp/final_hidden",
+                                                models::ProposalRowCheck::Every);
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     load.ada_fp8      = options.ada_fp8;

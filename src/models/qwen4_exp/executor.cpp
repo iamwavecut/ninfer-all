@@ -2686,15 +2686,31 @@ struct Executor::Impl {
         }
         if (w.proposal) {
             plan.proposal_rows = static_cast<std::int32_t>(w.proposal->rows);
-            plan.proposal      = make_projection(
-                std::vector{model.input(w.proposal->head, "mtp/final_hidden")});
-            plan.proposal_ids = static_cast<const std::int32_t*>(
+            plan.proposal_ids  = static_cast<const std::int32_t*>(
                 direct(model, w.proposal->token_ids, {plan.proposal_rows}, DType::I32).data);
+            plan.proposal = proposal_projection(*w.proposal, "mtp/final_hidden", plan.proposal_ids);
             add_mentions(plan.proposal_rows, plan.proposal_ids);
         }
         plan.layer = make_layer_plan(w.layer, model.head_rank(), model.mtp_config()->num_experts);
         plan.final_mixer = make_hc(model, w.final_mixer, config);
         mtp              = std::move(plan);
+    }
+
+    // The drafts' proposal head `p` over `input`, its rows the tokens `ids`: its own matrix, or
+    // those rows of the text head through an output-row gather (ProposalWeights::head_rows).
+    [[nodiscard]] Projection proposal_projection(const ProposalWeights& p, const char* input,
+                                                 const std::int32_t* ids) const {
+        Projection out = make_projection(std::vector{model.input(p.head, input)});
+        if (!p.head_rows) { return out; }
+        if (out.pieces.size() != 1) {
+            throw std::invalid_argument("the proposal head reads the rows of one text head matrix");
+        }
+        Projection::Piece& piece        = out.pieces.front();
+        piece.weight.weight.n           = static_cast<std::int32_t>(p.rows);
+        piece.weight.weight.output_rows = ids;
+        piece.rows                      = piece.weight.weight.n;
+        out.rows                        = piece.rows;
+        return out;
     }
 
     // The rows of DraftMentions after a proposal head's, where the whole head lies on the head
@@ -2799,10 +2815,10 @@ struct Executor::Impl {
         if (w.proposal) {
             // --lm-head-draft: the artifact's proposal head, its rows the tokens it lists.
             dflash2_head_rows = static_cast<std::int32_t>(w.proposal->rows);
-            dflash2_head      = make_projection(
-                std::vector{model.input(w.proposal->head, "dflash2/final_hidden")});
-            dflash2_head_ids = static_cast<const std::int32_t*>(
+            dflash2_head_ids  = static_cast<const std::int32_t*>(
                 direct(model, w.proposal->token_ids, {dflash2_head_rows}, DType::I32).data);
+            dflash2_head =
+                proposal_projection(*w.proposal, "dflash2/final_hidden", dflash2_head_ids);
             add_mentions(dflash2_head_rows, dflash2_head_ids);
         } else {
             dflash2_head_rows = static_cast<std::int32_t>(config.vocab_size);

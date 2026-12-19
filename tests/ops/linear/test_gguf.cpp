@@ -32,6 +32,7 @@
 #include <exception>
 #include <iostream>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -300,12 +301,37 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
     Weight gathered        = gate;
     gathered.input_columns = static_cast<const std::int32_t*>(columns_device.p);
 
-    const auto product = [&](std::int32_t row0, std::int32_t t, bool permuted) {
+    // An output-row gather (Weight::output_rows): kRows of the 2 kRows stored rows in a scattered
+    // order, and the same rows stored apart. A generator of its own keeps the other draws as they
+    // were.
+    std::mt19937 map_rng(seed ^ 0x5eedu);
+    std::vector<std::int32_t> row_map(2 * kRows);
+    std::iota(row_map.begin(), row_map.end(), 0);
+    std::shuffle(row_map.begin(), row_map.end(), map_rng);
+    row_map.resize(kRows);
+    DeviceBuffer row_map_device(row_map.size() * sizeof(std::int32_t));
+    row_map_device.copy_from_host(row_map.data(), row_map.size() * sizeof(std::int32_t));
+    Weight indexed      = both;
+    indexed.n           = kRows;
+    indexed.output_rows = static_cast<const std::int32_t*>(row_map_device.p);
+    std::vector<std::uint8_t> apart_host(std::size_t(kRows) * row_bytes);
+    for (std::int32_t r = 0; r < kRows; ++r) {
+        std::memcpy(apart_host.data() + std::size_t(r) * row_bytes,
+                    host_blocks.data() + std::size_t(row_map[r]) * row_bytes, row_bytes);
+    }
+    DeviceBuffer apart_device(apart_host.size() + 4096);
+    apart_device.fill(0);
+    apart_device.copy_from_host(apart_host.data(), apart_host.size());
+    const Weight apart = gguf_weight(c.qtype, apart_device.p, kRows, kK);
+
+    const auto product = [&](std::int32_t row0, std::int32_t t, bool permuted,
+                             const std::vector<std::int32_t>* rows = nullptr) {
         std::vector<double> out(std::size_t(kRows) * t);
         for (std::int32_t col = 0; col < t; ++col) {
             for (std::int32_t r = 0; r < kRows; ++r) {
                 double acc = 0;
-                const float* w = exact.data() + std::size_t(row0 + r) * kK;
+                const std::int32_t row = rows != nullptr ? (*rows)[r] : row0 + r;
+                const float* w         = exact.data() + std::size_t(row) * kK;
                 const float* x = x_float.data() + std::size_t(col) * kK;
                 for (std::int32_t i = 0; i < kK; ++i) {
                     acc += double(w[i]) * x[permuted ? columns[i] : i];
@@ -393,6 +419,40 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         failures += run_check("gathered T=" + std::to_string(t), to_float(host),
                               product(0, t, true));
+
+        // The output-row gather reads its rows on the vector kernels at every width, in calls of
+        // at most 64 columns: the products of those rows, and where the rows stored apart take
+        // the same kernels (one call's columns each computed as alone) their bits. PTQ1_0 refuses.
+        if (c.qtype == QType::GGUF_PTQ1_0) {
+            bool refused = false;
+            try {
+                ops::linear(x, indexed, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+            } catch (const std::invalid_argument&) { refused = true; }
+            if (!refused) {
+                std::cerr << "FAIL " << c.name << " took an output-row gather T=" << t << '\n';
+                ++failures;
+            }
+        } else {
+            ops::linear(x, indexed, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+            check(cudaDeviceSynchronize(), "indexed linear");
+            out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
+            failures += run_check("indexed T=" + std::to_string(t), to_float(host),
+                                  product(0, t, false, &row_map));
+            if (t <= ops::gguf::kWideVectorColumns) {
+                std::vector<__nv_bfloat16> stored(host.size());
+                {
+                    ops::detail::GgufColumnsAlone alone(true);
+                    ops::linear(x, apart, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "rows stored apart");
+                out_device.copy_to_host(stored.data(), stored.size() * sizeof(__nv_bfloat16));
+                if (std::memcmp(stored.data(), host.data(), host.size() * sizeof(host[0])) != 0) {
+                    std::cerr << "FAIL " << c.name << " indexed T=" << t
+                              << ": the gathered rows differ from the rows stored apart\n";
+                    ++failures;
+                }
+            }
+        }
 
         std::vector<__nv_bfloat16> residual(std::size_t(kRows) * t);
         for (auto& v : residual) { v = __float2bfloat16(normal(rng)); }
