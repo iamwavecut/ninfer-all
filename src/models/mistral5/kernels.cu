@@ -820,19 +820,19 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, in
 template <class G>
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         int routes, cudaStream_t stream) {
+         int routes, cudaStream_t stream, bool fast) {
     expert_products<G>(l, table, experts, ids, input, intermediate, products, workspace, n, routes,
-                       stream);
+                       stream, fast);
     combine<G>(l, products, weights, result, n, routes, stream);
 }
 
 template <class G>
 void expert_products(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     int routes, cudaStream_t stream) {
+                     int routes, cudaStream_t stream, bool fast) {
     if (n * routes >= grouped_pairs) {
         grouped_experts<G>(l, table, count, ids, input, intermediate, products, workspace, n,
-                           routes, stream);
+                           routes, stream, fast);
     } else {
         narrow_experts<G>(l, table, count, ids, input, intermediate, products, n, routes, stream);
     }
@@ -1122,9 +1122,9 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
     template void route<G>(const float*, Weight, int*, float*, int, int, cudaStream_t,            \
                            const ExpertRouteBias&);                                               \
     template void moe<G>(const Layer&, const void* const*, const int*, const float*, const B*,    \
-                         B*, B*, B*, void*, int, int, cudaStream_t);                              \
+                         B*, B*, B*, void*, int, int, cudaStream_t, bool);                        \
     template void expert_products<G>(const Layer&, const void* const*, int, const int*,           \
-                                     const B*, B*, B*, void*, int, int, cudaStream_t);            \
+                                     const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \

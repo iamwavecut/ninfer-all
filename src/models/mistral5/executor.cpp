@@ -160,6 +160,8 @@ struct Core {
     std::int64_t rounded_end = 0;
     int q8_band              = 0;
     bool integer_layers      = false;
+    // --fast-prefill: a prompt's grouped expert calls in E4M3 where the card has its tensor cores.
+    bool fast_experts = false;
     static constexpr std::size_t kPlaneBytes = std::size_t(64) << 20;
     static constexpr std::int64_t rounded_bytes(std::int64_t values) {
         return (values / 32 * 34 + 255) / 256 * 256;
@@ -1479,7 +1481,7 @@ struct Core {
         } else {
             from.await(on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
-                                        n, routes, on);
+                                        n, routes, on, fast_experts);
         }
     }
 
@@ -1511,7 +1513,7 @@ struct Core {
                                          reinterpret_cast<const B*>(input),
                                          static_cast<B*>(peer.intermediate.p),
                                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n,
-                                         routes, peer.stream);
+                                         routes, peer.stream, fast_experts);
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
@@ -1537,13 +1539,13 @@ struct Core {
         B* products       = tmp + n * routes * width;
         if (!delivery && ranges.empty()) {
             kernels::moe<G>(l, nullptr, ids, share, down, tmp, products, sum, routing.p, n, routes,
-                            stream);
+                            stream, fast_experts);
         } else {
             if (!delivery) {
                 // Rank 0's piece of the banks (the layer's own w1 and w2).
                 kernels::expert_products<G>(l, nullptr, int(ranges[0].second),
                                          static_cast<const int*>(local.p), down, tmp, products,
-                                         routing.p, n, routes, stream);
+                                         routing.p, n, routes, stream, fast_experts);
             } else {
                 // A narrow call's experts at hand run while the others arrive or the CPU computes
                 // them.
@@ -1783,6 +1785,7 @@ struct Core {
         };
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
+        fast_experts   = options.fast_prefill && prompting;
         for (const Layer& l : model.layers) {
             decoded.clear();
             decoded_end = 0;
@@ -1796,6 +1799,7 @@ struct Core {
         }
         keeps_decoded  = false;
         integer_layers = false;
+        fast_experts   = false;
         for (int row = 0; row < n; row += chunk) {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
