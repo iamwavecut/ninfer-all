@@ -21,14 +21,14 @@ using namespace ninfer::test;
 
 namespace {
 
-// The registered profiles: D=72 (the Qwen3.5 and Gemma 4 towers) and D=128 (Mistral 5's Pixtral
-// tower), 16 heads, scale 1/sqrt(D).
+// The registered profiles: D=64 (the Inkling 2 and DeepSeek-V4.1 towers), D=72 (the Qwen3.5 and
+// Gemma 4 towers) and D=128 (Mistral 5's Pixtral tower), 16 heads, scale 1/sqrt(D).
 constexpr int kHeads = 16;
 
 ops::AttentionHeadGeometry geometry_of(int dim) { return {dim, kHeads, kHeads}; }
 
 float scale_of(int dim) {
-    return dim == 72 ? 0.11785113019775792073F : 0.08838834764831844055F;
+    return dim == 64 ? 0.125F : dim == 72 ? 0.11785113019775792073F : 0.08838834764831844055F;
 }
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
@@ -258,7 +258,7 @@ int run_softmax_attention_plain_and_packed_tests() {
     }
 
     int failures = 0;
-    for (const int dim : {72, 128}) {
+    for (const int dim : {64, 72, 128}) {
         const ops::AttentionHeadGeometry geometry = geometry_of(dim);
         if (ops::packed_softmax_attention_workspace_capacity_bytes(geometry, 4, 194, 1, 1) != 0 ||
             ops::packed_softmax_attention_workspace_capacity_bytes(geometry, 4, 194, 1, 3) !=
@@ -285,11 +285,15 @@ int run_softmax_attention_plain_and_packed_tests() {
         failures += run_case(dim, {0, 256}, 2026u, StorageProfile::InterleavedQkv,
                              PublicEntry::CuSeqlensArena);
     }
-    // Mistral 5's tower: one image's patches in one segment, a partial last tile of 64.
+    // The towers' shapes: one image's patches in one segment, a partial last tile of 64; Inkling
+    // 2's class row makes its count odd, its Q, K and V rows interleaved.
     failures += run_case(128, {0, 1100}, 6440u, StorageProfile::Contiguous, PublicEntry::Plain);
     failures +=
         run_case(128, {0, 1100}, 1610u, StorageProfile::Contiguous, PublicEntry::UniformSegments);
-    for (const auto [dim, scale] : {std::pair{72, 0.08838834764831844055F},
+    failures +=
+        run_case(64, {0, 1025}, 4097u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
+    for (const auto [dim, scale] : {std::pair{64, 0.11785113019775792073F},
+                                    std::pair{72, 0.08838834764831844055F},
                                     std::pair{128, 0.11785113019775792073F},
                                     std::pair{96, 0.10206207261596575F}}) {
         try {
