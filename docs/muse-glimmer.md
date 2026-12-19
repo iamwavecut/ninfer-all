@@ -127,10 +127,14 @@ target verifies them in one call.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) drafts with DFlash2: 4 tokens a
 round, every one verified, beside a context lookup of 8 tokens (`--lookup-ngram 8`) that proposes
-where the reply repeats its context. An
-artifact without the drafter drafts by the lookup alone. `--spec dflash2 --draft-tokens N` takes 1
-to 15 drafts; `--spec none` turns drafting off. With `--max-concurrency` above 1 the Engine chooses
-no drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`.
+where the reply repeats its context. An artifact without the drafter drafts by the lookup alone.
+`--spec dflash2 --draft-tokens N` takes 1 to 15 drafts; `--spec none` turns drafting off. At
+`--max-concurrency 2` the Engine chooses DFlash2 without the lookup; above 2 it chooses no
+drafter, and requests draft only with `--spec dflash2` or `--lookup-ngram`. The requests share
+their prompt passes with the drafter. N clients at once, each asking four questions in turn with
+512 greedy tokens an answer, decoded at 93.0 tok/s in all with 4 drafts a round against 76.0
+without drafts at N 2, 117.7 against 122.2 at 4 and 217.7 against 224.1 at 8 on an RTX 3090, and
+at 150.4 against 101.7, 192.9 against 201.1 and 377.9 against 391.7 on an RTX 4090.
 
 After a 4,097-token document, 512 greedy tokens decode at 131.6 tok/s with the default against
 46.3 without drafts on an RTX 3090 (383 drafts accepted in 97 rounds), at 219.4 against 57.8 on an
@@ -141,6 +145,13 @@ little on the RTX 3090, whose verification of more rows costs more: 8 a round de
 94.2 tok/s (373 accepted in 105 rounds), 15 at 85.3 (381 in 97); on the RTX 4090 at 180.2 and
 177.0 tok/s. A reasoning prompt drafts deeper: 15 drafts a round on the RTX 4090 accept 426 tokens
 in 54 rounds and decode at 330.3 tok/s, against 243.5 before.
+
+With `--gumbel-sampling` a sampled request's drafts are the drafter's own draws under the target's
+keyed noise, among the candidates the request's top-k, top-p and min-p keep
+([coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)).
+On an RTX 5090, 512 tokens after the 4,097-token document with 4 drafts a round (seed 7) decode at
+228.7 tok/s at temperature 0.7 (320 drafts accepted in 158 rounds) against 222.3 (315 in 163)
+with greedy drafts, and at 241.9 (329 in 150) against 238.7 (327 in 152) at temperature 1.0.
 
 A drafted round verifies its rows with other kernels than a one-token step, and their sums run in
 another order, so a greedy reply with drafts can part from one without where two tokens' logits

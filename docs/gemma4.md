@@ -50,8 +50,8 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   what plain decoding produces. See [below](#speculative-decoding-with-the-assistant). With
   `--gumbel-sampling` a sampled request drafts the assistant's own draws
   ([coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)). The 31B also drafts with z-lab-layout DFlash and
-  DSpark drafters converted into its artifact (`--spec dflash`, `--spec dspark`; see
-  [below](#dflash-and-dspark-drafters-for-the-31b)).
+  DSpark drafters converted into its artifact (`--spec dflash`, `--spec dspark`, DSpark's under
+  the same noise with `--gumbel-sampling`; see [below](#dflash-and-dspark-drafters-for-the-31b)).
 - **Images and video.** The release's vision tower (27 blocks of width 1152) turns each picture or
   video frame into soft tokens in the prompt, on the GPU, streamed from pinned host memory, or on
   CPU threads (`--vision-residency`); see [below](#images-and-video).
@@ -488,8 +488,12 @@ components ([DFlash](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dfl
 `--spec dspark --draft-tokens N` (1 to 7) drafts with one of them in the assistant's place, and
 the output stays the one plain decoding gives. Both drafters have five layers over six of the
 target's 60 blocks and draft from one forward pass a round; `dspark` adds a Markov head that
-conditions each draft on the previous one. Converting the heretic 31B in mradermacher's i1-IQ4_XS
-GGUF with manateelazycat's heretic DFlash drafter and Hikari07jp's DSpark drafter (trained on the
+conditions each draft on the previous one. With `--gumbel-sampling` a sampled request's DSpark
+draft is the drafter's draw among its 16 candidates under the target's keyed noise, after the
+request's top-k, top-p and min-p cut them
+([coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding));
+DFlash, which has no such head, drafts each column's best candidate. Converting the heretic 31B in
+mradermacher's i1-IQ4_XS GGUF with manateelazycat's heretic DFlash drafter and Hikari07jp's DSpark drafter (trained on the
 original 31B). The heretic release's chat template is an older copy of Google's, without its
 fixes for tool-calling turns, so the template comes from the 31B release:
 

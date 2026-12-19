@@ -1504,11 +1504,18 @@ struct Executor::Impl {
     std::array<cudaEvent_t, 2> dflash2_staged{};
     std::size_t dflash2_next = 0, dflash2_next_half = 0;
     std::unique_ptr<PinnedHostBuffer> dflash2_readback;
+    // The host side of dflash2_configs and the end of its last upload; whether that upload left
+    // a coupled row (stage_dflash2_configs).
+    std::unique_ptr<PinnedHostBuffer> dflash2_config_staging;
+    cudaEvent_t dflash2_configs_copied = nullptr;
+    bool dflash2_coupled_configs       = false;
     // The CUDA Graphs of one sequence's DFlash2 calls (dflash2_replay): a proposal per block
-    // width, a context call per run length.
-    std::array<PassGraphs, 17> dflash2_proposals, dflash2_contexts;
-    // The proposals of several sequences, by the sequences and the block width.
-    std::map<std::pair<std::size_t, std::int32_t>, PassGraphs> batch_proposals;
+    // width, greedy and coupled, a context call per run length.
+    std::array<PassGraphs, 17> dflash2_proposals, dflash2_coupled_proposals, dflash2_contexts;
+    // The proposals of several sequences, by the sequences and the block width, greedy and
+    // coupled (a coupled shape is captured where its greedy one is).
+    std::map<std::pair<std::size_t, std::int32_t>, PassGraphs> batch_proposals,
+        coupled_batch_proposals;
     std::vector<float> draft_probabilities;
     std::uint32_t pages          = 0; // KV pages per sequence and attention layer
     PagedKVStorageLayout kv_layout;   // the planes of every sparse-attention layer's KV
@@ -2175,10 +2182,13 @@ struct Executor::Impl {
         reset_chains(follow_graphs);
         reset_chains(sampled_follow_graphs);
         reset_chains(dflash2_proposals);
+        reset_chains(dflash2_coupled_proposals);
         reset_chains(dflash2_contexts);
-        for (auto& [key, shape] : batch_proposals) {
-            std::span<PassGraphs> one(&shape, 1);
-            reset_chains(one);
+        for (auto* shapes : {&batch_proposals, &coupled_batch_proposals}) {
+            for (auto& [key, shape] : *shapes) {
+                std::span<PassGraphs> one(&shape, 1);
+                reset_chains(one);
+            }
         }
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
@@ -2226,6 +2236,10 @@ struct Executor::Impl {
             if (staged == nullptr) { continue; }
             RankBinding bind(device, model.head_rank());
             cudaEventDestroy(staged);
+        }
+        if (dflash2_configs_copied != nullptr) {
+            RankBinding bind(device, model.head_rank());
+            cudaEventDestroy(dflash2_configs_copied);
         }
         for (const StallEvents& events : stall_events) {
             RankBinding bind(device, rows_rank);
@@ -5178,6 +5192,8 @@ struct Executor::Impl {
         const std::vector<ops::SamplingConfig> greedy(s);
         dflash2_configs = DeviceBuffer(s * sizeof(ops::SamplingConfig));
         dflash2_configs.copy_from_host(greedy.data(), dflash2_configs.bytes);
+        dflash2_config_staging = std::make_unique<PinnedHostBuffer>(dflash2_configs.bytes);
+        CUDA_CHECK(cudaEventCreateWithFlags(&dflash2_configs_copied, cudaEventDisableTiming));
         const std::size_t half = 4 * r + io_region(feature_columns) + 2 * r;
         for (std::size_t i = 0; i < 2; ++i) {
             dflash2_staging[i] = std::make_unique<PinnedHostBuffer>(half);
@@ -11586,15 +11602,45 @@ struct Executor::Impl {
         }
     }
 
+    // Whether a row of `samplers` (the drafting rows', runtime::draft_sampling) draws by Gumbel at
+    // a positive temperature under --gumbel-sampling: then uploads them into dflash2_configs, row
+    // j from samplers[j] and the rows past them greedy, and after such a call the greedy rows back,
+    // on the head rank's stream.
+    bool stage_dflash2_configs(std::span<const ops::SamplingConfig> samplers) {
+        const bool coupled =
+            options.sampled_drafts &&
+            std::any_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
+                return c.draw == ops::kSampleDrawGumbel && c.temperature > 0.0F;
+            });
+        if (!coupled && !dflash2_coupled_configs) { return false; }
+        CUDA_CHECK(ninfer::wait_for_event(dflash2_configs_copied));
+        auto* host            = static_cast<ops::SamplingConfig*>(dflash2_config_staging->data());
+        const std::size_t all = dflash2_configs.bytes / sizeof(ops::SamplingConfig);
+        for (std::size_t j = 0; j < all; ++j) {
+            host[j] = coupled && j < samplers.size() ? draft_sampler(samplers[j])
+                                                     : ops::SamplingConfig{};
+        }
+        RankState& rank = ranks[model.head_rank()];
+        CUDA_CHECK(cudaMemcpyAsync(dflash2_configs.p, host, dflash2_configs.bytes,
+                                   cudaMemcpyHostToDevice, rank.stream));
+        CUDA_CHECK(cudaEventRecord(dflash2_configs_copied, rank.stream));
+        dflash2_coupled_configs = coupled;
+        return coupled;
+    }
+
     // One DFlash2 proposal for each of `drafting` (their anchors `anchors`): the block of the
-    // anchor and draft_tokens masks against each ring lane, greedy; the first `k` drafts of each
-    // row into `out` (rows `stride` long) and, with `extents`, each row's length up to its first
-    // draft whose selector probability is at or below the floor.
+    // anchor and draft_tokens masks against each ring lane, greedy, or for a row of `samplers`
+    // that draws by Gumbel (stage_dflash2_configs) the drafter's own draws under the target's
+    // keyed noise; the first `k` drafts of each row into `out` (rows `stride` long) and, with
+    // `extents`, each row's length up to its first draft whose selector probability is at or
+    // below the floor.
     void draft_dflash2(std::span<SequenceState* const> drafting,
                        std::span<const std::int32_t> anchors, std::span<std::int32_t> out,
-                       std::span<std::uint32_t> extents, std::size_t k) {
+                       std::span<std::uint32_t> extents, std::size_t k,
+                       std::span<const ops::SamplingConfig> samplers) {
         RankBinding bind(device, model.head_rank());
         RankState& rank        = ranks[model.head_rank()];
+        const bool coupled     = stage_dflash2_configs(samplers);
         const std::size_t b    = drafting.size();
         const std::size_t kk   = k;
         const auto w           = static_cast<std::int32_t>(k + 1);
@@ -11622,13 +11668,21 @@ struct Executor::Impl {
             .drafts        = Tensor(io.drafts, DType::I32, {ki, n}),
             .candidates    = Tensor(io.candidates, DType::I32, {16, ki, n}),
             .proposal_q    = Tensor(io.q, DType::FP32, {16, ki, n}),
-            .confidence    = Tensor(io.confidence, DType::FP32, {ki, n})};
+            .confidence    = Tensor(io.confidence, DType::FP32, {ki, n}),
+            .coupled       = coupled};
         const auto body = [&] { drafter->propose(call, *rank.workspace, rank.stream); };
         if (b == 1) {
-            dflash2_replay(dflash2_proposals.at(std::size_t(w)), body);
+            dflash2_replay(
+                (coupled ? dflash2_coupled_proposals : dflash2_proposals).at(std::size_t(w)), body);
         } else if (const auto batched = batch_proposals.find({b, w});
                    batched != batch_proposals.end()) {
-            dflash2_replay(batched->second, body);
+            if (coupled) {
+                const auto [entry, fresh] = coupled_batch_proposals.try_emplace(batched->first);
+                if (fresh) { entry->second.eager = batched->second.eager; }
+                dflash2_replay(entry->second, body);
+            } else {
+                dflash2_replay(batched->second, body);
+            }
         } else {
             body();
         }
@@ -12454,9 +12508,14 @@ struct Executor::Impl {
         RankState& rank          = ranks[model.head_rank()];
         const std::int32_t width = verified_widths.front();
         const auto steps         = static_cast<std::int32_t>(options.draft_tokens);
-        const bool sampled =
-            mtp && options.sampled_drafts && sampler && sampler->temperature > 0.0F;
-        if (sampled) {
+        // A DFlash2 drafter's coupled chain draws under the target's noise at its frontier
+        // (stage_dflash2_configs); an MTP block's, at the keys in mtp_draft_keys.
+        const bool sampled = options.sampled_drafts && sampler && sampler->temperature > 0.0F &&
+                             (drafter ? sampler->draw == ops::kSampleDrawGumbel : mtp.has_value());
+        if (drafter) {
+            stage_dflash2_configs(sampled ? std::span(sampler, 1)
+                                          : std::span<const ops::SamplingConfig>{});
+        } else if (sampled) {
             auto* host = static_cast<ops::SamplingConfig*>(mtp_draft_staging->data());
             *host      = draft_sampler(*sampler);
             CUDA_CHECK(cudaMemcpyAsync(mtp_draft_configs.p, host, sizeof(*host),
@@ -12476,7 +12535,9 @@ struct Executor::Impl {
         out.step_ids       = words(f.step_ids, 1);
         out.step_positions = words(f.step_positions, steps);
         out.step_rope      = words(f.step_rope, steps);
-        if (sampled) { out.step_keys = words(static_cast<std::int32_t*>(mtp_draft_keys.p), steps); }
+        if (sampled && !drafter) {
+            out.step_keys = words(static_cast<std::int32_t*>(mtp_draft_keys.p), steps);
+        }
         const std::uint32_t position = sequence.position;
         // A masked block rotates by position: its frontier, p + L, takes the steps' RoPE plane.
         const std::int32_t before =
@@ -12492,7 +12553,7 @@ struct Executor::Impl {
                      &sequence, true,
                      [&] {
                          if (drafter) {
-                             follow_masked(sequence, width);
+                             follow_masked(sequence, width, sampled);
                          } else {
                              follow_chain(sequence, width, sampled, tails);
                          }
@@ -12522,8 +12583,9 @@ struct Executor::Impl {
     }
 
     // The masked drafter's chain: the context of the run's tokens into the sequence's ring lane
-    // (its columns past the run are inert), then the block from the run's last token, greedy.
-    void follow_masked(SequenceState& sequence, std::int32_t width) {
+    // (its columns past the run are inert), then the block from the run's last token, greedy or
+    // `coupled` (dflash2_configs' first row).
+    void follow_masked(SequenceState& sequence, std::int32_t width, bool coupled) {
         RankState& rank = ranks[model.head_rank()];
         const FollowPlanes f(follow_words.p, options.draft_tokens);
         const auto k       = static_cast<std::int32_t>(options.draft_tokens);
@@ -12552,7 +12614,8 @@ struct Executor::Impl {
                           .drafts     = words(f.step_ids + FollowPlanes::kMasked, k),
                           .candidates = Tensor(io.candidates, DType::I32, {16, k, 1}),
                           .proposal_q = Tensor(io.q, DType::FP32, {16, k, 1}),
-                          .confidence = Tensor(f.logprobs, DType::FP32, {k, 1})},
+                          .confidence = Tensor(f.logprobs, DType::FP32, {k, 1}),
+                          .coupled    = coupled},
                          *rank.workspace, rank.stream);
     }
 
@@ -12799,9 +12862,15 @@ struct Executor::Impl {
         }
         publish_mentions();
         if (drafter && !drafter.dmtp()) {
+            // A Gumbel row's drafts are the drafter's draws under the target's noise.
+            const bool coupled = options.sampled_drafts && !configs.empty() &&
+                                 configs.front().draw == ops::kSampleDrawGumbel &&
+                                 configs.front().temperature > 0.0F;
             if (b != 1 ||
-                !take_follow(*drafting.front(), anchors.front(), out, extents, k, nullptr, 0)) {
-                draft_dflash2(drafting, anchors, out, extents, k);
+                !take_follow(*drafting.front(), anchors.front(), out, extents, k,
+                             coupled ? &configs.front() : nullptr,
+                             coupled && !verify_lengths.empty() ? verify_lengths.front() : 0)) {
+                draft_dflash2(drafting, anchors, out, extents, k, configs);
             }
             return static_cast<std::uint32_t>(k);
         }

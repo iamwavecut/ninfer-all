@@ -877,8 +877,9 @@ struct Executor::Impl {
     // ---- A DSpine drafter ----------------------------------------------------------------------
 
     // Its state: a lane per sequence and one per checkpoint; the taps of a prompt step's last
-    // window of rows (a span's when spans may run) or of a decode or verification call's rows; and
-    // proposals for up to eight sequences at once.
+    // window of rows (a span's when spans may run; with several sequences, at least every row of a
+    // shared pass) or of a decode or verification call's rows; and proposals for up to eight
+    // sequences at once.
     [[nodiscard]] dspine::RuntimeOptions spine_options() const {
         const dspine::Config& c    = model.dspine()->config();
         const std::uint32_t window = dspine::ring_capacity(c, options.max_context);
@@ -894,8 +895,10 @@ struct Executor::Impl {
         o.draft_tokens    = options.draft_tokens;
         o.draft_rows      = std::min(options.sequences, kSpineRows);
         o.commit_rows     = std::min(options.sequences, kSpineRows);
-        o.feature_columns = std::max<std::uint32_t>(std::min(step, window),
-                                                    std::uint32_t(decode_rows()));
+        const std::uint32_t kept = std::min(step, window);
+        o.feature_columns        = std::max<std::uint32_t>(
+            options.sequences > 1 ? std::max(kept, options.prefill_chunk) : kept,
+            std::uint32_t(decode_rows()));
         const ops::detail::GgufShape shape{head.qtype, head.n, head.k};
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
                            {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows)) +
@@ -4165,11 +4168,14 @@ struct Executor::Impl {
     }
 
     // A shared prompt pass over the t staged rows of `parts` (prompt chunks of distinct sequences,
-    // in row order; the drafter's taps of part i from row tap_at[i]): the Engram, mixes, products,
-    // routers and experts of every block over every row, each part's window latents, compressed
-    // rows, index selection and attention over its own sequence (attention()). A part's logit row
-    // goes to its logit column; without any, the last block keeps its window latents alone.
-    void run_pieces(std::span<const Pass> parts, std::span<const int> tap_at, int t, int logit_rows) {
+    // in row order; the drafter's taps of part i from row tap_at[i], a DSpine drafter's of its
+    // kept rows from feature column spine_at[i]): the Engram, mixes, products, routers and experts
+    // of every block over every row, each part's window latents, compressed rows, index selection
+    // and attention over its own sequence (attention()). A part's logit row goes to its logit
+    // column; without any, the last block keeps its window latents alone unless the DSpine drafter
+    // taps it.
+    void run_pieces(std::span<const Pass> parts, std::span<const int> tap_at,
+                    std::span<const int> spine_at, int t, int logit_rows) {
         prompt_pass = true;
         image_mask  = nullptr;
         workspace->reset();
@@ -4200,10 +4206,18 @@ struct Executor::Impl {
         for (const Pass& s : parts) {
             segments.push_back({s.row - parts.front().row, s.t, chunk_lanes(s.sequence, s.t)});
         }
+        const auto spine_taps = [&](std::size_t layer) {
+            for (std::size_t i = 0; spine && i < parts.size(); ++i) {
+                const Pass& s = parts[i];
+                spine_tap(layer, h, s.row + s.spine_row, s.row + s.t,
+                          s.row + s.spine_row - spine_at[i]);
+            }
+        };
         for (std::size_t v = 0; v < visits.size(); ++v) {
             const Visit& visit = visits[v];
             const auto l       = std::size_t(visit.layer);
             const LayerPlan& p = layers[l];
+            if (v > 0 && visits[v - 1].last) { spine_taps(std::size_t(visits[v - 1].layer)); }
             for (std::size_t i = 0; drafter && visit.last && i < parts.size(); ++i) {
                 const Pass& s = parts[i];
                 tap(l, h + std::size_t(s.row + s.tap_row) * streams * hidden, s.t - s.tap_row, tap_at[i]);
@@ -4211,7 +4225,7 @@ struct Executor::Impl {
             const float* entered = loop_enter(visit, h, t, planes, pre);
             if (p.engram >= 0) { engram_block(p, h, t, all); }
             mixes(p.hc_attention, h, t, mix_scratch, attention_site);
-            const bool kv_only = logit_rows == 0 && v + 1 == visits.size();
+            const bool kv_only = logit_rows == 0 && !spine_taps_last() && v + 1 == visits.size();
             attention(p, h, entered, t, parts, topk, candidates, attention_site, kv_only, &visit);
             if (kv_only) { break; }
             mixes(p.hc_ffn, h, t, mix_scratch, ffn_site);
@@ -4219,6 +4233,7 @@ struct Executor::Impl {
             pre = ffn_site.pre;
             loop_exit(visit, h, t, planes, segments);
         }
+        spine_taps(std::size_t(visits.back().layer));
         for (std::size_t i = 0; drafter && i < parts.size(); ++i) {
             const Pass& s = parts[i];
             if (s.tap_row < s.t) {
@@ -4574,10 +4589,6 @@ struct Executor::Impl {
         return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
-    // Whether prompt chunks of several sequences may share a pass (forward_pieces): not with a
-    // DSpine drafter, whose taps keep one sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept { return !spine; }
-
     // Whether a prompt call of `t` tokens at the sequence's next positions (its last row's logits
     // with `logits`, before the kept state at `state_at`) runs every row through the decoder
     // blocks, as decoder_start() finds, with those blocks not behind the call: always without a
@@ -4598,9 +4609,6 @@ struct Executor::Impl {
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
-        if (!shares_prompt_passes()) {
-            throw std::logic_error("deepseek_v41: a shared prompt pass with a DSpine drafter");
-        }
         std::size_t total = 0;
         int logit_rows    = 0;
         for (std::size_t i = 0; i < in.size(); ++i) {
@@ -4635,11 +4643,11 @@ struct Executor::Impl {
         std::vector<std::int32_t> tokens, pos;
         std::vector<std::uint32_t> owners;
         std::vector<Pass> parts;
-        std::vector<int> tap_at;
+        std::vector<int> tap_at, spine_at;
         tokens.reserve(total);
         pos.reserve(total);
         owners.reserve(total);
-        int row = 0, column = 0, tapped = 0;
+        int row = 0, column = 0, tapped = 0, spined = 0;
         for (const PromptPiece& piece : in) {
             const std::uint32_t first = positions[piece.sequence];
             const int n               = int(piece.tokens.size());
@@ -4654,9 +4662,11 @@ struct Executor::Impl {
             s.logit_rows   = piece.logits ? 1 : 0;
             s.logit_column = piece.logits ? column++ : 0;
             s.tap_row      = drafter ? tap_start(first, n, piece.state_at) : n;
-            s.spine_row    = n;
+            s.spine_row    = spine_start(first, n, piece.state_at);
             tap_at.push_back(tapped);
             tapped += n - s.tap_row;
+            spine_at.push_back(spined);
+            spined += n - s.spine_row;
             parts.push_back(s);
             tokens.insert(tokens.end(), piece.tokens.begin(), piece.tokens.end());
             for (int i = 0; i < n; ++i) { pos.push_back(std::int32_t(first) + i); }
@@ -4670,7 +4680,14 @@ struct Executor::Impl {
         // Each piece's rows continue its sequence's Engram history; the read-ahead holds one
         // sequence's next call, which a shared pass does not use.
         read_engram_rows(tokens, owners, true);
-        run_pieces(parts, tap_at, t, logit_rows);
+        run_pieces(parts, tap_at, spine_at, t, logit_rows);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Pass& s = parts[i];
+            if (s.spine_row < s.t) {
+                spine->commit(spine->lane(s.sequence), s.first + std::uint32_t(s.spine_row),
+                              std::uint32_t(spine_at[i]), std::uint32_t(s.t - s.spine_row), stream);
+            }
+        }
         for (const Pass& s : parts) {
             decoder_ran(s.sequence, s.first + std::uint32_t(s.t), 0, s.t);
             positions[s.sequence] = s.first + std::uint32_t(s.t);
@@ -5385,7 +5402,6 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 
-bool Executor::shares_prompt_passes() const noexcept { return impl_->shares_prompt_passes(); }
 bool Executor::runs_every_row(std::uint32_t sequence, std::uint32_t tokens, bool logits,
                               std::uint32_t state_at) const {
     return impl_->runs_every_row(sequence, tokens, logits, state_at);

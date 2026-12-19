@@ -211,9 +211,6 @@ public:
     // piece's own sequence. A row's arithmetic follows the call's width, as in a decode step of
     // several sequences. Leaves one logit column per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine drafter, whose pass keeps one sequence's
-    // rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().

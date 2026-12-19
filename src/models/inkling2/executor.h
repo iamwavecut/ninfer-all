@@ -265,9 +265,6 @@ public:
     // follows the call's width, as in a decode step of several sequences. Leaves one logit column
     // per piece that wants it, in piece order.
     void forward_pieces(std::span<const PromptPiece> pieces);
-    // Whether forward_pieces() runs: not with a DSpine or DFlash2 drafter, whose pass keeps one
-    // sequence's rows.
-    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // One token of each of `sequences` (distinct) at its next position; logits one column each.
     void decode(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens);
     // BF16 [vocab, rows], ready on head_stream().
@@ -283,7 +280,9 @@ public:
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and
     // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
-    // that config at the key lengths[j] + i + 1 instead.
+    // that config at the key lengths[j] + i + 1 instead. With `configs`, a DFlash2 row whose config
+    // draws by Gumbel takes the drafter's own draws under the noise of the target's decode keys at
+    // the positions they fill; a DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> configs = {},

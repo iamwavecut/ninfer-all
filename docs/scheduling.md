@@ -64,8 +64,9 @@ norms, routers and experts take the rows of all the prompts in one call, so the 
 tokens of a burst of short prompts come after one pass instead of one pass and its decode rounds
 each. Each prompt keeps its own keys, values, windows, recurrent states and Engram history. A row's
 arithmetic follows the width of its pass, as in a decode step of several requests, so a prompt in a
-shared pass and the same prompt alone may round differently. A prompt runs alone when it has media
-or branches, when the model drafts with a DSpine drafter (on Inkling 2 and Muse Glimmer also a DFlash2 drafter), for
+shared pass and the same prompt alone may round differently. A drafter's taps of each prompt's
+rows go into that request's own state, so drafting does not keep a prompt out of a shared pass. A
+prompt runs alone when it has media or branches, for
 a prompt span of host or disk experts (a step of several chunks run block by block), on
 DeepSeek-V4.1 for a step in which its prefill tail skips rows of blocks 21 to 39 (the early
 chunks of a long prompt), and when a prompt it could start from the stored prefix of a prompt in

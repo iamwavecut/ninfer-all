@@ -2265,7 +2265,7 @@ struct Inkling2Core::Impl {
     // prompt that could start from the prefix a packed prompt is about to store waits for it.
     void shared_prefill_step(const std::shared_ptr<Request>& lead) {
         auto& executor = *instance.executor;
-        if (!executor.shares_prompt_passes() || !plain_prompt(*lead)) {
+        if (!plain_prompt(*lead)) {
             prefill_step(lead);
             return;
         }
@@ -2926,8 +2926,9 @@ struct Inkling2Core::Impl {
         if (block_drafts != 0) { steps = std::min(steps, block_drafts); }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
-        // DSpark draws each row's drafts with the keys its verification columns draw the target's
-        // tokens with (runtime::draft_sampling); the other drafters stay greedy.
+        // DSpark, and DFlash2 under Gumbel sampling, draw each row's drafts with the keys its
+        // verification columns draw the target's tokens with (runtime::draft_sampling); DSpine
+        // stays greedy.
         std::vector<ops::SamplingConfig> configs;
         std::vector<std::int32_t> lengths;
         for (const auto& request : rows) {

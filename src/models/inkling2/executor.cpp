@@ -1054,8 +1054,11 @@ struct Executor::Impl {
         o.draft_tokens    = options.draft_tokens;
         o.draft_rows      = std::min(options.sequences, kSpineRows);
         o.commit_rows     = std::min(options.sequences, kSpineRows);
-        o.feature_columns = std::max<std::uint32_t>(std::min(options.prefill_chunk, window),
-                                                    std::uint32_t(decode_rows()));
+        // A prompt chunk's last window of rows; with several sequences, every row of a shared
+        // pass of their pieces.
+        o.feature_columns = std::max<std::uint32_t>(
+            options.sequences > 1 ? options.prefill_chunk : std::min(options.prefill_chunk, window),
+            std::uint32_t(decode_rows()));
         const auto columns = static_cast<std::int32_t>(o.draft_tokens * o.draft_rows);
         if (head_tiles.qtype == QType::BF16) {
             o.head_bytes = round_up(std::size_t(columns) * head_tiles.n * 4, 256);
@@ -4245,10 +4248,6 @@ struct Executor::Impl {
         if (in.empty() || in.size() > options.sequences) {
             throw std::invalid_argument("inkling2 forward_pieces: invalid call");
         }
-        if (spine) {
-            throw std::logic_error(
-                "inkling2 forward_pieces: a DSpine or DFlash2 drafter's pass is one sequence's");
-        }
         std::vector<CallPiece> pieces;
         std::vector<std::int32_t> tokens, pos;
         std::vector<char> seen(options.sequences, 0);
@@ -4296,7 +4295,23 @@ struct Executor::Impl {
         c.plane          = std::int64_t(t) * hidden;
         c.spark_rows     = t;
         c.pieces         = pieces;
-        run_with_taps(c, {}, 0, 0);
+        // The drafter's taps of each piece's rows within its window: one run of rows from the
+        // first piece's first tap on, each piece's part committed to its lane.
+        const auto tap_from = [&](const CallPiece& pc) {
+            return !spine ? pc.t
+                          : int(std::clamp<std::int64_t>(
+                                std::int64_t(pc.t) - std::int64_t(spine->window()), 0, pc.t));
+        };
+        const int tap_first = spine ? pieces.front().row + tap_from(pieces.front()) : t;
+        run_with_taps(c, {}, tap_first, t - tap_first);
+        for (const CallPiece& pc : pieces) {
+            const int from = tap_from(pc);
+            if (spine && from < pc.t) {
+                spine->commit(spine->lane(pc.sequence), std::uint32_t(pc.first + from),
+                              std::uint32_t(pc.row + from - tap_first), std::uint32_t(pc.t - from),
+                              stream);
+            }
+        }
         // Each logit piece's last row to the front, in piece order; a piece's last row lies at or
         // past its index, so no copy overwrites a later one's source.
         auto* rows        = c.ffn_bf16;
@@ -4587,7 +4602,12 @@ struct Executor::Impl {
             lanes.push_back(spine->lane(s));
             at.push_back(positions[s]);
         }
-        spine->draft(lanes, anchors, at, k, drafts, confidence, stream);
+        // A Gumbel row's DFlash2 drafts are the drafter's own draws under the target's keys there.
+        const bool gumbel = std::any_of(
+            configs.begin(), configs.end(),
+            [](const ops::SamplingConfig& c) { return c.draw == ops::kSampleDrawGumbel; });
+        spine->draft(lanes, anchors, at, k, drafts, confidence, stream,
+                     gumbel ? configs : std::span<const ops::SamplingConfig>{});
     }
 
     void warm_up() {
@@ -5023,8 +5043,6 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
-
-bool Executor::shares_prompt_passes() const noexcept { return !impl_->spine; }
 
 void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                      std::size_t first_row, const LogitRows& take) {

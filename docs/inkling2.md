@@ -235,8 +235,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   `dflash2` component, `--spec dflash2`, 7 drafts unless `--draft-tokens` sets 1 to 6) drafts
   the same way for one request, with `--adaptive-mtp` and `--draft-min-p` too: five
   sliding-window layers over the anchor and 7 masks, from the same taps, then the target's head
-  and a conditional selector over each row's 16 best tokens. It sees the last 2,048 positions
-  only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
+  and a conditional selector over each row's 16 best tokens (with `--gumbel-sampling`, a sampled
+  request's draw among those the request's top-k, top-p and min-p keep, under the target's keyed
+  noise). It sees the last 2,048 positions only. Its drafts survive further than DSpark's in greedy answers that draw on those, and it
   loses to DSpark at temperature 1 and on answers that copy older text, so the default stays
   DSpark; the published artifacts carry it ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#dflash2)).
 - **Images.** The release's vision tower (the artifact's `vision` component, `--vision`): a ViT

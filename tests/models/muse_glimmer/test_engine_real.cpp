@@ -273,6 +273,20 @@ void check_drafting(const char* artifact) {
         expect(result.speculative.enabled && result.speculative.rounds > 0,
                "automatic drafting runs drafted rounds");
     }
+    for (const std::uint32_t concurrency : {2U, 3U}) {
+        // Up to two requests at once draft with DFlash2 without the lookup; more draft not at all.
+        EngineOptions automatic         = base(artifact, concurrency);
+        automatic.speculative.automatic = true;
+        Engine engine(automatic);
+        const SpeculativeOptions& chosen = engine.options().speculative;
+        expect(concurrency == 2 ? chosen.backend == SpeculativeBackend::DFlash2 &&
+                                      chosen.draft_tokens ==
+                                          SpeculativeOptions::kAutomaticDFlash2Tokens &&
+                                      !chosen.draft_min_p && chosen.lookup_ngram == 0
+                                : chosen.backend == SpeculativeBackend::None &&
+                                      chosen.lookup_ngram == 0,
+               "automatic drafting chooses DFlash2 alone for two requests and nothing for three");
+    }
     {
         EngineOptions lookup            = base(artifact, 1);
         lookup.speculative.lookup_ngram = 4;
