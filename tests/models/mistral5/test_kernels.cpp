@@ -523,7 +523,8 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
 }
 
 // The wide product without BF16 tensor cores, past a tile of the weights or of the inputs: in
-// FP32, or on FP16 tensor cores (`half`) with inputs beyond FP16's range.
+// FP32, or on FP16 tensor cores (`half`) with inputs beyond FP16's range, there also from weights
+// converted to FP16 once beforehand (a span's decoded matrices), with the same bits.
 void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     Array<B> w(std::size_t(rows) * cols), x(std::size_t(n) * cols), y(std::size_t(n) * rows);
     Array<float> z(std::size_t(n) * rows);
@@ -541,19 +542,35 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "no cuBLAS handle");
     // Two bands of rows, as the products of a matrix decoded a band at a time.
     const int band = rows / 3;
-    for (int first : {0, band}) {
-        const int count = first ? rows - band : band;
-        void* out = fp32 ? static_cast<void*>(z.p() + first) : static_cast<void*>(y.p() + first);
-        if (half) {
-            k::linear_fp16(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n,
-                           fp32, space.p, nullptr);
-        } else {
-            k::linear_fp32(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n,
-                           fp32, static_cast<float*>(space.p), blas, nullptr);
+    const auto run = [&](B* weights, bool half_weights, Array<B>& to, Array<float>& to32) {
+        for (int first : {0, band}) {
+            const int count = first ? rows - band : band;
+            void* out       = fp32 ? static_cast<void*>(to32.p() + first)
+                                   : static_cast<void*>(to.p() + first);
+            if (half) {
+                k::linear_fp16(weights + std::size_t(first) * cols, half_weights, x.p(), out, rows,
+                               count, cols, n, fp32, space.p, nullptr);
+            } else {
+                k::linear_fp32(weights + std::size_t(first) * cols, x.p(), out, rows, count, cols,
+                               n, fp32, static_cast<float*>(space.p), blas, nullptr);
+            }
         }
+        to.load();
+        to32.load();
+    };
+    run(w.p(), false, y, z);
+    if (half) {
+        Array<B> w16(w.host.size()), y16(y.host.size());
+        Array<float> z16(z.host.size());
+        expect(cudaMemcpy(w16.p(), w.p(), w.device.bytes, cudaMemcpyDeviceToDevice) ==
+                   cudaSuccess,
+               "weight copy");
+        k::to_half(w16.p(), std::int64_t(rows) * cols, nullptr);
+        run(w16.p(), true, y16, z16);
+        expect(fp32 ? std::memcmp(z.host.data(), z16.host.data(), z.device.bytes) == 0
+                    : std::memcmp(y.host.data(), y16.host.data(), y.device.bytes) == 0,
+               "FP16 wide product from FP16 words differs from the one from BF16 words");
     }
-    y.load();
-    z.load();
     cublasDestroy(blas);
     const auto check = [&](int t, int r) {
         double sum = 0, size = 0, held = 0;

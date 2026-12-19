@@ -383,8 +383,9 @@ Answers differ from those of a file with the 112 matrices' BF16 words. With RAM 
 decodes 71.2 tok/s instead of 67.0 after 4,096 tokens and 69.3 instead of 66.4 after 64,000, and
 the perplexity of the quick corpus is 4.3613 instead of 4.3629.
 The router and the experts' latent projections stay BF16, which the GPU reads faster. A call of up
-to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 and
-multiplies it as before, so both calls multiply by the same weights. In a prompt that runs layer by
+to eight tokens reads the codes directly. A wider call decodes a whole matrix to BF16 (on Volta
+and Turing, whose wide calls multiply FP16 values, on to those) and multiplies it as before, so
+both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
 matrices make a long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
 multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
