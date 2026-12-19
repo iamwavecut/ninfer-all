@@ -7227,9 +7227,6 @@ struct Executor::Impl {
         }
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
-        const auto block       = [](std::uint32_t position) {
-            return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
-        };
         if (exact_wide && n > kVectorTokens && !kv_only) {
             PagedKVLayerView read = cache;
             if (streamed) {
@@ -7287,8 +7284,7 @@ struct Executor::Impl {
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
-                ops::kv_stream_evict(state.map, block(in.first),
-                                     block(in.first + std::uint32_t(n) - 1) + 1, s);
+                ops::kv_stream_evict(state.map, first, n, s);
             }
             if (in.keep_tail) {
                 ops::qsa_indexer_pool(index, first, iw, config.rms_norm_eps, yarn, tail, pooled,
@@ -7332,8 +7328,7 @@ struct Executor::Impl {
         qsa_attend(a, state, rank, part, t, index, first, in.first, read,
                    (pooled_read || selective) ? &cache : nullptr, false, selective, rows);
         if (streamed && !pooled_read) {
-            ops::kv_stream_evict(state.map, block(in.first),
-                                 block(in.first + std::uint32_t(n) - 1) + 1, s);
+            ops::kv_stream_evict(state.map, first, n, s);
         }
     }
 
@@ -12231,7 +12226,7 @@ struct Executor::Impl {
 
     // Whether follow() takes a verification of `width` tokens of `sequence`: a drafted round's,
     // with room for the next round; with the MTP block its cells are one attention call of vector
-    // products, from a position with one RoPE axis, the MTP layer's KV on the device.
+    // products, from a position with one RoPE axis.
     [[nodiscard]] bool followable(const SequenceState& sequence, std::uint32_t width) const {
         if (!follows() || width < 2 || width > options.draft_tokens + 1 ||
             !sequence.drafter_follows || sequence.position == 0 ||
@@ -12239,9 +12234,7 @@ struct Executor::Impl {
             return false;
         }
         if (drafter) { return true; }
-        if (width + 1 > std::uint32_t(kVectorTokens) || sequence.mtp.map.table != nullptr) {
-            return false;
-        }
+        if (width + 1 > std::uint32_t(kVectorTokens)) { return false; }
         const std::size_t before = sequence.position - 1;
         const std::int32_t rope  = rope_at(sequence, before, 0);
         return rope_at(sequence, before, 1) == rope && rope_at(sequence, before, 2) == rope;
@@ -12445,9 +12438,18 @@ struct Executor::Impl {
         }};
         ops::take_columns(row, column, s);
         const Part one{.sequence = &sequence, .column = 0, .count = 1};
+        // A streamed MTP layer's query reads its device pool, into which kv_stream_resolve brings
+        // the blocks it selects, as a drafting step's does (qsa_part).
+        const PagedKVLayerView cache = sequence_kv(sequence.mtp, rank, a.kv_heads);
+        const bool streamed          = sequence.mtp.map.table != nullptr;
+        const PagedKVLayerView read =
+            streamed ? kv_view([&](std::size_t i) { return sequence.mtp.pool_at[i]; },
+                               ops::kKvStreamPageTokens, static_cast<std::int32_t>(stream_slots),
+                               sequence.mtp.map.table, sequence.mtp.map.blocks, a.kv_heads)
+                     : cache;
         qsa_attend(a, sequence.mtp, rank, one, 1, Tensor(p.q, DType::BF16, {a.index.rows, 1}),
-                   Tensor(f.step_positions, DType::I32, {1}), sequence.position,
-                   sequence_kv(sequence.mtp, rank, a.kv_heads));
+                   Tensor(f.step_positions, DType::I32, {1}), sequence.position, read,
+                   streamed ? &cache : nullptr);
         qsa_output(a, rank, std::span(&one, 1), 1, nullptr);
         mtp_leave(1, true);
         float* const confidence = mtp_logprobs.p != nullptr ? f.logprobs : nullptr;
