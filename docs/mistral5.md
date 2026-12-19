@@ -188,11 +188,11 @@ its default power limit.
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
 The P40 rows are from release 2026-12-18.8. The cache format changes the prompt rate on the V100
-and the Quadro RTX 6000, whose FP16 tensor cores score E4M3 index keys: with `--kv-dtype bf16` a
-64,000-token prompt reads at 1,860 tok/s on the V100 against 2,210 with E4M3, and at 1,420 tok/s
-on the Quadro RTX 6000 against 2,100, whose tensor cores also attend over E4M3 rows; at 4,096
-tokens and in decode the two formats differ by less than 4%. The V100's rows come from a release
-before its tensor cores scored index keys. The
+and the Quadro RTX 6000, whose FP16 tensor cores score E4M3 index keys and attend over E4M3 rows:
+with `--kv-dtype bf16` a 64,000-token prompt reads at 1,860 tok/s on the V100 against 2,500 with
+E4M3, and at 1,420 tok/s on the Quadro RTX 6000 against 2,100; at 4,096 tokens and in decode the
+two formats differ by less than 4%. The V100's rows come from a release before its tensor cores
+scored index keys and attended. The
 time to the first token and the prompt rate are from the request without drafts. With RAM experts
 they depend on the bus, with disk experts on the drive and the system's page cache; a file that has
 to come from the drive reads at the drive's speed. Disk rows vary between runs. The 4,096-token disk
@@ -399,12 +399,11 @@ becomes FP16 times the power of two that brings its largest value below 2^15. Th
 token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
 from shared memory, and a token's three updates need the state only through its three keys' dot
 products, whose coupling comes from the keys' inner products computed beforehand. Tensor cores also score a chunk's index queries and run
-its attention; Pascal uses FP32 kernels for both steps, Volta for attention and for index keys in
-`bf16` or `fp16` rows, Turing for index keys in those rows and for attention over rows other than
-`fp8`. The FP16 tensor cores of Volta and Turing score the queries against the E4M3 index keys of
-every other format, and Turing's run the attention over `fp8` rows: E4M3 values are FP16 values,
-each query row becomes FP16 times a power of two, as an expert's input row does, and the
-probabilities enter in three FP16 parts that keep all their bits. Volta and
+its attention; Pascal uses FP32 kernels for both steps, Volta and Turing for index keys in `bf16`
+or `fp16` rows and for attention over rows other than `fp8`. Their FP16 tensor cores score the
+queries against the E4M3 index keys of every other format, and run the attention over `fp8` rows:
+E4M3 values are FP16 values, each query row becomes FP16 times a power of two, as an expert's input
+row does, and the probabilities enter in three FP16 parts that keep all their bits. Volta and
 Turing multiply a wide call's BF16 matrices and inputs as their FP16 values on the tensor cores, as
 other families' wide calls do there
 ([Volta](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)); Pascal
