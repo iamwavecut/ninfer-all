@@ -62,7 +62,7 @@ struct LoadOptions {
     // EngineOptions::nvfp4_w4a16.
     bool nvfp4_w4a16 = false;
     // See EngineOptions::prefill_cublas: hands wide prefill GEMMs to cuBLAS, a further quality
-    // trade on top of prefill_a8 and therefore off unless asked for.
+    // trade on top of prefill_a8 and therefore off unless asked for (or EngineOptions::fast_prefill).
     bool prefill_cublas = false;
     // See EngineOptions::prefill_cublas_projections.
     bool prefill_cublas_projections = true;
@@ -212,7 +212,7 @@ struct LoadOptions {
             .fp8_fuse_gated_norm = options.fp8_fuse_gated_norm,
             .ada_fp8        = options.ada_fp8,
             .nvfp4_w4a16    = options.nvfp4_w4a16,
-            .prefill_cublas = options.prefill_cublas,
+            .prefill_cublas = options.prefill_cublas || options.fast_prefill,
             .prefill_cublas_projections = options.prefill_cublas_projections,
             .gdn_state_fp16 = options.gdn_state_fp16,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
