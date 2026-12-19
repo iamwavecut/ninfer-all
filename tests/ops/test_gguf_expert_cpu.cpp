@@ -814,31 +814,42 @@ void check_silu(std::mt19937& rng) {
         require(y == geglu, "a vector backend's GeGLU middle differs from the scalar one");
         std::cout << gguf_cpu_backend_name(backend) << " GeGLU middle: " << y.size() << " words equal\n";
     }
-    // DeepSeek-V4.1's clamped middle: g and u times the guard's power of two, rounded to BF16, g at
-    // most 10 and u within +-10; FP64's silu(g) u within one BF16 unit.
-    for (const float factor : {1.0F, 4.0F}) {
-        std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            g[i] /= factor;
-            u[i] = 3.0F * up[i];
-        }
-        std::vector<std::uint16_t> clamped(g.size());
-        gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, clamped.data(),
-                                     GgufCpuBackend::Scalar);
-        for (std::size_t i = 0; i < g.size(); ++i) {
-            const double gr = std::min(double(std::bit_cast<float>(std::uint32_t(bf16(g[i] * factor)) << 16)), 10.0);
-            const double ur = std::clamp(double(std::bit_cast<float>(std::uint32_t(bf16(u[i] * factor)) << 16)), -10.0, 10.0);
-            const double exact = silu64(gr) * ur;
-            const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
-            const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
-            require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
-        }
-        for (const auto backend : {GgufCpuBackend::Avx2}) {
-            if (!gguf_cpu_backend_available(backend)) { continue; }
-            std::vector<std::uint16_t> y(g.size());
-            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, y.data(), backend);
-            require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
-            std::cout << gguf_cpu_backend_name(backend) << " clamped middle: " << y.size() << " words equal\n";
+    // The clamped middle: g and u times the guard's power of two, rounded to BF16 (DeepSeek-V4.1's)
+    // or kept in FP32 (Hy4-Flash's), g at most 10 and u within +-10; FP64's silu(g) u within one
+    // BF16 unit.
+    for (const bool bf16_inputs : {true, false}) {
+        const auto in = [bf16_inputs](float v) {
+            return double(bf16_inputs ? std::bit_cast<float>(std::uint32_t(bf16(v)) << 16) : v);
+        };
+        for (const float factor : {1.0F, 4.0F}) {
+            std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                g[i] /= factor;
+                u[i] = 3.0F * up[i];
+            }
+            std::vector<std::uint16_t> clamped(g.size());
+            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, bf16_inputs,
+                                         clamped.data(), GgufCpuBackend::Scalar);
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                const double gr    = std::min(in(g[i] * factor), 10.0);
+                // Past e^-g's range silu is a zero of g's sign; the backends' agreement covers it.
+                if (gr <= -88.0) { continue; }
+                const double ur    = std::clamp(in(u[i] * factor), -10.0, 10.0);
+                const double exact = silu64(gr) * ur;
+                const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
+                const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
+                require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
+            }
+            for (const auto backend : {GgufCpuBackend::Avx2}) {
+                if (!gguf_cpu_backend_available(backend)) { continue; }
+                std::vector<std::uint16_t> y(g.size());
+                gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, bf16_inputs,
+                                             y.data(), backend);
+                require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
+                std::cout << gguf_cpu_backend_name(backend) << " clamped middle"
+                          << (bf16_inputs ? " (BF16 inputs)" : " (FP32 inputs)") << ": " << y.size()
+                          << " words equal\n";
+            }
         }
     }
 }
