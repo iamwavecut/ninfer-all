@@ -1,5 +1,6 @@
 #include "guarded_main.h"
 #include "ninfer/engine.h"
+#include "product/tensor_split_options.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <regex>
 #include <string>
@@ -31,6 +33,7 @@
 //   NINFER_KV_POOL_TOKENS       each reply's output limit, 96 by default
 //   NINFER_KV_POOL_KV           a --kv-dtype name (the family's default without one)
 //   NINFER_KV_POOL_EXPERTS      host | disk: where the routed experts stay
+//   NINFER_KV_POOL_TENSOR_SPLIT  --tensor-split weights for visible devices starting at zero
 //   NINFER_KV_POOL_NGRAM_TABLE  a table artifact, or off: without the table
 namespace {
 
@@ -98,6 +101,12 @@ ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurr
     if (const auto experts = variable("NINFER_KV_POOL_EXPERTS"); !experts.empty()) {
         options.expert_residency =
             experts == "disk" ? ninfer::ExpertResidency::Disk : ninfer::ExpertResidency::Host;
+    }
+    if (const auto split = variable("NINFER_KV_POOL_TENSOR_SPLIT"); !split.empty()) {
+        options.tensor_parallel = true;
+        options.tensor_split    = ninfer::product::parse_tensor_split(split);
+        options.devices.resize(options.tensor_split.size());
+        std::iota(options.devices.begin(), options.devices.end(), 0);
     }
     return options;
 }
