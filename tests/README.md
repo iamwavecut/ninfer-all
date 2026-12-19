@@ -286,6 +286,31 @@ Vision enabled, and extra Device StateImage slots. Defaults are `15 1 1 8 bf16 0
 integration tests serially. The individual Op suites remain the numerical/state-transition oracle;
 the fixed Engine fixture does not define bit parity across arbitrary floating-point routes.
 
+## Drafting without `--spec`
+
+`ninfer_engine_auto_spec_real_test` loads an artifact through the public Engine without a drafter
+named, as the CLI does without `--spec`: one request drafts with the drafter the Engine chooses
+(Qwen3.5-core DFlash2 or MTP, DeepSeek-V4.1 DSpark), whose rounds run and keep drafts; the
+configuration `options()` reports, named, writes the same greedy tokens; two requests run without
+drafts. `NINFER_AUTO_SPEC_FIT_CONTEXT` names a window that fits the device without the drafts but
+not beside them, where the Engine loads again without drafts and generates;
+`NINFER_AUTO_SPEC_MTP_CONTEXT` names one that fits beside the MTP block but not beside DFlash2,
+where the Engine loads again with the block and drafts. `NINFER_AUTO_SPEC_EXPERTS`
+(`host` or `disk`) places the routed experts, `NINFER_AUTO_SPEC_NGRAM_TABLE=off` leaves out
+DeepSeek-V4.1's Engram table, and `NINFER_AUTO_SPEC_EXPECT=none` checks a configuration that runs
+without drafts:
+
+```bash
+cmake --build build -j --target ninfer_tests
+NINFER_AUTO_SPEC_ARTIFACT=$PWD/models/qwen3_8_27b_iq3_s.ninfer NINFER_AUTO_SPEC_FIT_CONTEXT=163840 \
+  NINFER_AUTO_SPEC_MTP_CONTEXT=143360 build/tests/ninfer_tests ninfer_engine_auto_spec_real_test
+NINFER_AUTO_SPEC_ARTIFACT=$PWD/models/deepseek_v41.ninfer NINFER_AUTO_SPEC_NGRAM_TABLE=off \
+  NINFER_AUTO_SPEC_EXPERTS=disk NINFER_AUTO_SPEC_EXPECT=none \
+  build/tests/ninfer_tests ninfer_engine_auto_spec_real_test
+```
+
+The windows of 163,840 and 143,360 tokens suit the 27B GSQ-RCO IQ3_S with BF16 KV on a 24 GB card.
+
 ## Structured output
 
 The CPU grammar and protocol tests and the GPU sampling/speculative tests qualify this path:

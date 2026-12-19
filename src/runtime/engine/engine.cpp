@@ -6,6 +6,7 @@
 #include "text/structured_output.h"
 
 #include "artifact/reader.h"
+#include "models/qwen3_5/config.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -52,8 +53,8 @@
 namespace ninfer {
 namespace {
 
-// Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next: families with a core of their
-// own, not the Qwen3.5 load and Program.
+// Gemma 4, Flint, Mistral 5, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next: families with a
+// core of their own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
            runtime::is_mistral5_artifact(path) ||
@@ -297,6 +298,18 @@ EngineOptions with_family_attention(EngineOptions options) {
     return options;
 }
 
+// The device that runs the head and the drafts: the first of --devices, else --device.
+int head_device(const EngineOptions& options) {
+    return options.devices.empty() ? options.device : options.devices.front();
+}
+
+int head_compute_major(const EngineOptions& options) {
+    int major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                      head_device(options)));
+    return major;
+}
+
 // Without --spec (SpeculativeOptions::automatic), a Flash-Next artifact with host experts, or a
 // Gemma 4 one with host or disk experts, drafts with the drafter it carries: a verification
 // window's routes share the layer's missing experts, which the CPU computes while the cached ones
@@ -334,7 +347,12 @@ EngineOptions with_family_attention(EngineOptions options) {
 // draft 1.06-1.12 times. Its expert parallelism drafts too: the drafter runs on rank 0 and a
 // verification of up to eight tokens crosses the devices once per MoE block as a decode step does,
 // so on two RTX 3090s without peer access the same rounds decoded 1.33 times as fast on greedy
-// prose, 1.70 on code and 1.18 on sampled prose as the split without drafts.
+// prose, 1.70 on code and 1.18 on sampled prose as the split without drafts. A Qwen3.5-core
+// artifact (Qwen3.8-27B, Qwen3.6-35B-A3B) and DeepSeek-V4.1 draft whenever they serve one
+// request: a decode step reads the whole model for one token, and a verification of a few
+// drafts costs little more. Their measurements stand beside their rules below. Where the drafts
+// leave the window, the requests' state or the weights too little device memory, construct()
+// loads the model again without them.
 EngineOptions with_family_speculation(EngineOptions options) {
     SpeculativeOptions& speculative = options.speculative;
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
@@ -393,7 +411,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
             if (options.expert_residency != ExpertResidency::Device) {
-                const int head = options.devices.empty() ? options.device : options.devices.front();
+                const int head = head_device(options);
                 CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, head));
                 CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, head));
                 if (major < 7) { return options; }
@@ -416,6 +434,85 @@ EngineOptions with_family_speculation(EngineOptions options) {
                 speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
             }
         }
+        return options;
+    }
+    if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
+        // DeepSeek-V4.1 drafts with its DSpark drafter while it serves one request on a Volta or
+        // newer card, its experts on the device or in host memory with the CPU share. 512 tokens
+        // each of code, prose, arithmetic and a file edit, thinking off, the 1017 Coder GSQ-RCO
+        // IQ2_XXS with host experts on an RTX 3090 without its Engram table: five drafts a round
+        // kept through the first below the confidence 0.7 decoded 42.7, 37.3, 53.2 and 47.3 tok/s
+        // greedy against 36.2, 36.1, 44.6 and 35.9 without drafts, and 34.1, 35.4, 47.5 and 46.3
+        // at the release's sampling against 34.8, 37.1, 39.0 and 35.6; the drafter's own floor
+        // 0.5 decoded 42.3, 38.0, 51.8 and 47.9, then 32.2, 35.6, 43.4 and 43.7, and a context
+        // lookup of 8 tokens 35.6, 43.3, 52.8 and 41.8, then 34.7, 37.1, 40.0 and 41.5. With disk
+        // experts the drafter decoded 18.5, 16.7, 24.5 and 19.6 greedy and 15.1, 17.5, 19.6 and
+        // 18.4 sampled against 17.0, 19.8, 29.9 and 20.5, then 19.6, 22.1, 24.5 and 20.8, and
+        // copying every miss (--expert-dma-share 1) it decoded 25% slower than plain decoding on
+        // an RTX 4090 (docs/deepseek-execution.md#the-dspark-drafter): neither drafts. There an RTX
+        // PRO 6000, whose cache kept most host experts, decoded 1.55-1.6 times as fast with the
+        // floor 0.5 (0.7 not measured); device experts keep the drafter's floor.
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0 &&
+            options.expert_residency != ExpertResidency::Disk &&
+            options.hybrid_experts.dma_share.value_or(0.0F) < 1.0F &&
+            head_compute_major(options) >= 7 &&
+            artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
+            speculative.backend = SpeculativeBackend::DSpark;
+            if (options.expert_residency == ExpertResidency::Host) {
+                speculative.draft_confidence = SpeculativeOptions::kAutomaticDSparkHostConfidence;
+            }
+        }
+        return options;
+    }
+    if (!own_family_artifact(options.artifact_path)) {
+        // A Qwen3.5-core artifact drafts while it serves one request on one Volta or newer device,
+        // with the copy proposals --spec mtp and dflash2 give. 512 tokens each of code, prose,
+        // arithmetic and a file edit, thinking off, on an RTX 3090 at its stock 350 W: the 27B
+        // GSQ-RCO IQ3_S decoded 139.0, 134.8, 165.7 and 171.4 tok/s greedy with five DFlash2
+        // drafts against 59.8 each without drafts, 128.3, 103.0, 138.8 and 162.2 with three MTP
+        // drafts, 136.8, 104.4, 159.1 and 141.0 with four DFlash2 drafts and 122.4, 79.7, 161.7 and
+        // 125.6 with seven; at its sampling 137.8, 101.8, 158.9 and 128.9 with five DFlash2
+        // drafts against 60.0-60.2. A sampled text changes with the rounds, so sampled sums vary by
+        // text: four to seven drafts summed 528.8-548.1, three seeds 515.5-543.3 with five drafts
+        // and 541.9-569.2 with six adapting (--adaptive-mtp), whose greedy sum was 585.1 against
+        // 609.5; an adapting round's width follows its timing, so its sampled text also changes
+        // between runs. On Volta and Turing the dense model drafts with
+        // its MTP block: short chats on a Tesla V100 decoded 77.0 tok/s with three MTP drafts and
+        // 65.3 with five DFlash2 drafts, and the TITAN RTX 41.6 with three MTP drafts, 32.5 with
+        // three DFlash2 drafts and 34.8 without drafts (docs/performance-qwen.md). Qwen3.6-35B-A3B
+        // drafts with its MTP block: the groupwise artifact decoded 377.2, 363.3, 398.0 and 473.6
+        // greedy and 380.7, 378.8, 413.5 and 452.5 sampled with three drafts against 218.6-220.3
+        // without drafts and 327.4, 265.4, 443.4 and 439.3, then 342.2, 281.1, 404.5 and 439.7
+        // with seven DFlash drafts; with host experts 265.4, 313.0, 345.5 and 418.1 greedy and
+        // 266.9, 327.2, 358.6 and 399.1 sampled against 191.6-192.7; with disk experts, the file
+        // in the page cache, 184.2, 294.1, 334.6 and 401.7, then 182.2, 305.2, 346.0 and 386.4
+        // against 190.1-192.0.
+        const int major = options.max_concurrency == 1 && options.devices.size() <= 1
+                              ? head_compute_major(options)
+                              : 0;
+        if (major < 7) { return options; }
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        const auto text        = components.find("text");
+        if (text == components.end()) { return options; }
+        const auto& config = text->second.config;
+        // The dense model drafts with its DFlash2 drafter on Ampere and newer, which predicts the
+        // official vocabulary's ids; with a condensed vocabulary, on Volta and Turing, and the MoE,
+        // with the MTP block.
+        const bool dense = config.value("num_experts", std::uint64_t{0}) == 0;
+        const bool official_vocabulary = config.value("vocab_size", std::uint64_t{0}) ==
+                                         models::qwen3_5::kOfficialVocabularyRows;
+        if (dense && official_vocabulary && major >= 8 && components.contains("dflash2")) {
+            speculative.backend      = SpeculativeBackend::DFlash2;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticDenseDFlash2Tokens;
+        } else if (components.contains("mtp")) {
+            speculative.backend      = SpeculativeBackend::Mtp;
+            speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+        } else {
+            return options;
+        }
+        // The copy proposals that ride along with --spec mtp or dflash2.
+        speculative.ngram_draft_tokens = SpeculativeOptions::kDefaultNgramDraftTokens;
         return options;
     }
     const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
@@ -824,15 +921,20 @@ public:
         construct(std::move(engine_options));
     }
 
-    // The family's instance and core. Where the device refuses the requests' state, KV, workspace
-    // or graphs, the Engine frees the attempt and loads again without what it put there by itself:
+    // The family's instance and core. Where the device refuses the weights, the requests' state,
+    // KV, workspace or graphs, the Engine frees the attempt and loads again without what it put
+    // there by itself:
     // - The Vision tower (--vision-residency auto) of a family with a core of its own goes to
     //   pinned host memory.
     // - The drafter (no --spec, with_family_speculation) goes, with its rounds' buffers.
     //   Qwen4-35B-A3B at two requests of 524,288 positions with INT8 KV and Vision in overlay on
     //   an RTX 3090 (24 GB) started with 406 MiB free without its MTP block, whose 0.7 GiB then
-    //   left too little.
+    //   left too little. A Qwen3.5-core artifact's DFlash2 drafter gives way to its MTP block
+    //   first: on an RTX 3090 the 27B GSQ-RCO IQ3_S keeps 124,928 tokens of BF16 KV beside
+    //   DFlash2 (13.4 GiB of weights), 149,120 beside the block (11.6 GiB) and 178,368
+    //   without drafts (10.9 GiB), so a 131,072-token window drafts with the block.
     void construct(EngineOptions requested) {
+        const SpeculativeOptions asked = requested.speculative;
         for (;;) {
             const bool tower = options.enable_vision &&
                                requested.vision_residency == VisionResidency::Auto &&
@@ -881,17 +983,34 @@ public:
                 if (tower && resident) {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
-                        "Vision: the tower does not fit the device beside the requests' state, KV "
-                        "and workspace (%s); loading again with it in pinned host memory",
+                        "Vision: the tower does not fit the device beside the other weights, the "
+                        "requests' state, KV and workspace (%s); loading again with it in pinned "
+                        "host memory",
                         error.what());
                     requested.vision_residency = VisionResidency::Overlay;
+                } else if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                           !own_family_artifact(options.artifact_path) &&
+                           artifact::Reader(options.artifact_path)
+                               .directory()
+                               .components.contains("mtp")) {
+                    runtime::publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Warning,
+                        "speculation: the DFlash2 drafter chosen without --spec does not fit "
+                        "the device beside the weights, the requests' state, KV and workspace "
+                        "(%s); loading again with the MTP block",
+                        error.what());
+                    requested.speculative.backend      = SpeculativeBackend::Mtp;
+                    requested.speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+                    requested.speculative.ngram_draft_tokens =
+                        SpeculativeOptions::kDefaultNgramDraftTokens;
                 } else {
                     runtime::publish_diagnostic(
                         options.diagnostic_observer, DiagnosticLevel::Warning,
                         "speculation: the drafts chosen without --spec do not fit the device "
-                        "beside the requests' state, KV and workspace (%s); loading again without "
-                        "drafts",
+                        "beside the weights, the requests' state, KV and workspace (%s); loading "
+                        "again without drafts",
                         error.what());
+                    requested.speculative           = asked;
                     requested.speculative.automatic = false;
                     // The floor applies only to drafts.
                     requested.speculative.draft_min_p.reset();

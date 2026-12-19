@@ -3,6 +3,7 @@
 #include "artifact/schema.h"
 #include "artifact/selection.h"
 #include "core/arena.h"
+#include "core/device_buffer.h"
 #include "core/host_pages.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
@@ -19,6 +20,14 @@
 namespace ninfer::artifact {
 
 class Reader;
+
+// A device's weights need more than its free memory. The device's memory runs short, so an Engine
+// that chose a drafter or a resident Vision tower by itself loads again without it
+// (Engine::Impl::construct).
+class DeviceWeightShortage : public DeviceMemoryExhausted {
+public:
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
+};
 
 struct DevicePlacement {
     ObjectHandle object;
