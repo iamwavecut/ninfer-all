@@ -75,8 +75,11 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
 - **Images and video.** The release's 50-block vision tower on the GPU, its blocks resident or
   streamed from pinned host memory ([below](#images-and-video)).
 - **Rotation scaling** is refused: the full-attention blocks have no rotary positions, and the
-  sliding ones never rotate a distance past their window. Pipeline stages and tensor parallelism are
-  unavailable; the model runs on one GPU.
+  sliding ones never rotate a distance past their window. Pipeline stages are unavailable.
+- **Multiple GPUs.** Use `--devices 0,1 --tensor-parallel` to divide attention, KV and the MLP.
+  The first card also holds the head, drafter and vision tower. Use `--tensor-split` to set the
+  MLP shares. Summing partial results changes the order of floating-point additions, so greedy
+  text can differ from one GPU. See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
 
 ## Prompts and generation
 

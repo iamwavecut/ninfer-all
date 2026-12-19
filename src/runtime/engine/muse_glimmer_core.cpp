@@ -3,6 +3,8 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/startup.h"
+#include "core/tensor_parallel.h"
+#include "models/expert_parallel.h"
 #include "models/kv_storage_name.h"
 #include "models/muse_glimmer/kv_format.h"
 #include "runtime/contract/lookup_draft.h"
@@ -50,8 +52,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("Muse Glimmer sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (device.size() != 1 || options.tensor_parallel) {
-        throw std::invalid_argument("Muse Glimmer runs on one GPU");
+    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
+        throw std::invalid_argument("Muse Glimmer runs on one device, or divides its blocks over "
+                                    "several with --tensor-parallel");
     }
     const auto& hybrid = options.hybrid_experts;
     if (options.expert_residency != ExpertResidency::Device ||
@@ -122,6 +125,26 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                            options.vision_residency == VisionResidency::Overlay,
                          .dflash2        = dflash2,
                          .host_embedding = options.embedding_residency == EmbeddingResidency::Host};
+    // Tensor parallelism: each device's KV heads and run of the MLP rows. Without --tensor-split
+    // each takes a share of its speed that fits beside what it holds (rank 0: the head, the token
+    // table, the drafter and the vision tower).
+    if (options.tensor_parallel) {
+        load.tensor_split = options.tensor_split;
+        if (load.tensor_split.empty()) {
+            load.tensor_split = models::default_expert_split(
+                reader,
+                [&](std::string_view name) {
+                    return name.starts_with("text/") || name.starts_with("ablation/") ||
+                           (dflash2 && name.starts_with("dflash2/")) ||
+                           (options.enable_vision && name.starts_with("vision/"));
+                },
+                [](std::string_view name) { return name.starts_with("text/layers/"); },
+                rank_free_bytes(device), rank_copy_bandwidth(device));
+        }
+        if (load.tensor_split.size() != device.size()) {
+            throw std::invalid_argument("--tensor-split: one share per device");
+        }
+    }
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
     materialize.complete();
@@ -194,6 +217,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.fast_prefill   = options.fast_prefill && int8_prompts && !options.nvfp4_w4a16 &&
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
+    executor.tensor_transport = options.tensor_parallel_transport;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.image_cells   = image_cells;
     executor.frame_cells   = frame_cells;
@@ -236,6 +260,24 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                        double(memory.workspace_bytes) / 1048576.0,
                        load.host_embedding ? ", token table in mapped host memory" : "",
                        model->ablation() ? ", the artifact's ablation applied" : "");
+    if (model->ranks() > 1) {
+        std::string shares;
+        for (std::size_t r = 0; r < model->ranks(); ++r) {
+            const mg::TensorShare& share = model->share(r);
+            shares += (r == 0 ? "" : "; ") + std::string("GPU ") +
+                      std::to_string(device.rank(r).device) + ": KV heads " +
+                      (share.attends() ? std::to_string(share.kv_head_begin) + "-" +
+                                             std::to_string(share.kv_head_end - 1)
+                                       : std::string("none")) +
+                      ", MLP rows " + std::to_string(share.mlp_begin) + "-" +
+                      std::to_string(share.mlp_end - 1);
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: tensor parallel over %zu devices (%s exchange); %s",
+                           model->ranks(),
+                           tensor_parallel_transport_name(options.tensor_parallel_transport),
+                           shares.c_str());
+    }
     if (memory.vision_encode_bytes != 0 && memory.vision_window_bytes != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Muse Glimmer: vision tower blocks in pinned memory (%.0f MiB), "
