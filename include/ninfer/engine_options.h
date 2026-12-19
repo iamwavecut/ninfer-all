@@ -717,6 +717,10 @@ struct EngineOptions {
     // Reserves the grammar mask planes that JSON and JSON Schema constrained requests sample
     // through. Off, those requests are refused and a DFlash round carries no grammar stage.
     bool structured_output = false;
+    // Reserves the buffers that score a prompt teacher-forced (ExecutionOptions::prompt_logprobs):
+    // a step of up to 256 prompt tokens whose logits each give a record, on every model family.
+    // Off, such requests are refused and nothing is allocated for them.
+    bool prompt_logprobs = false;
     // Every sampled request draws its tokens by Gumbel-max over keyed noise
     // (ResolvedSamplingParameters::gumbel) instead of by inverse CDF, and its chained drafts (an
     // MTP block, Gemma 4's assistant, the DSpark drafters of Inkling 2 and DeepSeek-V4.1) become

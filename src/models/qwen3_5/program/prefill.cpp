@@ -741,6 +741,9 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         ensure_sequence_kv_mapped(sequence, prompt_tokens, backend_materialized);
         request.grammar  = request_plan.grammar;
         request.logprobs = request_plan.logprobs;
+        request.prompt_logprobs = request_plan.prompt_logprobs;
+        request.prompt_records.clear();
+        request.prompt_scored = 0;
         request.readout_tokens = request_plan.readout_tokens;
         request.branches       = request_plan.branches;
         install_sampling(sequence, request, request_plan.sampling,
@@ -1406,8 +1409,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         };
         arm_logprobs(request.logprobs);
         schedule_state.readout_count = arm_readout(request.readout_tokens);
-        // This path reads prefill_hidden only after the chunk that finalizes the prompt.
-        schedule_state.last_layer_kv_only = true;
+        // This path reads prefill_hidden only after the chunk that finalizes the prompt, and a
+        // scored prompt's after each of its chunks.
+        schedule_state.last_layer_kv_only = !request.prompt_logprobs;
         // The first token leaves the device as soon as it is sampled. The drafter's work on the
         // prompt's end (its MTP pass or bridge and the initial proposals) finishes behind it, and
         // the initial drafts are taken when the lane's first round needs them. A Vision prompt's
@@ -1467,7 +1471,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             // Across pipeline stages one call may run the rest of the prompt, chunk after chunk
             // with the stages overlapped, for as long as `proceed` lets it.
             const bool overlapped = proceed && max_tokens == 0 && hybrid_lane == nullptr &&
-                                    prefill_overlap(parameters) > 1;
+                                    !request.prompt_logprobs && prefill_overlap(parameters) > 1;
             std::uint32_t nominal = staged.prompt_tokens - staged.cursor;
             if (overlapped) {
                 schedule_state.proceed = [&staged, &proceed](std::uint32_t completed) {
@@ -1637,6 +1641,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
                 if (staged.vision) { staged.vision->release_encoded_media_payloads(); }
+                if (request.prompt_logprobs) {
+                    score_prompt_chunk(request, staged.prompt.token_ids, staged.cursor, result);
+                }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
@@ -1787,6 +1794,46 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     }
 }
 
+void ProgramImpl::score_prompt_chunk(RequestControl& request, std::span<const TokenId> tokens,
+                                     std::uint32_t chunk_begin,
+                                     const execution::PrefillChunkResult& result) {
+    if (!prompt_scores || workspace_plan.prompt_score == 0) {
+        throw std::logic_error("Program was not constructed for prompt scoring");
+    }
+    // prefill_hidden holds the call's last chunk; a scored prompt's calls run one chunk each. The
+    // first token has a record of its own, and every row then predicts the token after it.
+    if (result.chunks != 1 || result.last_chunk_tokens != result.processed_tokens ||
+        request.prompt_scored != (chunk_begin == 0 ? 0U : chunk_begin + 1U) ||
+        chunk_begin + result.processed_tokens > tokens.size()) {
+        throw std::logic_error("a scored prompt's chunk does not continue its records");
+    }
+    if (chunk_begin == 0) {
+        request.prompt_records.push_back(runtime::PromptScores::first(tokens.front()));
+    }
+    // The prompt's last row predicts the first generated token, which its round reads.
+    const auto predicting = static_cast<std::uint32_t>(
+        std::min<std::size_t>(result.processed_tokens, tokens.size() - 1U - chunk_begin));
+    const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
+    const std::size_t before = request.prompt_records.size();
+    for (std::uint32_t column = 0; column < predicting; column += kPromptScoreTile) {
+        const auto columns =
+            static_cast<std::int32_t>(std::min(kPromptScoreTile, predicting - column));
+        work.reset();
+        mark_workspace_usage(workspace_plan.prompt_score);
+        Tensor logits = work.alloc(
+            logits_dtype, {execution::dimension(parameters.model.config().text.vocab_size), columns});
+        execution::project(prefill_hidden.slice(1, static_cast<std::int32_t>(column), columns),
+                           parameters.text.output_head, logits, work, device.stream);
+        prompt_scores->read(logits,
+                            tokens.subspan(chunk_begin + column + 1U,
+                                           static_cast<std::size_t>(columns)),
+                            device.stream, request.prompt_records);
+    }
+    work.reset();
+    request.prompt_scored += static_cast<std::uint32_t>(request.prompt_records.size() - before) +
+                             (chunk_begin == 0 ? 1U : 0U);
+}
+
 runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
     SequenceState& sequence, RequestControl& request, const runtime::BeginSummary& summary,
     std::uint32_t processed_prompt_tokens, std::span<const TokenId> initial_drafts,
@@ -1877,7 +1924,8 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     // Only a text prompt's last chunk with nothing that splits or extends the pass: no capture,
     // bridge, drafter work or exact tap ahead of the cursor. A grammar's first mask is already in
     // the lane's sampling record (install_sampling), which the pass samples its row with.
-    if (staged.batched || staged.pending_capture_offer != 0 || staged.vision ||
+    if (staged.batched || request.prompt_logprobs || staged.pending_capture_offer != 0 ||
+        staged.vision ||
         staged.prompt.has_media() || sequence.rope_delta != 0 || remaining > prefill_chunk ||
         (remaining == 0 && !branched) || (captures_left != 0 && !frontier_capture_only) ||
         staged.initial_mtp_extent != 0) {

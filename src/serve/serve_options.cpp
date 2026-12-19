@@ -760,6 +760,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                keep a constrained request's messages as sent,\n"
            "                                without the format instruction; the grammar\n"
            "                                alone enforces the format\n"
+           "  --prompt-logprobs             score the prompt of a /v1/completions request\n"
+           "                                with echo and logprobs: each prompt token's\n"
+           "                                log probability and top alternatives; such a\n"
+           "                                prompt runs whole, in steps of 256 tokens\n"
            "  --assistant-prefill           continue a Chat Completions request's trailing\n"
            "                                assistant message in place, as /v1/messages\n"
            "                                does; needs thinking disabled\n"
@@ -2025,6 +2029,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "structured-output", [&](bool on) { options.structured_output = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "prompt-logprobs", [&](bool on) { options.prompt_logprobs = on; })) {
             continue;
         }
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {

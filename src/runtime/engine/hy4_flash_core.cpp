@@ -35,6 +35,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/prompt_scores.h"
 #include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
@@ -421,6 +422,10 @@ struct Hy4FlashCore::Request {
     GenerationResult result;
     std::string content, reasoning;
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: the prompt tokens' records, filled step by step as
+    // the prompt runs (score_prompt).
+    bool scores_prompt = false;
+    std::vector<TokenLogprob> prompt_logprobs;
 
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
@@ -605,6 +610,8 @@ struct Hy4FlashCore::Impl {
     DeviceBuffer readout_ids, readout_values;
     std::unique_ptr<PinnedHostBuffer> host_readout;
     std::unique_ptr<PinnedHostBuffer> host_mask, host_sample, host_logprobs;
+    // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
+    std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
     // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
     // greedy targets, the live draft count and the tokens fed before the round, and the licensed
@@ -695,6 +702,11 @@ struct Hy4FlashCore::Impl {
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
                                          cudaMemcpyHostToDevice));
+        if (options.prompt_logprobs) {
+            prompt_scores.emplace(std::min(models::hy4_flash::Executor::kMaxLogitRows,
+                                           i.executor->options().prefill_chunk),
+                                  static_cast<std::int32_t>(domain));
+        }
         bf16_neg_mask = DeviceBuffer(sizeof(std::uint16_t));
         const std::uint16_t kBf16NegLarge = 0xC600U;
         CUDA_CHECK(ninfer::copy_and_wait(bf16_neg_mask.p, &kBf16NegLarge, sizeof(kBf16NegLarge),
@@ -1450,6 +1462,8 @@ struct Hy4FlashCore::Impl {
             return static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
+        // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
+        if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
         for (const std::uint32_t frontier : r.shared_at) {
             if (frontier > r.prefilled) {
@@ -1689,6 +1703,7 @@ struct Hy4FlashCore::Impl {
             result.reasoning        = std::move(r.reasoning);
             result.content_logprobs = std::move(r.content_logprobs);
         }
+        result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
@@ -1798,6 +1813,14 @@ struct Hy4FlashCore::Impl {
         if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
             next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
         }
+        if (r.scores_prompt) {
+            // Every token of a scored prompt's step leaves its logits; the last one's at the
+            // prompt's end draw the first token as an ordinary prompt's single column does.
+            executor.forward(r.slot, chunk, n);
+            score_prompt(r, n);
+            end_prefill(request, n, n - 1, n);
+            return;
+        }
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
@@ -1808,8 +1831,35 @@ struct Hy4FlashCore::Impl {
         end_prefill(request, n, 0, 1, lengths);
     }
 
-    // A prompt without branches, whose step may share a pass with other prompts'.
-    [[nodiscard]] static bool plain_prompt(const Request& r) { return !r.branches; }
+    // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
+    // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
+    // (PromptScores). The last column of the prompt's last step predicts the first generated
+    // token, which finish_prompt() draws.
+    void score_prompt(Request& r, std::uint32_t n) {
+        auto& executor             = *instance.executor;
+        const std::size_t prompt_n = r.prompt_tokens.size();
+        std::vector<runtime::RawTokenLogprob> raw;
+        if (r.prefilled == 0) {
+            r.prompt_logprobs.reserve(prompt_n);
+            raw.push_back(runtime::PromptScores::first(r.prompt_tokens.front()));
+        }
+        if (const std::size_t scored = std::min<std::size_t>(n, prompt_n - r.prefilled - 1)) {
+            prompt_scores->read(executor.logits(n),
+                                std::span<const TokenId>(r.prompt_tokens)
+                                    .subspan(r.prefilled + 1, scored),
+                                executor.head_stream(), raw);
+            executor.check_experts();
+        }
+        for (const runtime::RawTokenLogprob& record : raw) {
+            r.prompt_logprobs.push_back(instance.frontend.token_logprob(record));
+        }
+    }
+
+    // A prompt without branches, whose step may share a pass with other prompts'. A scored prompt
+    // runs alone: its steps keep a column per token.
+    [[nodiscard]] static bool plain_prompt(const Request& r) {
+        return !r.branches && !r.scores_prompt;
+    }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
     // in prefills_before order, while they fit one prompt chunk (Executor::forward_pieces): their
@@ -2125,6 +2175,11 @@ struct Hy4FlashCore::Impl {
         r.prefill_end = Clock::now();
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
+        if (exec.requested_output_tokens == 0) {
+            // A scored prompt asked for nothing more (ExecutionOptions::prompt_logprobs).
+            finish(request, FinishReason::OutputLimit);
+            return;
+        }
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
         r.budget.emplace(capacity, exec.requested_output_tokens <= capacity
@@ -3134,7 +3189,13 @@ Hy4FlashCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         const auto& identity = data.identity;
         if (data.has_media()) { throw std::invalid_argument("Hy4-Flash reads text prompts only"); }
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
-        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable;
+        request->scores_prompt = options.execution.prompt_logprobs;
+        if (request->scores_prompt && (data.has_media() || options.execution.branches)) {
+            throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
+        }
+        // A scored prompt computes every position and leaves nothing in the context cache.
+        request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
+                              !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&

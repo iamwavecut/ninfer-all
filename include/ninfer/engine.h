@@ -174,6 +174,9 @@ public:
                     GenerationObservationOptions observation = {},
                     std::chrono::steady_clock::time_point pending_deadline = {});
     [[nodiscard]] bool runs_branches() const;
+    // Whether submit() takes ExecutionOptions::prompt_logprobs: on a Generation Engine started with
+    // EngineOptions::prompt_logprobs. Elsewhere such a request throws std::invalid_argument.
+    [[nodiscard]] bool scores_prompts() const;
     // The most tokens one branch of submit_branches may hold past the shared prefix: one shared
     // pass's columns on a Qwen3.5-core model, unbounded on Gemma 4, Flint and Flash-Next, which
     // run a branch in prompt chunks; 0 when runs_branches() is false.

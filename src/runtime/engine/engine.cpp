@@ -722,7 +722,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         resolved.execution.post_thinking_sampling->gumbel = gumbel;
     }
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
-    resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
+    // A scored prompt runs whole: none of it may come from the context cache.
+    resolved.execution.allow_prefix_reuse =
+        options.execution.allow_prefix_reuse && !options.execution.prompt_logprobs;
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.structured_output       = std::move(options.execution.structured_output);
     resolved.execution.bad_words = text::normalize_bad_words(options.execution.bad_words);
@@ -730,6 +732,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         text::normalize_banned_scripts(options.execution.banned_scripts);
     resolved.execution.logprobs                = options.execution.logprobs;
     resolved.execution.readout_tokens          = std::move(options.execution.readout_tokens);
+    resolved.execution.prompt_logprobs         = options.execution.prompt_logprobs;
     resolved.execution.speculative_drafting    = options.execution.speculative_drafting;
     resolved.stop                            = std::move(options.stop);
     resolved.output                            = options.output;
@@ -1803,6 +1806,10 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 RequestErrorKind::ContextLengthExceeded,
                 context_capacity_error(entry.summary.prompt_tokens, impl_->options.max_context));
         }
+        if (entry.options.execution.prompt_logprobs && !scores_prompts()) {
+            throw std::invalid_argument(
+                "this Engine does not score prompts (prompt_logprobs needs --prompt-logprobs)");
+        }
         resolved.push_back(std::move(entry));
     }
 
@@ -1810,7 +1817,9 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
     std::vector<std::size_t> queued;
     for (std::size_t index = 0; index < submissions.size(); ++index) {
         Resolved& entry = resolved[index];
-        if (entry.options.execution.requested_output_tokens != 0) {
+        // A scored prompt runs whatever its output budget: its records are the answer.
+        if (entry.options.execution.requested_output_tokens != 0 ||
+            entry.options.execution.prompt_logprobs) {
             queued.push_back(index);
             continue;
         }
@@ -1889,9 +1898,9 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     if (!runs_branches()) { throw std::invalid_argument("this Engine runs no branched reads"); }
     if (options.execution.requested_output_tokens != 1 || !options.execution.logprobs ||
         options.execution.structured_output.kind != StructuredOutputKind::None ||
-        !options.execution.readout_tokens.empty()) {
+        !options.execution.readout_tokens.empty() || options.execution.prompt_logprobs) {
         throw std::invalid_argument("branched reads take one token with logprobs, no structured "
-                                    "output and no readout of their own");
+                                    "output, no readout of their own and no prompt scoring");
     }
     if (observation.live_timings) { observation.phase_timings = true; }
     if (consumer_mode != OutputConsumerMode::Streaming &&
@@ -1973,6 +1982,11 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
             }
         },
         impl_->core);
+}
+
+bool Engine::scores_prompts() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->options.purpose == EnginePurpose::Generation && impl_->options.prompt_logprobs;
 }
 
 bool Engine::runs_branches() const {

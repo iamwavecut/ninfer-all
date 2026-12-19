@@ -1114,6 +1114,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         linear_scratch(causal_score, parameters.text.output_head, 1, tile);
         out.causal_score = finish(causal_score);
     }
+    if (plan.prompt_scoring) {
+        // A scored prompt's step projects its rows' final hidden through the head a tile at a time.
+        WorkspaceLayoutBuilder prompt_score;
+        const auto tile = static_cast<std::int32_t>(kPromptScoreTile);
+        matrix(prompt_score, logits_dtype, dimension(config.vocab_size), tile);
+        linear_scratch(prompt_score, parameters.text.output_head, 1, tile);
+        out.prompt_score = finish(prompt_score);
+    }
 
     if (!plan.causal_scoring) {
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
@@ -1519,7 +1527,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
 
     out.general_capacity =
         std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
-                  out.dflash_context, out.dflash_round, out.causal_score});
+                  out.dflash_context, out.dflash_round, out.causal_score, out.prompt_score});
     if (parameters.text.split_execution()) {
         // Around its layers a stage holds the residual it received and its copy of the control
         // block (rank 0 holds the packed block instead, which is smaller), alive for the whole pass
@@ -1815,6 +1823,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->expert_cache_bytes  = inputs.expert_cache_bytes;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
     impl->causal_scoring      = inputs.causal_scoring;
+    impl->prompt_scoring      = inputs.prompt_scoring;
     impl->structured_output   = inputs.structured_output;
     impl->gumbel_sampling     = inputs.gumbel_sampling;
     impl->device              = inputs.device;
@@ -2201,6 +2210,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
         .measured_graph_price       = measured_graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,
+        .prompt_scoring =
+            options.purpose == EnginePurpose::Generation && options.prompt_logprobs,
         .structured_output          = options.structured_output,
         .gumbel_sampling            = options.gumbel_sampling,
         .device                     = options.device,

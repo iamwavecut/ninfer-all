@@ -55,6 +55,7 @@ PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillSt
     out.chunks                  = step.chunks;
     out.complete                = step.complete;
     out.timing                  = step.timing;
+    out.prompt_logprobs         = std::exchange(requests[lane].prompt_records, {});
     if (step.complete) {
         const std::array<std::uint32_t, 1> lanes{lane};
         const runtime::BatchedGeneratedRound round{

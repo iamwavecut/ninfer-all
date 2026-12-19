@@ -845,6 +845,12 @@ Without `--structured-output`, generate a constrained request or strict tools un
 
 Keep a constrained request's messages as sent, without the format instruction; the grammar alone enforces the format (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
+#### `--prompt-logprobs`
+
+**Default** off
+
+Score the prompt of a `/v1/completions` request sent with `echo` and `logprobs`: each prompt token's log probability and top alternatives (see [Completion](https://iamwavecut.github.io/ninfer-all/docs/completion.html)). Reserves one 256-column logits tile; requests without prompt scoring run as without the option.
+
 #### `--assistant-prefill`
 
 **Default** off
