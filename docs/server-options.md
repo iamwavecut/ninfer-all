@@ -695,6 +695,12 @@ With the archive, also recognize the session identities Kilo, Codex and Claude s
 
 ### Projection and state precision
 
+#### `--fast-prefill`
+
+**Default** off
+
+Run the lossy prompt routes a family offers beyond its defaults; decode is unchanged. Mistral 5 Nano and Flash multiply a prompt's text-layer matrices on the integer kernels, the weights rounded to Q8_0 once a layer and the inputs to Q8_1, on every card but the Tesla V100, which keeps its FP16 tensor cores. With RAM experts a 64,000-token prompt reached the first token in 17.5 s instead of 19.3 s on an RTX 3090 and in 6.2 s instead of 6.6 s on an RTX 5090, as fast as without it at 4,096 tokens; perplexity moved by −0.036%, inside noise, and the expert cache gives up 0.19 GiB to the workspace (see [quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)). Other families keep their routes.
+
 #### `--prefill-cublas`
 
 **Default** off

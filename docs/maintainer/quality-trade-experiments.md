@@ -15,6 +15,7 @@ measurements are Qwen3.8-27B (`groupwise-int`) on one RTX 3090, perplexity from
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: the MTP layer's routed experts in the text layers' formats | none scored (drafts are verified); acceptance 61.2% → 60.6% | about −350 MiB, two rungs of context |
 | `--gdn-state-fp16` | GDN recurrent state stored as FP16 between steps, computed in FP32 | no perplexity change; per-step state drift at most 0.34% | halves every StateImage (27B: 147 → 74.5 MiB); +2% aggregate decode at eight lanes |
 | `--prefill-cublas` | wide prefill GEMMs as int8 weights with one scale per row through cuBLAS | +0.156% (+0.072% with `--no-prefill-cublas-projections`) | prefill 43-83% faster; workspace 155.6 → 661.2 MiB at chunk 4096 |
+| `--fast-prefill` | Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, none at 4,096; workspace +0.19 GiB |
 | `--mlp-a8-decode` | MLP gate/up at 16-32 verify columns with int8 activations | oracle bound 0.008-0.037 relative L2; perplexity cannot see it | +1.3% aggregate decode at eight lanes |
 | `--no-prefill-a8` | returns full prefill tiles to their A16 routes | the integer routes cost +0.004% | the integer routes prefill 49-67% faster |
 
@@ -90,6 +91,47 @@ kernel, which is faster there. Perplexity scores the prefill phase and never rea
 verify-phase route, so its evidence is the oracle bound and output comparison at eight lanes. The
 kernel's measurements and rejected variants are in the header of
 `src/ops/linear/q4/q4_small_t_mma_i8.cuh`.
+
+## Fast prefill
+
+`--fast-prefill` turns on the lossy prompt routes a family offers beyond its defaults. In Mistral 5
+Nano, and in Flash, which runs the same code, a prompt call's products of the text layers' matrices
+with BF16 outputs round each matrix to ggml Q8_0 blocks (32 int8 values and an FP16 scale) when the
+layer first needs it, and each input row to Q8_1, and run on the integer MMQ kernels that the GGUF
+families' prompts use. A long prompt that runs layer by layer rounds a layer's matrices once for the
+whole span. The router's FP32 products, the latent expand projection (768 inputs, not whole groups
+of 512), the head, the MTP block, the vision tower and every decode or verification call keep their
+routes, as does the Tesla V100, whose FP16 tensor cores outrun its integer dot products. The rounded
+matrices of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19 GiB more workspace
+(4.57 → 4.76 GiB), which an elastic expert cache gives up.
+
+One `ninfer` request with 16 new tokens, RAM experts, a 65,536-token context and the card's default
+power limit, the first token from the CLI's prompt rate:
+
+| Card | Input tokens | Default | `--fast-prefill` |
+|---|---:|---:|---:|
+| RTX 3090, 350 W | 4,096 | 1.48 s, 2,770 tok/s | 1.47 s, 2,780 tok/s |
+| | 64,000 | 19.3 s, 3,310 tok/s | 17.5 s, 3,650 tok/s |
+| RTX 5090, 575 W | 4,096 | 0.55 s, 7,400 tok/s | 0.55 s, 7,440 tok/s |
+| | 64,000 | 6.6 s, 9,700 tok/s | 6.2 s, 10,300 tok/s |
+
+Two runs of each with an earlier build of the change, whose workspace was 0.33 GiB larger, gave
+the same 64,000-token rates within 1.5% and 0.4% lower ones at 4,096 tokens.
+
+`ninfer-perplexity --quick` on the RTX 5090 with RAM experts gives 4.361188 without the option and
+4.359620 with it; each domain is 0.03-0.04% lower (`english_reference` 5.9019 → 5.8998, the long
+English text 7.1673 → 7.1648, `chinese_reference` 4.5416 → 4.5396, `ninfer_code` 1.75423 →
+1.75372). Its 4,096-token windows round each layer's weights again for every window: it scored 604
+tok/s against 623.
+
+The routed experts keep BF16 inputs. Int8 inputs through the GGUF MXFP4 kernels took a 64,000-token
+prompt 23.1 s against 19.6 on the RTX 3090, and an int8 form of the grouped expert kernel took
+21.1 ms against 23.5 for one layer's 8,192 tokens on the RTX 3090, but 7.8 against 7.3 on the RTX
+5090 and 24.5 against 23.4 on the RTX 5070.
+
+Qualification: `q8_rows` in `ninfer_mistral5_kernels_test` checks the Q8_0 rounding byte for byte
+against ggml's reference rounding; the integer products are the GGUF families' qualified MMQ
+kernels; the perplexity A/B above covers the composition.
 
 ## Ada FP8 activations (sm_89)
 
