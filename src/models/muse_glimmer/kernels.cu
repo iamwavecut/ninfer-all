@@ -606,6 +606,7 @@ constexpr int kStoreWarps = 4; // warps per block, one (row, head) each
 template <KvCoding C>
 __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs a) {
     ninfer::pdl::arch_enter_glue();
+    __shared__ float scratch[kStoreWarps][kD]; // Nvfp4G16's encoder: a warp's row
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int unit = blockIdx.x * kStoreWarps + warp;
     if (unit >= a.rows * a.heads) { return; }
@@ -624,7 +625,7 @@ __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs 
     }
     ops::kv128::encode_row<C>(x, const_cast<std::uint8_t*>(row_codes(a.dst, sequence, head, slot)),
                               const_cast<std::uint8_t*>(row_scales(a.dst, sequence, head, slot)),
-                              lane);
+                              lane, scratch[warp]);
 }
 
 template <KvCoding C>
@@ -766,6 +767,29 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                  decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32>,
                                  args);
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Fp8Row>,
+                                 args);
+    } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>,
+                                 args);
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Nvfp4G16>,
+                                 args);
+    } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Mxfp8, KvCoding::Mxfp8>, args);
+    } else if (kc == KvCoding::Int4E8 && vc == KvCoding::Int4G32) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Int4E8, KvCoding::Int4G32>,
+                                 args);
+    } else if (kc == KvCoding::RootE8 && vc == KvCoding::Int4G32) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::RootE8, KvCoding::Int4G32>,
+                                 args);
     } else {
         throw std::invalid_argument("muse_glimmer decode attention: no kernel for these KV "
                                     "codings");
@@ -790,6 +814,21 @@ void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
     case KvCoding::Lloyd4:
         ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Lloyd4>, args);
         break;
+    case KvCoding::Mxfp8:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Mxfp8>, args);
+        break;
+    case KvCoding::Fp8Row:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Fp8Row>, args);
+        break;
+    case KvCoding::Nvfp4G16:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Nvfp4G16>, args);
+        break;
+    case KvCoding::Int4E8:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Int4E8>, args);
+        break;
+    case KvCoding::RootE8:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::RootE8>, args);
+        break;
     default: throw std::invalid_argument("muse_glimmer kv_store: not a Muse Glimmer plane coding");
     }
     check_launch("kv_store");
@@ -808,6 +847,21 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
         break;
     case KvCoding::Lloyd4:
         ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Lloyd4>, args);
+        break;
+    case KvCoding::Mxfp8:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Mxfp8>, args);
+        break;
+    case KvCoding::Fp8Row:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Fp8Row>, args);
+        break;
+    case KvCoding::Nvfp4G16:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Nvfp4G16>, args);
+        break;
+    case KvCoding::Int4E8:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int4E8>, args);
+        break;
+    case KvCoding::RootE8:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::RootE8>, args);
         break;
     default: throw std::invalid_argument("muse_glimmer kv_load: not a Muse Glimmer plane coding");
     }

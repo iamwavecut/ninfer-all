@@ -51,7 +51,9 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   multiplier as stored. A card with FP4 tensor cores (the `120a` build on an RTX 50-series or RTX
   PRO 6000 Blackwell card) gives the MLPs NVFP4 activations scaled by their calibrated input scales
   (W4A4) and the attention and the head BF16 activations (W4A16); every other card runs every
-  matrix W4A16. A token's row of the table is decoded from its codes as it is read. The token table
+  matrix W4A16. A token's row of the table is decoded from its codes as it is read; `--embedding-residency host`
+  keeps the table's 722 MiB in pinned host memory mapped into the GPU, which reads the rows over
+  the bus, and the default keeps it on the device ([measurements](#measurements)). The token table
   and the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
   activation BF16 on any card; `--nvfp4-w4a8-int` runs the blocks' and the vision tower's NVFP4
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
@@ -59,8 +61,8 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
   its own, a block per sequence, KV head and key split, with the gate in its merge.
-- **KV cache.** The sliding blocks keep a ring of their window and a round's drafts per sequence in
-  F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
+- **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
+  more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
   ([below](#kv-cache)).
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2,048
   tokens (1,024 or 512 on a card without room for them; `--prefill-chunk` up to 4,096), prefix reuse
@@ -161,15 +163,30 @@ On an RTX 3090 a 1,280 × 960 image (1,530 prompt positions) takes 0.68 s throug
 
 ## KV cache
 
-The 39 sliding-window layers keep a ring of their window (2,048 positions) and a round's drafts per
-sequence in F16, whatever `--kv-dtype` says: the ring does not grow with the context. The 13
+The 39 sliding-window layers keep a ring of their window (2,048 positions), a round's drafts and at
+least 64 positions more per sequence in F16, whatever `--kv-dtype` says: the ring does not grow
+with the context, and a sequence can go back over those 64 positions (a banned word, or a next turn
+that departs from the tokens the last one read; see
+[structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-words)). The 13
 full-attention layers keep every position, 13 KiB a token in F16 (`bf16`, the default, or `fp16`),
-or a `--kv-dtype` format of the engine's row codings: `int8` (int8 keys and values in groups of
-64), `rk8v4` (int8 keys over int4 values in groups of 32) or `rk4v4` (Lloyd-Max 4-bit keys after a
-Hadamard rotation, over the same values). The full-attention layers have no rotary positions, so
-their keys can be rotated, as Flint's. `sk4v4`, `sk4v2` and `sk2v2` keep
-[sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) beside an F16 edge. `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8`,
-`rk2v4-e8`, `bf16p` and `mxfp8` are refused.
+or a `--kv-dtype` format of the engine's row codings, per token:
+
+| `--kv-dtype` | Keys | Values | KiB a token |
+|---|---|---|---:|
+| `int8` | int8, an FP16 scale per 64 | as the keys | 6.7 |
+| `fp8` | E4M3, an FP16 scale a row | as the keys | 6.6 |
+| `mxfp8` | E4M3, a power-of-two scale per 32 | as the keys | 6.7 |
+| `rk8v4` | int8, an FP16 scale per 64 | int4, an FP16 scale per 32 | 5.2 |
+| `k8v4` | E4M3, an FP16 scale a row | NVFP4: E2M1, an E4M3 scale per 16 | 5.1 |
+| `nvfp4` | NVFP4 | NVFP4 | 3.7 |
+| `rk4v4` | Lloyd-Max 4-bit after a Hadamard rotation | int4 | 3.6 |
+| `rk4v4-e8` | the nearest E8-lattice point's 4-bit codes after a rotation | int4 | 3.6 |
+| `rk2v4-e8` | an E8 root code, 2 bits a value, after a rotation | int4 | 2.7 |
+
+The full-attention layers have no rotary positions, so their keys can be rotated, as Flint's.
+`sk4v4`, `sk4v2` and `sk2v2` keep
+[sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) beside an F16 edge. `bf16p` is refused: it packs BF16
+values, and the cache holds F16 ones, which it would not keep.
 
 The formats keep the prompt rate, and sealed pages decode faster. After a 64,000-token document
 without drafts on an RTX 3090:
@@ -186,6 +203,27 @@ Over 80 greedy tokens of a 2,600-token prompt and four short ones (`ninfer_muse_
 `int8` keeps 72 of F16's tokens on the RTX 3090 and 80 on an RTX 5090, `rk8v4` 55 on both,
 `rk4v4` 52 on both, `sk4v4` 80 and 72. On 2,309 scored tokens of WikiText the mean NLL is 1.753163
 with F16, 1.749543 with `int8` and 1.762782 with `rk4v4` (RTX 5090).
+
+On an RTX 5090 the newer formats prefill and decode within 2% of F16's rate, and on an RTX 3090
+they prefill at F16's rate and decode a 64,000-token document up to 3.5% slower (`nvfp4`).
+`rk2v4-e8` raises the mean NLL by about 3%; the others by at most 0.33% over 63,260 tokens:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 8,954 tokens | Mean NLL, 63,260 tokens | RTX 5090, 4,097 tokens: prefill, decode | RTX 5090, 64,000 tokens: first token, prefill, decode | RTX 3090, 64,000 tokens: first token, decode |
+|---|---:|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 920 MiB | 1.909758 | 1.807533 | 9.47k, 116.2 tok/s | 8.4 s, 7.65k, 107.6 tok/s | 49.5 s, 49.2 tok/s |
+| `fp8` | 509 MiB | 1.914295 (+0.24%) | 1.806124 (−0.08%) | 9.40k, 115.8 tok/s | 8.4 s, 7.60k, 107.0 tok/s | 49.7 s, 48.1 tok/s |
+| `mxfp8` | 515 MiB | 1.913343 (+0.19%) | 1.806443 (−0.06%) | 9.32k, 115.3 tok/s | 8.4 s, 7.64k, 106.5 tok/s | 49.5 s, 49.0 tok/s |
+| `k8v4` | 414 MiB | 1.908470 (−0.07%) | 1.806780 (−0.04%) | 9.34k, 115.4 tok/s | 8.4 s, 7.59k, 106.8 tok/s | 49.7 s, 47.7 tok/s |
+| `nvfp4` | 319 MiB | 1.911010 (+0.07%) | 1.810121 (+0.14%) | 9.38k, 115.6 tok/s | 8.3 s, 7.67k, 106.9 tok/s | 49.5 s, 47.5 tok/s |
+| `rk4v4-e8` | 313 MiB | 1.923467 (+0.72%) | 1.813578 (+0.33%) | 9.29k, 115.2 tok/s | 8.5 s, 7.52k, 106.5 tok/s | 49.8 s, 48.9 tok/s |
+| `rk2v4-e8` | 261 MiB | 1.971860 (+3.25%) | 1.865221 (+3.19%) | 9.29k, 114.7 tok/s | 8.5 s, 7.53k, 105.7 tok/s | 49.7 s, 48.8 tok/s |
+
+An RTX 5090 at 575 W and an RTX 3090 at 350 W, a CUDA 13.4.3 build for `75;80;86;89;120a`,
+December 19, 2026, one greedy `ninfer` request per format with 128 new tokens and `--spec none`.
+The NLL columns score the first 40,000 bytes and all 277,332 bytes of the WikiText file `00.txt`
+in 4,096-token windows at a 2,048-token stride (RTX 5090). Over the engine test's 80 greedy tokens,
+`mxfp8` keeps 44 of F16's tokens on the RTX 5090, `fp8` and `k8v4` 38, `nvfp4` 31, `rk2v4-e8` 27
+and `rk4v4-e8` 20.
 
 ## Numerical checks
 
@@ -258,6 +296,15 @@ Without it the V100 decoded the 4,097-token document at 7.9 tok/s (14.8 with the
 and the Quadro reached its first token in 45.4 s, with the same text. A Tesla P40 (`sm_61`, CUDA
 12.9) answers and runs the 4,097-token document with and without drafts; its host held the clocks
 below their defaults, so it has no row.
+
+`--embedding-residency host` leaves the token table's 722 MiB to the KV cache and the drafter: the
+GPU holds 13.9 GiB of weights instead of 14.6 GiB and has 0.7 GiB more free after startup. The text
+is the same, and every rate stays within 0.6% of the device table's. On an RTX 5090 (575 W) the
+4,097-token document prefills at 9,380 against 9,390 tok/s and decodes at 116.0 tok/s with either
+table, the 64,000-token one at 7,530 against 7,570 and 107.1 against 107.2 tok/s, and the default
+drafting decodes at 205.6 against 204.8 tok/s. On an RTX 3090 (350 W): 1,400 against 1,390 and
+54.5 against 54.2 tok/s, 1,280 against 1,290 and 49.0 tok/s with either table, and 84.1 against
+83.8 tok/s.
 
 One-token steps and drafted verifications of up to 8 rows at Muse Glimmer's K (4,096, 6,656 and
 19,968) run schedules built for that K: a GEMV for one token, a two-token SIMT kernel for two, and

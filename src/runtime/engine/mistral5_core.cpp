@@ -236,14 +236,30 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // after 5.79 instead of 6.77 s. --prefill-chunk takes up to 8192.
     const auto ceiling = std::min({8192U, options.prefill_chunk ? options.prefill_chunk : 8192U,
                                    std::max(256U, options.max_context)});
-    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-        run.prefill_chunk = chunk;
-        try {
-            instance->executor = std::make_unique<Executor>(*model, device, run);
-            break;
-        } catch (const DeviceMemoryExhausted&) {
-            if (chunk <= 256) { throw; }
+    // Where the sequences' growing caches do not all reach max_context even at the narrowest
+    // chunk, they share the room there is (Options::share_context), as Qwen3.8-Flash-Next's
+    // sequences share their sparse-attention KV: a request waits for the rows of its prompt and
+    // output. Drafts the Engine chose go first (Engine::construct).
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (run.share_context = false;; run.share_context = true) {
+        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+            run.prefill_chunk = chunk;
+            try {
+                instance->executor = std::make_unique<Executor>(*model, device, run);
+                break;
+            } catch (const DeviceMemoryExhausted& error) {
+                if (chunk > 256) { continue; }
+                if (run.share_context || chosen_drafts || run.sequences < 2 ||
+                    model->banks.empty() || options.expert_cache_bytes) {
+                    throw;
+                }
+                unshared = error.what();
+                break;
+            }
         }
+        if (instance->executor) { break; }
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -261,6 +277,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5: %u sequences of %u positions do not fit (%s); they share "
+                           "the attention caches of %u positions, and a request waits for the rows "
+                           "of its prompt and output",
+                           run.sequences, run.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5: host experts %.0f MiB pinned, %.0f MiB read from the "

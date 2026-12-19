@@ -153,9 +153,15 @@ template <class Impl>
 }
 
 // The positions the slots' device KV holds (MemorySummary::kv_capacity): each sequence keeps a
-// cache of its own for max_context positions.
+// cache of its own for max_context positions, or the sequences share fewer.
 template <class Impl>
 [[nodiscard]] std::uint32_t device_kv_capacity(const Impl& impl) {
+    // Mistral 5's sequences may share fewer (Executor::shared_positions).
+    if constexpr (requires { impl.instance.executor->shared_positions(); }) {
+        if (const std::uint32_t shared = impl.instance.executor->shared_positions()) {
+            return shared;
+        }
+    }
     const std::uint64_t tokens = std::uint64_t(impl.max_context) * impl.slots.size();
     return static_cast<std::uint32_t>(
         std::min<std::uint64_t>(tokens, std::numeric_limits<std::uint32_t>::max()));

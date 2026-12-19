@@ -311,7 +311,7 @@ __device__ __forceinline__ void encode_block(const float (&x)[R], std::uint8_t* 
             if (lane == 0) { reinterpret_cast<__half*>(scales)[g] = q.scale; }
         }
     } else if constexpr (C == KvCoding::Fp8Row) {
-        static_assert(R == 8, "Fp8Row keeps one scale per 256 dimensions");
+        // One scale per block: 256 dimensions, or a 128-wide row.
         float a = 0.0f;
 #pragma unroll
         for (int r = 0; r < R; ++r) { a = fmaxf(a, fabsf(x[r])); }

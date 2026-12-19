@@ -1018,6 +1018,7 @@ struct SequenceCore<Instance>::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        hold_context(s, static_cast<std::uint32_t>(tokens.size()));
         if (!restore_stored(s, tokens, media)) { return false; }
         Slot& slot  = slots[s];
         slot.fed    = tokens;
@@ -1039,6 +1040,86 @@ struct SequenceCore<Instance>::Impl {
         slot.anchor.clear();
         slot.media.clear();
         slot.anchor_media.clear();
+    }
+
+    // Mistral 5's sequences may share the room of their growing attention caches
+    // (Executor::shared_bytes), as Qwen3.8-Flash-Next's share their sparse-attention KV: a request
+    // holds the rows of its prompt and output while it runs, and an idle sequence keeps its rows
+    // until a request needs them.
+    static constexpr bool kSharesContext = requires(const Instance& i) {
+        i.executor->shared_bytes();
+        i.executor->context_bytes(0U);
+        i.executor->backed_positions(0U);
+    };
+
+    [[nodiscard]] std::uint64_t shared_bytes() const {
+        if constexpr (kSharesContext) {
+            return instance.executor->shared_bytes();
+        } else {
+            return 0;
+        }
+    }
+
+    // The positions request `r` holds while it runs: its prompt, its output and a speculative
+    // round past them (a read's branches, up to max_context).
+    [[nodiscard]] std::uint32_t context_grant(const Request& r) const {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        if (r.branches || prompt_n >= max_context) { return max_context; }
+        const std::uint64_t output = effective_output_capacity(
+            r.options.execution.requested_output_tokens, max_context, prompt_n);
+        return static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(max_context, std::uint64_t(prompt_n) + output + drafts + 2));
+    }
+
+    // The bytes sequence `s` holds of the shared room with `positions` of its own: those its caches
+    // are backed to, and while a request runs on it, those of the request's grant.
+    [[nodiscard]] std::uint64_t held_bytes(std::uint32_t s, std::uint32_t positions = 0) const {
+        if constexpr (kSharesContext) {
+            const auto& executor = *instance.executor;
+            positions            = std::max(positions, executor.backed_positions(s));
+            if (slots[s].request) { positions = std::max(positions, context_grant(*slots[s].request)); }
+            return executor.context_bytes(positions);
+        } else {
+            return 0;
+        }
+    }
+
+    // Whether sequence `s` can hold request `r`'s rows beside those of the running requests, the
+    // idle sequences giving theirs back (hold_context). Always true where nothing is shared.
+    [[nodiscard]] bool context_fits(const Request& r, std::uint32_t s) const {
+        const std::uint64_t room = shared_bytes();
+        if (room == 0) { return true; }
+        std::uint64_t held = held_bytes(s, context_grant(r));
+        for (std::uint32_t t = 0; t < slots.size(); ++t) {
+            if (t != s && slots[t].request) { held += held_bytes(t); }
+        }
+        return held <= room;
+    }
+
+    // Gives sequence `s` room for its first `positions` positions, taking it from the idle
+    // sequences, the least recently used first: what each holds goes to the prefix store before
+    // its rows do.
+    void hold_context(std::uint32_t s, std::uint32_t positions) {
+        const std::uint64_t room = shared_bytes();
+        if (room == 0) { return; }
+        for (;;) {
+            std::uint64_t held = held_bytes(s, positions);
+            std::optional<std::uint32_t> victim;
+            for (std::uint32_t t = 0; t < slots.size(); ++t) {
+                if (t == s) { continue; }
+                const std::uint64_t bytes = held_bytes(t);
+                held += bytes;
+                if (slots[t].request || bytes == 0) { continue; }
+                if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
+            }
+            if (held <= room) { return; }
+            if (!victim) {
+                throw RequestError(RequestErrorKind::Overloaded,
+                                   "the sequences' shared attention caches have no room left");
+            }
+            if (reuse_prefixes) { retire(*victim); }
+            clear_session(*victim);
+        }
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -1078,6 +1159,12 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                // Where the sequences share their caches' room, the oldest request waits for its
+                // rows, which the running requests give back as they finish, until its deadline.
+                if (!context_fits(*pending.front(), *best) &&
+                    Clock::now() <= pending.front()->deadline) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1106,6 +1193,7 @@ struct SequenceCore<Instance>::Impl {
                                "prepared prompt exceeds Engine max_context");
         }
         r.admitted           = Clock::now();
+        hold_context(s, context_grant(r));
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
