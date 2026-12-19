@@ -144,11 +144,37 @@ After a 4,097-token document, 512 greedy tokens decode at 131.6 tok/s with the d
 46.3 without drafts on an RTX 3090 (383 drafts accepted in 97 rounds), at 219.4 against 57.8 on an
 RTX 4090 and at 379.6 against 98.3 on an RTX 5090. Before the selector took the unscaled logits,
 the default with the 0.7 floor decoded at 108.7, 163.2 and 286.5 tok/s, and 4 DFlash2 drafts
-without the lookup at 83.6, 136.9 and 245.7 against 94.9, 152.6 and 272.3 now. Longer drafts gain
+without the lookup at 83.6, 136.9 and 245.7 against 94.9, 152.6 and 272.3 now. On this document, longer drafts gain
 little on the RTX 3090, whose verification of more rows costs more: 8 a round decode at
 94.2 tok/s (373 accepted in 105 rounds), 15 at 85.3 (381 in 97); on the RTX 4090 at 180.2 and
 177.0 tok/s. A reasoning prompt drafts deeper: 15 drafts a round on the RTX 4090 accept 426 tokens
 in 54 rounds and decode at 330.3 tok/s, against 243.5 before.
+
+A longer draft can pay off when the assistant predicts most of a code block. For example, try
+`--spec dflash2 --draft-tokens 15 --draft-min-p 0` for one greedy request. On an RTX 3090 the
+assistant supplied 466 of 512 tokens in 40 rounds for a C++ queue with `--no-thinking`, up from
+406 in 100 rounds with the default. On a document summary it supplied 370 in 108 rounds with
+15 drafts, but checking those wider rounds cost more time than it saved.
+
+Decode rates in tok/s, one run per cell, on a 350 W RTX 3090 with the NVFP4 artifact, Linux,
+CUDA 13.1, F16 KV and `--temperature 0`. The two explicit widths use the command above with
+the indicated draft count. The default also uses context lookup. The first three requests use
+`--reasoning-effort high` and an 8,192-token context. The rest use `--no-thinking` and 32,768.
+A dash marks an unmeasured combination.
+
+| Request | Input / output tokens | No drafts | Default | 4 drafts | 15 drafts |
+|---|---:|---:|---:|---:|---:|
+| C++ blocking queue, thinking | 204 / 512 | 48.1 | 105.4 | 103.3 | 124.4 |
+| Arithmetic recurrence, thinking | 222 / 512 | 47.9 | 133.7 | 127.1 | 188.0 |
+| Summary, thinking | 4,097 / 512 | 46.9 | 108.6 | 99.4 | 92.8 |
+| C++ blocking queue | 210 / 512 | 45.8 | 153.3 | 142.2 | 274.9 |
+| C++ FizzBuzz | 189 / 485 | 46.0 | — | — | 203.6 |
+| C++ merge sort | 191 / 512 | 46.0 | — | — | 148.7 |
+| Summary | 17,019 / 128 | 44.1 | — | — | 51.4 |
+
+As with other batched paths, greedy outputs can differ between widths. With 15 drafts the
+output bytes matched the no-draft run for the first two requests, FizzBuzz and the longer
+summary. The shorter summary, queue without thinking and merge sort differed.
 
 With `--gumbel-sampling` a sampled request's drafts are the drafter's own draws under the target's
 keyed noise, among the candidates the request's top-k, top-p and min-p keep
