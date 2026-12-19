@@ -2138,14 +2138,30 @@ std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(sequence).kv.backed; });
 }
 
+Memory Executor::rank_memory(std::size_t rank) const {
+    return (*impl_)([rank](auto& p) {
+        Memory out;
+        if (rank == 0) {
+            out = p.memory;
+            out.kv_backed_bytes = p.kv_backed.load(std::memory_order_relaxed);
+            if (p.delivery) { out.experts = p.delivery->memory(); }
+        } else {
+            const auto& peer = p.peers.at(rank);
+            out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes + peer.workspace.bytes;
+            if (peer.delivery) { out.experts = peer.delivery->memory(); }
+        }
+        if (p.exchange) { out.workspace_bytes += p.exchange->device_bytes(rank); }
+        return out;
+    });
+}
+
 Memory Executor::memory() const {
-    return (*impl_)([](auto& p) {
-        auto out            = p.memory;
-        out.kv_backed_bytes = p.kv_backed.load(std::memory_order_relaxed);
-        if (p.delivery) { out.experts = p.delivery->memory(); }
+    return (*impl_)([this](auto& p) {
+        auto out = rank_memory(0);
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
-            if (!p.peers[r].delivery) { continue; }
-            const auto m = p.peers[r].delivery->memory();
+            const auto peer = rank_memory(r);
+            out.workspace_bytes += peer.workspace_bytes;
+            const auto& m = peer.experts;
             out.experts.cache_bytes += m.cache_bytes;
             out.experts.bank_bytes += m.bank_bytes;
             out.experts.metadata_bytes += m.metadata_bytes;

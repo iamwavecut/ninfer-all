@@ -58,6 +58,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <variant>
 
 namespace ninfer::runtime {
@@ -3403,7 +3404,12 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
         out.kv_capacity_page_groups     = memory.kv_pages;
         out.kv_capacity_max_page_groups = memory.kv_pages;
     }
-    out.kv_cache    = impl_->kv_cache;
+    out.kv_cache = impl_->kv_cache;
+    if constexpr (std::is_same_v<Instance, MuseGlimmerInstance> ||
+                  std::is_same_v<Instance, FlintInstance>) {
+        // Both unquantized options select binary16 on these families.
+        if (out.kv_cache == KvCacheStorage::BFloat16) { out.kv_cache = KvCacheStorage::Float16; }
+    }
     out.host_kv_capacity_bytes = impl_->store.host_budget();
     out.host_cache_refused_bytes = impl_->host_refused;
     {
@@ -3412,12 +3418,25 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
     }
     // A DSpine drafter's weights load beside the model's on its first device.
     const std::uint64_t drafter_weights = impl_->instance.draft_bytes();
-    const std::uint64_t model_weights =
-        stats.device_capacity_by_rank.empty() ? 0 : stats.device_capacity_by_rank[0];
-    out.weights   = arena(model_weights + drafter_weights);
-    out.sequence  = {memory.kv_bytes, memory.kv_backed_bytes, memory.kv_backed_bytes};
-    out.workspace = arena(memory.workspace_bytes + memory.experts.bank_bytes +
-                          memory.experts.metadata_bytes);
+    const auto device_memory = [&](std::size_t rank, const auto& local) {
+        const auto weights = stats.device_bytes(rank) + (rank == 0 ? drafter_weights : 0);
+        return DeviceMemorySummary{
+            .device = impl_->device.rank(rank).device,
+            .weights = arena(weights),
+            .sequence = {local.kv_bytes, local.kv_backed_bytes, local.kv_backed_bytes},
+            .workspace = arena(local.workspace_bytes + local.experts.bank_bytes +
+                               local.experts.metadata_bytes + local.drafter_bytes),
+            .expert_cache_bytes = local.experts.cache_bytes};
+    };
+    if (impl_->device.size() > 1) {
+        for (std::size_t r = 0; r < impl_->device.size(); ++r) {
+            out.devices.push_back(device_memory(r, impl_->instance.executor->rank_memory(r)));
+        }
+    }
+    const auto primary = out.devices.empty() ? device_memory(0, memory) : out.devices.front();
+    out.weights   = primary.weights;
+    out.sequence  = primary.sequence;
+    out.workspace = primary.workspace;
     out.kv_payload_bytes              = memory.kv_bytes;
     out.expert_cache_bytes = memory.experts.cache_bytes;
     out.runtime_reservation_bytes = memory.kv_bytes + memory.workspace_bytes +

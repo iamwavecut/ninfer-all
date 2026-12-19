@@ -93,6 +93,7 @@ public:
     ~Executor();
     const Options& options() const;
     Memory memory() const;
+    Memory rank_memory(std::size_t rank) const;
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;

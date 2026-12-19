@@ -144,6 +144,7 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // The sequence holds nothing; with the shared KV page pool its pages go back unless
     // `keep_pages`.
     void reset(std::uint32_t sequence, bool keep_pages = false);

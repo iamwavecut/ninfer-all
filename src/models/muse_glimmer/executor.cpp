@@ -2400,32 +2400,39 @@ void Executor::each_rank(Work&& work, bool parallel) {
 
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
-ExecutorMemory Executor::memory() const noexcept {
-    const KvPagePool* pages = impl_->pages.get();
-    ExecutorMemory memory{.kv_bytes          = 0,
-                          .kv_backed_bytes   = 0,
+ExecutorMemory Executor::rank_memory(std::size_t rank) const {
+    const Impl& impl = rank == 0 ? *impl_ : *peers_.at(rank - 1);
+    const KvPagePool* pages = impl.pages.get();
+    ExecutorMemory memory{.kv_bytes          = impl.kv_bytes,
+                          .kv_backed_bytes   = impl.kv_bytes,
                           .kv_grows          = false,
                           .kv_pages          = pages ? pages->pages() : 0,
                           .kv_page_bytes     = pages ? pages->page_bytes() : 0,
                           .kv_page_positions = pages ? pages->positions(0) : 0,
                           .workspace_bytes   = 0,
-                          .drafter_bytes     = impl_->spine ? impl_->spine->device_bytes() : 0,
+                          .drafter_bytes     = impl.spine ? impl.spine->device_bytes() : 0,
                           .vision_encode_bytes =
-                              impl_->tower ? impl_->vision_workspace_bytes +
-                                                 impl_->media_patch_bytes + impl_->media_row_bytes
-                                           : 0,
-                          .vision_window_bytes = impl_->tower ? impl_->tower->window_bytes() : 0,
-                          .vision_pinned_bytes = impl_->tower ? impl_->tower->pinned_bytes() : 0};
-    // Every rank's caches and workspace, and the other ranks' copies of media rows.
-    const auto add = [&](const Impl& impl) {
-        memory.kv_bytes += impl.kv_bytes;
-        memory.kv_backed_bytes += impl.kv_bytes;
-        memory.workspace_bytes += impl.workspace_bytes + impl.mask_full.bytes +
-                                  impl.full_stage_k.bytes + impl.full_stage_v.bytes;
-        if (!impl.root() && impl.receives_media) { memory.vision_encode_bytes += impl.media_row_bytes; }
-    };
-    add(*impl_);
-    for (const auto& peer : peers_) { add(*peer); }
+                              impl.tower ? impl.vision_workspace_bytes + impl.media_patch_bytes +
+                                               impl.media_row_bytes
+                                         : 0,
+                          .vision_window_bytes = impl.tower ? impl.tower->window_bytes() : 0,
+                          .vision_pinned_bytes = impl.tower ? impl.tower->pinned_bytes() : 0};
+    memory.workspace_bytes = impl.workspace_bytes + impl.mask_full.bytes +
+                             impl.full_stage_k.bytes + impl.full_stage_v.bytes +
+                             (team_ ? team_->exchange().device_bytes() : 0);
+    if (!impl.root() && impl.receives_media) { memory.vision_encode_bytes += impl.media_row_bytes; }
+    return memory;
+}
+
+ExecutorMemory Executor::memory() const noexcept {
+    auto memory = rank_memory(0);
+    for (std::size_t rank = 1; rank <= peers_.size(); ++rank) {
+        const auto peer = rank_memory(rank);
+        memory.kv_bytes += peer.kv_bytes;
+        memory.kv_backed_bytes += peer.kv_backed_bytes;
+        memory.workspace_bytes += peer.workspace_bytes;
+        memory.vision_encode_bytes += peer.vision_encode_bytes;
+    }
     return memory;
 }
 
