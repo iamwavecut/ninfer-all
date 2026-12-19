@@ -382,7 +382,9 @@ multiplies them: every E2M1 value times its block's scale is an FP16 value, and 
 is an FP16 plane times a power of two. Turing's FP16 tensor cores multiply them in a kernel of
 their own: its E2M1 values are FP16 values, and each input row, a token's or an intermediate one,
 becomes FP16 times the power of two that brings its largest value below 2^15. The recurrence runs
-in spans of 64 tokens as one affine update. Tensor cores also score a chunk's index queries and run
+token by token in FP32: a block of 16 or 32 rows of a head's state takes eight tokens at a time
+from shared memory, and a token's three updates need the state only through its three keys' dot
+products, whose coupling comes from the keys' inner products computed beforehand. Tensor cores also score a chunk's index queries and run
 its attention; Pascal and Volta use FP32 kernels for both steps, Turing for index keys in `bf16` or
 `fp16` rows and for attention over rows other than `fp8`. Turing's FP16 tensor cores score the
 queries against the E4M3 index keys of every other format, and run the attention over `fp8` rows:
