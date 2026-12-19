@@ -6,6 +6,7 @@
 #include "ops/linear/nvfp4/nvfp4_e4m3_scale.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
@@ -150,6 +151,28 @@ __device__ __forceinline__ void nvfp4_scaled_quad_bf16(unsigned codes, std::uint
         out[i] = result.bits;
     }
 #endif
+}
+
+// The values of nvfp4_scaled_quad_bf16 as FP16 pairs, for tensor cores without BF16 operands
+// (Turing's m16n8k8). Every product of an E2M1 code and an unsigned E4M3 scale (0x00..0x7e) lies
+// in [2^-10, 2688] with at most six significant bits, so it is exact in FP16 as in BF16: the code
+// pair's expansion (e2m1 * 2^-14) raised by 2^14, times the scale, whose seven low bits in FP16's
+// exponent and mantissa fields are scale * 2^-8, raised by 2^8. All four FP16 products are exact.
+__device__ __forceinline__ void nvfp4_scaled_quad_f16(unsigned codes, std::uint8_t scale,
+                                                      unsigned out[4]) {
+    const unsigned lanes = ((scale & 0x7Fu) << 7) | ((scale & 0x7Fu) << 23);
+    const __half2 factor =
+        __hmul2(*reinterpret_cast<const __half2*>(&lanes), __half2half2(__ushort_as_half(0x5C00u)));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned v    = (codes >> (8 * i)) & 0xFFu;
+        const unsigned both = v | (v << 12);
+        const unsigned bits = ((both << 9) & 0x0E000E00u) | ((both << 12) & 0x80008000u);
+        const __half2 code  = __hmul2(*reinterpret_cast<const __half2*>(&bits),
+                                      __half2half2(__ushort_as_half(0x7400u)));
+        const __half2 value = __hmul2(code, factor);
+        out[i]              = *reinterpret_cast<const unsigned*>(&value);
+    }
 }
 
 __device__ __forceinline__ int nvfp4_a16_shared_col_64(int row, int col) {
