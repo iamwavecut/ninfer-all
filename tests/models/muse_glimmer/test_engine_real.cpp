@@ -9,8 +9,8 @@
 // of a group of four short prompts complete with every format; bf16 and fp16 (the same F16 cache)
 // give the same tokens bit for bit, the quantized formats report how many agree.
 // Prefix reuse: a repeated chat resumes from the kept state and gives the same greedy tokens.
-// Drafting: DFlash2 rounds run and accept drafts; automatic drafting chooses DFlash2 with 4 drafts,
-// --draft-min-p 0.7 and a lookup of 8 beside it; a context lookup alone runs rounds; Gumbel
+// Drafting: DFlash2 rounds run and accept drafts. Automatic drafting selects the device's width
+// with no floor and a lookup of 8 for one request. A context lookup alone runs rounds. Gumbel
 // sampling with DFlash2 gives the same tokens for the same seed.
 // Thinking budget: a reached budget closes the reasoning with the guidance and the model answers.
 // Tool calls: a tool prompt yields an ATEM call that decodes to its JSON arguments; a strict tool and
@@ -20,6 +20,7 @@
 
 #include "ninfer/engine.h"
 
+#include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -255,8 +256,12 @@ void check_drafting(const char* artifact) {
         automatic.speculative.automatic = true;
         Engine engine(automatic);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        expect(chosen.backend == SpeculativeBackend::DFlash2 &&
-                   chosen.draft_tokens == SpeculativeOptions::kAutomaticDFlash2Tokens &&
+        int major                        = 0;
+        expect(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                      automatic.device) == cudaSuccess,
+               "read the device compute capability");
+        const std::uint32_t width = major >= 8 ? 7U : 4U;
+        expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
                    !chosen.draft_min_p &&
                    chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
                "automatic drafting chooses DFlash2 without a floor, a context lookup beside it");
