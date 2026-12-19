@@ -941,10 +941,11 @@ struct Core {
         return base + decoded.back().second;
     }
 
-    // Whether the device runs --fast-prefill's dense products: not Volta, which has no integer
-    // tensor cores and keeps its FP16 ones (not measured).
-    static bool integer_dense() {
-        return !ops::current_device_volta() &&
+    // Whether the device runs --fast-prefill's dense products. Volta and Turing keep their FP16
+    // tensor cores, and the A100 class (sm_80) its BF16 ones, which accumulate in FP32 at the full
+    // tensor rate: the integer kernels were slower on each.
+    bool integer_dense() const {
+        return !fp16 && device.entry().compute_capability() != 80 &&
                ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
     }
 
