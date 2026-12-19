@@ -59,8 +59,13 @@ std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_byt
 }
 namespace {
 
-// A round's copies a call's post work issues at most: experts, and bytes read from files.
-constexpr std::size_t kRoundExperts = 8;
+// A round's copies a call's post work issues at most: 4 MiB of experts (the first one whatever its
+// size), of which kRoundFileBytes read from files. They share the copy engine with the next
+// layer's misses, which wait behind them: with eight experts a call (27 MB of Mistral 5 Nano's)
+// host experts decoded up to 4% slower on an RTX 3090, 5% on an RTX 4090 (7% with MTP) and 3% on
+// an RTX 5090, Gemma 4 26B-A4B and Qwen3.6-35B-A3B up to 2% and 5% on the RTX 5090; one expert a
+// call was as fast as 4 MiB, and disk experts kept their rate (docs/flash-experts.md).
+constexpr std::uint64_t kRoundBytes = 4ULL << 20;
 // Copy kernel segments between waits for the copies stream (a call's pieces, staged runs, zeros
 // and table uploads) and the rounds stream; a fuller list waits for its stream first.
 constexpr std::size_t kCallSegments  = 4096;
@@ -1539,8 +1544,8 @@ struct ExpertDelivery::Impl {
         }
     }
 
-    // Post work of a narrow call: copies of the oldest queued candidates on the side stream, a few
-    // experts and file bytes at a time, so the next call's service is not delayed.
+    // Post work of a narrow call: copies of the oldest queued candidates on the side stream,
+    // kRoundBytes at a time, so the next call's misses do not wait behind them.
     void issue_rounds(ExpertDeliveryStats& delta) {
         if (queued.empty()) { return; }
         if (round_queue) { round_queue->restart_if_idle(); }
@@ -1554,11 +1559,14 @@ struct ExpertDelivery::Impl {
         // Direct reads: the round area follows the window's two halves; `staged` counts covers.
         const std::uint64_t round_base = 2 * half_bytes;
         const std::uint64_t room = direct ? round_window : (staging ? round_staging->size() : 0);
-        for (; issued < queued.size() && issued < kRoundExperts; ++issued) {
+        std::uint64_t round_bytes = 0;
+        for (; issued < queued.size(); ++issued) {
             const auto& d = queued[issued];
             const auto& expert = layers[d.layer].source.experts[std::size_t(d.expert)];
+            std::uint64_t bytes = 0;
             std::uint64_t file_bytes = 0;
             for (const auto& blob : expert) {
+                bytes += blob.bytes;
                 if (blob.pinned) { continue; }
                 if (!direct) {
                     file_bytes += blob.bytes;
@@ -1568,10 +1576,12 @@ struct ExpertDelivery::Impl {
                     file_bytes += direct_cover(extent.offset, extent.bytes);
                 }
             }
+            if (issued != 0 && round_bytes + bytes > kRoundBytes) { break; }
             if (file_bytes != 0 && staged != 0 &&
                 (staged + file_bytes > room || staged + file_bytes > kRoundFileBytes)) {
                 break;
             }
+            round_bytes += bytes;
             if (file_bytes != 0 && staged == 0) {
                 CUDA_CHECK(ninfer::wait_for_event(round_staged));
             }

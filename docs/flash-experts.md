@@ -96,6 +96,18 @@ decode call after it swaps in every expert those counts call for, past a round's
 profile seeds the counts at that sum, so the experts it placed keep their slots until the
 conversation's own routes beat them.
 
+These caches copy a round's candidates on the side stream after each decode or verification call,
+the oldest first, 4 MiB a call (one expert at least). The copies share the card's copy engine with
+the misses of the next layers, which wait behind them. With eight experts a call, 27 MB of Mistral
+5 Nano's, host experts decoded more slowly. One `ninfer-serve` request, 256 tokens after a
+4,096-token and a 64,000-token prompt, drafts off: Nano at 99.4 and 100.0 tok/s on an RTX 4090
+against 104.8 and 104.3 with 4 MiB, 169.6-169.8 and 168.1 on an RTX 5090 against 173.4 and 169.1,
+79.0-79.1 and 77.7-77.9 on an RTX 3090 against 82.1-82.4 and 80.5-80.8; with MTP 128.1 and 121.1-121.2 on the RTX 4090 against 137.4 and 130.3 (one
+expert a call), 238.4-238.6 and 252.1-252.4 on the RTX 5090 against 245.4-247.1 and 255.4-256.8.
+Gemma 4 26B-A4B with a 4 GiB cache decoded at 201.7-202.1 and 171.5 tok/s on the RTX 5090 against
+201.0-207.1 and 174.1-176.8, Qwen3.6-35B-A3B at 174.9-175.4 and 111.7-118.9 against 174.4-177.0 and
+120.5-120.7. The first token came as soon, and disk experts decoded within the runs' spread.
+
 With host experts and space under the cache limit, the device buffers that prompt chunks copy a layer's
 uncached experts into (`--expert-prefill-buffers`), the stack of a prompt span (40 KiB a span
 token: 0.63 GiB for sixteen 1,024-token chunks) and the workspace that only the span's expert calls
