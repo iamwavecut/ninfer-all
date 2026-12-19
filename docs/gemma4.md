@@ -519,9 +519,10 @@ ninfer models/gemma-4-31B-it-heretic-i1-IQ4_XS-dflash-dspark.ninfer --prompt "..
 The conversion takes 87 seconds and writes one 18.9 GiB file, published as
 [WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all):
 the GGUF's blocks as stored and each drafter's projections as Q8_G32 rows (1.5 GiB each). A run
-loads only the drafter it names: the weights take 15.6 GiB on the GPU without one, 17.1 GiB with
-DFlash and 17.3 GiB with DSpark (its Markov tables), and the drafter's rings, features and
-workspace 245 MiB at `--max-context 4096`.
+loads only the drafter it names: the weights take 15.6 GiB on the GPU without one and 17.1 GiB with
+DFlash or DSpark, whose Markov tables, of which a round reads its anchors' and candidates' rows, stay
+in 256 MiB of pinned host memory that the GPU reads; the drafter's rings, features and workspace
+take 245 MiB at `--max-context 4096`.
 
 Five greedy answers of up to 256 tokens from the `ninfer` CLI on an RTX 3090 (`--no-thinking
 --max-context 4096`, a CUDA 13.4 build); every speculative answer is byte for byte the plain one:

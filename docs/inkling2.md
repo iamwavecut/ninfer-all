@@ -218,7 +218,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under
   the target's keyed noise, [coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)) and its probability is
-  taken over the candidates. Without `--spec`, an artifact
+  taken over the candidates. The Markov embedding, of which a step reads its predecessor's row,
+  stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
+  which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
   that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
   round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
   rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
