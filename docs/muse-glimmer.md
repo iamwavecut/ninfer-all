@@ -59,8 +59,8 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
   its own, a block per sequence, KV head and key split, with the gate in its merge.
-- **KV cache.** The sliding blocks keep a ring of their window and a round's drafts per sequence in
-  F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
+- **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
+  more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
   ([below](#kv-cache)).
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2,048
   tokens (1,024 or 512 on a card without room for them; `--prefill-chunk` up to 4,096), prefix reuse
@@ -161,8 +161,11 @@ On an RTX 3090 a 1,280 × 960 image (1,530 prompt positions) takes 0.68 s throug
 
 ## KV cache
 
-The 39 sliding-window layers keep a ring of their window (2,048 positions) and a round's drafts per
-sequence in F16, whatever `--kv-dtype` says: the ring does not grow with the context. The 13
+The 39 sliding-window layers keep a ring of their window (2,048 positions), a round's drafts and at
+least 64 positions more per sequence in F16, whatever `--kv-dtype` says: the ring does not grow
+with the context, and a sequence can go back over those 64 positions (a banned word, or a next turn
+that departs from the tokens the last one read; see
+[structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#banned-words)). The 13
 full-attention layers keep every position, 13 KiB a token in F16 (`bf16`, the default, or `fp16`),
 or a `--kv-dtype` format of the engine's row codings: `int8` (int8 keys and values in groups of
 64), `rk8v4` (int8 keys over int4 values in groups of 32) or `rk4v4` (Lloyd-Max 4-bit keys after a
