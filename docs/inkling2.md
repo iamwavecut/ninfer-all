@@ -450,6 +450,24 @@ tok/s in all five. On this text `rk8v4` raised the NLL less than MXFP8 in a smal
 `int8` no more than MXFP8 in the same 16.5 KiB; MXFP8 stays the default because the release
 trained with it.
 
+On an RTX 5090 the formats prefill a 4,971-token prompt at F16's rate and decode it up to 1% faster;
+after 58,668 tokens they decode 7-14% faster than F16 and prefill 2-4% slower. `rk2v4-e8` raises the
+mean NLL by 1.8-2.2%, the others by at most 0.20%:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 9,718 tokens | Mean NLL, 67,977 tokens | 4,971-token prompt: prefill, decode | 58,668-token prompt: first token, prefill, decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 2,272 MiB | 1.860303 | 1.787104 | 10.9k, 263.3 tok/s | 6.0 s, 9.80k, 197.0 tok/s |
+| `mxfp8` (default) | 1,276 MiB | 1.861375 (+0.06%) | 1.787603 (+0.03%) | 10.8k, 265.7 tok/s | 6.3 s, 9.38k, 210.7 tok/s |
+| `fp8` | 1,260 MiB | 1.860379 (+0.00%) | 1.787428 (+0.02%) | 10.9k, 263.4 tok/s | 6.1 s, 9.58k, 212.5 tok/s |
+| `k8v4` | 1,027 MiB | 1.861363 (+0.06%) | 1.787188 (+0.00%) | 10.9k, 266.0 tok/s | 6.1 s, 9.56k, 218.2 tok/s |
+| `nvfp4` | 794 MiB | 1.860531 (+0.01%) | 1.787995 (+0.05%) | 10.9k, 266.1 tok/s | 6.1 s, 9.54k, 224.2 tok/s |
+| `rk4v4-e8` | 778 MiB | 1.863614 (+0.18%) | 1.790739 (+0.20%) | 10.9k, 266.2 tok/s | 6.2 s, 9.53k, 223.8 tok/s |
+| `rk2v4-e8` | 650 MiB | 1.893942 (+1.81%) | 1.826480 (+2.20%) | 10.9k, 265.1 tok/s | 6.2 s, 9.40k, 220.2 tok/s |
+
+UD-IQ4_XS on an RTX 5090 (575 W), a CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+one greedy `ninfer` request per format with `--max-context 65536 --spec none` and 128 new tokens,
+and the same WikiText scoring as above, compared with the F16 run of the same build.
+
 ### Sealed pages
 
 `--kv-dtype sk4v4`, `sk4v2` and `sk2v2` store the full-attention visits in trellis-coded pages of 64

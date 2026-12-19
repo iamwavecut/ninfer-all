@@ -202,6 +202,27 @@ Over 80 greedy tokens of a 2,600-token prompt and four short ones (`ninfer_muse_
 `rk4v4` 52 on both, `sk4v4` 80 and 72. On 2,309 scored tokens of WikiText the mean NLL is 1.753163
 with F16, 1.749543 with `int8` and 1.762782 with `rk4v4` (RTX 5090).
 
+On an RTX 5090 the newer formats prefill and decode within 2% of F16's rate, and on an RTX 3090
+they prefill at F16's rate and decode a 64,000-token document up to 3.5% slower (`nvfp4`).
+`rk2v4-e8` raises the mean NLL by about 3%; the others by at most 0.33% over 63,260 tokens:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 8,954 tokens | Mean NLL, 63,260 tokens | RTX 5090, 4,097 tokens: prefill, decode | RTX 5090, 64,000 tokens: first token, prefill, decode | RTX 3090, 64,000 tokens: first token, decode |
+|---|---:|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 920 MiB | 1.909758 | 1.807533 | 9.47k, 116.2 tok/s | 8.4 s, 7.65k, 107.6 tok/s | 49.5 s, 49.2 tok/s |
+| `fp8` | 509 MiB | 1.914295 (+0.24%) | 1.806124 (−0.08%) | 9.40k, 115.8 tok/s | 8.4 s, 7.60k, 107.0 tok/s | 49.7 s, 48.1 tok/s |
+| `mxfp8` | 515 MiB | 1.913343 (+0.19%) | 1.806443 (−0.06%) | 9.32k, 115.3 tok/s | 8.4 s, 7.64k, 106.5 tok/s | 49.5 s, 49.0 tok/s |
+| `k8v4` | 414 MiB | 1.908470 (−0.07%) | 1.806780 (−0.04%) | 9.34k, 115.4 tok/s | 8.4 s, 7.59k, 106.8 tok/s | 49.7 s, 47.7 tok/s |
+| `nvfp4` | 319 MiB | 1.911010 (+0.07%) | 1.810121 (+0.14%) | 9.38k, 115.6 tok/s | 8.3 s, 7.67k, 106.9 tok/s | 49.5 s, 47.5 tok/s |
+| `rk4v4-e8` | 313 MiB | 1.923467 (+0.72%) | 1.813578 (+0.33%) | 9.29k, 115.2 tok/s | 8.5 s, 7.52k, 106.5 tok/s | 49.8 s, 48.9 tok/s |
+| `rk2v4-e8` | 261 MiB | 1.971860 (+3.25%) | 1.865221 (+3.19%) | 9.29k, 114.7 tok/s | 8.5 s, 7.53k, 105.7 tok/s | 49.7 s, 48.8 tok/s |
+
+An RTX 5090 at 575 W and an RTX 3090 at 350 W, a CUDA 13.4.3 build for `75;80;86;89;120a`,
+December 19, 2026, one greedy `ninfer` request per format with 128 new tokens and `--spec none`.
+The NLL columns score the first 40,000 bytes and all 277,332 bytes of the WikiText file `00.txt`
+in 4,096-token windows at a 2,048-token stride (RTX 5090). Over the engine test's 80 greedy tokens,
+`mxfp8` keeps 44 of F16's tokens on the RTX 5090, `fp8` and `k8v4` 38, `nvfp4` 31, `rk2v4-e8` 27
+and `rk4v4-e8` 20.
+
 ## Numerical checks
 
 `tools/reference/muse_glimmer.py` runs the text model in FP64 from the stored NVFP4 words, with the

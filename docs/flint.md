@@ -233,6 +233,25 @@ stride. That the quantized formats score below F16 is this text's spread, not a 
 tokens the planes decode 3-7% slower than F16, and the staging buffer adds 80 MiB of workspace at
 40,960 tokens (805 against 725 MiB).
 
+On an RTX 5090 with device experts, the plane formats decode 8-13% faster than F16 and prefill at
+its rate. `rk2v4-e8` raises the mean NLL by 1.7-2.8%, `nvfp4` by up to 0.88% over 8,798 tokens and
+0.20% over 61,623, the others by at most 0.19%:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 8,798 tokens | Mean NLL, 61,623 tokens | 3,891-token prompt: prefill, decode | 63,198-token prompt: first token, prefill, decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 1,857 MiB | 2.958411 | 2.961401 | 21.1k, 431.4 tok/s | 4.5 s, 14.0k, 300.9 tok/s |
+| `fp8` | 972 MiB | 2.956339 (−0.07%) | 2.962073 (+0.02%) | 21.1k, 485.5 tok/s | 4.5 s, 14.0k, 336.9 tok/s |
+| `mxfp8` | 986 MiB | 2.964042 (+0.19%) | 2.962281 (+0.03%) | 21.1k, 484.6 tok/s | 4.4 s, 14.5k, 332.4 tok/s |
+| `k8v4` | 768 MiB | 2.962083 (+0.12%) | 2.962673 (+0.04%) | 21.1k, 486.5 tok/s | 4.4 s, 14.2k, 340.1 tok/s |
+| `nvfp4` | 564 MiB | 2.984373 (+0.88%) | 2.967412 (+0.20%) | 21.1k, 486.2 tok/s | 4.4 s, 14.5k, 340.4 tok/s |
+| `rk4v4-e8` | 550 MiB | 2.948856 (−0.32%) | 2.960919 (−0.02%) | 21.1k, 481.9 tok/s | 4.5 s, 14.1k, 337.5 tok/s |
+| `rk2v4-e8` | 437 MiB | 3.040046 (+2.76%) | 3.012957 (+1.74%) | 21.0k, 476.0 tok/s | 4.5 s, 14.1k, 325.9 tok/s |
+
+UD-Q4_K_XL on an RTX 5090 (575 W), a CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+one greedy `ninfer` request per format with `--max-context 65536 --spec none` and 128 new tokens, and
+the same WikiText scoring as above. This build's F16 NLL differs from the RTX 3090's above, so each
+format is compared with the F16 run of the same build.
+
 `sk4v4`, `sk4v2` and `sk2v2` store the full blocks in trellis-coded pages of 64 tokens
 ([Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)): 7.8, 6.0 and 4.3 KiB a
 token. Prompts and decode steps read the pages as they are, without the F16 staging buffer.
