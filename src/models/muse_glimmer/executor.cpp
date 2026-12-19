@@ -755,9 +755,10 @@ struct Executor::Impl {
     }
 
     // The drafter reads the target's token rows as the table holds them (before the embedding's
-    // norm, as the release's drafter embeds them) and its head's logits linear in the hidden rows
-    // (times output_multiplier, before the soft cap). Its vocabulary is the head's scored rows:
-    // the padding rows past them are zero, and no token of a sequence reaches them.
+    // norm, as the release's drafter embeds them) and its head's logits linear in the hidden rows,
+    // the head's own products without output_multiplier or the soft cap: the selector adds its
+    // path terms to them at that scale. Its vocabulary is the head's scored rows: the padding rows
+    // past them are zero, and no token of a sequence reaches them.
     void make_spine() {
         dspine::Target target;
         target.hidden = std::uint32_t(hidden);
@@ -777,7 +778,7 @@ struct Executor::Impl {
                 static_cast<float*>(work.alloc_bytes(std::size_t(n) * padded_vocab * 4).data);
             Tensor out(plane, DType::FP32, {padded_vocab, n});
             ops::linear(x, head.weight, out, head.policy, work, on);
-            kernels::scale_logits(plane, padded_vocab, vocab, n, multiplier,
+            kernels::scale_logits(plane, padded_vocab, vocab, n, 1.0F,
                                   static_cast<float*>(logits.data), logits.ne[0], on);
         };
         spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),

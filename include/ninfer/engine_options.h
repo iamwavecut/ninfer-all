@@ -59,8 +59,8 @@ struct SpeculativeOptions {
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
     // when the Engine chooses Flash-Next MTP (automatic; kAutomaticLongDraftMinP for
-    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses DFlash2 and
-    // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
+    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses Flash-Next's
+    // DFlash2 and kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
     // this, in [0,1]; 0 keeps every draft. Unset keeps the drafter's default floor (0.5).
@@ -141,8 +141,8 @@ struct SpeculativeOptions {
     // newer with its DSpark drafter, with device experts or with host experts that the CPU shares
     // (dma_share below 1) through the first draft below kAutomaticDSparkHostConfidence
     // (draft_confidence), unless lookup_ngram is set; Muse Glimmer at max_concurrency 1 with its
-    // DFlash2 drafter, kAutomaticDFlash2Tokens a round verified through the first draft at or below
-    // kAutomaticDFlash2MinP, beside a context lookup of kAutomaticLookupNgram tokens unless
+    // DFlash2 drafter, kAutomaticDFlash2Tokens a round with every draft verified, beside a context
+    // lookup of kAutomaticLookupNgram tokens unless
     // lookup_ngram is set, or without the drafter by that lookup alone; others run without drafts.
     // options() report the backend.
     bool automatic = false;

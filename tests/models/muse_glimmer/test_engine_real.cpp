@@ -257,9 +257,9 @@ void check_drafting(const char* artifact) {
         const SpeculativeOptions& chosen = engine.options().speculative;
         expect(chosen.backend == SpeculativeBackend::DFlash2 &&
                    chosen.draft_tokens == SpeculativeOptions::kAutomaticDFlash2Tokens &&
-                   chosen.draft_min_p == SpeculativeOptions::kAutomaticDFlash2MinP &&
+                   !chosen.draft_min_p &&
                    chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
-               "automatic drafting chooses DFlash2 with a context lookup beside it");
+               "automatic drafting chooses DFlash2 without a floor, a context lookup beside it");
         const auto result = engine.generate(engine.prepare(prompt), greedy(128, false));
         std::cout << nlohmann::json{{"kind", "automatic"},
                                     {"draft_tokens", chosen.draft_tokens},
