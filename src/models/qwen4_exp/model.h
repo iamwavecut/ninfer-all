@@ -442,6 +442,11 @@ private:
 [[nodiscard]] std::uint64_t weight_bytes(const artifact::Reader& reader,
                                          const LoadOptions& options);
 
+// The stored bytes of the routed experts a load of `options` binds: the text layers' and, with the
+// MTP block, its own.
+[[nodiscard]] std::uint64_t routed_expert_bytes(const artifact::Reader& reader,
+                                                const LoadOptions& options);
+
 // A tensor split for ranks with `free_bytes` of device memory and `speed`: in proportion to speed,
 // except that a rank takes no more of the text layers' routed experts than it has room for once
 // rank 0 holds everything else `options` loads (the stored bytes of the components it names) and

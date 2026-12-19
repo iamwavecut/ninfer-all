@@ -239,12 +239,29 @@ and the CPU share computes it in place. The startup line names the locked amount
 would not lock.
 
 For Qwen4-35B-A3B GGUF with only some experts pinned, an explicit `--expert-dma-share 1`
-can use the same shared slots as disk residency. The pinned projections still copy from RAM.
+uses the same shared slots as disk residency where the automatic cache would hold less than half
+of the routed experts: the room is what the device has left beside the other weights, the
+requests' context and 2,608 MiB for the step's buffers. The pinned projections still copy from RAM.
 This path requires one GPU, concurrency one, automatic cache size and no forced graph,
 explicit routing profile or recording, mapped misses, tail skip, route bias or prefill buffer
-count. Look for `shared stream slots` at startup. It avoids per-layer staging and CUDA Graphs.
-This can speed up decode and slow down long prompts. To keep per-layer staging for this case,
-set `--expert-prefill-buffers 2`. A numeric cache limit also keeps per-layer staging.
+count. Look for `shared stream slots` at startup. It avoids per-layer staging and CUDA Graphs. To keep
+per-layer staging for this case, set `--expert-prefill-buffers 2`. A numeric cache limit also keeps
+per-layer staging. On an RTX 4090 with 5,824 MiB of the 17,168 MiB of experts pinned and MTP drafts,
+256 tokens after a 4,150- and a 64,057-token prompt (prompt / decode tok/s, one run each; another
+process held device memory to shrink the cache; the cache column is staging's):
+
+| Expert cache | Shared slots, 4k | Staging, 4k | Shared slots, 64k | Staging, 64k |
+|---|---|---|---|---|
+| 17,204 MiB, every expert | 3,100 / 291.4 | 4,929 / 373.4 | 5,619 / 190.4 | 9,658 / 262.5 |
+| 15,724 MiB | 3,589 / 289.7 | 4,971 / 324.3 | 6,935 / 176.1 | 10,220 / 244.8 |
+| 12,734 MiB | 3,561 / 282.3 | 5,095 / 265.2 | 6,923 / 165.3 | 10,326 / 208.4 |
+| 10,718 MiB | 3,533 / 269.9 | 5,107 / 236.2 | 6,808 / 158.1 | 10,123 / 189.7 |
+| 9,137 MiB | 3,507 / 247.8 | 5,118 / 211.0 | 6,639 / 145.9 | 10,062 / 160.9 |
+| 6,333 MiB | 3,327 / 190.1 | 4,789 / 157.9 | 6,712 / 118.1 | 9,845 / 103.2 |
+
+The shared slots read prompts 30 to 42% more slowly at every size. They decode faster after the
+short prompt until the cache holds about three quarters of the experts, and after the long one
+only where it holds less than half.
 
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
 the prompt buffers work as above. One of them is copied from the locked block, or read from the
