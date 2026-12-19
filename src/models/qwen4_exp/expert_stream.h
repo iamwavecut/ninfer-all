@@ -27,7 +27,7 @@
 
 #include "core/device.h"
 #include "core/expert_disk.h"
-#include "models/qwen4_exp/model.h"
+#include "models/qwen4_exp/expert_location.h"
 
 #include <array>
 #include <cstdint>
