@@ -662,7 +662,9 @@ struct ExpertDelivery::Impl {
             // Direct reads fill halves of whole blocks and a round area that holds the largest
             // expert's covers; host staging is then unused.
             const std::uint64_t direct_half =
-                checked_add(half_bytes, kDirectBlock - 1) / kDirectBlock * kDirectBlock;
+                checked_add(aligned(std::max<std::uint64_t>(options.direct_bytes / 2, 256)),
+                            kDirectBlock - 1) /
+                kDirectBlock * kDirectBlock;
             round_window = checked_add(std::max(kRoundFileBytes, largest_cover), kDirectBlock - 1) /
                            kDirectBlock * kDirectBlock;
             // Extents in host memory pass through host staging, so they open no direct window.

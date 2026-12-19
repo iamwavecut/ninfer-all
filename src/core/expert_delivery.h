@@ -105,7 +105,15 @@ struct ExpertDeliveryOptions {
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
-    std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
+    // Disk only: the two pinned halves that reads of the artifact's files fill while the other's
+    // copies run. Mistral 5 Nano with disk experts, the file in the page cache and no drafts
+    // reached the first token of 4,096 and 64,000 tokens in 1.87-1.88 and 9.23-9.25 s with 16 MiB
+    // against 2.03-2.05 and 9.39-9.40 s with 128 MiB on an RTX 4090 (i9-13900KF), and in 0.97-1.03
+    // and 6.28-6.35 s against 1.33-1.77 and 6.66-6.70 s on an RTX 5090 (Ryzen 9 9950X3D); 8 and 32
+    // MiB were slower on the RTX 4090, 4 and 2 MiB on the RTX 5090, decode the same.
+    std::uint64_t staging_bytes = 16ULL << 20;
+    // Disk only: the two halves of the direct path's device window (core/expert_direct.h).
+    std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
     // Whole-layer device windows that hold the experts the cache does not. Two let the next layer
