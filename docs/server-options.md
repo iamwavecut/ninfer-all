@@ -855,7 +855,9 @@ Continue a Chat Completions request's trailing assistant message in place, as `/
 
 **Default** off
 
-Accept Responses input whose assistant message content or reasoning follows `function_call` Items in one run: it joins that run's assistant turn, as Messages flattens content blocks, and the template renders it before the calls. Without it such input fails with `invalid_assistant_history` rather than being silently reordered.
+Accept assistant text or reasoning after a `function_call` in the same Responses input turn. The template renders the text and reasoning before the calls. By default this order fails with `invalid_assistant_history`.
+
+This option also accepts Responses reasoning Items with only a summary or `encrypted_content`. The server retains the metadata in the input Items. Only raw `reasoning_text` enters the prompt. Malformed content still fails validation.
 
 #### `--lenient-image-detail`
 
