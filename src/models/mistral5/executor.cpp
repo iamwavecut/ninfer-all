@@ -126,6 +126,9 @@ struct Core {
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
     // back when a sequence needs more rows and takes it again when one is reset.
     bool growing = false;
+    // Where the sequences' caches cannot all reach max_context, the device bytes they share
+    // (Options::share_context); 0 otherwise.
+    std::uint64_t shared = 0;
     static constexpr std::size_t kKvHeadroom = std::size_t(256) << 20;
     // What the device keeps free beside the planned memory, as the other own families do: room for
     // the CUDA graphs where this run captures them, else for the kernels CUDA loads at their first
@@ -597,7 +600,20 @@ struct Core {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
-            if (unbacked() + keep > free) {
+            // The widest prompt call borrows its memory from a cache that can give back every slot
+            // but the delivery's two transfer banks.
+            const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
+            const std::uint64_t lent =
+                borrows ? borrowed_bytes(span_tokens) + 2 * expert_slot() * held : 0;
+            // Where the sequences' caches cannot all reach max_context, they share the room there
+            // is, when it holds one sequence's whole context: the Engine core admits a request
+            // when the rows of its prompt and output fit beside the running requests'.
+            if (growing && options.share_context && options.sequences > 1 &&
+                unbacked() + keep + lent > free && free > keep + lent &&
+                context_bytes(options.max_context) <= free - keep - lent) {
+                shared          = free - keep - lent;
+                memory.kv_bytes = kv_fixed + shared;
+            } else if (unbacked() + keep > free) {
                 throw DeviceMemoryExhausted(
                     "Mistral 5: " + std::to_string(unbacked() >> 20) +
                     " MiB of growing attention caches and " + std::to_string(keep >> 20) +
@@ -605,12 +621,7 @@ struct Core {
                     std::to_string(free >> 20) +
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
             }
-            // The widest prompt call borrows its memory from a cache that can give back every slot
-            // but the delivery's two transfer banks.
-            const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * expert_slot() * held : 0;
-            if (unbacked() + keep + lent > free) {
+            if (!shared && unbacked() + keep + lent > free) {
                 throw DeviceMemoryExhausted("Mistral 5: a prompt span of " +
                                             std::to_string(span_tokens) +
                                             " tokens needs more memory than the device keeps "
@@ -720,6 +731,22 @@ struct Core {
         std::size_t bytes = 0;
         for (const Sequence& s : sequences) {
             if (s.kv.region) { bytes += s.kv.region.bytes() - s.kv.region.mapped_bytes(); }
+        }
+        return bytes;
+    }
+
+    // The device bytes of a sequence's caches backed to `positions`, to the 256-position tile that
+    // holds them as back() maps them: the granules each layer's planes touch.
+    std::uint64_t context_bytes(std::uint32_t positions) const {
+        if (!growing || positions == 0) { return 0; }
+        const auto tile =
+            std::min<std::uint32_t>(options.max_context, (positions + 255) / 256 * 256);
+        const std::size_t granule = sequences.front().kv.region.granule();
+        std::uint64_t bytes       = 0;
+        for (int i = 0; i < model.attention; ++i) {
+            layer_rows(i, tile, [&](std::size_t at, std::size_t n) {
+                if (n) { bytes += ((at + n + granule - 1) / granule - at / granule) * granule; }
+            });
         }
         return bytes;
     }
@@ -2028,6 +2055,26 @@ const Options& Executor::options() const {
 
 std::uint32_t Executor::prompt_step() const {
     return (*impl_)([](auto& p) { return p.span_tokens; });
+}
+
+std::uint64_t Executor::shared_bytes() const {
+    return (*impl_)([](auto& p) { return p.shared; });
+}
+
+std::uint32_t Executor::shared_positions() const {
+    return (*impl_)([](auto& p) {
+        const std::uint64_t whole = std::uint64_t(p.options.max_context) * p.options.sequences;
+        const std::uint64_t held  = p.shared / p.position_bytes() / 256 * 256;
+        return static_cast<std::uint32_t>(std::min(whole, held));
+    });
+}
+
+std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
+    return (*impl_)([&](auto& p) { return p.context_bytes(positions); });
+}
+
+std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
+    return (*impl_)([&](auto& p) { return p.sequences.at(sequence).kv.backed; });
 }
 
 Memory Executor::memory() const {
