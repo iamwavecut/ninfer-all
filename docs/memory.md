@@ -175,7 +175,7 @@ The families with an Engine core of their own give each sequence a KV cache size
 `--max-context`, so `--max-concurrency 8` holds eight whole contexts even when most requests use a
 fraction of one. `ninfer-serve --kv-page-budget N` puts those caches in one pool of N MiB of device
 memory instead; the default, zero, keeps separate caches. Qwen3.5-family models already share a
-paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#kv-capacity) sizes.
+paged pool, which [`--kv-capacity`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--kv-capacity) sizes.
 
 | Family | KV in the pool |
 |---|---|
