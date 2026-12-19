@@ -41,8 +41,13 @@ experts a decode step misses in the cache while CPU threads compute the others f
 copy, bit for bit as the GPU would. Each sequence's attention and indexer rows then take device
 memory only as far as its position reaches, in 2 MiB pages, beside an expert cache that returns
 experts to make room for them and takes the room back when a sequence ends; the start log reports
-the rows' upper bound. `--expert-cache-mib N` fixes the cache and reserves every sequence's whole
-context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
+the rows' upper bound. Where the sequences' rows cannot all reach `--max-context` even with the
+narrowest prompt chunk, but one whole context fits, the sequences share the room there is, as
+Flash-Next's share their sparse-attention KV: a warning names the positions they share, a request
+holds the rows of its prompt and output while it runs and waits in the queue while they do not
+fit, and idle sequences give theirs back, their state going to the context cache first. No running
+request is stopped for another. `--expert-cache-mib N` fixes the cache and reserves every
+sequence's whole context instead. The device also keeps 320 MiB free for the CUDA graphs that the run captures
 (256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
 families with an executor of their own do, and with growing rows another 256 MiB for their next
 pages; a start that cannot keep it reports the memory it lacks. The cache starts with the experts that a recorded

@@ -22,6 +22,10 @@ struct Options {
     // layers keep their keys and values in sealed pages of `sealed_kv` (core/sealed_kv.h).
     KvForm kv_form = KvForm::Exact;
     KvCacheStorage sealed_kv = KvCacheStorage::SealedK4V4;
+    // Beside an elastic expert cache, where the sequences' attention caches cannot all reach
+    // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
+    // whole context; otherwise such a run does not start.
+    bool share_context{};
     std::uint32_t image_cells{};
     // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
     // images of the same state share them in the context cache (--host-cache-sharing).
@@ -91,6 +95,17 @@ public:
 
     // The most tokens one forward() takes: a chunk, or a span of several.
     std::uint32_t prompt_step() const;
+
+    // The device bytes the sequences' attention caches share (Options::share_context): a request
+    // holds context_bytes() of its prompt and output in them while it runs. 0 where every sequence
+    // has room for max_context.
+    std::uint64_t shared_bytes() const;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    std::uint32_t shared_positions() const;
+    // The device bytes a sequence's attention caches take backed to `positions`.
+    std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s attention caches are backed to.
+    std::uint32_t backed_positions(std::uint32_t sequence) const;
 
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
