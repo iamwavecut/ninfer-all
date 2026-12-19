@@ -613,6 +613,8 @@ struct Core {
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
+            transport.residents =
+                expert_residents(m.storage_stats().device_bytes(0), kv_fixed, memory.workspace_bytes);
             transport.elastic = growing;
             transport.disk          = options.disk;
             transport.device_waits  = options.cuda_graphs;
@@ -639,6 +641,7 @@ struct Core {
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
                 peer.elastic               = false; // the caches live on the first device
+                peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
