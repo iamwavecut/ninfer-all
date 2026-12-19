@@ -32,7 +32,8 @@ constexpr int kRows = 64, kPairs = 128, kWarps = 8, kStages = 3, kBlock = 17;
 // kind::mxf8f6f4 form (the stored E2M1 codes with their E8M0 scales, the inputs and the middle in
 // E4M3 with a scale a 32 columns) was as close and 0-7% slower there. FP16 products with FP16
 // sums took 0.88-1.02x the default route's time on an RTX 3090, 4090 and 5090, and int8 ones with
-// a scale a 32 columns 0.88-1.03x, so the other cards keep their routes.
+// a scale a 32 columns 0.88-1.03x; the int8 route with a factor a row (experts_i8.cu) took
+// 0.68-0.75x on an RTX 4090.
 constexpr int kF8Blocks = 2, kF8Cols = 32 * kF8Blocks, kF8Pitch = kF8Cols + 16;
 
 __device__ __forceinline__ unsigned e4m3_byte(float v) {
