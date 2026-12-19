@@ -107,6 +107,15 @@ available, touches the new pages in parallel and registers the block for all dev
 It uses `cudaHostAlloc` for smaller blocks and when the mapping, registration or address
 check fails. A late refusal incurs the first touch before the retry.
 
+Other pinned blocks, the routed experts in host memory among them, request huge pages only
+where the IOMMU translates a visible device's DMA (`iommu_group/type` `DMA` or `DMA-FQ`).
+There a device copy walks the block page by page: a 128 MiB registered buffer copied to an
+RTX 3090 at 13.06 GB/s from 4 KiB pages and at 24.49 GB/s from huge pages (an i7-12700,
+issue #1034). On a RunPod host with the IOMMU in identity mode (2x EPYC 7H12, RTX 3090,
+PCIe 4.0 x16), both copied at 26.3 GB/s, and huge pages delayed the start: Flash-Next's
+51.2 GiB of host weights took 19.3 s instead of 13.8 s while the kernel compacted memory for
+them, with prompt and decode speeds within 5% at 4,096 and 65,017 tokens.
+
 On the RTX 3090 above, Qwen4-35B-A3B pins 3,630 MiB of streamed sparse-attention KV.
 The contributor measured parallel first touch and registration without the huge-page hint
 against b87bdbe. The median switch fell from 10.78 s (10.56–11.17 s) to 9.65 s
