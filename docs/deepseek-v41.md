@@ -448,7 +448,7 @@ of transfer buffers and the experts' pages sit in the OS page cache. `ninfer-ser
 keeps every sequence's compressed rows in one pool of N MiB instead of one `--max-context` cache
 each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 Without it, sequences whose caches cannot all reach `--max-context` share the room there is: 32 or
-64 of 1,048,576 positions start on an RTX 4090 with host experts
+64 of 1,048,576 positions start on an RTX 4090 with host experts and the Engram table
 ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)).
 
 ## Expert residency
