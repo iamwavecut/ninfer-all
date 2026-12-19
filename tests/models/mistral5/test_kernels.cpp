@@ -1412,11 +1412,97 @@ void pixtral() {
 }
 
 // The kernels each geometry compiles; `wide`: Nano's widest expert call too.
+// A write that removes LoRA directions (kernels::Directions): the rows of a sequence with a
+// nonzero scale write u' + extra for u' = u - sum_e scale(owner_e) f_e (d_e . u) d_e, u the
+// update and extra the routed experts' sum, which keeps its directions; the rows of a sequence
+// whose scales are all zero write what the plain write writes, bit for bit, and a read in the same
+// pass reads the written streams. `owners` gives each direction's adapter.
+template <class G>
+void steered_write(const std::vector<int>& owners, int adapters, int n, int row_width) {
+    constexpr int hidden = G::hidden;
+    const int count      = int(owners.size());
+    // A generator of its own, so that the tests after this one draw what they drew without it.
+    std::mt19937 own(std::uint32_t(count * 1000 + n));
+    Array<B> logit(3), write(3), keep(3), norm(hidden), x(n * hidden), y(n * hidden),
+        plain_out(n * hidden), steered_out(n * hidden);
+    Array<float> streams(3 * hidden * n), unit(count * hidden), factor(count), scales(3 * adapters);
+    Array<int> owner(count), rows((n + row_width - 1) / row_width);
+    for (Array<B>* a : {&logit, &write, &keep, &norm, &x, &y}) { a->random(1.f, own); }
+    streams.random(1.f, own);
+    unit.random(.03f, own);
+    factor.random(1.5f, own);
+    for (int e = 0; e < count; ++e) { owner[e] = owners[std::size_t(e)]; }
+    owner.upload();
+    // Sequence 0 runs adapter 0 at 1 and the others at -0.5, sequence 1 nothing, sequence 2
+    // adapter 0 at 0.5 and the others at 1.25.
+    for (int a = 0; a < adapters; ++a) {
+        scales[a]                = a == 0 ? 1.f : -.5f;
+        scales[adapters + a]     = 0.f;
+        scales[2 * adapters + a] = a == 0 ? .5f : 1.25f;
+    }
+    scales.upload();
+    for (std::size_t r = 0; r < rows.host.size(); ++r) { rows[int(r)] = int(r % 3); }
+    rows.upload();
+    Array<float> plain(streams.host.size()), steered(streams.host.size());
+    plain.host = steered.host = streams.host;
+    plain.upload();
+    steered.upload();
+    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
+    const k::Directions d{unit.p(),   factor.p(), owner.p(), count,
+                          scales.p(), adapters,   rows.p(),  row_width};
+    k::connect<G>(plain.p(), {&c, x.p(), y.p()}, {{logit.p(), norm.p(), plain_out.p()}}, n,
+                  nullptr);
+    k::connect<G>(steered.p(), {&c, x.p(), y.p(), &d}, {{logit.p(), norm.p(), steered_out.p()}},
+                  n, nullptr);
+    plain.load();
+    steered.load();
+    plain_out.load();
+    steered_out.load();
+    for (int t = 0; t < n; ++t) {
+        const std::size_t row = std::size_t(t) * 3 * hidden;
+        const int sequence    = rows[t / row_width];
+        if (sequence == 1) {
+            expect(std::memcmp(&plain.host[row], &steered.host[row], 3 * hidden * sizeof(float)) ==
+                           0 &&
+                       std::memcmp(&plain_out.host[std::size_t(t) * hidden],
+                                   &steered_out.host[std::size_t(t) * hidden],
+                                   hidden * sizeof(B)) == 0,
+                   "a row whose scales are zero writes and reads what the plain write does");
+            continue;
+        }
+        std::vector<double> coefficient(std::size_t(count), 0.0);
+        for (int e = 0; e < count; ++e) {
+            double dot = 0.0;
+            for (int i = 0; i < hidden; ++i) {
+                dot += double(unit[e * hidden + i]) * double(x[t * hidden + i]);
+            }
+            coefficient[std::size_t(e)] =
+                double(scales[sequence * adapters + owner[e]]) * double(factor[e]) * dot;
+        }
+        for (int i = 0; i < hidden; ++i) {
+            double v = double(x[t * hidden + i]);
+            for (int e = 0; e < count; ++e) {
+                v -= coefficient[std::size_t(e)] * double(unit[e * hidden + i]);
+            }
+            v += double(y[t * hidden + i]);
+            for (int s = 0; s < 3; ++s) {
+                const double expected = streams[int(row) + s * hidden + i] *
+                                            (1 - .1 * sigmoid(-float(keep[s]))) +
+                                        2 * sigmoid(float(write[s])) * v;
+                close(steered[int(row) + s * hidden + i], expected, 2e-5, "steered write", 2e-5);
+            }
+        }
+    }
+}
+
 template <class G>
 void geometry(bool wide_calls) {
     wide<G>(1, true);
     wide<G>(5, true);
     wide<G>(3, false);
+    steered_write<G>({0, 0, 0}, 1, 5, 1);             // the rank-3 edit of one adapter
+    steered_write<G>({0, 0, 0, 1, 1, 1, 1}, 2, 7, 2); // two adapters at one site
+    steered_write<G>({0}, 1, 4, 4);                   // one prompt chunk's rows of one sequence
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
     for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }

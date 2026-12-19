@@ -41,12 +41,31 @@ template <class G>
 void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream);
 template <class G>
 void embed(const int* tokens, Weight embedding, float* streams, int n, cudaStream_t stream);
+// The most directions a write removes (Directions::count): four for each of eight LoRA adapters.
+inline constexpr int write_directions = 32;
+// The LoRA directions a write removes from its update (lora.h). Row t belongs to sequence
+// rows[t / row_width], whose scale for adapter a is scales[sequence * adapters + a]. Direction e
+// (FP32 unit[e * hidden...], factor[e], adapter owner[e]) removes
+// scale * factor[e] * (unit_e . u) unit_e from the update u, all of them from the same u.
+struct Directions {
+    const float* unit         = nullptr;
+    const float* factor       = nullptr;
+    const std::int32_t* owner = nullptr;
+    int count                 = 0; // 1 to write_directions
+    const float* scales       = nullptr;
+    int adapters              = 0;
+    const std::int32_t* rows  = nullptr;
+    int row_width             = 1;
+};
 // A write of the wide residual: each stream kept by its retention gate plus `update` (and `extra`,
-// when given) by its write gate.
+// when given) by its write gate. With `directions`, the update loses its directions in FP32
+// before `extra` joins it; a row whose sequence's scales are all zero writes what the plain write
+// writes, bit for bit.
 struct Write {
     const Connection* connection = nullptr;
     const B* update              = nullptr;
     const B* extra               = nullptr;
+    const Directions* directions = nullptr;
 };
 // A read of the wide residual: the streams mixed by sigmoid(logit), normalized by `norm`, in `out`.
 struct Read {
