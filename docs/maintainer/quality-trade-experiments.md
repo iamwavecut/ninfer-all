@@ -15,7 +15,7 @@ measurements are Qwen3.8-27B (`groupwise-int`) on one RTX 3090, perplexity from
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: the MTP layer's routed experts in the text layers' formats | none scored (drafts are verified); acceptance 61.2% → 60.6% | about −350 MiB, two rungs of context |
 | `--gdn-state-fp16` | GDN recurrent state stored as FP16 between steps, computed in FP32 | no perplexity change; per-step state drift at most 0.34% | halves every StateImage (27B: 147 → 74.5 MiB); +2% aggregate decode at eight lanes |
 | `--prefill-cublas` | wide prefill GEMMs as int8 weights with one scale per row through cuBLAS | +0.156% (+0.072% with `--no-prefill-cublas-projections`) | prefill 43-83% faster; workspace 155.6 → 661.2 MiB at chunk 4096 |
-| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, 22% on a Tesla P40, none at 4,096; workspace +0.19 GiB |
+| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels. Muse Glimmer on Ada: a prompt's NVFP4 blocks on the int8 tensor cores | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise). Muse, RTX 4090: 1.795575 → 1.795883 (+0.017%) | Nano: 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, 22% on a Tesla P40, none at 4,096; workspace +0.19 GiB. Muse: 21% less time to the first token of 64,000 tokens on an RTX 4090; workspace +44 MiB |
 | `--mlp-a8-decode` | MLP gate/up at 16-32 verify columns with int8 activations | oracle bound 0.008-0.037 relative L2; perplexity cannot see it | +1.3% aggregate decode at eight lanes |
 | `--no-prefill-a8` | returns full prefill tiles to their A16 routes | the integer routes cost +0.004% | the integer routes prefill 49-67% faster |
 
@@ -166,6 +166,27 @@ prompt 23.1 s against 19.6 on the RTX 3090, and an int8 form of the grouped expe
 Qualification: `q8_rows` in `ninfer_mistral5_kernels_test` checks the Q8_0 rounding byte for byte
 against ggml's reference rounding; the integer products are the GGUF families' qualified MMQ
 kernels; the perplexity A/B above covers the composition.
+
+In Muse Glimmer on Ada cards (`sm_89`), a prompt pass multiplies the blocks' NVFP4 matrices (whole
+tiles of 128 rows and 64-value groups) on the int8 tensor cores, the route `--nvfp4-w4a8-int` takes
+for every pass; the head, decode and verification calls keep their routes. On an RTX 3090 the
+default W4A16 route prefilled faster, and Blackwell's default W4A4 MLPs are faster still, so other
+cards keep their routes. The int8 route takes 44 MiB more workspace (861 → 905 MiB on the RTX 4090).
+
+One greedy `ninfer` request with 128 new tokens, `--max-context 65536 --spec none`, the card's
+default power limit, CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+
+| Card | Input tokens | Default | Int8 prompt passes |
+|---|---:|---:|---:|
+| RTX 4090, 450 W | 4,097 | 1.7 s, 2,370 tok/s, decode 68.2 | 1.3 s, 3,060 tok/s, decode 67.2 |
+| | 64,000 | 28.9 s, 2,220 tok/s, decode 65.0 | 22.7 s, 2,820 tok/s, decode 64.1 |
+| RTX 3090, 350 W | 4,097 | 2.9 s, 1,400 tok/s, decode 54.6 | 3.1 s, 1,340 tok/s, decode 55.0 |
+| | 64,000 | 49.6 s, 1,290 tok/s, decode 49.2 | 52.7 s, 1,210 tok/s, decode 49.2 |
+
+The RTX 3090 ran each three times; the runs agreed within 1%. `--nvfp4-w4a8-int`, which takes
+the int8 route in decode too, prefilled as the int8 column there and decoded at 59.9 and 53.6 tok/s.
+`ninfer-perplexity` over 63,260 tokens of WikiText scored 1.795575 by default and 1.795883 with the
+option on the RTX 4090 (+0.017%), and 1.795628 and 1.795795 on the RTX 3090 (+0.009%).
 
 ## Ada FP8 activations (sm_89)
 

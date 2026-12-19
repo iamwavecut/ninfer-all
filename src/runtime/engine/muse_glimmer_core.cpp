@@ -22,6 +22,12 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// --fast-prefill's measured cards (docs/muse-glimmer.md#fast-prefill): the int8 tensor cores
+// beat the W4A16 prompt route on Ada (an RTX 4090's 64,000-token prompt: 22.7 s against 28.9 s).
+// They lost to it on an RTX 3090 (52.7 s against 49.6 s), and Blackwell's W4A4 MLPs beat them (an
+// RTX 5090's 4,097-token prompt: 0.42 s against 1.0 s).
+bool fast_prefill_int8(int compute_capability) { return compute_capability == 89; }
+
 } // namespace
 
 bool is_muse_glimmer_artifact(const std::filesystem::path& path) {
@@ -178,6 +184,12 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.dflash2       = dflash2;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
+    // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
+    // card's default W4A16 route (docs/muse-glimmer.md#fast-prefill); --nvfp4-w4a16 and
+    // --nvfp4-w4a8-int name every pass's route themselves.
+    const bool int8_prompts = fast_prefill_int8(device.compute_capability());
+    executor.fast_prefill   = options.fast_prefill && int8_prompts && !options.nvfp4_w4a16 &&
+                            !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
     executor.image_cells   = image_cells;
     executor.frame_cells   = frame_cells;
@@ -225,6 +237,14 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "Muse Glimmer: vision tower resident, images up to %u rows and video "
                            "frame pairs up to %u; encode workspace %.0f MiB",
                            image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
+    }
+    if (executor.fast_prefill) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: prompt passes on the int8 tensor cores (--fast-prefill)");
+    } else if (options.fast_prefill && !int8_prompts) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Muse Glimmer: --fast-prefill keeps this card's prompt routes, which "
+                           "the int8 tensor cores do not beat here");
     }
     if (lookup_drafts != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

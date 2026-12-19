@@ -66,6 +66,10 @@ struct ExecutorOptions {
     // The blocks' and the vision tower's NVFP4 projections take int8 activations on the int8
     // tensor cores (W4A8, --nvfp4-w4a8-int) at every width, in place of their A16 or A4 routes.
     bool nvfp4_int8 = false;
+    // Prompt passes (prompt chunks and causal scoring) run the blocks' NVFP4 projections on the
+    // int8 tensor cores as nvfp4_int8 does; decode, drafted verification, the head and the vision
+    // tower keep their routes (--fast-prefill, on the cards where that is faster).
+    bool fast_prefill = false;
     // The full-attention blocks' KV storage (kv_format.h).
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with

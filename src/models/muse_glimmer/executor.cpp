@@ -66,12 +66,14 @@ ops::SingleProjectionWeight projection(const Model& model, std::initializer_list
     return w;
 }
 
-// --nvfp4-w4a8-int: an NVFP4 projection of whole 128-row tiles and 64-value groups runs on the
-// int8 tensor cores at every width.
+// An NVFP4 projection of whole 128-row tiles and 64-value groups, which the int8 tensor cores take.
+bool takes_nvfp4_int8(const ops::SingleProjectionWeight& w) {
+    return w.weight.qtype == QType::NVFP4 && w.weight.n % 128 == 0 && w.weight.k % 64 == 0;
+}
+
+// --nvfp4-w4a8-int: such a projection runs on the int8 tensor cores at every width.
 void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
-    if (w.weight.qtype == QType::NVFP4 && w.weight.n % 128 == 0 && w.weight.k % 64 == 0) {
-        w.policy = ops::LinearPolicy::AllowNvfp4Int8;
-    }
+    if (takes_nvfp4_int8(w)) { w.policy = ops::LinearPolicy::AllowNvfp4Int8; }
 }
 
 // A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
@@ -139,6 +141,15 @@ struct Executor::Impl {
     ExecutorOptions options;
     const TextConfig& config;
     cudaStream_t stream = nullptr;
+    // Set while a prompt pass runs under fast_prefill (PromptRoutes): project() takes its routes.
+    bool prompt_routes = false;
+    struct PromptRoutes {
+        Impl& impl;
+        explicit PromptRoutes(Impl& i) : impl(i) { impl.prompt_routes = impl.options.fast_prefill; }
+        ~PromptRoutes() { impl.prompt_routes = false; }
+        PromptRoutes(const PromptRoutes&)            = delete;
+        PromptRoutes& operator=(const PromptRoutes&) = delete;
+    };
     int hidden = 0, query_heads = 0, kv_heads = 0, head_dim = 0, vocab = 0, padded_vocab = 0,
         ring = 0, global_slots = 0, window = 0, width = 0, qkvg_rows = 0;
     // A prompt chunk's sliding-window attention needs the window before it and the chunk itself:
@@ -811,6 +822,18 @@ struct Executor::Impl {
                                                     w.policy, 1, std::max(columns, 1));
     }
 
+    // A block projection's policy in a prompt pass under fast_prefill.
+    [[nodiscard]] static ops::LinearPolicy prompt_policy(const ops::SingleProjectionWeight& w) {
+        return takes_nvfp4_int8(w) ? ops::LinearPolicy::AllowNvfp4Int8 : w.policy;
+    }
+
+    // A prompt chunk's workspace for projection w on fast_prefill's route.
+    [[nodiscard]] static std::size_t prompt_linear_bytes(const ops::SingleProjectionWeight& w,
+                                                         int columns) {
+        return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
+                                                    prompt_policy(w), 1, std::max(columns, 1));
+    }
+
     std::size_t plan_workspace() const {
         // Every row-proportional buffer at the widest call: a prompt chunk or a decode call.
         const std::size_t t        = std::max<std::size_t>(options.prefill_chunk, decode_rows());
@@ -841,6 +864,13 @@ struct Executor::Impl {
             linear = std::max({linear_bytes(p.qkvg, int(t)), linear_bytes(p.output, int(t)),
                                linear_bytes(p.gate_up, int(mlp_rows)), linear_bytes(p.down, int(t)),
                                linear_bytes(head, kHeadRows)});
+            if (options.fast_prefill) {
+                const int chunk = int(options.prefill_chunk);
+                const int mlp   = int(std::min<std::size_t>(chunk, kMlpRows));
+                linear          = std::max(
+                    {linear, prompt_linear_bytes(p.qkvg, chunk), prompt_linear_bytes(p.output, chunk),
+                     prompt_linear_bytes(p.gate_up, mlp), prompt_linear_bytes(p.down, chunk)});
+            }
         }
         add(linear);
         if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
@@ -956,10 +986,13 @@ struct Executor::Impl {
     }
 
     // out FP32 [T][N] = w x for BF16 rows x [T][K].
+    // In a prompt pass under fast_prefill a block projection takes prompt_policy's route.
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t) {
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
-        ops::linear(in, w.weight, o, w.policy, *workspace, stream);
+        const ops::LinearPolicy policy =
+            prompt_routes && &w != &head ? prompt_policy(w) : w.policy;
+        ops::linear(in, w.weight, o, policy, *workspace, stream);
     }
 
     // The attention sublayer's output y (FP32 [T][H]) into the residual: the ablation, the post
@@ -1391,6 +1424,7 @@ struct Executor::Impl {
     // of each piece over its own sequence. Branches come with one piece.
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
               std::span<const std::uint32_t> branches, std::uint32_t shared) {
+        const PromptRoutes routes(*this);
         const int t = int(tokens.size());
         // No logits: a full last block only writes its keys and values (Executor::forward),
         // unless the drafter reads its output.
