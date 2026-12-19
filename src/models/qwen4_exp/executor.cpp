@@ -2071,8 +2071,13 @@ struct Executor::Impl {
                 "qwen4_exp: a context lookup of more than 15 drafts needs one device, "
                 "device-resident GGUF experts and no loop adapter");
         }
-        // Its verifications resolve kVectorTokens queries a call (qsa_part_wide).
-        if (wide_exact_ready && stream_slots != 0) { stream_kv(options.kv_resident); }
+        // Its passes of more than kVectorTokens columns resolve kVectorTokens queries a call
+        // (qsa_part_wide); a pool for them that would hold the whole context leaves it resident.
+        if (wide_exact_ready && stream_slots != 0) {
+            stream_slots = 0;
+            stream_width = 0;
+            stream_kv(options.kv_resident);
+        }
         if (auto_positions != 0) { stream_kv(auto_positions); }
         plan_vision();
         allocate_ranks();
@@ -3844,12 +3849,10 @@ struct Executor::Impl {
     }
 
     // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
-    // at least what one decode, verification or MTP call reads at once, stay below max_context.
-    // An exact wide verification reads kVectorTokens queries' blocks a call (qsa_part_wide).
+    // at least what one call that reads the pool resolves at once (streamed_width), stay below
+    // max_context.
     void stream_kv(std::uint32_t resident) {
-        const std::uint32_t width = std::max<std::uint32_t>(
-            wide_exact_ready ? std::min<std::uint32_t>(verify_width, kVectorTokens) : verify_width,
-            1);
+        const std::uint32_t width = streamed_width(verify_width, wide_exact_ready);
         const std::uint32_t slots = streamed_slots(resident, options.max_context, width);
         if (slots != 0) {
             stream_slots = slots;
