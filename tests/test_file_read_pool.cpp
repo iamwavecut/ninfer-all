@@ -109,6 +109,31 @@ void run() {
         const std::array<std::filesystem::path, 1> missing{fixture.paths[0].string() + ".missing"};
         ninfer::FileReadPool none(missing);
     });
+    // Reads whose bytes host memory already holds copy them from there, beside file reads of the
+    // same batch, and land in turn; their file index is not checked.
+    {
+        std::vector<std::uint8_t> held(1'200'003);
+        for (std::size_t i = 0; i < held.size(); ++i) { held[i] = std::uint8_t(i * 131 + 7); }
+        auto mixed = reads;
+        for (std::size_t i = 1; i < count; i += 3) {
+            const std::size_t size = std::min<std::size_t>(outputs[i].size(), held.size());
+            mixed[i] = {7, 0, {outputs[i].data(), size}, held.data() + (held.size() - size) / 2};
+        }
+        clear();
+        std::size_t landings = 0;
+        pool.read(mixed, [&](std::size_t) { ++landings; });
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& read = mixed[i];
+            require(read.source == nullptr
+                        ? same(i)
+                        : std::equal(read.destination.begin(), read.destination.end(), read.source),
+                    "a read from host memory or a file beside it holds other bytes");
+        }
+        require(landings == std::size_t(std::count_if(mixed.begin(), mixed.end(), [](const auto& r) {
+                                return !r.destination.empty();
+                            })),
+                "reads from host memory did not land once each");
+    }
     std::cout << "file read pool PASS\n";
 }
 } // namespace

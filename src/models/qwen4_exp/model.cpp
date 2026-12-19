@@ -1502,7 +1502,8 @@ host_expert_pieces(const std::vector<MoeWeights*>& blocks, const artifact::Reade
 // Host experts (Residency::PinnedOrFiles): when the pinned block holds every one, their file places
 // go. Otherwise each block keeps the places of all its experts with the pinned bytes of those the
 // block holds (ExpertLocation::pinned): they stay host experts, and the expert cache, its misses
-// and the slot pools read the others from the files. Row-scaled FP8 experts run through the expert
+// and the slot pools read the others from the files, or copy them from the locked block where that
+// holds them (ExpertLocation::locked). Row-scaled FP8 experts run through the expert
 // stream whether the block holds them or not. A GPU-only partial placement can use
 // that same stream with pinned sources for the projections the block holds.
 void settle_host_experts(const std::vector<MoeWeights*>& blocks,
@@ -1512,16 +1513,23 @@ void settle_host_experts(const std::vector<MoeWeights*>& blocks,
     const auto pinned = [&](const artifact::PinnedPiece& piece) {
         return backing.pinned_bytes(piece.object, piece.begin, piece.bytes);
     };
+    const auto locked = [&](const artifact::PinnedPiece& piece) {
+        return backing.locked_bytes(piece.object, piece.begin, piece.bytes);
+    };
     for (std::size_t block = 0; block < blocks.size(); ++block) {
         for (std::size_t expert = 0; expert < pieces[block].size(); ++expert) {
             auto piece = pieces[block][expert].begin();
             for (ExpertLocation* place : expert_places(*blocks[block], expert)) {
                 if (place->scale_bytes != 0) {
-                    place->pinned_scales = pinned(*piece++);
-                    streamed             = true;
+                    place->pinned_scales = pinned(*piece);
+                    place->locked_scales = place->pinned_scales ? nullptr : locked(*piece);
+                    ++piece;
+                    streamed = true;
                 }
-                place->pinned = pinned(*piece++);
-                held          = held && place->pinned;
+                place->pinned = pinned(*piece);
+                place->locked = place->pinned ? nullptr : locked(*piece);
+                ++piece;
+                held = held && place->pinned;
                 if (!place->pinned) { continue; }
                 place->pinned_device = static_cast<const std::byte*>(
                     backing.pinned_device_alias(place->pinned, std::size_t(place->bytes)));
@@ -1919,6 +1927,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint =
              qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);

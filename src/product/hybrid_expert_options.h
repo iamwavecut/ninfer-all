@@ -38,10 +38,15 @@ inline constexpr const char* kHybridExpertHelp =
     "  --expert-mirror DIR           disk experts: DIR on a second drive holds copies of the\n"
     "                                artifact's files; reads alternate by 1 MiB stripe\n"
     "  --expert-host-mib N           host experts: pin at most N MiB of them; the rest are\n"
-    "                                read from the artifact's files as disk experts are\n"
-    "                                (default: as many as the host can pin; on Windows and\n"
-    "                                WSL2 within the GPU's shared memory budget less 4 GiB,\n"
-    "                                which N replaces)\n"
+    "                                kept in locked host memory or read from the artifact's\n"
+    "                                files as disk experts are (default: as many as the host\n"
+    "                                can pin; on Windows and WSL2 within the GPU's shared\n"
+    "                                memory budget less 4 GiB, which N replaces)\n"
+    "  --expert-locked-mib N         host experts the pinned block does not hold: keep at\n"
+    "                                most N MiB of them in locked host memory, where the CPU\n"
+    "                                computes them in place and GPU copies start; the rest\n"
+    "                                are read from the files (default: what the available\n"
+    "                                memory past the pinned block less 4 GiB holds; 0: none)\n"
     "  --expert-direct auto|on|off   disk experts on Linux: the NVMe drive writes experts\n"
     "                                straight into device memory through the kernel modules\n"
     "                                in kernel/ninfer-direct (auto, the default: when they are\n"
@@ -145,6 +150,14 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
             throw std::invalid_argument("--expert-host-mib takes a whole number of MiB");
         }
         out.host_bytes = mib << 20;
+    } else if (option == "--expert-locked-mib") {
+        const std::string text(value());
+        std::uint64_t mib       = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+        if (error != std::errc{} || end != text.data() + text.size() || mib > (1ULL << 40)) {
+            throw std::invalid_argument("--expert-locked-mib takes a whole number of MiB");
+        }
+        out.locked_bytes = mib << 20;
     } else if (option == "--expert-direct") {
         const std::string_view mode(value());
         if (mode == "auto") {

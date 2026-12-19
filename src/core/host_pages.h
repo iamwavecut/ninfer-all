@@ -45,6 +45,12 @@ public:
                            bool device_mapped = false, std::size_t refusal_headroom = 0,
                            std::size_t floor = 0);
 
+    // Keeps the pages of an unpinned block in physical memory where the host allows, so they are
+    // never paged out: on Linux under RLIMIT_MEMLOCK, raised to its hard limit, and on Windows
+    // within a process working set raised by the block's size. True when every page is locked;
+    // the pages stay usable either way.
+    [[nodiscard]] bool lock() noexcept;
+
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_; }

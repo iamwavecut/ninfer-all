@@ -468,7 +468,7 @@ struct ExpertDelivery::Impl {
         if (options.banks < 1 || options.banks > 2) {
             throw std::invalid_argument("expert delivery: one or two layer banks");
         }
-        bool disk = false;
+        bool disk = false, held = false; // `held`: some extent lies in host memory
         std::vector<std::uint64_t> largest, largest_tail;
         // Per layer and blob: the room a slot needs (its largest blob and tail, aligned).
         std::vector<std::vector<std::uint64_t>> rooms;
@@ -513,6 +513,7 @@ struct ExpertDelivery::Impl {
                     layer_largest[b] = std::max(layer_largest[b], blob.bytes);
                     layer_tail[b]    = std::max(layer_tail[b], blob.zero_tail);
                     disk |= !blob.extents.empty();
+                    for (const auto& extent : blob.extents) { held |= extent.memory != nullptr; }
                 }
                 for (const auto& alias : layer.aliases) {
                     if (alias.blob >= expert.size() || alias.offset >= expert[alias.blob].bytes) {
@@ -638,9 +639,11 @@ struct ExpertDelivery::Impl {
                 checked_add(half_bytes, kDirectBlock - 1) / kDirectBlock * kDirectBlock;
             round_window = checked_add(std::max(kRoundFileBytes, largest_cover), kDirectBlock - 1) /
                            kDirectBlock * kDirectBlock;
-            direct =
-                open_direct_window(options.disk, rank.device, all,
-                                   checked_add(2 * direct_half, round_window), "expert delivery");
+            // Extents in host memory pass through host staging, so they open no direct window.
+            direct = held ? nullptr
+                          : open_direct_window(options.disk, rank.device, all,
+                                               checked_add(2 * direct_half, round_window),
+                                               "expert delivery");
             if (direct) {
                 half_bytes = direct_half;
                 allocation.metadata_bytes += direct->bytes();
@@ -1219,7 +1222,11 @@ struct ExpertDelivery::Impl {
             if (target_follows && !blob.pinned && !last.pinned) {
                 for (const auto& extent : blob.extents) {
                     auto& end = last.extents.back();
-                    if (end.file == extent.file && end.offset + end.bytes == extent.offset) {
+                    const bool memory_follows =
+                        end.memory == nullptr ? extent.memory == nullptr
+                                              : end.memory + end.bytes == extent.memory;
+                    if (end.file == extent.file && end.offset + end.bytes == extent.offset &&
+                        memory_follows) {
                         end.bytes += extent.bytes;
                     } else {
                         last.extents.push_back(extent);
@@ -1330,8 +1337,10 @@ struct ExpertDelivery::Impl {
                 auto* buffer = static_cast<std::uint8_t*>(staging->data()) +
                                half * half_bytes + staging_cursor;
                 const auto bytes = std::min(extent.bytes - within, half_bytes - staging_cursor);
-                batch_reads.push_back({extent.file, extent.offset + within,
-                                       {buffer, std::size_t(bytes)}});
+                batch_reads.push_back(
+                    {extent.file, extent.offset + within, {buffer, std::size_t(bytes)},
+                     extent.memory ? reinterpret_cast<const std::uint8_t*>(extent.memory + within)
+                                   : nullptr});
                 batch_copies.push_back({piece.target + destination, buffer, std::size_t(bytes)});
                 staging_cursor += bytes;
                 destination += bytes;
@@ -1547,7 +1556,8 @@ struct ExpertDelivery::Impl {
                     std::uint64_t at = 0;
                     for (const auto& extent : blob.extents) {
                         reads.push_back({extent.file, extent.offset,
-                                         {staging + staged + at, std::size_t(extent.bytes)}});
+                                         {staging + staged + at, std::size_t(extent.bytes)},
+                                         reinterpret_cast<const std::uint8_t*>(extent.memory)});
                         at += extent.bytes;
                     }
                     staged_copies.push_back({target, staging + staged, std::size_t(blob.bytes)});
@@ -1699,25 +1709,39 @@ struct ExpertDelivery::Impl {
         const auto& layer = layers[li];
         std::vector<std::vector<const std::byte*>> blobs(cpu.size());
         std::vector<FileRead> reads;
+        // Where host memory holds a blob whole, the CPU reads it there; the others it reads (or
+        // copies from host memory) into cpu_bytes.
+        const auto in_memory = [](const ExpertBlob& blob) -> const std::byte* {
+            if (blob.pinned) { return static_cast<const std::byte*>(blob.pinned); }
+            if (blob.extents.empty()) { return nullptr; }
+            const std::byte* start = blob.extents.front().memory;
+            const std::byte* next  = start;
+            for (const auto& extent : blob.extents) {
+                if (next == nullptr || extent.memory != next) { return nullptr; }
+                next += extent.bytes;
+            }
+            return start;
+        };
         std::uint64_t file_bytes = 0;
         for (const auto e : cpu) {
             for (const auto& blob : layer.source.experts[std::size_t(e)]) {
-                file_bytes += blob.pinned ? 0 : blob.bytes;
+                file_bytes += in_memory(blob) ? 0 : blob.bytes;
             }
         }
         cpu_bytes.resize(std::size_t(file_bytes));
         std::uint64_t at = 0;
         for (std::size_t i = 0; i < cpu.size(); ++i) {
             for (const auto& blob : layer.source.experts[std::size_t(cpu[i])]) {
-                if (blob.pinned) {
-                    blobs[i].push_back(static_cast<const std::byte*>(blob.pinned));
+                if (const std::byte* whole = in_memory(blob)) {
+                    blobs[i].push_back(whole);
                     continue;
                 }
                 blobs[i].push_back(cpu_bytes.data() + at);
                 for (const auto& extent : blob.extents) {
                     reads.push_back({extent.file, extent.offset,
                                      {reinterpret_cast<std::uint8_t*>(cpu_bytes.data() + at),
-                                      std::size_t(extent.bytes)}});
+                                      std::size_t(extent.bytes)},
+                                     reinterpret_cast<const std::uint8_t*>(extent.memory)});
                     at += extent.bytes;
                 }
             }

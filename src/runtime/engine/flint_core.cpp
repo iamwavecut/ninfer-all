@@ -147,6 +147,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                                     .experts_per_token = hybrid.experts_per_token,
                                     .experts           = options.expert_residency,
                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                    .expert_locked_bytes = options.hybrid_experts.locked_bytes,
                                     .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes}};
     if (dspine) { load.dspine = speculative.draft_model; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the

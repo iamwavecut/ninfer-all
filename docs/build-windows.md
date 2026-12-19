@@ -105,7 +105,9 @@ memory, since MSVC cannot pass them by value, and WDDM charges pinned host memor
 card's memory, on every card the process uses. Host experts pin only what the GPUs' shared memory
 segments can still lock (DXGI's budget, about half the RAM; with several cards, the one with the
 least room) less 4 GiB, and the automatic host tier of the context cache only what is left of it;
-experts past that are read from the artifact's files. `--expert-host-mib N` replaces that budget:
+experts past that are kept in `VirtualLock`ed host memory, which WDDM does not charge, while the
+available memory less 4 GiB holds them (`--expert-locked-mib`), and the rest are read from the
+artifact's files. `--expert-host-mib N` replaces that budget:
 the block pins up to `N` MiB until the host refuses a part, and a later startup pin may then fail.
 Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend on the memory
 WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it

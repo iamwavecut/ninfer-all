@@ -495,6 +495,17 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted a fractional --expert-host-mib");
     }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
+                             "--expert-locked-mib", "8192"}).hybrid_experts.locked_bytes ==
+                          (8192ULL << 20) &&
+                          !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.locked_bytes,
+                      "server did not preserve --expert-locked-mib");
+    {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--expert-locked-mib", "-1"}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted a negative --expert-locked-mib");
+    }
     const auto archive = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
                                 "5", "--ngram-draft-tokens", "63", "--ngram-archive-mib", "512",
                                 "--ngram-session-mib", "128", "--ngram-native-sessions"});
