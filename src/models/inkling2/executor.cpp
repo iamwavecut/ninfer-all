@@ -296,6 +296,9 @@ struct Executor::Impl {
     std::vector<KvArea*> sequence_areas;
     std::atomic<std::uint64_t> kv_backed{0};
     std::uint64_t kv_fixed = 0;
+    // Where the sequences' full-attention visits' caches cannot all reach max_context, the device
+    // bytes they share (ExecutorOptions::share_context); 0 otherwise.
+    std::uint64_t shared = 0;
     // The shared pool of the eight full-attention visits' planes. One page group is 64 positions of
     // every visit's planes: four of a quantized visit, two of a sealed one. A lane leases groups on
     // admission and its row of the execution table maps its groups. The windowed rings, the
@@ -506,12 +509,16 @@ struct Executor::Impl {
         const std::size_t full_slot_bytes = full_position_bytes() * std::size_t(sequences);
         lane_pages = std::uint32_t(global_slots) / page_tokens;
         {
+            // Sequences that share their full visits' room need one whole context of them
+            // (ExecutorOptions::share_context).
+            const std::size_t full_bytes =
+                sharing() ? full_position_bytes() : full_slot_bytes;
             std::size_t needed = 0;
             for (std::size_t v = 0; v < schedule.size(); ++v) {
                 const std::uint32_t layer = schedule[v].first;
                 if (stores[v] >= 0) { continue; }
                 needed += config.full_attention[layer]
-                              ? (paged ? 0 : std::size_t(global_slots) * full_slot_bytes)
+                              ? (paged ? 0 : std::size_t(global_slots) * full_bytes)
                               : (options.checkpoints ? 2 : 1) * std::size_t(ring) * 2 *
                                     std::size_t(kv_heads) * row_f16 * std::size_t(sequences);
                 if (config.full_attention[layer] && kvfmt.sealed()) {
@@ -757,10 +764,10 @@ struct Executor::Impl {
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (workspace_bytes + launch_reserve() + unbacked() > free_bytes) {
+            if (workspace_bytes + launch_reserve() + growable() > free_bytes) {
                 throw InsufficientMemory(
                     "Inkling 2: the workspace of " + std::to_string(workspace_bytes >> 20) +
-                    " MiB, " + std::to_string(unbacked() >> 20) +
+                    " MiB, " + std::to_string(growable() >> 20) +
                     " MiB for the growing caches and " + std::to_string(launch_reserve() >> 20) +
                     " MiB kept free for CUDA graphs and kernel loading need more than the " +
                     std::to_string(free_bytes >> 20) +
@@ -1706,7 +1713,7 @@ struct Executor::Impl {
         const std::uint64_t bank = expert_bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = plan_workspace() + launch_reserve() + unbacked() +
+        const std::uint64_t fixed = plan_workspace() + launch_reserve() + growable() +
                                     (growing ? kKvHeadroom : 0) + delivery_metadata() +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed + 2 * bank) { return 0; }
@@ -1770,12 +1777,25 @@ struct Executor::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const auto cache = options.expert_cache_bytes.value_or(0);
+        // Where the sequences' full visits' caches cannot all reach max_context, they share the
+        // room there is beside the headroom and a span's borrowed buffers, when it holds one
+        // sequence's whole context: the Engine core admits a request when the rows of its prompt
+        // and output fit beside the running requests' (runtime/engine/shared_context.h).
         if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-            throw InsufficientMemory("Inkling 2: expert delivery needs " +
-                std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
-                std::to_string(unbacked() >> 20) + " MiB for the growing caches and " +
-                std::to_string(launch_reserve() >> 20) +
-                " MiB kept free for CUDA graphs and kernel loading after workspace allocation");
+            const std::uint64_t kept = bank + metadata + cache + launch_reserve() + kKvHeadroom +
+                                       (span_borrow ? span_buffers(span_tokens) : 0);
+            if (sharing() && free > kept &&
+                context_bytes(std::uint32_t(global_slots)) <= free - kept) {
+                shared   = free - kept;
+                kv_bytes = kv_fixed + shared;
+            } else {
+                throw InsufficientMemory("Inkling 2: expert delivery needs " +
+                    std::to_string((bank + metadata + cache) >> 20) + " MiB beside " +
+                    std::to_string(growable() >> 20) + " MiB for the growing caches and " +
+                    std::to_string(launch_reserve() >> 20) +
+                    " MiB kept free for CUDA graphs and kernel loading after workspace allocation; "
+                    "lower --max-concurrency or --max-context");
+            }
         }
         ExpertDeliveryOptions transport;
         transport.pair_capacity   = options.prefill_chunk * config.top_k_experts;
@@ -1857,6 +1877,62 @@ struct Executor::Impl {
         std::size_t bytes = 0;
         for (const KvArea* area : sequence_areas) {
             if (area->region) { bytes += area->region.bytes() - area->region.mapped_bytes(); }
+        }
+        return bytes;
+    }
+
+    // Beside an elastic expert cache, whether the sequences may share their full visits' room
+    // (ExecutorOptions::share_context).
+    [[nodiscard]] bool sharing() const {
+        return growing && options.share_context && options.sequences > 1;
+    }
+
+    // Device bytes the growing caches may still take beside the expert cache: all of them, or where
+    // the sequences share their room, one sequence's whole context.
+    [[nodiscard]] std::size_t growable() const {
+        if (!sharing()) { return unbacked(); }
+        return std::min<std::size_t>(unbacked(), context_bytes(std::uint32_t(global_slots)));
+    }
+
+    // The device bytes a sequence's full visits' caches take backed to `positions`, to the
+    // 256-slot tile that holds them as back() maps them (all global_slots at most): the granules
+    // its rows reach, each once, for the sequence whose rows reach the most.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const {
+        if (!growing || positions == 0) { return 0; }
+        const auto tile = std::min<std::uint32_t>(std::uint32_t(global_slots),
+                                                  std::uint32_t(round_up(positions, 256)));
+        std::uint64_t most = 0;
+        for (std::uint32_t o = 0; o < options.sequences; ++o) {
+            std::uint64_t bytes = 0;
+            for (const KvArea* area : sequence_areas) { bytes += reach(*area, o, tile); }
+            most = std::max(most, bytes);
+        }
+        return most;
+    }
+
+    // The granules of `a` that `owner`'s rows reach up to `positions`, as bytes.
+    [[nodiscard]] static std::uint64_t reach(const KvArea& a, std::size_t owner,
+                                             std::uint32_t positions) {
+        if (!a.region) { return 0; }
+        const std::size_t g = a.region.granule(), n = std::size_t(positions) * a.position_bytes;
+        std::uint64_t granules = 0;
+        std::size_t next       = 0; // the first granule not counted yet
+        for (int r = 0; r < a.rows; ++r) {
+            const std::size_t lo = (owner * a.rows + r) * a.row_bytes;
+            const std::size_t first = std::max(lo / g, next), last = (lo + n + g - 1) / g;
+            if (last > first) {
+                granules += last - first;
+                next = last;
+            }
+        }
+        return granules * g;
+    }
+
+    // One position of one sequence in every full visit's caches.
+    [[nodiscard]] std::uint64_t context_position_bytes() const {
+        std::uint64_t bytes = 0;
+        for (const KvArea* area : sequence_areas) {
+            bytes += std::uint64_t(area->rows) * area->position_bytes;
         }
         return bytes;
     }
@@ -4853,6 +4929,25 @@ void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
 }
 
 bool Executor::paged_kv() const noexcept { return impl_->paged; }
+
+std::uint64_t Executor::shared_bytes() const noexcept { return impl_->shared; }
+
+std::uint32_t Executor::shared_positions() const noexcept {
+    const Impl& p = *impl_;
+    if (p.shared == 0) { return 0; }
+    const std::uint64_t whole = std::uint64_t(p.options.max_context) * p.options.sequences;
+    const std::uint64_t held  = p.shared / p.context_position_bytes() / 256 * 256;
+    return static_cast<std::uint32_t>(std::min(whole, held));
+}
+
+std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
+    return impl_->context_bytes(positions);
+}
+
+std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
+    const auto& areas = impl_->sequence_areas;
+    return areas.empty() ? 0 : areas.front()->backed.at(sequence);
+}
 
 std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
     return static_cast<std::uint32_t>(impl_->owned_leases.at(sequence).size());

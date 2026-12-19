@@ -236,16 +236,33 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     // sliding-window rings (window + chunk). Where the device cache lacks experts, host and disk
     // experts' prompt steps are spans of several chunks run block by block (Executor::prompt_step),
     // each chunk computing the bits it would alone. A device without room for that chunk's
-    // workspace takes the widest of 1024 and 512 that fits.
-    for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
-        executor.prefill_chunk = chunk;
-        try {
-            instance->executor =
-                std::make_unique<models::flint::Executor>(*model, device, executor);
-            break;
-        } catch (const models::flint::InsufficientMemory&) {
-            if (chunk == 512) { throw; }
+    // workspace takes the widest of 1024 and 512 that fits. Where the sequences' growing
+    // full-attention caches do not all reach max_context even at the narrowest chunk, they share
+    // the room there is (ExecutorOptions::share_context), as Qwen3.8-Flash-Next's sequences share
+    // their sparse-attention KV: a request waits for the rows of its prompt and output. Drafts the
+    // Engine chose go first (Engine::construct). A KV page pool (--kv-page-budget) takes the place
+    // of the growing caches, and its budget is the room.
+    const bool chosen_drafts =
+        options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
+    std::string unshared;
+    for (executor.share_context = false;; executor.share_context = true) {
+        for (const std::uint32_t chunk : {2048u, 1024u, 512u}) {
+            executor.prefill_chunk = chunk;
+            try {
+                instance->executor =
+                    std::make_unique<models::flint::Executor>(*model, device, executor);
+                break;
+            } catch (const models::flint::InsufficientMemory& error) {
+                if (chunk != 512) { continue; }
+                if (executor.share_context || chosen_drafts || executor.sequences < 2 ||
+                    model->expert_banks().empty() || executor.expert_cache_bytes ||
+                    executor.kv_page_budget_bytes) {
+                    throw;
+                }
+                unshared = error.what();
+            }
         }
+        if (instance->executor) { break; }
     }
     device.synchronize();
     program.complete();
@@ -273,6 +290,14 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (instance->executor->shared_bytes()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Flint: %u sequences of %u positions do not fit (%s); they share the "
+                           "full-attention caches of %u positions, and a request waits for the "
+                           "rows of its prompt and output",
+                           executor.sequences, executor.max_context, unshared.c_str(),
+                           instance->executor->shared_positions());
+    }
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,

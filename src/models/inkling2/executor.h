@@ -70,6 +70,10 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     // A nonzero limit pools the full visits' quantized KV in groups of 64 positions.
     std::uint64_t paged_kv_budget_bytes = 0;
+    // Beside an elastic expert cache, where the sequences' full-attention visits' caches cannot all
+    // reach max_context, they share the room the device has (Executor::shared_bytes) when it holds
+    // one whole context; otherwise such a run does not start.
+    bool share_context = false;
     bool cuda_graphs            = true;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
@@ -199,6 +203,17 @@ public:
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     // Retain the live prefix and its checkpoint when a shorter request replaces a long one.
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // The device bytes the sequences' full-attention visits' caches share
+    // (ExecutorOptions::share_context): a request holds context_bytes() of its prompt and output in
+    // them while it runs (runtime/engine/shared_context.h). 0 where every sequence has room for
+    // max_context.
+    [[nodiscard]] std::uint64_t shared_bytes() const noexcept;
+    // The positions the shared bytes hold, as one sequence's rows; 0 where not shared.
+    [[nodiscard]] std::uint32_t shared_positions() const noexcept;
+    // The device bytes a sequence's full-attention visits' caches take backed to `positions`.
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const;
+    // The positions sequence `sequence`'s full-attention visits' caches are backed to.
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t sequence) const;
     [[nodiscard]] bool paged_kv() const noexcept;
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     // The pool's pages, and those a sequence's first `tokens` positions take

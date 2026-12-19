@@ -204,6 +204,8 @@ matrix, and the attention turns its queries by H / 16, which leaves every score 
 positions and a DSpine drafter's caches stay F16: a ring does not grow with the context. With
 `ninfer-serve --kv-page-budget N` the full blocks' caches of every sequence share one pool of N MiB
 instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+Without a budget and with host or disk experts, sequences whose whole contexts do not all fit share
+the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)): eight of 131,072 positions start on an RTX 4090.
 
 Decode reads the planes in its key-tile loader, which holds the next tile in registers as its stored
 codes and scales and decodes it as it enters shared memory, so the loads overlap the current tile's

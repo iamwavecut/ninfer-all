@@ -59,6 +59,10 @@ ninfer_add_test(ninfer_kv_page_admission_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_page_admission.cpp")
 
+ninfer_add_test(ninfer_shared_context_admission_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_shared_context_admission.cpp")
+
 ninfer_add_test(ninfer_engine_logprobs_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_logprobs_real.cpp"
   LIBRARIES ninfer_engine)
