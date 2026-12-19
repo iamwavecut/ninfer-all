@@ -55,16 +55,17 @@ Gemma 4, which hold most of their experts on these cards otherwise:
 
 | Model | Card | GPU expert cache | Input tokens | First token | Decode tok/s |
 |---|---|---:|---:|---:|---:|
-| Mistral 5 Nano | RTX 5090, 575 W | 17.4 GiB | 64,000 | 8.2 s | 63.0 |
-| | RTX 4090, 450 W | 9.7 GiB | 64,000 | 11.1 s | 41.0 |
-| | RTX 3090, 350 W | 9.9 GiB | 64,000 | 22.3 s | 30.4 |
+| Mistral 5 Nano | RTX 5090, 575 W | 20.1 GiB | 64,000 | 5.6 s | 131.0 |
+| | RTX 4090, 450 W | 12.5 GiB | 64,000 | 7.9 s | 72.4 |
+| | RTX 3090, 350 W | 12.7 GiB | 64,000 | 17.0 s | 47.2 |
 | Flint UD-Q4_K_XL | RTX 4090, 450 W | 4.0 GiB | 3,968 | 1.0 s | 36.0 |
 | | | | 62,383 | 6.9 s | 33.0 |
 | Gemma 4 26B-A4B QAT Q4_0 | RTX 3090, 350 W | 2.0 GiB | 4,782 | 1.3 s | 27.6 |
 | | | | 72,014 | 15.3 s | 27.4 |
 
-[Mistral 5 Nano's table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements)
-has the same requests with the experts in RAM.
+The Mistral 5 Nano rows are from release 2026-12-19.10;
+[its table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) has the same
+requests with the experts in RAM.
 
 ## A second drive: `--expert-mirror DIR`
 
