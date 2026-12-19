@@ -1593,6 +1593,9 @@ struct Executor::Impl {
     // staged (or computed by the CPU: up to kVectorTokens any, up to kCpuMissTokens those with
     // few pairs) while its cached ones run.
     std::unique_ptr<ExpertMisses> misses;
+    // Beside the disk stream: a pass since the last span may have queued requests of the misses,
+    // which admit into the slots a span's reclaim() takes back.
+    bool stream_misses_queued = false;
     std::uint32_t miss_tokens = 0; // the widest verification the misses take
     // The widest prompt chunk the misses take, 0 for none: a chunk this narrow stages the experts
     // the cache lacks as a verification does, instead of taking the slot pool back from the cache
@@ -1750,10 +1753,19 @@ struct Executor::Impl {
     std::uint32_t span_group = 1;
     std::size_t start_free_bytes                = 0;
     // Rank 0's workspace from here on: what only a span group's wide expert call or a streamed
-    // Vision item's window reaches (workspace_bytes without `lent`), lent to the expert cache
-    // between prompts; 0 when the workspace has no such tail.
+    // Vision item's window reaches (workspace_bytes without `lent`), lent to the expert cache or
+    // the disk stream between prompts; 0 when the workspace has no such tail.
     std::size_t workspace_lend_from             = 0;
+    bool workspace_lent_to_stream               = false;
     DeviceBuffer span_ids, span_weights, span_shared, span_y;
+    // A disk span group's routes on the host, for the stream (stream_groups).
+    std::unique_ptr<PinnedHostBuffer> span_host_ids;
+    // A disk span that prefetches its layers (stream_prefetch): which text calls the stream made
+    // wholly resident, their copies' events (ready, by call parity) and the events behind each
+    // call's last expert call (done, by parity), which the copies of the call after next wait for.
+    bool span_prefetch = false;
+    std::vector<char> span_prefetched;
+    std::array<cudaEvent_t, 2> stream_ready{}, stream_done{};
     // The tokens those planes hold: a device span's expert group takes its chunks up to this many.
     std::uint32_t span_group_tokens = 0;
     // A span's expert call that a wider call of the same layer follows: the pool keeps that
@@ -2219,6 +2231,10 @@ struct Executor::Impl {
             RankBinding bind(device, rows_rank);
             if (events.wanted != nullptr) { cudaEventDestroy(events.wanted); }
             if (events.ready != nullptr) { cudaEventDestroy(events.ready); }
+        }
+        for (cudaEvent_t event : {stream_ready[0], stream_ready[1], stream_done[0], stream_done[1]}) {
+            RankBinding bind(device, 0);
+            if (event != nullptr) { cudaEventDestroy(event); }
         }
         for (std::size_t r = 0; r < prefetches.size(); ++r) {
             RankBinding bind(device, r);
@@ -3728,6 +3744,13 @@ struct Executor::Impl {
             settle_routes();
             forget_prefetches();
             place_pools(true);
+        }
+        if (workspace_lent_to_stream && arena.used() + bytes > workspace_lend_from) {
+            // reclaim() rewrites the tables, which the misses of a pass still queued patch; the
+            // next pass gives the slots back.
+            settle_routes();
+            CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+            stream->reclaim(0);
         }
         const auto scope              = arena.scope();
         const DeviceSpan window       = arena.alloc_bytes(bytes);
@@ -5391,7 +5414,8 @@ struct Executor::Impl {
         // final size is decided after graph capture, snapshots and warm-up.
         constexpr std::uint64_t kMargin = 1536ULL << 20;
         const bool staged =
-            residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+            (residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses) ||
+            (residency == ExpertResidency::Disk && stream_misses());
         const auto limit = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache
                                ? ExecutorOptions::kAutoExpertCache
                                : options.expert_cache_bytes / device.size();
@@ -5400,7 +5424,7 @@ struct Executor::Impl {
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
             bytes[r] =
-                cache_budgets[r].growth(cache_room(r), kMargin + (staged ? kStagingBytes : 0));
+                cache_budgets[r].growth(cache_room(r), kMargin + (staged ? staging_bytes() : 0));
         }
         if (residency == ExpertResidency::Disk) {
             if (options.expert_cache_bytes == 0) {
@@ -5429,6 +5453,7 @@ struct Executor::Impl {
             for (std::size_t r = 0; r < bytes.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
             }
+            if (staged) { allocate_misses(); }
             return;
         }
         for (auto& b : bytes) { b /= 2; }
@@ -5466,6 +5491,18 @@ struct Executor::Impl {
         if (staged) { allocate_misses(); }
     }
 
+    // Whether the disk stream's decode and verification calls take the staged misses, which admit
+    // their missing experts into the stream's slots while the call waits on the device, so that
+    // those passes replay CUDA Graphs instead of waiting on the host before each layer's experts.
+    // Not with --expert-misses mapped, nor with row-scaled FP8 experts, whose native kernel reads
+    // the Weight operands the stream materializes in their tables.
+    [[nodiscard]] bool stream_misses() const {
+        if (options.hybrid_experts.mapped_misses) { return false; }
+        const auto expert = expert_layers();
+        return std::none_of(expert.begin(), expert.end(),
+                            [](const auto& layer) { return layer.first->moe.native.has_value(); });
+    }
+
     // A text layer's call of more than eight tokens over GGUF host experts runs from device memory
     // (ops::moe_experts_gguf): through the misses' rounds or the rank's slot pool. Mapped misses
     // and a 0 MiB expert cache have no staged misses, so every such rank needs its pool.
@@ -5482,8 +5519,15 @@ struct Executor::Impl {
         }
     }
 
-    // Device staging of the missing experts is workspace, outside the cache ceiling.
+    // Device staging of the missing experts is workspace, outside the cache ceiling. The disk
+    // stream admits nearly every miss into its slots, so only a wide call's experts past what the
+    // file staging admits pass through its staging: there it takes a quarter, and the slots the
+    // rest (Qwen4-35B-A3B UD-IQ4_XS on an RTX 4090 with 2,079 slots, MTP drafts: 7% fewer slots
+    // admitted 15% more experts a request).
     static constexpr std::uint64_t kStagingBytes = 128ULL << 20;
+    [[nodiscard]] std::uint64_t staging_bytes() const {
+        return model.options().experts == ExpertResidency::Disk ? kStagingBytes / 4 : kStagingBytes;
+    }
 
     void allocate_misses() {
         std::vector<MissLayer> out;
@@ -5532,9 +5576,12 @@ struct Executor::Impl {
             }
             layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
             // The text layers' slots follow their misses; the MTP block's keep the cache's own
-            // policy.
+            // policy. The disk stream's slots, the MTP block's own included, take every miss they
+            // can, as its prepare() does.
             if (cache && !stream && i < text_experts()) {
                 cache->hand_over(i);
+                layer.admit = true;
+            } else if (stream) {
                 layer.admit = true;
             }
             layer.resident = resident_blocks(i);
@@ -5551,7 +5598,7 @@ struct Executor::Impl {
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
-        miss.staging_bytes  = kStagingBytes;
+        miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
         miss.disk = ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct};
         // A decode call of up to kReadAheadMissTokens tokens reads ahead beside its wait for the
@@ -5566,22 +5613,27 @@ struct Executor::Impl {
         // (165.7 before the read-ahead).
         miss.read_ahead = std::any_of(ranks.begin(), ranks.end(),
                                       [](const auto& rank) { return rank.ahead_budget > 0; });
-        // A verification's tokens, or a plain step's one token per sequence.
+        // A verification's tokens, or a plain step's one token per sequence. The disk stream
+        // makes a wide call's experts resident as a slot pool does.
         const std::uint32_t joint = std::max(verify_columns, options.sequences);
-        const bool pooled = std::all_of(layers.begin(), layers.end(), [&](const auto& plan) {
+        const bool pooled = stream || std::all_of(layers.begin(), layers.end(), [&](const auto& plan) {
             return plan.rank < slot_pools.size() && slot_pools[plan.rank].slots != 0;
         });
         miss_tokens = std::max<std::uint32_t>(kVectorTokens, pooled ? std::min(kMissTokens, joint)
                                                                     : joint);
-        prompt_miss_tokens = !pooled                    ? options.prefill_chunk
+        // The disk stream reads a prompt chunk's missing experts into its slots in one call
+        // (prepare()), where the misses admit them one by one: its chunks past kVectorTokens skip
+        // the misses.
+        prompt_miss_tokens = stream                     ? 0
+                             : !pooled                  ? options.prefill_chunk
                              : miss.tail_skip_rank != 0 ? 0
                                                         : kMissTokens;
         miss.token_capacity = std::max(miss_tokens, prompt_miss_tokens);
         misses              = std::make_unique<ExpertMisses>(
             device, std::move(out),
             stream || expert_files ? model.files() : std::vector<std::filesystem::path>{}, miss,
-            cache.get());
-        for (auto& rank : memory.ranks) { rank.workspace_bytes += kStagingBytes; }
+            cache.get(), stream.get());
+        for (auto& rank : memory.ranks) { rank.workspace_bytes += staging_bytes(); }
     }
 
     // One slot per expert on every rank, sized for its layers' widest projections, when half the
@@ -8046,7 +8098,7 @@ struct Executor::Impl {
                                     y, s);
             return;
         }
-        if (served_by_misses(t)) {
+        if (served_by_misses(t) && !stream_prefetched(index)) {
             // The cached pairs run at once; the missing experts arrive (or the CPU computes them)
             // meanwhile, and run in a second stage.
             Tensor y(rank.y, DType::FP32, {h, t});
@@ -8106,7 +8158,8 @@ struct Executor::Impl {
             return;
         }
         // The stream has no entry for an MTP block that runs from its device banks.
-        if (stream && (layer < text_experts() || mtp_expert_layer())) {
+        if (stream && (layer < text_experts() || mtp_expert_layer()) &&
+            !await_stream_prefetch(index, s)) {
             prepare_stream_experts(layer, ids, t, index, s);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
@@ -8157,6 +8210,30 @@ struct Executor::Impl {
         ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), ws, y, s);
     }
 
+    // Whether the running span's stream made text call `index`'s every expert resident ahead of
+    // its calls (prefetch_stream_layer).
+    [[nodiscard]] bool stream_prefetched(std::size_t index) const {
+        return span_prefetch && index < span_prefetched.size() && span_prefetched[index] != 0;
+    }
+
+    // A call of a prefetched text call waits on `s` for the layer's copies; false for any other.
+    bool await_stream_prefetch(std::size_t index, cudaStream_t s) {
+        if (!stream_prefetched(index)) { return false; }
+        CUDA_CHECK(cudaStreamWaitEvent(s, stream_ready[index % 2], 0));
+        return true;
+    }
+
+    // A span's text call `index`: the stream reads every expert of its layer that no slot holds
+    // and copies them on the transfer stream once the calls two before it are done with the slots
+    // they give (stream_done), while the call before runs; that call's experts stay. A pool that
+    // cannot hold both layers leaves the call to prepare().
+    void prefetch_stream_layer(std::size_t index) {
+        const std::size_t keep = expert_of(index == 0 ? 0 : index - 1);
+        span_prefetched[index] = stream->prefetch(expert_of(index), keep,
+                                                  device.rank(0).transfer_stream,
+                                                  stream_done[index % 2], stream_ready[index % 2]);
+    }
+
     // Disk experts: the routes reach the host before the layer's experts can be made resident, and
     // the expert stream reads the missing ones into the layer's slots on the call's stream.
     void prepare_stream_experts(std::size_t layer, const Tensor& ids, std::int32_t t,
@@ -8167,6 +8244,8 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
                                    cudaMemcpyDeviceToHost, call_stream));
         CUDA_CHECK(ninfer::wait_for_stream(call_stream));
+        // The misses' calls before this one count first, in the order the device ran them.
+        if (misses) { misses->count_routes(); }
         stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
                         span_call);
     }
@@ -9325,7 +9404,14 @@ struct Executor::Impl {
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
         place_pools(wide);
-        if (stream) { stream->give_back(0); }
+        if (stream) {
+            stream->give_back(0);
+            // The tables the misses split by, before the pass (and outside its capture).
+            if (misses) {
+                stream->publish();
+                stream_misses_queued = true;
+            }
+        }
         if (hybrid) { hybrid->begin(cancelled, !warming); }
         for (const Segment& segment : segments) {
             for (std::size_t r = 0; segment.rows && r < ranks.size(); ++r) {
@@ -9552,7 +9638,8 @@ struct Executor::Impl {
     // run from the pool (see kGroupShare). Latent experts run a group's call in slices, so their
     // groups stay at kGroupTokens' worth: whole spans prefilled Edge0-120B 1% slower.
     [[nodiscard]] std::uint32_t planned_group_chunks() const {
-        if (planned_span_tokens() == 0 || model.options().experts != ExpertResidency::Host) {
+        if (planned_span_tokens() == 0 ||
+            (model.options().experts != ExpertResidency::Host && !stream_groups())) {
             return 1;
         }
         const std::uint32_t c     = options.prefill_chunk;
@@ -9570,6 +9657,16 @@ struct Executor::Impl {
     // than lone_tokens, up to the whole span, takes one expert call (group_end).
     [[nodiscard]] bool device_groups() const {
         return model.options().experts == ExpertResidency::Device;
+    }
+
+    // Whether a span's expert groups run over the disk stream's slots, which the stream fills
+    // with every expert a group routes to before its call (run_group): GGUF experts, neither
+    // latent nor native, on one device.
+    [[nodiscard]] bool stream_groups() const {
+        return model.options().experts == ExpertResidency::Disk && device.size() == 1 &&
+               std::all_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
+                   return !plan.moe.latent && !plan.moe.native;
+               });
     }
 
     // The most tokens a group of `chunks` chunks holds: a span holds no more than its planes do.
@@ -9623,7 +9720,7 @@ struct Executor::Impl {
                 memory.ranks[0].workspace_bytes -= planes;
                 span_kept   = kept;
                 span_chunks = (tokens + options.prefill_chunk - 1) / options.prefill_chunk;
-                allocate_span_planes(tokens, 0);
+                allocate_span_planes(tokens, span_group_tokens);
                 return;
             }
         }
@@ -9797,6 +9894,7 @@ struct Executor::Impl {
             span_shared  = DeviceBuffer(std::size_t(group) * 4);
             span_y       = DeviceBuffer(std::size_t(group) * config.hidden_size * 4);
             bytes += span_ids.bytes + span_weights.bytes + span_shared.bytes + span_y.bytes;
+            if (stream_groups()) { span_host_ids = std::make_unique<PinnedHostBuffer>(pairs * 4); }
         }
         memory.ranks[0].workspace_bytes += bytes;
         memory.span_tokens = tokens;
@@ -9837,9 +9935,9 @@ struct Executor::Impl {
             }
             return last;
         }
-        if (span_group == 1 || slot_pools.empty() || slot_pools[0].slots < config.num_experts) {
-            return first + 1;
-        }
+        const bool pooled = stream ? stream_groups()
+                                   : !slot_pools.empty() && slot_pools[0].slots >= config.num_experts;
+        if (span_group == 1 || !pooled) { return first + 1; }
         std::size_t last = std::min<std::size_t>(chunks.size(), first + span_group);
         for (std::size_t j = first + 1; j < last; ++j) {
             if (lone_chunk(chunks[j].count)) {
@@ -9902,6 +10000,30 @@ struct Executor::Impl {
                 auto scope = group_arena->scope();
                 ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), *group_arena, y,
                                       st);
+            }
+            add_group_shared(plan, rank, chunks, first, last);
+            return;
+        }
+        if (stream) {
+            // The group's routes reach the host, the stream makes every expert they name resident
+            // and the group runs over its tables, as run_moe() runs a chunk's; a prefetched layer
+            // waits for its copies instead.
+            if (!await_stream_prefetch(index, st)) {
+                const std::size_t layer = expert_of(index);
+                auto* const host        = static_cast<std::int32_t*>(span_host_ids->data());
+                CUDA_CHECK(cudaMemcpyAsync(host, ids.data, std::size_t(top) * t * 4,
+                                           cudaMemcpyDeviceToHost, st));
+                CUDA_CHECK(ninfer::wait_for_stream(st));
+                if (misses) { misses->count_routes(); }
+                stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
+                                span_call);
+            }
+            const Tensor mixed(rank.mixed, DType::BF16, {h, t});
+            Tensor y(span_y.p, DType::FP32, {h, t});
+            {
+                auto scope = rank.workspace->scope();
+                ops::moe_experts_gguf(mixed, ids, weights, with_shared, m.banks(), *rank.workspace,
+                                      y, st);
             }
             add_group_shared(plan, rank, chunks, first, last);
             return;
@@ -10092,7 +10214,14 @@ struct Executor::Impl {
             ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
         }
         place_pools(true);
-        if (stream) { stream->reclaim(0); }
+        if (stream) {
+            // reclaim() rewrites the tables, which the misses of a pass still queued patch.
+            if (stream_misses_queued) {
+                CUDA_CHECK(ninfer::wait_for_stream(st));
+                stream_misses_queued = false;
+            }
+            stream->reclaim(0);
+        }
         rank.projected         = nullptr;
         float* const own_stack = rank.stack;
         // The chunks' inputs, staged one after another as forward() stages them, kept in the
@@ -10277,6 +10406,34 @@ struct Executor::Impl {
             // The chunks of the last group that filled span_y, where its write is left to the next
             // layer: that layer's first read of each chunk's stack adds its rows.
             ExpertCall owed;
+            // A disk span whose widest expert call reaches kPrefetchTokens routes nearly every
+            // expert of each layer: the stream copies a layer's missing experts while the layer
+            // before runs, and its calls read no routes on the host.
+            const bool last_layer_runs =
+                std::find(last_runs.begin(), last_runs.end(), 1) != last_runs.end();
+            span_prefetch = false;
+            if (stream && stream_groups()) {
+                std::int32_t widest = 0;
+                for (const ExpertCall& call : calls) {
+                    widest = std::max(widest, static_cast<std::int32_t>(
+                                                  chunks[call.last - 1].at +
+                                                  std::size_t(chunks[call.last - 1].count) -
+                                                  chunks[call.first].at));
+                }
+                if (widest >= kPrefetchTokens) {
+                    for (cudaEvent_t* event : {&stream_ready[0], &stream_ready[1], &stream_done[0],
+                                               &stream_done[1]}) {
+                        if (*event == nullptr) {
+                            CUDA_CHECK(cudaEventCreateWithFlags(event, cudaEventDisableTiming));
+                        }
+                    }
+                    CUDA_CHECK(cudaEventRecord(stream_done[0], st));
+                    CUDA_CHECK(cudaEventRecord(stream_done[1], st));
+                    span_prefetched.assign(layers.size(), 0);
+                    span_prefetch = true;
+                    prefetch_stream_layer(0);
+                }
+            }
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 const LayerPlan& plan = layers[i];
                 if (plan.ple && !rows_waited) {
@@ -10395,6 +10552,12 @@ struct Executor::Impl {
                         }
                     }
                 }
+                if (span_prefetch) {
+                    CUDA_CHECK(cudaEventRecord(stream_done[i % 2], st));
+                    if (i + 2 < layers.size() || (i + 2 == layers.size() && last_layer_runs)) {
+                        prefetch_stream_layer(i + 1);
+                    }
+                }
                 // Every chunk's stack has completed the layer: the adapter's step after it, then
                 // its DFlash2 features.
                 if (loop_exits(plan)) {
@@ -10420,6 +10583,26 @@ struct Executor::Impl {
             span_call   = SpanCall::None;
             rank.mixed  = own_mixed;
             rank.inject = own_inject;
+            if (span_prefetch) {
+                // The prefetched layers' last routes join the stream's shares, as prepare() would
+                // have added the span's calls.
+                span_prefetch  = false;
+                const auto top = std::size_t(config.num_experts_per_tok);
+                auto* host     = static_cast<std::int32_t*>(route_host->data());
+                const std::size_t routed = top * std::size_t(recorded.count);
+                for (std::size_t i = 0; i < layers.size(); ++i) {
+                    if (span_prefetched[i] == 0) { continue; }
+                    CUDA_CHECK(cudaMemcpyAsync(host + i * top * options.prefill_chunk,
+                                               route_records[i], routed * 4,
+                                               cudaMemcpyDeviceToHost, st));
+                }
+                CUDA_CHECK(ninfer::wait_for_stream(st));
+                for (std::size_t i = 0; i < layers.size(); ++i) {
+                    if (span_prefetched[i] == 0) { continue; }
+                    stream->learn(expert_of(i), std::span<const std::int32_t>(
+                                                    host + i * top * options.prefill_chunk, routed));
+                }
+            }
             // The head reads the last rows of each named chunk, chunk after chunk, so that each
             // gets the logits forward() leaves for it.
             const auto rows      = static_cast<std::int32_t>(logit_rows);
@@ -11132,6 +11315,22 @@ struct Executor::Impl {
             const std::uint64_t lent = stream->lend(
                 0, span_stack.p,
                 std::min(cache_budgets[0].remaining(), span_stack.bytes / span_tokens * kept));
+            cache_budgets[0].fixed += lent;
+            bytes[0] = std::min(bytes[0], cache_budgets[0].remaining());
+            memory.ranks[0].lent_bytes += lent;
+            memory.ranks[0].expert_cache_bytes += lent;
+            memory.ranks[0].workspace_bytes -= lent;
+            memory.expert_cache_bytes += lent;
+            memory.workspace_bytes -= lent;
+        }
+        if (stream && workspace_lend_from > 0) {
+            // The workspace that only a span's expert groups and a streamed Vision item's window
+            // reach, as the expert cache borrows it.
+            const std::uint64_t lent = stream->lend(
+                0, static_cast<std::byte*>(ranks[0].workspace->base()) + workspace_lend_from,
+                std::min<std::uint64_t>(cache_budgets[0].remaining(),
+                                        ranks[0].workspace->capacity() - workspace_lend_from));
+            workspace_lent_to_stream = lent > 0;
             cache_budgets[0].fixed += lent;
             bytes[0] = std::min(bytes[0], cache_budgets[0].remaining());
             memory.ranks[0].lent_bytes += lent;
@@ -12706,10 +12905,14 @@ struct Executor::Impl {
         // draft steps' routes. A chain or step of one sequence runs from its shape's graph
         // (PassGraphs). Under tensor parallelism the MTP block runs on rank 0 alone.
         const bool graph  = options.cuda_graphs && b == 1 &&
-                            (device.size() == 1 || tensor()) && !stream;
+                            (device.size() == 1 || tensor()) && (!stream || misses);
         const auto replay = [&](PassGraphs& shape, const auto& body) {
             replay_chain(shape, drafting.front(), graph, body);
         };
+        if (stream && misses) {
+            stream->publish();
+            stream_misses_queued = true;
+        }
         if (misses) { misses->keep_alive(); }
         auto* host     = static_cast<std::int32_t*>(mtp_staging[mtp_turn].host->data());
         auto* logprobs = reinterpret_cast<float*>(host + mtp_ids.bytes / 4);
@@ -13900,13 +14103,25 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
     if (impl_->hybrid) { return impl_->hybrid->stats(); }
     if (impl_->stream) {
         const auto stream = impl_->stream->stats();
-        return ExpertCacheStats{.routes               = stream.routes,
-                                .hits                 = stream.hits,
-                                .admitted             = stream.routes - stream.hits,
-                                .copied_bytes         = stream.read_bytes,
-                                .slots                = stream.slots,
-                                .cache_grown_bytes    = impl_->cache_grown,
-                                .cache_released_bytes = impl_->cache_released};
+        ExpertCacheStats out{.routes               = stream.routes,
+                             .hits                 = stream.hits,
+                             .admitted             = stream.routes - stream.hits - stream.served,
+                             .copied_bytes         = stream.read_bytes,
+                             .slots                = stream.slots,
+                             .cache_grown_bytes    = impl_->cache_grown,
+                             .cache_released_bytes = impl_->cache_released};
+        // The calls the misses served: their admissions into the stream's slots and staged copies.
+        if (impl_->misses) {
+            const auto staged = impl_->misses->stats();
+            out.admitted += staged.admitted;
+            out.cpu_routes += staged.cpu_pairs;
+            out.copied_bytes += staged.staged_bytes;
+            out.miss_requests   = staged.requests;
+            out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
+            out.miss_read_bytes = staged.buffered_bytes;
+            out.miss_read_ns    = staged.buffered_read_ns;
+        }
+        return out;
     }
     ExpertCacheStats out = impl_->cache ? impl_->cache->stats() : ExpertCacheStats{};
     if (impl_->misses) {
