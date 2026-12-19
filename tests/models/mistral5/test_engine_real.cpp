@@ -8,7 +8,9 @@
 // (--expert-cache-mib 0, which keeps the two whole-layer banks only); experts off the device
 // deliver bytes, and a request group decodes several rows a round.
 // Drafting: MTP rounds run, automatic drafting chooses MTP with a context lookup beside it, and
-// Gumbel sampling (--gumbel-sampling) with MTP gives the same tokens for the same seed.
+// Gumbel sampling (--gumbel-sampling) with MTP gives the same tokens for the same seed. With host
+// experts among the placements, automatic drafting also chooses MTP for two requests at once,
+// whose rounds run, and no drafts for four.
 // Thinking budget: a reached budget closes the reasoning the model opened with the guidance and
 // [/THINK], and the model answers after it.
 // Vision: an image prompt gets a reply (reasoning or an answer), with the same greedy tokens with the
@@ -18,6 +20,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -259,6 +262,31 @@ void check_drafting(const char* artifact, ExpertResidency place) {
            "Gumbel sampling with MTP gives the same tokens for the same seed");
 }
 
+// Automatic drafting with host experts: two requests at once draft, four do not.
+void check_automatic_concurrency(const char* artifact) {
+    const PromptInput prompt =
+        chat("Write a Python function that returns the n-th Fibonacci number, with a docstring.",
+             false);
+    for (const std::uint32_t concurrency : {2U, 4U}) {
+        EngineOptions options         = base(artifact, ExpertResidency::Host, concurrency);
+        options.speculative.automatic = true;
+        Engine engine(options);
+        const SpeculativeOptions& chosen = engine.options().speculative;
+        const bool drafts = concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency;
+        const std::string name = "host experts at concurrency " + std::to_string(concurrency);
+        expect((chosen.backend == SpeculativeBackend::Mtp) == drafts,
+               name + (drafts ? " drafts with MTP" : " runs without drafts"));
+        const auto result = engine.generate(engine.prepare(prompt), greedy(64, false));
+        std::cout << nlohmann::json{{"kind", "automatic_concurrency"},
+                                    {"concurrency", concurrency},
+                                    {"rounds", result.speculative.rounds},
+                                    {"accepted", result.speculative.accepted_tokens}}
+                         .dump()
+                  << std::endl;
+        expect(!drafts || result.speculative.rounds > 0, name + " runs drafted rounds");
+    }
+}
+
 void check_thinking_budget(const char* artifact, ExpertResidency place) {
     Engine engine(base(artifact, place, 1));
     RequestOptions request = greedy(400, false);
@@ -331,6 +359,10 @@ int main() {
         const ExpertResidency first = placements().front();
         check_placements(artifact);
         check_drafting(artifact, first);
+        const auto places = placements();
+        if (std::find(places.begin(), places.end(), ExpertResidency::Host) != places.end()) {
+            check_automatic_concurrency(artifact);
+        }
         check_thinking_budget(artifact, first);
         if (const char* image = std::getenv("NINFER_MISTRAL5_IMAGE")) {
             check_vision(artifact, first, image);
