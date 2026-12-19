@@ -17,6 +17,11 @@
 // With the model's vision tower and image_cells or frame_cells, a prompt's images and video frames
 // (set_media()) are encoded as its prompt chunks reach them: one image or pair of frames at a time
 // (vision.h), its rows in place of the embeddings of its placeholder tokens.
+//
+// Over several devices (a Model loaded with LoadOptions::tensor_split) each rank computes its KV
+// heads' attention and its run of the MLP rows on a thread of its own, and the ranks sum the o- and
+// down-projections' partials in FP32 (core/tensor_parallel.h); the head, the drafter and the vision
+// tower run on rank 0, whose stream is head_stream().
 
 #include "core/device.h"
 #include "core/device_buffer.h"
@@ -28,6 +33,7 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
@@ -82,6 +88,8 @@ struct ExecutorOptions {
     std::uint32_t frame_cells = 0;
     // The Engine's cache of encoded media, which the encodes read and fill.
     qwen3_5::VisionEmbeddings embeddings;
+    // Tensor parallelism: how the ranks exchange their partial sums (--tensor-transport).
+    TensorParallelTransport tensor_transport = TensorParallelTransport::Auto;
 };
 
 // One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
@@ -103,8 +111,9 @@ struct ExecutorMemory {
     std::uint64_t workspace_bytes = 0;
     // The DFlash2 drafter's ring, features and workspace (its weights are the model's).
     std::uint64_t drafter_bytes = 0;
-    // The vision tower's workspace, one group's patches and rows (0: no media); its weights stay
-    // resident, never streamed.
+    // The vision tower's workspace, one group's patches and rows (0: no media); overlaid
+    // (Model::vision_overlay), its window's two slots on the device and its block matrices in
+    // pinned host memory.
     std::uint64_t vision_encode_bytes = 0;
     std::uint64_t vision_window_bytes = 0;
     std::uint64_t vision_pinned_bytes = 0;
@@ -204,7 +213,19 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // Tensor parallelism: the ranks' threads and exchange (none: one device), declared first so it
+    // outlives the ranks' Impls.
+    std::unique_ptr<class RankTeam> team_;
+    std::unique_ptr<Impl> impl_;               // rank 0's
+    std::vector<std::unique_ptr<Impl>> peers_; // ranks 1, 2, ...
+
+    // `work(impl)` for every rank: at once, each on its own thread (`parallel`), or one after
+    // another with the rank's device current; then rank 0's stream waits for the other ranks'.
+    template <typename Work>
+    void each_rank(Work&& work, bool parallel);
+    void copy_team_image(std::uint32_t sequence, std::uint32_t position,
+                         std::span<std::byte* const> pages, std::size_t page_bytes, bool save,
+                         bool checkpoint, std::size_t first_page);
 };
 
 } // namespace ninfer::models::muse_glimmer

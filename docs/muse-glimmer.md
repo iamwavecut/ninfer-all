@@ -72,10 +72,14 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   structured output, streaming and causal scoring (`ninfer-perplexity`).
 - **Drafting.** The artifact's DFlash2 drafter (`--spec dflash2`, 1 to 15 drafts a round) and a
   context lookup (`--lookup-ngram N`), alone or beside each other ([below](#drafting)).
-- **Images and video.** The release's 50-block vision tower on the GPU ([below](#images-and-video)).
+- **Images and video.** The release's 50-block vision tower on the GPU, its blocks resident or
+  streamed from pinned host memory ([below](#images-and-video)).
 - **Rotation scaling** is refused: the full-attention blocks have no rotary positions, and the
-  sliding ones never rotate a distance past their window. Pipeline stages and tensor parallelism are
-  unavailable; the model runs on one GPU.
+  sliding ones never rotate a distance past their window. Pipeline stages are unavailable.
+- **Multiple GPUs.** Use `--devices 0,1 --tensor-parallel` to divide attention, KV and the MLP.
+  The first card also holds the head, drafter and vision tower. Use `--tensor-split` to set the
+  MLP shares. Summing partial results changes the order of floating-point additions, so greedy
+  text can differ from one GPU. See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
 
 ## Prompts and generation
 
@@ -168,8 +172,12 @@ positions, window attention in 32 × 32 windows and full attention in some block
 engine's flash attention Op, head width 96), then merges 2 × 2 patches into one prompt position. An image is resized to at most 4,096 positions (a quarter at low
 detail, `detail: "low"`); `--vision-max-merged N` lowers the bound. A video samples 2 frames a
 second, at most 600, and averages 2 × 2 patches of each pair of frames, so a pair takes at most 256
-positions, fewer when the clip would fill more than three quarters of the context. The tower stays
-on the GPU: `--vision-residency overlay` and `cpu` are refused. Causal scoring accepts text.
+positions, fewer when the clip would fill more than three quarters of the context. The tower runs
+on the GPU. With `--vision-residency overlay` its blocks' matrices stay in pinned host memory and
+pass through a window of two device slots, each block uploading while the one before computes, with
+the same rows bit for bit; `auto` (the default) keeps the tower resident unless it leaves the
+requests too little device memory, and then loads it so. `cpu` is refused. Causal scoring accepts
+text.
 
 ```bash
 ninfer "$model" --vision --messages examples/cli/messages/image_natural.json
