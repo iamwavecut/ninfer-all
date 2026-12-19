@@ -129,7 +129,8 @@ struct SpeculativeOptions {
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with its MTP block,
     // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
-    // newer and with disk experts on those with at least kAutomaticNanoDiskDraftMemory bytes,
+    // newer (also at max_concurrency up to kAutomaticNanoHostDraftConcurrency) and with disk
+    // experts on those with at least kAutomaticNanoDiskDraftMemory bytes,
     // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
     // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
     // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
@@ -150,6 +151,7 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticNanoDraftMinP             = 0.5F;
     static constexpr float kAutomaticNanoTuringDraftMinP       = 0.8F;
     static constexpr std::size_t kAutomaticNanoDiskDraftMemory = std::size_t{30} << 30;
+    static constexpr std::uint32_t kAutomaticNanoHostDraftConcurrency = 2;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
     static constexpr std::uint32_t kAutomaticDenseDFlash2Tokens = 5;
     // The copy proposals' width beside a Qwen3.5-core drafter (ngram_draft_tokens).

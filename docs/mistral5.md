@@ -115,9 +115,13 @@ repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens of c
 arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0 tok/s with it and
 234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1, 240.2 and 217.7
 against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and 220.0 against
-209.4, 199.4, 238.2 and 221.0 with disk experts. Disk experts on cards with less memory, RAM experts
-on Pascal and several requests run without drafts: a verification needs more experts than a step,
-and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
+209.4, 199.4, 238.2 and 221.0 with disk experts. With RAM experts two requests at once draft too:
+on an RTX 3090, two clients each sending those four prompts for 512 tokens decoded 120.2 tok/s
+together against 109.7 without drafts, and 117.7 against 108.7 at the release's sampling; four
+clients decoded 125.5 against 137.2 and eight 182.2 against 188.9, so more requests run without
+drafts, as several requests do with device or disk experts. Disk experts on cards with less
+memory and RAM experts on Pascal run without drafts: a verification needs more experts than a
+step, and a smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and
 256 new tokens, two drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of
 49.4 on a Tesla V100 32 GB, both with about 60% of the experts in their caches, but 42.1 instead of
 44.3 on an RTX 3090, whose 24 GB held 43%. The block pairs a token embedding with the preceding

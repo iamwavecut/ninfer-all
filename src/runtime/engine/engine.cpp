@@ -406,8 +406,16 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // tok/s with it against 234.4, 222.1, 271.6 and 253.3 without it with device experts, and
         // 206.5, 209.1, 240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with host experts, and
         // 209.3, 212.2, 243.6 and 220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. Four
-        // lookup drafts instead of seven lost 0.8% with device experts.
-        if (options.max_concurrency == 1 &&
+        // lookup drafts instead of seven lost 0.8% with device experts. With host experts it also
+        // drafts while it serves two requests at once: on an RTX 3090, two clients each sending
+        // the four prompts for 512 tokens decoded 120.2 tok/s together against 109.7 without
+        // drafts (120.0 without the lookup) and 117.7 against 108.7 at the release's sampling;
+        // four decoded 125.5 against 137.2 and eight 182.2 against 188.9.
+        const bool drafted_concurrency =
+            options.max_concurrency == 1 ||
+            (options.expert_residency == ExpertResidency::Host &&
+             options.max_concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency);
+        if (drafted_concurrency &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
             if (options.expert_residency != ExpertResidency::Device) {
