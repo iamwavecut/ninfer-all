@@ -15,7 +15,7 @@ measurements are Qwen3.8-27B (`groupwise-int`) on one RTX 3090, perplexity from
 | `--mtp-experts-q4` | Qwen3.6-35B-A3B: the MTP layer's routed experts in the text layers' formats | none scored (drafts are verified); acceptance 61.2% → 60.6% | about −350 MiB, two rungs of context |
 | `--gdn-state-fp16` | GDN recurrent state stored as FP16 between steps, computed in FP32 | no perplexity change; per-step state drift at most 0.34% | halves every StateImage (27B: 147 → 74.5 MiB); +2% aggregate decode at eight lanes |
 | `--prefill-cublas` | wide prefill GEMMs as int8 weights with one scale per row through cuBLAS | +0.156% (+0.072% with `--no-prefill-cublas-projections`) | prefill 43-83% faster; workspace 155.6 → 661.2 MiB at chunk 4096 |
-| `--fast-prefill` | Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, none at 4,096; workspace +0.19 GiB |
+| `--fast-prefill` | Qwen3.5 core: `--prefill-cublas`. Mistral 5 Nano: a prompt's text-layer products with Q8_0 weights and Q8_1 inputs on the integer kernels | Nano, RTX 5090, RAM experts: 4.361188 → 4.359620 (−0.036%, noise) | 64,000-token prompt 9% faster on an RTX 3090, 6% on an RTX 5090, none at 4,096; workspace +0.19 GiB |
 | `--mlp-a8-decode` | MLP gate/up at 16-32 verify columns with int8 activations | oracle bound 0.008-0.037 relative L2; perplexity cannot see it | +1.3% aggregate decode at eight lanes |
 | `--no-prefill-a8` | returns full prefill tiles to their A16 routes | the integer routes cost +0.004% | the integer routes prefill 49-67% faster |
 
@@ -94,16 +94,24 @@ kernel's measurements and rejected variants are in the header of
 
 ## Fast prefill
 
-`--fast-prefill` turns on the lossy prompt routes a family offers beyond its defaults. In Mistral 5
-Nano, and in Flash, which runs the same code, a prompt call's products of the text layers' matrices
-with BF16 outputs round each matrix to ggml Q8_0 blocks (32 int8 values and an FP16 scale) when the
-layer first needs it, and each input row to Q8_1, and run on the integer MMQ kernels that the GGUF
-families' prompts use. A long prompt that runs layer by layer rounds a layer's matrices once for the
-whole span. The router's FP32 products, the latent expand projection (768 inputs, not whole groups
-of 512), the head, the MTP block, the vision tower and every decode or verification call keep their
-routes, as does the Tesla V100, which has no integer tensor cores and keeps its FP16 ones (not
-measured). The rounded matrices of one layer, the Q8_1 inputs and an FP32 plane of 64 MiB take 0.19
-GiB more workspace (4.57 → 4.76 GiB), which an elastic expert cache gives up.
+`--fast-prefill` turns on the lossy prompt routes a family offers beyond its defaults. A
+Qwen3.5-core model takes `--prefill-cublas` with its projections, at that option's cost (above):
+Qwen3.8-27B on an RTX 3090 with the default chunks prefilled 4,235 tokens at 2,290 tok/s instead of
+1,640 and 68,622 at 1,520 instead of 1,220, with 368.2 MiB of workspace instead of 150.8. The GGUF
+families (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and the Flash-Next family's GGUF conversions)
+already round a prompt's inputs to Q8_1; they and Dexter keep their routes. So do the Flash-Next
+family's NVFP4 experts, whose int8 route (`--nvfp4-w4a8-int`) changes decode too.
+
+In Mistral 5 Nano, and in Flash, which runs the same code, a prompt call's products of the text
+layers' matrices with BF16 outputs round each matrix to ggml Q8_0 blocks (32 int8 values and an FP16
+scale) when the layer first needs it, and each input row to Q8_1, and run on the integer MMQ kernels
+that the GGUF families' prompts use. A long prompt that runs layer by layer rounds a layer's
+matrices once for the whole span. The router's FP32 products, the latent expand projection (768
+inputs, not whole groups of 512), the head, the MTP block, the vision tower and every decode or
+verification call keep their routes, as does the Tesla V100, which has no integer tensor cores and
+keeps its FP16 ones (not measured). The rounded matrices of one layer, the Q8_1 inputs and an FP32
+plane of 64 MiB take 0.19 GiB more workspace (4.57 → 4.76 GiB), which an elastic expert cache gives
+up.
 
 One `ninfer` request with 16 new tokens, RAM experts, a 65,536-token context and the card's default
 power limit, the first token from the CLI's prompt rate:

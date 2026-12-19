@@ -853,9 +853,10 @@ struct EngineOptions {
     // weight-sized, so it wants a large prefill_chunk to amortise; the two belong together.
     bool prefill_cublas                    = false;
     // Lossy prompt routes a family offers past its defaults, off by default (--fast-prefill).
-    // Mistral 5: a prompt's dense products of its text layers (not the router's) run on the MMQ
-    // integer kernels, the weights rounded to Q8_0 and the inputs to Q8_1, on every card but
-    // Volta; decode is unchanged. docs/maintainer/quality-trade-experiments.md has the cost.
+    // Qwen3.5 core: prefill_cublas. Mistral 5: a prompt's dense products of its text layers (not
+    // the router's) run on the MMQ integer kernels, the weights rounded to Q8_0 and the inputs to
+    // Q8_1, on every card but Volta. Decode and the other families are unchanged.
+    // docs/maintainer/quality-trade-experiments.md has the costs.
     bool fast_prefill                      = false;
     // Extends prefill_cublas to the attention and GDN input projections, which hold about a fifth
     // of the linear parameters. Worth +13% prefill for +0.071% perplexity on top of what the route
