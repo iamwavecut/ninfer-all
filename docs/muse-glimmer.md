@@ -146,6 +146,13 @@ little on the RTX 3090, whose verification of more rows costs more: 8 a round de
 177.0 tok/s. A reasoning prompt drafts deeper: 15 drafts a round on the RTX 4090 accept 426 tokens
 in 54 rounds and decode at 330.3 tok/s, against 243.5 before.
 
+With `--gumbel-sampling` a sampled request's drafts are the drafter's own draws under the target's
+keyed noise, among the candidates the request's top-k, top-p and min-p keep
+([coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)).
+On an RTX 5090, 512 tokens after the 4,097-token document with 4 drafts a round (seed 7) decode at
+228.7 tok/s at temperature 0.7 (320 drafts accepted in 158 rounds) against 222.3 (315 in 163)
+with greedy drafts, and at 241.9 (329 in 150) against 238.7 (327 in 152) at temperature 1.0.
+
 A drafted round verifies its rows with other kernels than a one-token step, and their sums run in
 another order, so a greedy reply with drafts can part from one without where two tokens' logits
 round to the same value. On the RTX 3090 the Uncensored artifact's summary of that document reads

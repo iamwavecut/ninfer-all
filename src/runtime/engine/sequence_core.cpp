@@ -24,6 +24,7 @@
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
@@ -2364,7 +2365,23 @@ struct SequenceCore<Instance>::Impl {
         }
         std::vector<std::int32_t> drafted(rows.size() * steps);
         std::vector<float> confidence(rows.size() * steps);
-        if constexpr (requires { instance.executor->draft(sequences, anchors, steps, drafted, confidence); }) {
+        if constexpr (requires(std::span<const ops::SamplingConfig> s) {
+                          instance.executor->draft(sequences, anchors, steps, drafted, confidence, s);
+                      }) {
+            // A Gumbel row (--gumbel-sampling above temperature 0) proposes the drafter's own
+            // draws under the target's noise (runtime/contract/draft_sampling.h); without one
+            // every row drafts greedily.
+            std::vector<ops::SamplingConfig> samplers;
+            for (const auto& request : rows) {
+                samplers.push_back(runtime::draft_sampling(*sample_row(*request).params));
+            }
+            if (std::none_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
+                    return c.draw == ops::kSampleDrawGumbel;
+                })) {
+                samplers.clear();
+            }
+            instance.executor->draft(sequences, anchors, steps, drafted, confidence, samplers);
+        } else if constexpr (requires { instance.executor->draft(sequences, anchors, steps, drafted, confidence); }) {
             instance.executor->draft(sequences, anchors, steps, drafted, confidence);
         } else {
             throw std::logic_error("The executor has no external drafter");

@@ -28,6 +28,7 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -181,9 +182,12 @@ public:
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
-    // The drafter's greedy drafts of the k positions after each sequence's anchor.
+    // The drafter's greedy drafts of the k positions after each sequence's anchor; with
+    // `samplers` (one a sequence, runtime/contract/draft_sampling.h) a Gumbel row's DFlash2 drafts
+    // are the drafter's own draws under the noise of the target's decode keys there.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
