@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -170,6 +171,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                       host_embedding, device, &options.startup_observer, split, counts);
     device.synchronize();
     materialize.complete();
+    // --lora: the adapters' directions for the executor, and what the frontend resolves a
+    // request's `lora` scales and cache identity from.
+    std::optional<models::mistral5::LoadedLora> lora;
+    std::shared_ptr<const models::qwen3_5::Steering> steering;
+    if (!options.lora_adapters.empty()) {
+        lora.emplace(models::mistral5::load_lora(options.lora_adapters, *model));
+        steering = std::make_shared<const models::qwen3_5::Steering>(lora->steering);
+    }
     const auto free_bytes = [] {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -192,7 +201,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                  .media_cache_bytes        = options.media_cache_bytes,
                                  .media_live_bytes         = options.media_live_bytes,
                                  .media_preprocess_threads = options.media_preprocess_threads,
-                                 .vision_max_merged_tokens = cells}),
+                                 .vision_max_merged_tokens = cells,
+                                 .steering                 = steering}),
         .executor           = nullptr,
         .capacity           = options.max_context,
         .free_after_weights = free_bytes(),
@@ -225,6 +235,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_route_bias  = hybrid.route_bias;
     run.expert_route_bias_prompts = hybrid.route_bias_prompts;
     run.fast_prefill              = options.fast_prefill;
+    if (lora) {
+        run.lora = std::make_shared<const models::mistral5::Lora>(std::move(lora->edits));
+        instance->default_lora =
+            models::qwen3_5::resolve_lora_scales(lora->steering, std::nullopt);
+        instance->default_lora_key =
+            models::qwen3_5::lora_identity(lora->steering, instance->default_lora);
+    }
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
         run.profile = models::expert_profile(hybrid.routing_profile, reader.artifact_id(),
@@ -302,6 +319,24 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            "streamed through a %.0f MiB window",
                            double(memory.vision_pinned_bytes) / 1048576,
                            double(memory.vision_window_bytes) / 1048576);
+    }
+    if (const auto& lora = instance->executor->options().lora) {
+        for (std::uint32_t id = 0; id < lora->adapters; ++id) {
+            std::size_t directions = 0, sites = 0;
+            for (const auto& layer : lora->sites) {
+                for (const models::mistral5::LoraSite& site : layer) {
+                    const auto count = std::size_t(std::count(
+                        lora->owners.begin() + site.first,
+                        lora->owners.begin() + site.first + site.count, std::int32_t(id)));
+                    directions += count;
+                    sites += count != 0 ? 1 : 0;
+                }
+            }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5: LoRA adapter %u removes %zu directions at %zu sites, "
+                               "scale %g unless a request chooses",
+                               id, directions, sites, double(instance->default_lora[id]));
+        }
     }
     if (const auto ranges = instance->executor->expert_ranges(); !ranges.empty()) {
         std::string list;

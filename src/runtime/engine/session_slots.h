@@ -225,23 +225,29 @@ SessionSlotRecord save_slot_record(Impl& impl, std::uint32_t slot, std::string_v
     impl.retire(slot);
     const std::vector<ContextMediaMark> media = session_slots::media_of(held);
     impl.store.trim(impl.lineages[slot], executor.take_image_floor(slot));
+    // What the slot's state was computed with beside its tokens (its LoRA scales), where the
+    // family keeps it.
+    ContextImageIdentity identity{};
+    if constexpr (requires { impl.state_identity(slot, nullptr); }) {
+        identity = impl.state_identity(slot, nullptr);
+    }
     (void)impl.store.put(
         held.fed, media, PrefixReusePath::PrivateEndpoint, executor.position(slot),
         impl.lineages[slot],
         [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
             return executor.save_image(slot, nullptr, pages, page_bytes, first);
         },
-        ImageAdmission::Required);
+        ImageAdmission::Required, identity);
     SessionSlotRecord out;
     const auto& anchor = held.anchor;
     if (!anchor.empty() && anchor.size() < held.fed.size() &&
         std::equal(anchor.begin(), anchor.end(), held.fed.begin())) {
         const std::vector<ContextMediaMark> anchor_media = session_slots::anchor_media_of(held);
-        if (impl.store.index(anchor, anchor_media)) {
-            out.bytes = impl.store.record(anchor, anchor_media);
+        if (impl.store.index(anchor, anchor_media, identity)) {
+            out.bytes = impl.store.record(anchor, anchor_media, identity);
         }
     }
-    out.bytes.append(impl.store.record(held.fed, media));
+    out.bytes.append(impl.store.record(held.fed, media, identity));
     out.tokens         = static_cast<std::uint32_t>(held.fed.size());
     out.session_digest = session_digest(held.fed);
     return out;
@@ -263,7 +269,15 @@ std::pair<std::uint32_t, std::string> restore_slot_record(Impl& impl, std::uint3
         const std::size_t at = impl.store.adopt(record);
         tokens               = impl.store.images()[at].tokens;
         media                = impl.store.images()[at].media;
-        if (!impl.resume_stored(slot, tokens, media)) {
+        const ContextImageIdentity identity =
+            impl.store.identity_of(impl.store.images()[at].header);
+        bool resumed = false;
+        if constexpr (requires { impl.resume_stored(slot, tokens, media, identity); }) {
+            resumed = impl.resume_stored(slot, tokens, media, identity);
+        } else {
+            resumed = impl.resume_stored(slot, tokens, media);
+        }
+        if (!resumed) {
             throw std::invalid_argument("the context cache could not load the session");
         }
     } catch (...) {

@@ -107,6 +107,19 @@ bool request_error(const std::exception_ptr& error) {
 
 } // namespace
 
+// The fields of an image's record past its position: the instance's own (Instance::ImageHeader),
+// or none.
+template <class Instance>
+struct ImageCodecOf {
+    using type = PositionOnlyImageHeader;
+};
+
+template <class Instance>
+    requires requires { typename Instance::ImageHeader; }
+struct ImageCodecOf<Instance> {
+    using type = typename Instance::ImageHeader;
+};
+
 template<class Instance>
 struct SequenceCore<Instance>::Request {
     std::uint64_t id = 0;
@@ -142,6 +155,10 @@ struct SequenceCore<Instance>::Request {
     bool reusable           = true;
     // The prompt's image spans, ascending.
     std::vector<MediaMark> media;
+    // The scale of each LoRA adapter (PreparedPromptData::lora_scales) and their cache identity,
+    // zero when every scale is zero: the request resumes only from states computed with it.
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    std::array<std::uint64_t, 2> lora_key{};
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
@@ -302,7 +319,8 @@ struct SequenceCore<Instance>::Impl {
     // when no free sequence serves more of it. The host pages are pinned at startup: pinning and
     // unpinning each image would stall every sequence, and the executor's stream orders a page's
     // reuse after the copies before it.
-    using Store = ContextImageStore<typename Instance::Image>;
+    using Store =
+        ContextImageStore<typename Instance::Image, typename ImageCodecOf<Instance>::type>;
     Store store;
     // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
     std::vector<typename Store::Lineage> lineages;
@@ -864,10 +882,20 @@ struct SequenceCore<Instance>::Impl {
         std::erase_if(slot.media, [n](const MediaMark& mark) { return mark.begin >= n; });
     }
 
+    // Whether sequence `s`, or an image, holds a state computed with the LoRA scales `prompt` runs
+    // (Request::lora_key, state_identity).
+    [[nodiscard]] bool same_lora(std::uint32_t s, const Request& prompt) const {
+        return state_identity(s, nullptr) == prompt.lora_key;
+    }
+
+    [[nodiscard]] static bool same_lora(const typename Store::Image& image, const Request& prompt) {
+        return Store::identity_of(image.header) == prompt.lora_key;
+    }
+
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
         return store.best([&](const typename Store::Image& image) {
-            return prefix_reuse(image.tokens, image.media, prompt);
+            return same_lora(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
         });
     }
 
@@ -885,11 +913,13 @@ struct SequenceCore<Instance>::Impl {
     // Where the prompt departs furthest into what any sequence or stored image read (departure).
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
-        for (const Slot& held : slots) {
-            if (held.request && !held.request->reusable) { continue; }
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            const Slot& held = slots[s];
+            if ((held.request && !held.request->reusable) || !same_lora(s, r)) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
+            if (!same_lora(image, r)) { continue; }
             most = std::max(most, departure(image.tokens, image.media, r));
         }
         return most;
@@ -962,6 +992,17 @@ struct SequenceCore<Instance>::Impl {
 
     // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
     // the store, unless the store already holds that prefix or it is too short to be worth it.
+    // The store's identity of sequence `s`'s state, or of `at`: the cache identity of the LoRA
+    // scales it was computed with (Request::lora_key).
+    [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s,
+                                                      const typename Instance::Snapshot* at) const {
+        if constexpr (requires { instance.executor->lora_key(s); }) {
+            return at != nullptr ? at->lora : instance.executor->lora_key(s);
+        } else {
+            return {};
+        }
+    }
+
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
                      PrefixReusePath path) {
@@ -980,7 +1021,8 @@ struct SequenceCore<Instance>::Impl {
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
-            });
+            },
+            ImageAdmission::BestEffort, state_identity(s, at));
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -1002,15 +1044,16 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
-    // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
-    // longer holds it.
+    // Loads the stored image of `tokens` and `media` computed as `identity` (state_identity) into
+    // sequence `s`; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
+                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
+            identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -1022,10 +1065,11 @@ struct SequenceCore<Instance>::Impl {
     // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                       const std::vector<MediaMark>& media) {
+                       const std::vector<MediaMark>& media,
+                       const ContextImageIdentity& identity = {}) {
         auto& executor = *instance.executor;
         hold_context(s, static_cast<std::uint32_t>(tokens.size()));
-        if (!restore_stored(s, tokens, media)) { return false; }
+        if (!restore_stored(s, tokens, media, identity)) { return false; }
         if (executor.paged_kv()) {
             executor.trim_pages(s, static_cast<std::uint32_t>(tokens.size()));
         }
@@ -1122,7 +1166,10 @@ struct SequenceCore<Instance>::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes || !prompt.reusable) { return 0; }
+        if (!reuse_prefixes || !prompt.reusable ||
+            !same_lora(std::uint32_t(&slot - slots.data()), prompt)) {
+            return 0;
+        }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1192,15 +1239,19 @@ struct SequenceCore<Instance>::Impl {
         std::uint32_t reused = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
-            const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
-            const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
+            // The sequence's state serves only a request that runs the scales it ran.
+            const bool same              = same_lora(s, r);
+            const std::uint32_t live     = same ? prefix_reuse(slot.fed, slot.media, r) : 0;
+            const std::uint32_t anchored =
+                same ? prefix_reuse(slot.anchor, slot.anchor_media, r) : 0;
             const auto [image, from_store] = find_stored(r);
             // A prompt that departs from what the sequence read after its last prompt (a reply the
             // template renders otherwise, a regenerated one) resumes where it departs, the
             // sequence taken back there, when its rings still hold that position's window: the
             // closure of the last prompt, which the anchor at the default boundary would compute
             // again, and the reply's tokens the prompt keeps.
-            const std::uint32_t departs = live == 0 ? departure(slot.fed, slot.media, r) : 0;
+            const std::uint32_t departs =
+                live == 0 && same ? departure(slot.fed, slot.media, r) : 0;
             if (departs > std::max(anchored, from_store) &&
                 executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
                 shorten(slot, departs);
@@ -1212,7 +1263,7 @@ struct SequenceCore<Instance>::Impl {
                 const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
-                if (restore_stored(s, tokens, media)) {
+                if (restore_stored(s, tokens, media, r.lora_key)) {
                     forget(slot);
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
@@ -1242,6 +1293,9 @@ struct SequenceCore<Instance>::Impl {
         // retire() and restore_stored() have read the former prefix: what the grant does not
         // cover goes back.
         if (executor.paged_kv()) { executor.trim_pages(s, context_grant(r)); }
+        if constexpr (requires { executor.set_lora(s, r.lora_scales, r.lora_key); }) {
+            executor.set_lora(s, r.lora_scales, r.lora_key);
+        }
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
@@ -1652,7 +1706,7 @@ struct SequenceCore<Instance>::Impl {
                 auto tokens     = store.images()[image].tokens;
                 auto media      = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media)) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
@@ -1783,7 +1837,7 @@ struct SequenceCore<Instance>::Impl {
             if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.reusable && q.prefilled < frontier &&
+                return q.reusable && q.prefilled < frontier && q.lora_key == r.lora_key &&
                        std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
@@ -2995,6 +3049,10 @@ struct SequenceCore<Instance>::Impl {
         executor.reset(0);
         forget(slots[0]);
         hold_context(0, static_cast<std::uint32_t>(tokens.size()));
+        // A score runs each LoRA adapter at its default scale, as a request that names none.
+        if constexpr (requires { instance.default_lora_key; }) {
+            executor.set_lora(0, instance.default_lora, instance.default_lora_key);
+        }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3205,6 +3263,11 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         if constexpr (!requires { impl_->instance.executor->set_media(0, data); }) {
             if (data.has_media()) { throw std::invalid_argument("This model reads text prompts only"); }
         }
+        if constexpr (!requires { impl_->instance.executor->lora_key(0); }) {
+            if (data.lora_key != std::array<std::uint64_t, 2>{}) {
+                throw std::invalid_argument("This model runs no LoRA adapters");
+            }
+        }
         const auto prompt_n  = static_cast<std::uint32_t>(request->prompt_tokens.size());
         // A token-only match cannot tell the pixels behind two image grids apart: a prefix with
         // images matches where the same images (MediaMark::key) fill the same spans.
@@ -3225,6 +3288,8 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
                               !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
+        request->lora_scales = data.lora_scales;
+        request->lora_key    = data.lora_key;
         request->anchor_at  = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==
