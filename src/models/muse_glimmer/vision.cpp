@@ -7,6 +7,7 @@
 #include "models/muse_glimmer/vision_kernels.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/softmax_attention.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,8 +20,10 @@ namespace {
 namespace vk = vision_kernels;
 
 constexpr std::size_t kAlign = 256;
-// The attention's scores and probabilities of a slice of query rows, every head at once.
-constexpr std::size_t kAttentionBytes = std::size_t(128) << 20;
+// The tower's attention: 16 heads of 96 in the dense flash Op, scale 1/sqrt(96).
+constexpr int kHeads       = 16;
+constexpr int kHeadDim     = 96;
+constexpr float kAttnScale = 0.10206207261596575410f;
 // Rows per product call of a block's projections and MLP: the FP32 products of a chunk stay small
 // while each call still fills the device.
 constexpr int kChunkRows = 4096;
@@ -33,13 +36,6 @@ const float* fp32(const Model& model, WeightId id, std::int32_t count) {
         throw std::invalid_argument(model.weight(id).name + " must be stored as fp32");
     }
     return static_cast<const float*>(tensor.data);
-}
-
-void check_blas(cublasStatus_t status, const char* what) {
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error(std::string("muse_glimmer vision: ") + what + " failed (" +
-                                 std::to_string(int(status)) + ")");
-    }
 }
 
 // A contiguous BF16 matrix [n][k] on the device as ops::linear takes it.
@@ -56,9 +52,12 @@ Weight bf16_weight(const void* data, int n, int k) {
     return w;
 }
 
-// Query rows per attention slice over `keys` keys.
-int attention_rows(std::size_t keys, std::size_t heads) {
-    return int(std::clamp<std::size_t>(kAttentionBytes / (heads * keys * 6), 1, keys));
+// Q, K or V (part 0, 1 or 2) of n rows of rotated values [rows][3 hidden], read in place.
+Tensor qkv_part(const __nv_bfloat16* rotated, int part, int n, int h) {
+    Tensor t(const_cast<__nv_bfloat16*>(rotated) + std::size_t(part) * h, DType::BF16,
+             {kHeadDim, kHeads, n});
+    t.nb[2] = std::int64_t(3) * h * std::int64_t(sizeof(__nv_bfloat16));
+    return t;
 }
 
 // The rows of a grid_h x grid_w group in window order: the windows of window_h x window_w patches
@@ -66,7 +65,7 @@ int attention_rows(std::size_t keys, std::size_t heads) {
 // raster order; `bounds` the first row of each window and, last, the row count.
 struct WindowLayout {
     std::vector<std::int32_t> order;
-    std::vector<int> bounds;
+    std::vector<std::int32_t> bounds;
 };
 
 WindowLayout window_layout(int grid_h, int grid_w, int window_h, int window_w) {
@@ -96,10 +95,12 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
     if (max_patches == 0) { throw std::invalid_argument("muse_glimmer vision: no patch capacity"); }
     config_                = *model.vision_config();
     const VisionWeights& w = *model.vision();
-    if (config_.merge_size != 2 || config_.head_dim() % 4 != 0 ||
-        config_.out_hidden_size != 4 * config_.hidden_size) {
-        throw std::invalid_argument("muse_glimmer vision: the tower merges 2 x 2 cells of heads "
-                                    "of a multiple of 4 values");
+    if (config_.merge_size != 2 || config_.out_hidden_size != 4 * config_.hidden_size) {
+        throw std::invalid_argument("muse_glimmer vision: the tower merges 2 x 2 cells");
+    }
+    if (config_.num_attention_heads != std::uint32_t(kHeads) ||
+        config_.head_dim() != std::uint32_t(kHeadDim)) {
+        throw std::invalid_argument("muse_glimmer vision: the tower runs 16 heads of 96");
     }
     const int h = int(config_.hidden_size), inner = int(config_.intermediate_size);
     const int patch = int(3 * config_.patch_temporal * config_.patch_size * config_.patch_size);
@@ -184,7 +185,6 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
         layers_.push_back(layer);
     }
     text_eps_ = model.config().rms_norm_eps;
-    check_blas(cublasCreate(&blas_), "cublasCreate");
     // The axial RoPE frequencies: theta^(-2i / (D/2)), i < D/4, as the release computes them.
     const int quarter = int(config_.head_dim() / 4);
     std::vector<float> freq(static_cast<std::size_t>(quarter));
@@ -197,13 +197,8 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
     inv_freq_.copy_from_host(freq.data(), freq.size() * sizeof(float));
 }
 
-VisionTower::~VisionTower() {
-    if (blas_ != nullptr) { cublasDestroy(blas_); }
-}
-
 std::size_t VisionTower::workspace_bytes() const {
     const std::size_t n = max_patches_, h = config_.hidden_size, inner = config_.intermediate_size;
-    const std::size_t heads = config_.num_attention_heads;
     const std::size_t chunk = std::min<std::size_t>(n, kChunkRows);
     const std::size_t cells = n / 4;
     const std::size_t big   = config_.projector_hidden_size, text = config_.text_hidden_size;
@@ -217,16 +212,19 @@ std::size_t VisionTower::workspace_bytes() const {
             QType::BF16, std::int32_t(rows), std::int32_t(columns), ops::LinearPolicy::A16Only, 1,
             std::int32_t(std::max<std::size_t>(tokens, 1))));
     };
-    const std::size_t persistent = round_up(n * 4) + round_up(n * h * 4) + round_up(n * h * 2);
-    const std::size_t embed      = round_up(n * h * 4) + linear(patch_embedding_, n);
-    const std::size_t slice      = std::size_t(attention_rows(n, heads));
-    const std::size_t scores     = round_up(heads * slice * n * 4) + round_up(heads * slice * n * 2);
+    // The window order, the windows' first rows, the residual and a block's input.
+    const std::size_t persistent =
+        round_up(n * 4) + round_up((n + 1) * 4) + round_up(n * h * 4) + round_up(n * h * 2);
+    const std::size_t embed = round_up(n * h * 4) + linear(patch_embedding_, n);
+    // The flash Op's tile descriptors for up to one window a row (a bound past any grid).
+    const std::size_t windows = round_up(ops::packed_softmax_attention_workspace_capacity_bytes(
+        {kHeadDim, kHeads, kHeads}, std::int32_t(n), std::int32_t(n), 1, std::int32_t(n)));
     const std::size_t attention =
         round_up(3 * h * h * 2) + round_up(n * 3 * h * 2) +
         std::max(round_up(chunk * 3 * h * 4) + bf16_linear(3 * h, h, chunk),
                  round_up(n * h * 2) +
-                     std::max(scores, round_up(h * h * 2) + round_up(chunk * h * 4) +
-                                          bf16_linear(h, h, chunk)));
+                     std::max(windows, round_up(h * h * 2) + round_up(chunk * h * 4) +
+                                           bf16_linear(h, h, chunk)));
     std::size_t fc1 = 0;
     for (const Layer& layer : layers_) { fc1 = std::max(fc1, linear(layer.fc1, chunk)); }
     const std::size_t mlp = round_up(h * inner * 2) + round_up(chunk * inner * 4) +
@@ -250,42 +248,20 @@ void VisionTower::decode(const Mxfp8& w, __nv_bfloat16* out, cudaStream_t stream
     vk::decode_mxfp8(w.codes, w.code_row, w.scales, w.scale_row, w.n, w.k, out, stream);
 }
 
-void VisionTower::attend(const __nv_bfloat16* qkv, int begin, int end, __nv_bfloat16* out,
-                         WorkspaceArena& workspace, cudaStream_t stream) const {
-    const int h = int(config_.hidden_size), heads = int(config_.num_attention_heads);
-    const int d = int(config_.head_dim());
-    const int keys = end - begin;
-    if (keys <= 0) { return; }
-    const int slice   = attention_rows(std::size_t(keys), std::size_t(heads));
-    const float scale = 1.0f / std::sqrt(float(d));
-    const float one = 1.0f, zero = 0.0f;
-    auto scope    = workspace.scope();
-    auto* scores  = static_cast<float*>(
-        workspace.alloc_bytes(std::size_t(heads) * slice * keys * 4).data);
-    auto* p       = static_cast<__nv_bfloat16*>(
-        workspace.alloc_bytes(std::size_t(heads) * slice * keys * 2).data);
-    const __nv_bfloat16* q = qkv + std::int64_t(begin) * 3 * h;
-    const __nv_bfloat16* k = q + h;
-    const __nv_bfloat16* v = q + 2 * h;
-    check_blas(cublasSetStream(blas_, stream), "cublasSetStream");
-    for (int first = 0; first < keys; first += slice) {
-        const int m = std::min(slice, keys - first);
-        // scores[head][i][j] = scale q_i . k_j over the head's D values.
-        check_blas(cublasGemmStridedBatchedEx(
-                       blas_, CUBLAS_OP_T, CUBLAS_OP_N, keys, m, d, &scale, k, CUDA_R_16BF, 3 * h,
-                       d, q + std::int64_t(first) * 3 * h, CUDA_R_16BF, 3 * h, d, &zero, scores,
-                       CUDA_R_32F, keys, std::int64_t(m) * keys, heads, CUBLAS_COMPUTE_32F,
-                       CUBLAS_GEMM_DEFAULT),
-                   "cublasGemmStridedBatchedEx (scores)");
-        vk::softmax_rows(scores, heads * m, keys, p, stream);
-        // out[begin + first + i][head * D + c] = sum_j p[head][i][j] v_j[c].
-        check_blas(cublasGemmStridedBatchedEx(
-                       blas_, CUBLAS_OP_N, CUBLAS_OP_N, d, m, keys, &one, v, CUDA_R_16BF, 3 * h, d,
-                       p, CUDA_R_16BF, keys, std::int64_t(m) * keys, &zero,
-                       out + std::int64_t(begin + first) * h, CUDA_R_16BF, h, d, heads,
-                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                   "cublasGemmStridedBatchedEx (values)");
+void VisionTower::attend(const __nv_bfloat16* rotated, int n, const std::int32_t* bounds,
+                         int windows, __nv_bfloat16* out, WorkspaceArena& workspace,
+                         cudaStream_t stream) const {
+    const int h = int(config_.hidden_size);
+    const Tensor q = qkv_part(rotated, 0, n, h), k = qkv_part(rotated, 1, n, h),
+                 v = qkv_part(rotated, 2, n, h);
+    Tensor o(out, DType::BF16, {kHeadDim, kHeads, n});
+    const ops::AttentionHeadGeometry geometry{kHeadDim, kHeads, kHeads};
+    if (bounds == nullptr || windows == 1) {
+        ops::packed_softmax_attention(q, k, v, geometry, kAttnScale, n, o, stream);
+        return;
     }
+    const Tensor cu_seqlens(const_cast<std::int32_t*>(bounds), DType::I32, {windows + 1});
+    ops::packed_softmax_attention(q, k, v, geometry, kAttnScale, cu_seqlens, workspace, o, stream);
 }
 
 void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, int pool,
@@ -313,8 +289,14 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
         return static_cast<float*>(workspace.alloc_bytes(count * 4).data);
     };
     auto* order = static_cast<std::int32_t*>(workspace.alloc_bytes(std::size_t(n) * 4).data);
-    // A pageable source: the call returns once the bytes are staged.
+    const int windows = int(layout.bounds.size()) - 1;
+    auto* bounds      = static_cast<std::int32_t*>(
+        workspace.alloc_bytes(layout.bounds.size() * sizeof(std::int32_t)).data);
+    // Pageable sources: each call returns once its bytes are staged.
     CUDA_CHECK(cudaMemcpyAsync(order, layout.order.data(), std::size_t(n) * 4,
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(bounds, layout.bounds.data(),
+                               layout.bounds.size() * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
     float* residual  = f32(std::size_t(n) * h);
     __nv_bfloat16* x = bf16(std::size_t(n) * h);
@@ -351,14 +333,8 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_h, int grid_w, i
                 }
             }
             __nv_bfloat16* attended = bf16(std::size_t(n) * h);
-            if (layer.full) {
-                attend(rotated, 0, n, attended, workspace, stream);
-            } else {
-                for (std::size_t w = 0; w + 1 < layout.bounds.size(); ++w) {
-                    attend(rotated, layout.bounds[w], layout.bounds[w + 1], attended, workspace,
-                           stream);
-                }
-            }
+            attend(rotated, n, layer.full ? nullptr : bounds, windows, attended, workspace,
+                   stream);
             __nv_bfloat16* output_rows = bf16(std::size_t(h) * h);
             decode(layer.output, output_rows, stream);
             const ops::SingleProjectionWeight output_weight{bf16_weight(output_rows, h, h),

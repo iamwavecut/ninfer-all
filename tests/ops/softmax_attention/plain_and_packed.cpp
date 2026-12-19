@@ -22,13 +22,17 @@ using namespace ninfer::test;
 namespace {
 
 // The registered profiles: D=64 (the Inkling 2 and DeepSeek-V4.1 towers), D=72 (the Qwen3.5 and
-// Gemma 4 towers) and D=128 (Mistral 5's Pixtral tower), 16 heads, scale 1/sqrt(D).
+// Gemma 4 towers), D=96 (Muse Glimmer's tower) and D=128 (Mistral 5's Pixtral tower), 16 heads,
+// scale 1/sqrt(D).
 constexpr int kHeads = 16;
 
 ops::AttentionHeadGeometry geometry_of(int dim) { return {dim, kHeads, kHeads}; }
 
 float scale_of(int dim) {
-    return dim == 64 ? 0.125F : dim == 72 ? 0.11785113019775792073F : 0.08838834764831844055F;
+    return dim == 64   ? 0.125F
+           : dim == 72 ? 0.11785113019775792073F
+           : dim == 96 ? 0.10206207261596575410F
+                       : 0.08838834764831844055F;
 }
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
@@ -258,7 +262,7 @@ int run_softmax_attention_plain_and_packed_tests() {
     }
 
     int failures = 0;
-    for (const int dim : {64, 72, 128}) {
+    for (const int dim : {64, 72, 96, 128}) {
         const ops::AttentionHeadGeometry geometry = geometry_of(dim);
         if (ops::packed_softmax_attention_workspace_capacity_bytes(geometry, 4, 194, 1, 1) != 0 ||
             ops::packed_softmax_attention_workspace_capacity_bytes(geometry, 4, 194, 1, 3) !=
@@ -292,19 +296,26 @@ int run_softmax_attention_plain_and_packed_tests() {
         run_case(128, {0, 1100}, 1610u, StorageProfile::Contiguous, PublicEntry::UniformSegments);
     failures +=
         run_case(64, {0, 1025}, 4097u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
+    // Muse Glimmer's tower: a 54 x 36 grid of patches in window order, its 32 x 32 window, the
+    // 22 x 32, 32 x 4 and 22 x 4 remainders as segments, then the whole grid in one; Q, K and V
+    // interleaved.
+    failures += run_case(96, {0, 1024, 1728, 1856, 1944}, 1944u, StorageProfile::InterleavedQkv,
+                         PublicEntry::CuSeqlensArena);
+    failures += run_case(96, {0, 1944}, 4099u, StorageProfile::InterleavedQkv, PublicEntry::Plain);
     for (const auto [dim, scale] : {std::pair{64, 0.11785113019775792073F},
                                     std::pair{72, 0.08838834764831844055F},
                                     std::pair{128, 0.11785113019775792073F},
-                                    std::pair{96, 0.10206207261596575F}}) {
+                                    std::pair{96, 0.08838834764831844055F},
+                                    std::pair{80, 0.11180339887498948482F}}) {
         try {
             (void)ops::packed_softmax_attention_workspace_capacity_bytes(
                 geometry_of(dim), 4, 4, 1, 1);
-            if (dim == 96) {
-                std::cerr << "packed_softmax_attention accepted head dimension 96\n";
+            if (dim == 80) {
+                std::cerr << "packed_softmax_attention accepted head dimension 80\n";
                 ++failures;
             }
         } catch (const std::invalid_argument&) {
-            if (dim != 96) {
+            if (dim != 80) {
                 std::cerr << "packed_softmax_attention refused head dimension " << dim << '\n';
                 ++failures;
             }

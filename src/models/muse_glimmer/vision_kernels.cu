@@ -2,7 +2,6 @@
 
 #include <cuda_bf16.h>
 
-#include <cfloat>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -229,60 +228,6 @@ __global__ void qkv_rope_kernel(const float* __restrict__ qkv, const float* __re
     out[base + j1] = __float2bfloat16_rn(x1 * c + x0 * s);
 }
 
-__global__ void softmax_rows_kernel(const float* __restrict__ s, int keys,
-                                    __nv_bfloat16* __restrict__ p) {
-    const float* row = s + std::int64_t(blockIdx.x) * keys;
-    float m = -FLT_MAX, l = 0.0f;
-    for (int j = threadIdx.x; j < keys; j += blockDim.x) {
-        const float v = row[j];
-        if (v > m) {
-            l = l * expf(m - v) + 1.0f;
-            m = v;
-        } else {
-            l += expf(v - m);
-        }
-    }
-    __shared__ float max_of[32], sum_of[32];
-    __shared__ float row_max, row_sum;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float om = __shfl_xor_sync(0xFFFFFFFFu, m, o);
-        const float ol = __shfl_xor_sync(0xFFFFFFFFu, l, o);
-        const float nm = fmaxf(m, om);
-        l              = l * expf(m - nm) + ol * expf(om - nm);
-        m              = nm;
-    }
-    if (lane == 0) {
-        max_of[warp] = m;
-        sum_of[warp] = l;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const int warps = int(blockDim.x >> 5);
-        m = lane < warps ? max_of[lane] : -FLT_MAX;
-        l = lane < warps ? sum_of[lane] : 0.0f;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float om = __shfl_xor_sync(0xFFFFFFFFu, m, o);
-            const float ol = __shfl_xor_sync(0xFFFFFFFFu, l, o);
-            const float nm = fmaxf(m, om);
-            l              = l * expf(m - nm) + ol * expf(om - nm);
-            m              = nm;
-        }
-        if (lane == 0) {
-            row_max = m;
-            row_sum = l;
-        }
-    }
-    __syncthreads();
-    const float mx = row_max, inv = 1.0f / row_sum;
-    __nv_bfloat16* out = p + std::int64_t(blockIdx.x) * keys;
-    for (int j = threadIdx.x; j < keys; j += blockDim.x) {
-        out[j] = __float2bfloat16_rn(expf(row[j] - mx) * inv);
-    }
-}
-
 __global__ void residual_kernel(float* __restrict__ h, const float* __restrict__ y,
                                 const float* __restrict__ bias, std::int64_t quads, int hidden) {
     const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -383,12 +328,6 @@ void qkv_rope(const float* qkv, const float* q_bias, const float* k_bias, const 
                                                             first, rows, grid_w, hidden, head_dim,
                                                             inv_freq, out);
     check_launch("qkv_rope");
-}
-
-void softmax_rows(const float* s, int rows, int keys, __nv_bfloat16* p, cudaStream_t stream) {
-    if (rows <= 0) { return; }
-    softmax_rows_kernel<<<unsigned(rows), 256, 0, stream>>>(s, keys, p);
-    check_launch("softmax_rows");
 }
 
 void residual(float* h, const float* y, const float* bias, int rows, int hidden,

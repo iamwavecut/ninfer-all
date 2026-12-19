@@ -14,15 +14,14 @@
 //
 // The attention and fc2 matrices are MXFP8: each decodes exactly to BF16 rows in the workspace,
 // which ops::linear multiplies; fc1 is NVFP4 and the patch projection, the adapter and the
-// projection BF16, which ops::linear multiplies as stored. Attention scores and values run
-// cuBLAS's strided-batched BF16 products over the heads, in slices of query rows.
+// projection BF16, which ops::linear multiplies as stored. The attention runs in the dense flash
+// Op (16 heads of 96, no score matrix), the windows as its segments.
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "models/muse_glimmer/model.h"
 #include "ninfer/ops/weight_input.h"
 
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -37,9 +36,6 @@ public:
     // `max_patches`: the most patches one temporal group may have, which sizes the workspace.
     // `nvfp4_a4`: fc1 may take NVFP4 activations where its recipe permits them.
     VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4);
-    ~VisionTower();
-    VisionTower(const VisionTower&)            = delete;
-    VisionTower& operator=(const VisionTower&) = delete;
 
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
     [[nodiscard]] std::uint32_t max_patches() const noexcept { return max_patches_; }
@@ -79,10 +75,11 @@ private:
                 float* out, WorkspaceArena& workspace, cudaStream_t stream) const;
     // `rows` rows of an MXFP8 matrix from row `first` decoded into BF16 rows at `out`.
     static void decode(const Mxfp8& w, __nv_bfloat16* out, cudaStream_t stream);
-    // The softmax attention of rows [begin, end) over themselves, every head: q, k and v BF16 in
-    // `qkv` [rows][3 hidden], the result BF16 into `out` [rows][hidden].
-    void attend(const __nv_bfloat16* qkv, int begin, int end, __nv_bfloat16* out,
-                WorkspaceArena& workspace, cudaStream_t stream) const;
+    // The softmax attention of n rows, every head: q, k and v BF16 in `rotated` [n][3 hidden], the
+    // result BF16 into `out` [n][hidden]. Each row attends the rows of its window (`bounds`, device
+    // I32 [windows + 1], the windows' first rows and n), or all n rows when `bounds` is null.
+    void attend(const __nv_bfloat16* rotated, int n, const std::int32_t* bounds, int windows,
+                __nv_bfloat16* out, WorkspaceArena& workspace, cudaStream_t stream) const;
 
     VisionConfig config_;
     std::uint32_t max_patches_ = 0;
@@ -93,7 +90,6 @@ private:
     std::vector<Layer> layers_;
     float text_eps_ = 1e-5f;
     DeviceBuffer inv_freq_; // [head_dim / 4]
-    cublasHandle_t blas_ = nullptr;
 };
 
 } // namespace ninfer::models::muse_glimmer

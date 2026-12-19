@@ -6,8 +6,8 @@
 //    normalized (FP64 LayerNorm), for grids smaller and larger than the table, rows in a permuted
 //    order.
 //  - layer_norm into BF16 and FP32 rows, in place and scattered; qkv_rope's 2D rotation over the
-//    biased products; softmax_rows; residual; gelu with and without a bias; merge with and without
-//    a video's 2 x 2 pooling; overlay.
+//    biased products; residual; gelu with and without a bias; merge with and without a video's
+//    2 x 2 pooling; overlay.
 
 #include "core/device_buffer.h"
 #include "models/muse_glimmer/vision_kernels.h"
@@ -304,27 +304,7 @@ void qkv_rope_case(int grid_h, int grid_w, int first, int rows, std::mt19937& rn
                            std::to_string(wrong) + " off");
 }
 
-// ---- softmax_rows, residual, gelu, overlay --------------------------------------------------------
-
-void softmax_case(int rows, int keys, std::mt19937& rng) {
-    const auto s = gaussian(std::size_t(rows) * keys, 4.0f, rng);
-    auto d_s     = upload(s);
-    DeviceBuffer p(std::size_t(rows) * keys * 2);
-    vk::softmax_rows(ptr<float>(d_s), rows, keys, ptr<__nv_bfloat16>(p), nullptr);
-    const auto got = download<__nv_bfloat16>(p, std::size_t(rows) * keys);
-    std::size_t wrong = 0;
-    for (int r = 0; r < rows; ++r) {
-        double m = -1e300, l = 0;
-        for (int j = 0; j < keys; ++j) { m = std::max(m, double(s[std::size_t(r) * keys + j])); }
-        for (int j = 0; j < keys; ++j) { l += std::exp(s[std::size_t(r) * keys + j] - m); }
-        for (int j = 0; j < keys; ++j) {
-            const double want = std::exp(s[std::size_t(r) * keys + j] - m) / l;
-            wrong += near_bf16(bf(got[std::size_t(r) * keys + j]), want, 1e-9) ? 0 : 1;
-        }
-    }
-    report(wrong == 0, "softmax_rows " + std::to_string(rows) + " x " + std::to_string(keys) + ": " +
-                           std::to_string(wrong) + " off");
-}
+// ---- residual, gelu, overlay ----------------------------------------------------------------------
 
 void residual_case(std::mt19937& rng) {
     const int rows = 5;
@@ -439,9 +419,6 @@ int main() {
         layer_norm_case(false, true, rng);
         qkv_rope_case(6, 8, 0, 48, rng);
         qkv_rope_case(64, 70, 1000, 37, rng);
-        softmax_case(5, 1024, rng);
-        softmax_case(3, 33, rng);
-        softmax_case(2, 4900, rng);
         residual_case(rng);
         gelu_case(true, rng);
         gelu_case(false, rng);
