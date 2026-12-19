@@ -35,7 +35,6 @@ void vision_norm(B* x, const B* update, Weight norm, B* out, int n, cudaStream_t
 void vision_rope(B* q, B* k, int n, int grid_width, cudaStream_t stream);
 void vision_activation(B* gate, const B* up, int count, cudaStream_t stream);
 void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream);
-void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream);
 template <class G>
 void overlay(float* streams, const B* vectors, int n, cudaStream_t stream);
 template <class G>

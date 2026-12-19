@@ -100,11 +100,13 @@ The 30-layer image encoder holds 3.05 GiB of BF16 weights. With `--vision-reside
 stay on the GPU. With `overlay` (the default when the routed experts are in RAM or on disk) its
 blocks stay in pinned host memory and pass through two 104 MiB device slots, one block copied while
 the one before it computes; only the patch embedding, the merger and the projector (about 0.1 GiB)
-stay on the GPU, and the encoder's answers are the same. `cpu` is refused. It uses
-14-pixel patches, two-dimensional rotary positions and a learned 2 × 2 merger. One cell takes
-one token. Each row has an extra separator, with an image end token on the last row. The
-default upper bound is 3025 cells per image. The processor also applies the context limit.
-Causal scoring accepts text.
+stay on the GPU, and the encoder's answers are the same. Each layer's attention, 16 heads of 128,
+runs in the dense flash kernel without a score matrix: on an RTX 3090 a 1,280x960 image (6,440
+patches) took 0.50 s, against 1.10 s with cuBLAS products around a separate softmax. `cpu` is
+refused. It uses 14-pixel patches, two-dimensional rotary positions and a learned 2 × 2 merger.
+One cell takes one token. Each row has an extra separator, with an image end token on the last
+row. The default upper bound is 3025 cells per image. The processor also applies the context
+limit. Causal scoring accepts text.
 
 Without `--spec`, one request at a time with its experts on the GPU, in RAM on Volta and newer
 cards, or on disk on those with at least 30 GiB of memory, drafts two tokens a round with the MTP

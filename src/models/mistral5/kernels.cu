@@ -1040,32 +1040,12 @@ __global__ void vision_act_kernel(B* gate, const B* up, int count) {
 __global__ void merge_kernel(const B* x, B* out, int grid_width) {
     int cell = blockIdx.x;
     int base = (cell / (grid_width / 2)) * 2 * grid_width + (cell % (grid_width / 2)) * 2;
-    for (int i = threadIdx.x; i < vision_dim; ++i) {
+    for (int i = threadIdx.x; i < vision_dim; i += blockDim.x) {
         for (int j = 0; j < 4; ++j) {
             out[(cell * vision_dim + i) * 4 + j] =
                 x[(base + j / 2 * grid_width + j % 2) * vision_dim + i];
         }
     }
-}
-
-// Older devices use an online softmax, one warp per output head.
-__global__ void vision_simt(const B* q, const B* k, const B* v, B* out, int n) {
-    int lane = threadIdx.x % 32, head = (blockIdx.x * 4 + threadIdx.x / 32);
-    int base  = head * 128;
-    float sum = 0, high = -FLT_MAX, z[4] = {};
-    for (int t = 0; t < n; ++t) {
-        int at    = t * vision_dim + (head % 16) * 128;
-        float dot = 0;
-        for (int j = 0; j < 4; ++j) {
-            dot += get(q, base + 32 * j + lane) * get(k, at + 32 * j + lane);
-        }
-        dot        = warp_sum(dot) * rsqrtf(128.f);
-        float next = fmaxf(dot, high), weight = expf(dot - next), decay = expf(high - next);
-        sum = sum * decay + weight;
-        for (int j = 0; j < 4; ++j) { z[j] = z[j] * decay + weight * get(v, at + 32 * j + lane); }
-        high = next;
-    }
-    for (int j = 0; j < 4; ++j) { out[base + 32 * j + lane] = __float2bfloat16_rn(z[j] / sum); }
 }
 
 template <class G>
@@ -1103,11 +1083,6 @@ void vision_activation(B* gate, const B* up, int count, cudaStream_t stream) {
 
 void vision_merge(const B* x, B* out, int n, int grid_width, cudaStream_t stream) {
     merge_kernel<<<n / 4, 256, 0, stream>>>(x, out, grid_width);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void vision_attention_simt(const B* q, const B* k, const B* v, B* out, int n, cudaStream_t stream) {
-    vision_simt<<<n * 4, 128, 0, stream>>>(q, k, v, out, n);
     CUDA_CHECK(cudaGetLastError());
 }
 
