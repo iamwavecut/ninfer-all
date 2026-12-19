@@ -1,0 +1,155 @@
+#pragma once
+
+// Muse Glimmer 1.5: the immutable model a v3 artifact of tools/convert/muse_glimmer.py describes.
+// The text matrices keep the release's NVFP4 codes, block scales and FP32 divisor (the MLPs with
+// their calibrated activation divisors); the vision tower's attention and fc2 matrices keep their
+// MXFP8 codes and exponents, its fc1 NVFP4, the rest BF16; norms, biases and the ablation vectors
+// are FP32. The frontend resources are the release's tokenizer and chat template, which the shared
+// frontend serves in its Muse Glimmer dialect.
+
+#include "artifact/materializer.h"
+#include "core/device.h"
+#include "core/startup.h"
+#include "models/dflash2/drafter.h"
+#include "models/muse_glimmer/config.h"
+#include "models/qwen3_5/frontend/resources.h"
+#include "models/qwen3_5/model.h"
+#include "models/qwen3_5/weights.h"
+#include "ninfer/ops/weight_input.h"
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ninfer::artifact {
+class Reader;
+}
+
+namespace ninfer::models::muse_glimmer {
+
+using qwen3_5::BoundWeight;
+using qwen3_5::FrontendResources;
+using qwen3_5::InstanceInfo;
+using qwen3_5::WeightId;
+
+struct LayerWeights {
+    // The centered norms' gains 1 + w, FP32: before and after the attention and the MLP.
+    WeightId input_norm, post_attention_norm, ffn_norm, post_ffn_norm;
+    WeightId query, key, value, gate, output; // one [Q; K; V; gate] parent, and O
+    WeightId mlp_gate, mlp_up, mlp_down;      // one [gate; up] parent, and down
+};
+
+struct TextWeights {
+    WeightId token_embedding, output_head, final_norm;
+    std::vector<LayerWeights> layers;
+};
+
+struct VisionLayerWeights {
+    WeightId norm1_weight, norm1_bias, norm2_weight, norm2_bias;
+    WeightId query, key, value, output;                     // MXFP8
+    WeightId query_bias, key_bias, value_bias, output_bias; // FP32
+    WeightId fc1, fc1_bias, fc2, fc2_bias;                  // NVFP4, FP32, MXFP8, FP32
+};
+
+struct VisionWeights {
+    WeightId patch_embedding, position_table;
+    WeightId ln_pre_weight, ln_pre_bias, ln_post_weight, ln_post_bias;
+    WeightId adapter_fc1, adapter_fc2, projection;
+    std::vector<VisionLayerWeights> layers;
+};
+
+// The ablation's unit directions v, FP32 [hidden], per block: the attention's and the MLP's.
+struct AblationWeights {
+    std::vector<WeightId> attention, mlp;
+};
+
+struct LoadOptions {
+    std::filesystem::path artifact;
+    // Binds the artifact's vision tower (its `vision` component).
+    bool vision = false;
+    // Binds the artifact's DFlash2 drafter (its `dflash2` component).
+    bool dflash2 = false;
+    // Applies the artifact's ablation (its `ablation` component) when it has one; false runs the
+    // release's model from an artifact that carries one (the real-artifact tests compare both).
+    bool ablation = true;
+};
+
+class Model {
+public:
+    ~Model();
+    Model(const Model&)            = delete;
+    Model& operator=(const Model&) = delete;
+
+    [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
+    [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
+    [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
+    [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
+    [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
+        return backing_.stats();
+    }
+    // A dense model: every weight is resident on the device.
+    [[nodiscard]] static constexpr ExpertResidency expert_residency() noexcept {
+        return ExpertResidency::Device;
+    }
+
+    // The vision tower (LoadOptions::vision).
+    [[nodiscard]] const std::optional<VisionConfig>& vision_config() const noexcept {
+        return vision_config_;
+    }
+    [[nodiscard]] const std::optional<VisionWeights>& vision() const noexcept { return vision_; }
+
+    // The DFlash2 drafter's config and device operands (LoadOptions::dflash2).
+    [[nodiscard]] const std::optional<dflash2::Config>& dflash2_config() const noexcept {
+        return dflash2_config_;
+    }
+    [[nodiscard]] const std::optional<dflash2::Operands>& dflash2() const noexcept {
+        return dflash2_;
+    }
+
+    // The ablation the model applies, when the artifact carries one and LoadOptions::ablation.
+    [[nodiscard]] const std::optional<AblationConfig>& ablation_config() const noexcept {
+        return ablation_config_;
+    }
+    [[nodiscard]] const std::optional<AblationWeights>& ablation() const noexcept {
+        return ablation_;
+    }
+
+private:
+    friend std::unique_ptr<Model> load_model(const artifact::Reader&, const LoadOptions&,
+                                             DeviceContext&, const StartupObserver*);
+    Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bound,
+          FrontendResources resources, InstanceInfo info, artifact::MaterializedArtifact backing);
+
+    artifact::MaterializedArtifact backing_;
+    TextConfig config_;
+    TextWeights weights_;
+    std::vector<BoundWeight> bound_;
+    FrontendResources resources_;
+    InstanceInfo info_;
+    std::optional<VisionConfig> vision_config_;
+    std::optional<VisionWeights> vision_;
+    std::optional<dflash2::Config> dflash2_config_;
+    std::optional<dflash2::Operands> dflash2_;
+    std::optional<AblationConfig> ablation_config_;
+    std::optional<AblationWeights> ablation_;
+};
+
+// Whether the artifact's text component is Muse Glimmer's, and which of its other components it
+// carries.
+[[nodiscard]] bool is_muse_glimmer(const artifact::Reader& reader);
+[[nodiscard]] bool has_vision(const artifact::Reader& reader);
+[[nodiscard]] bool has_dflash2(const artifact::Reader& reader);
+[[nodiscard]] bool has_ablation(const artifact::Reader& reader);
+
+[[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
+                                                const LoadOptions& options, DeviceContext& device,
+                                                const StartupObserver* observer = nullptr);
+
+} // namespace ninfer::models::muse_glimmer

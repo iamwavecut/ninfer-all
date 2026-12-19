@@ -146,6 +146,18 @@ pinned memory), and keeps its routed experts on the GPU, in pinned host memory o
 files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`, on the devices or from host or disk). Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
+Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
+`runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's
+dense model converted from Meta's NVFP4 checkpoint with its E2M1 codes, E4M3 scales and FP32
+multipliers kept as stored: 52 blocks, three of each four over a 2048-token sliding window with
+rotary positions and the fourth over the whole context without them, gated attention and capped
+logits. It shares the Qwen3.5 frontend in a Muse dialect (messages that name their recipient,
+reasoning in `self` messages, ATEM tool calls, reasoning efforts), runs one to 64 sequences in
+prompt chunks of 2048 tokens with its full-attention blocks' KV in F16 or `int8`, `rk8v4` or
+`rk4v4` planes or sealed pages, the sliding rings F16, drafts with the release's DFlash2 drafter
+(the `dflash2` component) or by context lookup, encodes images and video with the release's vision
+tower (the `vision` component, resident), applies OpenUncensored's runtime ablation where the
+artifact carries it (the `ablation` component), and runs on one GPU without rotation scaling.
 Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
 vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
 generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),

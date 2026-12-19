@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/mistral5_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/unicode.h"
 
@@ -75,6 +76,10 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         return {.head = std::string(kInklingHeader), .tail = kInklingCallOpen};
     case ToolCallSyntax::Hy4:
         return {.head = std::string(kHy4CallsOpen) + std::string(kHy4CallOpen), .tail = {}};
+    case ToolCallSyntax::Muse:
+        // The generation prompt's header gets the function as its recipient; the call's invoke
+        // tag names it again (render_as writes that part).
+        return {.head = " to=", .tail = {}};
     }
     throw std::invalid_argument("invalid tool call syntax");
 }
@@ -373,6 +378,10 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
             // Inkling's template has no thinking switch: its effort level 0 is the model's own.
             context["reasoning_effort"] = "none";
+        } else if (options.tool_call_syntax == ToolCallSyntax::Muse) {
+            // Muse Glimmer's template has no thinking switch either: the generation prompt closes
+            // an empty reasoning message, and the system prompt asks for the least reasoning.
+            context["reasoning_effort"] = "low";
         } else if (disable_effort_ == DisableEffort::Off) {
             context["reasoning_effort"] = "off";
         }
@@ -613,6 +622,11 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
         // A forced call's prompt ends inside the call.
         result.model_opens_reasoning = new_turn && options.forced_tool_name.empty();
+    } else if (options.tool_call_syntax == ToolCallSyntax::Muse) {
+        // A forced call's prompt ends inside the call; thinking off closed an empty reasoning
+        // message.
+        result.model_opens_reasoning = new_turn && options.forced_tool_name.empty() &&
+                                       context.value("enable_thinking", true);
     } else if (options.tool_call_syntax == ToolCallSyntax::Flint) {
         result.model_opens_reasoning = new_turn && context.value("enable_thinking", true);
     } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {
@@ -824,6 +838,16 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         output.text.append(kFlintThinkOpen);
         output.text.append(kFlintThinkClose);
     }
+    if (options.tool_call_syntax == ToolCallSyntax::Muse && new_turn &&
+        options.forced_tool_name.empty() && context.value("enable_thinking", true) == false) {
+        // Muse Glimmer's model opens a reasoning message itself. Disabled thinking closes an empty
+        // one, and the model writes its next message's recipient after the header it opens.
+        output.text.append(" to=self");
+        output.text.append(kMuseMessage);
+        output.text.append(kMuseEom);
+        output.text.append(kMuseStart);
+        output.text.append(kMuseAssistant);
+    }
     if (options.open_answer && options.tool_call_syntax == ToolCallSyntax::Inkling) {
         // Inkling's template has no generation prompt, and the model writes each block's header
         // itself: a read of the answer's first token reads it after a text block's opener.
@@ -844,6 +868,17 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         output.text.append(options.forced_tool_name);
         output.literal_spans.push_back(text::ByteSpan{name_begin, output.text.size()});
         output.text.append(opener.tail);
+        if (options.tool_call_syntax == ToolCallSyntax::Muse) {
+            // The call message's body opens its ATEM block and the invoke of the same function.
+            output.text.append(kMuseMessage);
+            output.text.append(kMuseCallsOpen);
+            const std::string head = MuseToolCallDecoder::forced_invoke_head(options.forced_tool_name);
+            const std::size_t head_begin = output.text.size();
+            output.text.append(head);
+            const std::size_t invoke_name = head_begin + 1 + kMuseInvokeOpen.size();
+            output.literal_spans.push_back(text::ByteSpan{
+                invoke_name, invoke_name + muse_escape_attribute(options.forced_tool_name).size()});
+        }
     }
     result.text          = std::move(output.text);
     result.literal_spans = std::move(output.literal_spans);
