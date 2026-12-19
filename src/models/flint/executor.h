@@ -141,6 +141,7 @@ public:
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
     // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
     // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
     void reset(std::uint32_t sequence, bool keep_pages = false);
