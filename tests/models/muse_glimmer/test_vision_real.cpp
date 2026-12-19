@@ -218,7 +218,7 @@ void run(const Case& c, const std::filesystem::path& media, const std::filesyste
         << nlohmann::json{{"w", gw}, {"h", gh}, {"pool", c.pool}, {"rows", rows}}.dump() << '\n';
 
     const std::size_t width = vc.text_hidden_size;
-    mg::VisionTower tower(model, std::uint32_t(gw * gh), true);
+    mg::VisionTower tower(model, std::uint32_t(gw * gh), true, false);
     WorkspaceArena workspace(tower.workspace_bytes());
     DeviceBuffer d_patches(group * 2), d_out(std::size_t(rows) * width * 2);
     d_patches.copy_from_host(patches.data(), group * 2);

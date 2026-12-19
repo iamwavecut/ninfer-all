@@ -175,6 +175,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.lookup_tokens = lookup_drafts;
     executor.dflash2       = dflash2;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
+    executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
     executor.kv_cache      = options.kv_cache;
     executor.image_cells   = image_cells;
     executor.frame_cells   = frame_cells;

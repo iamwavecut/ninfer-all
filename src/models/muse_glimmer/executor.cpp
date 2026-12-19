@@ -66,6 +66,14 @@ ops::SingleProjectionWeight projection(const Model& model, std::initializer_list
     return w;
 }
 
+// --nvfp4-w4a8-int: an NVFP4 projection of whole 128-row tiles and 64-value groups runs on the
+// int8 tensor cores at every width.
+void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
+    if (w.weight.qtype == QType::NVFP4 && w.weight.n % 128 == 0 && w.weight.k % 64 == 0) {
+        w.policy = ops::LinearPolicy::AllowNvfp4Int8;
+    }
+}
+
 // A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
 // KV heads), `position_bytes` a position, zeroed.
 struct KvArea {
@@ -348,6 +356,9 @@ struct Executor::Impl {
             p.output  = projection(model, {lw.output});
             p.gate_up = projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
             p.down    = projection(model, {lw.mlp_down}, !options.nvfp4_a4);
+            if (options.nvfp4_int8) {
+                for (auto* w : {&p.qkvg, &p.output, &p.gate_up, &p.down}) { route_nvfp4_int8(*w); }
+            }
             if (p.qkvg.weight.n != qkvg_rows || p.output.weight.n != hidden ||
                 p.gate_up.weight.n != 2 * width || p.down.weight.n != hidden) {
                 throw std::invalid_argument("muse_glimmer: block " + std::to_string(i) +
@@ -515,7 +526,8 @@ struct Executor::Impl {
                      options.frame_cells * cell * std::uint32_t(video_pool * video_pool));
         media_rows_capacity = std::max(options.image_cells, options.frame_cells);
         patch_features = std::size_t(3) * vc.patch_temporal * vc.patch_size * vc.patch_size;
-        tower = std::make_unique<VisionTower>(model, patches, options.nvfp4_a4);
+        tower = std::make_unique<VisionTower>(model, patches, options.nvfp4_a4,
+                                              options.nvfp4_int8);
         vision_workspace_bytes = round_up(tower->workspace_bytes(), kAlign);
         media_patch_bytes      = round_up(std::size_t(patches) * patch_features * 2, kAlign);
         media_row_bytes = round_up(std::size_t(media_rows_capacity) * std::size_t(hidden) * 2, kAlign);

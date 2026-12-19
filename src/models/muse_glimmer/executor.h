@@ -63,6 +63,9 @@ struct ExecutorOptions {
     // The MLPs may take NVFP4 activations (their recipe's AllowA4); false keeps BF16
     // (--nvfp4-w4a16).
     bool nvfp4_a4 = true;
+    // The blocks' and the vision tower's NVFP4 projections take int8 activations on the int8
+    // tensor cores (W4A8, --nvfp4-w4a8-int) at every width, in place of their A16 or A4 routes.
+    bool nvfp4_int8 = false;
     // The full-attention blocks' KV storage (kv_format.h).
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with

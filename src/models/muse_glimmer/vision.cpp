@@ -87,7 +87,8 @@ WindowLayout window_layout(int grid_h, int grid_w, int window_h, int window_w) {
 
 } // namespace
 
-VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4)
+VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4,
+                         bool nvfp4_int8)
     : max_patches_(max_patches) {
     if (!model.vision() || !model.vision_config()) {
         throw std::invalid_argument("muse_glimmer vision: the model holds no vision tower");
@@ -172,6 +173,9 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
                                         std::to_string(inner) + ", " + std::to_string(h) + "]");
         }
         if (!nvfp4_a4) { layer.fc1.policy = ops::LinearPolicy::A16Only; }
+        if (nvfp4_int8 && inner % 128 == 0 && h % 64 == 0) {
+            layer.fc1.policy = ops::LinearPolicy::AllowNvfp4Int8;
+        }
         layer.norm1_weight = fp32(model, lw.norm1_weight, h);
         layer.norm1_bias   = fp32(model, lw.norm1_bias, h);
         layer.norm2_weight = fp32(model, lw.norm2_weight, h);

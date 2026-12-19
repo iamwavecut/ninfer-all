@@ -34,8 +34,9 @@ namespace ninfer::models::muse_glimmer {
 class VisionTower {
 public:
     // `max_patches`: the most patches one temporal group may have, which sizes the workspace.
-    // `nvfp4_a4`: fc1 may take NVFP4 activations where its recipe permits them.
-    VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4);
+    // `nvfp4_a4`: fc1 may take NVFP4 activations where its recipe permits them; `nvfp4_int8`: it
+    // takes int8 activations on the int8 tensor cores instead (--nvfp4-w4a8-int).
+    VisionTower(const Model& model, std::uint32_t max_patches, bool nvfp4_a4, bool nvfp4_int8);
 
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
     [[nodiscard]] std::uint32_t max_patches() const noexcept { return max_patches_; }
