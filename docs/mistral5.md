@@ -53,10 +53,13 @@ CPU and bus speeds, `1` copies every miss, and `--expert-cpu-threads N` sets the
 when a decode or verification call picks a layer's ten experts
 ([route bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)). Pipeline
 stages are unavailable for this model.
-A long prompt then runs layer by layer. Up to 16,384 tokens pass one layer in chunks of 2048
+A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
 before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
 their own while the previous layer's chunks compute. The start log names the span. Free memory bounds it, because the span's residual
-streams take 36 KB a token.
+streams take 36 KB a token. Beside the automatic cache, the span's streams and the workspace of a
+chunk wider than 2048 tokens come from the expert cache while the prompt runs, and go back to it
+for decoding. On an RTX 5090 a 64,000-token prompt got its first token after 5.8 s instead of 6.8 s
+in chunks of 2048, and an RTX 3090 after 17.5 instead of 19.6 s.
 
 On a 16 GB RTX A4000 with CUDA 12.8, the CLI ran a 512-token context with host experts
 for text, text with three MTP drafts, and images with up to 128 cells. The GPU weights
@@ -250,10 +253,10 @@ the shares; by default they follow each card's free memory and measured host cop
 split that leaves the first GPU no experts is refused. `--expert-dma-share` and
 `--expert-cpu-threads` are refused with `--tensor-parallel`.
 
-Device experts take a prompt in chunks of 8,192 rows, host and disk experts in chunks of 2,048, and
-rows round with their chunk. A prompt longer than 2,048 tokens can therefore get another greedy
-answer with device experts; with `--prefill-chunk 2048` a 64,000-token prompt got the answer of
-host experts.
+Device, host and disk experts take a prompt in chunks of 8,192 rows. Rows round with their chunk,
+so a narrower `--prefill-chunk` can change the answer to a prompt longer than its chunk. With the
+same chunk, a 64,000-token prompt got the same greedy answer from device and host experts (RTX PRO
+6000, chunks of 2048) and from host and disk experts (RTX 5090 and RTX 3090, chunks of 8192).
 
 Two Quadro RTX 6000 cards at 250 W against one of them, greedy requests with 128 new tokens; every
 answer is the same:
@@ -309,7 +312,7 @@ an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/do
 holds is copied in, not encoded again.
 
 A prompt read whole from its start keeps a checkpoint only where one of its prompt steps ends (with
-host or disk experts a step is a span of several 2,048-token chunks), so a short conversation read
+host or disk experts a step is a span of several 8,192-token chunks), so a short conversation read
 whole keeps none. The next request that departs from it keeps one at the departure, rounded down to
 256 tokens, and a later request resumes there. A resumed prompt reads the rest in other chunks than
 a whole read, which round differently, so its greedy reply can differ from the reply to the same
@@ -388,8 +391,8 @@ and Turing, whose wide calls multiply FP16 values, on to those) and multiplies i
 both calls multiply by the same weights. In a prompt that runs layer by
 layer, a layer's matrices are decoded once for the whole span; with the experts on the GPU, encoded
 matrices make a long prompt run in such spans too, of up to 65,536 tokens in chunks of 8192, so that each expert
-multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts keep
-chunks of 2048, whose routes size the transfer buffers.
+multiplies four times the rows a launch that chunks of 2048 give it. Host and disk experts take
+the same chunks.
 A prompt chunk groups its tokens by expert. From sm_80 on, the tensor cores multiply up to 96 of
 them by the MXFP4 blocks, decoded to BF16 without rounding. On Volta the GGUF families' FP16 kernel
 multiplies them: every E2M1 value times its block's scale is an FP16 value, and each token's input

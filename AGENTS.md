@@ -138,7 +138,7 @@ release scales per 32 values as MXFP8 and other dense words in 12 bits: gated de
 and eight NoPE sparse-attention layers with an indexer on three residual streams, 512 sigmoid-routed
 experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral dialect (Tekken v15,
 the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
-chunks of 2048 tokens (spans of up to 65,536 in chunks of 8192 with device experts) with its
+chunks of 8192 tokens (spans of up to 65,536) with its
 attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed pages, drafts with its
 MTP block (one to three drafts; without `--spec` two while one request runs, beside a context lookup
 of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
