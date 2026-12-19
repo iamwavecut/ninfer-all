@@ -70,9 +70,9 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument(
-        "--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, "
-        "rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2, "
-        "or mxfp8 (Inkling 2)");
+        "--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint, Muse Glimmer), int8, fp8, "
+        "rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2, "
+        "or mxfp8 (Inkling 2, Flint, Muse Glimmer, Mistral 5 Nano)");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {

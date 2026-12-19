@@ -70,7 +70,7 @@ The table below also lists configurations from other reports.
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | TITAN RTX | 24 GB | `75` | 280 W | [TITAN RTX](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html) |
-| Quadro RTX 6000 | 24 GB | `75` | 250 W | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
+| Quadro RTX 6000 | 24 GB | `75` | 250 W; 260 W board for Mistral 5 Nano | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) |
 | RTX 2080 Ti | 11 GB | `75`, the image | 250 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | Tesla T10, two | 16 GB each | `75` | | [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#tesla-t10-two-cards) |
 | Tesla V100-SXM2-16GB | 16 GB | `70` | 300 W | [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html) |
@@ -106,6 +106,15 @@ visible device can read registered memory at its host address. It requests huge 
 available, touches the new pages in parallel and registers the block for all devices.
 It uses `cudaHostAlloc` for smaller blocks and when the mapping, registration or address
 check fails. A late refusal incurs the first touch before the retry.
+
+Other pinned blocks, the routed experts in host memory among them, request huge pages only
+where the IOMMU translates a visible device's DMA (`iommu_group/type` `DMA` or `DMA-FQ`).
+There a device copy walks the block page by page: a 128 MiB registered buffer copied to an
+RTX 3090 at 13.06 GB/s from 4 KiB pages and at 24.49 GB/s from huge pages (an i7-12700,
+issue #1034). On a RunPod host with the IOMMU in identity mode (2x EPYC 7H12, RTX 3090,
+PCIe 4.0 x16), both copied at 26.3 GB/s, and huge pages delayed the start: Flash-Next's
+51.2 GiB of host weights took 19.3 s instead of 13.8 s while the kernel compacted memory for
+them, with prompt and decode speeds within 5% at 4,096 and 65,017 tokens.
 
 On the RTX 3090 above, Qwen4-35B-A3B pins 3,630 MiB of streamed sparse-attention KV.
 The contributor measured parallel first touch and registration without the huge-page hint

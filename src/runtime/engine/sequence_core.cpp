@@ -1,4 +1,5 @@
 #include "runtime/engine/mistral5_core.h"
+#include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/prefill_policy.h"
 
@@ -3300,5 +3301,6 @@ bool SequenceCore<Instance>::has_failed() const {
 
 template class SequenceCore<FlintInstance>;
 template class SequenceCore<Mistral5Instance>;
+template class SequenceCore<MuseGlimmerInstance>;
 
 } // namespace ninfer::runtime

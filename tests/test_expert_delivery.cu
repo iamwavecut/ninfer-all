@@ -670,13 +670,22 @@ int admission_boundaries(DeviceContext& device) {
         // Every miss needs a layer bank: with nothing available it is refused before allocation.
         options.keep_free_bytes = std::numeric_limits<std::uint64_t>::max();
         options.cache_bytes = 0;
+        options.residents   = expert_residents(3ULL << 30, 1ULL << 30);
         bool rejected = false;
         try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
         catch (const DeviceMemoryExhausted& error) {
-            rejected = std::string(error.what()).find("expert delivery: a layer bank needs ") == 0;
+            const std::string what = error.what();
+            // The error names the device it ran short on and what its owner placed there.
+            rejected = what.find("expert delivery: a layer bank") == 0 &&
+                       what.find("CUDA device " + std::to_string(device.device) + " (") !=
+                           std::string::npos &&
+                       what.find(", 3072 MiB of weights, 1024 MiB of attention caches and "
+                                 "states among them") != std::string::npos;
+            if (!rejected) { throw std::runtime_error(what); }
         }
         if (!rejected) { throw std::runtime_error("a layer bank consumed the reserved budget"); }
         // The exact zero-cache boundary remains valid, both explicitly and automatically.
+        options.residents.clear();
         options.keep_free_bytes = 0;
         std::uint64_t mandatory_backing = 0;
         {
@@ -713,7 +722,8 @@ int admission_boundaries(DeviceContext& device) {
                 rejected = false;
                 try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
                 catch (const std::invalid_argument& error) {
-                    rejected = std::string(error.what()).find("but only 256 remain") != std::string::npos;
+                    rejected = std::string(error.what()).find("has only 256 bytes left") !=
+                               std::string::npos;
                     if (!rejected) { throw std::runtime_error(error.what()); }
                 }
                 if (!rejected) { throw std::runtime_error("VMM cache rounding consumed the reserve"); }

@@ -38,6 +38,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Mistral5ForCausalLM";
     case Architecture::Hy4Flash:
         return "HYV4FlashForCausalLM";
+    case Architecture::MuseGlimmer:
+        return "MuseGlimmerForCausalLM";
     }
     return {};
 }

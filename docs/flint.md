@@ -118,9 +118,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   artifact's files, with a device cache and a CPU share of decode misses
   ([below](#expert-residency)).
 
-Not built for this family: the `--kv-dtype` formats other than `bf16`, `fp16`, `int8`, `rk8v4`
-and `rk4v4`, MTP, DFlash
-and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
+Not built for this family: `--kv-dtype bf16p` (its packing keeps BF16 values, and the cache holds
+F16 ones; [KV cache](#kv-cache)), MTP, DFlash and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
 full-attention blocks have no rotation to scale), strict tool arguments and structured output beside
 tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), pipeline
 stages, and of the context cache the shared paged KV pool, whose options the server refuses at
@@ -192,9 +191,13 @@ and `fp16` both select F16. `int8` (int8 codes over one FP16 scale per 64 values
 same keys, and values as packed int4 over one scale per 32) and `rk4v4` (4-bit Lloyd-Max keys over
 the same values) store the 14 full-attention blocks, the part of the cache that grows with the
 context, in planes of codes and scales: a token's K and V there take 14.4, 11.2 and 7.7 KiB instead
-of F16's 28 KiB. The full blocks carry no rotary positions, so `rk4v4` rotates its keys: a key row
-is stored as H k / 8, H the 128-point Sylvester-Hadamard matrix, and the attention turns its queries
-by H / 16, which leaves every score as it was. Rotation lowered `rk4v4`'s mean NLL from 2.976107 to
+of F16's 28 KiB. So do `fp8` (E4M3 keys and values over one FP16 scale a row, 14.2 KiB), `mxfp8`
+(E4M3 over a power-of-two scale per 32 values, 14.4 KiB), `k8v4` (those E4M3 keys over NVFP4
+values: E2M1 codes over an E4M3 scale per 16, 11.0 KiB), `nvfp4` (NVFP4 keys and values, 7.9 KiB),
+`rk4v4-e8` (E8-lattice INT4 keys over the int4 values, 7.7 KiB) and `rk2v4-e8` (E8 root-code keys,
+2 bits a value, over the same values, 5.9 KiB). The full blocks carry no rotary positions, so
+`rk4v4` and the E8 keys rotate: a key row is stored as H k / 8, H the 128-point Sylvester-Hadamard
+matrix, and the attention turns its queries by H / 16, which leaves every score as it was. Rotation lowered `rk4v4`'s mean NLL from 2.976107 to
 2.954204 over 61,623 tokens (from 2.990424 to 2.965850 over 8,798) and raised `rk8v4`'s from
 2.959716 to 2.962335 over 61,623 tokens (it lowered it from 2.967644 to 2.964361 over 8,798), so
 `rk8v4` stores its int8 keys as they are. Values are never rotated. The sliding blocks' rings of 768
@@ -230,15 +233,31 @@ stride. That the quantized formats score below F16 is this text's spread, not a 
 tokens the planes decode 3-7% slower than F16, and the staging buffer adds 80 MiB of workspace at
 40,960 tokens (805 against 725 MiB).
 
+On an RTX 5090 with device experts, the plane formats decode 8-13% faster than F16 and prefill at
+its rate. `rk2v4-e8` raises the mean NLL by 1.7-2.8%, `nvfp4` by up to 0.88% over 8,798 tokens and
+0.20% over 61,623, the others by at most 0.19%:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 8,798 tokens | Mean NLL, 61,623 tokens | 3,891-token prompt: prefill, decode | 63,198-token prompt: first token, prefill, decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 1,857 MiB | 2.958411 | 2.961401 | 21.1k, 431.4 tok/s | 4.5 s, 14.0k, 300.9 tok/s |
+| `fp8` | 972 MiB | 2.956339 (−0.07%) | 2.962073 (+0.02%) | 21.1k, 485.5 tok/s | 4.5 s, 14.0k, 336.9 tok/s |
+| `mxfp8` | 986 MiB | 2.964042 (+0.19%) | 2.962281 (+0.03%) | 21.1k, 484.6 tok/s | 4.4 s, 14.5k, 332.4 tok/s |
+| `k8v4` | 768 MiB | 2.962083 (+0.12%) | 2.962673 (+0.04%) | 21.1k, 486.5 tok/s | 4.4 s, 14.2k, 340.1 tok/s |
+| `nvfp4` | 564 MiB | 2.984373 (+0.88%) | 2.967412 (+0.20%) | 21.1k, 486.2 tok/s | 4.4 s, 14.5k, 340.4 tok/s |
+| `rk4v4-e8` | 550 MiB | 2.948856 (−0.32%) | 2.960919 (−0.02%) | 21.1k, 481.9 tok/s | 4.5 s, 14.1k, 337.5 tok/s |
+| `rk2v4-e8` | 437 MiB | 3.040046 (+2.76%) | 3.012957 (+1.74%) | 21.0k, 476.0 tok/s | 4.5 s, 14.1k, 325.9 tok/s |
+
+UD-Q4_K_XL on an RTX 5090 (575 W), a CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+one greedy `ninfer` request per format with `--max-context 65536 --spec none` and 128 new tokens, and
+the same WikiText scoring as above. This build's F16 NLL differs from the RTX 3090's above, so each
+format is compared with the F16 run of the same build.
+
 `sk4v4`, `sk4v2` and `sk2v2` store the full blocks in trellis-coded pages of 64 tokens
 ([Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)): 7.8, 6.0 and 4.3 KiB a
 token. Prompts and decode steps read the pages as they are, without the F16 staging buffer.
 
-Not built for Flint: `fp8` and `k8v4`, which `rk8v4` beats on size, speed and quality together on
-the Qwen models ([CLI](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); `nvfp4`, 144 bytes per 128-value row against
-`rk4v4`'s 140 at a higher perplexity there; `rk4v4-e8`, `rk4v4`'s size with a per-value error no
-better than plain int4; `rk2v4-e8`, whose niche is a 1,048,576-token context; `bf16p`, whose packing
-covers 256-value rows; and `mxfp8`, Inkling 2's trained format.
+`bf16p` is refused: it packs BF16 values, and Flint's cache holds F16 values, which the packing
+would not keep.
 
 ## Prefix reuse
 

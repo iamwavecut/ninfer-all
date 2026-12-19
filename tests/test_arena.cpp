@@ -1,6 +1,7 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
+#include "core/host_pages.h"
 #include "core/pinned_memory.h"
 #include "cuda_availability.h"
 
@@ -9,6 +10,8 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <new>
 #include <stdexcept>
@@ -93,6 +96,40 @@ int main() {
     }
 
     int failures = 0;
+    // An IOMMU group's type decides whether pinned blocks ask for huge pages: DMA and DMA-FQ
+    // translate each page a device reads, identity passes DMA through, and no group means no IOMMU.
+    {
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() / "ninfer_arena_test_iommu";
+        std::filesystem::remove_all(root);
+        const auto device = [&](const char* name, const char* type) {
+            const std::filesystem::path path = root / name;
+            std::filesystem::create_directories(path / "iommu_group");
+            if (type != nullptr) { std::ofstream(path / "iommu_group" / "type") << type; }
+            return path;
+        };
+        const struct {
+            const char* name;
+            const char* type;
+            bool translates;
+        } cases[] = {{"fq", "DMA-FQ\n", true},
+                     {"dma", "DMA\n", true},
+                     {"identity", "identity\n", false},
+                     {"blocked", "blocked\n", false},
+                     {"empty", "", false},
+                     {"none", nullptr, false}};
+        for (const auto& entry : cases) {
+            if (ninfer::iommu_translates_dma(device(entry.name, entry.type)) != entry.translates) {
+                std::cerr << "iommu group type " << entry.name << " read wrong\n";
+                ++failures;
+            }
+        }
+        if (ninfer::iommu_translates_dma(root / "missing")) {
+            std::cerr << "a device without a sysfs entry reads as translated\n";
+            ++failures;
+        }
+        std::filesystem::remove_all(root);
+    }
     CUDA_CHECK(cudaSetDevice(0));
 
     ninfer::DeviceBuffer empty;

@@ -27,10 +27,13 @@ struct alignas(16) PackedAttentionTile {
 
 static_assert(sizeof(PackedAttentionTile) == 16);
 
-// 1/sqrt(D) times log2(e), for the registered head dimensions 64, 72 and 128.
+// 1/sqrt(D) times log2(e), for the registered head dimensions 64, 72, 96 and 128.
 template <int D>
 inline constexpr float kPackedAttentionScaleLog2E =
-    (D == 64 ? 0.125f : D == 72 ? 0.11785113019775792073f : 0.08838834764831844055f) *
+    (D == 64   ? 0.125f
+     : D == 72 ? 0.11785113019775792073f
+     : D == 96 ? 0.10206207261596575410f
+               : 0.08838834764831844055f) *
     1.4426950408889634074f;
 
 __device__ __forceinline__ const __nv_bfloat16*
@@ -116,7 +119,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     std::int64_t v_stride_d, std::int64_t v_stride_h, std::int64_t v_stride_t) {
     static_assert(Br == 16 || Br == 32 || Br == 64);
     static_assert(Bc == 16 || Bc == 32 || Bc == 64);
-    static_assert(D == 64 || D == 72 || D == 128);
+    static_assert(D == 64 || D == 72 || D == 96 || D == 128);
     constexpr int Dp            = kPackedAttentionPaddedD;
     constexpr int Threads       = Br * 2;
     constexpr int QKNt          = Bc / 8;

@@ -7,7 +7,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <exception>
+#include <fstream>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -84,6 +87,45 @@ void touch_pages(std::byte* data, std::size_t first, std::size_t last, Contents 
 
 } // namespace
 
+bool iommu_translates_dma(const std::filesystem::path& device) {
+    std::ifstream file(device / "iommu_group" / "type");
+    std::string type;
+    if (!(file >> type)) { return false; }
+    return type == "DMA" || type == "DMA-FQ";
+}
+
+bool dma_translated_devices() {
+#ifdef _WIN32
+    return false;
+#else
+    static const bool translated = [] {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        for (int device = 0; device < count; ++device) {
+            char bus[64] = {};
+            unsigned domain = 0, number = 0, slot = 0, function = 0;
+            if (cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            if (std::sscanf(bus, "%x:%x:%x.%x", &domain, &number, &slot, &function) != 4) {
+                continue;
+            }
+            char name[32] = {};
+            std::snprintf(name, sizeof(name), "%04x:%02x:%02x.%x", domain, number, slot, function);
+            if (iommu_translates_dma(std::filesystem::path("/sys/bus/pci/devices") / name)) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    return translated;
+#endif
+}
+
 HostPages::HostPages(std::size_t bytes) {
     if (bytes == 0) { throw std::invalid_argument("HostPages size must be nonzero"); }
     if (const auto available = available_host_memory_bytes(); available && bytes > *available) {
@@ -106,6 +148,8 @@ HostPages::HostPages(std::size_t bytes) {
     void* mapping =
         mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) { throw std::bad_alloc(); }
+    // Every page is touched before the block is pinned, so huge pages cost no extra memory.
+    if (dma_translated_devices()) { advise_huge_pages(mapping, bytes); }
 #endif
     data_          = static_cast<std::byte*>(mapping);
     bytes_         = bytes;

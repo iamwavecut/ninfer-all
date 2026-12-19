@@ -26,11 +26,37 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
 
 namespace ninfer {
+
+namespace {
+
+// A size for an error message: bytes under a MiB, else whole MiB.
+std::string size_text(std::uint64_t bytes) {
+    if (bytes < (1U << 20)) { return std::to_string(bytes) + " bytes"; }
+    return std::to_string((bytes >> 20) + ((bytes >> 19) & 1U)) + " MiB";
+}
+
+} // namespace
+
+std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_bytes,
+                             std::uint64_t workspace_bytes) {
+    std::string out;
+    const auto add = [&out](std::uint64_t bytes, const char* what) {
+        if (bytes == 0) { return; }
+        if (!out.empty()) { out += ", "; }
+        out += size_text(bytes) + " of " + what;
+    };
+    add(weight_bytes, "weights");
+    add(cache_bytes, "attention caches and states");
+    add(workspace_bytes, "workspace");
+    return out;
+}
 namespace {
 
 // A round's copies a call's post work issues at most: experts, and bytes read from files.
@@ -684,10 +710,8 @@ struct ExpertDelivery::Impl {
             --bank_count;
         }
         if (physical(bank_bytes) > available()) {
-            throw DeviceMemoryExhausted(
-                "expert delivery: a layer bank needs " + std::to_string(physical(bank_bytes)) +
-                " device bytes, but only " + std::to_string(available()) +
-                " remain after keep_free_bytes=" + std::to_string(options.keep_free_bytes));
+            throw DeviceMemoryExhausted(short_of("a layer bank of the experts the cache lacks",
+                                                 physical(bank_bytes), available(), options));
         }
         banks.reserve(bank_count);
         for (std::uint32_t b = 0; b < bank_count; ++b) {
@@ -739,9 +763,7 @@ struct ExpertDelivery::Impl {
         const auto backing_bytes = checked_add(cache_bytes, cache_granule - 1) / cache_granule * cache_granule;
         if (backing_bytes > remaining) {
             throw std::invalid_argument(
-                "expert delivery: cache needs " + std::to_string(backing_bytes) +
-                " device bytes, but only " + std::to_string(remaining) +
-                " remain after keep_free_bytes=" + std::to_string(options.keep_free_bytes));
+                short_of("the expert cache", backing_bytes, remaining, options));
         }
         if (options.elastic) {
             cache.growable = GrowableRegion(reserve, {.device = rank.device});
@@ -981,6 +1003,24 @@ struct ExpertDelivery::Impl {
         return budgeted_free_bytes(free, serialized_copy_queue()
                                              ? local_video_memory_bytes(rank.props.luid)
                                              : std::nullopt);
+    }
+
+    // The error for a device that cannot hold `what` (`bytes`, of which `remain` would fit): the
+    // device by index and name, its memory and keep_free_bytes, and what the owner placed on it
+    // (ExpertDeliveryOptions::residents), so that the reader sees what to give up.
+    [[nodiscard]] std::string short_of(std::string_view what, std::uint64_t bytes,
+                                       std::uint64_t remain,
+                                       const ExpertDeliveryOptions& options) const {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        std::string message = "expert delivery: " + std::string(what) + " needs " +
+                              size_text(bytes) + ", but CUDA device " +
+                              std::to_string(rank.device) + " (" + rank.props.name + ", " +
+                              size_text(total) + ") has only " + size_text(remain) +
+                              " left beside the " + size_text(options.keep_free_bytes) +
+                              " it keeps free; " + size_text(total - free) + " are in use";
+        if (!options.residents.empty()) { message += ", " + options.residents + " among them"; }
+        return message;
     }
 
     // Whether na slots of pool a give its layers fewer each than nb of pool b give b's (the lower

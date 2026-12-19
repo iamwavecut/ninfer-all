@@ -15,8 +15,8 @@ inline std::unique_ptr<models::mistral5::Model> load_mistral5(const artifact::Re
                                                              const char* path,
                                                              ExpertResidency place,
                                                              DeviceContext& device) {
-    return models::mistral5::load(reader, path, place, std::nullopt, false, false, false, false,
-                                  false, device, nullptr);
+    return models::mistral5::load(reader, path, place, std::nullopt, std::nullopt, false, false,
+                                  false, false, false, device, nullptr);
 }
 
 } // namespace ninfer::test

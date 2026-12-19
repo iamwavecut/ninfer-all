@@ -181,4 +181,13 @@ private:
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, FrontendOptions options);
 
+// Muse Glimmer 1.5's media bounds from its processor_config.json, within a bound of prompt
+// positions an item takes (0: none): the cells of the largest image and of a video's largest pair
+// of frames, as the frontend prepares them.
+struct MuseMediaCells {
+    std::uint32_t image = 0, frame = 0;
+};
+[[nodiscard]] MuseMediaCells muse_media_cells(const FrontendResources& resources,
+                                              std::uint32_t bound);
+
 } // namespace ninfer::models::qwen3_5
