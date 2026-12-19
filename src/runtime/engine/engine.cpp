@@ -376,7 +376,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_muse_glimmer_artifact(options.artifact_path)) {
         // Muse Glimmer drafts with the DFlash2 drafter its artifact carries while it serves one
         // request at a time, and verifies a context lookup beside it; without the drafter it drafts
-        // by context lookup alone.
+        // by context lookup alone. Every draft is verified: after a 4,097-token document, 512 greedy
+        // tokens decoded at 131.6 tok/s against 131.5 with the 0.7 floor that the other DFlash2
+        // defaults take (RTX 3090), 219.4 against 215.0 (RTX 4090) and 379.6 against 372.9 (RTX
+        // 5090).
         if (options.max_concurrency != 1) { return options; }
         if (speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
@@ -384,9 +387,6 @@ EngineOptions with_family_speculation(EngineOptions options) {
         if (artifact::Reader(options.artifact_path).directory().components.contains("dflash2")) {
             speculative.backend      = SpeculativeBackend::DFlash2;
             speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
-            if (!speculative.draft_min_p) {
-                speculative.draft_min_p = SpeculativeOptions::kAutomaticDFlash2MinP;
-            }
         }
         return options;
     }
