@@ -111,7 +111,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t q = config.query_width(), kv = config.key_width();
     const std::uint64_t width = config.intermediate_size, rows = config.padded_vocab_size;
     TextWeights weights;
-    weights.token_embedding = b.parameter("text/token_embedding", {rows, h});
+    weights.token_embedding =
+        b.parameter("text/token_embedding", {rows, h}, {}, {},
+                    options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     weights.output_head     = b.parameter("text/output_head", {rows, h}, {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
