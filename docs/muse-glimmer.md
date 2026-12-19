@@ -57,7 +57,8 @@ tokens (`configs/muse-glimmer.ini`) 1.58 GiB, and `--kv-dtype sk4v4` at 131,072 
   and the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
   activation BF16 on any card; `--nvfp4-w4a8-int` runs the blocks' and the vision tower's NVFP4
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
-  ([measurements](#measurements)).
+  ([measurements](#measurements)); `--fast-prefill` does so in prompt passes on Ada cards
+  ([fast prefill](#fast-prefill)).
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
   its own, a block per sequence, KV head and key split, with the gate in its merge.
@@ -266,7 +267,8 @@ twice (the same tokens from the prepared-image cache), a video and the Uncensore
 
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens
 (`--max-context 65536 --temperature 0`), on the base artifact with the build that added the family
-(2026-12-19). Every card ran at its default power limit. The first token and the prompt rate are
+(2026-12-19), except the RTX 4090 and RTX 3090 rows: a later build of the same day with
+`--fast-prefill`. Every card ran at its default power limit. The first token and the prompt rate are
 from the request without drafts; the last column is the default drafting (DFlash2, 4 drafts, and a
 lookup of 8).
 
@@ -277,18 +279,22 @@ lookup of 8).
 | | `--nvfp4-w4a16` | 4,097 | 1.1 s | 3,590 | 116.4 | — |
 | | `--nvfp4-w4a8-int` | 4,097 | 1.0 s | 3,910 | 111.4 | — |
 | | | 64,000 | 17.7 s | 3,620 | 103.9 | — |
-| RTX 3090, 390 W | W4A16 (default) | 4,097 | 4.4 s | 927 | 55.8 | 83.3 |
-| | | 64,000 | 74.5 s | 859 | 50.7 | 74.0 |
-| | `--nvfp4-w4a8-int` | 4,097 | 3.4 s | 1,210 | 59.7 | 93.8 |
-| | | 64,000 | 57.6 s | 1,110 | 53.8 | — |
+| RTX 4090, 450 W | W4A16 (default) | 4,097 | 1.7 s | 2,370 | 68.2 | — |
+| | | 64,000 | 28.9 s | 2,220 | 65.0 | — |
+| | `--fast-prefill` | 4,097 | 1.3 s | 3,060 | 67.2 | — |
+| | | 64,000 | 22.7 s | 2,820 | 64.1 | — |
+| RTX 3090, 350 W | W4A16 (default) | 4,097 | 2.9 s | 1,400 | 54.6 | 83.8 |
+| | | 64,000 | 49.6 s | 1,290 | 49.2 | — |
+| | `--nvfp4-w4a8-int` | 4,097 | 3.1 s | 1,340 | 59.9 | — |
+| | | 64,000 | 52.7 s | 1,210 | 53.6 | — |
 | Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 | 39.3 |
 | | | 64,000 | 62.9 s | 1,020 | 20.3 | 36.6 |
 | Quadro RTX 6000, 250 W | W4A16 (default) | 4,097 | 15.7 s | 260 | 28.0 | 32.2 |
 | | | 64,000 | 254.1 s | 252 | 25.8 | 27.8 |
 
-On the RTX 3090 the int8 tensor cores take 23% off the time to the first token and add 6 to 7% to
-the decode rate, for +0.027% perplexity ([above](#numerical-checks)); on the RTX 5090 they are
-slower than the default in both.
+On the RTX 3090 `--nvfp4-w4a8-int` adds 9 to 10% to the decode rate and 4 to 6% to the time to
+the first token, for +0.027% perplexity ([above](#numerical-checks)); on the RTX 5090 it is slower
+than the default in both.
 
 The Tesla V100 (CUDA 12.9) and Quadro RTX 6000 (CUDA 13.4) rows are from a later build of the same
 code in which Volta and Turing widen NVFP4 weights with FP16 arithmetic, bit for bit as before.
@@ -312,6 +318,16 @@ the sliced-K MMA with K known for 3 to 8. Against the sliced-K MMA with K read a
 they replaced, the RTX 3090 decodes at 55.9 against 31.5 tok/s without drafts and 83.3 against
 62.7 with the default drafting; the RTX 5090 at 117.1 against 112.8 and 208.6 against 203.0, the
 prompt rate unchanged on both (4,097 tokens).
+
+### Fast prefill
+
+`--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
+tensor cores, as `--nvfp4-w4a8-int` runs every pass, and leaves decode, verification and the head
+on their routes: an RTX 4090 reached the first token of the 64,000-token document in 22.7 s
+instead of 28.9 s (table above), with 44 MiB more workspace. Over 63,260 tokens of WikiText the
+mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes: on an RTX 3090
+the int8 prompt passes took 52.7 s against the default's 49.6 s (three runs each, within 1%), and
+Blackwell's W4A4 MLPs are faster than both ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
 ## Convert
 
